@@ -1405,6 +1405,9 @@
       }, { capture: true, passive: true });
 
       // Echte physische Mausbewegung (>= 4px) oder Klick reaktiviert die Maussteuerung sofort (synthetische Touch-Events werden ignoriert)
+      const fineHoverPointerMql = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+        ? window.matchMedia("(hover: hover) and (pointer: fine)")
+        : null;
       let pendingKbClickRescueEl = null;
       document.addEventListener("mousemove", (ev) => {
         if (Date.now() - lastTouchEventAt < 700) return;
@@ -1419,7 +1422,7 @@
           lastMouseX = ev.clientX;
           lastMouseY = ev.clientY;
           pendingKbClickRescueEl = null;
-          if (!window.matchMedia || window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+          if (!fineHoverPointerMql || fineHoverPointerMql.matches) {
             disengageTouchNavMode();
           }
           disengageKeyboardNavMode(ev);
@@ -1475,7 +1478,7 @@
         if (isKeyboardNavActive || isTouchNavActive || (Date.now() - lastTouchEventAt < 700)) return;
         const actTag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
         if (actTag === "INPUT" || actTag === "TEXTAREA" || actTag === "SELECT") return;
-        if (window.matchMedia && !window.matchMedia("(hover: hover) and (pointer: fine)").matches) return;
+        if (fineHoverPointerMql && !fineHoverPointerMql.matches) return;
         const hoveredAnyCard = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(CARD_SINGLE_TRUTH_SELECTOR) : null;
         if (hoveredAnyCard && currentSpatialEl && currentSpatialEl !== hoveredAnyCard) {
           clearAllSpatialFocusClasses(null);

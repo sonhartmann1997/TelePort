@@ -3989,11 +3989,35 @@
     }
     const seasonCounts = {};
     const episodeTitleMap = new Map();
+    const warmAllEpPack = includeFileCounts ? memoryFallback.get(`d1_all_ep_files_${sid}`) : null;
+    const hasWarmAllEpRows = Boolean(
+      warmAllEpPack &&
+      Array.isArray(warmAllEpPack.rows) &&
+      (Date.now() - Number(warmAllEpPack.ts || 0)) < 45000
+    );
+    if (hasWarmAllEpRows) {
+      const epSetsBySn = new Map();
+      for (const row of warmAllEpPack.rows) {
+        if (!row) continue;
+        const sn = (row.season_number !== undefined && row.season_number !== null && row.season_number !== "")
+          ? Number(row.season_number)
+          : 1;
+        const en = Number(row.episode_number || 1);
+        if (sn >= 0) {
+          if (!epSetsBySn.has(sn)) epSetsBySn.set(sn, new Set());
+          epSetsBySn.get(sn).add(en);
+        }
+      }
+      for (const [sn, epSet] of epSetsBySn.entries()) {
+        seasonCounts[sn] = epSet.size;
+      }
+    }
     const db = await ensureD1Schema(env);
+    let dbQueriedOk = false;
     if (db) {
       try {
         const [sRes, epRes] = await Promise.all([
-          includeFileCounts
+          (includeFileCounts && !hasWarmAllEpRows)
             ? db.prepare("SELECT season_number, COUNT(DISTINCT episode_number) AS ep_cnt FROM episode_files WHERE series_id = ?1 GROUP BY season_number ORDER BY season_number ASC")
                 .bind(sid)
                 .all()
@@ -4006,6 +4030,7 @@
                 .catch(() => ({ results: [] }))
             : Promise.resolve({ results: [] })
         ]);
+        dbQueriedOk = true;
         for (const r of (sRes?.results || [])) {
           const sn = r.season_number != null ? Number(r.season_number) : 1;
           if (sn >= 0) seasonCounts[sn] = Number(r.ep_cnt || 0);
@@ -4023,18 +4048,20 @@
         }
       } catch (e) {}
     }
-    for (const [k, v] of memoryFallback.entries()) {
-      if (k.startsWith(`d1_ep_files_${sid}_`) && Array.isArray(v)) {
-        const rawSn = k.split("_").pop();
-        const sn = (rawSn !== undefined && rawSn !== "") ? Number(rawSn) : 1;
-        if (sn >= 0) {
-          const distinctEps = new Set(v.map(x => Number(x?.episode_number || 1)));
-          seasonCounts[sn] = Math.max(seasonCounts[sn] || 0, distinctEps.size);
-          if (seasonNumber !== null && sn === Number(seasonNumber)) {
-            for (const x of v) {
-              const en = Number(x?.episode_number || 1);
-              if (en > 0 && !episodeTitleMap.has(en) && x?.episode_title) {
-                episodeTitleMap.set(en, { title: x.episode_title, overview: "", vote_average: 0, versions_json: "[]" });
+    if (!dbQueriedOk) {
+      for (const [k, v] of memoryFallback.entries()) {
+        if (k.startsWith(`d1_ep_files_${sid}_`) && Array.isArray(v)) {
+          const rawSn = k.split("_").pop();
+          const sn = (rawSn !== undefined && rawSn !== "") ? Number(rawSn) : 1;
+          if (sn >= 0) {
+            const distinctEps = new Set(v.map(x => Number(x?.episode_number || 1)));
+            seasonCounts[sn] = Math.max(seasonCounts[sn] || 0, distinctEps.size);
+            if (seasonNumber !== null && sn === Number(seasonNumber)) {
+              for (const x of v) {
+                const en = Number(x?.episode_number || 1);
+                if (en > 0 && !episodeTitleMap.has(en) && x?.episode_title) {
+                  episodeTitleMap.set(en, { title: x.episode_title, overview: "", vote_average: 0, versions_json: "[]" });
+                }
               }
             }
           }

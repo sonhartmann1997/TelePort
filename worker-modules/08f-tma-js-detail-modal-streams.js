@@ -1492,7 +1492,7 @@
         } catch (e) {}
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
-        if (syncServer) {
+        if (syncServer && state && state.isAuthenticated && chatId && chatId !== "guest") {
           apiFetchJson(API_BASE + "/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1644,13 +1644,15 @@
         } catch (e) {}
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = { ...next, resetTopicMap: undefined };
-        apiFetchJson(API_BASE + "/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: next })
-        }).then(() => {
-          if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
-        }).catch(() => {});
+        if (state && state.isAuthenticated && chatId && chatId !== "guest") {
+          apiFetchJson(API_BASE + "/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: next })
+          }).then(() => {
+            if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
+          }).catch(() => {});
+        }
         showHudToast("🔄 Themen-Zuordnung zurückgesetzt");
       }
 

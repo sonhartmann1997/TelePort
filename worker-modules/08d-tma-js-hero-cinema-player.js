@@ -3176,7 +3176,7 @@
             missingKeys.push(key);
           }
         });
-        const uniqMissing = Array.from(new Set(missingKeys)).slice(0, 8);
+        const uniqMissing = Array.from(new Set(missingKeys)).slice(0, 8).sort();
         if (uniqMissing.length === 0) return;
 
         // 1 einziger gebündelter Batch-Call (/api/tma/logos) statt 6 separater /api/tma/logo Requests!
@@ -3185,8 +3185,8 @@
             const res = await apiFetchJson(API_BASE + "/logos?items=" + encodeURIComponent(uniqMissing.join(",")));
             const logosMap = (res && res.logos && typeof res.logos === "object") ? res.logos : {};
             let cacheDirty = false;
-            const activeHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
             for (const key of uniqMissing) {
+              if (!Object.prototype.hasOwnProperty.call(logosMap, key)) continue;
               const fetchedLp = String(logosMap[key] || "").trim();
               clientClearLogoCache.set(key, fetchedLp);
               cacheDirty = true;

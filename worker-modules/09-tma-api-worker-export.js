@@ -5842,7 +5842,49 @@
           } catch (_e) {}
         }
 
-        // Serien-D1-Abfrage dedupliziert + 45s Isolate-RAM-Cache: spart wiederholte D1-Vollauslesungen pro Serie!
+        // Serien-D1-Abfrage dedupliziert + 45s Isolate-RAM-Cache: spart doppelten episode_files-Read (Streams + Archive in 1 Abfrage!)
+        const extractSeriesDownloadsFromRows = (rows, extraDownloads = null) => {
+          const dedupMap = new Map();
+          const addArchRow = (item) => {
+            if (!item) return;
+            const fid = String(item.telegram_file_id || item.file_id || "").trim();
+            if (!fid) return;
+            const archMeta = typeof detectArchiveCodecAndPart === "function"
+              ? detectArchiveCodecAndPart(item.raw_filename || item.file_name || "", item.raw_caption || "")
+              : null;
+            const pNum = Number(item.part_number || item.partNumber || archMeta?.partNumber || 1) || 1;
+            const key = `${Number(item.season_number || 0)}_${Number(item.episode_number || 0)}_${pNum}_${fid}`;
+            if (!dedupMap.has(key)) {
+              dedupMap.set(key, {
+                ...item,
+                telegram_file_id: fid,
+                type: "archive",
+                isDownloadOnly: true,
+                is_download_only: 1,
+                codec: (item.codec && item.codec !== "ARCHIVE") ? item.codec : (archMeta?.codec || "RAR"),
+                part: item.part || archMeta?.partLabel || (pNum > 1 ? `RAR-PART${pNum}` : "RAR"),
+                part_number: pNum
+              });
+            }
+          };
+          if (Array.isArray(extraDownloads)) {
+            for (const d of extraDownloads) addArchRow(d);
+          }
+          if (Array.isArray(rows)) {
+            for (const r of rows) {
+              if (!r) continue;
+              if (Number(r.is_download_only || 0) === 1 || r.isDownloadOnly || r.codec === "ARCHIVE" || Number(r.is_bonus || 0) === 2) {
+                addArchRow(r);
+              }
+            }
+          }
+          return Array.from(dedupMap.values()).sort((a, b) =>
+            (Number(a.season_number || 0) - Number(b.season_number || 0)) ||
+            (Number(a.episode_number || 0) - Number(b.episode_number || 0)) ||
+            (Number(a.part_number || 1) - Number(b.part_number || 1)) ||
+            String(a.raw_filename || "").localeCompare(String(b.raw_filename || ""), "de", { numeric: true })
+          );
+        };
         const fetchSeriesEpisodeFilesOnce = async (targetSeriesId) => {
           if (isMovie || !canSeeStreams || !targetSeriesId) return [];
           const allEpCacheKey = `d1_all_ep_files_${targetSeriesId}`;
@@ -5856,7 +5898,7 @@
           if (db) {
             try {
               const epFilesRes = await db
-                .prepare("SELECT id, series_id, season_number, episode_number, telegram_file_id, quality, codec, part, tags, version_label, file_size, raw_filename, raw_caption, message_link, updated_at FROM episode_files WHERE series_id = ?1 ORDER BY season_number ASC, episode_number ASC")
+                .prepare("SELECT id, series_id, season_number, episode_number, telegram_file_id, telegram_unique_id, file_fingerprint, quality, codec, part, part_number, is_download_only, is_bonus, tags, version_label, file_size, raw_filename, raw_caption, message_link, updated_at FROM episode_files WHERE series_id = ?1 ORDER BY season_number ASC, episode_number ASC")
                 .bind(targetSeriesId)
                 .all();
               const enrichedRows = Array.isArray(epFilesRes?.results) && epFilesRes.results.length > 0
@@ -5865,9 +5907,11 @@
               if (memoryFallback) {
                 const nowWarmTs = Date.now();
                 memoryFallback.set(allEpCacheKey, { ts: nowWarmTs, rows: enrichedRows });
-                // Staffel-RAM-Cache für direkt folgendes /api/tma/season vorwärmen (spart doppelten D1-Read)
+                // Staffel- & Download-RAM-Cache für direkt folgendes /api/tma/season vorwärmen (spart doppelte D1-Reads)
                 const sidNumWarm = Number(targetSeriesId);
                 if (sidNumWarm > 0) {
+                  memoryFallback.set(`d1_series_downloads_${sidNumWarm}`, extractSeriesDownloadsFromRows(enrichedRows));
+                  memoryFallback.set(`d1_series_downloads_ts_${sidNumWarm}`, nowWarmTs);
                   if (enrichedRows.length === 0) {
                     memoryFallback.set(`d1_ep_files_${sidNumWarm}_1`, []);
                     memoryFallback.set(`d1_ep_files_season_ts_${sidNumWarm}_1`, nowWarmTs);
@@ -5914,8 +5958,11 @@
             (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, targetId).catch(() => []) : Promise.resolve([]),
             detailsBase.botUsername ? Promise.resolve(detailsBase.botUsername) : tgApi(env).getBotUsername(env).catch(() => ""),
             fetchSeriesEpisodeFilesOnce(targetId),
-            canSeeStreams ? getMediaDownloadsFromD1(env, typeCode, targetId, null).catch(() => []) : Promise.resolve([])
+            (isMovie && canSeeStreams) ? getMediaDownloadsFromD1(env, typeCode, targetId, null).catch(() => []) : Promise.resolve([])
           ]);
+          if (!isMovie && canSeeStreams) {
+            mediaDownloads = extractSeriesDownloadsFromRows(seriesEpisodeFiles);
+          }
         } else {
           const details = isMovie ? await fetchMovieDetails(env, id) : await fetchSeriesDetails(env, id);
           if (!details) {
@@ -5940,7 +5987,7 @@
             (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, details.id).catch(() => []) : Promise.resolve([]),
             tgApi(env).getBotUsername(env).catch(() => ""),
             fetchSeriesEpisodeFilesOnce(details.id),
-            canSeeStreams ? getMediaDownloadsFromD1(env, typeCode, details.id, details).catch(() => []) : Promise.resolve([]),
+            (isMovie && canSeeStreams) ? getMediaDownloadsFromD1(env, typeCode, details.id, details).catch(() => []) : Promise.resolve([]),
             resolveMediaClearLogoPath(env, typeCode, details.id, details.logo_path || "").catch(() => details.logo_path || ""),
             typeof resolveTrailerCandidatesWithFallbacks === "function"
               ? resolveTrailerCandidatesWithFallbacks(env, typeCode, details, rawCandidateKeys, details.trailerCandidatesMeta).catch(() => ({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
@@ -5948,6 +5995,9 @@
                   ? verifyEmbeddableYoutubeCandidates(rawCandidateKeys).then(keys => ({ keys, meta: details.trailerCandidatesMeta || {}, source: keys.length ? "tmdb" : "none" })).catch(() => ({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
                   : Promise.resolve({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
           ]);
+          if (!isMovie && canSeeStreams) {
+            mediaDownloads = extractSeriesDownloadsFromRows(seriesEpisodeFiles, details.downloads);
+          }
 
           const candidateKeys = Array.isArray(resolvedTrailersPack?.keys) && resolvedTrailersPack.keys.length > 0
             ? resolvedTrailersPack.keys

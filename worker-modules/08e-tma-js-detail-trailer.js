@@ -253,19 +253,25 @@
         if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
         if (state.sidebarOpen) renderFilterSidebarContent(false);
 
-        // Hintergrund-Sync ohne Blockade (X-Tma-Settings Header überträgt den Filter bereits sofort mit dem Discover/Search-Aufruf!)
-        apiFetchJson(API_BASE + "/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chatId,
-            action: "set_direct_filter",
-            clientSettings: state.settings,
-            clientSettingsAuthoritative: true,
-            includeDiscover: false,
-            includeSearch: false
-          })
-        }).catch(() => {});
+        // Hintergrund-Sync nur für eingeloggte Nutzer + 600ms Debounce gegen schnelle Mehrfach-Klicks (X-Tma-Settings überträgt den Filter sofort!)
+        if (state && state.isAuthenticated && chatId && chatId !== "guest") {
+          if (window._directFilterSyncTimer) clearTimeout(window._directFilterSyncTimer);
+          window._directFilterSyncTimer = setTimeout(() => {
+            window._directFilterSyncTimer = null;
+            apiFetchJson(API_BASE + "/settings", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chatId,
+                action: "set_direct_filter",
+                clientSettings: state.settings,
+                clientSettingsAuthoritative: true,
+                includeDiscover: false,
+                includeSearch: false
+              })
+            }).catch(() => {});
+          }, 600);
+        }
 
         if (state.isSearchMode && state.searchQuery) {
           await runSearch(false);
@@ -970,24 +976,33 @@
         }
         if (!isZeroAuthPublicRoute && isFilterDependentApiRouteClient(urlStr) && state.settings && Object.keys(state.settings).length > 0) {
           try {
-            const hdrFilterObj = {
-              filtersActive: state.settings.filtersActive,
-              showUnreleased: state.settings.showUnreleased,
-              onlyVipStreams: state.settings.onlyVipStreams,
-              includedFsk: state.settings.includedFsk,
-              excludedFsk: state.settings.excludedFsk,
-              includedGenres: state.settings.includedGenres,
-              excludedGenres: state.settings.excludedGenres,
-              includedEras: state.settings.includedEras,
-              excludedEras: state.settings.excludedEras,
-              includedStudios: state.settings.includedStudios,
-              excludedStudios: state.settings.excludedStudios,
-              includedPlatforms: state.settings.includedPlatforms,
-              excludedPlatforms: state.settings.excludedPlatforms,
-              uiScale: state.settings.uiScale,
-              trailerProvider: state.settings.trailerProvider
-            };
-            headers["X-Tma-Settings"] = encodeURIComponent(JSON.stringify(hdrFilterObj));
+            const sUiScale = state.settings.uiScale;
+            const uiScaleSig = (sUiScale && typeof sUiScale === "object")
+              ? (Number(sUiScale.all || 100) + "," + Number(sUiScale.text || 100) + "," + Number(sUiScale.cover || 100) + "," + Number(sUiScale.menu || 100))
+              : "";
+            const hdrSig = buildClientFilterHashForCacheClient(true) + "|" + uiScaleSig + "|" + String(state.settings.trailerProvider || "");
+            if (window._cachedTmaSettingsHdrSig !== hdrSig || !window._cachedTmaSettingsHdrVal) {
+              const hdrFilterObj = {
+                filtersActive: state.settings.filtersActive,
+                showUnreleased: state.settings.showUnreleased,
+                onlyVipStreams: state.settings.onlyVipStreams,
+                includedFsk: state.settings.includedFsk,
+                excludedFsk: state.settings.excludedFsk,
+                includedGenres: state.settings.includedGenres,
+                excludedGenres: state.settings.excludedGenres,
+                includedEras: state.settings.includedEras,
+                excludedEras: state.settings.excludedEras,
+                includedStudios: state.settings.includedStudios,
+                excludedStudios: state.settings.excludedStudios,
+                includedPlatforms: state.settings.includedPlatforms,
+                excludedPlatforms: state.settings.excludedPlatforms,
+                uiScale: state.settings.uiScale,
+                trailerProvider: state.settings.trailerProvider
+              };
+              window._cachedTmaSettingsHdrVal = encodeURIComponent(JSON.stringify(hdrFilterObj));
+              window._cachedTmaSettingsHdrSig = hdrSig;
+            }
+            headers["X-Tma-Settings"] = window._cachedTmaSettingsHdrVal;
           } catch (e) {}
         }
         const timeoutMs = isImportBatch ? 24000 : 12000;
