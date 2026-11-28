@@ -439,34 +439,59 @@
 
   // @ANCHOR: TMDB_FETCH
   // --- TMDB API & Multi-API Fallback (TMDb -> OMDb -> Wikidata -> MediaWiki DE/EN) mit 24h Cloudflare Edge-Cache ---
+  const tmdbRequestInflightByEnv = new WeakMap();
+  function withTmdbRequestInflightDedup(env, dedupKey, producerFn) {
+    if (!env || typeof env !== "object") return producerFn();
+    let map = tmdbRequestInflightByEnv.get(env);
+    if (!map) {
+      map = new Map();
+      tmdbRequestInflightByEnv.set(env, map);
+    }
+    const existing = map.get(dedupKey);
+    if (existing) return existing;
+    const promise = Promise.resolve().then(producerFn).finally(() => {
+      if (map.get(dedupKey) === promise) map.delete(dedupKey);
+    });
+    map.set(dedupKey, promise);
+    return promise;
+  }
+
   async function fetchSimilarMedia(env, typeCode, sourceItemId, page = 1) {
     if (!isRealTmdbId(sourceItemId)) return { results: [] };
     const typePath = typeCode === "s" ? "tv" : "movie";
-    const simCacheKey = `sim_list_${typePath}_${sourceItemId}`;
-    let results = getCachedTmdb(simCacheKey);
-    if (!results) {
-      results = await getEntityFromD1(env, simCacheKey, D1_MOVIE_TTL_MS);
-      if (results) setCachedTmdb(simCacheKey, results);
-    }
-    if (!results) {
+    const pageNum = Math.max(1, Number(page) || 1);
+    const simCacheKey = pageNum > 1 ? `sim_list_${typePath}_${sourceItemId}_p${pageNum}` : `sim_list_${typePath}_${sourceItemId}`;
+    const memCached = getCachedTmdb(simCacheKey);
+    if (Array.isArray(memCached)) return { results: memCached };
+    return withTmdbRequestInflightDedup(env, simCacheKey, async () => {
+      let results = await getEntityFromD1(env, simCacheKey, D1_MOVIE_TTL_MS).catch(() => null);
+      if (Array.isArray(results)) {
+        setCachedTmdb(simCacheKey, results);
+        return { results };
+      }
       results = [];
-      try {
-        const urlRec = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/recommendations?language=de-DE&page=${page}`;
-        const res = await fetchWithTimeout(urlRec, {
-          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` }
-        }, 4500);
-        if (res.ok) {
-          const json = await res.json();
-          results = (json.results || []).filter(i => i && i.id);
-        }
-      } catch (e) {}
-      if (results.length < 5) {
+      let fetchedOk = false;
+      if (typeof hasSubrequestBudget !== "function" || hasSubrequestBudget(34)) {
         try {
-          const urlSim = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/similar?language=de-DE&page=${page}`;
+          const urlRec = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/recommendations?language=de-DE&page=${pageNum}`;
+          const res = await fetchWithTimeout(urlRec, {
+            headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` }
+          }, 4500);
+          if (res && res.ok) {
+            fetchedOk = true;
+            const json = await res.json();
+            results = (json.results || []).filter(i => i && i.id);
+          }
+        } catch (e) {}
+      }
+      if (results.length < 5 && (typeof hasSubrequestBudget !== "function" || hasSubrequestBudget(35))) {
+        try {
+          const urlSim = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/similar?language=de-DE&page=${pageNum}`;
           const resSim = await fetchWithTimeout(urlSim, {
             headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` }
           }, 4000);
-          if (resSim.ok) {
+          if (resSim && resSim.ok) {
+            fetchedOk = true;
             const jsonSim = await resSim.json();
             const more = (jsonSim.results || []).filter(i => i && i.id && !results.some(r => r.id === i.id));
             results = [...results, ...more];
@@ -476,9 +501,12 @@
       if (results.length > 0) {
         setCachedTmdb(simCacheKey, results);
         scheduleBackgroundWork(() => saveEntityToD1(env, simCacheKey, "similar", results));
+      } else if (fetchedOk) {
+        // Kurzer Negativ-Cache im Isolate-RAM verhindert wiederholte TMDb-Doppelabfragen bei Titeln ohne Empfehlungen
+        setCachedTmdb(simCacheKey, []);
       }
-    }
-    return { results: results || [] };
+      return { results: results || [] };
+    });
   }
 
   // Subrequest-Budget & Exhaustion-Flags werden zentral request-isoliert in 01-config-catalog.js verwaltet (AsyncLocalStorage)
@@ -2254,70 +2282,84 @@
     if (memoryFallback.has(memKey)) {
       return memoryFallback.get(memKey) || { keys: [], meta: {} };
     }
-    if (!hasSubrequestBudget(28)) {
-      return { keys: [], meta: {} };
-    }
-    const endpoint = tc === "s" ? "shows" : "movies";
-    const apiKey = String(env?.KINOCHECK_API_KEY || "").trim();
-    const headers = { "Accept": "application/json" };
-    if (apiKey) headers["X-Api-Key"] = apiKey;
-
-    const collectFromPayload = (data, fallbackLang) => {
-      const keys = [];
-      const meta = {};
-      if (!data || typeof data !== "object") return { keys, meta };
-      const addEntry = (item, defaultType) => {
-        if (!item || typeof item !== "object") return;
-        const ytId = extractYoutubeVideoIdFromAny(item.youtube_video_id || item.youtube_id || item.video_id || item.url);
-        if (!ytId || keys.includes(ytId)) return;
-        keys.push(ytId);
-        const rawLang = String(item.language || fallbackLang || "").toLowerCase().slice(0, 2);
-        meta[ytId] = {
-          lang: rawLang === "de" || rawLang === "en" ? rawLang : (fallbackLang || ""),
-          name: String(item.title || item.name || "").trim().slice(0, 120),
-          type: String(defaultType || item.categories?.[0] || "Trailer").trim(),
-          source: "kinocheck"
-        };
-      };
-      if (data.trailer) addEntry(data.trailer, "Trailer");
-      if (Array.isArray(data.videos)) {
-        const sortedVids = [...data.videos].sort((a, b) => {
-          const aCats = Array.isArray(a?.categories) ? a.categories.join(" ").toLowerCase() : "";
-          const bCats = Array.isArray(b?.categories) ? b.categories.join(" ").toLowerCase() : "";
-          const score = (c) => c.includes("trailer") ? 3 : (c.includes("teaser") ? 2 : 1);
-          return score(bCats) - score(aCats);
-        });
-        for (const v of sortedVids) {
-          addEntry(v, "Trailer");
-          if (keys.length >= 4) break;
+    return withTmdbRequestInflightDedup(env, memKey, async () => {
+      if (typeof getEntityFromD1 === "function") {
+        const d1Cached = await getEntityFromD1(env, memKey, 7 * 86400000).catch(() => null);
+        if (d1Cached && Array.isArray(d1Cached.keys)) {
+          memoryFallback.set(memKey, d1Cached);
+          return d1Cached;
         }
       }
-      return { keys, meta };
-    };
+      if (!hasSubrequestBudget(28)) {
+        return { keys: [], meta: {} };
+      }
+      const endpoint = tc === "s" ? "shows" : "movies";
+      const apiKey = String(env?.KINOCHECK_API_KEY || "").trim();
+      const headers = { "Accept": "application/json" };
+      if (apiKey) headers["X-Api-Key"] = apiKey;
 
-    const combinedKeys = [];
-    const combinedMeta = {};
-    for (const lang of ["de", "en"]) {
-      if (combinedKeys.length > 0 && lang === "en") break;
-      if (!hasSubrequestBudget(26)) break;
-      try {
-        const kcUrl = `https://api.kinocheck.com/${endpoint}?tmdb_id=${cleanId}&language=${lang}`;
-        const res = await fetchWithTimeout(kcUrl, { method: "GET", headers }, 2000);
-        if (!res.ok) continue;
-        const payload = await res.json().catch(() => null);
-        const extracted = collectFromPayload(payload, lang);
-        for (const k of extracted.keys) {
-          if (!combinedKeys.includes(k)) {
-            combinedKeys.push(k);
-            combinedMeta[k] = extracted.meta[k];
+      const collectFromPayload = (data, fallbackLang) => {
+        const keys = [];
+        const meta = {};
+        if (!data || typeof data !== "object") return { keys, meta };
+        const addEntry = (item, defaultType) => {
+          if (!item || typeof item !== "object") return;
+          const ytId = extractYoutubeVideoIdFromAny(item.youtube_video_id || item.youtube_id || item.video_id || item.url);
+          if (!ytId || keys.includes(ytId)) return;
+          keys.push(ytId);
+          const rawLang = String(item.language || fallbackLang || "").toLowerCase().slice(0, 2);
+          meta[ytId] = {
+            lang: rawLang === "de" || rawLang === "en" ? rawLang : (fallbackLang || ""),
+            name: String(item.title || item.name || "").trim().slice(0, 120),
+            type: String(defaultType || item.categories?.[0] || "Trailer").trim(),
+            source: "kinocheck"
+          };
+        };
+        if (data.trailer) addEntry(data.trailer, "Trailer");
+        if (Array.isArray(data.videos)) {
+          const sortedVids = [...data.videos].sort((a, b) => {
+            const aCats = Array.isArray(a?.categories) ? a.categories.join(" ").toLowerCase() : "";
+            const bCats = Array.isArray(b?.categories) ? b.categories.join(" ").toLowerCase() : "";
+            const score = (c) => c.includes("trailer") ? 3 : (c.includes("teaser") ? 2 : 1);
+            return score(bCats) - score(aCats);
+          });
+          for (const v of sortedVids) {
+            addEntry(v, "Trailer");
+            if (keys.length >= 4) break;
           }
         }
-      } catch (_e) {}
-    }
+        return { keys, meta };
+      };
 
-    const result = { keys: combinedKeys.slice(0, 5), meta: combinedMeta };
-    memoryFallback.set(memKey, result);
-    return result;
+      const combinedKeys = [];
+      const combinedMeta = {};
+      let anyUpstreamSuccess = false;
+      for (const lang of ["de", "en"]) {
+        if (combinedKeys.length > 0 && lang === "en") break;
+        if (!hasSubrequestBudget(26)) break;
+        try {
+          const kcUrl = `https://api.kinocheck.com/${endpoint}?tmdb_id=${cleanId}&language=${lang}`;
+          const res = await fetchWithTimeout(kcUrl, { method: "GET", headers }, 2000);
+          if (res && (res.ok || res.status === 404)) anyUpstreamSuccess = true;
+          if (!res || !res.ok) continue;
+          const payload = await res.json().catch(() => null);
+          const extracted = collectFromPayload(payload, lang);
+          for (const k of extracted.keys) {
+            if (!combinedKeys.includes(k)) {
+              combinedKeys.push(k);
+              combinedMeta[k] = extracted.meta[k];
+            }
+          }
+        } catch (_e) {}
+      }
+
+      const result = { keys: combinedKeys.slice(0, 5), meta: combinedMeta };
+      memoryFallback.set(memKey, result);
+      if (anyUpstreamSuccess && typeof saveEntityToD1 === "function") {
+        scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "kinocheck_trailer", result).catch(() => {}));
+      }
+      return result;
+    });
   }
 
   async function fetchRapidApiTrailerCandidates(env, title, year = "") {
@@ -2443,28 +2485,35 @@
     if (memoryFallback.has(memKey)) {
       return memoryFallback.get(memKey) || "";
     }
-    const d1Cached = await getEntityFromD1(env, memKey, D1_MOVIE_TTL_MS).catch(() => null);
-    if (d1Cached && typeof d1Cached.logo_path === "string") {
-      memoryFallback.set(memKey, d1Cached.logo_path);
-      return d1Cached.logo_path;
-    }
-    if (!hasSubrequestBudget(32)) return "";
-    const ep = typeCode === "s" ? "tv" : "movie";
-    try {
-      const res = await fetchWithTimeout(
-        `https://api.themoviedb.org/3/${ep}/${cleanId}/images?include_image_language=de,en,null`,
-        { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
-        2200
-      );
-      if (!res.ok) return "";
-      const imgData = await res.json();
-      const logoPath = extractBestTmdbClearLogoPath(imgData);
-      memoryFallback.set(memKey, logoPath || "");
-      scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "tmdb_logo", { logo_path: logoPath || "" }));
-      return logoPath || "";
-    } catch (_e) {
-      return "";
-    }
+    return withTmdbRequestInflightDedup(env, memKey, async () => {
+      const d1Cached = await getEntityFromD1(env, memKey, D1_MOVIE_TTL_MS).catch(() => null);
+      if (d1Cached && typeof d1Cached.logo_path === "string") {
+        memoryFallback.set(memKey, d1Cached.logo_path);
+        return d1Cached.logo_path;
+      }
+      if (!hasSubrequestBudget(32)) return "";
+      const ep = typeCode === "s" ? "tv" : "movie";
+      try {
+        const res = await fetchWithTimeout(
+          `https://api.themoviedb.org/3/${ep}/${cleanId}/images?include_image_language=de,en,null`,
+          { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+          2200
+        );
+        if (!res || !res.ok) {
+          if (res && res.status === 404) {
+            memoryFallback.set(memKey, "");
+          }
+          return "";
+        }
+        const imgData = await res.json();
+        const logoPath = extractBestTmdbClearLogoPath(imgData);
+        memoryFallback.set(memKey, logoPath || "");
+        scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "tmdb_logo", { logo_path: logoPath || "" }));
+        return logoPath || "";
+      } catch (_e) {
+        return "";
+      }
+    });
   }
 
   async function fetchMovieDetails(env, movieId) {
@@ -2472,6 +2521,10 @@
     // 1. L1 In-Memory Cache prüfen (nur wenn Poster bereits vorhanden oder Fallback-ID >= 8000000)
     const cached = getCachedTmdb(cacheKey);
     if (cached && (cached.poster_path || cached.external_poster_url || Number(movieId) >= 8000000)) return cached;
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchMovieDetailsInner(env, movieId, cacheKey));
+  }
+
+  async function fetchMovieDetailsInner(env, movieId, cacheKey) {
 
     // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster von TMDb nach!)
     const d1Movie = await getMovieFromD1(env, movieId);
@@ -2689,6 +2742,10 @@
     // 1. L1 In-Memory Cache prüfen (nur wenn Poster bereits vorhanden oder Fallback-ID >= 8000000)
     const cached = getCachedTmdb(cacheKey);
     if (cached && (cached.poster_path || cached.external_poster_url || Number(seriesId) >= 8000000)) return cached;
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchSeriesDetailsInner(env, seriesId, cacheKey));
+  }
+
+  async function fetchSeriesDetailsInner(env, seriesId, cacheKey) {
 
     // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster von TMDb nach!)
     const d1Series = await getSeriesFromD1(env, seriesId);
@@ -2976,7 +3033,10 @@
     if (cachedFast && (!FORCE_EPISODE_GROUP_SERIES.has(sidNum) || cachedFast.isEpisodeGroup)) {
       return cachedFast;
     }
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchSeasonDetailsInner(env, seriesId, sNum, sidNum, cacheKey, cachedFast));
+  }
 
+  async function fetchSeasonDetailsInner(env, seriesId, sNum, sidNum, cacheKey, cachedFast) {
     const existingD1Series = await getSeriesFromD1(env, seriesId);
 
     // Prüfe zuerst, ob für diese Serie eine Episode-Group (z.B. "Parts (edited version)" mit 13 Folgen bei Haus des Geldes) aktiv ist!
@@ -3107,6 +3167,10 @@
     const cacheKey = `col_${collectionId}`;
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchCollectionDetailsInner(env, collectionId, cacheKey));
+  }
+
+  async function fetchCollectionDetailsInner(env, collectionId, cacheKey) {
 
     const d1Col = await getEntityFromD1(env, cacheKey, D1_MOVIE_TTL_MS);
     if (d1Col) {
@@ -3347,6 +3411,10 @@
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchUniverseDetailsInner(env, uni, cacheKey));
+  }
+
+  async function fetchUniverseDetailsInner(env, uni, cacheKey) {
     try {
       // 1. D1 entity_cache zuerst prüfen (7 Tage TTL -> 0 TMDb-Subrequests bei Cache-Treffer!)
       if (typeof getEntityFromD1 === "function") {
@@ -3360,7 +3428,12 @@
       const colIds = Array.isArray(uni.collectionIds) ? uni.collectionIds : [];
       const movIds = Array.isArray(uni.movieIds || uni.extraMovieIds) ? (uni.movieIds || uni.extraMovieIds) : [];
 
-      // 2. Kollektionen in sicheren 4er-Blöcken innerhalb des Subrequest-Budgets laden
+      // 2. D1-Batch für Einzelfilme parallel zum ersten Kollektions-Block starten
+      const d1MovBatchPromise = (movIds.length > 0 && typeof getMediaMetaBatchFromD1 === "function")
+        ? getMediaMetaBatchFromD1(env, movIds.map(id => ({ id, media_type: "movie" })), "m").catch(() => new Map())
+        : Promise.resolve(new Map());
+
+      // 3. Kollektionen in sicheren 4er-Blöcken innerhalb des Subrequest-Budgets laden
       const cols = [];
       for (let i = 0; i < colIds.length; i += 4) {
         if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(34)) break;
@@ -3369,10 +3442,8 @@
         cols.push(...batchRes);
       }
 
-      // 3. Einzelfilme zuerst als 1 einzigen D1-Batch prüfen, dann nur fehlende von TMDb nachladen
-      const d1MovBatch = (movIds.length > 0 && typeof getMediaMetaBatchFromD1 === "function")
-        ? await getMediaMetaBatchFromD1(env, movIds.map(id => ({ id, media_type: "movie" })), "m").catch(() => new Map())
-        : new Map();
+      // 4. Einzelfilme aus dem bereits geladenen D1-Batch auflösen, dann nur fehlende von TMDb nachladen
+      const d1MovBatch = await d1MovBatchPromise;
       const movs = [];
       const missingMovIds = [];
       for (const mid of movIds) {
@@ -3755,7 +3826,17 @@
   // Nutzt direkt TMDb /discover (inkl. nativer API-Filter & Sortierung) oder die lokale D1-Datenbank für VIP-Streams
   async function fetchFilteredDiscoverWithLookahead(env, typeCode, genreId, mode = "trend", page = 1, sortBy = "pop_desc", userSettings = null, targetPerPage = 18, bypassFilters = false, vipIdSets = null) {
     const requestedPage = Math.min(Math.max(1, Number(page) || 1), 500);
+    if (!vipIdSets) {
+      const settingsSig = bypassFilters ? "bypass" : JSON.stringify(userSettings || null);
+      const dedupKey = `discover_lh_${typeCode}_${genreId}_${mode}_${requestedPage}_${sortBy}_${targetPerPage}_${settingsSig}`;
+      return withTmdbRequestInflightDedup(env, dedupKey, () =>
+        fetchFilteredDiscoverWithLookaheadInner(env, typeCode, genreId, mode, requestedPage, sortBy, userSettings, targetPerPage, bypassFilters, null)
+      );
+    }
+    return fetchFilteredDiscoverWithLookaheadInner(env, typeCode, genreId, mode, requestedPage, sortBy, userSettings, targetPerPage, bypassFilters, vipIdSets);
+  }
 
+  async function fetchFilteredDiscoverWithLookaheadInner(env, typeCode, genreId, mode, requestedPage, sortBy, userSettings, targetPerPage, bypassFilters, vipIdSets) {
     if (!bypassFilters && userSettings && userSettings.onlyVipStreams) {
       const d1VipOut = await fetchVipStreamsDiscoverFromD1(env, typeCode, genreId, mode, requestedPage, sortBy, userSettings, Math.max(targetPerPage, 20));
       if (d1VipOut) {
@@ -3868,6 +3949,10 @@
     const cacheKey = `per_${personId}`;
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
+    return withTmdbRequestInflightDedup(env, cacheKey, () => fetchPersonDetailsInner(env, personId, cacheKey));
+  }
+
+  async function fetchPersonDetailsInner(env, personId, cacheKey) {
 
     const d1Per = await getEntityFromD1(env, cacheKey, D1_MOVIE_TTL_MS);
     if (d1Per) {

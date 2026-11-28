@@ -318,10 +318,22 @@
         return Math.max(0, Math.min(100, Math.round(Number.isFinite(parsed) ? parsed : 85)));
       }
 
+      let persistTrailerVolumeTimer = null;
       function saveTrailerVolumeClient(val) {
         const clamped = Math.max(0, Math.min(100, Math.round(Number(val))));
         sharedTrailerVolumePref = clamped;
-        try { localStorage.setItem("tma_trailer_volume", String(clamped)); } catch (_e) {}
+        if (persistTrailerVolumeTimer) clearTimeout(persistTrailerVolumeTimer);
+        persistTrailerVolumeTimer = setTimeout(() => {
+          persistTrailerVolumeTimer = null;
+          const writeVol = () => {
+            try { localStorage.setItem("tma_trailer_volume", String(sharedTrailerVolumePref)); } catch (_e) {}
+          };
+          if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            window.requestIdleCallback(writeVol, { timeout: 1000 });
+          } else {
+            writeVol();
+          }
+        }, 250);
         return clamped;
       }
 
@@ -2715,15 +2727,17 @@
         if (!rawBp) return "";
         if (rawBp.startsWith("http://") || rawBp.startsWith("https://")) return rawBp;
         const isTvMode = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
-        const bpSize = isTvMode ? "w780" : "w1280";
+        const isCompactMobile = typeof window !== "undefined" && (window.innerWidth || 1024) <= 640;
+        const bpSize = (isTvMode || isCompactMobile) ? "w780" : "w1280";
         return "https://image.tmdb.org/t/p/" + bpSize + (rawBp.startsWith("/") ? rawBp : ("/" + rawBp));
       }
 
       function resolveHeroSlidePosterUrlClient(item, size) {
         if (!item) return "";
         const isTvMode = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
+        const isCompactMobile = typeof window !== "undefined" && (window.innerWidth || 1024) <= 640;
         let sz = size || "w342";
-        if (isTvMode && sz === "w780") sz = "w500";
+        if ((isTvMode || isCompactMobile) && sz === "w780") sz = "w500";
         const ext = String(item.external_poster_url || item.poster || "").trim();
         const rawP = String(item.poster_path || item.backdrop_path || "").trim();
         if (typeof resolvePosterUrlClient === "function") {
@@ -2976,14 +2990,21 @@
         if (persistClearLogoTimer) return;
         persistClearLogoTimer = setTimeout(() => {
           persistClearLogoTimer = null;
-          try {
-            const entries = Array.from(clientClearLogoCache.entries()).slice(-300);
-            const obj = {};
-            for (const [k, v] of entries) {
-              obj[k] = v;
-            }
-            localStorage.setItem("tma_clearlogo_map_v1", JSON.stringify(obj));
-          } catch (_e) {}
+          const writeClearLogoMap = () => {
+            try {
+              const entries = Array.from(clientClearLogoCache.entries()).slice(-300);
+              const obj = {};
+              for (const [k, v] of entries) {
+                obj[k] = v;
+              }
+              localStorage.setItem("tma_clearlogo_map_v1", JSON.stringify(obj));
+            } catch (_e) {}
+          };
+          if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            window.requestIdleCallback(writeClearLogoMap, { timeout: 1500 });
+          } else {
+            writeClearLogoMap();
+          }
         }, 450);
       }
 
@@ -3248,8 +3269,10 @@
         const heroTitleSafe = esc(heroTitleRaw);
         const heroPosterSafe = esc(hero.poster_path || hero.external_poster_url || hero.poster || "");
         const isTvDeviceHeroInit = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
+        const isDesktopLandscapeHeroInit = isTvDeviceHeroInit || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
         const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
-        const posterUrl = isTvDeviceHeroInit ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
+        const hasRealBackdropInit = Boolean(String(hero.backdrop_path || "").trim());
+        const posterUrl = (isDesktopLandscapeHeroInit && hasRealBackdropInit && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
         const heroCardKey = heroType + "_" + hero.id;
         const isHeroSaved = typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey);
         const cachedAmbi = (!isTvDeviceHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
@@ -3386,19 +3409,21 @@
             const heroTitleRaw = String(hero.title || hero.name || "");
             const heroTitleSafe = esc(heroTitleRaw);
             const heroPosterSafe = esc(hero.poster_path || hero.external_poster_url || hero.poster || "");
+            const isTvDeviceHero = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
+            const isDesktopLandscapeHero = isTvDeviceHero || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
             const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
-            const posterUrl = resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl;
             const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
+            const posterUrl = (isDesktopLandscapeHero && hasRealBackdrop && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
             const heroCardKey = heroType + "_" + hero.id;
             const isHeroSaved = typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey);
 
             // 1. Dynamisches Ambilight (Farb-Extraktion + Backdrop/Poster-Halo hinter der Top-Leiste + Helligkeits-Check) + 0,5s Crossfade
-            const isTvDeviceHero = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
             if (!isTvDeviceHero) {
               const ambiEl = document.getElementById("heroAmbilightEl");
               if (ambiEl) {
                 ambiEl.style.setProperty("--hero-bg-landscape", backdropUrl ? ("url(" + backdropUrl + ")") : "none");
-                ambiEl.style.setProperty("--hero-bg-portrait", posterUrl ? ("url(" + posterUrl + ")") : "none");
+                if (posterUrl) ambiEl.style.setProperty("--hero-bg-portrait", "url(" + posterUrl + ")");
+                else ambiEl.style.removeProperty("--hero-bg-portrait");
               }
               if (backdropUrl) {
                 applyDynamicHeroAmbilightClient(backdropUrl);
@@ -3409,10 +3434,14 @@
             nextLayer.classList.remove("active-layer");
             nextLayer.classList.toggle("is-poster-fallback", !hasRealBackdrop);
             nextLayer.style.setProperty("--hero-bg-landscape", backdropUrl ? ("url(" + backdropUrl + ")") : "none");
-            nextLayer.style.setProperty("--hero-bg-portrait", posterUrl ? ("url(" + posterUrl + ")") : "none");
-            void nextLayer.offsetWidth;
-            nextLayer.classList.add("active-layer");
-            activeLayer.classList.remove("active-layer");
+            if (posterUrl) nextLayer.style.setProperty("--hero-bg-portrait", "url(" + posterUrl + ")");
+            else nextLayer.style.removeProperty("--hero-bg-portrait");
+            const swapSeq = (window._heroLayerSwapSeq = (window._heroLayerSwapSeq || 0) + 1);
+            requestAnimationFrame(() => {
+              if (window._heroLayerSwapSeq !== swapSeq) return;
+              nextLayer.classList.add("active-layer");
+              activeLayer.classList.remove("active-layer");
+            });
 
             // 2. Content, Kicker, Genres, HD-Badge & Merkliste-Button sanft aktualisieren
             const contentEl = document.getElementById("heroContentEl");
@@ -4188,23 +4217,33 @@
         const q = String(rawVal || "").trim();
         state.searchFocused = true;
         if (liveSearchDebounceTimer) clearTimeout(liveSearchDebounceTimer);
-        if (!q) {
-          lastAutocompleteResponseCache = null;
-          lastAutocompleteQueryCache = "";
+        if (!q || q.length < 2) {
+          if (!q) {
+            lastAutocompleteResponseCache = null;
+            lastAutocompleteQueryCache = "";
+          }
           closeAutocomplete();
           return;
         }
+        const curScope = state.searchScope || "all";
+        const cacheSig = q.toLowerCase() + "::" + curScope + "::" + String(state.sort || "");
+        if (lastAutocompleteResponseCache && lastAutocompleteQueryCache === cacheSig) {
+          renderAutocompleteSuggestions(q, lastAutocompleteResponseCache);
+          return;
+        }
         const mySeq = ++liveSearchReqSeq;
+        const isTvSearchLive = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
+        const debounceMs = isTvSearchLive ? 420 : 360;
         liveSearchDebounceTimer = setTimeout(async () => {
           try {
             const res = await apiFetchJson(
               API_BASE + "/search?q=" + encodeURIComponent(q) +
-              "&scope=" + encodeURIComponent(state.searchScope || "all") +
+              "&scope=" + encodeURIComponent(curScope) +
               "&sort=" + encodeURIComponent(state.sort)
             );
             if (mySeq !== liveSearchReqSeq || !res || !res.ok) return;
             lastAutocompleteResponseCache = res;
-            lastAutocompleteQueryCache = q;
+            lastAutocompleteQueryCache = cacheSig;
             state.searchMatchedCollections = res.collections || [];
             state.searchMatchedUniverses = res.universes || [];
             state.searchMatchedPersons = res.persons || [];
@@ -4223,7 +4262,7 @@
             state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
             renderDiscover("🔍 Live-Suche: " + q);
           } catch (e) {}
-        }, 280);
+        }, debounceMs);
       }
 
       function selectFullSearchFromAutocompleteClient(qStr) {

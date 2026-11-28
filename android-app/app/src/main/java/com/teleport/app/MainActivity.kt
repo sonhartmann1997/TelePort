@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -62,6 +65,8 @@ class MainActivity : Activity() {
 
     private var lanQrSetupServer: LanQrSetupServer? = null
     private var lastBackPressAt: Long = 0L
+    private var lastNativeBackTriggerAt: Long = 0L
+    private var backInvokedCallback: OnBackInvokedCallback? = null
     private var mainFrameHadError: Boolean = false
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -124,6 +129,15 @@ class MainActivity : Activity() {
             }
             setupOverlay.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
             insets
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val callback = OnBackInvokedCallback { handleNativeBackPress() }
+            backInvokedCallback = callback
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback
+            )
         }
 
         val savedUrl = ServerConfigStore.getActiveUrl(this)
@@ -722,13 +736,31 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        val isBackHardwareKey =
+            code == KeyEvent.KEYCODE_BACK ||
+            code == KeyEvent.KEYCODE_ESCAPE ||
+            code == KeyEvent.KEYCODE_BUTTON_B
+
+        if (isBackHardwareKey && setupOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) {
+                    handleNativeBackPress()
+                }
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_UP) {
+                return true
+            }
+        }
+
         if (event.action == KeyEvent.ACTION_DOWN) {
-            if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (code == KeyEvent.KEYCODE_MENU) {
                 openNativeOptionsDialog()
                 return true
             }
             if (setupOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE) {
-                when (event.keyCode) {
+                when (code) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         dispatchJsMediaKey("MediaPlayPause")
                         return true
@@ -755,8 +787,11 @@ class MainActivity : Activity() {
         )
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    private fun handleNativeBackPress() {
+        val triggerNow = System.currentTimeMillis()
+        if (triggerNow - lastNativeBackTriggerAt < 120L) return
+        lastNativeBackTriggerAt = triggerNow
+
         if (customVideoView != null) {
             exitCustomVideoFullscreen()
             return
@@ -765,9 +800,10 @@ class MainActivity : Activity() {
             if (configuredServerOrigin != null) {
                 stopLanQrSetupServer()
                 setupOverlay.visibility = View.GONE
+                webView.requestFocus()
                 return
             }
-            super.onBackPressed()
+            finish()
             return
         }
         if (errorOverlay.visibility == View.VISIBLE) {
@@ -780,9 +816,10 @@ class MainActivity : Activity() {
             }
             return
         }
-        // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar) schließen
+        // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar, Scroll-Position) schließen
         webView.evaluateJavascript("(typeof window.handleTelePortNativeBack==='function'?window.handleTelePortNativeBack():false)") { result ->
-            if (result == "true") return@evaluateJavascript
+            val handled = result?.trim()?.trim('"') == "true"
+            if (handled) return@evaluateJavascript
             if (webView.canGoBack()) {
                 webView.goBack()
                 return@evaluateJavascript
@@ -795,6 +832,11 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Zum Beenden erneut Zurück drücken", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        handleNativeBackPress()
     }
 
     override fun onPause() {
@@ -819,6 +861,14 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback?.let { cb ->
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_e: Exception) {}
+            }
+            backInvokedCallback = null
+        }
         stopLanQrSetupServer()
         exitCustomVideoFullscreen()
         webView.destroy()

@@ -905,16 +905,16 @@
           loading: !hasFreshStoryHit
         };
         renderEpisodeStoryModalDomClient();
-        loadSeason(seriesId, season, false, true);
+        loadSeason(seriesId, season, false, false);
         if (hasFreshStoryHit) {
           return;
         }
         try {
-          const r = await apiFetchJson(API_BASE + "/episode-story", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chatId, seriesId, season, episode })
-          });
+          const r = await apiFetchJson(
+            API_BASE + "/episode-story?seriesId=" + encodeURIComponent(seriesId) +
+            "&season=" + encodeURIComponent(season) +
+            "&episode=" + encodeURIComponent(episode)
+          );
           if (r && r.ok) {
             if (clientEpisodeStoryCache.size >= 60) {
               const oldestKey = clientEpisodeStoryCache.keys().next().value;
@@ -995,7 +995,8 @@
         } else if (r && r.saved === false) {
           savedKeysSet.delete(epKey);
         }
-        loadSeason(seriesId, season, false, true);
+        const needsSeasonForceRefresh = !(typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient());
+        loadSeason(seriesId, season, false, needsSeasonForceRefresh);
       }
 
       async function toggleWishlistItem(type, id) {
@@ -1537,18 +1538,27 @@
           return;
         }
         const curCid = String(chatId || "");
-        if (
-          !forceRefresh &&
+        const hasWarmWishlistForUser =
           wishlistCacheLoadedAt > 0 &&
           wishlistCacheChatId === curCid &&
-          (Date.now() - wishlistCacheLoadedAt) < 120000
-        ) {
+          Array.isArray(state.cachedWishlistItems);
+        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
+        if (!forceRefresh && isFreshWishlistCache) {
           renderWishlistViewDomOnly();
           return;
         }
-        setBusyState(true, "💾 Lade Merkliste & Custom Playlisten...");
+        const canInstantSwr = !forceRefresh && hasWarmWishlistForUser;
+        const prevSig = canInstantSwr
+          ? JSON.stringify([state.cachedWishlistItems.length, (state.cachedWishlistFolders || []).length, state.cachedWishlistItems.map(it => it && (it.uid || it.tmdbId || "") + ":" + (it.folderId || ""))])
+          : "";
+        if (canInstantSwr) {
+          renderWishlistViewDomOnly();
+        } else {
+          setBusyState(true, "💾 Lade Merkliste & Custom Playlisten...");
+        }
         try {
           const r = await apiFetchJson(API_BASE + "/wishlist");
+          if (!r || !r.ok) return;
           const allItems = r.items || [];
           const folders = r.folders || [];
           state.cachedWishlistItems = allItems;
@@ -1568,9 +1578,18 @@
             savedKeysHydratedChatId = String(chatId);
           }
 
-          renderWishlistViewDomOnly();
+          if (!canInstantSwr) {
+            renderWishlistViewDomOnly();
+          } else if (state.currentView === "wishlist") {
+            const nextSig = JSON.stringify([allItems.length, folders.length, allItems.map(it => it && (it.uid || it.tmdbId || "") + ":" + (it.folderId || ""))]);
+            if (nextSig !== prevSig) {
+              renderWishlistViewDomOnly();
+            }
+          }
+        } catch (_swrErr) {
+          if (!canInstantSwr) throw _swrErr;
         } finally {
-          setBusyState(false);
+          if (!canInstantSwr) setBusyState(false);
         }
       }
 

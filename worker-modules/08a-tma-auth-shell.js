@@ -1783,9 +1783,9 @@
       }
       /* Geräte-spezifische automatische Anpassung (User-Agent) */
       body[data-device="tv"] .carousel {
-        grid-template-columns: repeat(auto-fill, minmax(calc(158px * var(--scale-cover)), 1fr));
-        column-gap: calc(14px * var(--scale-cover));
-        row-gap: calc(20px * var(--scale-cover));
+        grid-template-columns: repeat(auto-fill, minmax(calc(132px * var(--scale-cover)), 1fr));
+        column-gap: calc(12px * var(--scale-cover));
+        row-gap: calc(16px * var(--scale-cover));
       }
       body[data-device="mobile"] header {
         padding: calc(6px * var(--scale-menu) + var(--tg-safe-top, 0px)) calc(8px * var(--scale-menu) + var(--tg-safe-right, 0px)) calc(6px * var(--scale-menu)) calc(8px * var(--scale-menu) + var(--tg-safe-left, 0px));

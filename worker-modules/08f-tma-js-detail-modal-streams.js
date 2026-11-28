@@ -16,14 +16,15 @@
         if (!m) return;
         const tr = d.trailers || null;
         const isTvModeNow = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
+        const isCompactDetailNow = isTvModeNow || ((typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) <= 640);
         const posterOrig = resolvePosterUrlClient(d.poster_path, "original", d.external_poster_url || "");
-        const posterW780 = resolvePosterUrlClient(d.poster_path, isTvModeNow ? "w500" : "w780", d.external_poster_url || "");
+        const posterW780 = resolvePosterUrlClient(d.poster_path, isCompactDetailNow ? "w500" : "w780", d.external_poster_url || "");
         const posterThumb = resolvePosterUrlClient(d.poster_path, "w342", d.external_poster_url || "");
         if (posterThumb && !isSeedOnly) {
           syncCardPosterInDom(type, d.id || id, posterThumb);
         }
         const backdropOrig = resolvePosterUrlClient(d.backdrop_path, "original", "");
-        const backdropW1280 = resolvePosterUrlClient(d.backdrop_path, isTvModeNow ? "w780" : "w1280", posterW780 || posterOrig);
+        const backdropW1280 = resolvePosterUrlClient(d.backdrop_path, isCompactDetailNow ? "w780" : "w1280", posterW780 || posterOrig);
         const portraitBg = posterW780 || backdropW1280 || posterOrig;
         const ytSearchQuery = encodeURIComponent((d.title || "") + " " + (d.year && d.year !== "K.A." ? d.year : "") + " Trailer Deutsch");
         const ytSearchUrl = "https://www.youtube.com/results?search_query=" + ytSearchQuery;
@@ -225,7 +226,7 @@
                   const cName = String(c.name || "").trim();
                   const cRole = String(c.character || "Darsteller").trim();
                   const fbAvatar = buildActorAvatarFallbackSvgClient(cName);
-                  const photoUrl = c.profile_path ? resolvePosterUrlClient(c.profile_path, isTvModeNow ? "w185" : "w342", "") : fbAvatar;
+                  const photoUrl = c.profile_path ? resolvePosterUrlClient(c.profile_path, "w185", "") : fbAvatar;
                   const spotlightCall = 'openPersonSpotlightOverlayClient(' + (c.id ? Number(c.id) : 'null') + ',\\'' + escJs(cName) + '\\',\\'' + escJs(cRole) + '\\',\\'' + escJs(photoUrl) + '\\')';
                   return '<div class="detail-cast-card" tabindex="0" onclick="' + spotlightCall + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();' + spotlightCall + ';}" title="Spotlight & Filme mit ' + esc(cName) + ' anzeigen">' +
                     '<div class="detail-cast-photo-wrap">' +
@@ -243,9 +244,10 @@
           '</section>'
         ) : "";
 
+        const skipDetailPortraitBg = isTvModeNow || (Boolean(d.backdrop_path) && (typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) >= 1024);
         const bgVarsStyle =
           "--hero-bg-landscape:url('" + esc(backdropW1280 || portraitBg) + "');" +
-          (isTvModeNow ? "--hero-bg-portrait:none;" : ("--hero-bg-portrait:url('" + esc(portraitBg || backdropW1280) + "');"));
+          (skipDetailPortraitBg ? "" : ("--hero-bg-portrait:url('" + esc(portraitBg || backdropW1280) + "');"));
 
         const collectionSectionHtml = (type === "m" && d.collection && d.collection.id) ? (
           '<section id="detailCollectionSectionWrap" class="detail-section-block" style="display:none">' +

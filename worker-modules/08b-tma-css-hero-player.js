@@ -233,8 +233,8 @@
         -webkit-backface-visibility: hidden;
         will-change: transform;
       }
-      /* Hochkant-Ansicht (Portrait): Normale 2:3 Filmcover (w780) unbeschnitten ohne Zoom und ohne Vervielfachung */
-      @media (orientation: portrait), (max-width: 640px) {
+      /* Hochkant-Ansicht (Portrait): Normale 2:3 Filmcover unbeschnitten; im Querformat (auch am Handy!) immer Backdrop */
+      @media (orientation: portrait) {
         .hero-backdrop-layer,
         .hero-backdrop-layer.is-poster-fallback,
         .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer {
@@ -858,7 +858,7 @@
       }
       .worlds-portal-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(150px * var(--scale-menu))), 1fr));
         gap: 7px;
         max-height: 235px;
         overflow-y: auto;
@@ -1024,6 +1024,25 @@
         .hero-desc:not(.is-expanded) .expandable-desc-scroll { -webkit-line-clamp: 2; }
         .hero-desc.is-expanded .expandable-desc-scroll { max-height: 112px; }
         .hero-btn-play, .hero-btn-info, .hero-btn-wishlist { padding: 8px 13px !important; font-size: 12px !important; }
+      }
+      @media (max-height: 500px) {
+        .hero,
+        .detail-hero-stage {
+          padding: 8px 16px 8px !important;
+        }
+        .hero-inner {
+          min-height: 0 !important;
+          gap: 6px !important;
+        }
+        .hero-title-text {
+          font-size: clamp(20px, 4.5vw, 28px) !important;
+        }
+        .hero-desc {
+          margin-bottom: 4px !important;
+        }
+        .hero-desc:not(.is-expanded) .expandable-desc-scroll {
+          -webkit-line-clamp: 1 !important;
+        }
       }
       @media (max-width: 480px) {
         header #headerBrandLogo {
@@ -1973,6 +1992,9 @@
         to { opacity: 1; }
       }
       .card { animation: cardFadeIn 0.18s ease-out; }
+      @media (prefers-reduced-motion: reduce) {
+        .card, .skeleton-poster, .skeleton-line { animation: none !important; }
+      }
 
       /* Sanfte Skeleton-Platzhalterkarten im exakt gleichen 2-teiligen Poster + Text-Layout */
       @keyframes skeletonShimmer {
@@ -2511,7 +2533,7 @@
         -webkit-backface-visibility: hidden;
         will-change: transform;
       }
-      @media (max-width: 640px), (orientation: portrait) {
+      @media (orientation: portrait) {
         .detail-backdrop-layer {
           background-image:
             radial-gradient(circle at 50% 42%, rgba(2, 6, 18, 0) 22%, rgba(4, 7, 15, 0.76) 58%, rgba(4, 7, 15, 0.98) 88%),
@@ -4049,7 +4071,13 @@
         border: 1px solid rgba(255, 255, 255, 0.14);
         box-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
         cursor: pointer;
+        content-visibility: auto;
+        contain-intrinsic-size: auto 165px;
         transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      }
+      .detail-cast-card.spatial-focus,
+      .detail-cast-card:hover {
+        content-visibility: visible;
       }
       .detail-cast-card.spatial-focus {
         transform: translateY(-2px);
@@ -4144,7 +4172,13 @@
         border: 1px solid rgba(255, 255, 255, 0.14);
         box-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
         cursor: pointer;
+        content-visibility: auto;
+        contain-intrinsic-size: auto 190px;
         transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      }
+      .detail-sim-card.spatial-focus,
+      .detail-sim-card:hover {
+        content-visibility: visible;
       }
       .detail-sim-card.is-current-part {
         border-color: #38bdf8;
@@ -5536,6 +5570,10 @@
       }
       body[data-device="tv"] .card {
         animation: none !important;
+      }
+      body[data-device="tv"] .grid .card,
+      body[data-device="tv"] .carousel .card {
+        contain-intrinsic-size: auto 220px;
       }
       body[data-device="tv"] .card-poster-wrap {
         box-shadow: none !important;

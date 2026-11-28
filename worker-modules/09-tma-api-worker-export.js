@@ -22,6 +22,10 @@
   const botCodeCreateRateMap = new Map();
   const translateIpRateMap = new Map();
   const episodeStoryIpRateMap = new Map();
+  const translateMemCache = new Map();
+  const MAX_TRANSLATE_MEM_ENTRIES = 200;
+  let cachedFeaturedCollectionsJson = null;
+  let cachedCinematicUniversesJson = null;
 
   function checkInMemoryIpRateLimit(rateMap, request, maxCount = 20, windowMs = 60000) {
     const now = Date.now();
@@ -78,6 +82,90 @@
       releasePageUrl,
       shortDownloadUrl: cleanOrigin ? `${cleanOrigin}/download/teleport.apk` : "/download/teleport.apk"
     };
+  }
+
+  let cachedRemoteApkVersionMeta = null;
+  function compareApkSemver(a, b) {
+    const pa = String(a || "0").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || "0").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da !== db) return da > db ? 1 : -1;
+    }
+    return 0;
+  }
+
+  async function resolveLatestApkDistributionConfig(env, origin = "") {
+    const baseCfg = resolveApkDistributionConfig(env, origin);
+    if (!baseCfg.repo) return baseCfg;
+    const now = Date.now();
+    let remoteMeta = null;
+    if (cachedRemoteApkVersionMeta && cachedRemoteApkVersionMeta.repo === baseCfg.repo && (now - cachedRemoteApkVersionMeta.fetchedAt) < 900000) {
+      remoteMeta = cachedRemoteApkVersionMeta;
+    } else {
+      const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+      const cleanOrigin = String(origin || "https://teleport.local").replace(/\/+$/, "");
+      const cacheKeyReq = edgeCache
+        ? new Request(`${cleanOrigin}/__edge_cache/api/apk/remote-version/v1?repo=${encodeURIComponent(baseCfg.repo)}`, { method: "GET" })
+        : null;
+      if (edgeCache && cacheKeyReq) {
+        try {
+          const hit = await edgeCache.match(cacheKeyReq);
+          if (hit && hit.ok) {
+            const parsedHit = await hit.json().catch(() => null);
+            if (parsedHit && typeof parsedHit.version === "string" && /^\d+(?:\.\d+){1,3}$/.test(parsedHit.version)) {
+              remoteMeta = {
+                repo: baseCfg.repo,
+                version: parsedHit.version,
+                versionCode: Number(parsedHit.versionCode || 0) || null,
+                fetchedAt: now
+              };
+              cachedRemoteApkVersionMeta = remoteMeta;
+            }
+          }
+        } catch (_e) {}
+      }
+      if (!remoteMeta) {
+        try {
+          const metaUrl = `https://github.com/${baseCfg.repo}/releases/download/latest-apk/apk-version.json`;
+          const res = await fetchWithTimeout(metaUrl, {
+            headers: { "Accept": "application/json", "User-Agent": "TelePort-Worker" },
+            redirect: "follow"
+          }, 3500);
+          if (res && res.ok) {
+            const parsed = await res.json().catch(() => null);
+            const cleanVer = String(parsed?.version || "").trim().replace(/^v/i, "");
+            if (/^\d+(?:\.\d+){1,3}$/.test(cleanVer)) {
+              remoteMeta = {
+                repo: baseCfg.repo,
+                version: cleanVer,
+                versionCode: Number(parsed?.versionCode || 0) || null,
+                fetchedAt: now
+              };
+              cachedRemoteApkVersionMeta = remoteMeta;
+              if (edgeCache && cacheKeyReq && typeof scheduleBackgroundWork === "function") {
+                const cacheRes = new Response(JSON.stringify({ version: remoteMeta.version, versionCode: remoteMeta.versionCode }), {
+                  status: 200,
+                  headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=3600" }
+                });
+                scheduleBackgroundWork(() => edgeCache.put(cacheKeyReq, cacheRes));
+              }
+            }
+          } else {
+            cachedRemoteApkVersionMeta = { repo: baseCfg.repo, version: "", versionCode: null, fetchedAt: now };
+          }
+        } catch (_e) {}
+      }
+    }
+    if (remoteMeta && remoteMeta.version && compareApkSemver(remoteMeta.version, baseCfg.version) > 0) {
+      return {
+        ...baseCfg,
+        version: remoteMeta.version,
+        versionCode: remoteMeta.versionCode
+      };
+    }
+    return baseCfg;
   }
 
   function escapeApkHtmlText(val) {
@@ -422,10 +510,11 @@
     }
 
     if (path === "/api/apk/version" && request.method === "GET") {
-      const apkCfg = resolveApkDistributionConfig(env, url.origin);
+      const apkCfg = await resolveLatestApkDistributionConfig(env, url.origin);
       return new Response(JSON.stringify({
         ok: true,
         version: apkCfg.version,
+        versionCode: apkCfg.versionCode || null,
         configured: apkCfg.configured,
         downloadPath: "/download/teleport.apk",
         releasePageUrl: apkCfg.releasePageUrl || null
@@ -434,7 +523,7 @@
         headers: {
           ...corsHeaders,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400"
+          "Cache-Control": "public, max-age=1800, stale-while-revalidate=86400"
         }
       });
     }
@@ -455,7 +544,7 @@
     }
 
     if (path === "/apk" && request.method === "GET") {
-      const apkCfg = resolveApkDistributionConfig(env, url.origin);
+      const apkCfg = await resolveLatestApkDistributionConfig(env, url.origin);
       return new Response(renderApkDownloadPageHtml(apkCfg, url.origin), {
         status: 200,
         headers: {
@@ -466,7 +555,7 @@
     }
 
     if (path === "/sw.js" || path === "/service-worker.js") {
-      const swCode = `const CACHE_NAME="teleport-v4";const IMG_CACHE="teleport-img-v2";const MAX_IMG=150;const MAX_ASSETS=24;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];self.addEventListener("install",e=>{e.waitUntil(caches.open(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==IMG_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});async function putCapped(name,req,res,limit){try{const c=await caches.open(name);await c.put(req,res);const ks=await c.keys();if(ks.length>limit){await Promise.all(ks.slice(0,ks.length-limit).map(k=>c.delete(k)))}}catch(_e){}}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin&&u.pathname.startsWith("/assets/tma-")){e.respondWith(caches.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(CACHE_NAME,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())}));return}if(u.origin===self.location.origin&&(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json")){const hasSensitiveQuery=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const cacheKey=new Request(u.origin+u.pathname);e.respondWith(fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSensitiveQuery){const cl=nr.clone();e.waitUntil(caches.open(CACHE_NAME).then(c=>c.put(cacheKey,cl)).catch(()=>{}))}return nr}).catch(()=>caches.match(cacheKey).then(m=>m||caches.match("/app")).then(m=>m||Response.error())));return}if(u.hostname==="image.tmdb.org"){e.respondWith(caches.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>caches.match("/favicon.svg").then(m=>m||Response.error()))}));return}});`;
+      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_ASSETS=32;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith(fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens){const cl=nr.clone();e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.put(ck,cl)).catch(()=>{}))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(c=>c.match(ck).then(m=>m||c.match("/app"))).then(m=>m||Response.error())));return}if(u.pathname.startsWith("/assets/tma-")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})));return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>cached||Response.error());return cached||fp})));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>Response.error())})));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());return cached||fp})));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()))})));return}});`;
       return new Response(swCode, {
         status: 200,
         headers: {
@@ -619,10 +708,16 @@
     if (path === "/api/tma/collections" && request.method === "GET" && !url.searchParams.get("id")) {
       const colSearchQ = (url.searchParams.get("q") || "").trim();
       if (!colSearchQ) {
-        return new Response(JSON.stringify({
-          ok: true,
-          collections: FEATURED_COLLECTIONS
-        }), { status: 200, headers: { ...corsHeaders, "Cache-Control": "public, max-age=3600" } });
+        if (!cachedFeaturedCollectionsJson) {
+          cachedFeaturedCollectionsJson = JSON.stringify({
+            ok: true,
+            collections: FEATURED_COLLECTIONS
+          });
+        }
+        return new Response(cachedFeaturedCollectionsJson, {
+          status: 200,
+          headers: { ...corsHeaders, "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400" }
+        });
       }
       const forceRefreshColQ = url.searchParams.get("refresh") === "1";
       const edgeCacheColQ = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
@@ -633,11 +728,10 @@
         try {
           const cachedQRes = await edgeCacheColQ.match(qCacheKey);
           if (cachedQRes && cachedQRes.ok) {
-            const cachedQBody = await cachedQRes.text();
             if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-            return new Response(cachedQBody, {
+            return new Response(cachedQRes.body, {
               status: 200,
-              headers: { ...corsHeaders, "Cache-Control": "public, max-age=900", "X-Edge-Cache": "HIT" }
+              headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=900", "X-Edge-Cache": "HIT" }
             });
           }
         } catch (_e) {}
@@ -659,10 +753,16 @@
     }
 
     if (path === "/api/tma/universes" && request.method === "GET" && !url.searchParams.get("id")) {
-      return new Response(JSON.stringify({
-        ok: true,
-        universes: CINEMATIC_UNIVERSES
-      }), { status: 200, headers: { ...corsHeaders, "Cache-Control": "public, max-age=3600" } });
+      if (!cachedCinematicUniversesJson) {
+        cachedCinematicUniversesJson = JSON.stringify({
+          ok: true,
+          universes: CINEMATIC_UNIVERSES
+        });
+      }
+      return new Response(cachedCinematicUniversesJson, {
+        status: 200,
+        headers: { ...corsHeaders, "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400" }
+      });
     }
 
     if (path === "/api/tma/translate" && (request.method === "POST" || request.method === "GET")) {
@@ -685,29 +785,21 @@
       const clippedText = textToTranslate.slice(0, 1800);
       const trHash = computeLightweightEtag(`${targetLang}|${clippedText}`).replace(/[^a-zA-Z0-9_-]/g, "");
       const cacheKey = `tr_${targetLang}_${trHash}`;
-      if (typeof memoryFallback !== "undefined" && memoryFallback && memoryFallback.has(cacheKey)) {
-        return new Response(JSON.stringify({ ok: true, translatedText: memoryFallback.get(cacheKey), cached: true }), { status: 200, headers: corsHeaders });
+      if (translateMemCache.has(cacheKey)) {
+        return new Response(JSON.stringify({ ok: true, translatedText: translateMemCache.get(cacheKey), cached: true }), { status: 200, headers: corsHeaders });
       }
       const edgeCacheTr = (typeof caches !== "undefined" && caches?.default) ? caches.default : null;
       const trCacheReq = edgeCacheTr
         ? new Request(`${url.origin}/__edge_cache/api/tma/translate/v1?tl=${encodeURIComponent(targetLang)}&h=${encodeURIComponent(trHash)}`, { method: "GET" })
         : null;
       const putTrMemCapped = (k, val) => {
-        if (typeof memoryFallback === "undefined" || !memoryFallback) return;
-        if (!memoryFallback.has(k)) {
-          let trCount = 0;
-          const oldestTrKeys = [];
-          for (const mk of memoryFallback.keys()) {
-            if (String(mk).startsWith("tr_")) {
-              trCount++;
-              if (oldestTrKeys.length < 40) oldestTrKeys.push(mk);
-            }
-          }
-          if (trCount >= 200) {
-            for (const dk of oldestTrKeys) memoryFallback.delete(dk);
-          }
+        if (translateMemCache.has(k)) {
+          translateMemCache.delete(k);
+        } else if (translateMemCache.size >= MAX_TRANSLATE_MEM_ENTRIES) {
+          const oldestKey = translateMemCache.keys().next().value;
+          if (oldestKey !== undefined) translateMemCache.delete(oldestKey);
         }
-        memoryFallback.set(k, val);
+        translateMemCache.set(k, val);
       };
       if (edgeCacheTr && trCacheReq) {
         try {
@@ -784,22 +876,22 @@
       return new Response(JSON.stringify({ ok: false, error: "Übersetzungsdienst vorübergehend nicht erreichbar." }), { status: 502, headers: corsHeaders });
     }
 
-    if (path === "/api/tma/episode-story" && request.method === "POST") {
+    if (path === "/api/tma/episode-story" && (request.method === "POST" || request.method === "GET")) {
       try {
-        const epRate = checkInMemoryIpRateLimit(episodeStoryIpRateMap, request, 15, 60000);
-        if (epRate.blocked) {
-          return new Response(JSON.stringify({ ok: false, error: `Zu viele Anfragen. Bitte warte ${epRate.waitSec} Sekunden.` }), {
-            status: 429,
-            headers: { ...corsHeaders, "Retry-After": String(epRate.waitSec) }
-          });
-        }
-        const body = await request.json().catch(() => ({}));
-        const seriesIdNum = parseInt(String(body.seriesId || "0"), 10);
-        const seasonNum = parseInt(String(body.season ?? "1"), 10);
-        const episodeNum = parseInt(String(body.episode || "0"), 10);
+        const isGetEpStory = request.method === "GET";
+        const body = isGetEpStory ? {} : await request.json().catch(() => ({}));
+        const rawSeriesId = isGetEpStory ? (url.searchParams.get("seriesId") || "0") : String(body.seriesId || "0");
+        const rawSeason = isGetEpStory ? (url.searchParams.get("season") ?? "1") : String(body.season ?? "1");
+        const rawEpisode = isGetEpStory ? (url.searchParams.get("episode") || "0") : String(body.episode || "0");
+        const seriesIdNum = parseInt(rawSeriesId, 10);
+        const seasonNum = parseInt(rawSeason, 10);
+        const episodeNum = parseInt(rawEpisode, 10);
         if (!Number.isFinite(seriesIdNum) || seriesIdNum <= 0 || !Number.isFinite(seasonNum) || seasonNum < 0 || !Number.isFinite(episodeNum) || episodeNum <= 0) {
           return new Response(JSON.stringify({ ok: false, error: "Ungültige Serien-, Staffel- oder Episodennummer." }), { status: 400, headers: corsHeaders });
         }
+        const epResponseHeaders = isGetEpStory
+          ? { ...corsHeaders, "Cache-Control": "public, max-age=21600, stale-while-revalidate=86400" }
+          : corsHeaders;
         const edgeCacheEp = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
         const epStoryEdgeKey = edgeCacheEp
           ? new Request(`${url.origin}/__edge_cache/api/tma/episode-story/v1?seriesId=${seriesIdNum}&season=${seasonNum}&episode=${episodeNum}`, { method: "GET" })
@@ -809,9 +901,16 @@
             const cachedEpRes = await edgeCacheEp.match(epStoryEdgeKey);
             if (cachedEpRes && cachedEpRes.ok) {
               if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-              return new Response(cachedEpRes.body, { status: 200, headers: corsHeaders });
+              return new Response(cachedEpRes.body, { status: 200, headers: epResponseHeaders });
             }
           } catch (_e) {}
+        }
+        const epRate = checkInMemoryIpRateLimit(episodeStoryIpRateMap, request, 15, 60000);
+        if (epRate.blocked) {
+          return new Response(JSON.stringify({ ok: false, error: `Zu viele Anfragen. Bitte warte ${epRate.waitSec} Sekunden.` }), {
+            status: 429,
+            headers: { ...corsHeaders, "Retry-After": String(epRate.waitSec) }
+          });
         }
         const [sDetails, seasonData] = await Promise.all([
           fetchSeriesDetails(env, seriesIdNum),
@@ -847,7 +946,7 @@
           });
           scheduleBackgroundWork(() => edgeCacheEp.put(epStoryEdgeKey, epCacheEntry));
         }
-        return new Response(epPayloadStr, { status: 200, headers: corsHeaders });
+        return new Response(epPayloadStr, { status: 200, headers: epResponseHeaders });
       } catch (_epErr) {
         return new Response(JSON.stringify({ ok: false, error: "Episoden-Story konnte nicht geladen werden." }), { status: 500, headers: corsHeaders });
       }
@@ -972,13 +1071,26 @@
         }));
         return deleted;
       };
+      const routeUsesClientSettings =
+        path === "/api/tma/discover" ||
+        path === "/api/tma/search" ||
+        path === "/api/tma/collections" ||
+        path === "/api/tma/universes" ||
+        path === "/api/tma/similar" ||
+        path === "/api/tma/stream" ||
+        path === "/api/tma/stream-batch" ||
+        path === "/api/tma/wishlist" ||
+        path === "/api/tma/activity-log" ||
+        path === "/api/tma/settings";
       let clientHeaderSettings = null;
-      try {
-        const rawHdr = request.headers.get("X-Tma-Settings");
-        if (rawHdr && rawHdr.length <= 4096) {
-          clientHeaderSettings = pickAllowedClientSettings(JSON.parse(decodeURIComponent(rawHdr)));
-        }
-      } catch (e) {}
+      if (routeUsesClientSettings) {
+        try {
+          const rawHdr = request.headers.get("X-Tma-Settings");
+          if (rawHdr && rawHdr.length <= 4096) {
+            clientHeaderSettings = pickAllowedClientSettings(JSON.parse(decodeURIComponent(rawHdr)));
+          }
+        } catch (e) {}
+      }
       const isLocalSandboxRuntime = typeof window !== "undefined" && typeof document !== "undefined";
       const guestMemSettings = isLocalSandboxRuntime ? (memoryFallback.get("settings_guest") || {}) : {};
       const hasClientHeaderSettings = Boolean(clientHeaderSettings && typeof clientHeaderSettings === "object");
@@ -995,7 +1107,6 @@
         (isReadOnlyFilterEndpoint && !hasClientHeaderSettings) ||
         path === "/api/tma/stream" ||
         path === "/api/tma/stream-batch" ||
-        (path === "/api/tma/wishlist" && request.method === "POST") ||
         (path === "/api/tma/activity-log" && request.method === "POST") ||
         (path === "/api/tma/settings" && request.method === "GET");
       const defaultBaseSettings = (typeof DEFAULT_USER_SETTINGS_TEMPLATE === "object" && DEFAULT_USER_SETTINGS_TEMPLATE)
@@ -5026,12 +5137,20 @@
 
         // Cloudflare Edge Cache für ALLE Nutzer (auch eingeloggte Telegram-Nutzer!) über Filter-Hash + VIP-Bit.
         // Im Edge Cache liegt ausschließlich das nutzerunabhängige Katalog-Objekt (keine savedKeys/chatId/persönliche Settings).
+        const skipSavedDiscover = page > 1 || url.searchParams.get("skipSaved") === "1";
+        const skipSettingsDiscover = page > 1 || (url.searchParams.get("skipSettings") === "1" && hasClientHeaderSettings);
+        const skipMetaDiscover = page > 1 || url.searchParams.get("skipMeta") === "1";
+        const isPublicGuestResponse = !auth.isAuthenticated && !clientHeaderSettings && mode !== "random";
+        const canDirectPassThroughEdge =
+          page > 1 ||
+          (page === 1 && skipMetaDiscover && (skipSavedDiscover || !auth.isAuthenticated) && skipSettingsDiscover);
+
         const canEdgeCacheDiscover = mode !== "random";
         const edgeCache = (canEdgeCacheDiscover && typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
         const filterHash = canEdgeCacheDiscover ? buildCatalogEdgeFilterHash(effectiveSettings, hasVipStreamAccess) : "";
         const discoverCacheKey = edgeCache
           ? new Request(
-              `${url.origin}/__edge_cache/api/tma/discover/v1?type=${typeCode}&genreId=${encodeURIComponent(genreId)}&companyId=${encodeURIComponent(companyId)}&mode=${encodeURIComponent(mode)}&sort=${encodeURIComponent(sortBy)}&page=${page}&bypass=${bypass ? 1 : 0}&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(filterHash)}`,
+              `${url.origin}/__edge_cache/api/tma/discover/v2?type=${typeCode}&genreId=${encodeURIComponent(genreId)}&companyId=${encodeURIComponent(companyId)}&mode=${encodeURIComponent(mode)}&sort=${encodeURIComponent(sortBy)}&page=${page}&bypass=${bypass ? 1 : 0}&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(filterHash)}`,
               { method: "GET" }
             )
           : null;
@@ -5042,6 +5161,18 @@
           try {
             const cachedDiscoverRes = await edgeCache.match(discoverCacheKey);
             if (cachedDiscoverRes && cachedDiscoverRes.ok) {
+              if (canDirectPassThroughEdge) {
+                if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
+                return new Response(cachedDiscoverRes.body, {
+                  status: 200,
+                  headers: {
+                    ...corsHeaders,
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": isPublicGuestResponse ? "public, max-age=300" : "private, no-store",
+                    "X-Discover-Edge-Cache": "HIT"
+                  }
+                });
+              }
               const parsedCatalog = await cachedDiscoverRes.json().catch(() => null);
               if (parsedCatalog && Array.isArray(parsedCatalog.items)) {
                 catalogPayload = parsedCatalog;
@@ -5052,6 +5183,7 @@
           } catch (_e) {}
         }
 
+        let preSerializedCatalogJson = null;
         if (!catalogPayload) {
           const lookahead = await fetchFilteredDiscoverWithLookahead(
             env,
@@ -5130,21 +5262,28 @@
             : Math.max(items.length, Number(lookahead.total_results || items.length));
 
           catalogPayload = {
-            items,
+            ok: true,
+            ...(page === 1 ? { botUsername: resolvedBotUsername || "", savedSkipped: true, settingsSkipped: true } : {}),
+            typeCode,
+            genreId,
+            mode,
+            sortBy,
+            page,
             totalPages,
             totalResults,
             hasMore,
             rawCount: lookahead.rawCount || items.length,
             filteredOutCount: lookahead.filteredOutCount || 0,
-            botUsername: resolvedBotUsername || ""
+            items
           };
 
           // Nur valide Katalog-Ergebnisse (nicht bei temporärem TMDb-Ausfall mit 0 Roh-Treffern) für 5 Min. im Edge Cache speichern
           if (edgeCache && discoverCacheKey && (catalogPayload.items.length > 0 || catalogPayload.rawCount > 0)) {
-            const edgeEntryRes = new Response(JSON.stringify(catalogPayload), {
+            preSerializedCatalogJson = JSON.stringify(catalogPayload);
+            const edgeEntryRes = new Response(preSerializedCatalogJson, {
               status: 200,
               headers: {
-                "Content-Type": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
                 "Cache-Control": "public, max-age=300"
               }
             });
@@ -5152,64 +5291,54 @@
           }
         }
 
-        // Seite > 1 (Infinite Scroll / Folgeseiten): spart getSavedList (D1/KV), getBotUsername sowie redundante genres/genreEmojis/settings
-        let responseBody;
-        if (page === 1) {
-          const skipSavedDiscover = url.searchParams.get("skipSaved") === "1";
-          const skipSettingsDiscover = url.searchParams.get("skipSettings") === "1" && hasClientHeaderSettings;
-          const [botUsername, savedList] = await Promise.all([
-            catalogPayload.botUsername ? Promise.resolve(catalogPayload.botUsername) : tgApi(env).getBotUsername(env),
-            (auth.isAuthenticated && !skipSavedDiscover) ? getSavedList(env, chatId) : Promise.resolve(null)
-          ]);
-          let savedKeys = null;
-          if (Array.isArray(savedList)) {
-            savedKeys = [];
-            for (const i of savedList) {
-              if (!i) continue;
-              if ((i.contentType === "movie" || i.contentType === "series") && i.tmdbId) {
-                savedKeys.push((i.contentType === "series" ? "s_" : "m_") + i.tmdbId);
-              } else if (i.contentType === "episode" && i.seriesId != null && i.seasonNumber != null && i.episodeNumber != null) {
-                savedKeys.push(`ep_${i.seriesId}_${Number(i.seasonNumber)}_${Number(i.episodeNumber)}`);
-              }
+        // Direct Pass-Through auch bei frischem Cache-Miss, wenn keine nutzer- oder meta-spezifischen Felder ergänzt werden müssen
+        if (canDirectPassThroughEdge) {
+          return new Response(preSerializedCatalogJson || JSON.stringify(catalogPayload), {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              "Cache-Control": isPublicGuestResponse ? "public, max-age=300" : "private, no-store",
+              "X-Discover-Edge-Cache": edgeCacheHit ? "HIT" : "MISS"
             }
-          }
-          responseBody = {
-            ok: true,
-            botUsername,
-            ...(savedKeys !== null ? { savedKeys } : { savedSkipped: true }),
-            typeCode,
-            genreId,
-            mode,
-            sortBy,
-            page,
-            totalPages: catalogPayload.totalPages,
-            totalResults: catalogPayload.totalResults,
-            hasMore: catalogPayload.hasMore,
-            rawCount: catalogPayload.rawCount,
-            filteredOutCount: catalogPayload.filteredOutCount,
-            genres: typeCode === "m" ? MOVIE_GENRES : SERIES_GENRES,
-            genreEmojis: GENRE_EMOJIS,
-            ...(!skipSettingsDiscover ? { settings: sanitizeSettingsForClient(settings) } : { settingsSkipped: true }),
-            items: catalogPayload.items
-          };
-        } else {
-          responseBody = {
-            ok: true,
-            typeCode,
-            genreId,
-            mode,
-            sortBy,
-            page,
-            totalPages: catalogPayload.totalPages,
-            totalResults: catalogPayload.totalResults,
-            hasMore: catalogPayload.hasMore,
-            rawCount: catalogPayload.rawCount,
-            filteredOutCount: catalogPayload.filteredOutCount,
-            items: catalogPayload.items
-          };
+          });
         }
 
-        const isPublicGuestResponse = !auth.isAuthenticated && !clientHeaderSettings && mode !== "random";
+        // Seite 1 mit nutzerspezifischen Daten (savedKeys / settings) oder initialer Genre-Metadaten-Hydration
+        const [botUsername, savedList] = await Promise.all([
+          catalogPayload.botUsername ? Promise.resolve(catalogPayload.botUsername) : tgApi(env).getBotUsername(env),
+          (auth.isAuthenticated && !skipSavedDiscover) ? getSavedList(env, chatId) : Promise.resolve(null)
+        ]);
+        let savedKeys = null;
+        if (Array.isArray(savedList)) {
+          savedKeys = [];
+          for (const i of savedList) {
+            if (!i) continue;
+            if ((i.contentType === "movie" || i.contentType === "series") && i.tmdbId) {
+              savedKeys.push((i.contentType === "series" ? "s_" : "m_") + i.tmdbId);
+            } else if (i.contentType === "episode" && i.seriesId != null && i.seasonNumber != null && i.episodeNumber != null) {
+              savedKeys.push(`ep_${i.seriesId}_${Number(i.seasonNumber)}_${Number(i.episodeNumber)}`);
+            }
+          }
+        }
+        const responseBody = {
+          ok: true,
+          botUsername,
+          ...(savedKeys !== null ? { savedKeys } : { savedSkipped: true }),
+          typeCode,
+          genreId,
+          mode,
+          sortBy,
+          page,
+          totalPages: catalogPayload.totalPages,
+          totalResults: catalogPayload.totalResults,
+          hasMore: catalogPayload.hasMore,
+          rawCount: catalogPayload.rawCount,
+          filteredOutCount: catalogPayload.filteredOutCount,
+          ...(!skipMetaDiscover ? { genres: typeCode === "m" ? MOVIE_GENRES : SERIES_GENRES, genreEmojis: GENRE_EMOJIS } : {}),
+          ...(!skipSettingsDiscover ? { settings: sanitizeSettingsForClient(settings) } : { settingsSkipped: true }),
+          items: catalogPayload.items
+        };
+
         return new Response(JSON.stringify(responseBody), {
           status: 200,
           headers: {
@@ -5239,12 +5368,12 @@
             try {
               const cachedColRes = await edgeCacheCol.match(colCacheKey);
               if (cachedColRes && cachedColRes.ok) {
-                const cachedBody = await cachedColRes.text();
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-                return new Response(cachedBody, {
+                return new Response(cachedColRes.body, {
                   status: 200,
                   headers: {
                     ...corsHeaders,
+                    "Content-Type": "application/json; charset=utf-8",
                     "Cache-Control": hasVipStreamAccess ? "private, no-store" : "public, max-age=300",
                     "X-Edge-Cache": "HIT"
                   }
@@ -5305,12 +5434,12 @@
             try {
               const cachedUniRes = await edgeCacheUni.match(uniCacheKey);
               if (cachedUniRes && cachedUniRes.ok) {
-                const cachedUniBody = await cachedUniRes.text();
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-                return new Response(cachedUniBody, {
+                return new Response(cachedUniRes.body, {
                   status: 200,
                   headers: {
                     ...corsHeaders,
+                    "Content-Type": "application/json; charset=utf-8",
                     "Cache-Control": hasVipStreamAccess ? "private, no-store" : "public, max-age=300",
                     "X-Edge-Cache": "HIT"
                   }
@@ -5377,12 +5506,12 @@
             try {
               const cachedPersonRes = await edgeCacheSearch.match(personCacheKey);
               if (cachedPersonRes && cachedPersonRes.ok) {
-                const cachedPersonBody = await cachedPersonRes.text();
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-                return new Response(cachedPersonBody, {
+                return new Response(cachedPersonRes.body, {
                   status: 200,
                   headers: {
                     ...corsHeaders,
+                    "Content-Type": "application/json; charset=utf-8",
                     "Cache-Control": hasVipStreamAccess ? "private, no-store" : "public, max-age=300",
                     "X-Edge-Cache": "HIT"
                   }
@@ -5463,12 +5592,12 @@
           try {
             const cachedSearchRes = await edgeCacheSearch.match(searchCacheKey);
             if (cachedSearchRes && cachedSearchRes.ok) {
-              const cachedSearchBody = await cachedSearchRes.text();
               if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-              return new Response(cachedSearchBody, {
+              return new Response(cachedSearchRes.body, {
                 status: 200,
                 headers: {
                   ...corsHeaders,
+                  "Content-Type": "application/json; charset=utf-8",
                   "Cache-Control": hasVipStreamAccess ? "private, no-store" : "public, max-age=180",
                   "X-Edge-Cache": "HIT"
                 }
@@ -5673,6 +5802,26 @@
         // Spart TMDb-Details, ClearLogo-Abrufe, YouTube-oEmbed & KinoCheck über alle Nutzer hinweg;
         // VIP-Streams & Merkliste (isSaved) werden pro Request frisch aus D1/KV darübergelegt!
         const edgeCacheDet = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+        const canUseStdDetailsZeroCopy = !canSeeStreams && (skipSavedRead || !auth.isAuthenticated);
+        const detStdCacheKey = (edgeCacheDet && canUseStdDetailsZeroCopy)
+          ? new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
+          : null;
+        if (edgeCacheDet && detStdCacheKey && !forceRefresh) {
+          try {
+            const cachedStdDetRes = await edgeCacheDet.match(detStdCacheKey);
+            if (cachedStdDetRes && cachedStdDetRes.ok) {
+              if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
+              return new Response(cachedStdDetRes.body, {
+                status: 200,
+                headers: {
+                  ...corsHeaders,
+                  "Cache-Control": auth.isAuthenticated ? "private, no-store" : "public, max-age=300",
+                  "X-Details-Base-Cache": "HIT-ZC"
+                }
+              });
+            }
+          } catch (_e) {}
+        }
         const detBaseCacheKey = edgeCacheDet
           ? new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
           : null;
@@ -5714,7 +5863,27 @@
                 ? epFilesRes.results.map(enrichStreamFileRowMeta)
                 : [];
               if (memoryFallback) {
-                memoryFallback.set(allEpCacheKey, { ts: Date.now(), rows: enrichedRows });
+                const nowWarmTs = Date.now();
+                memoryFallback.set(allEpCacheKey, { ts: nowWarmTs, rows: enrichedRows });
+                // Staffel-RAM-Cache für direkt folgendes /api/tma/season vorwärmen (spart doppelten D1-Read)
+                const sidNumWarm = Number(targetSeriesId);
+                if (sidNumWarm > 0) {
+                  if (enrichedRows.length === 0) {
+                    memoryFallback.set(`d1_ep_files_${sidNumWarm}_1`, []);
+                    memoryFallback.set(`d1_ep_files_season_ts_${sidNumWarm}_1`, nowWarmTs);
+                  } else {
+                    const bySeasonWarm = new Map();
+                    for (const row of enrichedRows) {
+                      const sNumWarm = Math.max(0, Number(row.season_number ?? 1));
+                      if (!bySeasonWarm.has(sNumWarm)) bySeasonWarm.set(sNumWarm, []);
+                      bySeasonWarm.get(sNumWarm).push(row);
+                    }
+                    for (const [sNumWarm, sRowsWarm] of bySeasonWarm.entries()) {
+                      memoryFallback.set(`d1_ep_files_${sidNumWarm}_${sNumWarm}`, sRowsWarm);
+                      memoryFallback.set(`d1_ep_files_season_ts_${sidNumWarm}_${sNumWarm}`, nowWarmTs);
+                    }
+                  }
+                }
               }
               return enrichedRows;
             } catch (_e) {}
@@ -5933,7 +6102,7 @@
             })
           : [];
 
-        return new Response(JSON.stringify({
+        const detailsRespStr = JSON.stringify({
           ok: true,
           botUsername,
           id: detailsBase.id,
@@ -5968,7 +6137,7 @@
           telegraphUrl: detailsBase.telegraphUrl,
           tmdbDeUrl: `https://www.themoviedb.org/${isMovie ? "movie" : "tv"}/${detailsBase.id}?language=de-DE`,
           isSaved,
-          savedSkipped: Boolean(skipSavedRead),
+          savedSkipped: Boolean(skipSavedRead || !auth.isAuthenticated),
           hasTrailer: detailsBase.hasTrailer,
           trailerSource: detailsBase.trailerSource,
           trailers: detailsBase.trailers,
@@ -5978,7 +6147,15 @@
           availableVersions,
           primaryVersionLabel,
           shareData: detailsBase.shareData
-        }), {
+        });
+        if (edgeCacheDet && detStdCacheKey) {
+          const edgeStdDetEntry = new Response(detailsRespStr, {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=1800" }
+          });
+          scheduleBackgroundWork(() => edgeCacheDet.put(detStdCacheKey, edgeStdDetEntry));
+        }
+        return new Response(detailsRespStr, {
           status: 200,
           headers: {
             ...corsHeaders,
@@ -6014,11 +6191,11 @@
             const cachedSimRes = await simEdgeCache.match(simEdgeKey);
             if (cachedSimRes && cachedSimRes.ok) {
               if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
-              const cachedSimText = await cachedSimRes.text();
-              return new Response(cachedSimText, {
+              return new Response(cachedSimRes.body, {
                 status: 200,
                 headers: {
                   ...corsHeaders,
+                  "Content-Type": "application/json; charset=utf-8",
                   "Cache-Control": hasVipStreamAccess ? "private, no-store" : "public, max-age=300",
                   "X-Similar-Edge-Cache": "HIT"
                 }
@@ -6247,6 +6424,26 @@
         // Spart fetchSeriesDetails + fetchSeasonDetails + Episode-Group-Subrequests;
         // D1 VIP-Streams, Episodentitel und Merkliste (isSaved) werden pro Request frisch gemergt!
         const edgeCacheSea = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+        const canUseStdSeasonZeroCopy = !hasVipStreamAccess && (skipSavedRead || !auth.isAuthenticated);
+        const seaStdCacheKey = (edgeCacheSea && canUseStdSeasonZeroCopy)
+          ? new Request(`${url.origin}/__edge_cache/api/tma/season/std/v1?seriesId=${encodeURIComponent(seriesId)}&season=${seasonNum}`, { method: "GET" })
+          : null;
+        if (edgeCacheSea && seaStdCacheKey && !forceRefresh) {
+          try {
+            const cachedStdSeaRes = await edgeCacheSea.match(seaStdCacheKey);
+            if (cachedStdSeaRes && cachedStdSeaRes.ok) {
+              if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
+              return new Response(cachedStdSeaRes.body, {
+                status: 200,
+                headers: {
+                  ...corsHeaders,
+                  "Cache-Control": auth.isAuthenticated ? "private, no-store" : "public, max-age=300",
+                  "X-Season-Base-Cache": "HIT-ZC"
+                }
+              });
+            }
+          } catch (_e) {}
+        }
         const seaBaseCacheKey = edgeCacheSea
           ? new Request(`${url.origin}/__edge_cache/api/tma/season/base/v1?seriesId=${encodeURIComponent(seriesId)}&season=${seasonNum}`, { method: "GET" })
           : null;
@@ -6293,8 +6490,11 @@
             fetchSeasonDetails(env, seriesId, seasonNum),
             (auth.isAuthenticated && !skipSavedRead) ? getSavedList(env, chatId) : Promise.resolve([]),
             hasVipStreamAccess ? getEpisodeFilesFromD1(env, seriesId, seasonNum, null) : Promise.resolve([]),
-            getSeriesSeasonsAndEpisodeTitlesFromD1(env, seriesId, seasonNum, hasVipStreamAccess)
+            hasVipStreamAccess ? getSeriesSeasonsAndEpisodeTitlesFromD1(env, seriesId, seasonNum, true) : Promise.resolve(null)
           ]);
+          if (!hasVipStreamAccess && (!Array.isArray(seasonData?.episodes) || seasonData.episodes.length === 0)) {
+            d1SeasonMeta = await getSeriesSeasonsAndEpisodeTitlesFromD1(env, seriesId, seasonNum, false).catch(() => null);
+          }
 
           if (edgeCacheSea && seaBaseCacheKey && (sDetails || (Array.isArray(seasonData?.episodes) && seasonData.episodes.length > 0))) {
             const baseObj = {
@@ -6350,8 +6550,8 @@
           ? rawSeasonEpisodeCount
           : Math.max(rawSeasonEpisodeCount, highestUploadedEp);
 
-        // Free-Plan Schutz: Karteileichen-Bereinigung nur asynchron im Hintergrund (ctx.waitUntil) und max. 1x pro Isolate & Staffel!
-        if (seasonEpisodeCount > 0) {
+        // Free-Plan Schutz: Karteileichen-Bereinigung nur bei VIPs mit tatsächlich überzähligen Episoden-Dateien (0 D1-Writes für Gäste/saubere Staffeln!)
+        if (hasVipStreamAccess && seasonEpisodeCount > 0 && highestUploadedEp > seasonEpisodeCount) {
           const pruneKey = `pruned_ghost_ep_${seriesId}_${seasonNum}`;
           if (!memoryFallback.get(pruneKey)) {
             memoryFallback.set(pruneKey, Date.now());
@@ -6481,7 +6681,15 @@
           seasonCounts[seasonNum] = maxAllowedEpisodes;
         }
 
-        return new Response(JSON.stringify({ ok: true, seriesId, seasonNum, seasons, seasonCounts, seasonEpisodeCount, episodes, downloads: seasonDownloads, savedSkipped: Boolean(skipSavedRead) }), {
+        const seasonRespStr = JSON.stringify({ ok: true, seriesId, seasonNum, seasons, seasonCounts, seasonEpisodeCount, episodes, downloads: seasonDownloads, savedSkipped: Boolean(skipSavedRead || !auth.isAuthenticated) });
+        if (edgeCacheSea && seaStdCacheKey) {
+          const edgeStdSeaEntry = new Response(seasonRespStr, {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=1800" }
+          });
+          scheduleBackgroundWork(() => edgeCacheSea.put(seaStdCacheKey, edgeStdSeaEntry));
+        }
+        return new Response(seasonRespStr, {
           status: 200,
           headers: {
             ...corsHeaders,
@@ -6509,14 +6717,6 @@
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
         }
         const body = await request.json().catch(() => ({}));
-        const [rawKvBotToken, rawKvDefaultChatId] = await Promise.all([
-          kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED"),
-          kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED")
-        ]);
-        const kvBotToken = String(rawKvBotToken || "").trim();
-        const kvDefaultChatId = String(rawKvDefaultChatId || "").trim();
-        const customBotToken = String(body.customBotToken || kvBotToken || "").trim();
-
         const savedDeliv = (settings && settings.deliveryConfig && typeof settings.deliveryConfig === "object")
           ? settings.deliveryConfig
           : {};
@@ -6525,12 +6725,24 @@
         const explicitTopicOverride = String(body.targetTopicId || "").trim();
         const requestedTopicMode = String(body.topicRoutingMode || savedDeliv.topicRoutingMode || "off").trim();
         const sourceBridgeChatId = String(body.sourceBridgeChatId || savedDeliv.sourceBridgeChatId || "").trim();
-        const effectiveCustomToken = customBotToken || String(savedDeliv.customBotToken || "").trim();
-
         const isAdminStreamCaller = Boolean(auth.user?.isAdmin);
+        const bodyCustomToken = String(body.customBotToken || "").trim();
+        const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
+        const needsKvBotToken = !bodyCustomToken && !savedCustomToken;
+        const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
+        const needsKvDefaultChatId = !isGroupDelivery && !String(body.chatId || "").trim() && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken) || needsKvBotToken);
+        const [rawKvBotToken, rawKvDefaultChatId] = await Promise.all([
+          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED") : Promise.resolve(""),
+          needsKvDefaultChatId ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED") : Promise.resolve("")
+        ]);
+        const kvBotToken = String(rawKvBotToken || "").trim();
+        const kvDefaultChatId = String(rawKvDefaultChatId || "").trim();
+        const customBotToken = String(bodyCustomToken || kvBotToken || "").trim();
+        const effectiveCustomToken = customBotToken || savedCustomToken;
+
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
         let targetChat = "";
-        if (targetMode === "group" && targetGroupChatId) {
+        if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
             return new Response(JSON.stringify({ ok: false, error: "Gruppen-Zustellung über den Haupt-Bot erfordert eine gültige Gruppen-/Kanal-ID (beginnend mit -)." }), { status: 403, headers: corsHeaders });
           }
@@ -6973,8 +7185,6 @@
           return new Response(JSON.stringify({ ok: false, error: "Keine gültigen Stream-Einträge im Batch." }), { status: 400, headers: corsHeaders });
         }
 
-        const kvBotToken = String((await kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED")) || "").trim();
-        const kvDefaultChatId = String((await kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED")) || "").trim();
         const savedDeliv = (settings && settings.deliveryConfig && typeof settings.deliveryConfig === "object")
           ? settings.deliveryConfig
           : {};
@@ -6983,12 +7193,23 @@
         const explicitTopicOverride = String(body.targetTopicId || "").trim();
         const requestedTopicMode = String(body.topicRoutingMode || savedDeliv.topicRoutingMode || "off").trim();
         const sourceBridgeChatId = String(body.sourceBridgeChatId || savedDeliv.sourceBridgeChatId || "").trim();
-        const effectiveCustomToken = String(body.customBotToken || kvBotToken || savedDeliv.customBotToken || "").trim();
-
         const isAdminStreamCaller = Boolean(auth.user?.isAdmin);
+        const bodyCustomToken = String(body.customBotToken || "").trim();
+        const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
+        const needsKvBotToken = !bodyCustomToken && !savedCustomToken;
+        const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
+        const needsKvDefaultChatId = !isGroupDelivery && !String(body.chatId || "").trim() && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken) || needsKvBotToken);
+        const [rawKvBotToken, rawKvDefaultChatId] = await Promise.all([
+          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED") : Promise.resolve(""),
+          needsKvDefaultChatId ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED") : Promise.resolve("")
+        ]);
+        const kvBotToken = String(rawKvBotToken || "").trim();
+        const kvDefaultChatId = String(rawKvDefaultChatId || "").trim();
+        const effectiveCustomToken = String(bodyCustomToken || kvBotToken || savedCustomToken || "").trim();
+
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
         let targetChat = "";
-        if (targetMode === "group" && targetGroupChatId) {
+        if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
             return new Response(JSON.stringify({ ok: false, error: "Gruppen-Zustellung über den Haupt-Bot erfordert eine gültige Gruppen-/Kanal-ID (beginnend mit -)." }), { status: 403, headers: corsHeaders });
           }
@@ -7683,19 +7904,25 @@
           }
           if (body.action === "save_collection") {
             const colId = body.collectionId || body.refId;
-            const col = await fetchCollectionDetails(env, colId);
+            const [col, wlSettings] = await Promise.all([
+              fetchCollectionDetails(env, colId),
+              hasClientHeaderSettings ? Promise.resolve(settings) : getUserSettings(env, targetChatId)
+            ]);
             if (!col) return new Response(JSON.stringify({ ok: false, error: "Filmreihe nicht gefunden." }), { status: 404, headers: corsHeaders });
             const rawParts = (col.parts || []).map(p => ({ ...p, media_type: "movie" }));
-            const { visibleItems } = await filterAndSortMediaList(env, rawParts, settings, "year_asc");
+            const { visibleItems } = await filterAndSortMediaList(env, rawParts, wlSettings, "year_asc");
             const res = await saveCollectionOrUniverseToFolders(env, targetChatId, col.name, visibleItems, "collection", col.id);
             await flushUserSession(env, targetChatId);
             return new Response(JSON.stringify({ ok: true, ...res }), { status: 200, headers: corsHeaders });
           }
           if (body.action === "save_universe") {
             const uniId = body.universeId || body.refId;
-            const uni = await fetchUniverseDetails(env, uniId);
+            const [uni, wlSettings] = await Promise.all([
+              fetchUniverseDetails(env, uniId),
+              hasClientHeaderSettings ? Promise.resolve(settings) : getUserSettings(env, targetChatId)
+            ]);
             if (!uni) return new Response(JSON.stringify({ ok: false, error: "Filmuniversum nicht gefunden." }), { status: 404, headers: corsHeaders });
-            const { visibleItems } = await filterAndSortMediaList(env, uni.parts || [], settings, "year_asc");
+            const { visibleItems } = await filterAndSortMediaList(env, uni.parts || [], wlSettings, "year_asc");
             const res = await saveCollectionOrUniverseToFolders(env, targetChatId, `${uni.icon} ${uni.name}`, visibleItems, "universe", uni.id);
             await flushUserSession(env, targetChatId);
             return new Response(JSON.stringify({ ok: true, ...res }), { status: 200, headers: corsHeaders });

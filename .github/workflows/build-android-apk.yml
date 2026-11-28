@@ -4,16 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       apk_version:
-        description: "APK Version Name (z. B. 1.0.0)"
+        description: "Optionale APK Version (leer = automatisch +1 nur bei App-Änderung)"
         required: false
-        default: "1.0.0"
+        default: ""
   push:
     branches:
       - main
       - master
     paths:
-      - "android-app/**"
-      - ".github/workflows/build-android-apk.yml"
+      - "android-app/app/**"
+      - "android-app/build.gradle.kts"
+      - "android-app/settings.gradle.kts"
+      - "android-app/gradle.properties"
 
 permissions:
   contents: write
@@ -25,18 +27,76 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Detect Android App Changes & Resolve Version
+        id: apkver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.apk_version }}
+          REPO: ${{ github.repository }}
+        run: |
+          SOURCE_HASH="$(
+            {
+              find android-app/app/src -type f 2>/dev/null
+              for f in android-app/app/build.gradle.kts android-app/build.gradle.kts android-app/settings.gradle.kts android-app/gradle.properties; do
+                [ -f "$f" ] && printf '%s\n' "$f"
+              done
+            } | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}'
+          )"
+
+          PREV_JSON="$(curl -fsSL "https://github.com/${REPO}/releases/download/latest-apk/apk-version.json" 2>/dev/null || true)"
+          PREV_VER=""
+          PREV_CODE="100"
+          PREV_HASH=""
+          if [ -n "$PREV_JSON" ]; then
+            PREV_VER="$(printf '%s' "$PREV_JSON" | node -e 'const fs=require("fs");try{const d=JSON.parse(fs.readFileSync(0,"utf8"));process.stdout.write(String(d.version||""))}catch{}')"
+            PREV_CODE="$(printf '%s' "$PREV_JSON" | node -e 'const fs=require("fs");try{const d=JSON.parse(fs.readFileSync(0,"utf8"));const n=parseInt(d.versionCode,10);process.stdout.write(String(Number.isFinite(n)&&n>=100?n:100))}catch{process.stdout.write("100")}')"
+            PREV_HASH="$(printf '%s' "$PREV_JSON" | node -e 'const fs=require("fs");try{const d=JSON.parse(fs.readFileSync(0,"utf8"));process.stdout.write(String(d.sourceHash||""))}catch{}')"
+          fi
+
+          CLEAN_INPUT="$(printf '%s' "$INPUT_VERSION" | tr -cd '0-9A-Za-z._-')"
+
+          if [ -z "$CLEAN_INPUT" ] && [ -n "$PREV_HASH" ] && [ "$PREV_HASH" = "$SOURCE_HASH" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "version_name=${PREV_VER:-1.0.0}" >> "$GITHUB_OUTPUT"
+            echo "version_code=${PREV_CODE}" >> "$GITHUB_OUTPUT"
+            echo "source_hash=${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
+            echo "Keine Änderung am Android-App-Code erkannt (Hash identisch) – Version bleibt v${PREV_VER:-1.0.0}."
+            exit 0
+          fi
+
+          NEXT_CODE=$((PREV_CODE + 1))
+          if [ "$NEXT_CODE" -lt 101 ]; then
+            NEXT_CODE=101
+          fi
+
+          if [ -n "$CLEAN_INPUT" ]; then
+            NEXT_VER="$CLEAN_INPUT"
+          else
+            NEXT_PATCH="$(printf '%s' "$PREV_VER" | node -e 'const fs=require("fs");const v=fs.readFileSync(0,"utf8").trim().replace(/^v/i,"");const m=v.match(/^(\d+)\.(\d+)\.(\d+)$/);if(m){process.stdout.write(m[1]+"."+m[2]+"."+(parseInt(m[3],10)+1))}else{process.stdout.write("1.0.1")}')"
+            NEXT_VER="$NEXT_PATCH"
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "version_name=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${NEXT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "source_hash=${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
+          echo "Android-App-Änderung erkannt -> neue Version v${NEXT_VER} (versionCode ${NEXT_CODE})"
+
       - name: Setup JDK 17
+        if: steps.apkver.outputs.should_build == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
+        if: steps.apkver.outputs.should_build == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
 
       - name: Accept Android SDK Licenses
+        if: steps.apkver.outputs.should_build == 'true'
         shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -45,6 +105,7 @@ jobs:
           fi
 
       - name: Prepare optional Release Keystore
+        if: steps.apkver.outputs.should_build == 'true'
         id: keystore
         shell: bash
         env:
@@ -64,10 +125,12 @@ jobs:
           fi
 
       - name: Build Universal APK (Mobile, Android TV & Fire TV)
+        if: steps.apkver.outputs.should_build == 'true'
         working-directory: android-app
         env:
-          APK_VERSION_NAME: ${{ github.event.inputs.apk_version || '1.0.0' }}
-          APK_VERSION_CODE: ${{ github.run_number }}
+          APK_VERSION_NAME: ${{ steps.apkver.outputs.version_name }}
+          APK_VERSION_CODE: ${{ steps.apkver.outputs.version_code }}
+          APK_SOURCE_HASH: ${{ steps.apkver.outputs.source_hash }}
           KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -80,24 +143,33 @@ jobs:
             gradle assembleDebug --no-daemon
             cp app/build/outputs/apk/debug/app-debug.apk ../TelePort-Universal.apk
           fi
-          ls -lh ../TelePort-Universal.apk
+          printf '{"version":"%s","versionCode":%s,"sourceHash":"%s","builtAt":"%s"}\n' \
+            "${APK_VERSION_NAME}" "${APK_VERSION_CODE}" "${APK_SOURCE_HASH}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > ../apk-version.json
+          ls -lh ../TelePort-Universal.apk ../apk-version.json
 
       - name: Upload APK Workflow Artifact
+        if: steps.apkver.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: TelePort-Universal-APK
-          path: TelePort-Universal.apk
+          path: |
+            TelePort-Universal.apk
+            apk-version.json
           retention-days: 90
 
       - name: Publish Rolling GitHub Release (latest-apk)
+        if: steps.apkver.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
           target_commitish: ${{ github.sha }}
-          name: "TelePort Universal APK (${{ github.event.inputs.apk_version || '1.0.0' }})"
+          name: "TelePort Universal APK (v${{ steps.apkver.outputs.version_name }})"
           body: |
-            Universelle TelePort APK für Android Smartphones, Tablets, Android TV, Google TV und Amazon Fire TV Sticks (32- & 64-Bit).
+            Universelle TelePort APK v${{ steps.apkver.outputs.version_name }} (Build #${{ steps.apkver.outputs.version_code }}) für Android Smartphones, Tablets, Android TV, Google TV und Amazon Fire TV Sticks (32- & 64-Bit).
 
             Direkter Kurz-Download über deinen Cloudflare-Worker: `/download/teleport.apk`
-          files: TelePort-Universal.apk
+          files: |
+            TelePort-Universal.apk
+            apk-version.json
           make_latest: true

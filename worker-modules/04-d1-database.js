@@ -205,7 +205,19 @@
     memoryFallback.delete("d1_admin_media_list_cache_s");
     memoryFallback.delete("d1_db_stats_cache");
     for (const k of memoryFallback.keys()) {
-      if (k.startsWith("d1_all_ep_files_")) memoryFallback.delete(k);
+      if (
+        k.startsWith("d1_all_ep_files_") ||
+        k.startsWith("d1_ep_files_season_ts_") ||
+        k.startsWith("d1_ep_files_ts_") ||
+        k.startsWith("d1_ep_titles_") ||
+        k.startsWith("d1_neg_movie_") ||
+        k.startsWith("d1_neg_series_") ||
+        k.startsWith("d1_movie_downloads_ts_") ||
+        k.startsWith("d1_series_downloads_ts_") ||
+        k.startsWith("d1_movie_files_ts_")
+      ) {
+        memoryFallback.delete(k);
+      }
     }
     const rawDb = getRawD1Binding(env);
     if (!rawDb) return 0;
@@ -866,6 +878,7 @@
         .bind(...uniqKeys)
         .all();
       const now = Date.now();
+      const foundKeys = new Set();
       for (const row of (res?.results || [])) {
         if (!row || !row.cache_key || !row.data_json) continue;
         if (now - Number(row.updated_at || 0) > D1_MOVIE_TTL_MS) continue;
@@ -873,10 +886,17 @@
           const parsed = JSON.parse(row.data_json);
           if (parsed && typeof parsed.logo_path === "string") {
             const lp = String(parsed.logo_path || "");
+            foundKeys.add(row.cache_key);
             memoryFallback.set(row.cache_key, lp);
             logoMap.set(String(row.cache_key).replace(/^logo_/, ""), lp);
           }
         } catch (_e) {}
+      }
+      // Fehlende Batch-Keys direkt im entity_cache-Negativ-Cache markieren -> verhindert doppelte Einzel-D1-Reads in resolveMediaClearLogoPath!
+      for (const qk of uniqKeys) {
+        if (!foundKeys.has(qk)) {
+          memoryFallback.set(`d1_entity_${qk}`, { notInD1: true, ts: now, ramTs: now });
+        }
       }
     } catch (_e) {}
     return logoMap;
@@ -1886,13 +1906,28 @@
     memoryFallback.delete("d1_db_stats_cache");
     if (typeCode === "s") {
       memoryFallback.delete(`d1_series_best_quality_${idNum}`);
+      memoryFallback.delete(`d1_series_downloads_${idNum}`);
+      memoryFallback.delete(`d1_series_downloads_ts_${idNum}`);
+      memoryFallback.delete(`d1_all_ep_files_${idNum}`);
       for (const k of Array.from(memoryFallback.keys())) {
-        if (k.startsWith(`d1_ep_files_${idNum}_`) || k.startsWith(`ingested_streams_s_${idNum}_`)) {
+        if (
+          k.startsWith(`d1_ep_files_${idNum}_`) ||
+          k.startsWith(`d1_ep_files_season_ts_${idNum}_`) ||
+          k.startsWith(`d1_ep_files_ts_${idNum}_`) ||
+          k.startsWith(`d1_ep_titles_${idNum}_`) ||
+          k.startsWith(`d1_neg_season_${idNum}_`) ||
+          k.startsWith(`ingested_streams_s_${idNum}_`)
+        ) {
           memoryFallback.delete(k);
         }
       }
+      memoryFallback.delete(`d1_neg_series_${idNum}`);
     } else {
       memoryFallback.delete(`d1_movie_files_${idNum}`);
+      memoryFallback.delete(`d1_movie_files_ts_${idNum}`);
+      memoryFallback.delete(`d1_movie_downloads_${idNum}`);
+      memoryFallback.delete(`d1_movie_downloads_ts_${idNum}`);
+      memoryFallback.delete(`d1_neg_movie_${idNum}`);
       memoryFallback.delete(`ingested_streams_m_${idNum}`);
     }
     const tc = typeCode === "s" ? "s" : "m";
@@ -2605,6 +2640,7 @@
         ...currentDownloads.filter(d => d && d.telegram_file_id !== normalizedFid && !(Number(d.part_number || 1) === effectivePartNumber && d.file_fingerprint === fileFingerprint && fileFingerprint !== "0_0_0x0"))
       ].sort((a, b) => (Number(a.part_number || 1) - Number(b.part_number || 1)) || String(a.raw_filename || "").localeCompare(String(b.raw_filename || ""), "de", { numeric: true }));
       memoryFallback.set(`d1_movie_downloads_${mid}`, nextDownloads);
+      memoryFallback.set(`d1_movie_downloads_ts_${mid}`, Date.now());
       if (existingMovie) {
         existingMovie.downloads = nextDownloads;
         existingMovie.hasDownloads = true;
@@ -2850,15 +2886,20 @@
     const mid = Number(movieId);
     const memKey = `d1_movie_files_${mid}`;
     const memLoadedTsKey = `d1_movie_files_ts_${mid}`;
+    const stripArchiveRows = (sortedRows) => {
+      if (includeArchives) return sortedRows;
+      return sortedRows.filter(r => r && !r.is_download_only && !r.isDownloadOnly && r.codec !== "ARCHIVE" && Number(r.is_bonus || 0) !== 2 && !isArchiveFilenameOrText(r.raw_filename || "", r.raw_caption || ""));
+    };
     const filterStreamRows = (rows) => {
-      const sorted = sortAndDedupeStreamFiles((rows || []).map(enrichStreamFileRowMeta));
-      if (includeArchives) return sorted;
-      const nonArchive = sorted.filter(r => r && !r.is_download_only && !r.isDownloadOnly && r.codec !== "ARCHIVE" && Number(r.is_bonus || 0) !== 2 && !isArchiveFilenameOrText(r.raw_filename || "", r.raw_caption || ""));
-      return nonArchive;
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+      const sorted = sortAndDedupeStreamFiles(rows.map(enrichStreamFileRowMeta));
+      return stripArchiveRows(sorted);
     };
     const memFiles = memoryFallback.get(memKey);
-    if (Array.isArray(memFiles) && memFiles.length > 0 && (Date.now() - Number(memoryFallback.get(memLoadedTsKey) || 0)) < 180000) {
-      return filterStreamRows(memFiles);
+    const memLoadedTs = Number(memoryFallback.get(memLoadedTsKey) || 0);
+    const memAgeMs = memLoadedTs > 0 ? (Date.now() - memLoadedTs) : Infinity;
+    if (Array.isArray(memFiles) && ((memFiles.length > 0 && memAgeMs < 180000) || (memFiles.length === 0 && memAgeMs < 60000))) {
+      return memFiles.length === 0 ? [] : filterStreamRows(memFiles);
     }
     const db = await ensureD1Schema(env);
     if (db) {
@@ -2872,8 +2913,11 @@
           const sortedAll = sortAndDedupeStreamFiles(res.results.map(enrichStreamFileRowMeta));
           memoryFallback.set(memKey, sortedAll);
           memoryFallback.set(memLoadedTsKey, Date.now());
-          return filterStreamRows(res.results);
+          return stripArchiveRows(sortedAll);
         }
+        memoryFallback.set(memKey, []);
+        memoryFallback.set(memLoadedTsKey, Date.now());
+        return [];
       } catch (e) {}
     }
     return Array.isArray(memFiles) ? filterStreamRows(memFiles) : [];
@@ -2884,6 +2928,9 @@
     if (!seriesId || !rawFid) return false;
     memoryFallback.delete("d1_series_gaps_cache");
     const sid = Number(seriesId);
+    for (const k of Array.from(memoryFallback.keys())) {
+      if (k.startsWith(`d1_ep_titles_${sid}_`)) memoryFallback.delete(k);
+    }
     const isBonus = Boolean(fileInfo?.isBonus || fileInfo?.is_bonus || Number(seasonNumber) === 0);
     // MODUL 2.2: Bonus- & Special-Clips dürfen niemals reguläre Episoden (S>=1, E>=1) überschreiben -> Season 0!
     const sNum = isBonus ? 0 : (seasonNumber !== undefined && seasonNumber !== null ? Number(seasonNumber) : 1);
@@ -2961,6 +3008,7 @@
         ...currentDownloads.filter(d => d && d.telegram_file_id !== normalizedFid && !(Number(d.season_number ?? 1) === sNum && Number(d.episode_number || 1) === eNum && Number(d.part_number || 1) === partNumber && d.file_fingerprint === fileFingerprint && fileFingerprint !== "0_0_0x0"))
       ].sort((a, b) => (Number(a.season_number ?? 1) - Number(b.season_number ?? 1)) || (Number(a.episode_number || 1) - Number(b.episode_number || 1)) || (Number(a.part_number || 1) - Number(b.part_number || 1)));
       memoryFallback.set(`d1_series_downloads_${sid}`, nextDownloads);
+      memoryFallback.set(`d1_series_downloads_ts_${sid}`, Date.now());
       if (existingSeries) {
         existingSeries.downloads = nextDownloads;
         existingSeries.hasDownloads = true;
@@ -3931,6 +3979,14 @@
   async function getSeriesSeasonsAndEpisodeTitlesFromD1(env, seriesId, seasonNumber = null, includeFileCounts = true) {
     const sid = Number(seriesId);
     if (!sid) return { seasonCounts: {}, episodeTitleMap: new Map() };
+    const epTitlesCacheKey = `d1_ep_titles_${sid}_${seasonNumber === null ? "all" : Number(seasonNumber)}_${includeFileCounts ? 1 : 0}`;
+    const cachedEpTitles = memoryFallback.get(epTitlesCacheKey);
+    if (cachedEpTitles && (Date.now() - Number(cachedEpTitles.ts || 0)) < 120000) {
+      return {
+        seasonCounts: { ...cachedEpTitles.seasonCounts },
+        episodeTitleMap: new Map(cachedEpTitles.episodeTitleMap)
+      };
+    }
     const seasonCounts = {};
     const episodeTitleMap = new Map();
     const db = await ensureD1Schema(env);
@@ -3985,6 +4041,11 @@
         }
       }
     }
+    memoryFallback.set(epTitlesCacheKey, {
+      ts: Date.now(),
+      seasonCounts: { ...seasonCounts },
+      episodeTitleMap: new Map(episodeTitleMap)
+    });
     return { seasonCounts, episodeTitleMap };
   }
 
@@ -4451,15 +4512,22 @@
     const idNum = Number(tmdbId);
     const isSeries = typeCode === "s";
     const memKey = isSeries ? `d1_series_downloads_${idNum}` : `d1_movie_downloads_${idNum}`;
+    const memTsKey = isSeries ? `d1_series_downloads_ts_${idNum}` : `d1_movie_downloads_ts_${idNum}`;
+    const memDownloads = memoryFallback.get(memKey);
+    const memDownloadsTs = Number(memoryFallback.get(memTsKey) || 0);
+    const hasDetailsDownloads = Array.isArray(detailsObj?.downloads) && detailsObj.downloads.length > 0;
+    if (!hasDetailsDownloads && Array.isArray(memDownloads) && memDownloadsTs > 0 && (Date.now() - memDownloadsTs) < 120000) {
+      return memDownloads;
+    }
     const combined = [];
-    if (Array.isArray(detailsObj?.downloads)) {
+    if (hasDetailsDownloads) {
       combined.push(...detailsObj.downloads);
     }
-    const memDownloads = memoryFallback.get(memKey);
-    if (Array.isArray(memDownloads)) {
+    if (Array.isArray(memDownloads) && memDownloads.length > 0) {
       combined.push(...memDownloads);
     }
     const db = await ensureD1Schema(env);
+    let d1QueriedOk = false;
     if (db) {
       try {
         trackStat("d1Reads");
@@ -4467,6 +4535,7 @@
           ? "SELECT series_id, season_number, episode_number, telegram_file_id, telegram_unique_id, file_fingerprint, quality, codec, part, part_number, is_download_only, file_size, raw_filename, raw_caption, message_link, updated_at FROM episode_files WHERE series_id = ?1 AND (COALESCE(is_download_only, 0) = 1 OR codec = 'ARCHIVE' OR COALESCE(is_bonus, 0) = 2) ORDER BY season_number ASC, episode_number ASC, COALESCE(part_number, 1) ASC"
           : "SELECT movie_id, telegram_file_id, telegram_unique_id, file_fingerprint, quality, codec, part, part_number, is_download_only, file_size, raw_filename, raw_caption, message_link, updated_at FROM movie_files WHERE movie_id = ?1 AND (COALESCE(is_download_only, 0) = 1 OR codec = 'ARCHIVE' OR COALESCE(is_bonus, 0) = 2) ORDER BY COALESCE(part_number, 1) ASC, updated_at DESC";
         const res = await db.prepare(sql).bind(idNum).all();
+        d1QueriedOk = true;
         if (Array.isArray(res?.results) && res.results.length > 0) {
           for (const r of res.results) {
             const archMeta = detectArchiveCodecAndPart(r.raw_filename || "", r.raw_caption || "");
@@ -4510,8 +4579,9 @@
       (Number(a.part_number || 1) - Number(b.part_number || 1)) ||
       String(a.raw_filename || "").localeCompare(String(b.raw_filename || ""), "de", { numeric: true })
     );
-    if (sortedDownloads.length > 0) {
+    if (d1QueriedOk || sortedDownloads.length > 0) {
       memoryFallback.set(memKey, sortedDownloads);
+      memoryFallback.set(memTsKey, Date.now());
     }
     return sortedDownloads;
   }
@@ -4523,6 +4593,7 @@
       ? Math.max(0, Number(seasonNumber))
       : 1;
     const memKey = `d1_ep_files_${sid}_${sNum}`;
+    const memSeasonTsKey = `d1_ep_files_season_ts_${sid}_${sNum}`;
     if (episodeNumber !== null) {
       const eNum = Number(episodeNumber);
       const memEpTsKey = `d1_ep_files_ts_${sid}_${sNum}_${eNum}`;
@@ -4532,6 +4603,24 @@
         if (filtered.length > 0) {
           return sortAndDedupeStreamFiles(filtered.map(enrichStreamFileRowMeta));
         }
+      }
+    } else {
+      const memFiles = memoryFallback.get(memKey);
+      const seasonTs = Number(memoryFallback.get(memSeasonTsKey) || 0);
+      const seasonAgeMs = seasonTs > 0 ? (Date.now() - seasonTs) : Infinity;
+      if (Array.isArray(memFiles) && ((memFiles.length > 0 && seasonAgeMs < 180000) || (memFiles.length === 0 && seasonAgeMs < 60000))) {
+        if (memFiles.length === 0) return [];
+        const byEpCached = new Map();
+        for (const row of memFiles.map(enrichStreamFileRowMeta)) {
+          const epKey = Number(row.episode_number || 1);
+          if (!byEpCached.has(epKey)) byEpCached.set(epKey, []);
+          byEpCached.get(epKey).push(row);
+        }
+        const mergedCached = [];
+        for (const [, epRows] of byEpCached.entries()) {
+          mergedCached.push(...sortAndDedupeStreamFiles(epRows));
+        }
+        return mergedCached;
       }
     }
     const db = await ensureD1Schema(env);
@@ -4557,6 +4646,7 @@
             .prepare("SELECT id, series_id, season_number, episode_number, telegram_file_id, telegram_unique_id, quality, codec, part, part_number, is_bonus, is_download_only, tags, version_label, file_size, mime_type, raw_filename, raw_caption, message_link, subtitles_json, updated_at FROM episode_files WHERE series_id = ?1 AND season_number = ?2 ORDER BY episode_number ASC, updated_at DESC")
             .bind(sid, sNum)
             .all();
+          const nowSeasonTs = Date.now();
           if (Array.isArray(resAll?.results) && resAll.results.length > 0) {
             const byEp = new Map();
             for (const row of resAll.results.map(enrichStreamFileRowMeta)) {
@@ -4567,11 +4657,15 @@
             const merged = [];
             for (const [epKey, epRows] of byEp.entries()) {
               merged.push(...sortAndDedupeStreamFiles(epRows));
-              memoryFallback.set(`d1_ep_files_ts_${sid}_${sNum}_${epKey}`, Date.now());
+              memoryFallback.set(`d1_ep_files_ts_${sid}_${sNum}_${epKey}`, nowSeasonTs);
             }
             memoryFallback.set(memKey, merged);
+            memoryFallback.set(memSeasonTsKey, nowSeasonTs);
             return merged;
           }
+          memoryFallback.set(memKey, []);
+          memoryFallback.set(memSeasonTsKey, nowSeasonTs);
+          return [];
         }
       } catch (e) {}
     }
@@ -5203,6 +5297,10 @@
     if (memMovie && memMovie.title) {
       return memMovie;
     }
+    const negMovieTs = Number(memoryFallback.get(`d1_neg_movie_${mid}`) || 0);
+    if (negMovieTs > 0 && (Date.now() - negMovieTs) < 60000) {
+      return null;
+    }
     const db = await ensureD1Schema(env);
     if (!db) return null;
     try {
@@ -5211,7 +5309,10 @@
         .prepare("SELECT telegraph_url, details_json, updated_at FROM movies WHERE tmdb_id = ?1")
         .bind(mid)
         .first();
-      if (!row || !row.details_json) return null;
+      if (!row || !row.details_json) {
+        memoryFallback.set(`d1_neg_movie_${mid}`, Date.now());
+        return null;
+      }
       // Externe & manuelle IDs (>= 8000000) niemals per TMDb-TTL verfallen lassen!
       if (mid < 8000000 && (Date.now() - Number(row.updated_at || 0) > D1_MOVIE_TTL_MS)) return null;
       const parsed = JSON.parse(row.details_json);
@@ -5260,6 +5361,7 @@
       movieObj.hasDownloads = true;
     }
     memoryFallback.set(`d1_catalog_movie_${mid}`, movieObj);
+    memoryFallback.delete(`d1_neg_movie_${mid}`);
     const releaseYearForIdx = movieObj.releaseDate && movieObj.releaseDate !== "Keine Angabe"
       ? parseInt(String(movieObj.releaseDate).split("-")[0], 10) || null
       : null;
@@ -5369,6 +5471,10 @@
     if (memSeries && memSeries.title) {
       return memSeries;
     }
+    const negSeriesTs = Number(memoryFallback.get(`d1_neg_series_${sid}`) || 0);
+    if (negSeriesTs > 0 && (Date.now() - negSeriesTs) < 60000) {
+      return null;
+    }
     const db = await ensureD1Schema(env);
     if (!db) return null;
     try {
@@ -5377,7 +5483,10 @@
         .prepare("SELECT telegraph_url, details_json, updated_at FROM series WHERE tmdb_id = ?1")
         .bind(sid)
         .first();
-      if (!row || !row.details_json) return null;
+      if (!row || !row.details_json) {
+        memoryFallback.set(`d1_neg_series_${sid}`, Date.now());
+        return null;
+      }
       // Externe & manuelle Serien-IDs (>= 8000000) niemals per TMDb-TTL verfallen lassen!
       if (sid < 8000000 && (Date.now() - Number(row.updated_at || 0) > D1_MOVIE_TTL_MS)) return null;
       const parsed = JSON.parse(row.details_json);
@@ -5417,6 +5526,10 @@
       memoryFallback.set(memKey, existingMem.filter(x => Number(x?.episode_number || 1) <= maxEp));
     }
     memoryFallback.delete(`d1_all_ep_files_${sid}`);
+    memoryFallback.delete(`d1_ep_files_season_ts_${sid}_${sNum}`);
+    for (const k of Array.from(memoryFallback.keys())) {
+      if (k.startsWith(`d1_ep_titles_${sid}_`)) memoryFallback.delete(k);
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return;
@@ -5461,6 +5574,10 @@
       seriesObj.hasDownloads = true;
     }
     memoryFallback.set(`d1_catalog_series_${sid}`, seriesObj);
+    memoryFallback.delete(`d1_neg_series_${sid}`);
+    for (const k of Array.from(memoryFallback.keys())) {
+      if (k.startsWith(`d1_ep_titles_${sid}_`)) memoryFallback.delete(k);
+    }
     const releaseYearForIdx = seriesObj.releaseDate && seriesObj.releaseDate !== "Keine Angabe"
       ? parseInt(String(seriesObj.releaseDate).split("-")[0], 10) || null
       : null;
@@ -5599,6 +5716,11 @@
     if (memSeason && Array.isArray(memSeason.episodes)) {
       return memSeason;
     }
+    const negKey = `d1_neg_season_${sid}_${sNum}`;
+    const negTs = Number(memoryFallback.get(negKey) || 0);
+    if (negTs > 0 && (Date.now() - negTs) < 60000) {
+      return null;
+    }
     const db = await ensureD1Schema(env);
     if (!db) return null;
     try {
@@ -5607,13 +5729,17 @@
         .prepare("SELECT telegraph_url, episodes_json, updated_at FROM series_seasons WHERE series_id = ?1 AND season_number = ?2")
         .bind(sid, sNum)
         .first();
-      if (!row || !row.episodes_json) return null;
+      if (!row || !row.episodes_json) {
+        memoryFallback.set(negKey, Date.now());
+        return null;
+      }
       if (Date.now() - Number(row.updated_at || 0) > D1_MOVIE_TTL_MS) return null;
       const parsed = JSON.parse(row.episodes_json);
       if (parsed && Array.isArray(parsed.episodes)) {
         if (row.telegraph_url && !parsed.telegraphUrl) {
           parsed.telegraphUrl = row.telegraph_url;
         }
+        memoryFallback.delete(negKey);
         setCachedTmdb(`tv_season_${sid}_${sNum}`, parsed);
         trackStat("d1Hits");
         return parsed;
@@ -5626,6 +5752,7 @@
     if (!seriesId || !seasonObj) return;
     const sid = Number(seriesId);
     const sNum = Number(seasonNumber);
+    memoryFallback.delete(`d1_neg_season_${sid}_${sNum}`);
     const prevSavedTs = Number(memoryFallback.get(`d1_season_saved_ts_${sid}_${sNum}`) || 0);
     if (prevSavedTs > 0 && (Date.now() - prevSavedTs) < 600000 && !seasonObj.telegraphUrl) {
       return;

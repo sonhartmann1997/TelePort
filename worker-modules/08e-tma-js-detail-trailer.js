@@ -56,19 +56,24 @@
         if (inp && personName) inp.value = personName;
         if (inp && document.activeElement === inp) inp.blur();
         updateSearchClearBtnVisibility();
-        setBusyState(true, '🌟 Lade Filme & Serien mit "' + (personName || personId) + '"...');
+        const personUrl =
+          API_BASE + "/search?personId=" + encodeURIComponent(personId) +
+          "&q=" + encodeURIComponent(personName || "") +
+          "&sort=" + encodeURIComponent(state.sort);
+        const isInstantPerson = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(personUrl);
+        if (!isInstantPerson) {
+          setBusyState(true, '🌟 Lade Filme & Serien mit "' + (personName || personId) + '"...');
+        }
         try {
-          const res = await apiFetchJson(
-            API_BASE + "/search?personId=" + encodeURIComponent(personId) +
-            "&q=" + encodeURIComponent(personName || "") +
-            "&sort=" + encodeURIComponent(state.sort)
-          );
+          const res = await apiFetchJson(personUrl);
           state.items = res.items || [];
+          state.totalPages = 1;
+          state.hasMorePages = false;
           state.currentPersonName = res.personName || personName || "Person";
           renderDiscover("🌟 Person: " + state.currentPersonName);
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
         } finally {
-          setBusyState(false);
+          if (!isInstantPerson) setBusyState(false);
         }
       }
 
@@ -130,19 +135,77 @@
         selectMode(String(m));
       }
 
+      function sortMediaItemsLocallyClient(items, sortMode, fallbackSort = "year_asc") {
+        const list = Array.isArray(items) ? items.slice() : [];
+        const mode = (sortMode && sortMode !== "default") ? String(sortMode) : fallbackSort;
+        if (mode === "added_desc") {
+          list.sort((a, b) => {
+            const diff = (Number(b.latest_stream_at) || 0) - (Number(a.latest_stream_at) || 0);
+            if (diff !== 0) return diff;
+            return String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00"));
+          });
+        } else if (mode === "added_asc") {
+          list.sort((a, b) => {
+            const diff = (Number(a.latest_stream_at) || 0) - (Number(b.latest_stream_at) || 0);
+            if (diff !== 0) return diff;
+            return String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99"));
+          });
+        } else if (mode === "pop_desc") {
+          list.sort((a, b) => (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0)));
+        } else if (mode === "pop_asc") {
+          list.sort((a, b) => (Number(a.popularity || a.vote_count || 0)) - (Number(b.popularity || b.vote_count || 0)));
+        } else if (mode === "rating_desc") {
+          list.sort((a, b) => (Number(b.vote_average || 0)) - (Number(a.vote_average || 0)));
+        } else if (mode === "rating_asc") {
+          list.sort((a, b) => (Number(a.vote_average || 0)) - (Number(b.vote_average || 0)));
+        } else if (mode === "year_desc") {
+          list.sort((a, b) => String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00")));
+        } else if (mode === "year_asc") {
+          list.sort((a, b) => String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99")));
+        }
+        return list;
+      }
+
       function applySortValue(next) {
         if (!next) return;
         if (state.currentView === "collection" && state.currentCollectionId) {
           state.sort = next;
+          if (Array.isArray(state.items) && state.items.length > 0) {
+            state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
+            rebuildHeroSlides(state.items);
+            renderDiscover("🍿 Filmreihe: " + (state.currentCollectionName || "Kollektion"));
+            if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+            return;
+          }
           openCollectionView(state.currentCollectionId);
         } else if (state.currentView === "universe" && state.currentUniverseId) {
           state.sort = next;
+          if (Array.isArray(state.items) && state.items.length > 0) {
+            state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
+            rebuildHeroSlides(state.items);
+            renderDiscover((state.currentUniverseIcon || "🌌") + " " + (state.currentUniverseName || "Filmuniversum"));
+            if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+            return;
+          }
           openUniverseView(state.currentUniverseId);
         } else if (state.currentView === "person" && state.currentPersonId) {
           state.sort = next;
+          if (Array.isArray(state.items) && state.items.length > 0) {
+            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+            renderDiscover("🌟 Person: " + (state.currentPersonName || "Person"));
+            if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+            return;
+          }
           openPersonView(state.currentPersonId, state.currentPersonName);
         } else if (state.isSearchMode && state.searchQuery) {
           state.sort = next;
+          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && next !== "default" && Array.isArray(state.items) && state.items.length > 0) {
+            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+            if (state.items.length >= 2) rebuildHeroSlides(state.items);
+            renderDiscover("🔍 Suchergebnisse: " + state.searchQuery);
+            if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+            return;
+          }
           runSearch(false);
         } else {
           loadDiscover(state.type, state.genreId, state.mode, next, false, false);
@@ -327,6 +390,11 @@
         );
       }
 
+      function isPersonSearchApiUrlClient(urlStr, pathOnly) {
+        const p = pathOnly || extractBrowserApiPathClient(urlStr);
+        return p.endsWith("/search") && /[?&]personId=[0-9]+/.test(String(urlStr || ""));
+      }
+
       function isPersistentLocalStorageApiRouteClient(urlStr) {
         const p = extractBrowserApiPathClient(urlStr);
         return (
@@ -335,7 +403,9 @@
           p.endsWith("/translate") ||
           p.endsWith("/details") ||
           p.endsWith("/season") ||
+          p.endsWith("/episode-story") ||
           p.endsWith("/person") ||
+          isPersonSearchApiUrlClient(urlStr, p) ||
           p.endsWith("/collections") ||
           p.endsWith("/universes") ||
           p.endsWith("/similar")
@@ -344,6 +414,7 @@
 
       function isSessionStorageApiRouteClient(urlStr) {
         const p = extractBrowserApiPathClient(urlStr);
+        if (isPersonSearchApiUrlClient(urlStr, p)) return false;
         return p.endsWith("/discover") || p.endsWith("/search");
       }
 
@@ -378,6 +449,7 @@
           if (stripChatId) sp.delete("chatId");
           sp.delete("skipSaved");
           sp.delete("skipSettings");
+          sp.delete("skipMeta");
           const entries = [];
           sp.forEach((val, key) => {
             entries.push([key, val]);
@@ -469,7 +541,7 @@
         if (p.endsWith("/logo") || p.endsWith("/logos") || p.endsWith("/translate")) {
           return 24 * 60 * 60 * 1000; // 24 Stunden persistent im Browser (statische Logos & Übersetzungen)
         }
-        if (p.endsWith("/details") || p.endsWith("/season") || p.endsWith("/person")) {
+        if (p.endsWith("/details") || p.endsWith("/season") || p.endsWith("/episode-story") || p.endsWith("/person") || isPersonSearchApiUrlClient(u, p)) {
           return 30 * 60 * 1000; // 30 Minuten persistent im Browser (0 Worker-Calls beim erneuten Öffnen!)
         }
         if (p.endsWith("/collections") || p.endsWith("/universes") || p.endsWith("/similar")) {
@@ -487,20 +559,31 @@
         return 0;
       }
 
+      let _cachedPersistentCacheIdx = null;
       function readPersistentCacheIndexClient() {
+        if (Array.isArray(_cachedPersistentCacheIdx)) {
+          return _cachedPersistentCacheIdx.slice();
+        }
         try {
           const raw = localStorage.getItem(BROWSER_PERSISTENT_CACHE_INDEX_KEY);
-          if (!raw) return [];
+          if (!raw) {
+            _cachedPersistentCacheIdx = [];
+            return [];
+          }
           const parsed = JSON.parse(raw);
-          return Array.isArray(parsed) ? parsed : [];
+          _cachedPersistentCacheIdx = Array.isArray(parsed) ? parsed : [];
+          return _cachedPersistentCacheIdx.slice();
         } catch (e) {
+          _cachedPersistentCacheIdx = [];
           return [];
         }
       }
 
       function writePersistentCacheIndexClient(idxList) {
+        const cleanList = Array.isArray(idxList) ? idxList.slice() : [];
+        _cachedPersistentCacheIdx = cleanList;
         try {
-          localStorage.setItem(BROWSER_PERSISTENT_CACHE_INDEX_KEY, JSON.stringify(Array.isArray(idxList) ? idxList : []));
+          localStorage.setItem(BROWSER_PERSISTENT_CACHE_INDEX_KEY, JSON.stringify(cleanList));
         } catch (e) {}
       }
 
@@ -529,6 +612,7 @@
             for (const lk of strayKeys) {
               try { localStorage.removeItem(lk); } catch (e) {}
             }
+            _cachedPersistentCacheIdx = [];
             try { localStorage.removeItem(BROWSER_PERSISTENT_CACHE_INDEX_KEY); } catch (e) {}
           } else {
             writePersistentCacheIndexClient(kept);
@@ -1362,11 +1446,28 @@
       async function triggerRandom() {
         const isMovie = state.type !== "s";
         triggerTmaHapticClient("medium");
+        if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
+        const recentSetLocal = new Set(state.recentRandomKeys);
+        if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
+          const localCandidates = state.items.filter(it => {
+            if (!it || !it.id) return false;
+            const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
+            return tc === state.type && !recentSetLocal.has(tc + "_" + it.id);
+          });
+          if (localCandidates.length > 0) {
+            const localPick = localCandidates[Math.floor(Math.random() * localCandidates.length)];
+            const localKey = state.type + "_" + localPick.id;
+            state.recentRandomKeys.push(localKey);
+            if (state.recentRandomKeys.length > 16) state.recentRandomKeys.shift();
+            window._openingViaRandomDice = true;
+            await openDetails(state.type, localPick.id, false, localPick.title || localPick.name || "", localPick.poster_path || "");
+            return;
+          }
+        }
         setBusyState(true, "🎲 Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit deinen aktiven Filtern...");
         try {
-          const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&bypass=1&skipSaved=1&skipSettings=1");
+          const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&bypass=1&skipSaved=1&skipSettings=1&skipMeta=1");
           if (r.items && r.items.length > 0) {
-            if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
             const recentSet = new Set(state.recentRandomKeys);
             const pick = r.items.find(it => it && it.id && !recentSet.has(state.type + "_" + it.id)) || r.items[0];
             const pickKey = state.type + "_" + pick.id;
@@ -1430,7 +1531,8 @@
         const companyQueryParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
         const skipDiscoverSavedParam = (pageNum === 1 && typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
         const skipDiscoverSettingsParam = (pageNum === 1 && typeof isLocalSettingsHydratedClient === "function" && isLocalSettingsHydratedClient()) ? "&skipSettings=1" : "";
-        const discoverUrl = API_BASE + "/discover?type=" + type + "&genreId=" + genreId + "&mode=" + mode + "&sort=" + sort + "&page=" + pageNum + "&bypass=" + (bypass ? "1" : "0") + companyQueryParam + skipDiscoverSavedParam + skipDiscoverSettingsParam;
+        const skipDiscoverMetaParam = (pageNum === 1 && typeof MOVIE_GENRES_CLIENT === "object" && typeof SERIES_GENRES_CLIENT === "object") ? "&skipMeta=1" : "";
+        const discoverUrl = API_BASE + "/discover?type=" + type + "&genreId=" + genreId + "&mode=" + mode + "&sort=" + sort + "&page=" + pageNum + "&bypass=" + (bypass ? "1" : "0") + companyQueryParam + skipDiscoverSavedParam + skipDiscoverSettingsParam + skipDiscoverMetaParam;
         const isInstantFromCache = hasFreshBrowserApiCacheClient(discoverUrl);
         if (!isInstantFromCache) {
           const existingGrid = document.getElementById("resultsGridContainer");
@@ -1448,7 +1550,7 @@
           state.hasMorePages = Boolean(res.hasMore ?? (pageNum < state.totalPages));
           if (res.genres && typeof res.genres === "object") {
             state.genres = res.genres;
-          } else if (!state.genres || Object.keys(state.genres).length === 0) {
+          } else {
             state.genres = type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
           }
           syncSearchGenreSelectDom();
@@ -2544,6 +2646,7 @@
           if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
           state.currentUniverseId = r.id || uniId;
           state.currentUniverseName = r.name || "Filmuniversum";
+          state.currentUniverseIcon = r.icon || "🌌";
           state.currentCollectionId = null;
           state.items = r.items || [];
           rebuildHeroSlides(state.items);
@@ -4474,13 +4577,13 @@
           return;
         }
 
-        const isTvSpotlight = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const isCompactSpotlight = Boolean(document.body && document.body.getAttribute("data-device") === "tv") || (window.innerWidth || 1024) <= 640;
         gridEl.innerHTML = filtered.slice(0, 24).map(it => {
           const tc = it.media_type === "tv" || it.type === "s" ? "s" : "m";
           const itemTitle = String(it.title || it.name || "Titel").trim();
           const isCur = state.activeDetails && String(state.activeDetails.id) === String(it.id);
           const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
-          const pUrl = resolvePosterUrlClient(it.poster_path, isTvSpotlight ? "w185" : "w342", it.external_poster_url || it.poster || "") || fbSvg;
+          const pUrl = resolvePosterUrlClient(it.poster_path, isCompactSpotlight ? "w185" : "w342", it.external_poster_url || it.poster || "") || fbSvg;
           const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
           const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
           const subLine = [yearStr, voteStr, tc === "s" ? "Serie" : "Film"].filter(Boolean).join(" · ");
@@ -4637,8 +4740,8 @@
             return;
           }
           if (wrap) wrap.style.display = "flex";
-          const isTvSim = !!(document.body && document.body.dataset && document.body.dataset.device === "tv");
-          const simPosterSize = isTvSim ? "w185" : "w342";
+          const isCompactSim = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
+          const simPosterSize = isCompactSim ? "w185" : "w342";
           track.innerHTML = items.slice(0, 16).map(it => {
             const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : type);
             const itemTitle = String(it.title || it.name || "Titel").trim();
@@ -4705,8 +4808,8 @@
             return;
           }
           if (wrap) wrap.style.display = "flex";
-          const isTvCol = !!(document.body && document.body.dataset && document.body.dataset.device === "tv");
-          const colPosterSize = isTvCol ? "w185" : "w342";
+          const isCompactCol = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
+          const colPosterSize = isCompactCol ? "w185" : "w342";
           track.innerHTML = items.map(it => {
             const tc = it.media_type === "tv" ? "s" : "m";
             const itemTitle = String(it.title || it.name || "Titel").trim();

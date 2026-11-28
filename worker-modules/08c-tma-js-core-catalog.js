@@ -954,17 +954,22 @@
       function applyUiScaleToDom() {
         const root = document.documentElement;
         const w = window.innerWidth || 1024;
-        // Auf 1080p-Laptop/PC (>= 900px) entspricht 100% Standardgröße direkt dem gewünschten 145%-Kino-Feeling!
-        const desktopCinemaBoost = w >= 900 ? 1.42 : (w >= 700 ? 1.15 : 1.0);
+        const isTvDev = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        // Android TV / Fire TV nutzen bereits 200% System-Skalierung (960x540 CSS-px auf 1080p/4K) ->
+        // KEIN 1.42x Desktop-Boost auf TV, sondern saubere 10-Foot-Proportionen passend zum echten CSS-Viewport!
+        const desktopCinemaBoost = isTvDev
+          ? (w >= 1600 ? 1.18 : (w >= 1200 ? 1.0 : 0.85))
+          : (w >= 900 ? 1.42 : (w >= 700 ? 1.15 : 1.0));
         const sAll = Math.min(1.65, Math.max(0.65, Number(uiScale.all || 100) / 100));
         const sText = Math.min(1.65, Math.max(0.7, Number(uiScale.text || 100) / 100));
         const sCover = Math.min(1.85, Math.max(0.65, Number(uiScale.cover || 100) / 100));
         const sMenu = Math.min(1.55, Math.max(0.7, Number(uiScale.menu || 100) / 100));
+        const menuBoost = isTvDev ? Math.min(1.05, desktopCinemaBoost) : Math.min(1.22, desktopCinemaBoost);
         root.style.setProperty("--desktop-cinema-boost", desktopCinemaBoost.toFixed(3));
         root.style.setProperty("--scale-all", (sAll * desktopCinemaBoost).toFixed(3));
         root.style.setProperty("--scale-text", (sText * sAll * desktopCinemaBoost).toFixed(3));
         root.style.setProperty("--scale-cover", (sCover * sAll * desktopCinemaBoost).toFixed(3));
-        root.style.setProperty("--scale-menu", (sMenu * sAll * Math.min(1.22, desktopCinemaBoost)).toFixed(3));
+        root.style.setProperty("--scale-menu", (sMenu * sAll * menuBoost).toFixed(3));
       }
       applyUiScaleToDom();
 
@@ -1027,7 +1032,23 @@
       window.addEventListener("resize", () => {
         if (_clientResizeDebounceTimer) clearTimeout(_clientResizeDebounceTimer);
         _clientResizeDebounceTimer = setTimeout(detectClientDeviceAndAdapt, 150);
-      });
+      }, { passive: true });
+
+      let _uiScaleLocalPersistTimer = null;
+      function schedulePersistUiScaleLocalClient() {
+        if (_uiScaleLocalPersistTimer) clearTimeout(_uiScaleLocalPersistTimer);
+        _uiScaleLocalPersistTimer = setTimeout(() => {
+          _uiScaleLocalPersistTimer = null;
+          const writeScale = () => {
+            try { localStorage.setItem("tma_ui_scale", JSON.stringify(uiScale)); } catch (_e) {}
+          };
+          if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            window.requestIdleCallback(writeScale, { timeout: 1000 });
+          } else {
+            writeScale();
+          }
+        }, 200);
+      }
 
       let _uiScalePersistDebounceTimer = null;
       function schedulePersistUiScaleRemoteClient() {
@@ -1046,7 +1067,7 @@
       function setUiScaleValue(key, val, persistRemote = true) {
         const clamped = Math.min(160, Math.max(65, Number(val) || 100));
         uiScale[key] = clamped;
-        try { localStorage.setItem("tma_ui_scale", JSON.stringify(uiScale)); } catch (e) {}
+        schedulePersistUiScaleLocalClient();
         applyUiScaleToDom();
         if (state && state.sidebarOpen) renderFilterSidebarContent(false);
         const labelPrefix = key === "all" ? "🔍 Zoom" : key === "text" ? "🔤 Textgröße" : key === "cover" ? "🖼️ Covergröße" : "🎛️ Menügröße";
@@ -2588,7 +2609,7 @@
           addedAt: Date.now()
         };
         recentViewedList = [entry, ...recentViewedList.filter(x => !(x.id === entry.id && x.type === entry.type))].slice(0, 40);
-        try { localStorage.setItem("tma_recent_viewed", JSON.stringify(recentViewedList)); } catch (e) {}
+        schedulePersistRecentViewedClient();
         refreshRecentViewedStripDom();
         syncRightMenuBadgesClient();
         if (state.rightMenuTab === "recent") {
@@ -2596,12 +2617,28 @@
         }
       }
 
+      let persistRecentViewedTimer = null;
+      function schedulePersistRecentViewedClient() {
+        if (persistRecentViewedTimer) clearTimeout(persistRecentViewedTimer);
+        persistRecentViewedTimer = setTimeout(() => {
+          persistRecentViewedTimer = null;
+          const writeRecent = () => {
+            try { localStorage.setItem("tma_recent_viewed", JSON.stringify(recentViewedList)); } catch (_e) {}
+          };
+          if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            window.requestIdleCallback(writeRecent, { timeout: 1200 });
+          } else {
+            writeRecent();
+          }
+        }, 120);
+      }
+
       function removeRecentViewedItem(ev, typeCode, id) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const tc = typeCode === "s" ? "s" : "m";
         const numId = Number(id);
         recentViewedList = recentViewedList.filter(x => !(x.type === tc && Number(x.id) === numId));
-        try { localStorage.setItem("tma_recent_viewed", JSON.stringify(recentViewedList)); } catch (e) {}
+        schedulePersistRecentViewedClient();
         refreshRecentViewedStripDom();
         syncRightMenuBadgesClient();
         if (state.rightMenuTab === "recent") {
@@ -2612,6 +2649,10 @@
 
       function clearAllRecentViewed() {
         recentViewedList = [];
+        if (persistRecentViewedTimer) {
+          clearTimeout(persistRecentViewedTimer);
+          persistRecentViewedTimer = null;
+        }
         try { localStorage.removeItem("tma_recent_viewed"); } catch (e) {}
         refreshRecentViewedStripDom();
         syncRightMenuBadgesClient();
@@ -4241,9 +4282,9 @@
         const rawList = imgs.length > 0
           ? imgs
           : Array.from(document.querySelectorAll("#resultsGridContainer img.lazy-cover-img[data-lazy-src]")).slice(0, 20);
-        const listToLoad = isTvMode ? rawList.slice(0, 8) : rawList;
+        const listToLoad = rawList.slice(0, isTvMode ? 8 : 12);
         if (!listToLoad.length) return;
-        const batchSize = isTvMode ? 4 : 8;
+        const batchSize = isTvMode ? 4 : 6;
         let idx = 0;
         const loadBatch = () => {
           if (!catalogCoversUnlocked) return;
@@ -4309,7 +4350,7 @@
         }
         const bpUrl = typeof resolveHeroSlideBackdropUrlClient === "function" ? resolveHeroSlideBackdropUrlClient(slideObj) : "";
         const posterUrl = typeof resolveHeroSlidePosterUrlClient === "function" ? resolveHeroSlidePosterUrlClient(slideObj, "w780") : "";
-        const isPortraitViewport = (window.innerWidth || 1024) <= 640 || (window.innerHeight > window.innerWidth);
+        const isPortraitViewport = (window.innerHeight || 768) > (window.innerWidth || 1024);
         const primaryUrl = isPortraitViewport ? (posterUrl || bpUrl) : (bpUrl || posterUrl);
         if (primaryUrl) {
           await preloadSingleImageUrlClient(primaryUrl, highPriority);
@@ -4694,10 +4735,10 @@
         if (mySeq !== heroWaterfallSeq) return;
 
         // Stufe 2: Ab Slide 2 parallel die sichtbaren Katalog-Cover vorladen + IntersectionObserver freischalten,
-        // während weitere Slides nacheinander geladen werden (auf Android TV max. 2 Slides vorladen für RAM/GPU-Schonung).
+        // während weitere Slides nacheinander geladen werden (universal begrenzt: max. 3 Slides vorab auf Desktop/Mobil, 2 auf TV).
         unlockCatalogCoversLoadingClient(true);
         const isTvMode = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-        const maxWaterfallSlides = isTvMode ? Math.min(slidesSnapshot.length, 2) : slidesSnapshot.length;
+        const maxWaterfallSlides = Math.min(slidesSnapshot.length, isTvMode ? 2 : 3);
         for (let i = 1; i < maxWaterfallSlides; i++) {
           if (mySeq !== heroWaterfallSeq) return;
           await preloadHeroSlideAssetsPairClient(slidesSnapshot[i], false);
@@ -4866,13 +4907,15 @@
 
       let windowResizeDebounceTimer = null;
       window.addEventListener("resize", () => {
-        if ((window.innerWidth || 1024) > 760) {
-          const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
-          if (hdr) hdr.classList.remove("mobile-search-expanded");
-        }
         if (windowResizeDebounceTimer) clearTimeout(windowResizeDebounceTimer);
         windowResizeDebounceTimer = setTimeout(() => {
           windowResizeDebounceTimer = null;
+          if ((window.innerWidth || 1024) > 760) {
+            const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
+            if (hdr && hdr.classList.contains("mobile-search-expanded")) {
+              hdr.classList.remove("mobile-search-expanded");
+            }
+          }
           syncHeroSearchPlaceholderAndToggleBtnClient();
           syncExpandableDescriptionsOverflowClient();
         }, 90);
