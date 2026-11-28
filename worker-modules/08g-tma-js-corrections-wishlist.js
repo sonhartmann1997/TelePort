@@ -1506,9 +1506,47 @@
         wishlistCacheLoadedAt = Date.now();
         wishlistCacheChatId = String(cid !== undefined ? cid : (chatId || ""));
       }
+      const WISHLIST_LS_PREFIX = "tma_wl_swr_v1_";
+      const WISHLIST_LS_MAX_AGE_MS = 1800000;
+      function getWishlistStorageKey(cid) {
+        const cleanCid = String(cid || "").trim();
+        return cleanCid && cleanCid !== "guest" ? (WISHLIST_LS_PREFIX + cleanCid) : "";
+      }
+      function readPersistedWishlistSwrClient(cid) {
+        const key = getWishlistStorageKey(cid);
+        if (!key) return null;
+        try {
+          const raw = localStorage.getItem(key);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          if (!parsed || !Array.isArray(parsed.items) || !parsed.ts) return null;
+          if ((Date.now() - Number(parsed.ts)) > WISHLIST_LS_MAX_AGE_MS) return null;
+          return parsed;
+        } catch (_e) {
+          return null;
+        }
+      }
+      function writePersistedWishlistSwrClient(cid, items, folders) {
+        const key = getWishlistStorageKey(cid);
+        if (!key) return;
+        try {
+          if (Array.isArray(items) && items.length <= 800) {
+            localStorage.setItem(key, JSON.stringify({
+              ts: Date.now(),
+              items,
+              folders: Array.isArray(folders) ? folders : []
+            }));
+          }
+        } catch (_e) {}
+      }
       function invalidateClientWishlistCache() {
+        const prevCid = wishlistCacheChatId || String(chatId || "");
         wishlistCacheLoadedAt = 0;
         wishlistCacheChatId = "";
+        try {
+          const k = getWishlistStorageKey(prevCid);
+          if (k) localStorage.removeItem(k);
+        } catch (_e) {}
       }
       window.isClientWishlistCacheFresh = isClientWishlistCacheFresh;
       window.markClientWishlistCacheFresh = markClientWishlistCacheFresh;
@@ -1521,6 +1559,9 @@
         if (folderFilter !== undefined) state.wlFolder = folderFilter;
         state.currentView = "wishlist";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
+        if (typeof window.notifyTvSyncViewChangedClient === "function") {
+          window.notifyTvSyncViewChangedClient("wishlist", { refId: state.wlFolder || "root" });
+        }
         const root = document.getElementById("appRoot");
         if (!state.isAuthenticated) {
           root.innerHTML = '<div class="section">' +
@@ -1538,11 +1579,23 @@
           return;
         }
         const curCid = String(chatId || "");
-        const hasWarmWishlistForUser =
+        let hasWarmWishlistForUser =
           wishlistCacheLoadedAt > 0 &&
           wishlistCacheChatId === curCid &&
           Array.isArray(state.cachedWishlistItems);
-        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
+        let hydratedFromStorage = false;
+        if (!forceRefresh && !hasWarmWishlistForUser) {
+          const stored = readPersistedWishlistSwrClient(curCid);
+          if (stored) {
+            state.cachedWishlistItems = stored.items;
+            state.cachedWishlistFolders = Array.isArray(stored.folders) ? stored.folders : [];
+            wishlistCacheChatId = curCid;
+            wishlistCacheLoadedAt = Number(stored.ts) || 0;
+            hasWarmWishlistForUser = true;
+            hydratedFromStorage = true;
+          }
+        }
+        const isFreshWishlistCache = !hydratedFromStorage && hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
         if (!forceRefresh && isFreshWishlistCache) {
           renderWishlistViewDomOnly();
           return;
@@ -1565,6 +1618,7 @@
           state.cachedWishlistFolders = folders;
           wishlistCacheLoadedAt = Date.now();
           wishlistCacheChatId = curCid;
+          writePersistedWishlistSwrClient(curCid, allItems, folders);
 
           savedKeysSet.clear();
           allItems.forEach(it => {

@@ -17,6 +17,7 @@
   const tvSyncMemoryPairs = new Map();
   const tvSyncMemoryRooms = new Map();
   const tvSyncPresenceLastCleanupMap = new Map();
+  const tvSyncPresenceListCache = new Map();
   const tvPairApproveRateMap = new Map();
   const tvPairStartRateMap = new Map();
   const botCodeCreateRateMap = new Map();
@@ -1961,6 +1962,7 @@
             } else {
               tvSyncMemoryRooms.set(roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "presence", device_id: deviceId, device_label: deviceLabel, payload_json: payloadStr, seq: 0, updated_at: now, expires_at: expiresAt });
             }
+            tvSyncPresenceListCache.delete(ownerId);
             return new Response(JSON.stringify({ ok: true, deviceId, deviceLabel, expiresAt }), { status: 200, headers: corsHeaders });
           }
 
@@ -1975,10 +1977,15 @@
                 tvSyncMemoryRooms.delete(`state:${ownerId}:${deviceId}`);
               }
             }
+            tvSyncPresenceListCache.delete(ownerId);
             return new Response(JSON.stringify({ ok: true }), { status: 200, headers: corsHeaders });
           }
 
-          // action === "list"
+          // action === "list" (10s Isolate-RAM-Cache spart D1-Reads bei mehrfachem Öffnen des Sofa-Remote-Menüs)
+          const cachedPresenceEntry = tvSyncPresenceListCache.get(ownerId);
+          if (cachedPresenceEntry && (now - cachedPresenceEntry.ts) < 10000) {
+            return new Response(cachedPresenceEntry.payloadStr, { status: 200, headers: corsHeaders });
+          }
           let rows = [];
           if (tvDb) {
             const q = await tvDb.prepare(
@@ -2001,7 +2008,13 @@
               updatedAt: Number(r.updated_at || 0)
             };
           });
-          return new Response(JSON.stringify({ ok: true, devices }), { status: 200, headers: corsHeaders });
+          const listPayloadStr = JSON.stringify({ ok: true, devices });
+          if (tvSyncPresenceListCache.size >= 256) {
+            const oldestOwner = tvSyncPresenceListCache.keys().next().value;
+            if (oldestOwner !== undefined) tvSyncPresenceListCache.delete(oldestOwner);
+          }
+          tvSyncPresenceListCache.set(ownerId, { ts: now, payloadStr: listPayloadStr });
+          return new Response(listPayloadStr, { status: 200, headers: corsHeaders });
         }
 
         if (path === "/api/tma/tv-sync/signal" && request.method === "POST") {
@@ -5944,6 +5957,20 @@
           return [];
         };
 
+        const splitMovieStreamsAndDownloads = (allMovieRows, extraDownloads = null) => {
+          const rowsArr = Array.isArray(allMovieRows) ? allMovieRows : [];
+          const downloads = extractSeriesDownloadsFromRows(rowsArr, extraDownloads);
+          const streams = rowsArr.filter(r =>
+            r &&
+            !r.is_download_only &&
+            !r.isDownloadOnly &&
+            r.codec !== "ARCHIVE" &&
+            Number(r.is_bonus || 0) !== 2 &&
+            !(typeof isArchiveFilenameOrText === "function" && isArchiveFilenameOrText(r.raw_filename || "", r.raw_caption || ""))
+          );
+          return { streams, downloads };
+        };
+
         let savedList = [];
         let movieFiles = [];
         let seriesEpisodeFiles = [];
@@ -5953,14 +5980,18 @@
         if (detailsBase) {
           // Edge-Cache-Treffer: 0 TMDb/YouTube/KinoCheck/ClearLogo-Subrequests – nur leichte Nutzer-/VIP-Daten nachladen!
           const targetId = detailsBase.id;
-          [savedList, movieFiles, botUsername, seriesEpisodeFiles, mediaDownloads] = await Promise.all([
+          let rawMovieAllRows = [];
+          [savedList, rawMovieAllRows, botUsername, seriesEpisodeFiles] = await Promise.all([
             (auth.isAuthenticated && !skipSavedRead) ? getSavedList(env, chatId).catch(() => []) : Promise.resolve([]),
-            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, targetId).catch(() => []) : Promise.resolve([]),
+            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, targetId, true).catch(() => []) : Promise.resolve([]),
             detailsBase.botUsername ? Promise.resolve(detailsBase.botUsername) : tgApi(env).getBotUsername(env).catch(() => ""),
-            fetchSeriesEpisodeFilesOnce(targetId),
-            (isMovie && canSeeStreams) ? getMediaDownloadsFromD1(env, typeCode, targetId, null).catch(() => []) : Promise.resolve([])
+            fetchSeriesEpisodeFilesOnce(targetId)
           ]);
-          if (!isMovie && canSeeStreams) {
+          if (isMovie && canSeeStreams) {
+            const split = splitMovieStreamsAndDownloads(rawMovieAllRows);
+            movieFiles = split.streams;
+            mediaDownloads = split.downloads;
+          } else if (!isMovie && canSeeStreams) {
             mediaDownloads = extractSeriesDownloadsFromRows(seriesEpisodeFiles);
           }
         } else {
@@ -5982,12 +6013,12 @@
 
           let resolvedLogoPath = "";
           let resolvedTrailersPack = null;
-          [savedList, movieFiles, botUsername, seriesEpisodeFiles, mediaDownloads, resolvedLogoPath, resolvedTrailersPack] = await Promise.all([
+          let rawMovieAllRows = [];
+          [savedList, rawMovieAllRows, botUsername, seriesEpisodeFiles, resolvedLogoPath, resolvedTrailersPack] = await Promise.all([
             (auth.isAuthenticated && !skipSavedRead) ? getSavedList(env, chatId).catch(() => []) : Promise.resolve([]),
-            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, details.id).catch(() => []) : Promise.resolve([]),
+            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, details.id, true).catch(() => []) : Promise.resolve([]),
             tgApi(env).getBotUsername(env).catch(() => ""),
             fetchSeriesEpisodeFilesOnce(details.id),
-            (isMovie && canSeeStreams) ? getMediaDownloadsFromD1(env, typeCode, details.id, details).catch(() => []) : Promise.resolve([]),
             resolveMediaClearLogoPath(env, typeCode, details.id, details.logo_path || "").catch(() => details.logo_path || ""),
             typeof resolveTrailerCandidatesWithFallbacks === "function"
               ? resolveTrailerCandidatesWithFallbacks(env, typeCode, details, rawCandidateKeys, details.trailerCandidatesMeta).catch(() => ({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
@@ -5995,7 +6026,11 @@
                   ? verifyEmbeddableYoutubeCandidates(rawCandidateKeys).then(keys => ({ keys, meta: details.trailerCandidatesMeta || {}, source: keys.length ? "tmdb" : "none" })).catch(() => ({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
                   : Promise.resolve({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
           ]);
-          if (!isMovie && canSeeStreams) {
+          if (isMovie && canSeeStreams) {
+            const split = splitMovieStreamsAndDownloads(rawMovieAllRows, details.downloads);
+            movieFiles = split.streams;
+            mediaDownloads = split.downloads;
+          } else if (!isMovie && canSeeStreams) {
             mediaDownloads = extractSeriesDownloadsFromRows(seriesEpisodeFiles, details.downloads);
           }
 
@@ -6264,14 +6299,8 @@
               const d1Sim = await fetchVipStreamsDiscoverFromD1(env, typeCode, "all", "trend", 1, sortBy, settings, 16);
               if (d1Sim && Array.isArray(d1Sim.items)) {
                 const seenIds = new Set([String(id), ...visibleItems.map(x => String(x.id))]);
-                const extraVip = await attachVipQualitiesToMediaList(
-                  env,
-                  d1Sim.items.filter(x => x && x.id && !seenIds.has(String(x.id))),
-                  typeCode,
-                  hasVipStreamAccess
-                );
-                for (const ex of extraVip) {
-                  if (ex && ex.vipQuality && !seenIds.has(String(ex.id))) {
+                for (const ex of d1Sim.items) {
+                  if (ex && ex.id && ex.vipQuality && !seenIds.has(String(ex.id))) {
                     seenIds.add(String(ex.id));
                     visibleItems.push(ex);
                     if (visibleItems.length >= 12) break;
@@ -7946,7 +7975,32 @@
               await removeItemByUid(env, targetChatId, existing.uid);
               scheduleBackgroundWork(() => pushSingleItemToTmdbWatchlist(env, targetChatId, body.type, body.id, false));
             } else {
-              await fetchAndSaveById(env, targetChatId, body.type, body.id, contentType === "series" ? "cat_series" : "cat_movies");
+              let cachedEdgeMeta = null;
+              try {
+                const wlTypeCode = body.type === "s" ? "s" : "m";
+                const wlIdStr = String(body.id || "").trim();
+                const edgeCacheWl = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+                if (edgeCacheWl && /^\d+$/.test(wlIdStr)) {
+                  const detKey = new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${wlTypeCode}&id=${encodeURIComponent(wlIdStr)}`, { method: "GET" });
+                  const hit = await edgeCacheWl.match(detKey);
+                  if (hit && hit.ok) {
+                    const parsed = await hit.json().catch(() => null);
+                    if (parsed && parsed.title) {
+                      cachedEdgeMeta = {
+                        title: parsed.title,
+                        year: parsed.year || "K. A.",
+                        fsk: parsed.fsk || "Ungeprüft",
+                        vote_average: Number(parsed.vote || 0) || 0,
+                        rating: Number(parsed.vote || 0) || 0,
+                        poster_path: parsed.poster_path || "",
+                        poster: parsed.poster_path || parsed.external_poster_url || "",
+                        genres: parsed.genres || ""
+                      };
+                    }
+                  }
+                }
+              } catch (_e) {}
+              await fetchAndSaveById(env, targetChatId, body.type, body.id, contentType === "series" ? "cat_series" : "cat_movies", cachedEdgeMeta);
               scheduleBackgroundWork(() => pushSingleItemToTmdbWatchlist(env, targetChatId, body.type, body.id, true));
             }
             await flushUserSession(env, targetChatId);

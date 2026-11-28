@@ -3706,40 +3706,42 @@
         memoryFallback.set(rowsCacheKey, { rows, ts: Date.now() });
       }
 
-      // Ergänze Einträge aus Memory-Fallback (falls D1 nicht gebunden oder im selben Isolate frisch importiert)
-      const seenIds = new Set(rows.map(r => Number(r.tmdb_id)));
-      const memPrefix = isMovie ? "d1_catalog_movie_" : "d1_catalog_series_";
-      for (const [k, v] of memoryFallback.entries()) {
-        if (k.startsWith(memPrefix) && v && v.id && !seenIds.has(Number(v.id))) {
-          const tid = Number(v.id);
-          const hasMemStream = isMovie
-            ? Boolean(Array.isArray(memoryFallback.get(`d1_movie_files_${tid}`)) && memoryFallback.get(`d1_movie_files_${tid}`).length > 0)
-            : Boolean(memoryFallback.get(`d1_series_best_quality_${tid}`));
-          if (!hasMemStream) continue;
-          seenIds.add(tid);
-          const memQual = isMovie
-            ? (memoryFallback.get(`d1_movie_files_${tid}`)?.[0]?.quality || "1080p")
-            : (memoryFallback.get(`d1_series_best_quality_${tid}`) || "1080p");
-          rows.push({
-            tmdb_id: tid,
-            title: v.title || v.name || "Unbekannt",
-            release_date: v.releaseDate || v.release_date || v.first_air_date || "Keine Angabe",
-            fsk: v.fsk || "FSK Keine Angabe",
-            vote_average: Number(v.vote_average || 0),
-            poster_path: v.poster_path || null,
-            backdrop_path: v.backdrop_path || null,
-            overview: v.overview || "",
-            ext_popularity: Number(v.popularity || 0),
-            ext_poster: v.external_poster_url || "",
-            ext_genres_json: Array.isArray(v.genresList) ? JSON.stringify(v.genresList) : null,
-            ext_studios_json: Array.isArray(v.studiosList) ? JSON.stringify(v.studiosList) : null,
-            ext_studios_text: v.studios || "",
-            ext_providers_json: Array.isArray(v.providerIds) ? JSON.stringify(v.providerIds) : null,
-            item_updated_at: Date.now(),
-            latest_stream_at: Date.now(),
-            stream_count: 1,
-            best_quality: memQual
-          });
+      // Ergänze Einträge aus Memory-Fallback NUR wenn D1 nicht gebunden ist (spart O(N)-RAM-Scan bei jedem VIP-Discover-Aufruf!)
+      if (!db) {
+        const seenIds = new Set(rows.map(r => Number(r.tmdb_id)));
+        const memPrefix = isMovie ? "d1_catalog_movie_" : "d1_catalog_series_";
+        for (const [k, v] of memoryFallback.entries()) {
+          if (k.startsWith(memPrefix) && v && v.id && !seenIds.has(Number(v.id))) {
+            const tid = Number(v.id);
+            const hasMemStream = isMovie
+              ? Boolean(Array.isArray(memoryFallback.get(`d1_movie_files_${tid}`)) && memoryFallback.get(`d1_movie_files_${tid}`).length > 0)
+              : Boolean(memoryFallback.get(`d1_series_best_quality_${tid}`));
+            if (!hasMemStream) continue;
+            seenIds.add(tid);
+            const memQual = isMovie
+              ? (memoryFallback.get(`d1_movie_files_${tid}`)?.[0]?.quality || "1080p")
+              : (memoryFallback.get(`d1_series_best_quality_${tid}`) || "1080p");
+            rows.push({
+              tmdb_id: tid,
+              title: v.title || v.name || "Unbekannt",
+              release_date: v.releaseDate || v.release_date || v.first_air_date || "Keine Angabe",
+              fsk: v.fsk || "FSK Keine Angabe",
+              vote_average: Number(v.vote_average || 0),
+              poster_path: v.poster_path || null,
+              backdrop_path: v.backdrop_path || null,
+              overview: v.overview || "",
+              ext_popularity: Number(v.popularity || 0),
+              ext_poster: v.external_poster_url || "",
+              ext_genres_json: Array.isArray(v.genresList) ? JSON.stringify(v.genresList) : null,
+              ext_studios_json: Array.isArray(v.studiosList) ? JSON.stringify(v.studiosList) : null,
+              ext_studios_text: v.studios || "",
+              ext_providers_json: Array.isArray(v.providerIds) ? JSON.stringify(v.providerIds) : null,
+              item_updated_at: Date.now(),
+              latest_stream_at: Date.now(),
+              stream_count: 1,
+              best_quality: memQual
+            });
+          }
         }
       }
 

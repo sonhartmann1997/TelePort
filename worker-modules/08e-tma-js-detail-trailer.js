@@ -41,9 +41,25 @@
         if (m) m.innerHTML = "";
       }
 
-      async function openPersonView(personId, personName) {
+      async function openPersonView(personId, personName, sortOverride = null) {
         closeDetailModalForViewNavigationClient();
         closeAutocomplete();
+        const effSort = sortOverride || state.sort || "pop_desc";
+        if (sortOverride) state.sort = sortOverride;
+        if (
+          state.currentView === "person" &&
+          String(state.currentPersonId || "") === String(personId || "") &&
+          Array.isArray(state.items) &&
+          state.items.length > 0
+        ) {
+          state.items = sortMediaItemsLocallyClient(state.items, effSort, "pop_desc");
+          renderDiscover("🌟 Person: " + (state.currentPersonName || personName || "Person"));
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("person", { refId: personId, refName: state.currentPersonName || personName || "Person" });
+          }
+          if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+          return;
+        }
         state.isSearchMode = true;
         state.currentView = "person";
 
@@ -59,7 +75,7 @@
         const personUrl =
           API_BASE + "/search?personId=" + encodeURIComponent(personId) +
           "&q=" + encodeURIComponent(personName || "") +
-          "&sort=" + encodeURIComponent(state.sort);
+          "&sort=" + encodeURIComponent(effSort);
         const isInstantPerson = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(personUrl);
         if (!isInstantPerson) {
           setBusyState(true, '🌟 Lade Filme & Serien mit "' + (personName || personId) + '"...');
@@ -71,6 +87,9 @@
           state.hasMorePages = false;
           state.currentPersonName = res.personName || personName || "Person";
           renderDiscover("🌟 Person: " + state.currentPersonName);
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("person", { refId: personId, refName: state.currentPersonName });
+          }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
         } finally {
           if (!isInstantPerson) setBusyState(false);
@@ -174,6 +193,7 @@
             state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
             rebuildHeroSlides(state.items);
             renderDiscover("🍿 Filmreihe: " + (state.currentCollectionName || "Kollektion"));
+            if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             return;
           }
@@ -184,6 +204,7 @@
             state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
             rebuildHeroSlides(state.items);
             renderDiscover((state.currentUniverseIcon || "🌌") + " " + (state.currentUniverseName || "Filmuniversum"));
+            if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             return;
           }
@@ -193,6 +214,7 @@
           if (Array.isArray(state.items) && state.items.length > 0) {
             state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
             renderDiscover("🌟 Person: " + (state.currentPersonName || "Person"));
+            if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             return;
           }
@@ -203,6 +225,7 @@
             state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
             if (state.items.length >= 2) rebuildHeroSlides(state.items);
             renderDiscover("🔍 Suchergebnisse: " + state.searchQuery);
+            if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             return;
           }
@@ -2625,6 +2648,21 @@
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
+        if (
+          state.currentView === "collection" &&
+          String(state.currentCollectionId || "") === String(colId || "") &&
+          Array.isArray(state.items) &&
+          state.items.length > 0
+        ) {
+          state.items = sortMediaItemsLocallyClient(state.items, effSort, "year_asc");
+          rebuildHeroSlides(state.items);
+          renderDiscover("🍿 Filmreihe: " + (state.currentCollectionName || "Kollektion"));
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("collection", { refId: state.currentCollectionId, refName: state.currentCollectionName });
+          }
+          if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+          return;
+        }
         const colUrl = API_BASE + "/collections?id=" + encodeURIComponent(colId) + "&sort=" + encodeURIComponent(effSort);
         const isInstantCol = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(colUrl);
         if (!isInstantCol) setBusyState(true, "🍿 Lade Filmreihe...");
@@ -2640,6 +2678,9 @@
           state.items = r.items || [];
           rebuildHeroSlides(state.items);
           renderDiscover("🍿 Filmreihe: " + (r.name || "Kollektion"));
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("collection", { refId: state.currentCollectionId, refName: state.currentCollectionName });
+          }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(true);
         } finally {
           if (!isInstantCol) setBusyState(false);
@@ -2650,6 +2691,21 @@
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
+        if (
+          state.currentView === "universe" &&
+          String(state.currentUniverseId || "") === String(uniId || "") &&
+          Array.isArray(state.items) &&
+          state.items.length > 0
+        ) {
+          state.items = sortMediaItemsLocallyClient(state.items, effSort, "year_asc");
+          rebuildHeroSlides(state.items);
+          renderDiscover((state.currentUniverseIcon || "🌌") + " " + (state.currentUniverseName || "Filmuniversum"));
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("universe", { refId: state.currentUniverseId, refName: state.currentUniverseName });
+          }
+          if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+          return;
+        }
         const uniUrl = API_BASE + "/universes?id=" + encodeURIComponent(uniId) + "&sort=" + encodeURIComponent(effSort);
         const isInstantUni = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(uniUrl);
         if (!isInstantUni) setBusyState(true, "🌌 Lade Filmuniversum...");
@@ -2666,6 +2722,9 @@
           state.items = r.items || [];
           rebuildHeroSlides(state.items);
           renderDiscover((r.icon || "🌌") + " " + (r.name || "Filmuniversum"));
+          if (typeof window.notifyTvSyncViewChangedClient === "function") {
+            window.notifyTvSyncViewChangedClient("universe", { refId: state.currentUniverseId, refName: state.currentUniverseName });
+          }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(true);
         } finally {
           if (!isInstantUni) setBusyState(false);

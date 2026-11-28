@@ -3881,15 +3881,19 @@
   }
 
   // Titel speichern Helper (mit automatischer Kategorie-Zuordnung nach aktuellem Benutzerkontext!)
-  async function fetchAndSaveById(env, chatId, typeCode, itemId, folderId = null) {
+  async function fetchAndSaveById(env, chatId, typeCode, itemId, folderId = null, prefetchedDetails = null) {
     const contentType = typeCode === "m" ? "movie" : "series";
-    const details = contentType === "movie"
-      ? await fetchMovieDetails(env, itemId)
-      : await fetchSeriesDetails(env, itemId);
+    const details = (prefetchedDetails && prefetchedDetails.title)
+      ? prefetchedDetails
+      : (contentType === "movie"
+          ? await fetchMovieDetails(env, itemId)
+          : await fetchSeriesDetails(env, itemId));
 
     if (!details) return { saved: false, title: "Unbekannt", targetFolderId: "root" };
 
-    const releaseYear = details.releaseDate && details.releaseDate !== "Keine Angabe" ? details.releaseDate.split("-")[0] : "K. A.";
+    const releaseYear = details.releaseDate && details.releaseDate !== "Keine Angabe"
+      ? details.releaseDate.split("-")[0]
+      : (details.year || "K. A.");
     let effectiveFolderId = folderId;
     let category = contentType;
     let personName = null;

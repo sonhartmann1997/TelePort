@@ -3008,6 +3008,9 @@
         if (state.activeDetails && String(state.activeDetails.id) === String(seriesId)) {
           state.activeDetails._activeLoadedSeason = parsedSeasonNum;
         }
+        if (jumpToFirstEpisode && typeof window.notifyTvSyncSeasonSelectedClient === "function") {
+          window.notifyTvSyncSeasonSelectedClient(seriesId, parsedSeasonNum);
+        }
         // 0ms Optimistisches UI-Feedback beim Staffel-Tab-Wechsel
         const existingBox = document.getElementById("seasonBox");
         if (existingBox) {

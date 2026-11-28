@@ -1724,14 +1724,37 @@
         // Viewport-Aware Focus Recovery: Wenn man per Mausrad, Touch, Scrollbar oder rechtem Stick gescrollt hat
         // und der alte Fokus komplett außerhalb des sichtbaren Bereichs liegt, springt die Navigation direkt zum
         // besten im aktuellen Sichtfeld liegenden Element (statt off-screen weiterzuwandern oder zurückzureißen)!
-        const _curRecoveryRect = currentSpatialEl.getBoundingClientRect();
+        // WICHTIG: Sticky-/Fixed-Elemente (Header, Suchleiste, Dropdowns, Modals, TV-Elevator) sind IMMER im Sichtfeld
+        // und dürfen niemals als "off-screen" gewertet werden (ihre bottom-Koordinate liegt bei ~46–54px < 64px!).
+        const _isCurFixedOrOverlay = Boolean(
+          currentSpatialEl.id === "smartPageIndicatorBtn" ||
+          currentSpatialEl.id === "catalogBackToTopFab" ||
+          (currentSpatialEl.closest && (
+            currentSpatialEl.closest("header") ||
+            currentSpatialEl.closest(".search-bar-outer") ||
+            currentSpatialEl.closest("#searchAutocompleteBox") ||
+            currentSpatialEl.closest("#searchGenreDropdownOverlay") ||
+            currentSpatialEl.closest("#tvQuickJumpElevator") ||
+            currentSpatialEl.closest("#modalRoot") ||
+            currentSpatialEl.closest("#customDialogRoot") ||
+            currentSpatialEl.closest("#subModalOverlayRoot") ||
+            currentSpatialEl.closest("#personSpotlightOverlayRoot") ||
+            currentSpatialEl.closest("#lightboxRoot") ||
+            currentSpatialEl.closest("#manualNoTmdbConfirmModalOverlay")
+          ))
+        );
+        const _curRecoveryRect = _isCurFixedOrOverlay ? null : currentSpatialEl.getBoundingClientRect();
+        const _recTopBarRect = _curRecoveryRect ? document.getElementById("topUnifiedBar")?.getBoundingClientRect() : null;
+        const _recTopCut = _recTopBarRect && _recTopBarRect.bottom > 24 ? Math.max(40, _recTopBarRect.bottom - 6) : 50;
         const _isCurRecoveryOffscreen = Boolean(
-          _curRecoveryRect.bottom < 64 || _curRecoveryRect.top > window.innerHeight - 24
+          _curRecoveryRect && (
+            _curRecoveryRect.bottom < _recTopCut || _curRecoveryRect.top > window.innerHeight - 24
+          )
         );
         if ((userScrolledRecently || _isCurRecoveryOffscreen) && !state.sidebarOpen) {
           userScrolledRecently = false;
           if (_isCurRecoveryOffscreen) {
-            const vpTop = 58;
+            const vpTop = Math.max(54, _recTopCut + 4);
             const vpBot = window.innerHeight - 16;
             const fullyVisible = [];
             let bestPartial = null;
@@ -1739,6 +1762,7 @@
             for (let i = 0; i < list.length; i++) {
               const cand = list[i];
               if (cand.closest && (cand.closest("header") || cand.closest("#tvQuickJumpElevator"))) continue;
+              if (cand.classList && (cand.classList.contains("hero-meta-year") || cand.classList.contains("hero-meta-genre"))) continue;
               const r = cand.getBoundingClientRect();
               if (r.height <= 4 || r.width <= 4) continue;
               if (r.top >= vpTop && r.bottom <= vpBot) {
@@ -2004,6 +2028,37 @@
             if (dir === "up") {
               if (focusHeroDescOrHeaderUp()) return;
             }
+          } else if (currentSpatialEl.classList.contains("hero-meta-year") || currentSpatialEl.classList.contains("hero-meta-genre")) {
+            const metaChips = Array.from(curHero.querySelectorAll(".hero-meta-year, .hero-meta-genre")).filter(el => list.includes(el));
+            const mIdx = metaChips.indexOf(currentSpatialEl);
+            if (dir === "left" || dir === "right") {
+              const nextMIdx = dir === "right" ? mIdx + 1 : mIdx - 1;
+              if (mIdx !== -1 && nextMIdx >= 0 && nextMIdx < metaChips.length) {
+                setSpatialFocus(metaChips[nextMIdx], true, dir);
+                return;
+              }
+              setHeroSlideIndex(state.heroIndex + (dir === "right" ? 1 : -1));
+              const nextHeroTarget = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
+              if (nextHeroTarget) setSpatialFocus(nextHeroTarget, true, dir);
+              return;
+            }
+            if (dir === "up") {
+              if (focusSearchOrHeaderUp()) return;
+            }
+            if (dir === "down") {
+              if (descHeroEl && typeof syncExpandableDescriptionsOverflowClient === "function") {
+                syncExpandableDescriptionsOverflowClient(descHeroEl);
+              }
+              if (descHeroEl && (descHeroEl.classList.contains("is-long-desc") || descHeroEl.classList.contains("is-expanded"))) {
+                setSpatialFocus(descHeroEl, true, "down");
+                return;
+              }
+              if (trBtn) { setSpatialFocus(trBtn, true, "down"); return; }
+              if (detBtn) { setSpatialFocus(detBtn, true, "down"); return; }
+              if (wlHeroBtn) { setSpatialFocus(wlHeroBtn, true, "down"); return; }
+              scrollDownFromHeroToCatalog();
+              return;
+            }
           } else if (currentSpatialEl.classList.contains("hero-dot") || currentSpatialEl.classList.contains("hero-circle-arrow")) {
             // Punktleiste (< • • • • ━━ • >): Links/Rechts blättert, Hoch zurück zu Trailer, Runter direkt ins Cover-Grid
             if (dir === "left" || dir === "right") {
@@ -2019,6 +2074,23 @@
             }
             if (dir === "down") {
               scrollDownFromHeroToCatalog();
+              return;
+            }
+          } else {
+            // Sicherheits-Fallback für sonstige Hero-Elemente: niemals im Hero gefangen bleiben
+            if (dir === "up") {
+              if (focusSearchOrHeaderUp()) return;
+            }
+            if (dir === "down") {
+              if (trBtn && currentSpatialEl !== trBtn) { setSpatialFocus(trBtn, true, "down"); return; }
+              if (detBtn && currentSpatialEl !== detBtn) { setSpatialFocus(detBtn, true, "down"); return; }
+              scrollDownFromHeroToCatalog();
+              return;
+            }
+            if (dir === "left" || dir === "right") {
+              setHeroSlideIndex(state.heroIndex + (dir === "right" ? 1 : -1));
+              const nextTr = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails") || actDot;
+              if (nextTr) setSpatialFocus(nextTr, true, dir);
               return;
             }
           }
@@ -3657,6 +3729,7 @@
             const valLen = (activeEl.value || "").length;
             const atEnd = valLen === 0 || activeEl.selectionEnd === valLen;
             if (!atEnd) return;
+            if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
           } else if (isTypingInInput) {
             return;
@@ -3693,6 +3766,7 @@
             const valLen = (activeEl.value || "").length;
             const atStart = valLen === 0 || activeEl.selectionStart === 0;
             if (!atStart) return;
+            if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
           } else if (isTypingInInput) {
             return;
@@ -3724,7 +3798,12 @@
             return;
           }
           ev.preventDefault();
-          if ((isSearchInpFocused && !acOpen) || activeTag === "SELECT") activeEl.blur();
+          if (isSearchInpFocused && !acOpen) {
+            if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
+            activeEl.blur();
+          } else if (activeTag === "SELECT") {
+            activeEl.blur();
+          }
           handleVerticalDirectionStepWithTurboClient("down", Boolean(ev.repeat));
           return;
         }
@@ -3740,7 +3819,12 @@
             return;
           }
           ev.preventDefault();
-          if ((isSearchInpFocused && !acOpen) || activeTag === "SELECT") activeEl.blur();
+          if (isSearchInpFocused && !acOpen) {
+            if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
+            activeEl.blur();
+          } else if (activeTag === "SELECT") {
+            activeEl.blur();
+          }
           handleVerticalDirectionStepWithTurboClient("up", Boolean(ev.repeat));
           return;
         }
@@ -4275,6 +4359,8 @@
         let tvPeerConn = null;
         let tvDataChannel = null;
         let tvP2pConnected = false;
+        let tvP2pHeartbeatCheckTimer = null;
+        let tvLastP2pMsgAt = 0;
 
         // Phone Controller State
         let phoneControllingTvId = "";
@@ -4285,6 +4371,10 @@
         let phoneSignalPollTimer = null;
         let phoneConnectFallbackTimer = null;
         let phoneScrollThrottleTimer = null;
+        let phoneP2pHeartbeatTimer = null;
+        let phoneP2pLastPongAt = 0;
+        let phoneP2pReconnectTimer = null;
+        let phoneInitialViewSyncedForSession = false;
         let phoneLastSentAnchorKey = "";
         let phoneLastSentViewSig = "";
         let phoneRelaySeq = 0;
@@ -4492,6 +4582,7 @@
                   chatId = String(pr.user.telegramId);
                   clearClientMediaCaches();
                   updateSyncBadge();
+                  onTelePortAuthChanged();
                   const m = document.getElementById("modalRoot");
                   if (m) m.innerHTML = "";
                   showHudToast("✅ Fernseher erfolgreich angemeldet!");
@@ -4542,6 +4633,7 @@
 
         function teardownTvReceiverPeer() {
           tvP2pConnected = false;
+          if (tvP2pHeartbeatCheckTimer) { clearInterval(tvP2pHeartbeatCheckTimer); tvP2pHeartbeatCheckTimer = null; }
           try { if (tvDataChannel) tvDataChannel.close(); } catch (_e) {}
           try { if (tvPeerConn) tvPeerConn.close(); } catch (_e) {}
           tvDataChannel = null;
@@ -4550,7 +4642,6 @@
 
         async function registerTvPresenceNow() {
           if (!tvReceiverActive || !state?.isAuthenticated || document.hidden) return;
-          if (Date.now() - tvLastActivityAt > 900000) return; // 15 Min Idle-Pause
           if (tvP2pConnected) return; // P2P aktiv -> Worker komplett entlasten!
           try {
             await apiFetchJson(API_BASE + "/tv-sync/presence", {
@@ -4583,22 +4674,36 @@
           } catch (_e) {}
         }
 
-        function waitForIceGatheringComplete(pc, timeoutMs = 1800) {
+        function waitForIceGatheringComplete(pc, maxWaitMs = 1500, fastAfterCandidateMs = 350) {
           return new Promise((resolve) => {
             if (!pc || pc.iceGatheringState === "complete") { resolve(); return; }
             let done = false;
+            let fastTimer = null;
             const finish = () => {
               if (done) return;
               done = true;
               try { pc.removeEventListener("icegatheringstatechange", onState); } catch (_e) {}
+              try { pc.removeEventListener("icecandidate", onCandidate); } catch (_e) {}
               clearTimeout(timer);
+              if (fastTimer) clearTimeout(fastTimer);
               resolve();
             };
             const onState = () => {
               if (pc.iceGatheringState === "complete") finish();
             };
-            const timer = setTimeout(finish, timeoutMs);
+            const onCandidate = (ev) => {
+              if (!ev.candidate) {
+                finish();
+                return;
+              }
+              // Im Heim-WLAN genügen die ersten Host-/srflx-Kandidaten (~50ms) -> 350ms Sammel-Fenster spart ~1,4s pro Seite!
+              if (!fastTimer) {
+                fastTimer = setTimeout(finish, fastAfterCandidateMs);
+              }
+            };
+            const timer = setTimeout(finish, maxWaitMs);
             try { pc.addEventListener("icegatheringstatechange", onState); } catch (_e) {}
+            try { pc.addEventListener("icecandidate", onCandidate); } catch (_e) {}
           });
         }
 
@@ -4625,25 +4730,48 @@
               gatheredIce.push(ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
             };
 
+            const handleTvPeerLost = () => {
+              const wasConnected = tvP2pConnected;
+              teardownTvReceiverPeer();
+              if (wasConnected && tvReceiverActive && !document.hidden) {
+                registerTvPresenceNow();
+                if (!tvStatePollTimer) scheduleTvReceiverPollLoops();
+              }
+            };
+
             pc.ondatachannel = (ev) => {
               const ch = ev.channel;
               tvDataChannel = ch;
               ch.onopen = () => {
                 tvP2pConnected = true;
                 tvLastRemoteEventAt = Date.now();
+                tvLastP2pMsgAt = Date.now();
                 markTvReceiverActivity();
+                if (tvP2pHeartbeatCheckTimer) clearInterval(tvP2pHeartbeatCheckTimer);
+                tvP2pHeartbeatCheckTimer = setInterval(() => {
+                  if (!tvP2pConnected || tvPeerConn !== pc) {
+                    if (tvP2pHeartbeatCheckTimer) { clearInterval(tvP2pHeartbeatCheckTimer); tvP2pHeartbeatCheckTimer = null; }
+                    return;
+                  }
+                  if ((Date.now() - tvLastP2pMsgAt) > 38000) {
+                    handleTvPeerLost();
+                  }
+                }, 15000);
                 showHudToast("📱 Handy direkt verbunden (Live-Sync)");
               };
               ch.onclose = () => {
-                const wasConnected = tvP2pConnected;
-                tvP2pConnected = false;
-                if (wasConnected && tvReceiverActive && !document.hidden) {
-                  registerTvPresenceNow();
-                }
+                if (tvPeerConn === pc) handleTvPeerLost();
               };
               ch.onmessage = (msgEv) => {
+                tvLastP2pMsgAt = Date.now();
                 try {
                   const parsed = JSON.parse(String(msgEv.data || "{}"));
+                  if (parsed && parsed.type === "p2p:ping") {
+                    if (ch.readyState === "open") {
+                      try { ch.send(JSON.stringify({ type: "p2p:pong", ts: parsed.ts || Date.now() })); } catch (_pe) {}
+                    }
+                    return;
+                  }
                   if (parsed && parsed.type) {
                     tvLastRemoteEventAt = Date.now();
                     applyIncomingTvSyncEvent(parsed);
@@ -4654,11 +4782,7 @@
 
             pc.onconnectionstatechange = () => {
               if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
-                const wasConnected = tvP2pConnected;
-                tvP2pConnected = false;
-                if (wasConnected && tvReceiverActive && !document.hidden) {
-                  registerTvPresenceNow();
-                }
+                if (tvPeerConn === pc) handleTvPeerLost();
               }
             };
 
@@ -4670,7 +4794,7 @@
             }
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            await waitForIceGatheringComplete(pc, 1800);
+            await waitForIceGatheringComplete(pc, 1500, 350);
             const finalLocal = pc.localDescription || answer;
             await apiFetchJson(API_BASE + "/tv-sync/signal", {
               method: "POST",
@@ -4697,7 +4821,7 @@
             if (!tvReceiverActive || !state?.isAuthenticated) return;
             const idleMs = Date.now() - tvLastActivityAt;
             let gotEvent = false;
-            if (!document.hidden && !tvP2pConnected && idleMs < 900000) {
+            if (!document.hidden && !tvP2pConnected) {
               try {
                 const r = await apiFetchJson(API_BASE + "/tv-sync/state", {
                   method: "POST",
@@ -4727,14 +4851,20 @@
                 }
               } catch (_e) {}
             }
+            if (document.hidden) {
+              tvStatePollTimer = null;
+              return;
+            }
             const hasRecentRemote = tvLastRemoteEventAt > 0 && (Date.now() - tvLastRemoteEventAt) < 180000;
-            const nextDelay = (document.hidden || tvP2pConnected)
-              ? 12000
-              : (gotEvent ? 1800 : (hasRecentRemote ? 3200 : (idleMs > 120000 ? 15000 : 7000)));
+            const nextDelay = tvP2pConnected
+              ? 30000
+              : (gotEvent ? 1800 : (hasRecentRemote ? 3200 : (idleMs > 900000 ? 25000 : (idleMs > 120000 ? 15000 : 7000))));
             tvStatePollTimer = setTimeout(runCombinedTick, nextDelay);
           };
 
-          tvStatePollTimer = setTimeout(runCombinedTick, 1800);
+          if (!document.hidden) {
+            tvStatePollTimer = setTimeout(runCombinedTick, 1800);
+          }
         }
 
         function syncTvReceiverLifecycle() {
@@ -4772,7 +4902,8 @@
             card.classList.add("spatial-focus");
           }
           try {
-            card.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+            const scrollBeh = typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "auto";
+            card.scrollIntoView({ behavior: scrollBeh, block: "center", inline: "center" });
           } catch (_e) {
             card.scrollIntoView();
           }
@@ -4787,15 +4918,45 @@
           if (remoteTvSyncReleaseTimer) clearTimeout(remoteTvSyncReleaseTimer);
           try {
             if (ev.type === "view:sync") {
-              const sig = JSON.stringify([ev.viewKind, ev.mediaType, ev.genreId, ev.mode, ev.sort, ev.searchQuery, ev.searchScope, ev.page, ev.filterSig || ""]);
+              const sig = JSON.stringify([ev.viewKind, ev.mediaType, ev.genreId, ev.mode, ev.sort, ev.searchQuery, ev.searchScope, ev.page, ev.refId || "", ev.filterSig || ""]);
               if (sig !== lastAppliedViewSig) {
                 const prevFilterSig = window._lastAppliedTvFilterSig || "";
-                if (ev.filterSig && ev.filterSig !== prevFilterSig) {
-                  window._lastAppliedTvFilterSig = ev.filterSig;
-                  if (typeof clearClientMediaCaches === "function") clearClientMediaCaches();
+                const filtersChanged = Boolean(ev.filterSig && ev.filterSig !== prevFilterSig);
+                if (filtersChanged || (ev.filters && typeof ev.filters === "object")) {
+                  if (ev.filterSig) window._lastAppliedTvFilterSig = ev.filterSig;
+                  if (ev.filters && typeof ev.filters === "object") {
+                    if (!state.settings || typeof state.settings !== "object") state.settings = {};
+                    const f = ev.filters;
+                    state.settings.includedGenres = Array.isArray(f.includedGenres) ? f.includedGenres.slice() : [];
+                    state.settings.excludedGenres = Array.isArray(f.excludedGenres) ? f.excludedGenres.slice() : [];
+                    state.settings.includedPlatforms = Array.isArray(f.includedPlatforms) ? f.includedPlatforms.slice() : [];
+                    state.settings.excludedPlatforms = Array.isArray(f.excludedPlatforms) ? f.excludedPlatforms.slice() : [];
+                    state.settings.includedEras = Array.isArray(f.includedEras) ? f.includedEras.slice() : [];
+                    state.settings.excludedEras = Array.isArray(f.excludedEras) ? f.excludedEras.slice() : [];
+                    state.settings.includedStudios = Array.isArray(f.includedStudios) ? f.includedStudios.slice() : [];
+                    state.settings.excludedStudios = Array.isArray(f.excludedStudios) ? f.excludedStudios.slice() : [];
+                    state.settings.includedFsk = Array.isArray(f.includedFsk) ? f.includedFsk.slice() : [];
+                    state.settings.excludedFsk = Array.isArray(f.excludedFsk) ? f.excludedFsk.slice() : [];
+                    state.settings.onlyVipStreams = Boolean(f.onlyVipStreams);
+                    if (typeof f.filtersActive === "boolean") state.settings.filtersActive = f.filtersActive;
+                    if (typeof f.showUnreleased === "boolean") state.settings.showUnreleased = f.showUnreleased;
+                    const filterMount = document.getElementById("floatingFilterMount");
+                    if (filterMount && typeof buildFloatingFilterBarHtml === "function") {
+                      filterMount.innerHTML = buildFloatingFilterBarHtml();
+                    }
+                  }
+                  if (filtersChanged && typeof clearClientMediaCaches === "function") clearClientMediaCaches();
                 }
                 lastAppliedViewSig = sig;
-                if (ev.viewKind === "search" && ev.searchQuery) {
+                if (ev.viewKind === "wishlist" && typeof loadWishlist === "function") {
+                  loadWishlist(ev.refId || "root", false);
+                } else if (ev.viewKind === "collection" && ev.refId && typeof openCollectionView === "function") {
+                  openCollectionView(ev.refId, ev.sort || null);
+                } else if (ev.viewKind === "universe" && ev.refId && typeof openUniverseView === "function") {
+                  openUniverseView(ev.refId, ev.sort || null);
+                } else if (ev.viewKind === "person" && ev.refId && typeof openPersonView === "function") {
+                  openPersonView(ev.refId, String(ev.refName || ev.searchQuery || ""), ev.sort || null);
+                } else if (ev.viewKind === "search" && ev.searchQuery) {
                   if (typeof runSearch === "function") {
                     runSearch(false, String(ev.searchQuery), ev.searchScope || "all", false, Number(ev.page || 1));
                   }
@@ -4834,7 +4995,8 @@
                   }, 950);
                 } else if (typeof ev.ratio === "number" && ev.ratio >= 0 && ev.ratio <= 1) {
                   const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-                  window.scrollTo({ top: Math.round(maxScroll * ev.ratio), behavior: "smooth" });
+                  const scrollBeh = typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "auto";
+                  window.scrollTo({ top: Math.round(maxScroll * ev.ratio), behavior: scrollBeh });
                 }
               }
             } else if (ev.type === "detail:open") {
@@ -4855,6 +5017,14 @@
                 enterDetailForegroundTrailerModeClient();
               } else if (ev.action === "close" && typeof exitDetailForegroundTrailerModeClient === "function") {
                 exitDetailForegroundTrailerModeClient();
+              }
+            } else if (ev.type === "season:select") {
+              const sid = Number(ev.seriesId || 0);
+              const sNum = Number(ev.seasonNum);
+              if (sid > 0 && !isNaN(sNum) && typeof loadSeason === "function") {
+                if (state.activeDetails && Number(state.activeDetails.id) === sid && document.getElementById("seasonBox")) {
+                  loadSeason(sid, sNum, false, false);
+                }
               }
             } else if (ev.type === "remote:back") {
               if (!handleTelePortNativeBack() && typeof goBack === "function") {
@@ -4919,9 +5089,11 @@
           return tvListFetchPromise;
         }
 
-        function teardownPhonePeer() {
+        function teardownPhonePeer(clearReconnect = false) {
           if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
           if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
+          if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
+          if (clearReconnect && phoneP2pReconnectTimer) { clearTimeout(phoneP2pReconnectTimer); phoneP2pReconnectTimer = null; }
           try { if (phoneDataChannel) phoneDataChannel.close(); } catch (_e) {}
           try { if (phonePeerConn) phonePeerConn.close(); } catch (_e) {}
           phoneDataChannel = null;
@@ -4930,6 +5102,11 @@
 
         function sendTvSyncPayloadFromPhone(eventObj, immediate = false) {
           if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
+          // Sofortige Aktionen (detail:open, view:sync, remote:back) brechen hängende Scroll-Timer ab -> keine Event-Kollision!
+          if (immediate && phoneScrollThrottleTimer) {
+            clearTimeout(phoneScrollThrottleTimer);
+            phoneScrollThrottleTimer = null;
+          }
           if (phoneDataChannel && phoneDataChannel.readyState === "open") {
             try {
               phoneDataChannel.send(JSON.stringify(eventObj));
@@ -4949,7 +5126,180 @@
             doPush();
           } else {
             if (phoneScrollThrottleTimer) clearTimeout(phoneScrollThrottleTimer);
-            phoneScrollThrottleTimer = setTimeout(doPush, 550);
+            phoneScrollThrottleTimer = setTimeout(() => {
+              phoneScrollThrottleTimer = null;
+              doPush();
+            }, 420);
+          }
+        }
+
+        function schedulePhoneP2pReconnectAttempt(targetTvId, targetTvLabel, delayMs = 8000) {
+          if (!targetTvId || phoneControllingTvId !== targetTvId || typeof RTCPeerConnection === "undefined") return;
+          if (phoneP2pReconnectTimer) clearTimeout(phoneP2pReconnectTimer);
+          phoneP2pReconnectTimer = setTimeout(() => {
+            phoneP2pReconnectTimer = null;
+            if (phoneControllingTvId !== targetTvId || phoneTransportMode === "p2p" || document.hidden) return;
+            initiatePhoneWebRtcUpgradeClient(targetTvId, targetTvLabel, true);
+          }, delayMs);
+        }
+
+        async function initiatePhoneWebRtcUpgradeClient(targetTvId, targetTvLabel, isSilentReconnect = false) {
+          if (!targetTvId || phoneControllingTvId !== targetTvId || typeof RTCPeerConnection === "undefined") return;
+          teardownPhonePeer(false);
+
+          if (!isSilentReconnect) {
+            // Nach 3s sofort im Relay steuerbar, OHNE den laufenden P2P-Handshake abzubrechen!
+            // Sobald der TV auf das Offer antwortet, schaltet die Leitung nahtlos im Hintergrund auf P2P um.
+            phoneConnectFallbackTimer = setTimeout(() => {
+              phoneConnectFallbackTimer = null;
+              if (phoneControllingTvId === targetTvId && phoneTransportMode === "connecting") {
+                phoneTransportMode = "relay";
+                renderSofaRemoteDock();
+                showHudToast("📺 Verbunden mit " + targetTvLabel + " (P2P-Upgrade läuft…)");
+                if (!phoneInitialViewSyncedForSession) {
+                  phoneInitialViewSyncedForSession = true;
+                  notifyTvSyncViewChangedClient();
+                }
+              }
+            }, 3000);
+          }
+
+          try {
+            const pc = new RTCPeerConnection(RTC_CONFIG);
+            phonePeerConn = pc;
+            const ch = pc.createDataChannel("teleport-tv-sync", { ordered: true });
+            phoneDataChannel = ch;
+            const gatheredIce = [];
+
+            pc.onicecandidate = (ev) => {
+              if (!ev.candidate) return;
+              gatheredIce.push(ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
+            };
+
+            const handlePhonePeerDrop = () => {
+              if (phonePeerConn !== pc) return;
+              const wasP2p = phoneTransportMode === "p2p";
+              teardownPhonePeer(false);
+              if (phoneControllingTvId === targetTvId) {
+                phoneTransportMode = "relay";
+                renderSofaRemoteDock();
+                if (wasP2p) {
+                  schedulePhoneP2pReconnectAttempt(targetTvId, targetTvLabel, 8000);
+                }
+              }
+            };
+
+            ch.onopen = () => {
+              if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId) return;
+              if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
+              if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+              if (phoneP2pReconnectTimer) { clearTimeout(phoneP2pReconnectTimer); phoneP2pReconnectTimer = null; }
+              const upgradedFromRelay = phoneTransportMode === "relay";
+              phoneTransportMode = "p2p";
+              phoneP2pLastPongAt = Date.now();
+              if (phoneP2pHeartbeatTimer) clearInterval(phoneP2pHeartbeatTimer);
+              phoneP2pHeartbeatTimer = setInterval(() => {
+                if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId || ch.readyState !== "open") {
+                  if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
+                  return;
+                }
+                if ((Date.now() - phoneP2pLastPongAt) > 36000) {
+                  handlePhonePeerDrop();
+                  return;
+                }
+                try { ch.send(JSON.stringify({ type: "p2p:ping", ts: Date.now() })); } catch (_pe) { handlePhonePeerDrop(); }
+              }, 15000);
+              renderSofaRemoteDock();
+              showHudToast(upgradedFromRelay
+                ? ("⚡ Direkt-WLAN (P2P) mit " + targetTvLabel + " aktiv")
+                : ("⚡ Direkt mit " + targetTvLabel + " verbunden (WLAN P2P)"));
+              if (!phoneInitialViewSyncedForSession) {
+                phoneInitialViewSyncedForSession = true;
+                notifyTvSyncViewChangedClient();
+              }
+            };
+
+            ch.onmessage = (msgEv) => {
+              phoneP2pLastPongAt = Date.now();
+              try {
+                const parsed = JSON.parse(String(msgEv.data || "{}"));
+                if (parsed && parsed.type === "p2p:pong") return;
+              } catch (_e) {}
+            };
+
+            ch.onclose = handlePhonePeerDrop;
+            pc.onconnectionstatechange = () => {
+              if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+                handlePhonePeerDrop();
+              }
+            };
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await waitForIceGatheringComplete(pc, 1500, 350);
+            if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId) return;
+            const finalOffer = pc.localDescription || offer;
+            await apiFetchJson(API_BASE + "/tv-sync/signal", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "offer",
+                targetTvId,
+                controllerId: getOrCreateSyncDeviceId(),
+                controllerLabel: getFriendlyDeviceLabel(),
+                offer: { type: finalOffer.type, sdp: finalOffer.sdp },
+                ice: gatheredIce.slice(0, 20)
+              })
+            });
+
+            let appliedAnswer = false;
+            let appliedIceCount = 0;
+            let phoneSignalPollInFlight = false;
+            const signalPollStartedAt = Date.now();
+            phoneSignalPollTimer = setInterval(async () => {
+              if (!phoneControllingTvId || phoneControllingTvId !== targetTvId || phoneTransportMode === "p2p" || phonePeerConn !== pc) {
+                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+                return;
+              }
+              if ((Date.now() - signalPollStartedAt) > 26000) {
+                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+                if (phoneTransportMode !== "p2p" && phonePeerConn === pc) {
+                  teardownPhonePeer(false);
+                }
+                return;
+              }
+              if (typeof document !== "undefined" && document.hidden) return;
+              if (phoneSignalPollInFlight) return;
+              phoneSignalPollInFlight = true;
+              try {
+                const r = await apiFetchJson(API_BASE + "/tv-sync/signal", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "poll", targetTvId })
+                });
+                if (phonePeerConn !== pc || phoneTransportMode === "p2p") return;
+                const sig = r && r.ok ? r.signal : null;
+                if (sig && sig.answer && !appliedAnswer && phonePeerConn === pc) {
+                  appliedAnswer = true;
+                  await pc.setRemoteDescription(new RTCSessionDescription(sig.answer));
+                }
+                if (sig && Array.isArray(sig.answerIce) && phonePeerConn === pc && appliedAnswer) {
+                  for (let i = appliedIceCount; i < sig.answerIce.length; i++) {
+                    try { await pc.addIceCandidate(new RTCIceCandidate(sig.answerIce[i])); } catch (_e) {}
+                  }
+                  appliedIceCount = sig.answerIce.length;
+                }
+              } catch (_e) {
+              } finally {
+                phoneSignalPollInFlight = false;
+              }
+            }, 1000);
+          } catch (_e) {
+            teardownPhonePeer(false);
+            if (phoneControllingTvId === targetTvId) {
+              phoneTransportMode = "relay";
+              renderSofaRemoteDock();
+            }
           }
         }
 
@@ -4968,6 +5318,7 @@
           phoneControllingTvId = chosen.deviceId;
           phoneControllingTvLabel = targetTvLabel || chosen.deviceLabel || "Fernseher";
           phoneTransportMode = "connecting";
+          phoneInitialViewSyncedForSession = false;
           sofaDockCollapsed = false;
           syncTvReceiverLifecycle();
           renderSofaRemoteDock();
@@ -4979,123 +5330,26 @@
             stopDetailBackgroundVideoTeaserClient();
           }
 
-          // WebRTC P2P Handshake versuchen (0 Worker-Last nach Aufbau), nach 4.5s nahtlos auf D1-Relay
+          // WebRTC P2P Handshake starten (0 Worker-Last nach Aufbau), nach 3s sofort über Relay steuerbar + nahtloses P2P-Upgrade
           if (typeof RTCPeerConnection === "undefined") {
             phoneTransportMode = "relay";
+            phoneInitialViewSyncedForSession = true;
             renderSofaRemoteDock();
             showHudToast("📺 Verbunden mit " + phoneControllingTvLabel + " (Relay-Modus)");
-            notifyTvSyncViewChangedClient(state.isSearchMode ? "search" : "discover");
+            notifyTvSyncViewChangedClient();
             return;
           }
-
-          phoneConnectFallbackTimer = setTimeout(() => {
-            if (phoneControllingTvId === chosen.deviceId && phoneTransportMode === "connecting") {
-              teardownPhonePeer();
-              phoneTransportMode = "relay";
-              renderSofaRemoteDock();
-              showHudToast("📺 Verbunden mit " + phoneControllingTvLabel);
-              notifyTvSyncViewChangedClient(state.isSearchMode ? "search" : "discover");
-            }
-          }, 4500);
-
-          try {
-            const pc = new RTCPeerConnection(RTC_CONFIG);
-            phonePeerConn = pc;
-            const ch = pc.createDataChannel("teleport-tv-sync", { ordered: true });
-            phoneDataChannel = ch;
-            const gatheredIce = [];
-
-            pc.onicecandidate = (ev) => {
-              if (!ev.candidate) return;
-              gatheredIce.push(ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
-            };
-
-            ch.onopen = () => {
-              if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
-              if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
-              phoneTransportMode = "p2p";
-              renderSofaRemoteDock();
-              showHudToast("⚡ Direkt mit " + phoneControllingTvLabel + " verbunden (WLAN P2P)");
-              notifyTvSyncViewChangedClient(state.isSearchMode ? "search" : "discover");
-            };
-
-            ch.onclose = () => {
-              if (phoneControllingTvId === chosen.deviceId && phoneTransportMode === "p2p") {
-                phoneTransportMode = "relay";
-                renderSofaRemoteDock();
-              }
-            };
-
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            await waitForIceGatheringComplete(pc, 1800);
-            const finalOffer = pc.localDescription || offer;
-            await apiFetchJson(API_BASE + "/tv-sync/signal", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: "offer",
-                targetTvId: chosen.deviceId,
-                controllerId: getOrCreateSyncDeviceId(),
-                controllerLabel: getFriendlyDeviceLabel(),
-                offer: { type: finalOffer.type, sdp: finalOffer.sdp },
-                ice: gatheredIce.slice(0, 20)
-              })
-            });
-
-            let appliedAnswer = false;
-            let appliedIceCount = 0;
-            let phoneSignalPollInFlight = false;
-            const signalPollStartedAt = Date.now();
-            phoneSignalPollTimer = setInterval(async () => {
-              if (!phoneControllingTvId || phoneTransportMode === "p2p" || phonePeerConn !== pc) {
-                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
-                return;
-              }
-              if ((Date.now() - signalPollStartedAt) > 25000) {
-                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
-                return;
-              }
-              if (typeof document !== "undefined" && document.hidden) return;
-              if (phoneSignalPollInFlight) return;
-              phoneSignalPollInFlight = true;
-              try {
-                const r = await apiFetchJson(API_BASE + "/tv-sync/signal", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "poll", targetTvId: chosen.deviceId })
-                });
-                if (phonePeerConn !== pc || phoneTransportMode === "p2p") return;
-                const sig = r && r.ok ? r.signal : null;
-                if (sig && sig.answer && !appliedAnswer && phonePeerConn === pc) {
-                  appliedAnswer = true;
-                  await pc.setRemoteDescription(new RTCSessionDescription(sig.answer));
-                }
-                if (sig && Array.isArray(sig.answerIce) && phonePeerConn === pc && appliedAnswer) {
-                  for (let i = appliedIceCount; i < sig.answerIce.length; i++) {
-                    try { await pc.addIceCandidate(new RTCIceCandidate(sig.answerIce[i])); } catch (_e) {}
-                  }
-                  appliedIceCount = sig.answerIce.length;
-                }
-              } catch (_e) {
-              } finally {
-                phoneSignalPollInFlight = false;
-              }
-            }, 900);
-          } catch (_e) {
-            teardownPhonePeer();
-            phoneTransportMode = "relay";
-            renderSofaRemoteDock();
-          }
+          initiatePhoneWebRtcUpgradeClient(chosen.deviceId, phoneControllingTvLabel, false);
         }
 
         function stopPhoneTvControlClient(silent = false) {
           const wasActive = Boolean(phoneControllingTvId);
-          teardownPhonePeer();
+          teardownPhonePeer(true);
           if (phoneScrollThrottleTimer) { clearTimeout(phoneScrollThrottleTimer); phoneScrollThrottleTimer = null; }
           phoneControllingTvId = "";
           phoneControllingTvLabel = "";
           phoneTransportMode = "off";
+          phoneInitialViewSyncedForSession = false;
           phoneLastSentAnchorKey = "";
           phoneLastSentViewSig = "";
           renderSofaRemoteDock();
@@ -5204,16 +5458,40 @@
                 if (key === phoneLastSentAnchorKey) return;
                 phoneLastSentAnchorKey = key;
                 lastP2pScrollEmitAt = Date.now();
-                sendTvSyncPayloadFromPhone({ type: "scroll:anchor", tmdbId, mediaType, pageNum, ratio }, isP2p);
+                // Im Relay-Modus wurde bereits einmalig 420ms entprellt -> direkt senden (kein Doppel-Throttle mehr!)
+                sendTvSyncPayloadFromPhone({ type: "scroll:anchor", tmdbId, mediaType, pageNum, ratio }, true);
               }
             };
             if (isP2p) {
               emitAnchor();
             } else {
               if (phoneScrollThrottleTimer) clearTimeout(phoneScrollThrottleTimer);
-              phoneScrollThrottleTimer = setTimeout(emitAnchor, 580);
+              phoneScrollThrottleTimer = setTimeout(() => {
+                phoneScrollThrottleTimer = null;
+                emitAnchor();
+              }, 420);
             }
           }, { passive: true });
+        }
+
+        function getCompactFilterPayload() {
+          const s = (state && state.settings) || {};
+          const out = {
+            onlyVipStreams: Boolean(s.onlyVipStreams),
+            filtersActive: s.filtersActive !== false,
+            showUnreleased: Boolean(s.showUnreleased)
+          };
+          const arrKeys = [
+            "includedGenres", "excludedGenres",
+            "includedPlatforms", "excludedPlatforms",
+            "includedEras", "excludedEras",
+            "includedStudios", "excludedStudios",
+            "includedFsk", "excludedFsk"
+          ];
+          for (const k of arrKeys) {
+            if (Array.isArray(s[k]) && s[k].length > 0) out[k] = s[k];
+          }
+          return out;
         }
 
         function computeCompactFilterSig() {
@@ -5224,15 +5502,38 @@
             s.includedEras || [], s.excludedEras || [],
             s.includedStudios || [], s.excludedStudios || [],
             s.includedFsk || [], s.excludedFsk || [],
-            Boolean(s.onlyVipStreams)
+            Boolean(s.onlyVipStreams),
+            s.filtersActive !== false,
+            Boolean(s.showUnreleased)
           ]);
         }
 
-        function notifyTvSyncViewChangedClient(viewKind) {
+        function notifyTvSyncViewChangedClient(viewKind, extra = null) {
           if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
+          const resolvedKind = viewKind || (
+            state.currentView === "wishlist" ? "wishlist"
+              : state.currentView === "collection" && state.currentCollectionId ? "collection"
+                : state.currentView === "universe" && state.currentUniverseId ? "universe"
+                  : state.currentView === "person" && state.currentPersonId ? "person"
+                    : (state.isSearchMode ? "search" : "discover")
+          );
+          let refId = extra && extra.refId ? extra.refId : "";
+          let refName = extra && extra.refName ? String(extra.refName) : "";
+          if (!refId && resolvedKind === "wishlist") {
+            refId = state.wlFolder || "root";
+          } else if (!refId && resolvedKind === "collection") {
+            refId = state.currentCollectionId || "";
+            refName = refName || String(state.currentCollectionName || "");
+          } else if (!refId && resolvedKind === "universe") {
+            refId = state.currentUniverseId || "";
+            refName = refName || String(state.currentUniverseName || "");
+          } else if (!refId && resolvedKind === "person") {
+            refId = state.currentPersonId || "";
+            refName = refName || String(state.currentPersonName || "");
+          }
           const ev = {
             type: "view:sync",
-            viewKind: viewKind || (state.isSearchMode ? "search" : "discover"),
+            viewKind: resolvedKind,
             mediaType: state.type || "m",
             genreId: state.genreId || "all",
             mode: state.mode || "trend",
@@ -5240,8 +5541,11 @@
             searchQuery: state.isSearchMode ? String(state.searchQuery || "") : "",
             searchScope: state.searchScope || "all",
             page: Number(state.page || 1),
-            filterSig: computeCompactFilterSig()
+            filterSig: computeCompactFilterSig(),
+            filters: getCompactFilterPayload()
           };
+          if (refId) ev.refId = refId;
+          if (refName) ev.refName = refName;
           const sig = JSON.stringify(ev);
           if (sig === phoneLastSentViewSig) return;
           phoneLastSentViewSig = sig;
@@ -5256,6 +5560,18 @@
             mediaType: mediaType === "s" ? "s" : "m",
             tmdbId: Number(tmdbId),
             autoOpenTrailer: Boolean(autoOpenTrailer)
+          }, true);
+        }
+
+        function notifyTvSyncSeasonSelectedClient(seriesId, seasonNum) {
+          if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
+          const sid = Number(seriesId || 0);
+          const sNum = Number(seasonNum);
+          if (sid <= 0 || isNaN(sNum)) return;
+          sendTvSyncPayloadFromPhone({
+            type: "season:select",
+            seriesId: sid,
+            seasonNum: sNum
           }, true);
         }
 
@@ -5408,9 +5724,17 @@
 
         // Lifecycle Listeners (zero polling while backgrounded, clean unregister on unload)
         document.addEventListener("visibilitychange", () => {
-          if (!document.hidden) {
-            markTvReceiverActivity();
-            if (tvReceiverActive && !tvP2pConnected) registerTvPresenceNow();
+          if (document.hidden) {
+            if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
+            return;
+          }
+          markTvReceiverActivity();
+          if (tvReceiverActive) {
+            if (!tvP2pConnected) registerTvPresenceNow();
+            if (!tvStatePollTimer) scheduleTvReceiverPollLoops();
+          }
+          if (phoneControllingTvId && phoneTransportMode === "relay" && !phonePeerConn) {
+            schedulePhoneP2pReconnectAttempt(phoneControllingTvId, phoneControllingTvLabel, 1500);
           }
         });
         window.addEventListener("pagehide", () => {
@@ -5636,6 +5960,7 @@
         window.castItemToTvClient = castItemToTvClient;
         window.notifyTvSyncViewChangedClient = notifyTvSyncViewChangedClient;
         window.notifyTvSyncDetailOpenedClient = notifyTvSyncDetailOpenedClient;
+        window.notifyTvSyncSeasonSelectedClient = notifyTvSyncSeasonSelectedClient;
         window.notifyTvSyncDetailClosedClient = notifyTvSyncDetailClosedClient;
         window.sendSofaRemoteCommandClient = sendSofaRemoteCommandClient;
         window.toggleSofaDockCollapsedClient = toggleSofaDockCollapsedClient;

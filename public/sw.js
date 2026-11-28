@@ -2,9 +2,12 @@ const CACHE_NAME = "teleport-v4";
 const ASSET_CACHE = "teleport-assets-v1";
 const IMG_CACHE = "teleport-img-v2";
 const LOGO_CACHE = "teleport-logo-v1";
+const STORY_CACHE = "teleport-story-v1";
 const MAX_IMG = 150;
 const MAX_LOGOS = 120;
+const MAX_STORIES = 80;
 const MAX_ASSETS = 32;
+const APP_SHELL_TIMEOUT_MS = 1800;
 const APP_SHELL = [
   "/app",
   "/favicon.svg",
@@ -33,7 +36,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== IMG_CACHE && k !== LOGO_CACHE)
+          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== IMG_CACHE && k !== LOGO_CACHE && k !== STORY_CACHE)
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -79,7 +82,7 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // 1. App-Shell (HTML, Manifest, Icon): Network-First ohne Query-Tokens im eigenen, unbeschnittenen Shell-Cache
+  // 1. App-Shell (HTML, Manifest, Icon): Network-First mit 1,8s-Timeout-Fallback auf den Shell-Cache (schneller Start bei schwachem TV-/Mobil-WLAN)
   if (url.origin === self.location.origin) {
     if (
       url.pathname === "/" ||
@@ -93,24 +96,41 @@ self.addEventListener("fetch", (event) => {
         url.searchParams.has("token") ||
         url.searchParams.has("secret");
       const cacheKey = new Request(url.origin + url.pathname);
-      event.respondWith(
-        fetch(req).then((networkRes) => {
-          if (networkRes && networkRes.status === 200 && !hasSensitiveQuery) {
+      event.respondWith((async () => {
+        const cache = await getSwCache(CACHE_NAME).catch(() => null);
+        const cachedShell = cache
+          ? ((await cache.match(cacheKey)) || (await cache.match("/app")))
+          : null;
+        const networkPromise = fetch(req).then((networkRes) => {
+          if (networkRes && networkRes.status === 200 && !hasSensitiveQuery && cache) {
             const resClone = networkRes.clone();
-            event.waitUntil(getSwCache(CACHE_NAME).then((cache) => cache.put(cacheKey, resClone)).catch(() => {}));
+            event.waitUntil(cache.put(cacheKey, resClone).catch(() => {}));
           }
           return networkRes;
-        }).catch(() =>
-          getSwCache(CACHE_NAME)
-            .then((cache) => cache.match(cacheKey).then((m) => m || cache.match("/app")))
-            .then((m) => m || Response.error())
-        )
-      );
+        });
+        if (!cachedShell || hasSensitiveQuery) {
+          return networkPromise.catch(() => cachedShell || Response.error());
+        }
+        let timeoutId = null;
+        const timeoutPromise = new Promise((resolve) => {
+          timeoutId = setTimeout(() => resolve(cachedShell), APP_SHELL_TIMEOUT_MS);
+        });
+        event.waitUntil(networkPromise.catch(() => {}));
+        try {
+          const winner = await Promise.race([
+            networkPromise.catch(() => cachedShell),
+            timeoutPromise
+          ]);
+          return winner || cachedShell;
+        } finally {
+          if (timeoutId !== null) clearTimeout(timeoutId);
+        }
+      })());
       return;
     }
 
-    // Content-gehashte immutable TMA-Assets (/assets/tma-*): Reines Cache-First im eigenen ASSET_CACHE
-    if (url.pathname.startsWith("/assets/tma-")) {
+    // Content-gehashte immutable Build- & TMA-Assets (/assets/*): Reines Cache-First ohne redundante Hintergrund-Abrufe
+    if (url.pathname.startsWith("/assets/")) {
       event.respondWith(
         getSwCache(ASSET_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
@@ -127,24 +147,6 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Gehashte Build-Assets (/assets/*): Cache-First mit Hintergrund-Revalidierung im eigenen ASSET_CACHE
-    if (url.pathname.startsWith("/assets/")) {
-      event.respondWith(
-        getSwCache(ASSET_CACHE).then((cache) =>
-          cache.match(req).then((cached) => {
-            const fetchPromise = fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200) {
-                event.waitUntil(putCapped(ASSET_CACHE, req, networkRes.clone(), MAX_ASSETS));
-              }
-              return networkRes;
-            }).catch(() => cached || Response.error());
-            return cached || fetchPromise;
-          })
-        )
-      );
-      return;
-    }
-
     // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First im Browser statt wiederholter Worker-Hits
     if (url.pathname === "/api/tma/logo" || url.pathname === "/api/tma/logos") {
       event.respondWith(
@@ -154,6 +156,24 @@ self.addEventListener("fetch", (event) => {
             return fetch(req).then((networkRes) => {
               if (networkRes && networkRes.status === 200) {
                 event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
+              }
+              return networkRes;
+            }).catch(() => Response.error());
+          })
+        )
+      );
+      return;
+    }
+
+    // Episoden-Handlungen & Übersetzungen (GET /api/tma/episode-story & /api/tma/translate): Cache-First im Browser (0 Worker-Hits bei erneutem Öffnen)
+    if (url.pathname === "/api/tma/episode-story" || url.pathname === "/api/tma/translate") {
+      event.respondWith(
+        getSwCache(STORY_CACHE).then((cache) =>
+          cache.match(req).then((cached) => {
+            if (cached) return cached;
+            return fetch(req).then((networkRes) => {
+              if (networkRes && networkRes.status === 200) {
+                event.waitUntil(putCapped(STORY_CACHE, req, networkRes.clone(), MAX_STORIES));
               }
               return networkRes;
             }).catch(() => Response.error());

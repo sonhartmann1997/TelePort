@@ -4778,6 +4778,7 @@
     }
     const targetIdSet = cleanTargetIds ? new Set(cleanTargetIds) : null;
     const db = await ensureD1Schema(env);
+    let dbQueriedOk = false;
     if (db) {
       try {
         if (cleanTargetIds) {
@@ -4843,26 +4844,29 @@
             epMap.set(sid, prevList);
           }
         }
+        dbQueriedOk = true;
       } catch (e) {}
     }
 
-    for (const [k, v] of memoryFallback.entries()) {
-      if (k.startsWith("d1_ep_files_") && Array.isArray(v)) {
-        for (const r of v) {
-          const sid = Number(r?.series_id);
-          if (!sid || (targetIdSet && !targetIdSet.has(sid)) || scoreTelegramFileIdValidity(r?.telegram_file_id) === 0) continue;
-          const prevList = epMap.get(sid) || [];
-          prevList.push({
-            season: Number(r.season_number ?? 1),
-            episode: Number(r.episode_number ?? 1),
-            title: r.episode_title || r.title || `Folge ${Number(r.episode_number ?? 1)}`,
-            quality: r.quality || "1080p",
-            codec: r.codec || "x264",
-            fileId: r.telegram_file_id || null,
-            fileSize: r.file_size || null,
-            tags: r.tags || ""
-          });
-          epMap.set(sid, prevList);
+    if (!dbQueriedOk) {
+      for (const [k, v] of memoryFallback.entries()) {
+        if (k.startsWith("d1_ep_files_") && Array.isArray(v)) {
+          for (const r of v) {
+            const sid = Number(r?.series_id);
+            if (!sid || (targetIdSet && !targetIdSet.has(sid)) || scoreTelegramFileIdValidity(r?.telegram_file_id) === 0) continue;
+            const prevList = epMap.get(sid) || [];
+            prevList.push({
+              season: Number(r.season_number ?? 1),
+              episode: Number(r.episode_number ?? 1),
+              title: r.episode_title || r.title || `Folge ${Number(r.episode_number ?? 1)}`,
+              quality: r.quality || "1080p",
+              codec: r.codec || "x264",
+              fileId: r.telegram_file_id || null,
+              fileSize: r.file_size || null,
+              tags: r.tags || ""
+            });
+            epMap.set(sid, prevList);
+          }
         }
       }
     }

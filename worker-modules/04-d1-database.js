@@ -2911,12 +2911,36 @@
           .all();
         if (Array.isArray(res?.results) && res.results.length > 0) {
           const sortedAll = sortAndDedupeStreamFiles(res.results.map(enrichStreamFileRowMeta));
+          const nowMovieTs = Date.now();
           memoryFallback.set(memKey, sortedAll);
-          memoryFallback.set(memLoadedTsKey, Date.now());
+          memoryFallback.set(memLoadedTsKey, nowMovieTs);
+          // Film-Download-RAM-Cache direkt mit vorwärmen (spart doppelten movie_files D1-Read!)
+          const archList = [];
+          for (const r of sortedAll) {
+            if (!r) continue;
+            if (Number(r.is_download_only || 0) === 1 || r.isDownloadOnly || r.codec === "ARCHIVE" || Number(r.is_bonus || 0) === 2) {
+              const archMeta = detectArchiveCodecAndPart(r.raw_filename || "", r.raw_caption || "");
+              const pNum = Number(r.part_number || archMeta?.partNumber || 1) || 1;
+              archList.push({
+                ...r,
+                type: "archive",
+                isDownloadOnly: true,
+                is_download_only: 1,
+                codec: (r.codec && r.codec !== "ARCHIVE") ? r.codec : (archMeta?.codec || "RAR"),
+                part: r.part || archMeta?.partLabel || (pNum > 1 ? `RAR-PART${pNum}` : "RAR"),
+                part_number: pNum
+              });
+            }
+          }
+          memoryFallback.set(`d1_movie_downloads_${mid}`, archList);
+          memoryFallback.set(`d1_movie_downloads_ts_${mid}`, nowMovieTs);
           return stripArchiveRows(sortedAll);
         }
+        const nowEmptyMovieTs = Date.now();
         memoryFallback.set(memKey, []);
-        memoryFallback.set(memLoadedTsKey, Date.now());
+        memoryFallback.set(memLoadedTsKey, nowEmptyMovieTs);
+        memoryFallback.set(`d1_movie_downloads_${mid}`, []);
+        memoryFallback.set(`d1_movie_downloads_ts_${mid}`, nowEmptyMovieTs);
         return [];
       } catch (e) {}
     }
