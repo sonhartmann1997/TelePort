@@ -1642,6 +1642,7 @@
           stopBotCodePollClient();
           sessionToken = r.sessionToken || "";
           try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
           state.isAuthenticated = true;
           state.authUser = r.user;
           chatId = String(r.user.telegramId);
@@ -1786,6 +1787,7 @@
             stopBotCodePollClient();
             sessionToken = r.sessionToken;
             try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
             state.isAuthenticated = true;
             state.authUser = r.user;
             chatId = String(r.user.telegramId);
@@ -2114,6 +2116,7 @@
           }
           sessionToken = r.sessionToken || "";
           try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
           state.isAuthenticated = true;
           state.authUser = r.user;
           chatId = String(r.user.telegramId);
@@ -2152,6 +2155,9 @@
             try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
           }
           state.authUser = r.user;
+          if (sessionToken && r.user && typeof window.saveCachedAuthUserSnapshot === "function") {
+            window.saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(state.hasInitData));
+          }
           updateSyncBadge();
           if (fb) { fb.style.color = "#34d399"; fb.textContent = "✅ Account erfolgreich abgesichert! Du kannst dich jetzt von überall (auch ohne Telegram initData) als „" + customUsername + "“ einloggen."; }
         } catch (err) {
@@ -2166,6 +2172,7 @@
         sessionToken = "";
         if (typeof rawLaunchToken !== "undefined") rawLaunchToken = "";
         try { localStorage.removeItem("tma_session_token"); } catch (e) {}
+        try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
         try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
         if (typeof backupImportJob === "object" && backupImportJob && backupImportJob.running) {
           backupImportJob.running = false;
@@ -2335,7 +2342,7 @@
         }
         const existingPromise = inFlightDetailsFetchMap.get(cacheKey);
         if (existingPromise) return existingPromise;
-        const skipSavedParam = isLocalSavedKeysHydratedClient() ? "&skipSaved=1" : "";
+        const skipSavedParam = (!state?.isAuthenticated || isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
         const promise = apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(id) + skipSavedParam)
           .then((d) => {
             if (d && d.ok !== false) {
@@ -2417,7 +2424,7 @@
         }
         const existingPromise = inFlightSeasonFetchMap.get(cacheKey);
         if (existingPromise) return existingPromise;
-        const skipSavedParam = isLocalSavedKeysHydratedClient() ? "&skipSaved=1" : "";
+        const skipSavedParam = (!state?.isAuthenticated || isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
         const promise = apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(seasonNum) + skipSavedParam)
           .then((s) => {
             if (s && s.ok !== false) {
@@ -2445,6 +2452,21 @@
         }
         if (typeof clientCollectionDetailInflight !== "undefined" && clientCollectionDetailInflight instanceof Map) {
           clientCollectionDetailInflight.clear();
+        }
+        if (typeof clientUniverseDetailCache !== "undefined" && clientUniverseDetailCache instanceof Map) {
+          clientUniverseDetailCache.clear();
+        }
+        if (typeof clientUniverseDetailInflight !== "undefined" && clientUniverseDetailInflight instanceof Map) {
+          clientUniverseDetailInflight.clear();
+        }
+        if (typeof liveAutocompleteCache !== "undefined" && liveAutocompleteCache instanceof Map) {
+          liveAutocompleteCache.clear();
+        }
+        if (typeof lastAutocompleteResponseCache !== "undefined") {
+          lastAutocompleteResponseCache = null;
+        }
+        if (typeof lastAutocompleteQueryCache !== "undefined") {
+          lastAutocompleteQueryCache = "";
         }
         if (window._clientPersonSpotlightCache instanceof Map) {
           window._clientPersonSpotlightCache.clear();
@@ -3455,13 +3477,18 @@
           heroWlBtn.innerHTML = isSaved ? "✓ Gespeichert" : "＋ Speichern";
           heroWlBtn.setAttribute("title", isSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
         }
-        // Detail-Modal Button mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
+        // Detail-Modal Buttons mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
         if (state && state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === typeCode) {
           state.activeDetails.isSaved = Boolean(isSaved);
           const modalBtn = document.getElementById("modalWishlistBtn");
           if (modalBtn) {
             modalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
             modalBtn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+          }
+          const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
+          if (stickyModalBtn) {
+            stickyModalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
+            stickyModalBtn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
           }
         }
         for (const [cKey, cVal] of clientDetailsCache.entries()) {
@@ -3475,6 +3502,60 @@
         if (typeof syncCatalogFocusInfoBarClient === "function") {
           syncCatalogFocusInfoBarClient();
         }
+      }
+
+      function buildClientWishlistMetaPayload(typeCode, id, fallbackTitle = "") {
+        const normType = typeCode === "s" ? "s" : "m";
+        const idStr = String(id || "").trim();
+        const keyPrefix = normType + "_" + idStr + "_";
+        let src = null;
+        if (state && state.activeDetails && String(state.activeDetails.id) === idStr && state.activeDetails.typeCode === normType) {
+          src = state.activeDetails;
+        }
+        if (!src && typeof clientDetailsCache !== "undefined") {
+          for (const [cKey, cVal] of clientDetailsCache.entries()) {
+            if (cKey.startsWith(keyPrefix) && cVal && cVal.data && cVal.data.title) {
+              src = cVal.data;
+              break;
+            }
+          }
+        }
+        if (!src && state) {
+          const pools = [state.items, state.heroSlides, state.similarItems, state.collectionItems, state.universeItems];
+          for (let p = 0; p < pools.length && !src; p++) {
+            const arr = pools[p];
+            if (!Array.isArray(arr)) continue;
+            for (let i = 0; i < arr.length; i++) {
+              const it = arr[i];
+              if (!it || String(it.id) !== idStr) continue;
+              const itType = (it.media_type === "tv" || it.typeCode === "s" || Boolean(it.first_air_date && !it.release_date)) ? "s" : "m";
+              if (itType === normType) {
+                src = it;
+                break;
+              }
+            }
+          }
+        }
+        const title = String(src?.title || src?.name || fallbackTitle || "").trim();
+        if (!title) return null;
+        const rawDate = String(src?.releaseDate || src?.release_date || src?.first_air_date || src?.year || "").trim();
+        const year = rawDate ? rawDate.slice(0, 4) : "K. A.";
+        const vote = Number(src?.vote || src?.vote_average || src?.rating || 0);
+        const poster = String(src?.poster_path || src?.external_poster_url || src?.poster || "").trim();
+        let genres = "";
+        if (typeof src?.genres === "string") {
+          genres = src.genres.trim();
+        } else if (Array.isArray(src?.genres)) {
+          genres = src.genres.map((g) => (typeof g === "string" ? g : (g && g.name ? g.name : ""))).filter(Boolean).join(", ");
+        }
+        return {
+          title: title.slice(0, 180),
+          year: year.slice(0, 16),
+          fsk: String(src?.fsk || "").trim().slice(0, 32),
+          vote_average: Number.isFinite(vote) && vote > 0 ? Math.min(10, Math.max(0, vote)) : 0,
+          poster_path: poster.slice(0, 240),
+          genres: genres.slice(0, 160)
+        };
       }
 
       const wishlistTogglesInFlight = new Set();
@@ -3491,6 +3572,7 @@
         const resolvedTitle = titleText || (ev?.target?.closest?.(".card")?.getAttribute("data-card-title")) || "";
         const prevSaved = savedKeysSet.has(cardKey);
         const nextSaved = !prevSaved;
+        const clientMeta = nextSaved ? buildClientWishlistMetaPayload(typeCode, id, resolvedTitle) : null;
 
         // 1. Sofortiges optimistisches UI-Update und Pop-Animation auf dem Cover
         syncCardWishlistBadgeInDom(typeCode, id, nextSaved, true);
@@ -3507,13 +3589,25 @@
 
         // 3. Im Hintergrund synchronisieren mit automatischem Rollback im Fehlerfall
         try {
+          const payload = { chatId, action: "toggle_item", type: typeCode, id };
+          if (clientMeta) payload.meta = clientMeta;
           const r = await apiFetchJson(API_BASE + "/wishlist", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chatId, action: "toggle_item", type: typeCode, id })
+            body: JSON.stringify(payload)
           });
-          if (typeof window.invalidateClientWishlistCache === "function") window.invalidateClientWishlistCache();
           const serverSaved = Boolean(r && r.saved);
+          if (typeof window.patchLocalWishlistToggleClient === "function") {
+            window.patchLocalWishlistToggleClient({
+              kind: "item",
+              type: typeCode,
+              id,
+              saved: serverSaved,
+              meta: clientMeta
+            });
+          } else if (typeof window.invalidateClientWishlistCache === "function") {
+            window.invalidateClientWishlistCache();
+          }
           if (serverSaved !== nextSaved) {
             syncCardWishlistBadgeInDom(typeCode, id, serverSaved, false);
           }
@@ -3979,7 +4073,9 @@
       // =========================================================================
       let heroRotationTimer = null;
       let heroPointerHovered = false;
+      const OVERVIEW_TRANSLATION_CACHE_MAX = 80;
       const overviewTranslationCacheClient = new Map();
+      const overviewTranslationInflightClient = new Map();
       const heroDetailsOverviewBackfillSet = new Set();
 
       function isGenericPlaceholderOverviewClient(text) {
@@ -4122,10 +4218,28 @@
         btnEl.disabled = true;
         btnEl.innerHTML = "⏳ Übersetze…";
         try {
-          const res = await apiFetchJson(API_BASE + "/translate?text=" + encodeURIComponent(origText) + "&sl=en&tl=de");
+          let reqPromise = overviewTranslationInflightClient.get(origText);
+          if (!reqPromise) {
+            reqPromise = apiFetchJson(API_BASE + "/translate?text=" + encodeURIComponent(origText) + "&sl=en&tl=de")
+              .finally(() => {
+                if (overviewTranslationInflightClient.get(origText) === reqPromise) {
+                  overviewTranslationInflightClient.delete(origText);
+                }
+              });
+            overviewTranslationInflightClient.set(origText, reqPromise);
+          }
+          const res = await reqPromise;
           const translated = String(res?.translatedText || "").trim();
           if (translated) {
-            overviewTranslationCacheClient.set(origText, translated);
+            if (typeof setLruMapEntryClient === "function") {
+              setLruMapEntryClient(overviewTranslationCacheClient, origText, translated, OVERVIEW_TRANSLATION_CACHE_MAX);
+            } else {
+              if (overviewTranslationCacheClient.size >= OVERVIEW_TRANSLATION_CACHE_MAX) {
+                const oldestKey = overviewTranslationCacheClient.keys().next().value;
+                if (oldestKey !== undefined) overviewTranslationCacheClient.delete(oldestKey);
+              }
+              overviewTranslationCacheClient.set(origText, translated);
+            }
             if (targetObj) {
               targetObj._translatedOverviewDe = translated;
               targetObj._showTranslatedOverviewDe = true;

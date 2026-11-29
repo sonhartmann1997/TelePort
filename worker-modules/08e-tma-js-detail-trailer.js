@@ -74,15 +74,14 @@
         updateSearchClearBtnVisibility();
         const personUrl =
           API_BASE + "/search?personId=" + encodeURIComponent(personId) +
-          "&q=" + encodeURIComponent(personName || "") +
-          "&sort=" + encodeURIComponent(effSort);
+          "&sort=pop_desc";
         const isInstantPerson = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(personUrl);
         if (!isInstantPerson) {
           setBusyState(true, '🌟 Lade Filme & Serien mit "' + (personName || personId) + '"...');
         }
         try {
           const res = await apiFetchJson(personUrl);
-          state.items = res.items || [];
+          state.items = sortMediaItemsLocallyClient(res.items || [], effSort, "pop_desc");
           state.totalPages = 1;
           state.hasMorePages = false;
           state.currentPersonName = res.personName || personName || "Person";
@@ -871,6 +870,9 @@
                 if (parsed.user) {
                   state.authUser = parsed.user;
                   if (parsed.user.telegramId) chatId = String(parsed.user.telegramId);
+                  if (typeof window.saveCachedAuthUserSnapshot === "function") {
+                    window.saveCachedAuthUserSnapshot(sessionToken, parsed.user, true);
+                  }
                 }
               }
               if (typeof updateSyncBadge === "function") {
@@ -948,30 +950,36 @@
             return inFlightMap.get(cacheKey);
           }
         } else if (method !== "GET" && !isImportBatch && !isBackgroundImportAux) {
-          // Gezielte Cache-Invalidierung bei Schreibzugriffen:
-          // - /wishlist -> invalidiert NUR /wishlist (Browser hält savedKeysSet lokal aktuell -> /discover, /details & /season bleiben gecacht!)
-          // - /settings -> invalidiert nur filter-abhängige Routen (NICHT /details, /season, /logo, /logos, /translate!)
-          // - /admin/* -> invalidiert Medien- & Admin-Caches (NICHT /logo, /logos, /translate)
-          const isWishlistMut = urlStr.includes("/wishlist");
-          const isSettingsMut = urlStr.includes("/settings");
-          const isAdminMut = urlStr.includes("/admin/");
-          if (window._clientApiGetCache instanceof Map) {
-            for (const k of Array.from(window._clientApiGetCache.keys())) {
-              const shouldEvictRam =
-                k.includes("/wishlist") ||
-                k.includes("/admin/overview") ||
-                k.includes("/admin/import-logs") ||
-                (isSettingsMut && (k.includes("/discover") || k.includes("/search") || k.includes("/collections") || k.includes("/universes") || k.includes("/similar") || k.includes("/settings"))) ||
-                (isAdminMut && (k.includes("/details") || k.includes("/season") || k.includes("/discover") || k.includes("/reports")));
-              if (shouldEvictRam) {
-                window._clientApiGetCache.delete(k);
+          // Gezielte Cache-Invalidierung NUR bei echt datenändernden Schreibzugriffen (TV-Sync-Polls, Auth & Streams überspringen!)
+          const isNonCacheMutatingPost =
+            urlStr.includes("/tv-sync/") ||
+            urlStr.includes("/auth/") ||
+            urlStr.includes("/activity-log") ||
+            urlStr.includes("/stream");
+          if (!isNonCacheMutatingPost) {
+            const isWishlistMut = urlStr.includes("/wishlist");
+            const isSettingsMut = urlStr.includes("/settings");
+            const isAdminMut = urlStr.includes("/admin/");
+            const isReportMut = urlStr.includes("/report");
+            const isTmdbSyncMut = urlStr.includes("/tmdb-sync");
+            if ((isWishlistMut || isSettingsMut || isAdminMut || isReportMut || isTmdbSyncMut) && window._clientApiGetCache instanceof Map && window._clientApiGetCache.size > 0) {
+              for (const k of Array.from(window._clientApiGetCache.keys())) {
+                const shouldEvictRam =
+                  ((isWishlistMut || isAdminMut || isTmdbSyncMut) && k.includes("/wishlist")) ||
+                  (isAdminMut && (k.includes("/admin/overview") || k.includes("/admin/import-logs") || k.includes("/details") || k.includes("/season") || k.includes("/discover") || k.includes("/reports"))) ||
+                  (isReportMut && k.includes("/reports")) ||
+                  (isTmdbSyncMut && k.includes("/settings")) ||
+                  (isSettingsMut && (k.includes("/discover") || k.includes("/search") || k.includes("/collections") || k.includes("/universes") || k.includes("/similar") || k.includes("/settings")));
+                if (shouldEvictRam) {
+                  window._clientApiGetCache.delete(k);
+                }
               }
             }
-          }
-          if (isAdminMut) {
-            clearPersistentBrowserApiCacheClient((routePath) => (
-              routePath.endsWith("/details") || routePath.endsWith("/season") || routePath.endsWith("/discover")
-            ));
+            if (isAdminMut) {
+              clearPersistentBrowserApiCacheClient((routePath) => (
+                routePath.endsWith("/details") || routePath.endsWith("/season") || routePath.endsWith("/discover")
+              ));
+            }
           }
         }
 
@@ -997,7 +1005,8 @@
             headers["X-Telegram-Launch-Token"] = rawLaunchToken;
           }
         }
-        if (!isZeroAuthPublicRoute && isFilterDependentApiRouteClient(urlStr) && state.settings && Object.keys(state.settings).length > 0) {
+        const isDefaultGuestFiltersOnly = !state?.isAuthenticated && buildClientFilterHashForCacheClient(false) === "def";
+        if (!isZeroAuthPublicRoute && !isDefaultGuestFiltersOnly && isFilterDependentApiRouteClient(urlStr) && state.settings && Object.keys(state.settings).length > 0) {
           try {
             const sUiScale = state.settings.uiScale;
             const uiScaleSig = (sUiScale && typeof sUiScale === "object")
@@ -1543,6 +1552,7 @@
       async function loadDiscover(type, genreId, mode, sort, bypass = false, jumpToCards = false, targetPage = 1) {
         const myReqSeq = ++catalogViewReqSeq;
         state.type = type; state.genreId = genreId; state.mode = mode; state.sort = sort;
+        state.bypassFilters = Boolean(bypass);
         const pageNum = Math.max(1, Number(targetPage) || 1);
         state.startPage = pageNum;
         state.page = pageNum;
@@ -1567,8 +1577,9 @@
         }
         const root = document.getElementById("appRoot");
         const companyQueryParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
-        const skipDiscoverSavedParam = (pageNum === 1 && typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
-        const skipDiscoverSettingsParam = (pageNum === 1 && typeof isLocalSettingsHydratedClient === "function" && isLocalSettingsHydratedClient()) ? "&skipSettings=1" : "";
+        const isGuestDiscoverMode = !state.isAuthenticated;
+        const skipDiscoverSavedParam = (pageNum === 1 && (isGuestDiscoverMode || (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient()))) ? "&skipSaved=1" : "";
+        const skipDiscoverSettingsParam = (pageNum === 1 && (isGuestDiscoverMode || (typeof isLocalSettingsHydratedClient === "function" && isLocalSettingsHydratedClient()))) ? "&skipSettings=1" : "";
         const skipDiscoverMetaParam = (pageNum === 1 && typeof MOVIE_GENRES_CLIENT === "object" && typeof SERIES_GENRES_CLIENT === "object") ? "&skipMeta=1" : "";
         const discoverUrl = API_BASE + "/discover?type=" + type + "&genreId=" + genreId + "&mode=" + mode + "&sort=" + sort + "&page=" + pageNum + "&bypass=" + (bypass ? "1" : "0") + companyQueryParam + skipDiscoverSavedParam + skipDiscoverSettingsParam + skipDiscoverMetaParam;
         const isInstantFromCache = hasFreshBrowserApiCacheClient(discoverUrl);
@@ -1636,6 +1647,10 @@
           clearTimeout(liveSearchDebounceTimer);
           liveSearchDebounceTimer = null;
         }
+        if (typeof liveSearchAbortCtrl !== "undefined" && liveSearchAbortCtrl) {
+          try { liveSearchAbortCtrl.abort(); } catch (_e) {}
+          liveSearchAbortCtrl = null;
+        }
         ++liveSearchReqSeq;
         const inp = document.getElementById("searchInput");
         if (overrideQuery !== null && inp) inp.value = overrideQuery;
@@ -1664,6 +1679,7 @@
         const pageNum = Math.max(1, Number(targetPage) || 1);
         const isNewSearchQuery = state.searchQuery !== q || !state.isSearchMode;
         state.isSearchMode = true;
+        state.bypassFilters = Boolean(bypass);
         state.searchFocused = false;
         state.startPage = pageNum;
         state.page = pageNum;
@@ -1853,6 +1869,7 @@
       // Endlos-Scrollen / „Mehr laden“-Pagination für Entdecken- & Such-Grid (nahtloses Anhängen ohne DOM-Reset!)
       async function loadMoreResults(isAutoScroll = false) {
         if (state.loadingMore || !state.hasMorePages) return;
+        const myReqSeq = catalogViewReqSeq;
         const nextPage = (Number(state.page) || 1) + 1;
         state.loadingMore = true;
         const statusLbl = document.getElementById("infiniteScrollStatusLabel");
@@ -1871,12 +1888,14 @@
         }
         try {
           let res = null;
+          const bypassParam = "&bypass=" + (state.bypassFilters ? "1" : "0");
           if (state.isSearchMode && state.searchQuery) {
             res = await apiFetchJson(
               API_BASE + "/search?q=" + encodeURIComponent(state.searchQuery) +
               "&scope=" + encodeURIComponent(state.searchScope || "all") +
               "&sort=" + encodeURIComponent(state.sort) +
-              "&page=" + nextPage
+              "&page=" + nextPage +
+              bypassParam
             );
           } else {
             const companyQueryParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
@@ -1886,9 +1905,12 @@
               "&mode=" + state.mode +
               "&sort=" + state.sort +
               "&page=" + nextPage +
+              bypassParam +
               companyQueryParam
             );
           }
+          // Race-Condition-Schutz: Falls der Nutzer während des Nachladens die Ansicht/Kategorie/Suche gewechselt hat, Antwort verwerfen!
+          if (myReqSeq !== catalogViewReqSeq) return;
           const incoming = (res && Array.isArray(res.items)) ? res.items : [];
           const existingKeys = new Set(state.items.map(it => {
             const tc = it.media_type === "tv" ? "s" : it.media_type === "movie" ? "m" : state.type;
@@ -1978,14 +2000,18 @@
             renderDiscover(state.isSearchMode ? ("🔍 Suchergebnisse: " + state.searchQuery) : undefined);
           }
         } catch (e) {
-          if (gridEl) {
-            gridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
+          if (myReqSeq === catalogViewReqSeq) {
+            if (gridEl) {
+              gridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
+            }
+            showHudToast("⚠️ Weitere Ergebnisse konnten nicht geladen werden.");
           }
-          showHudToast("⚠️ Weitere Ergebnisse konnten nicht geladen werden.");
         } finally {
-          state.loadingMore = false;
-          if (!isAutoScroll) {
-            setBusyState(false);
+          if (myReqSeq === catalogViewReqSeq) {
+            state.loadingMore = false;
+            if (!isAutoScroll) {
+              setBusyState(false);
+            }
           }
         }
       }
@@ -2644,6 +2670,75 @@
         }
       }
 
+      const clientCollectionDetailCache = new Map();
+      const clientCollectionDetailInflight = new Map();
+      const clientUniverseDetailCache = new Map();
+      const clientUniverseDetailInflight = new Map();
+
+      function getCanonicalCollectionCacheInfoClient(colId) {
+        const colUrl = API_BASE + "/collections?id=" + encodeURIComponent(colId) + "&sort=year_asc";
+        const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip" : "std";
+        const colCacheKey = (typeof buildBrowserApiCacheKeyClient === "function")
+          ? buildBrowserApiCacheKeyClient(colUrl)
+          : (String(colId) + "_" + vipTag + "_" + (state.settings?.onlyVipStreams ? "ov1" : "ov0"));
+        const cached = clientCollectionDetailCache.get(colCacheKey);
+        const isFresh = Boolean(cached && (Date.now() - cached.ts) < 600000);
+        return { url: colUrl, key: colCacheKey, cached: isFresh ? cached.data : null, isFresh };
+      }
+
+      async function fetchCollectionDetailCanonicalClient(colId) {
+        const info = getCanonicalCollectionCacheInfoClient(colId);
+        if (info.isFresh && info.cached) return info.cached;
+        let p = clientCollectionDetailInflight.get(info.key);
+        if (!p) {
+          p = apiFetchJson(info.url).finally(() => {
+            clientCollectionDetailInflight.delete(info.key);
+          });
+          clientCollectionDetailInflight.set(info.key, p);
+        }
+        const r = await p;
+        if (r && r.ok !== false && Array.isArray(r.items)) {
+          if (clientCollectionDetailCache.size >= 40) {
+            const oldestKey = clientCollectionDetailCache.keys().next().value;
+            if (oldestKey !== undefined) clientCollectionDetailCache.delete(oldestKey);
+          }
+          clientCollectionDetailCache.set(info.key, { ts: Date.now(), data: r });
+        }
+        return r;
+      }
+
+      function getCanonicalUniverseCacheInfoClient(uniId) {
+        const uniUrl = API_BASE + "/universes?id=" + encodeURIComponent(uniId) + "&sort=year_asc";
+        const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip" : "std";
+        const uniCacheKey = (typeof buildBrowserApiCacheKeyClient === "function")
+          ? buildBrowserApiCacheKeyClient(uniUrl)
+          : (String(uniId) + "_" + vipTag + "_" + (state.settings?.onlyVipStreams ? "ov1" : "ov0"));
+        const cached = clientUniverseDetailCache.get(uniCacheKey);
+        const isFresh = Boolean(cached && (Date.now() - cached.ts) < 600000);
+        return { url: uniUrl, key: uniCacheKey, cached: isFresh ? cached.data : null, isFresh };
+      }
+
+      async function fetchUniverseDetailCanonicalClient(uniId) {
+        const info = getCanonicalUniverseCacheInfoClient(uniId);
+        if (info.isFresh && info.cached) return info.cached;
+        let p = clientUniverseDetailInflight.get(info.key);
+        if (!p) {
+          p = apiFetchJson(info.url).finally(() => {
+            clientUniverseDetailInflight.delete(info.key);
+          });
+          clientUniverseDetailInflight.set(info.key, p);
+        }
+        const r = await p;
+        if (r && r.ok !== false && Array.isArray(r.items)) {
+          if (clientUniverseDetailCache.size >= 30) {
+            const oldestKey = clientUniverseDetailCache.keys().next().value;
+            if (oldestKey !== undefined) clientUniverseDetailCache.delete(oldestKey);
+          }
+          clientUniverseDetailCache.set(info.key, { ts: Date.now(), data: r });
+        }
+        return r;
+      }
+
       async function openCollectionView(colId, sortOverride = null) {
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
@@ -2663,11 +2758,11 @@
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
           return;
         }
-        const colUrl = API_BASE + "/collections?id=" + encodeURIComponent(colId) + "&sort=" + encodeURIComponent(effSort);
-        const isInstantCol = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(colUrl);
+        const colInfo = getCanonicalCollectionCacheInfoClient(colId);
+        const isInstantCol = colInfo.isFresh || (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(colInfo.url));
         if (!isInstantCol) setBusyState(true, "🍿 Lade Filmreihe...");
         try {
-          const r = await apiFetchJson(colUrl);
+          const r = await fetchCollectionDetailCanonicalClient(colId);
           if (!r || !r.ok) return;
           state.isSearchMode = false;
           state.currentView = "collection";
@@ -2675,7 +2770,7 @@
           state.currentCollectionId = r.id || colId;
           state.currentCollectionName = r.name || "Filmreihe";
           state.currentUniverseId = null;
-          state.items = r.items || [];
+          state.items = sortMediaItemsLocallyClient(r.items || [], effSort, "year_asc");
           rebuildHeroSlides(state.items);
           renderDiscover("🍿 Filmreihe: " + (r.name || "Kollektion"));
           if (typeof window.notifyTvSyncViewChangedClient === "function") {
@@ -2706,11 +2801,11 @@
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
           return;
         }
-        const uniUrl = API_BASE + "/universes?id=" + encodeURIComponent(uniId) + "&sort=" + encodeURIComponent(effSort);
-        const isInstantUni = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(uniUrl);
+        const uniInfo = getCanonicalUniverseCacheInfoClient(uniId);
+        const isInstantUni = uniInfo.isFresh || (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(uniInfo.url));
         if (!isInstantUni) setBusyState(true, "🌌 Lade Filmuniversum...");
         try {
-          const r = await apiFetchJson(uniUrl);
+          const r = await fetchUniverseDetailCanonicalClient(uniId);
           if (!r || !r.ok) return;
           state.isSearchMode = false;
           state.currentView = "universe";
@@ -2719,7 +2814,7 @@
           state.currentUniverseName = r.name || "Filmuniversum";
           state.currentUniverseIcon = r.icon || "🌌";
           state.currentCollectionId = null;
-          state.items = r.items || [];
+          state.items = sortMediaItemsLocallyClient(r.items || [], effSort, "year_asc");
           rebuildHeroSlides(state.items);
           renderDiscover((r.icon || "🌌") + " " + (r.name || "Filmuniversum"));
           if (typeof window.notifyTvSyncViewChangedClient === "function") {
@@ -3055,6 +3150,10 @@
             stopDetailCinemaLiveClockClient();
             return;
           }
+          if (typeof document !== "undefined" && document.hidden) {
+            detailCinemaLiveClockLastTickAt = Date.now();
+            return;
+          }
           const now = Date.now();
           const dtSec = Math.max(0, Math.min(2.5, (now - (detailCinemaLiveClockLastTickAt || now)) / 1000));
           detailCinemaLiveClockLastTickAt = now;
@@ -3109,6 +3208,7 @@
         detailCinemaEndcardSecondsLeft = 20;
         renderDetailCinemaEndcardCloseBtnLabelClient(detailCinemaEndcardSecondsLeft);
         detailCinemaEndcardTimer = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
           const liveStage = document.getElementById("detailHeroStageEl");
           if (!liveStage || !liveStage.classList.contains("is-trailer-foreground-mode") || !detailBgTeaserEnded) {
             cancelDetailCinemaEndcardCountdownClient(true);
@@ -3141,7 +3241,7 @@
         if (!isForeground || detailBgTeaserPaused || detailBgTeaserEnded || detailBgTeaserScrubbing) {
           return;
         }
-        const isKbMode = Boolean(document.body && document.body.classList.contains("kb-nav-mode"));
+        const isKbMode = Boolean(document.body && document.body.classList.contains("kb-nav-active"));
         const idleDelayMs = isKbMode ? 3600 : 2800;
         detailCinemaDockIdleTimer = setTimeout(() => {
           detailCinemaDockIdleTimer = null;
@@ -4737,7 +4837,8 @@
         '</div>';
 
         try {
-          const pCacheKey = personId ? ("pid:" + Number(personId)) : ("pname:" + cleanName.toLowerCase());
+          const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip:" : "std:";
+          const pCacheKey = vipTag + (personId ? ("pid:" + Number(personId)) : ("pname:" + cleanName.toLowerCase()));
           const cachedP = (typeof window._clientPersonSpotlightCache !== "undefined")
             ? window._clientPersonSpotlightCache.get(pCacheKey)
             : null;
@@ -4746,8 +4847,7 @@
             res = cachedP.data;
           } else {
             const url = API_BASE + "/search?" +
-              (personId ? ("personId=" + encodeURIComponent(personId)) : "scope=person") +
-              "&q=" + encodeURIComponent(cleanName) +
+              (personId ? ("personId=" + encodeURIComponent(personId)) : ("scope=person&q=" + encodeURIComponent(cleanName))) +
               "&bypass=1&sort=pop_desc";
             res = await apiFetchJson(url);
             if (res && res.ok !== false) {
@@ -4842,39 +4942,12 @@
         }
       }
 
-      const clientCollectionDetailCache = new Map();
-      const clientCollectionDetailInflight = new Map();
-
       async function autoLoadCollectionInDetailClient(colId, currentMovieId) {
         const wrap = document.getElementById("detailCollectionSectionWrap");
         const track = document.getElementById("detailCollectionTrackEl");
         if (!track || !colId) return;
-        const colUrl = API_BASE + "/collections?id=" + encodeURIComponent(colId) + "&sort=year_asc";
-        const colCacheKey = (typeof buildBrowserApiCacheKeyClient === "function")
-          ? buildBrowserApiCacheKeyClient(colUrl)
-          : (String(colId) + "_" + (state.settings?.onlyVipStreams ? "vip" : "all"));
         try {
-          let r = null;
-          const cachedCol = clientCollectionDetailCache.get(colCacheKey);
-          if (cachedCol && (Date.now() - cachedCol.ts) < 600000) {
-            r = cachedCol.data;
-          } else {
-            let p = clientCollectionDetailInflight.get(colCacheKey);
-            if (!p) {
-              p = apiFetchJson(colUrl).finally(() => {
-                clientCollectionDetailInflight.delete(colCacheKey);
-              });
-              clientCollectionDetailInflight.set(colCacheKey, p);
-            }
-            r = await p;
-            if (r && r.ok !== false && Array.isArray(r.items)) {
-              if (clientCollectionDetailCache.size >= 40) {
-                const oldestKey = clientCollectionDetailCache.keys().next().value;
-                if (oldestKey !== undefined) clientCollectionDetailCache.delete(oldestKey);
-              }
-              clientCollectionDetailCache.set(colCacheKey, { ts: Date.now(), data: r });
-            }
-          }
+          const r = await fetchCollectionDetailCanonicalClient(colId);
           if (!state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId)) return;
           const items = Array.isArray(r?.items) ? r.items : [];
           if (items.length <= 1) {

@@ -4577,6 +4577,7 @@
                   stopTvPairPollClient();
                   sessionToken = pr.sessionToken;
                   try { localStorage.setItem("tma_session_token", sessionToken); } catch (_e) {}
+                  if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, pr.user, false);
                   state.isAuthenticated = true;
                   state.authUser = pr.user;
                   chatId = String(pr.user.telegramId);
@@ -4640,11 +4641,13 @@
           tvPeerConn = null;
         }
 
+        let tvLastPresenceRefreshAt = 0;
+
         async function registerTvPresenceNow() {
           if (!tvReceiverActive || !state?.isAuthenticated || document.hidden) return;
           if (tvP2pConnected) return; // P2P aktiv -> Worker komplett entlasten!
           try {
-            await apiFetchJson(API_BASE + "/tv-sync/presence", {
+            const res = await apiFetchJson(API_BASE + "/tv-sync/presence", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -4654,6 +4657,7 @@
                 platform: document.body?.getAttribute("data-tv-profile") || document.body?.getAttribute("data-device") || "tv"
               })
             });
+            if (res && res.ok) tvLastPresenceRefreshAt = Date.now();
           } catch (_e) {}
         }
 
@@ -4734,8 +4738,7 @@
               const wasConnected = tvP2pConnected;
               teardownTvReceiverPeer();
               if (wasConnected && tvReceiverActive && !document.hidden) {
-                registerTvPresenceNow();
-                if (!tvStatePollTimer) scheduleTvReceiverPollLoops();
+                scheduleTvReceiverPollLoops(true);
               }
             };
 
@@ -4744,6 +4747,7 @@
               tvDataChannel = ch;
               ch.onopen = () => {
                 tvP2pConnected = true;
+                if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
                 tvLastRemoteEventAt = Date.now();
                 tvLastP2pMsgAt = Date.now();
                 markTvReceiverActivity();
@@ -4753,6 +4757,7 @@
                     if (tvP2pHeartbeatCheckTimer) { clearInterval(tvP2pHeartbeatCheckTimer); tvP2pHeartbeatCheckTimer = null; }
                     return;
                   }
+                  if (typeof document !== "undefined" && document.hidden) return;
                   if ((Date.now() - tvLastP2pMsgAt) > 38000) {
                     handleTvPeerLost();
                   }
@@ -4811,29 +4816,41 @@
           }
         }
 
-        function scheduleTvReceiverPollLoops() {
+        function scheduleTvReceiverPollLoops(runImmediate = false) {
           if (tvSignalPollTimer) { clearTimeout(tvSignalPollTimer); tvSignalPollTimer = null; }
           if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
-          if (!tvReceiverActive || !state?.isAuthenticated) return;
+          if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) return;
 
-          // Kombinierter 1-Query-Abruf (Signal + State gemeinsam -> ~60 % weniger Worker-Anfragen im Leerlauf)
+          // Kombinierter 1-Query-Abruf (Signal + State + gebündelte Präsenz-Verlängerung -> spart extra Worker-Aufrufe)
           const runCombinedTick = async () => {
-            if (!tvReceiverActive || !state?.isAuthenticated) return;
+            if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
+              tvStatePollTimer = null;
+              return;
+            }
             const idleMs = Date.now() - tvLastActivityAt;
             let gotEvent = false;
             if (!document.hidden && !tvP2pConnected) {
+              const needsPresenceRefresh = tvLastPresenceRefreshAt === 0 || (Date.now() - tvLastPresenceRefreshAt) >= 120000;
+              const pollBody = {
+                action: "poll",
+                includeSignal: true,
+                targetTvId: getOrCreateSyncDeviceId(),
+                sinceSeq: tvLastAppliedStateSeq
+              };
+              if (needsPresenceRefresh) {
+                pollBody.refreshPresence = {
+                  deviceLabel: getFriendlyDeviceLabel(),
+                  platform: document.body?.getAttribute("data-tv-profile") || document.body?.getAttribute("data-device") || "tv"
+                };
+              }
               try {
                 const r = await apiFetchJson(API_BASE + "/tv-sync/state", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    action: "poll",
-                    includeSignal: true,
-                    targetTvId: getOrCreateSyncDeviceId(),
-                    sinceSeq: tvLastAppliedStateSeq
-                  })
+                  body: JSON.stringify(pollBody)
                 });
                 if (r && r.ok) {
+                  if (needsPresenceRefresh) tvLastPresenceRefreshAt = Date.now();
                   if (r.signal && r.signal.offer && !r.signal.answer) {
                     gotEvent = true;
                     tvLastRemoteEventAt = Date.now();
@@ -4851,19 +4868,19 @@
                 }
               } catch (_e) {}
             }
-            if (document.hidden) {
+            if (document.hidden || tvP2pConnected || !tvReceiverActive) {
               tvStatePollTimer = null;
               return;
             }
             const hasRecentRemote = tvLastRemoteEventAt > 0 && (Date.now() - tvLastRemoteEventAt) < 180000;
-            const nextDelay = tvP2pConnected
-              ? 30000
-              : (gotEvent ? 1800 : (hasRecentRemote ? 3200 : (idleMs > 900000 ? 25000 : (idleMs > 120000 ? 15000 : 7000))));
+            const nextDelay = gotEvent
+              ? 1800
+              : (hasRecentRemote ? 3200 : (idleMs > 900000 ? 25000 : (idleMs > 120000 ? 15000 : 7000)));
             tvStatePollTimer = setTimeout(runCombinedTick, nextDelay);
           };
 
-          if (!document.hidden) {
-            tvStatePollTimer = setTimeout(runCombinedTick, 1800);
+          if (!document.hidden && !tvP2pConnected) {
+            tvStatePollTimer = setTimeout(runCombinedTick, runImmediate ? 0 : 1800);
           }
         }
 
@@ -4872,10 +4889,13 @@
           if (shouldRun && !tvReceiverActive) {
             tvReceiverActive = true;
             markTvReceiverActivity();
-            registerTvPresenceNow();
             if (tvPresenceTimer) clearInterval(tvPresenceTimer);
-            tvPresenceTimer = setInterval(registerTvPresenceNow, 180000);
-            scheduleTvReceiverPollLoops();
+            // Sicherheitsnetz-Intervall: feuert nur, wenn der kombinierte TV-Poll die Präsenz nicht bereits mitverlängert hat
+            tvPresenceTimer = setInterval(() => {
+              if ((Date.now() - tvLastPresenceRefreshAt) >= 150000) registerTvPresenceNow();
+            }, 180000);
+            // Erstregistrierung direkt im ersten kombinierten Poll-Batch mitnehmen (1 statt 2 Worker-Requests beim Start!)
+            scheduleTvReceiverPollLoops(true);
           } else if (!shouldRun && tvReceiverActive) {
             tvReceiverActive = false;
             if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
@@ -5203,6 +5223,7 @@
                   if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
                   return;
                 }
+                if (typeof document !== "undefined" && document.hidden) return;
                 if ((Date.now() - phoneP2pLastPongAt) > 36000) {
                   handlePhonePeerDrop();
                   return;
@@ -5282,12 +5303,20 @@
                 if (sig && sig.answer && !appliedAnswer && phonePeerConn === pc) {
                   appliedAnswer = true;
                   await pc.setRemoteDescription(new RTCSessionDescription(sig.answer));
-                }
-                if (sig && Array.isArray(sig.answerIce) && phonePeerConn === pc && appliedAnswer) {
-                  for (let i = appliedIceCount; i < sig.answerIce.length; i++) {
-                    try { await pc.addIceCandidate(new RTCIceCandidate(sig.answerIce[i])); } catch (_e) {}
+                  if (Array.isArray(sig.answerIce) && phonePeerConn === pc) {
+                    for (let i = appliedIceCount; i < sig.answerIce.length; i++) {
+                      try { await pc.addIceCandidate(new RTCIceCandidate(sig.answerIce[i])); } catch (_e) {}
+                    }
+                    appliedIceCount = sig.answerIce.length;
                   }
-                  appliedIceCount = sig.answerIce.length;
+                  // TV sendet Answer + alle ICE-Kandidaten gebündelt -> sekündliches Signaling-Polling sofort beenden!
+                  if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+                  const remainingIceWaitMs = Math.max(4000, 26000 - (Date.now() - signalPollStartedAt));
+                  setTimeout(() => {
+                    if (phonePeerConn === pc && phoneTransportMode !== "p2p") {
+                      teardownPhonePeer(false);
+                    }
+                  }, remainingIceWaitMs);
                 }
               } catch (_e) {
               } finally {
@@ -5346,6 +5375,7 @@
           const wasActive = Boolean(phoneControllingTvId);
           teardownPhonePeer(true);
           if (phoneScrollThrottleTimer) { clearTimeout(phoneScrollThrottleTimer); phoneScrollThrottleTimer = null; }
+          if (phoneDebouncedViewSyncTimer) { clearTimeout(phoneDebouncedViewSyncTimer); phoneDebouncedViewSyncTimer = null; }
           phoneControllingTvId = "";
           phoneControllingTvLabel = "";
           phoneTransportMode = "off";
@@ -5508,6 +5538,8 @@
           ]);
         }
 
+        let phoneDebouncedViewSyncTimer = null;
+
         function notifyTvSyncViewChangedClient(viewKind, extra = null) {
           if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
           const resolvedKind = viewKind || (
@@ -5548,6 +5580,21 @@
           if (refName) ev.refName = refName;
           const sig = JSON.stringify(ev);
           if (sig === phoneLastSentViewSig) return;
+          if (phoneDebouncedViewSyncTimer) {
+            clearTimeout(phoneDebouncedViewSyncTimer);
+            phoneDebouncedViewSyncTimer = null;
+          }
+          if (extra && extra.debounced) {
+            const delayMs = phoneTransportMode === "p2p" ? 350 : 900;
+            phoneDebouncedViewSyncTimer = setTimeout(() => {
+              phoneDebouncedViewSyncTimer = null;
+              if (!phoneControllingTvId || isRemoteTvSyncApplying || sig === phoneLastSentViewSig) return;
+              phoneLastSentViewSig = sig;
+              phoneLastSentAnchorKey = "";
+              sendTvSyncPayloadFromPhone(ev, true);
+            }, delayMs);
+            return;
+          }
           phoneLastSentViewSig = sig;
           phoneLastSentAnchorKey = "";
           sendTvSyncPayloadFromPhone(ev, true);
@@ -5730,11 +5777,28 @@
           }
           markTvReceiverActivity();
           if (tvReceiverActive) {
-            if (!tvP2pConnected) registerTvPresenceNow();
-            if (!tvStatePollTimer) scheduleTvReceiverPollLoops();
+            if (tvP2pConnected) {
+              tvLastP2pMsgAt = Math.max(tvLastP2pMsgAt, Date.now() - 20000);
+            } else {
+              const needImmediateRefresh = tvLastPresenceRefreshAt === 0 || (Date.now() - tvLastPresenceRefreshAt) >= 120000;
+              if (!tvStatePollTimer || needImmediateRefresh) {
+                scheduleTvReceiverPollLoops(needImmediateRefresh);
+              }
+            }
           }
-          if (phoneControllingTvId && phoneTransportMode === "relay" && !phonePeerConn) {
-            schedulePhoneP2pReconnectAttempt(phoneControllingTvId, phoneControllingTvLabel, 1500);
+          if (phoneControllingTvId) {
+            if (phoneTransportMode === "p2p" && phoneDataChannel && phoneDataChannel.readyState === "open") {
+              phoneP2pLastPongAt = Math.max(phoneP2pLastPongAt, Date.now() - 20000);
+              try {
+                phoneDataChannel.send(JSON.stringify({ type: "p2p:ping", ts: Date.now() }));
+              } catch (_pe) {
+                if (typeof schedulePhoneP2pReconnectAttempt === "function") {
+                  schedulePhoneP2pReconnectAttempt(phoneControllingTvId, phoneControllingTvLabel, 1200);
+                }
+              }
+            } else if (phoneTransportMode === "relay" && !phonePeerConn) {
+              schedulePhoneP2pReconnectAttempt(phoneControllingTvId, phoneControllingTvLabel, 1500);
+            }
           }
         });
         window.addEventListener("pagehide", () => {

@@ -599,6 +599,10 @@
             stopHeroCinemaLiveClockClient();
             return;
           }
+          if (typeof document !== "undefined" && document.hidden) {
+            heroCinemaLiveClockLastTickAt = Date.now();
+            return;
+          }
           const now = Date.now();
           const dtSec = Math.max(0, Math.min(2.5, (now - (heroCinemaLiveClockLastTickAt || now)) / 1000));
           heroCinemaLiveClockLastTickAt = now;
@@ -671,6 +675,7 @@
         heroCinemaEndcardSecondsLeft = 20;
         renderHeroCinemaEndcardCloseBtnLabelClient(heroCinemaEndcardSecondsLeft);
         heroCinemaEndcardTimer = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
           const liveStage = document.getElementById("heroStageEl");
           if (!liveStage || !liveStage.classList.contains("is-trailer-foreground-mode") || !heroBgTeaserEnded) {
             cancelHeroCinemaEndcardCountdownClient(true);
@@ -4030,7 +4035,29 @@
 
       let lastAutocompleteResponseCache = null;
       let lastAutocompleteQueryCache = "";
+      const liveAutocompleteCache = new Map();
+      const LIVE_AUTOCOMPLETE_CACHE_MAX = 20;
+      const LIVE_AUTOCOMPLETE_TTL_MS = 300000;
+      let liveSearchAbortCtrl = null;
       let activeAutocompleteIndex = -1;
+
+      function buildLiveSearchUrlClient(q) {
+        const curScope = state.searchScope || "all";
+        return (
+          API_BASE + "/search?q=" + encodeURIComponent(q) +
+          "&scope=" + encodeURIComponent(curScope) +
+          "&sort=" + encodeURIComponent(state.sort) +
+          "&page=1&bypass=0"
+        );
+      }
+
+      function buildLiveSearchCacheKeyClient(liveUrl) {
+        if (typeof buildBrowserApiCacheKeyClient === "function") {
+          return buildBrowserApiCacheKeyClient(liveUrl);
+        }
+        const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip" : "std";
+        return String(liveUrl || "") + "::" + vipTag + "::" + (state.settings?.onlyVipStreams ? "ov1" : "ov0");
+      }
 
       function onSearchInputFocus() {
         if (typeof closeRightMenuOverlayClient === "function") {
@@ -4045,8 +4072,12 @@
         const inp = document.getElementById("searchInput");
         const val = (inp ? inp.value : "").trim();
         const box = document.getElementById("searchAutocompleteBox");
-        if (val && box && !box.classList.contains("open") && lastAutocompleteResponseCache && lastAutocompleteQueryCache.toLowerCase() === val.toLowerCase()) {
-          renderAutocompleteSuggestions(val, lastAutocompleteResponseCache);
+        if (val && val.length >= 2 && box && !box.classList.contains("open")) {
+          const liveKey = buildLiveSearchCacheKeyClient(buildLiveSearchUrlClient(val));
+          const cachedAc = liveAutocompleteCache.get(liveKey);
+          if (cachedAc && cachedAc.data && (Date.now() - cachedAc.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
+            renderAutocompleteSuggestions(val, cachedAc.data);
+          }
         }
       }
 
@@ -4212,11 +4243,39 @@
 
       let liveSearchReqSeq = 0;
 
+      function applyLiveSearchResultClient(q, res) {
+        if (!res || !res.ok) return;
+        state.searchMatchedCollections = res.collections || [];
+        state.searchMatchedUniverses = res.universes || [];
+        state.searchMatchedPersons = res.persons || [];
+        state.searchMatchedStudios = res.studios || [];
+        state.searchEntitiesExpanded = false;
+        renderAutocompleteSuggestions(q, res);
+        // Live-Ergebnisse direkt aktualisieren, während man tippt!
+        state.isSearchMode = true;
+        state.searchQuery = q;
+        state.startPage = 1;
+        state.page = 1;
+        state.totalPages = Math.max(1, Number(res.totalPages) || 1);
+        state.hasMorePages = Boolean(res.hasMore ?? (state.page < state.totalPages));
+        state.filtersCollapsedInSearch = false;
+        state.items = res.items || [];
+        state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
+        renderDiscover("🔍 Live-Suche: " + q);
+        if (typeof window.notifyTvSyncViewChangedClient === "function") {
+          window.notifyTvSyncViewChangedClient("search", { debounced: true });
+        }
+      }
+
       function onSearchInputLive(rawVal) {
         updateSearchClearBtnVisibility();
         const q = String(rawVal || "").trim();
         state.searchFocused = true;
         if (liveSearchDebounceTimer) clearTimeout(liveSearchDebounceTimer);
+        if (liveSearchAbortCtrl) {
+          try { liveSearchAbortCtrl.abort(); } catch (_e) {}
+          liveSearchAbortCtrl = null;
+        }
         if (!q || q.length < 2) {
           if (!q) {
             lastAutocompleteResponseCache = null;
@@ -4225,43 +4284,40 @@
           closeAutocomplete();
           return;
         }
-        const curScope = state.searchScope || "all";
-        const cacheSig = q.toLowerCase() + "::" + curScope + "::" + String(state.sort || "");
-        if (lastAutocompleteResponseCache && lastAutocompleteQueryCache === cacheSig) {
-          renderAutocompleteSuggestions(q, lastAutocompleteResponseCache);
+        const liveUrl = buildLiveSearchUrlClient(q);
+        const cacheKey = buildLiveSearchCacheKeyClient(liveUrl);
+        const cachedAc = liveAutocompleteCache.get(cacheKey);
+        if (cachedAc && cachedAc.data && (Date.now() - cachedAc.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
+          liveAutocompleteCache.delete(cacheKey);
+          liveAutocompleteCache.set(cacheKey, cachedAc);
+          lastAutocompleteResponseCache = cachedAc.data;
+          lastAutocompleteQueryCache = cacheKey;
+          applyLiveSearchResultClient(q, cachedAc.data);
           return;
         }
         const mySeq = ++liveSearchReqSeq;
         const isTvSearchLive = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
         const debounceMs = isTvSearchLive ? 420 : 360;
         liveSearchDebounceTimer = setTimeout(async () => {
+          const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+          liveSearchAbortCtrl = ctrl;
           try {
-            const res = await apiFetchJson(
-              API_BASE + "/search?q=" + encodeURIComponent(q) +
-              "&scope=" + encodeURIComponent(curScope) +
-              "&sort=" + encodeURIComponent(state.sort)
-            );
-            if (mySeq !== liveSearchReqSeq || !res || !res.ok) return;
+            const res = await apiFetchJson(liveUrl, ctrl ? { signal: ctrl.signal } : {});
+            if (mySeq !== liveSearchReqSeq || (ctrl && ctrl.signal.aborted) || !res || !res.ok) return;
+            if (liveAutocompleteCache.has(cacheKey)) {
+              liveAutocompleteCache.delete(cacheKey);
+            } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+              const oldestKey = liveAutocompleteCache.keys().next().value;
+              if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+            }
+            liveAutocompleteCache.set(cacheKey, { ts: Date.now(), data: res });
             lastAutocompleteResponseCache = res;
-            lastAutocompleteQueryCache = cacheSig;
-            state.searchMatchedCollections = res.collections || [];
-            state.searchMatchedUniverses = res.universes || [];
-            state.searchMatchedPersons = res.persons || [];
-            state.searchMatchedStudios = res.studios || [];
-            state.searchEntitiesExpanded = false;
-            renderAutocompleteSuggestions(q, res);
-            // Live-Ergebnisse direkt aktualisieren, während man tippt!
-            state.isSearchMode = true;
-            state.searchQuery = q;
-            state.startPage = 1;
-            state.page = 1;
-            state.totalPages = Math.max(1, Number(res.totalPages) || 1);
-            state.hasMorePages = Boolean(res.hasMore ?? (state.page < state.totalPages));
-            state.filtersCollapsedInSearch = false;
-            state.items = res.items || [];
-            state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
-            renderDiscover("🔍 Live-Suche: " + q);
+            lastAutocompleteQueryCache = cacheKey;
+            applyLiveSearchResultClient(q, res);
           } catch (e) {}
+          finally {
+            if (liveSearchAbortCtrl === ctrl) liveSearchAbortCtrl = null;
+          }
         }, debounceMs);
       }
 

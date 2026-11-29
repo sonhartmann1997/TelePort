@@ -17,6 +17,7 @@
   const tvSyncMemoryPairs = new Map();
   const tvSyncMemoryRooms = new Map();
   const tvSyncPresenceLastCleanupMap = new Map();
+  let tvPairLastCleanupAt = 0;
   const tvSyncPresenceListCache = new Map();
   const tvPairApproveRateMap = new Map();
   const tvPairStartRateMap = new Map();
@@ -556,7 +557,7 @@
     }
 
     if (path === "/sw.js" || path === "/service-worker.js") {
-      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_ASSETS=32;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith(fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens){const cl=nr.clone();e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.put(ck,cl)).catch(()=>{}))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(c=>c.match(ck).then(m=>m||c.match("/app"))).then(m=>m||Response.error())));return}if(u.pathname.startsWith("/assets/tma-")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})));return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>cached||Response.error());return cached||fp})));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>Response.error())})));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());return cached||fp})));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()))})));return}});`;
+      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=1800;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(await c.match("/app"))):null;const np=fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>Response.error())})));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"){e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>Response.error())})));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()))})));return}});`;
       return new Response(swCode, {
         status: 200,
         headers: {
@@ -627,8 +628,12 @@
         } catch (_e) {}
       }
       const logoPath = await resolveMediaClearLogoPath(env, typeCode, id, "");
+      const isTransientEmptyLogo = !logoPath && (
+        (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
+        (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted())
+      );
       const payloadStr = JSON.stringify({ ok: true, id: Number(id), typeCode, logo_path: logoPath || "" });
-      if (edgeCache && cacheKeyReq) {
+      if (edgeCache && cacheKeyReq && !isTransientEmptyLogo) {
         const cacheableRes = new Response(payloadStr, {
           status: 200,
           headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=86400" }
@@ -637,7 +642,7 @@
       }
       return new Response(payloadStr, {
         status: 200,
-        headers: { ...corsHeaders, "Cache-Control": "public, max-age=86400" }
+        headers: { ...corsHeaders, "Cache-Control": isTransientEmptyLogo ? "public, max-age=60" : "public, max-age=86400" }
       });
     }
 
@@ -692,8 +697,9 @@
           logosOut[p.key] = lp || "";
         }));
       }
+      const isCompleteLogoBatch = Object.keys(logosOut).length === parsed.length;
       const payloadStr = JSON.stringify({ ok: true, logos: logosOut });
-      if (edgeCache && cacheKeyReq) {
+      if (edgeCache && cacheKeyReq && isCompleteLogoBatch) {
         const cacheableRes = new Response(payloadStr, {
           status: 200,
           headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=86400" }
@@ -702,7 +708,7 @@
       }
       return new Response(payloadStr, {
         status: 200,
-        headers: { ...corsHeaders, "Cache-Control": "public, max-age=86400" }
+        headers: { ...corsHeaders, "Cache-Control": isCompleteLogoBatch ? "public, max-age=86400" : "public, max-age=60" }
       });
     }
 
@@ -787,7 +793,10 @@
       const trHash = computeLightweightEtag(`${targetLang}|${clippedText}`).replace(/[^a-zA-Z0-9_-]/g, "");
       const cacheKey = `tr_${targetLang}_${trHash}`;
       if (translateMemCache.has(cacheKey)) {
-        return new Response(JSON.stringify({ ok: true, translatedText: translateMemCache.get(cacheKey), cached: true }), { status: 200, headers: corsHeaders });
+        return new Response(JSON.stringify({ ok: true, translatedText: translateMemCache.get(cacheKey), cached: true }), {
+          status: 200,
+          headers: { ...corsHeaders, "Cache-Control": "public, max-age=604800", "X-Translate-Cache": "RAM" }
+        });
       }
       const edgeCacheTr = (typeof caches !== "undefined" && caches?.default) ? caches.default : null;
       const trCacheReq = edgeCacheTr
@@ -805,12 +814,16 @@
       if (edgeCacheTr && trCacheReq) {
         try {
           const hitTr = await edgeCacheTr.match(trCacheReq);
-          if (hitTr) {
-            const hitJson = await hitTr.json().catch(() => null);
-            if (hitJson?.translatedText) {
-              putTrMemCapped(cacheKey, hitJson.translatedText);
-              return new Response(JSON.stringify({ ok: true, translatedText: hitJson.translatedText, cached: true }), { status: 200, headers: corsHeaders });
-            }
+          if (hitTr && hitTr.ok) {
+            return new Response(hitTr.body, {
+              status: 200,
+              headers: {
+                ...corsHeaders,
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "public, max-age=604800",
+                "X-Translate-Cache": "EDGE"
+              }
+            });
           }
         } catch (_e) {}
       }
@@ -822,15 +835,14 @@
         });
       }
       let translatedText = "";
-      try {
-        if (typeof translator === "function") {
+      if (typeof translator === "function") {
+        try {
           const trRes = await translator(clippedText, targetLang);
           if (trRes && trRes !== "Keine Beschreibung verfügbar." && trRes.toLowerCase() !== clippedText.toLowerCase()) {
             translatedText = trRes;
           }
-        }
-      } catch (_tErr) {}
-      if (!translatedText) {
+        } catch (_tErr) {}
+      } else {
         try {
           const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(clippedText)}`;
           const gRes = await fetchWithTimeout(gUrl, {
@@ -846,18 +858,18 @@
             }
           }
         } catch (_err) {}
-      }
-      if (!translatedText) {
-        try {
-          const mUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clippedText.slice(0, 490))}&langpair=en|${encodeURIComponent(targetLang)}`;
-          const mRes = await fetchWithTimeout(mUrl, {}, 3800);
-          if (mRes.ok) {
-            const mData = await mRes.json();
-            if (mData?.responseData?.translatedText) {
-              translatedText = String(mData.responseData.translatedText).trim();
+        if (!translatedText) {
+          try {
+            const mUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clippedText.slice(0, 490))}&langpair=en|${encodeURIComponent(targetLang)}`;
+            const mRes = await fetchWithTimeout(mUrl, {}, 3800);
+            if (mRes.ok) {
+              const mData = await mRes.json();
+              if (mData?.responseData?.translatedText) {
+                translatedText = String(mData.responseData.translatedText).trim();
+              }
             }
-          }
-        } catch (_err2) {}
+          } catch (_err2) {}
+        }
       }
       if (translatedText) {
         putTrMemCapped(cacheKey, translatedText);
@@ -940,14 +952,18 @@
             runtime: parseInt(String(epObj.runtime || ""), 10) || 0
           }
         });
-        if (edgeCacheEp && epStoryEdgeKey && (matchedEp || telegraphUrl)) {
+        const hasValidEpStory = Boolean(matchedEp || telegraphUrl);
+        if (edgeCacheEp && epStoryEdgeKey && hasValidEpStory) {
           const epCacheEntry = new Response(epPayloadStr, {
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=21600" }
           });
           scheduleBackgroundWork(() => edgeCacheEp.put(epStoryEdgeKey, epCacheEntry));
         }
-        return new Response(epPayloadStr, { status: 200, headers: epResponseHeaders });
+        const finalEpHeaders = hasValidEpStory
+          ? epResponseHeaders
+          : { ...corsHeaders, "Cache-Control": "no-store" };
+        return new Response(epPayloadStr, { status: 200, headers: finalEpHeaders });
       } catch (_epErr) {
         return new Response(JSON.stringify({ ok: false, error: "Episoden-Story konnte nicht geladen werden." }), { status: 500, headers: corsHeaders });
       }
@@ -1082,7 +1098,7 @@
         path === "/api/tma/stream-batch" ||
         path === "/api/tma/wishlist" ||
         path === "/api/tma/activity-log" ||
-        path === "/api/tma/settings";
+        (path === "/api/tma/settings" && request.method === "GET");
       let clientHeaderSettings = null;
       if (routeUsesClientSettings) {
         try {
@@ -1097,8 +1113,9 @@
       const hasClientHeaderSettings = Boolean(clientHeaderSettings && typeof clientHeaderSettings === "object");
       const discoverPageNum = path === "/api/tma/discover" ? Math.max(1, Number(url.searchParams.get("page") || 1)) : 1;
       const skipDiscoverSettings = path === "/api/tma/discover" && url.searchParams.get("skipSettings") === "1" && hasClientHeaderSettings;
+      const isSearchBypass = path === "/api/tma/search" && url.searchParams.get("bypass") === "1";
       const isReadOnlyFilterEndpoint =
-        path === "/api/tma/search" ||
+        (path === "/api/tma/search" && !isSearchBypass) ||
         path === "/api/tma/collections" ||
         path === "/api/tma/universes" ||
         path === "/api/tma/similar" ||
@@ -1178,12 +1195,14 @@
           const verifiedLaunch = await verifyTelegramChatLaunchToken(rawLaunch, env);
           if (verifiedLaunch && verifiedLaunch.ok && verifiedLaunch.chatId) {
             const existingRow = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId).catch(() => null);
-            const userProfile = await upsertTelegramUserInD1(env, {
-              id: Number(verifiedLaunch.chatId),
-              first_name: existingRow?.first_name || "Telegram User",
-              last_name: existingRow?.last_name || "",
-              username: existingRow?.tg_username || ""
-            });
+            const userProfile = (existingRow && existingRow.telegram_id)
+              ? formatUserRowForClient(existingRow, env)
+              : await upsertTelegramUserInD1(env, {
+                  id: Number(verifiedLaunch.chatId),
+                  first_name: "Telegram User",
+                  last_name: "",
+                  username: ""
+                });
             const sessionToken = await signTmaSessionToken({
               telegramId: String(verifiedLaunch.chatId),
               tgUsername: userProfile?.tgUsername || "",
@@ -1743,7 +1762,10 @@
         let code = generateCryptoDigits(6);
         let inserted = false;
         if (tvDb) {
-          scheduleBackgroundWork(() => tvDb.prepare("DELETE FROM tma_tv_login_pairs WHERE expires_at <= ?").bind(now).run().catch(() => {}));
+          if ((now - tvPairLastCleanupAt) >= 600000) {
+            tvPairLastCleanupAt = now;
+            scheduleBackgroundWork(() => tvDb.prepare("DELETE FROM tma_tv_login_pairs WHERE expires_at <= ?").bind(now).run().catch(() => {}));
+          }
           for (let attempt = 0; attempt < 4; attempt++) {
             try {
               await tvDb.prepare(
@@ -2150,18 +2172,54 @@
             return new Response(JSON.stringify({ ok: true, seq }), { status: 200, headers: corsHeaders });
           }
 
-          // action === "poll" (optional includeSignal=true kombiniert Signal + State in 1 einziger D1-Query!)
+          // action === "poll" (optional includeSignal=true & refreshPresence in 1 einzigem D1-Batch!)
           const sinceSeq = Number(body.sinceSeq || 0);
           const includeSignal = Boolean(body.includeSignal);
+          const refreshPresenceObj = (body.refreshPresence && typeof body.refreshPresence === "object") ? body.refreshPresence : null;
           let stateRow = null;
           let signalRow = null;
+          const buildPresenceUpsertStmt = () => {
+            if (!refreshPresenceObj) return null;
+            const deviceLabel = String(refreshPresenceObj.deviceLabel || "TV").trim().slice(0, 40) || "TV";
+            const platform = String(refreshPresenceObj.platform || "tv").trim().slice(0, 24);
+            const presRoomKey = `presence:${ownerId}:${targetTvId}`;
+            const presExpiresAt = now + 240000;
+            const presPayloadStr = JSON.stringify({ platform, allowRemote: true });
+            tvSyncPresenceListCache.delete(ownerId);
+            if (!tvDb) {
+              tvSyncMemoryRooms.set(presRoomKey, {
+                room_key: presRoomKey,
+                telegram_id: ownerId,
+                kind: "presence",
+                device_id: targetTvId,
+                device_label: deviceLabel,
+                payload_json: presPayloadStr,
+                seq: 0,
+                updated_at: now,
+                expires_at: presExpiresAt
+              });
+              return null;
+            }
+            return tvDb.prepare(
+              "INSERT INTO tma_tv_sync_rooms (room_key, telegram_id, kind, device_id, device_label, payload_json, seq, updated_at, expires_at) VALUES (?, ?, 'presence', ?, ?, ?, 0, ?, ?) ON CONFLICT(room_key) DO UPDATE SET device_label = excluded.device_label, payload_json = excluded.payload_json, updated_at = excluded.updated_at, expires_at = excluded.expires_at"
+            ).bind(presRoomKey, ownerId, targetTvId, deviceLabel, presPayloadStr, now, presExpiresAt);
+          };
+          const presStmt = buildPresenceUpsertStmt();
+
           if (includeSignal) {
             const sigKey = `signal:${ownerId}:${targetTvId}`;
             if (tvDb) {
-              const q = await tvDb.prepare(
+              const selectStmt = tvDb.prepare(
                 "SELECT kind, payload_json, seq, updated_at, expires_at FROM tma_tv_sync_rooms WHERE room_key IN (?, ?) AND telegram_id = ?"
-              ).bind(roomKey, sigKey, ownerId).all();
-              const rows = Array.isArray(q?.results) ? q.results : [];
+              ).bind(roomKey, sigKey, ownerId);
+              let rows = [];
+              if (presStmt) {
+                const batchRes = await tvDb.batch([presStmt, selectStmt]);
+                rows = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results : [];
+              } else {
+                const q = await selectStmt.all();
+                rows = Array.isArray(q?.results) ? q.results : [];
+              }
               for (const r of rows) {
                 if (r.kind === "state") stateRow = r;
                 else if (r.kind === "signal") signalRow = r;
@@ -2172,9 +2230,15 @@
             }
           } else {
             if (tvDb) {
-              stateRow = await tvDb.prepare(
+              const selectStmt = tvDb.prepare(
                 "SELECT payload_json, seq, updated_at, expires_at FROM tma_tv_sync_rooms WHERE room_key = ? AND telegram_id = ?"
-              ).bind(roomKey, ownerId).first();
+              ).bind(roomKey, ownerId);
+              if (presStmt) {
+                const batchRes = await tvDb.batch([presStmt, selectStmt]);
+                stateRow = (Array.isArray(batchRes?.[1]?.results) && batchRes[1].results[0]) || null;
+              } else {
+                stateRow = await selectStmt.first();
+              }
             } else {
               stateRow = tvSyncMemoryRooms.get(roomKey) || null;
             }
@@ -5151,7 +5215,7 @@
         // Cloudflare Edge Cache für ALLE Nutzer (auch eingeloggte Telegram-Nutzer!) über Filter-Hash + VIP-Bit.
         // Im Edge Cache liegt ausschließlich das nutzerunabhängige Katalog-Objekt (keine savedKeys/chatId/persönliche Settings).
         const skipSavedDiscover = page > 1 || url.searchParams.get("skipSaved") === "1";
-        const skipSettingsDiscover = page > 1 || (url.searchParams.get("skipSettings") === "1" && hasClientHeaderSettings);
+        const skipSettingsDiscover = page > 1 || (url.searchParams.get("skipSettings") === "1" && (hasClientHeaderSettings || !auth.isAuthenticated));
         const skipMetaDiscover = page > 1 || url.searchParams.get("skipMeta") === "1";
         const isPublicGuestResponse = !auth.isAuthenticated && !clientHeaderSettings && mode !== "random";
         const canDirectPassThroughEdge =
@@ -5535,7 +5599,7 @@
           const pData = await fetchPersonDetails(env, personIdParam);
           const rawCredits = pData?.credits || [];
           let { visibleItems } = await filterAndSortMediaList(env, rawCredits, effectiveSettings, sortBy, true);
-          visibleItems = await applyVipStreamsOnlyFilterIfActive(env, visibleItems, "m", effectiveSettings, hasVipStreamAccess);
+          visibleItems = await applyVipStreamsOnlyFilterIfActive(env, visibleItems, "m", effectiveSettings, hasVipStreamAccess, { allowPad: false });
           const personBodyStr = JSON.stringify({
             ok: true,
             query: pData?.name || q,
@@ -5743,12 +5807,21 @@
           visibleItems = visibleItems.filter(i => i.media_type === "tv");
         }
 
-        visibleItems = await applyVipStreamsOnlyFilterIfActive(env, visibleItems, "m", effectiveSettings, hasVipStreamAccess);
+        // VIP-Filter & gecachte Hero-ClearLogos (Seite 1) parallel aus D1 abrufen (spart 1 D1-Roundtrip)
+        const shouldPrefetchSearchLogos = page === 1 && Array.isArray(visibleItems) && visibleItems.length >= 2 && typeof getClearLogosBatchFromD1 === "function";
+        const logoPrefetchSlice = shouldPrefetchSearchLogos
+          ? visibleItems.slice(0, (hasVipStreamAccess && effectiveSettings?.onlyVipStreams) ? 12 : 6)
+          : [];
+        const [vipFilteredItems, sLogosMap] = await Promise.all([
+          applyVipStreamsOnlyFilterIfActive(env, visibleItems, "m", effectiveSettings, hasVipStreamAccess, { allowPad: false }),
+          shouldPrefetchSearchLogos
+            ? getClearLogosBatchFromD1(env, logoPrefetchSlice, "m").catch(() => new Map())
+            : Promise.resolve(null)
+        ]);
+        visibleItems = vipFilteredItems;
 
-        // Für den Such-Hero-Slider (Seite 1) bereits gecachte ClearLogos direkt aus RAM/D1-Batch mitliefern
-        if (page === 1 && Array.isArray(visibleItems) && visibleItems.length >= 2 && typeof getClearLogosBatchFromD1 === "function") {
+        if (sLogosMap && Array.isArray(visibleItems) && visibleItems.length >= 2) {
           const searchHeroSlice = visibleItems.slice(0, 6);
-          const sLogosMap = await getClearLogosBatchFromD1(env, searchHeroSlice, "m").catch(() => new Map());
           for (const it of searchHeroSlice) {
             if (!it || !it.id || it.logo_path) continue;
             const k = `${it.media_type === "tv" ? "s" : "m"}_${Number(it.id)}`;
@@ -5995,10 +6068,20 @@
             mediaDownloads = extractSeriesDownloadsFromRows(seriesEpisodeFiles);
           }
         } else {
-          const details = isMovie ? await fetchMovieDetails(env, id) : await fetchSeriesDetails(env, id);
+          let rawMovieAllRows = [];
+          const [details, prefetchedSavedList, prefetchedMovieRows, prefetchedBotUsername, prefetchedSeriesEpFiles] = await Promise.all([
+            isMovie ? fetchMovieDetails(env, id) : fetchSeriesDetails(env, id),
+            (auth.isAuthenticated && !skipSavedRead) ? getSavedList(env, chatId).catch(() => []) : Promise.resolve([]),
+            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, id, true).catch(() => []) : Promise.resolve([]),
+            tgApi(env).getBotUsername(env).catch(() => ""),
+            fetchSeriesEpisodeFilesOnce(id)
+          ]);
           if (!details) {
             return new Response(JSON.stringify({ ok: false, error: "Not found" }), { status: 404, headers: corsHeaders });
           }
+          savedList = prefetchedSavedList;
+          botUsername = prefetchedBotUsername;
+          const idRedirected = String(details.id) !== String(id);
           const title = (details.title || details.name || "Unbekannt").replace(/\s*\(\d{4}\)$/, "");
           const rawDate = details.releaseDate && details.releaseDate !== "Keine Angabe"
             ? details.releaseDate
@@ -6013,12 +6096,13 @@
 
           let resolvedLogoPath = "";
           let resolvedTrailersPack = null;
-          let rawMovieAllRows = [];
-          [savedList, rawMovieAllRows, botUsername, seriesEpisodeFiles, resolvedLogoPath, resolvedTrailersPack] = await Promise.all([
-            (auth.isAuthenticated && !skipSavedRead) ? getSavedList(env, chatId).catch(() => []) : Promise.resolve([]),
-            (isMovie && canSeeStreams) ? getMovieFilesFromD1(env, details.id, true).catch(() => []) : Promise.resolve([]),
-            tgApi(env).getBotUsername(env).catch(() => ""),
-            fetchSeriesEpisodeFilesOnce(details.id),
+          [rawMovieAllRows, seriesEpisodeFiles, resolvedLogoPath, resolvedTrailersPack] = await Promise.all([
+            (idRedirected && isMovie && canSeeStreams)
+              ? getMovieFilesFromD1(env, details.id, true).catch(() => [])
+              : Promise.resolve(prefetchedMovieRows),
+            (idRedirected && !isMovie && canSeeStreams)
+              ? fetchSeriesEpisodeFilesOnce(details.id)
+              : Promise.resolve(prefetchedSeriesEpFiles),
             resolveMediaClearLogoPath(env, typeCode, details.id, details.logo_path || "").catch(() => details.logo_path || ""),
             typeof resolveTrailerCandidatesWithFallbacks === "function"
               ? resolveTrailerCandidatesWithFallbacks(env, typeCode, details, rawCandidateKeys, details.trailerCandidatesMeta).catch(() => ({ keys: rawCandidateKeys, meta: details.trailerCandidatesMeta || {}, source: rawCandidateKeys.length ? "tmdb" : "none" }))
@@ -6362,14 +6446,14 @@
         if (!/^\d+$/.test(id)) {
           return new Response(JSON.stringify({ ok: false, error: "Ungültige Titel-ID" }), { status: 400, headers: corsHeaders });
         }
-        const details = typeCode === "s"
-          ? await fetchSeriesDetails(env, id)
-          : await fetchMovieDetails(env, id);
+        const { getBotUsername, savePreparedInlineMessage } = tgApi(env);
+        const [details, botUsername] = await Promise.all([
+          typeCode === "s" ? fetchSeriesDetails(env, id) : fetchMovieDetails(env, id),
+          getBotUsername(env)
+        ]);
         if (!details) {
           return new Response(JSON.stringify({ ok: false, error: "Titel konnte nicht geladen werden." }), { status: 404, headers: corsHeaders });
         }
-        const { getBotUsername, savePreparedInlineMessage } = tgApi(env);
-        const botUsername = await getBotUsername(env);
         const cleanTitle = String(details.title || details.name || `Titel #${id}`).replace(/\s*\(\d{4}\)$/, "").replace(/`/g, "'").trim();
         const releaseYear = details.releaseDate && details.releaseDate !== "Keine Angabe"
           ? String(details.releaseDate).split("-")[0]
@@ -6809,17 +6893,20 @@
         const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
         const needsKvBotToken = !bodyCustomToken && !savedCustomToken;
         const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
-        const needsKvDefaultChatId = !isGroupDelivery && !String(body.chatId || "").trim() && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken) || needsKvBotToken);
-        const [rawKvBotToken, rawKvDefaultChatId] = await Promise.all([
-          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED") : Promise.resolve(""),
-          needsKvDefaultChatId ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED") : Promise.resolve("")
+        const wantsDefaultChatLookup = !isGroupDelivery && !String(body.chatId || "").trim();
+        const needsKvDefaultChatIdEarly = wantsDefaultChatLookup && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken));
+        const [rawKvBotToken, rawKvDefaultChatIdEarly] = await Promise.all([
+          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve(""),
+          needsKvDefaultChatIdEarly ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve("")
         ]);
         const kvBotToken = String(rawKvBotToken || "").trim();
-        const kvDefaultChatId = String(rawKvDefaultChatId || "").trim();
         const customBotToken = String(bodyCustomToken || kvBotToken || "").trim();
         const effectiveCustomToken = customBotToken || savedCustomToken;
-
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
+        let kvDefaultChatId = String(rawKvDefaultChatIdEarly || "").trim();
+        if (!kvDefaultChatId && wantsDefaultChatLookup && !needsKvDefaultChatIdEarly && usingOwnCustomBot) {
+          kvDefaultChatId = String(await kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) || "").trim();
+        }
         let targetChat = "";
         if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
@@ -7251,13 +7338,13 @@
       // Moderne Telegram Bot API 7.0+ Batch-Zustellung (copyMessages: bis zu 100 Episoden/Teile in 1 API-Aufruf)
       if (path === "/api/tma/stream-batch" && request.method === "POST") {
         const reqStartMs = Date.now();
-        const body = await request.json().catch(() => ({}));
         if (!auth.isAuthenticated) {
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Im Gast-Modus nicht verfügbar. Bitte zuerst einloggen oder über Telegram öffnen." }), { status: 401, headers: corsHeaders });
         }
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
         }
+        const body = await request.json().catch(() => ({}));
         const rawItems = Array.isArray(body.items) ? body.items.slice(0, 100) : [];
         const items = rawItems.filter(it => it && String(it.fileId || "").trim());
         if (items.length === 0) {
@@ -7277,16 +7364,19 @@
         const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
         const needsKvBotToken = !bodyCustomToken && !savedCustomToken;
         const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
-        const needsKvDefaultChatId = !isGroupDelivery && !String(body.chatId || "").trim() && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken) || needsKvBotToken);
-        const [rawKvBotToken, rawKvDefaultChatId] = await Promise.all([
-          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED") : Promise.resolve(""),
-          needsKvDefaultChatId ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED") : Promise.resolve("")
+        const wantsDefaultChatLookup = !isGroupDelivery && !String(body.chatId || "").trim();
+        const needsKvDefaultChatIdEarly = wantsDefaultChatLookup && (isAdminStreamCaller || Boolean(bodyCustomToken || savedCustomToken));
+        const [rawKvBotToken, rawKvDefaultChatIdEarly] = await Promise.all([
+          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve(""),
+          needsKvDefaultChatIdEarly ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve("")
         ]);
         const kvBotToken = String(rawKvBotToken || "").trim();
-        const kvDefaultChatId = String(rawKvDefaultChatId || "").trim();
         const effectiveCustomToken = String(bodyCustomToken || kvBotToken || savedCustomToken || "").trim();
-
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
+        let kvDefaultChatId = String(rawKvDefaultChatIdEarly || "").trim();
+        if (!kvDefaultChatId && wantsDefaultChatLookup && !needsKvDefaultChatIdEarly && usingOwnCustomBot) {
+          kvDefaultChatId = String(await kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) || "").trim();
+        }
         let targetChat = "";
         if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
@@ -7932,7 +8022,7 @@
             getSavedList(env, chatId),
             getFolders(env, chatId)
           ]);
-          const items = await enrichSavedListWithD1EpisodesAndPosters(env, chatId, rawItems);
+          const items = await enrichSavedListWithD1EpisodesAndPosters(env, chatId, rawItems, { hasVipAccess: Boolean(hasVipStreamAccess) });
           return new Response(JSON.stringify({ ok: true, items, folders }), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
@@ -7963,7 +8053,28 @@
             return new Response(JSON.stringify(res), { status: 200, headers: corsHeaders });
           }
           if (body.action === "toggle_episode") {
-            const res = await saveEpisodeById(env, targetChatId, body.seriesId, body.season, body.episode);
+            let epMeta = null;
+            if (body.meta && typeof body.meta === "object") {
+              const rawSeriesTitle = String(body.meta.seriesTitle || "").trim().slice(0, 180);
+              const rawEpName = String(body.meta.episodeName || "").trim().slice(0, 180);
+              if (rawSeriesTitle || rawEpName) {
+                const rawPoster = String(body.meta.poster_path || body.meta.poster || "").trim().slice(0, 240);
+                const safePoster = (rawPoster.startsWith("/") || rawPoster.startsWith("https://")) ? rawPoster : "";
+                const rawVote = Number(body.meta.vote_average ?? 0);
+                const safeVote = Number.isFinite(rawVote) && rawVote > 0 ? Math.min(10, Math.max(0, rawVote)) : 0;
+                epMeta = {
+                  seriesTitle: rawSeriesTitle,
+                  episodeName: rawEpName,
+                  airYear: String(body.meta.airYear || "").trim().slice(0, 16),
+                  seriesYear: String(body.meta.seriesYear || "").trim().slice(0, 16),
+                  fsk: String(body.meta.fsk || "").trim().slice(0, 32),
+                  genres: String(body.meta.genres || "").trim().slice(0, 160),
+                  poster: safePoster,
+                  vote_average: safeVote
+                };
+              }
+            }
+            const res = await saveEpisodeById(env, targetChatId, body.seriesId, body.season, body.episode, epMeta);
             await flushUserSession(env, targetChatId);
             return new Response(JSON.stringify({ ok: true, ...res }), { status: 200, headers: corsHeaders });
           }
@@ -7976,30 +8087,54 @@
               scheduleBackgroundWork(() => pushSingleItemToTmdbWatchlist(env, targetChatId, body.type, body.id, false));
             } else {
               let cachedEdgeMeta = null;
-              try {
-                const wlTypeCode = body.type === "s" ? "s" : "m";
-                const wlIdStr = String(body.id || "").trim();
-                const edgeCacheWl = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
-                if (edgeCacheWl && /^\d+$/.test(wlIdStr)) {
-                  const detKey = new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${wlTypeCode}&id=${encodeURIComponent(wlIdStr)}`, { method: "GET" });
-                  const hit = await edgeCacheWl.match(detKey);
-                  if (hit && hit.ok) {
-                    const parsed = await hit.json().catch(() => null);
-                    if (parsed && parsed.title) {
-                      cachedEdgeMeta = {
-                        title: parsed.title,
-                        year: parsed.year || "K. A.",
-                        fsk: parsed.fsk || "Ungeprüft",
-                        vote_average: Number(parsed.vote || 0) || 0,
-                        rating: Number(parsed.vote || 0) || 0,
-                        poster_path: parsed.poster_path || "",
-                        poster: parsed.poster_path || parsed.external_poster_url || "",
-                        genres: parsed.genres || ""
-                      };
+              if (body.meta && typeof body.meta === "object") {
+                const rawTitle = String(body.meta.title || "").trim().slice(0, 180);
+                if (rawTitle) {
+                  const rawPoster = String(body.meta.poster_path || body.meta.poster || "").trim().slice(0, 240);
+                  const safePoster = (rawPoster.startsWith("/") || rawPoster.startsWith("https://")) ? rawPoster : "";
+                  const rawVote = Number(body.meta.vote_average ?? body.meta.rating ?? 0);
+                  const safeVote = Number.isFinite(rawVote) && rawVote > 0 ? Math.min(10, Math.max(0, rawVote)) : 0;
+                  const rawYear = String(body.meta.year || "").trim().slice(0, 16);
+                  const rawFsk = String(body.meta.fsk || "").trim().slice(0, 32);
+                  const rawGenres = String(body.meta.genres || "").trim().slice(0, 160);
+                  cachedEdgeMeta = {
+                    title: rawTitle,
+                    year: rawYear || "K. A.",
+                    fsk: rawFsk || "Ungeprüft",
+                    vote_average: safeVote,
+                    rating: safeVote,
+                    poster_path: safePoster,
+                    poster: safePoster,
+                    genres: rawGenres
+                  };
+                }
+              }
+              if (!cachedEdgeMeta) {
+                try {
+                  const wlTypeCode = body.type === "s" ? "s" : "m";
+                  const wlIdStr = String(body.id || "").trim();
+                  const edgeCacheWl = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+                  if (edgeCacheWl && /^\d+$/.test(wlIdStr)) {
+                    const detKey = new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${wlTypeCode}&id=${encodeURIComponent(wlIdStr)}`, { method: "GET" });
+                    const hit = await edgeCacheWl.match(detKey);
+                    if (hit && hit.ok) {
+                      const parsed = await hit.json().catch(() => null);
+                      if (parsed && parsed.title) {
+                        cachedEdgeMeta = {
+                          title: parsed.title,
+                          year: parsed.year || "K. A.",
+                          fsk: parsed.fsk || "Ungeprüft",
+                          vote_average: Number(parsed.vote || 0) || 0,
+                          rating: Number(parsed.vote || 0) || 0,
+                          poster_path: parsed.poster_path || "",
+                          poster: parsed.poster_path || parsed.external_poster_url || "",
+                          genres: parsed.genres || ""
+                        };
+                      }
                     }
                   }
-                }
-              } catch (_e) {}
+                } catch (_e) {}
+              }
               await fetchAndSaveById(env, targetChatId, body.type, body.id, contentType === "series" ? "cat_series" : "cat_movies", cachedEdgeMeta);
               scheduleBackgroundWork(() => pushSingleItemToTmdbWatchlist(env, targetChatId, body.type, body.id, true));
             }
@@ -8055,9 +8190,7 @@
             } else {
               nextUid = isCustomDestFolder ? `${prefix}_${baseId}_${nextFolderId}` : `${prefix}_${baseId}`;
             }
-            if (oldFolderId && oldFolderId !== nextFolderId) {
-              await deletePlaylistItemFromD1(env, targetChatId, oldUid, oldFolderId);
-            }
+            const isOldCustomFolder = Boolean(oldFolderId && oldFolderId !== "cat_movies" && oldFolderId !== "cat_series");
             item.folderId = nextFolderId;
             item.uid = nextUid;
             const duplicateIdx = list.findIndex((i, idx) => idx !== targetIdx && String(i.uid) === String(nextUid));
@@ -8067,10 +8200,14 @@
             } else {
               list[targetIdx] = item;
             }
-            if (isCustomDestFolder) {
-              await batchUpsertPlaylistItemsInD1(env, targetChatId, nextFolderId, [item]);
+            const moveOps = [saveRawList(env, targetChatId, list)];
+            if (isOldCustomFolder && oldFolderId !== nextFolderId) {
+              moveOps.push(deletePlaylistItemFromD1(env, targetChatId, oldUid, oldFolderId));
             }
-            await saveRawList(env, targetChatId, list);
+            if (isCustomDestFolder) {
+              moveOps.push(batchUpsertPlaylistItemsInD1(env, targetChatId, nextFolderId, [item]));
+            }
+            await Promise.all(moveOps);
             await flushUserSession(env, targetChatId);
             return new Response(JSON.stringify({ ok: true, uid: nextUid, folderId: nextFolderId }), { status: 200, headers: corsHeaders });
           }
@@ -8258,66 +8395,172 @@
             cur.excludedPlatforms = (cur.excludedPlatforms || []).filter(x => x !== body.value);
           }
 
-          if (auth.isAuthenticated) {
-            await saveUserSettings(env, targetChatId, cur);
-            await flushUserSession(env, targetChatId);
-          } else if (isLocalSandboxRuntime) {
-            memoryFallback.set("settings_guest", cur);
-          }
+          const cmpSettingsSer = typeof stableJsonStringify === "function" ? stableJsonStringify : JSON.stringify;
+          const settingsActuallyChanged = cmpSettingsSer(cur) !== cmpSettingsSer(serverCur);
+          const persistSettingsPromise = auth.isAuthenticated
+            ? (settingsActuallyChanged
+                ? (async () => {
+                    await saveUserSettings(env, targetChatId, cur);
+                    await flushUserSession(env, targetChatId);
+                  })()
+                : Promise.resolve())
+            : Promise.resolve(isLocalSandboxRuntime && settingsActuallyChanged ? memoryFallback.set("settings_guest", cur) : null);
 
-          // Single-Roundtrip-Optimierung: Direkt neue Discover- oder Suchergebnisse mitliefern!
-          let discoverPayload = null;
-          let searchPayload = null;
-          if (body.includeSearch && body.searchQuery) {
-            const sortBy = body.sort || "pop_desc";
-            const searchData = await searchTMDBPage(env, String(body.searchQuery), cur, 1, sortBy, false);
-            let rawSearchItems = searchData?.results || [];
-            const searchItemsWithVip = await applyVipStreamsOnlyFilterIfActive(env, rawSearchItems, "m", cur, hasVipStreamAccess);
-            const rawCount = searchData?.rawUnfilteredCount || 0;
-            const rawTotalPages = Math.max(1, Number(searchData?.total_pages || 1));
-            const hasMoreSearch = searchItemsWithVip.length > 0 && rawTotalPages > 1;
-            const totalPagesSearch = hasMoreSearch ? rawTotalPages : 1;
-            const totalResultsSearch = Math.max(searchItemsWithVip.length, Number(searchData?.total_results || searchItemsWithVip.length));
-            searchPayload = {
-              items: searchItemsWithVip,
-              rawCount,
-              totalPages: totalPagesSearch,
-              totalResults: totalResultsSearch,
-              hasMore: hasMoreSearch
-            };
-          } else if (body.includeDiscover) {
-            const typeCode = body.type === "s" ? "s" : "m";
-            const genreId = body.genreId || "all";
-            const mode = body.discoverMode || body.mode || "trend";
-            const sortBy = body.sort || "pop_desc";
-            const lookahead = await fetchFilteredDiscoverWithLookahead(
-              env,
-              typeCode,
-              genreId,
-              mode === "random" ? "pop" : mode,
-              1,
-              sortBy,
-              cur,
-              18,
-              false
-            );
-            let visibleItems = lookahead.items || [];
-            const itemsWithVip = await applyVipStreamsOnlyFilterIfActive(env, visibleItems, typeCode, cur, hasVipStreamAccess);
-            const rawTotalPages = mode === "random" ? 1 : Math.max(1, Number(lookahead.total_pages || 1));
-            const hasMoreDiscover = mode !== "random" && Boolean(lookahead.hasMore) && itemsWithVip.length > 0 && rawTotalPages > 1;
-            const totalPagesDiscover = hasMoreDiscover ? rawTotalPages : 1;
-            const totalResultsDiscover = mode === "random"
-              ? itemsWithVip.length
-              : Math.max(itemsWithVip.length, Number(lookahead.total_results || itemsWithVip.length));
-            discoverPayload = {
-              items: itemsWithVip,
-              rawCount: lookahead.rawCount || itemsWithVip.length,
-              totalPages: totalPagesDiscover,
-              totalResults: totalResultsDiscover,
-              hasMore: hasMoreDiscover,
-              genres: typeCode === "m" ? MOVIE_GENRES : SERIES_GENRES
-            };
-          }
+          // Single-Roundtrip-Optimierung: Settings-Speicherung parallel zum Katalog-/Such-Refresh + Edge-Cache-Nutzung für Discover!
+          const effectiveCur = { ...cur, onlyVipStreams: Boolean(hasVipStreamAccess && cur?.onlyVipStreams) };
+          const refreshPayloadPromise = (async () => {
+            if (body.includeSearch && body.searchQuery) {
+              const sortBy = body.sort || "pop_desc";
+              const searchData = await searchTMDBPage(env, String(body.searchQuery), effectiveCur, 1, sortBy, false);
+              let rawSearchItems = searchData?.results || [];
+              const searchItemsWithVip = await applyVipStreamsOnlyFilterIfActive(env, rawSearchItems, "m", effectiveCur, hasVipStreamAccess, { allowPad: false });
+              const rawCount = searchData?.rawUnfilteredCount || 0;
+              const rawTotalPages = Math.max(1, Number(searchData?.total_pages || 1));
+              const hasMoreSearch = searchItemsWithVip.length > 0 && rawTotalPages > 1;
+              const totalPagesSearch = hasMoreSearch ? rawTotalPages : 1;
+              const totalResultsSearch = Math.max(searchItemsWithVip.length, Number(searchData?.total_results || searchItemsWithVip.length));
+              return {
+                discoverPayload: null,
+                searchPayload: {
+                  items: searchItemsWithVip,
+                  rawCount,
+                  totalPages: totalPagesSearch,
+                  totalResults: totalResultsSearch,
+                  hasMore: hasMoreSearch
+                }
+              };
+            }
+
+            if (body.includeDiscover) {
+              const typeCode = body.type === "s" ? "s" : "m";
+              const genreId = String(body.genreId || "all");
+              const companyId = String(body.companyId || "").trim();
+              const mode = String(body.discoverMode || body.mode || "trend");
+              const sortBy = String(body.sort || "pop_desc");
+              const effectiveSettings = companyId ? { ...effectiveCur, explicitCompanyId: companyId } : effectiveCur;
+              const canEdgeCacheDiscover = mode !== "random";
+              const edgeCache = (canEdgeCacheDiscover && typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+              const filterHash = canEdgeCacheDiscover ? buildCatalogEdgeFilterHash(effectiveSettings, hasVipStreamAccess) : "";
+              const discoverCacheKey = edgeCache
+                ? new Request(
+                    `${url.origin}/__edge_cache/api/tma/discover/v2?type=${typeCode}&genreId=${encodeURIComponent(genreId)}&companyId=${encodeURIComponent(companyId)}&mode=${encodeURIComponent(mode)}&sort=${encodeURIComponent(sortBy)}&page=1&bypass=0&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(filterHash)}`,
+                    { method: "GET" }
+                  )
+                : null;
+
+              if (edgeCache && discoverCacheKey) {
+                try {
+                  const cachedDiscoverRes = await edgeCache.match(discoverCacheKey);
+                  if (cachedDiscoverRes && cachedDiscoverRes.ok) {
+                    const parsedCatalog = await cachedDiscoverRes.json().catch(() => null);
+                    if (parsedCatalog && Array.isArray(parsedCatalog.items)) {
+                      if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
+                      return {
+                        searchPayload: null,
+                        discoverPayload: {
+                          items: parsedCatalog.items,
+                          rawCount: parsedCatalog.rawCount || parsedCatalog.items.length,
+                          totalPages: Math.max(1, Number(parsedCatalog.totalPages || 1)),
+                          totalResults: Math.max(parsedCatalog.items.length, Number(parsedCatalog.totalResults || parsedCatalog.items.length)),
+                          hasMore: Boolean(parsedCatalog.hasMore),
+                          genres: typeCode === "m" ? MOVIE_GENRES : SERIES_GENRES
+                        }
+                      };
+                    }
+                  }
+                } catch (_e) {}
+              }
+
+              const lookahead = await fetchFilteredDiscoverWithLookahead(
+                env,
+                typeCode,
+                genreId,
+                mode === "random" ? "pop" : mode,
+                1,
+                sortBy,
+                effectiveSettings,
+                18,
+                false
+              );
+              let visibleItems = lookahead.items || [];
+              const itemsWithVip = await applyVipStreamsOnlyFilterIfActive(env, visibleItems, typeCode, effectiveSettings, hasVipStreamAccess);
+              let resolvedBotUsername = "";
+              if (itemsWithVip.length > 0) {
+                const topCandidates = itemsWithVip.slice(0, 14);
+                const [d1LogosMap, botUserParallel] = await Promise.all([
+                  typeof getClearLogosBatchFromD1 === "function"
+                    ? getClearLogosBatchFromD1(env, topCandidates, typeCode).catch(() => new Map())
+                    : Promise.resolve(new Map()),
+                  edgeCache && discoverCacheKey
+                    ? tgApi(env).getBotUsername(env).catch(() => "")
+                    : Promise.resolve("")
+                ]);
+                resolvedBotUsername = botUserParallel || "";
+                for (const it of topCandidates) {
+                  if (!it || !it.id) continue;
+                  const isSer = it.media_type === "tv" || typeCode === "s";
+                  const k = `${isSer ? "s" : "m"}_${Number(it.id)}`;
+                  if (!it.logo_path && d1LogosMap.has(k) && d1LogosMap.get(k)) {
+                    it.logo_path = d1LogosMap.get(k);
+                  }
+                }
+              }
+
+              const rawTotalPages = mode === "random" ? 1 : Math.max(1, Number(lookahead.total_pages || 1));
+              const hasMoreDiscover = mode !== "random" && Boolean(lookahead.hasMore) && itemsWithVip.length > 0 && rawTotalPages > 1;
+              const totalPagesDiscover = hasMoreDiscover ? rawTotalPages : 1;
+              const totalResultsDiscover = mode === "random"
+                ? itemsWithVip.length
+                : Math.max(itemsWithVip.length, Number(lookahead.total_results || itemsWithVip.length));
+
+              if (edgeCache && discoverCacheKey && (itemsWithVip.length > 0 || (lookahead.rawCount || 0) > 0)) {
+                const edgeCatalogPayload = {
+                  ok: true,
+                  botUsername: resolvedBotUsername || "",
+                  savedSkipped: true,
+                  settingsSkipped: true,
+                  typeCode,
+                  genreId,
+                  mode,
+                  sortBy,
+                  page: 1,
+                  totalPages: totalPagesDiscover,
+                  totalResults: totalResultsDiscover,
+                  hasMore: hasMoreDiscover,
+                  rawCount: lookahead.rawCount || itemsWithVip.length,
+                  filteredOutCount: lookahead.filteredOutCount || 0,
+                  items: itemsWithVip
+                };
+                const edgeEntryRes = new Response(JSON.stringify(edgeCatalogPayload), {
+                  status: 200,
+                  headers: {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "public, max-age=300"
+                  }
+                });
+                scheduleBackgroundWork(() => edgeCache.put(discoverCacheKey, edgeEntryRes));
+              }
+
+              return {
+                searchPayload: null,
+                discoverPayload: {
+                  items: itemsWithVip,
+                  rawCount: lookahead.rawCount || itemsWithVip.length,
+                  totalPages: totalPagesDiscover,
+                  totalResults: totalResultsDiscover,
+                  hasMore: hasMoreDiscover,
+                  genres: typeCode === "m" ? MOVIE_GENRES : SERIES_GENRES
+                }
+              };
+            }
+
+            return { discoverPayload: null, searchPayload: null };
+          })();
+
+          const [, { discoverPayload, searchPayload }] = await Promise.all([
+            persistSettingsPromise,
+            refreshPayloadPromise
+          ]);
 
           return new Response(JSON.stringify({
             ok: true,
@@ -8883,10 +9126,15 @@
         { env, ctx, origin: "", route: `cron:${controller?.cron || "scheduled"}` },
         async () => {
           const now = Date.now();
-          // 1. O(1)-Fast-Probe für History-System (1 D1-Batch, 0 D1-Writes im Leerlauf!)
-          const histProbe = typeof getHistorySystemCronFastProbeFromD1 === "function"
-            ? await getHistorySystemCronFastProbeFromD1(env, now)
-            : { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
+          // 1. O(1)-Fast-Probes für History-System & Ingest-Inbox parallel ausführen (0 D1-Writes im Leerlauf!)
+          const [histProbe, ingestProbe] = await Promise.all([
+            typeof getHistorySystemCronFastProbeFromD1 === "function"
+              ? getHistorySystemCronFastProbeFromD1(env, now)
+              : Promise.resolve({ hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false }),
+            typeof getChannelIngestCronFastProbeFromD1 === "function"
+              ? getChannelIngestCronFastProbeFromD1(env, now, null)
+              : Promise.resolve(null)
+          ]);
 
           // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen.
           // Wenn ein History-Job aktiv ist, reservieren wir fair Subrequest-Budget für Stufe A + Stufe B.
@@ -8900,7 +9148,8 @@
             await runScheduledChannelIngestFlush(env, {
               source: "cron",
               forceFlush: false,
-              maxResolvePerRun: hasCronHistoryWork ? 4 : 6
+              maxResolvePerRun: hasCronHistoryWork ? 4 : 6,
+              prefetchedProbe: ingestProbe
             });
           }
 
@@ -8947,8 +9196,10 @@
           }
 
           // 5. D1-Hygiene (30T Inbox-Löschung, 30T verlustfreie Archiv-Kompaktierung, TTL-Caches) – max. 1x alle 6 Stunden
+          const utcNow = new Date(now);
           if (
-            new Date(now).getUTCMinutes() < 2 &&
+            utcNow.getUTCHours() % 6 === 0 &&
+            utcNow.getUTCMinutes() < 2 &&
             typeof runD1HygienePassInD1 === "function" &&
             hasSubrequestBudget(36)
           ) {

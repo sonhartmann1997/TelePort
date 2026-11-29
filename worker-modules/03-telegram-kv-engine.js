@@ -4502,15 +4502,21 @@
     const bundle = await getUserBundle(env, cleanId);
     bundle.folders = Array.isArray(folders) ? folders : [];
     syncUserBundleToMemoryMirrors(cleanId, bundle);
+    const pendingD1Folders = [];
     for (const f of bundle.folders) {
       if (f && f.id && (f.isJsonPlaylist || f.type === "playlist" || cleanId === "bot_vip")) {
         const fSigKey = `d1_folder_sig_${cleanId}_${f.id}`;
         const nextFSig = JSON.stringify({ name: f.name, enabled: f.enabled !== false, playlistMode: f.playlistMode || "both", sourceLabel: f.sourceLabel || "" });
         if (memoryFallback.get(fSigKey) !== nextFSig) {
           memoryFallback.set(fSigKey, nextFSig);
-          try { await upsertPlaylistFolderInD1(env, cleanId, f); } catch (e) {}
+          pendingD1Folders.push(f);
         }
       }
+    }
+    if (pendingD1Folders.length > 0) {
+      await Promise.all(
+        pendingD1Folders.map((f) => upsertPlaylistFolderInD1(env, cleanId, f).catch(() => {}))
+      );
     }
     if (cleanId === "bot_vip" || options.skipKvWrite) {
       return;
@@ -4913,11 +4919,13 @@
     return anyUpdated;
   }
 
-  async function enrichSavedListWithD1EpisodesAndPosters(env, chatId, rawItems = null) {
+  async function enrichSavedListWithD1EpisodesAndPosters(env, chatId, rawItems = null, options = null) {
     let list = Array.isArray(rawItems) ? rawItems : await getSavedList(env, chatId);
     if (!Array.isArray(list) || list.length === 0) return [];
     let changed = false;
     const now = Date.now();
+    const isVipPlaylistTarget = String(chatId) === "bot_vip";
+    const allowVipMovieCheck = isVipPlaylistTarget || (options?.hasVipAccess !== false);
 
     // Gezielter Serien-Episoden-Lookup: Nur die Serien-IDs aus der aktuellen Liste nachladen (0 D1-Reads wenn keine Serien in der Liste!)
     let epMap = memoryFallback.get("d1_all_series_ep_map_cache");
@@ -4964,7 +4972,8 @@
         if (!posterLookup.has(`s_${tid}`)) missingSeriesIds.push(tid);
       } else {
         if (!posterLookup.has(`m_${tid}`)) missingMovieIds.push(tid);
-        if (!validMovieIdsSet.has(tid) && !memoryFallback.has(`d1_movie_vip_checked_${tid}`)) {
+        const isVipItem = isVipPlaylistTarget || item.playlistMode === "vip_stream" || item.syncedFromD1;
+        if (allowVipMovieCheck && isVipItem && !validMovieIdsSet.has(tid) && !memoryFallback.has(`d1_movie_vip_checked_${tid}`)) {
           // O(1) RAM-Vorprüfung statt Full-Map-Scan: spart unnötige movie_files D1-Reads!
           const cachedMovFiles = memoryFallback.get(`d1_movie_files_${tid}`);
           if (Array.isArray(cachedMovFiles) && cachedMovFiles.some(x => x && scoreTelegramFileIdValidity(x.telegram_file_id || x.fileId || x.file_id) > 0)) {
@@ -5118,7 +5127,6 @@
         }
       }
 
-      const isVipPlaylistTarget = String(chatId) === "bot_vip";
       const validFilteredList = list.filter(item => {
         if (!item) return false;
         const isVipItem = isVipPlaylistTarget || item.playlistMode === "vip_stream" || item.syncedFromD1;
@@ -5128,7 +5136,7 @@
           );
           return validEps.length > 0;
         }
-        if (isVipItem && item.contentType === "movie") {
+        if (allowVipMovieCheck && isVipItem && item.contentType === "movie") {
           const tid = Number(item.tmdbId || 0);
           const hasDirectFile = scoreTelegramFileIdValidity(item.fileId || item.telegram_file_id || "") > 0;
           const hasMemFile = Array.isArray(memoryFallback.get(`d1_movie_files_${tid}`)) &&

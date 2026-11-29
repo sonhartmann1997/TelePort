@@ -559,12 +559,14 @@
       const verifiedLaunch = await verifyTelegramChatLaunchToken(rawLaunchToken, env);
       if (verifiedLaunch && verifiedLaunch.ok && verifiedLaunch.chatId) {
         const existingRow = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId).catch(() => null);
-        const userProfile = await upsertTelegramUserInD1(env, {
-          id: Number(verifiedLaunch.chatId),
-          first_name: existingRow?.first_name || "Telegram User",
-          last_name: existingRow?.last_name || "",
-          username: existingRow?.tg_username || ""
-        });
+        const userProfile = (existingRow && existingRow.telegram_id)
+          ? formatUserRowForClient(existingRow, env)
+          : await upsertTelegramUserInD1(env, {
+              id: Number(verifiedLaunch.chatId),
+              first_name: "Telegram User",
+              last_name: "",
+              username: ""
+            });
         return {
           isAuthenticated: true,
           isGuest: false,
@@ -630,11 +632,12 @@
     const sid = encodeURIComponent(sync.sessionId);
     const aid = sync.accountId;
 
-    const [wlMovRes, wlTvRes, favMovRes, favTvRes] = await Promise.all([
-      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/watchlist/movies?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers }, 4500).catch(() => null),
-      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/watchlist/tv?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers }, 4500).catch(() => null),
-      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/favorite/movies?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers }, 4500).catch(() => null),
-      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/favorite/tv?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers }, 4500).catch(() => null)
+    const [wlMovRes, wlTvRes, favMovRes, favTvRes, list] = await Promise.all([
+      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/watchlist/movies?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers, _skipEdgeCache: true }, 4500).catch(() => null),
+      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/watchlist/tv?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers, _skipEdgeCache: true }, 4500).catch(() => null),
+      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/favorite/movies?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers, _skipEdgeCache: true }, 4500).catch(() => null),
+      fetchWithTimeout(`https://api.themoviedb.org/3/account/${aid}/favorite/tv?language=de-DE&session_id=${sid}&sort_by=created_at.desc&page=1`, { headers, _skipEdgeCache: true }, 4500).catch(() => null),
+      getSavedList(env, chatId)
     ]);
 
     const wlMov = wlMovRes && wlMovRes.ok ? (await wlMovRes.json()).results || [] : [];
@@ -645,7 +648,6 @@
     const remoteMovies = [...wlMov, ...favMov];
     const remoteSeries = [...wlTv, ...favTv];
 
-    let list = await getSavedList(env, chatId);
     let importedCount = 0;
 
     for (const m of remoteMovies) {
@@ -2518,7 +2520,7 @@
         justify-content: center;
         gap: 4px;
         white-space: nowrap;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
       .media-mode-tab:not(:disabled):hover {
         color: #fff;
@@ -3270,7 +3272,7 @@
         justify-content: center;
         cursor: pointer;
         flex-shrink: 0;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
       .recent-strip-scroll-btn:hover,
       .recent-strip-scroll-btn.spatial-focus {
@@ -3338,7 +3340,7 @@
         padding: 3px 8px;
         border-radius: 6px;
         cursor: pointer;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, opacity 0.14s ease;
       }
       .genre-overlay-type-btn:hover,
       .genre-overlay-type-btn.spatial-focus {

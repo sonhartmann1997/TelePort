@@ -6632,7 +6632,50 @@
         loadSettingsView();
       }
 
+      function saveCachedAuthUserSnapshot(tok, userObj, hasInit) {
+        try {
+          if (!tok || !userObj || !userObj.telegramId) {
+            localStorage.removeItem("tma_auth_user_v1");
+            return;
+          }
+          localStorage.setItem("tma_auth_user_v1", JSON.stringify({
+            tk: String(tok).slice(-16),
+            ts: Date.now(),
+            hasInitData: Boolean(hasInit),
+            user: {
+              telegramId: String(userObj.telegramId),
+              tgUsername: userObj.tgUsername || "",
+              firstName: userObj.firstName || "",
+              customUsername: userObj.customUsername || "",
+              isVip: Boolean(userObj.isVip),
+              isAdmin: Boolean(userObj.isAdmin),
+              totpEnabled: Boolean(userObj.totpEnabled),
+              hasCustomAccount: Boolean(userObj.hasCustomAccount)
+            }
+          }));
+        } catch (_e) {}
+      }
+      if (typeof window !== "undefined") {
+        window.saveCachedAuthUserSnapshot = saveCachedAuthUserSnapshot;
+      }
+
+      function readCachedAuthUserSnapshot(tok) {
+        try {
+          if (!tok) return null;
+          const raw = localStorage.getItem("tma_auth_user_v1");
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          if (!parsed || parsed.tk !== String(tok).slice(-16)) return null;
+          if ((Date.now() - Number(parsed.ts || 0)) > 86400000) return null;
+          if (!parsed.user || !parsed.user.telegramId) return null;
+          return parsed;
+        } catch (_e) {
+          return null;
+        }
+      }
+
       async function initAuthSession() {
+        let bgAuthMePromise = null;
         try {
           if (!rawInitData && typeof extractClientTelegramInitData === "function") {
             rawInitData = extractClientTelegramInitData();
@@ -6651,6 +6694,7 @@
               if (r && r.ok && r.user) {
                 sessionToken = r.sessionToken || sessionToken;
                 try { if (sessionToken) localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+                saveCachedAuthUserSnapshot(sessionToken, r.user, true);
                 window._tmaDeadInitData = "";
                 window._tmaDeadLaunchToken = "";
                 state.isAuthenticated = true;
@@ -6670,24 +6714,62 @@
             }
           }
           if (!loggedInViaInitOrLaunch && sessionToken) {
-            try {
-              const r = await apiFetchJson(API_BASE + "/auth/me");
-              if (r && r.ok && r.isAuthenticated && r.user) {
-                state.isAuthenticated = true;
-                state.hasInitData = Boolean(r.hasInitData);
-                state.authUser = r.user;
-                chatId = String(r.user.telegramId);
-              } else if (r && (r.ok || r._httpStatus === 401)) {
-                sessionToken = "";
-                try { localStorage.removeItem("tma_session_token"); } catch (e) {}
+            const cachedAuthSnap = readCachedAuthUserSnapshot(sessionToken);
+            if (cachedAuthSnap) {
+              // Parallel-Boot: Gespeicherte Profildaten sofort nutzen & /auth/me parallel im Hintergrund verifizieren (spart 1 vollen Netzwerk-RTT beim Kaltstart!)
+              state.isAuthenticated = true;
+              state.hasInitData = Boolean(cachedAuthSnap.hasInitData);
+              state.authUser = cachedAuthSnap.user;
+              chatId = String(cachedAuthSnap.user.telegramId);
+              const verifyingToken = sessionToken;
+              bgAuthMePromise = apiFetchJson(API_BASE + "/auth/me").then((r) => {
+                if (sessionToken !== verifyingToken) return;
+                if (r && r.ok && r.isAuthenticated && r.user) {
+                  const prev = state.authUser || {};
+                  const profileChanged =
+                    String(prev.telegramId || "") !== String(r.user.telegramId || "") ||
+                    Boolean(prev.isVip) !== Boolean(r.user.isVip) ||
+                    Boolean(prev.isAdmin) !== Boolean(r.user.isAdmin) ||
+                    String(prev.customUsername || "") !== String(r.user.customUsername || "") ||
+                    String(prev.tgUsername || "") !== String(r.user.tgUsername || "");
+                  state.isAuthenticated = true;
+                  state.hasInitData = Boolean(r.hasInitData);
+                  state.authUser = r.user;
+                  chatId = String(r.user.telegramId);
+                  saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(r.hasInitData));
+                  if (profileChanged) updateSyncBadge();
+                } else if (r && (r.ok || r._httpStatus === 401)) {
+                  sessionToken = "";
+                  try { localStorage.removeItem("tma_session_token"); } catch (e) {}
+                  try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
+                  state.isAuthenticated = false;
+                  state.authUser = null;
+                  chatId = "guest";
+                  updateSyncBadge();
+                }
+              }).catch(() => {});
+            } else {
+              try {
+                const r = await apiFetchJson(API_BASE + "/auth/me");
+                if (r && r.ok && r.isAuthenticated && r.user) {
+                  state.isAuthenticated = true;
+                  state.hasInitData = Boolean(r.hasInitData);
+                  state.authUser = r.user;
+                  chatId = String(r.user.telegramId);
+                  saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(r.hasInitData));
+                } else if (r && (r.ok || r._httpStatus === 401)) {
+                  sessionToken = "";
+                  try { localStorage.removeItem("tma_session_token"); } catch (e) {}
+                  try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
+                  state.isAuthenticated = false;
+                  state.authUser = null;
+                  chatId = "guest";
+                }
+              } catch (_meErr) {
                 state.isAuthenticated = false;
                 state.authUser = null;
                 chatId = "guest";
               }
-            } catch (_meErr) {
-              state.isAuthenticated = false;
-              state.authUser = null;
-              chatId = "guest";
             }
           } else if (!loggedInViaInitOrLaunch) {
             state.isAuthenticated = false;
@@ -6700,50 +6782,78 @@
           chatId = "guest";
         }
         updateSyncBadge();
-        await loadDiscover("m", "all", "trend", "pop_desc");
-        if (typeof dismissBootSplashscreen === "function") {
-          dismissBootSplashscreen();
-        }
 
-        // Deep-Link Unterstützung (aus dem Bot -> direkt zur entsprechenden Ansicht in der Mini-App!)
-        let deepLinkOpened = false;
+        // Deep-Link-Parameter vorab prüfen, um überflüssige Startseiten-Abrufe einzusparen
+        let startParam = "";
+        let openCol = "";
+        let openUni = "";
+        let openPerson = "";
+        let openItem = "";
         try {
           const params = new URLSearchParams(window.location.search);
-          const startParam = String(tg?.initDataUnsafe?.start_param || params.get("tgWebAppStartParam") || "").trim();
-          const openCol = params.get("openCol") || (startParam.startsWith("col_") ? startParam.replace("col_", "") : "");
-          const openUni = params.get("openUni") || (startParam.startsWith("uni_") ? startParam.replace("uni_", "") : "");
-          const openPerson = params.get("openPerson") || "";
+          startParam = String(tg?.initDataUnsafe?.start_param || params.get("tgWebAppStartParam") || "").trim();
+          openCol = params.get("openCol") || (startParam.startsWith("col_") ? startParam.replace("col_", "") : "");
+          openUni = params.get("openUni") || (startParam.startsWith("uni_") ? startParam.replace("uni_", "") : "");
+          openPerson = params.get("openPerson") || "";
           const directOpenType = params.get("openType") || "";
           const directOpenId = params.get("openId") || "";
-          const openItem = params.get("openItem")
+          openItem = params.get("openItem")
             || ((directOpenType === "m" || directOpenType === "s") && directOpenId ? (directOpenType + "_" + directOpenId) : "")
             || ((startParam.startsWith("m_") || startParam.startsWith("s_")) ? startParam : "");
-
-          if (openCol) {
-            deepLinkOpened = true;
-            await openCollectionView(openCol, "year_asc");
-          } else if (openUni) {
-            deepLinkOpened = true;
-            await openUniverseView(openUni, "year_asc");
-          } else if (openPerson) {
-            deepLinkOpened = true;
-            const pInput = document.getElementById("searchInput");
-            if (pInput) pInput.value = openPerson;
-            await runSearch(false, openPerson, "person");
-          } else if (openItem && openItem.includes("_")) {
-            const [tCode, tId] = openItem.split("_");
-            if ((tCode === "m" || tCode === "s") && tId) {
-              deepLinkOpened = true;
-              await openDetails(tCode, tId);
-            }
-          } else if (startParam === "wishlist") {
-            deepLinkOpened = true;
-            await loadWishlist("root");
-          } else if (startParam === "settings") {
-            deepLinkOpened = true;
-            await loadSettingsView();
-          }
         } catch (e) {}
+
+        const hasFullViewDeepLink = Boolean(openCol || openUni || openPerson || startParam === "wishlist" || startParam === "settings");
+        const hasItemDeepLink = Boolean(openItem && openItem.includes("_"));
+
+        let deepLinkOpened = false;
+        if (hasFullViewDeepLink) {
+          deepLinkOpened = true;
+          try {
+            if (openCol) {
+              await openCollectionView(openCol, "year_asc");
+            } else if (openUni) {
+              await openUniverseView(openUni, "year_asc");
+            } else if (openPerson) {
+              const pInput = document.getElementById("searchInput");
+              if (pInput) pInput.value = openPerson;
+              await runSearch(false, openPerson, "person");
+            } else if (startParam === "wishlist") {
+              await loadWishlist("root");
+            } else if (startParam === "settings") {
+              await loadSettingsView();
+            }
+          } catch (e) {}
+          if (typeof dismissBootSplashscreen === "function") {
+            dismissBootSplashscreen();
+          }
+        } else if (hasItemDeepLink) {
+          const [tCode, tId] = openItem.split("_");
+          if ((tCode === "m" || tCode === "s") && tId) {
+            deepLinkOpened = true;
+            const bgDiscoverPromise = loadDiscover("m", "all", "trend", "pop_desc").catch(() => {});
+            try {
+              await openDetails(tCode, tId);
+            } catch (e) {}
+            if (typeof dismissBootSplashscreen === "function") {
+              dismissBootSplashscreen();
+            }
+            await bgDiscoverPromise;
+          } else {
+            await loadDiscover("m", "all", "trend", "pop_desc");
+            if (typeof dismissBootSplashscreen === "function") {
+              dismissBootSplashscreen();
+            }
+          }
+        } else {
+          await loadDiscover("m", "all", "trend", "pop_desc");
+          if (typeof dismissBootSplashscreen === "function") {
+            dismissBootSplashscreen();
+          }
+        }
+
+        if (bgAuthMePromise) {
+          try { await bgAuthMePromise; } catch (_e) {}
+        }
 
         // Standard-Auswahl beim Öffnen der App liegt direkt auf dem Suchfeld (#searchInput)
         if (!deepLinkOpened) {

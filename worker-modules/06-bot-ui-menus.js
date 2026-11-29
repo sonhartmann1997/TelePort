@@ -3966,16 +3966,65 @@
   }
 
   // Einzelne Serien-Episode speichern (oder als Favorit toggeln) -> landet automatisch unter 📺 Serien ▸ <Serienname>
-  async function saveEpisodeById(env, chatId, seriesId, seasonNumber, episodeNumber) {
-    const sDetails = await fetchSeriesDetails(env, seriesId);
-    const seasonData = await fetchSeasonDetails(env, seriesId, seasonNumber);
-    const sTitle = (sDetails?.title || memoryFallback.get(`title_cache_s_${seriesId}`) || `Serie #${seriesId}`).replace(/\s*\(\d{4}\)$/, "").trim();
-    const epObj = (seasonData?.episodes || []).find(e => Number(e.episode_number) === Number(episodeNumber));
-    const epName = epObj?.name || `Episode ${episodeNumber}`;
-    const sCode = `S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}`;
-    const airYear = epObj?.air_date ? epObj.air_date.split("-")[0] : (sDetails?.releaseDate ? sDetails.releaseDate.split("-")[0] : "K. A.");
+  async function saveEpisodeById(env, chatId, seriesId, seasonNumber, episodeNumber, prefetchedMeta = null) {
+    const sNum = Number(seasonNumber);
+    const eNum = Number(episodeNumber);
+    const sCode = `S${String(sNum).padStart(2, "0")}E${String(eNum).padStart(2, "0")}`;
 
-    const folders = await getFolders(env, chatId);
+    // 1. Zuerst Merkliste prüfen: Beim Entfernen sind 0 TMDb-Subrequests und 0 Ordner-Abfragen nötig!
+    const list = await getSavedList(env, chatId);
+    const existingEp = list.find(
+      i => i.contentType === "episode" &&
+          String(i.seriesId) === String(seriesId) &&
+          Number(i.seasonNumber) === sNum &&
+          Number(i.episodeNumber) === eNum
+    );
+    if (existingEp) {
+      await removeItemByUid(env, chatId, existingEp.uid);
+      return {
+        saved: false,
+        removed: true,
+        title: existingEp.title || `${sCode} – ${existingEp.episodeName || `Episode ${eNum}`}`,
+        seriesTitle: existingEp.seriesTitle || memoryFallback.get(`title_cache_s_${seriesId}`) || `Serie #${seriesId}`,
+        folderId: existingEp.folderId || `f_ser_${seriesId}`
+      };
+    }
+
+    // 2. Beim Hinzufügen optional bereinigte Client-Metadaten nutzen (0 TMDb-Subrequests) oder parallel abrufen
+    const hasPrefetchedSeries = Boolean(prefetchedMeta && prefetchedMeta.seriesTitle);
+    const hasPrefetchedEp = Boolean(prefetchedMeta && prefetchedMeta.episodeName);
+    const [sDetailsRaw, seasonData, folders] = await Promise.all([
+      hasPrefetchedSeries ? Promise.resolve(null) : fetchSeriesDetails(env, seriesId),
+      hasPrefetchedEp ? Promise.resolve(null) : fetchSeasonDetails(env, seriesId, sNum),
+      getFolders(env, chatId)
+    ]);
+
+    const sDetails = sDetailsRaw || (hasPrefetchedSeries ? {
+      title: prefetchedMeta.seriesTitle,
+      releaseDate: prefetchedMeta.seriesYear ? `${prefetchedMeta.seriesYear}-01-01` : "",
+      year: prefetchedMeta.seriesYear || "K. A.",
+      fsk: prefetchedMeta.fsk || "K. A.",
+      genres: prefetchedMeta.genres || "Serie",
+      poster: prefetchedMeta.poster || "",
+      rating: Number(prefetchedMeta.vote_average || 0) || 0
+    } : null);
+
+    const sTitle = String(
+      prefetchedMeta?.seriesTitle ||
+      sDetails?.title ||
+      memoryFallback.get(`title_cache_s_${seriesId}`) ||
+      `Serie #${seriesId}`
+    ).replace(/\s*\(\d{4}\)$/, "").trim();
+    const epObj = (seasonData?.episodes || []).find(e => Number(e.episode_number) === eNum);
+    const epName = String(prefetchedMeta?.episodeName || epObj?.name || `Episode ${eNum}`).trim();
+    const airYear = String(
+      prefetchedMeta?.airYear ||
+      (epObj?.air_date ? epObj.air_date.split("-")[0] : "") ||
+      (sDetails?.releaseDate ? sDetails.releaseDate.split("-")[0] : "") ||
+      sDetails?.year ||
+      "K. A."
+    ).trim();
+
     let sFolder = folders.find(f => f.type === "series_show" && (String(f.tmdbRefId) === String(seriesId) || f.name.toLowerCase() === sTitle.toLowerCase()));
     if (!sFolder) {
       sFolder = {
@@ -3991,7 +4040,6 @@
       await saveFolders(env, chatId, folders);
     }
 
-    const list = await getSavedList(env, chatId);
     // Stelle sicher, dass die Hauptserie ebenfalls im Serien-Ordner hinterlegt ist
     const hasMainSeries = list.some(i => i.contentType === "series" && String(i.tmdbId) === String(seriesId) && i.folderId === sFolder.id);
     if (!hasMainSeries && sDetails) {
@@ -4000,33 +4048,23 @@
         contentType: "series",
         category: "series",
         title: sDetails.title,
-        year: sDetails.releaseDate ? sDetails.releaseDate.split("-")[0] : "K. A.",
+        year: sDetails.releaseDate ? sDetails.releaseDate.split("-")[0] : (sDetails.year || "K. A."),
         fsk: sDetails.fsk || "K. A.",
+        rating: Number(sDetails.rating || sDetails.vote_average || 0),
+        vote_average: Number(sDetails.rating || sDetails.vote_average || 0),
+        poster: sDetails.poster || sDetails.poster_path || "",
         genres: sDetails.genres || "K. A."
       }, sFolder.id);
     }
 
-    const fullListNow = await getSavedList(env, chatId);
-    const existingEp = fullListNow.find(
-      i => i.contentType === "episode" &&
-          String(i.seriesId) === String(seriesId) &&
-          Number(i.seasonNumber) === Number(seasonNumber) &&
-          Number(i.episodeNumber) === Number(episodeNumber)
-    );
-
-    if (existingEp) {
-      await removeItemByUid(env, chatId, existingEp.uid);
-      return { saved: false, removed: true, title: `${sCode} – ${epName}`, seriesTitle: sTitle, folderId: sFolder.id };
-    }
-
     const epItem = {
-      tmdbId: `ep_${seriesId}_${seasonNumber}_${episodeNumber}`,
+      tmdbId: `ep_${seriesId}_${sNum}_${eNum}`,
       contentType: "episode",
       category: "series",
       seriesId: Number(seriesId),
       seriesTitle: sTitle,
-      seasonNumber: Number(seasonNumber),
-      episodeNumber: Number(episodeNumber),
+      seasonNumber: sNum,
+      episodeNumber: eNum,
       episodeName: epName,
       title: `${sCode} – ${epName}`,
       year: airYear,
@@ -4043,7 +4081,7 @@
   async function handleInlineQuery(env, inlineQuery) {
     const { answerInlineQuery, getBotUsername } = tgApi(env);
     const rawQuery = (inlineQuery.query || "").trim();
-    const botUsername = await getBotUsername(env);
+    const cleanBotName = (u) => String(u || "").replace(/[^a-zA-Z0-9_]/g, "");
 
     try {
       // Direktes Teilen über "📤 An Kontakt / Gruppe senden" (share_m_123 / share_s_1981 / share_col_10 / share_uni_mcu):
@@ -4052,7 +4090,11 @@
       if (shareMatch) {
         const shType = shareMatch[1].toLowerCase();
         const shId = shareMatch[2];
-        const details = shType === "m" ? await fetchMovieDetails(env, shId) : await fetchSeriesDetails(env, shId);
+        const [botUsernameRaw, details] = await Promise.all([
+          getBotUsername(env),
+          shType === "m" ? fetchMovieDetails(env, shId) : fetchSeriesDetails(env, shId)
+        ]);
+        const botUsername = cleanBotName(botUsernameRaw);
         if (details) {
           const telegraphUrl = await ensureMovieOrSeriesTelegraphUrl(env, shType, details);
           const cleanTitle = (details.title || "Unbekannt").replace(/\s*\(\d{4}\)$/, "").replace(/`/g, "'");
@@ -4112,7 +4154,11 @@
       const shareColMatch = rawQuery.match(/^share_col_(\d+)$/i);
       if (shareColMatch) {
         const colId = shareColMatch[1];
-        const col = await fetchCollectionDetails(env, colId);
+        const [botUsernameRaw, col] = await Promise.all([
+          getBotUsername(env),
+          fetchCollectionDetails(env, colId)
+        ]);
+        const botUsername = cleanBotName(botUsernameRaw);
         if (col) {
           const tgUrl = await ensureCollectionTelegraphUrl(env, col);
           const botDeepLink = botUsername ? `https://t.me/${botUsername}?start=bcol_${colId}` : `https://www.themoviedb.org/collection/${colId}?language=de-DE`;
@@ -4150,6 +4196,7 @@
         const uniId = shareUniMatch[1];
         const uni = CINEMATIC_UNIVERSES.find(u => u.id === uniId);
         if (uni) {
+          const botUsername = cleanBotName(await getBotUsername(env));
           const botDeepLink = botUsername ? `https://t.me/${botUsername}?start=buni_${uniId}` : "https://www.themoviedb.org/?language=de-DE";
           const tmaDeepLink = botUsername ? `https://t.me/${botUsername}?startapp=uni_${uniId}` : botDeepLink;
           const msgText =
@@ -4174,6 +4221,42 @@
         }
       }
 
+      // Bei leerem Query (nur "@BotName " getippt) NICHT automatisch TMDb durchsuchen!
+      // Stattdessen eine 1-Tap-Karte zum Teilen des Bot-Namens/Links anzeigen (0 TMDb-Subrequests).
+      if (!rawQuery) {
+        const botUsername = cleanBotName(await getBotUsername(env));
+        const emptyResults = botUsername
+          ? [
+              {
+                type: "article",
+                id: "share_bot_handle",
+                title: `🤖 @${botUsername} senden / teilen`,
+                description: "Tippen zum Senden • Zum Suchen mind. 2 Zeichen eingeben (oder random / f / s)",
+                input_message_content: {
+                  message_text:
+                    `🤖 *TelePort Film & Serien Bot*\n` +
+                    `@${escapeMd(botUsername)}\n\n` +
+                    `👉 *[🤖 Bot öffnen](https://t.me/${botUsername})*  •  *[📱 Mini-App](https://t.me/${botUsername}?startapp=home)*`
+                },
+                reply_markup: {
+                  inline_keyboard: [
+                    [
+                      { text: "🤖 Bot öffnen", url: `https://t.me/${botUsername}` },
+                      { text: "📱 Mini-App", url: `https://t.me/${botUsername}?startapp=home` }
+                    ]
+                  ]
+                }
+              }
+            ]
+          : [];
+        await answerInlineQuery(inlineQuery.id, emptyResults, {
+          cache_time: 300,
+          switch_pm_text: "🤖 Zum Film & Serien Bot wechseln",
+          switch_pm_parameter: "inline"
+        });
+        return;
+      }
+
       let filterMediaType = null; // 'movie' | 'tv' | null
       let effectiveSearch = rawQuery;
       let isRandomMode = false;
@@ -4181,7 +4264,7 @@
       let randomGenreLabel = "";
 
       const lowRaw = rawQuery.toLowerCase();
-      if (!lowRaw || lowRaw === "random" || lowRaw === "zufall") {
+      if (lowRaw === "random" || lowRaw === "zufall") {
         isRandomMode = true;
         effectiveSearch = "";
       } else if (/^(?:f|film|filme|movie)$/.test(lowRaw) || /^(?:random|zufall)\s+(?:f|film|filme|movie)$/.test(lowRaw)) {
@@ -4219,7 +4302,17 @@
       }
 
       const rewritten = rewriteQueryWithSynonyms(effectiveSearch);
-      const query = rewritten.query || effectiveSearch;
+      const query = (rewritten.query || effectiveSearch || "").trim();
+
+      // Erst ab mindestens 2 Suchzeichen gegen TMDb suchen (außer bei expliziten Kürzeln random / f / s)
+      if (!isRandomMode && query.length < 2) {
+        await answerInlineQuery(inlineQuery.id, [], {
+          cache_time: 60,
+          switch_pm_text: "🤖 Zum Film & Serien Bot wechseln",
+          switch_pm_parameter: "inline"
+        });
+        return;
+      }
 
       let url = "";
       if (query.length > 0) {
@@ -4247,16 +4340,22 @@
         }
       }
 
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
+      const [botUsernameRaw, data] = await Promise.all([
+        getBotUsername(env),
+        cachedExternalFetchJson(
+          url,
+          { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+          4500,
+          isRandomMode ? 1800 : 3600
+        )
+      ]);
+      const botUsername = cleanBotName(botUsernameRaw);
 
-      if (!res.ok) {
+      if (!data || typeof data !== "object") {
         await answerInlineQuery(inlineQuery.id, []);
         return;
       }
 
-      const data = await res.json();
       let rawItems = (data.results || []).map(i => ({
         ...i,
         media_type: i.media_type || filterMediaType || (i.first_air_date ? "tv" : "movie")

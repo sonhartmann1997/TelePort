@@ -3301,7 +3301,7 @@
               '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
                 adminEditBtnHtml +
                 reportBtnHtml +
-                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?'✓ Gemerkt':'🔖')+'</button>' +
+                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?'✓ Gemerkt':'🔖')+'</button>' +
               '</div>' +
             '</div>' +
           '</div>';

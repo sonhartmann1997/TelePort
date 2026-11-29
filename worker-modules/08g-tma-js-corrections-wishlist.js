@@ -846,7 +846,7 @@
                         '▶ Stream senden (' + esc(activeQual) + ')' +
                       '</button>'
                     ) : '') +
-                    '<button type="button" class="btn" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ');if(activeEpisodeStoryState){setTimeout(renderEpisodeStoryModalDomClient,220);}">' +
+                    '<button type="button" class="btn" data-ep-story-save-key="ep_' + Number(st.seriesId) + '_' + Number(st.season) + '_' + Number(st.episode) + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
                       (isSavedEp ? '✓ Gemerkt' : '🔖 Folge merken') +
                     '</button>' +
                     (st.telegraphUrl ? (
@@ -905,7 +905,15 @@
           loading: !hasFreshStoryHit
         };
         renderEpisodeStoryModalDomClient();
-        loadSeason(seriesId, season, false, false);
+        const seasonAlreadyRendered = Boolean(
+          state.activeDetails &&
+          String(state.activeDetails.id) === String(seriesId) &&
+          Number(state.activeSeason) === Number(season) &&
+          document.getElementById("seasonBox")
+        );
+        if (!seasonAlreadyRendered) {
+          loadSeason(seriesId, season, false, false);
+        }
         if (hasFreshStoryHit) {
           return;
         }
@@ -984,47 +992,197 @@
         }
       }
 
+      function syncEpisodeSavedStateInDomClient(seriesId, season, episode, isSaved) {
+        const sNum = Number(season);
+        const eNum = Number(episode);
+        const epKey = "ep_" + seriesId + "_" + sNum + "_" + eNum;
+        if (typeof savedKeysSet !== "undefined") {
+          if (isSaved) {
+            savedKeysSet.add(epKey);
+            savedKeysSet.add("s_" + seriesId);
+          } else {
+            savedKeysSet.delete(epKey);
+          }
+        }
+        if (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map) {
+          ["_vip", "_std"].forEach((sfx) => {
+            const entry = clientSeasonCache.get(seriesId + "_" + sNum + sfx);
+            if (entry && entry.data && Array.isArray(entry.data.episodes)) {
+              const targetEp = entry.data.episodes.find((ep) => Number(ep.episode_number) === eNum);
+              if (targetEp) targetEp.isSaved = Boolean(isSaved);
+            }
+          });
+        }
+        document.querySelectorAll('[data-ep-save-key="' + epKey + '"]').forEach((btn) => {
+          btn.classList.toggle("saved", Boolean(isSaved));
+          btn.textContent = isSaved ? "✓ Gemerkt" : "🔖";
+          btn.setAttribute("title", isSaved ? "Folge aus Merkliste entfernen" : "Folge auf Merkliste speichern");
+        });
+        document.querySelectorAll('[data-ep-story-save-key="' + epKey + '"]').forEach((btn) => {
+          btn.textContent = isSaved ? "✓ Gemerkt" : "🔖 Folge merken";
+        });
+        if (isSaved && typeof syncCardWishlistBadgeInDom === "function") {
+          syncCardWishlistBadgeInDom("s", seriesId, true, false);
+        }
+      }
+
+      function buildClientEpisodeMetaPayload(seriesId, season, episode) {
+        const sNum = Number(season);
+        const eNum = Number(episode);
+        const det = (state && state.activeDetails && String(state.activeDetails.id) === String(seriesId) && state.activeDetails.typeCode === "s")
+          ? state.activeDetails
+          : null;
+        let epObj = null;
+        if (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map) {
+          const entry = clientSeasonCache.get(seriesId + "_" + sNum + "_vip") || clientSeasonCache.get(seriesId + "_" + sNum + "_std");
+          if (entry && entry.data && Array.isArray(entry.data.episodes)) {
+            epObj = entry.data.episodes.find((ep) => Number(ep.episode_number) === eNum) || null;
+          }
+        }
+        const seriesTitle = String(det?.title || "").trim();
+        const episodeName = String(
+          epObj?.name ||
+          ((typeof activeEpisodeStoryState !== "undefined" && activeEpisodeStoryState && Number(activeEpisodeStoryState.episode) === eNum) ? activeEpisodeStoryState.epName : "") ||
+          ""
+        ).trim();
+        if (!seriesTitle && !episodeName) return null;
+        const airDate = String(epObj?.air_date || "").trim();
+        const seriesDate = String(det?.releaseDate || det?.year || "").trim();
+        const poster = String(det?.poster_path || det?.external_poster_url || "").trim();
+        const vote = Number(det?.vote || det?.vote_average || 0);
+        return {
+          seriesTitle: seriesTitle.slice(0, 180),
+          episodeName: episodeName.slice(0, 180),
+          airYear: (airDate ? airDate.slice(0, 4) : (seriesDate ? seriesDate.slice(0, 4) : "")).slice(0, 16),
+          seriesYear: (seriesDate ? seriesDate.slice(0, 4) : "").slice(0, 16),
+          fsk: String(det?.fsk || "").trim().slice(0, 32),
+          genres: String(det?.genres || "").trim().slice(0, 160),
+          poster_path: poster.slice(0, 240),
+          vote_average: Number.isFinite(vote) && vote > 0 ? Math.min(10, Math.max(0, vote)) : 0
+        };
+      }
+
       async function toggleEpisodeSave(seriesId, season, episode) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
-        const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "toggle_episode", seriesId, season, episode }) });
-        invalidateClientWishlistCache();
-        const epKey = "ep_" + seriesId + "_" + Number(season) + "_" + Number(episode);
-        if (r && r.saved === true) {
-          savedKeysSet.add(epKey);
-          savedKeysSet.add("s_" + seriesId);
-        } else if (r && r.saved === false) {
-          savedKeysSet.delete(epKey);
+        const sNum = Number(season);
+        const eNum = Number(episode);
+        const epKey = "ep_" + seriesId + "_" + sNum + "_" + eNum;
+        if (typeof wishlistTogglesInFlight !== "undefined" && wishlistTogglesInFlight.has(epKey)) return;
+        if (typeof wishlistTogglesInFlight !== "undefined") wishlistTogglesInFlight.add(epKey);
+
+        let prevSaved = typeof savedKeysSet !== "undefined" && savedKeysSet.has(epKey);
+        if (!prevSaved && typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map) {
+          const entry = clientSeasonCache.get(seriesId + "_" + sNum + "_vip") || clientSeasonCache.get(seriesId + "_" + sNum + "_std");
+          const epObj = entry?.data?.episodes?.find((ep) => Number(ep.episode_number) === eNum);
+          if (epObj && epObj.isSaved) prevSaved = true;
         }
-        const needsSeasonForceRefresh = !(typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient());
-        loadSeason(seriesId, season, false, needsSeasonForceRefresh);
+        const nextSaved = !prevSaved;
+        const epMeta = nextSaved ? buildClientEpisodeMetaPayload(seriesId, sNum, eNum) : null;
+
+        // Sofortiges optimistisches In-Place-Update ohne komplettes Staffel-Neuladen (behält TV-Fokus & Scrollposition!)
+        syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, nextSaved);
+        showHudToast(nextSaved ? "✓ Folge gemerkt" : "🗑️ Folge aus Merkliste entfernt");
+        try {
+          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === "function") {
+            tg.HapticFeedback.impactOccurred("light");
+          } else if (navigator.vibrate) {
+            navigator.vibrate(20);
+          }
+        } catch (_he) {}
+
+        try {
+          const payload = { chatId, action: "toggle_episode", seriesId, season: sNum, episode: eNum };
+          if (epMeta) payload.meta = epMeta;
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const serverSaved = Boolean(r && r.saved);
+          if (typeof window.patchLocalWishlistToggleClient === "function") {
+            window.patchLocalWishlistToggleClient({
+              kind: "episode",
+              seriesId,
+              season: sNum,
+              episode: eNum,
+              saved: serverSaved,
+              folderId: r && r.folderId ? r.folderId : "",
+              meta: epMeta
+            });
+          } else {
+            invalidateClientWishlistCache();
+          }
+          if (serverSaved !== nextSaved) {
+            syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, serverSaved);
+          }
+        } catch (e) {
+          syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, prevSaved);
+          showHudToast("⚠️ Fehler beim Aktualisieren der Folge");
+        } finally {
+          if (typeof wishlistTogglesInFlight !== "undefined") {
+            setTimeout(() => wishlistTogglesInFlight.delete(epKey), 350);
+          }
+        }
       }
 
       async function toggleWishlistItem(type, id) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
-        const btn = document.getElementById("modalWishlistBtn");
-        const stickyBtn = document.getElementById("modalStickyWishlistBtn");
-        if (btn) btn.disabled = true;
-        if (stickyBtn) stickyBtn.disabled = true;
+        const normType = type === "s" ? "s" : "m";
+        const cardKey = normType + "_" + id;
+        if (typeof wishlistTogglesInFlight !== "undefined" && wishlistTogglesInFlight.has(cardKey)) return;
+        if (typeof wishlistTogglesInFlight !== "undefined") wishlistTogglesInFlight.add(cardKey);
+
+        const prevSaved = Boolean(
+          (state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === normType)
+            ? state.activeDetails.isSaved
+            : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(cardKey))
+        );
+        const nextSaved = !prevSaved;
+        const clientMeta = nextSaved && typeof buildClientWishlistMetaPayload === "function"
+          ? buildClientWishlistMetaPayload(normType, id, state.activeDetails?.title || "")
+          : null;
+
+        // Sofortiges optimistisches UI-Update (Detail-Button, Sticky-Button, Cover-Badge & Haptik)
+        syncCardWishlistBadgeInDom(normType, id, nextSaved, true);
+        showHudToast(nextSaved ? "✓ Gespeichert" : "🗑️ Aus Merkliste entfernt");
         try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "toggle_item", type, id }) });
-          invalidateClientWishlistCache();
-          const isSaved = Boolean(r.saved);
-          syncCardWishlistBadgeInDom(type, id, isSaved);
-          if (state.activeDetails) state.activeDetails.isSaved = isSaved;
-          if (btn) {
-            btn.disabled = false;
-            btn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
-            btn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === "function") {
+            tg.HapticFeedback.impactOccurred("medium");
+          } else if (navigator.vibrate) {
+            navigator.vibrate(25);
           }
-          if (stickyBtn) {
-            stickyBtn.disabled = false;
-            stickyBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
-            stickyBtn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+        } catch (_he) {}
+
+        try {
+          const payload = { chatId, action: "toggle_item", type: normType, id };
+          if (clientMeta) payload.meta = clientMeta;
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const serverSaved = Boolean(r && r.saved);
+          if (typeof window.patchLocalWishlistToggleClient === "function") {
+            window.patchLocalWishlistToggleClient({
+              kind: "item",
+              type: normType,
+              id,
+              saved: serverSaved,
+              meta: clientMeta
+            });
+          } else {
+            invalidateClientWishlistCache();
           }
-          showHudToast(isSaved ? "✓ Gespeichert" : "🗑️ Aus Merkliste entfernt");
+          if (serverSaved !== nextSaved) {
+            syncCardWishlistBadgeInDom(normType, id, serverSaved, false);
+          }
         } catch (e) {
-          if (btn) btn.disabled = false;
-          if (stickyBtn) stickyBtn.disabled = false;
+          syncCardWishlistBadgeInDom(normType, id, prevSaved, false);
+          showHudToast("⚠️ Fehler beim Aktualisieren der Merkliste");
+        } finally {
+          if (typeof wishlistTogglesInFlight !== "undefined") {
+            setTimeout(() => wishlistTogglesInFlight.delete(cardKey), 350);
+          }
         }
       }
 
@@ -1089,11 +1247,29 @@
           showHudToast("⚠️ Konnte Eintrag nicht verschieben.");
           return;
         }
-        invalidateClientWishlistCache();
-        const folders = state.cachedWishlistFolders || [];
-        const fObj = folders.find(f => f.id === r.folderId);
+        const folders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+        const fObj = folders.find(f => String(f.id) === String(r.folderId));
         showHudToast("📁 Verschoben nach: " + (fObj ? fObj.name : "Standard-Merkliste"));
         closeSubModalOverlayClient();
+        if (Array.isArray(state.cachedWishlistItems)) {
+          const nextItems = state.cachedWishlistItems.slice();
+          const idx = nextItems.findIndex(i => i && String(i.uid) === String(uid));
+          if (idx !== -1) {
+            const nextUid = String(r.uid || uid);
+            const nextFolder = r.folderId || targetFolderId;
+            const movedItem = { ...nextItems[idx], uid: nextUid, folderId: nextFolder };
+            const dupIdx = nextItems.findIndex((i, iIdx) => iIdx !== idx && i && String(i.uid) === nextUid);
+            if (dupIdx !== -1) {
+              nextItems[dupIdx] = movedItem;
+              nextItems.splice(idx, 1);
+            } else {
+              nextItems[idx] = movedItem;
+            }
+            commitLocalWishlistCacheMutationClient(nextItems, folders);
+            return;
+          }
+        }
+        invalidateClientWishlistCache();
         loadWishlist(state.wlFolder, true);
       }
 
@@ -1647,6 +1823,119 @@
         }
       }
 
+      function commitLocalWishlistCacheMutationClient(nextItems, nextFolders) {
+        const curCid = String(chatId || "");
+        const itemsArr = Array.isArray(nextItems) ? nextItems : [];
+        const foldersArr = Array.isArray(nextFolders) ? nextFolders : [];
+        state.cachedWishlistItems = itemsArr;
+        state.cachedWishlistFolders = foldersArr;
+        wishlistCacheLoadedAt = Date.now();
+        wishlistCacheChatId = curCid;
+        writePersistedWishlistSwrClient(curCid, itemsArr, foldersArr);
+        savedKeysSet.clear();
+        itemsArr.forEach(it => {
+          if (!it) return;
+          if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
+          else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
+          else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
+            savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
+          }
+        });
+        if (state.isAuthenticated && chatId && chatId !== "guest") {
+          savedKeysHydratedChatId = curCid;
+        }
+        if (state.currentView === "wishlist") {
+          renderWishlistViewDomOnly();
+        }
+      }
+
+      function patchLocalWishlistToggleClient(opts) {
+        if (!opts || !Array.isArray(state.cachedWishlistItems)) {
+          invalidateClientWishlistCache();
+          return;
+        }
+        const curFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+        if (opts.kind === "item") {
+          const normType = opts.type === "s" ? "s" : "m";
+          const contentType = normType === "s" ? "series" : "movie";
+          const idStr = String(opts.id || "");
+          if (!opts.saved) {
+            const nextItems = state.cachedWishlistItems.filter(it =>
+              !(it && it.contentType === contentType && String(it.tmdbId) === idStr)
+            );
+            commitLocalWishlistCacheMutationClient(nextItems, curFolders);
+            return;
+          }
+          const m = opts.meta && typeof opts.meta === "object" ? opts.meta : null;
+          if (!m || !m.title) {
+            invalidateClientWishlistCache();
+            return;
+          }
+          const already = state.cachedWishlistItems.some(it => it && it.contentType === contentType && String(it.tmdbId) === idStr);
+          if (already) return;
+          const newEntry = {
+            uid: normType + "_" + idStr,
+            contentType,
+            tmdbId: Number(idStr) || idStr,
+            folderId: contentType === "series" ? "cat_series" : "cat_movies",
+            title: String(m.title),
+            year: String(m.year || "K. A."),
+            fsk: String(m.fsk || "Ungeprüft"),
+            vote_average: Number(m.vote_average ?? m.rating ?? 0) || 0,
+            rating: Number(m.vote_average ?? m.rating ?? 0) || 0,
+            poster_path: String(m.poster_path || ""),
+            poster: String(m.poster || m.poster_path || ""),
+            genres: String(m.genres || ""),
+            savedAt: Date.now()
+          };
+          commitLocalWishlistCacheMutationClient([newEntry].concat(state.cachedWishlistItems), curFolders);
+          return;
+        }
+        if (opts.kind === "episode") {
+          const sidStr = String(opts.seriesId || "");
+          const sNum = Number(opts.season);
+          const eNum = Number(opts.episode);
+          if (!opts.saved) {
+            const nextItems = state.cachedWishlistItems.filter(it =>
+              !(it && it.contentType === "episode" && String(it.seriesId) === sidStr && Number(it.seasonNumber) === sNum && Number(it.episodeNumber) === eNum)
+            );
+            commitLocalWishlistCacheMutationClient(nextItems, curFolders);
+            return;
+          }
+          const targetFolderId = String(opts.folderId || "");
+          const folderExists = Boolean(targetFolderId && curFolders.some(f => f && String(f.id) === targetFolderId));
+          const m = opts.meta && typeof opts.meta === "object" ? opts.meta : null;
+          if (!folderExists || !m || (!m.seriesTitle && !m.episodeName)) {
+            invalidateClientWishlistCache();
+            return;
+          }
+          const sCode = "S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0");
+          const epEntry = {
+            uid: "ep_" + sidStr + "_" + sNum + "_" + eNum + "_" + targetFolderId,
+            contentType: "episode",
+            seriesId: Number(sidStr) || sidStr,
+            tmdbId: Number(sidStr) || sidStr,
+            seasonNumber: sNum,
+            episodeNumber: eNum,
+            folderId: targetFolderId,
+            title: sCode + " – " + String(m.episodeName || ("Folge " + eNum)),
+            seriesTitle: String(m.seriesTitle || ""),
+            year: String(m.airYear || m.seriesYear || "K. A."),
+            fsk: String(m.fsk || "K. A."),
+            genres: String(m.genres || "Serie"),
+            poster_path: String(m.poster || ""),
+            poster: String(m.poster || ""),
+            vote_average: Number(m.vote_average || 0) || 0,
+            savedAt: Date.now()
+          };
+          const filtered = state.cachedWishlistItems.filter(it =>
+            !(it && it.contentType === "episode" && String(it.seriesId) === sidStr && Number(it.seasonNumber) === sNum && Number(it.episodeNumber) === eNum)
+          );
+          commitLocalWishlistCacheMutationClient([epEntry].concat(filtered), curFolders);
+        }
+      }
+      window.patchLocalWishlistToggleClient = patchLocalWishlistToggleClient;
+
       async function createNewFolderPrompt(isPlaylist = true) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
         const name = await showCustomPrompt(isPlaylist ? "🎵 Custom Name für die neue Playlist:" : "📁 Name für den neuen Merklisten-Ordner:", "");
@@ -1660,8 +1949,16 @@
           showHudToast("⚠️ " + (r?.error || "Konnte nicht erstellt werden."));
           return;
         }
-        invalidateClientWishlistCache();
         showHudToast("✅ " + (isPlaylist ? "Playlist" : "Ordner") + " „" + name.trim() + "“ erstellt");
+        if (r.folder && Array.isArray(state.cachedWishlistItems)) {
+          const prevFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+          const nextFolders = prevFolders.some(f => f && String(f.id) === String(r.folder.id))
+            ? prevFolders.map(f => (f && String(f.id) === String(r.folder.id)) ? r.folder : f)
+            : prevFolders.concat([r.folder]);
+          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
+          return;
+        }
+        invalidateClientWishlistCache();
         loadWishlist(state.wlFolder, true);
       }
 
@@ -1674,6 +1971,15 @@
         });
         if (!r || !r.ok) {
           showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
+          return;
+        }
+        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+          const nextFolders = state.cachedWishlistFolders.map(f => {
+            if (!f || String(f.id) !== String(folderId)) return f;
+            if (r.folder && typeof r.folder === "object") return { ...f, ...r.folder };
+            return { ...f, enabled: r.enabled !== undefined ? Boolean(r.enabled) : !(f.enabled !== false) };
+          });
+          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
           return;
         }
         invalidateClientWishlistCache();
@@ -1693,8 +1999,16 @@
           showHudToast("⚠️ " + (r?.error || "Umbenennen fehlgeschlagen."));
           return;
         }
+        const finalName = String((r.folder && r.folder.name) || nextName.trim());
+        showHudToast("✅ Umbenannt in „" + finalName + "“");
+        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+          const nextFolders = state.cachedWishlistFolders.map(f =>
+            (f && String(f.id) === String(folderId)) ? { ...f, ...(r.folder || {}), name: finalName } : f
+          );
+          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
+          return;
+        }
         invalidateClientWishlistCache();
-        showHudToast("✅ Umbenannt in „" + nextName.trim() + "“");
         loadWishlist(state.wlFolder, true);
       }
 
@@ -1712,8 +2026,31 @@
           return;
         }
         if (state.wlFolder === folderId) state.wlFolder = "root";
-        invalidateClientWishlistCache();
         showHudToast("🗑️ Playlist gelöscht");
+        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+          const targetFolder = state.cachedWishlistFolders.find(f => f && String(f.id) === String(folderId));
+          const deletedSeriesIds = new Set(
+            state.cachedWishlistItems
+              .filter(i => i && String(i.folderId) === String(folderId) && i.contentType === "series" && i.tmdbId)
+              .map(i => String(i.tmdbId))
+          );
+          if (targetFolder && targetFolder.type === "series_show" && targetFolder.tmdbRefId) {
+            deletedSeriesIds.add(String(targetFolder.tmdbRefId));
+          }
+          const nextItems = state.cachedWishlistItems.filter(i => {
+            if (!i) return false;
+            if (String(i.folderId) === String(folderId)) return false;
+            if (targetFolder && targetFolder.type === "series_show") {
+              if (i.contentType === "episode" && deletedSeriesIds.has(String(i.seriesId))) return false;
+              if (i.contentType === "series" && deletedSeriesIds.has(String(i.tmdbId))) return false;
+            }
+            return true;
+          });
+          const nextFolders = state.cachedWishlistFolders.filter(f => f && String(f.id) !== String(folderId));
+          commitLocalWishlistCacheMutationClient(nextItems, nextFolders);
+          return;
+        }
+        invalidateClientWishlistCache();
         loadWishlist(state.wlFolder, true);
       }
 
@@ -1722,6 +2059,11 @@
         const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "delete_uid", uid }) });
         if (!r || !r.ok) {
           showHudToast("⚠️ " + (r?.error || "Eintrag konnte nicht entfernt werden."));
+          return;
+        }
+        if (Array.isArray(state.cachedWishlistItems)) {
+          const nextItems = state.cachedWishlistItems.filter(i => i && String(i.uid) !== String(uid));
+          commitLocalWishlistCacheMutationClient(nextItems, state.cachedWishlistFolders || []);
           return;
         }
         invalidateClientWishlistCache();

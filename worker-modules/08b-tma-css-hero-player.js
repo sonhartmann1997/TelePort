@@ -1,7 +1,7 @@
       /* 100% Vollbild TelePort Kino-Spotlight: Unbeschnittene Cover/Backdrops am oberen Rand + weicher Top-Fade + Bild-Ausfüllung hinter der Top-Leiste */
       @keyframes heroSlideProgress {
-        0% { width: 0%; }
-        100% { width: 100%; }
+        0% { transform: scaleX(0); }
+        100% { transform: scaleX(1); }
       }
       @keyframes heroScrollChevronBounce {
         0%, 100% { transform: translate3d(0, 0, 0); opacity: 0.78; }
@@ -732,13 +732,16 @@
       }
       .hero-thumb-progress-fill {
         height: 100%;
-        width: 0%;
+        width: 100%;
+        transform: scaleX(0);
+        transform-origin: left center;
         border-radius: 999px;
         background: #ffffff;
         box-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
       }
       .hero-dot.active .hero-thumb-progress-fill {
         animation: heroSlideProgress 7s linear forwards;
+        will-change: transform;
       }
       .hero:hover .hero-dot.active .hero-thumb-progress-fill,
       .hero:focus-within .hero-dot.active .hero-thumb-progress-fill {
@@ -877,7 +880,8 @@
         cursor: pointer;
         text-align: left;
         box-sizing: border-box;
-        transition: all 0.15s ease;
+        contain: layout style;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
       .world-portal-card.spatial-focus {
         border-color: var(--accent-primary);
@@ -1125,7 +1129,7 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .ff-tab-btn:hover { background: rgba(14, 165, 233, 0.14); border-color: rgba(56, 189, 248, 0.35); }
       .ff-tab-btn.open { background: rgba(2, 132, 199, 0.28); border-color: #38bdf8; color: #fff; box-shadow: 0 3px 12px rgba(2, 132, 199, 0.25); }
@@ -1190,7 +1194,8 @@
         border: 1px solid rgba(255,255,255,0.12);
         border-radius: 9px;
         padding: calc(5.5px * var(--scale-menu)) calc(8px * var(--scale-menu));
-        transition: all 0.14s ease;
+        contain: layout style;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
       }
       .direct-filter-card.state-inc { background: var(--inc-bg); border-color: var(--inc-border); }
       .direct-filter-card.state-exc { background: var(--exc-bg); border-color: var(--exc-border); }
@@ -1224,7 +1229,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        transition: all 0.12s;
+        transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease;
       }
       .df-btn .df-ico-sel { display: none; }
       .df-btn.inc:hover, .df-btn.inc.active { background: var(--inc-solid); border-color: var(--inc-border); color: #fff; }
@@ -1618,7 +1623,7 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
         text-decoration: none;
       }
       .btn-action-glass:hover,
@@ -1645,7 +1650,7 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .btn-tool-quiet:hover,
       .btn-tool-quiet.spatial-focus {
@@ -1750,7 +1755,7 @@
         padding: 3px 8px;
         border-radius: 6px;
         cursor: pointer;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
         white-space: nowrap;
       }
       .delivery-pill-btn:hover {
@@ -1827,7 +1832,7 @@
         font-size: calc(12px * var(--scale-text));
         font-weight: 800;
         cursor: pointer;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
         font-variant-numeric: tabular-nums;
       }
       .btn-cd-part:hover,
@@ -1993,13 +1998,13 @@
       }
       .card { animation: cardFadeIn 0.18s ease-out; }
       @media (prefers-reduced-motion: reduce) {
-        .card, .skeleton-poster, .skeleton-line { animation: none !important; }
+        .card, .skeleton-poster, .skeleton-line, .skeleton-poster::after, .skeleton-line::after { animation: none !important; }
       }
 
-      /* Sanfte Skeleton-Platzhalterkarten im exakt gleichen 2-teiligen Poster + Text-Layout */
+      /* Sanfte Skeleton-Platzhalterkarten im exakt gleichen 2-teiligen Poster + Text-Layout (GPU-Shimmers ohne CPU-Repaint) */
       @keyframes skeletonShimmer {
-        0% { background-position: -200% 0; }
-        100% { background-position: 200% 0; }
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(100%); }
       }
       .skeleton-card {
         display: flex;
@@ -2008,16 +2013,16 @@
         border: none;
         position: relative;
         pointer-events: none;
+        contain: layout paint style;
       }
       .skeleton-poster {
+        position: relative;
         width: 100%;
         aspect-ratio: 2 / 3;
         border-radius: 12px;
         overflow: hidden;
         border: 1px solid rgba(148, 163, 184, 0.12);
-        background: linear-gradient(90deg, rgba(15, 23, 42, 0.9) 25%, rgba(30, 41, 59, 0.95) 50%, rgba(15, 23, 42, 0.9) 75%);
-        background-size: 200% 100%;
-        animation: skeletonShimmer 1.35s infinite linear;
+        background: rgba(15, 23, 42, 0.9);
       }
       .skeleton-body {
         padding: 8px 2px 2px;
@@ -2026,13 +2031,23 @@
         gap: 6px;
       }
       .skeleton-line {
+        position: relative;
+        overflow: hidden;
         display: block;
         height: 11px;
         width: 82%;
         border-radius: 5px;
-        background: linear-gradient(90deg, rgba(15, 23, 42, 0.88) 25%, rgba(30, 41, 59, 0.92) 50%, rgba(15, 23, 42, 0.88) 75%);
-        background-size: 200% 100%;
+        background: rgba(15, 23, 42, 0.88);
+      }
+      .skeleton-poster::after,
+      .skeleton-line::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        transform: translateX(-100%);
+        background: linear-gradient(90deg, transparent 0%, rgba(51, 65, 85, 0.44) 50%, transparent 100%);
         animation: skeletonShimmer 1.35s infinite linear;
+        will-change: transform;
       }
       .skeleton-line.short {
         width: 50%;
@@ -2067,7 +2082,7 @@
         font-weight: 700;
         font-variant-numeric: tabular-nums;
         cursor: pointer;
-        transition: all 0.16s ease;
+        transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
       }
       .page-counter-pill:hover,
       .page-counter-pill.spatial-focus {
@@ -2159,7 +2174,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .page-step-btn:hover,
       .page-step-btn.spatial-focus {
@@ -2224,7 +2239,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .page-jump-btn:hover,
       .page-jump-btn.spatial-focus {
@@ -2266,7 +2281,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        transition: all 0.12s ease;
+        transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
       }
       .wl-az-btn:hover,
       .wl-az-btn.spatial-focus {
@@ -2303,7 +2318,7 @@
         font-size: calc(11.5px * var(--scale-text));
         font-weight: 700;
         color: var(--text);
-        transition: all 0.14s;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .recent-chip:hover,
       .recent-chip.spatial-focus {
@@ -2420,7 +2435,7 @@
         font-weight: 800;
         cursor: pointer;
         box-shadow: 0 4px 14px rgba(2, 132, 199, 0.25);
-        transition: all 0.16s ease;
+        transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
       }
       .return-last-detail-chip:hover,
       .return-last-detail-chip.spatial-focus {
@@ -3756,7 +3771,7 @@
         font-size: calc(11px * var(--scale-text));
         font-weight: 800;
         letter-spacing: 0.3px;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
       .detail-kicker-link:hover, .detail-kicker-link.spatial-focus {
         background: rgba(56, 189, 248, 0.24);
@@ -3901,7 +3916,7 @@
         -webkit-backdrop-filter: blur(12px);
         box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
         text-decoration: none;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
       .detail-btn-glass:hover, .detail-btn-glass.spatial-focus {
         background: rgba(51, 65, 85, 0.85);
@@ -4611,7 +4626,7 @@
         background: rgba(255,255,255,0.04);
         border: 1px solid rgba(255,255,255,0.1);
         color: #94a3b8;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .ep-icon-btn:hover {
         background: rgba(255,255,255,0.14);
@@ -4695,7 +4710,7 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        transition: all 0.16s ease;
+        transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
       }
       .season-tab-btn:hover,
       .season-tab-btn.spatial-focus {
@@ -4939,7 +4954,7 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        transition: all 0.14s ease;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
       .btn-stream-clean:hover,
       .btn-stream-clean.spatial-focus {
@@ -5306,18 +5321,20 @@
       }
       .neon-splash-bar-fill {
         height: 100%;
-        width: 65%;
+        width: 60%;
         border-radius: 999px;
         background: linear-gradient(90deg, #00f0ff, #8b5cf6);
+        transform-origin: left center;
+        will-change: transform;
         animation: neonSplashPulse 1.1s ease-in-out infinite alternate;
       }
       @keyframes neonSplashPulse {
-        0% { transform: translateX(-35%); width: 45%; }
-        100% { transform: translateX(85%); width: 65%; }
+        0% { transform: translateX(-35%) scaleX(0.75); }
+        100% { transform: translateX(85%) scaleX(1.08); }
       }
       @media (prefers-reduced-motion: reduce) {
         #tmaBootSplashscreen { transition: opacity 0.15s linear; transform: none !important; }
-        .neon-splash-bar-fill { animation: none; width: 100%; }
+        .neon-splash-bar-fill { animation: none; width: 100%; will-change: auto; }
       }
       /* Tastatur-/Controller-Modus aktiv: Am Ende des Stylesheets alle Kind-Elemente (inkl. pointer-events: auto !important) zuverlässig vom Maus-Hover entkoppeln */
       body.kb-nav-active #appRoot,
@@ -5640,6 +5657,45 @@
       body[data-device="tv"] .ep-row:focus-within {
         box-shadow: none !important;
         transform: none !important;
+      }
+      /* TV-GPU-Lite (60fps auf Mi Box / Fire TV): Echtzeit-backdrop-filter auf Scroll-Flächen, Drawern & Overlays durch edle Dunkel-Glas-Hintergründe ersetzen */
+      body[data-device="tv"] header,
+      body[data-device="tv"] .floating-filter-bar,
+      body[data-device="tv"] .sidebar-backdrop,
+      body[data-device="tv"] .sidebar-drawer,
+      body[data-device="tv"] .sidebar-section,
+      body[data-device="tv"] .modal-backdrop,
+      body[data-device="tv"] .submodal-backdrop,
+      body[data-device="tv"] .hero-btn-info,
+      body[data-device="tv"] .hero-btn-wishlist,
+      body[data-device="tv"] .hero-thumb-strip,
+      body[data-device="tv"] .expandable-desc-box.is-expanded,
+      body[data-device="tv"] .card-quick-save-btn,
+      body[data-device="tv"] .card-badge,
+      body[data-device="tv"] .tv-quick-jump-elevator,
+      body[data-device="tv"] .cinema-player-dock,
+      body[data-device="tv"] .cinema-top-hud,
+      body[data-device="tv"] #hudToast,
+      body[data-device="tv"] #busyOverlayBar,
+      body[data-device="tv"] #catalogFocusInfoBar {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      body[data-device="tv"] header,
+      body[data-device="tv"] .floating-filter-bar {
+        background: rgba(8, 13, 24, 0.94) !important;
+      }
+      body[data-device="tv"] .sidebar-drawer {
+        background: rgba(10, 16, 30, 0.97) !important;
+      }
+      body[data-device="tv"] .sidebar-backdrop,
+      body[data-device="tv"] .modal-backdrop,
+      body[data-device="tv"] .submodal-backdrop {
+        background: rgba(2, 6, 18, 0.84) !important;
+      }
+      body[data-device="tv"] .hero-btn-info,
+      body[data-device="tv"] .hero-btn-wishlist {
+        background: rgba(15, 23, 42, 0.88) !important;
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->

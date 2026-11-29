@@ -441,12 +441,19 @@
   // --- TMDB API & Multi-API Fallback (TMDb -> OMDb -> Wikidata -> MediaWiki DE/EN) mit 24h Cloudflare Edge-Cache ---
   const tmdbRequestInflightByEnv = new WeakMap();
   function withTmdbRequestInflightDedup(env, dedupKey, producerFn) {
-    if (!env || typeof env !== "object") return producerFn();
-    let map = tmdbRequestInflightByEnv.get(env);
-    if (!map) {
-      map = new Map();
-      tmdbRequestInflightByEnv.set(env, map);
+    const reqCtx = (typeof getActiveWorkerRequestContext === "function") ? getActiveWorkerRequestContext() : null;
+    let map = null;
+    if (reqCtx && typeof reqCtx === "object") {
+      if (!reqCtx.inflightTmdbMap) reqCtx.inflightTmdbMap = new Map();
+      map = reqCtx.inflightTmdbMap;
+    } else if (env && typeof env === "object") {
+      map = tmdbRequestInflightByEnv.get(env);
+      if (!map) {
+        map = new Map();
+        tmdbRequestInflightByEnv.set(env, map);
+      }
     }
+    if (!map) return producerFn();
     const existing = map.get(dedupKey);
     if (existing) return existing;
     const promise = Promise.resolve().then(producerFn).finally(() => {
@@ -454,6 +461,30 @@
     });
     map.set(dedupKey, promise);
     return promise;
+  }
+
+  function slimTmdbMediaCardForCache(item, fallbackMediaType = null) {
+    if (!item || !item.id) return null;
+    const mt = item.media_type === "tv" || item.media_type === "movie"
+      ? item.media_type
+      : (fallbackMediaType || (item.first_air_date && !item.release_date ? "tv" : "movie"));
+    const slim = {
+      id: Number(item.id),
+      media_type: mt,
+      poster_path: item.poster_path || null,
+      backdrop_path: item.backdrop_path || null,
+      vote_average: Number(item.vote_average || 0),
+      vote_count: Number(item.vote_count || 0),
+      popularity: Number(item.popularity || 0),
+      genre_ids: Array.isArray(item.genre_ids) ? item.genre_ids.slice(0, 8) : []
+    };
+    if (item.title) slim.title = String(item.title);
+    if (item.name) slim.name = String(item.name);
+    if (item.release_date) slim.release_date = String(item.release_date);
+    if (item.first_air_date) slim.first_air_date = String(item.first_air_date);
+    if (item.original_language) slim.original_language = String(item.original_language);
+    if (item.overview) slim.overview = String(item.overview).trim().slice(0, 280);
+    return slim;
   }
 
   async function fetchSimilarMedia(env, typeCode, sourceItemId, page = 1) {
@@ -480,7 +511,7 @@
           if (res && res.ok) {
             fetchedOk = true;
             const json = await res.json();
-            results = (json.results || []).filter(i => i && i.id);
+            results = (json.results || []).map(i => slimTmdbMediaCardForCache(i, typePath)).filter(Boolean);
           }
         } catch (e) {}
       }
@@ -493,7 +524,11 @@
           if (resSim && resSim.ok) {
             fetchedOk = true;
             const jsonSim = await resSim.json();
-            const more = (jsonSim.results || []).filter(i => i && i.id && !results.some(r => r.id === i.id));
+            const seenSimIds = new Set(results.map(r => Number(r.id)));
+            const more = (jsonSim.results || [])
+              .filter(i => i && i.id && !seenSimIds.has(Number(i.id)))
+              .map(i => slimTmdbMediaCardForCache(i, typePath))
+              .filter(Boolean);
             results = [...results, ...more];
           }
         } catch (e) {}
@@ -516,26 +551,31 @@
     const memHit = getCachedTmdb(memKey);
     if (memHit) return memHit;
 
-    if (!hasSubrequestBudget(38)) {
-      setSubrequestBudgetExhausted(true);
-      return null;
-    }
+    return withTmdbRequestInflightDedup(null, memKey, async () => {
+      const memHitInner = getCachedTmdb(memKey);
+      if (memHitInner) return memHitInner;
 
-    try {
-      // fetchWithTimeout prüft Edge Cache & TMDb-429-Guard zuerst (0 Subrequests bei Hit/Cooldown!)
-      const res = await fetchWithTimeout(url, options, timeoutMs);
-      if (!res || !res.ok || res.status === 429) return null;
-      const text = await res.text();
-      if (!text || text.trim().startsWith("<!DOCTYPE") || text.trim().startsWith("<html")) {
+      if (!hasSubrequestBudget(38)) {
+        setSubrequestBudgetExhausted(true);
         return null;
       }
-      const data = JSON.parse(text);
-      if (data && (data.tmdb_rate_limited || data.budget_exhausted)) return null;
-      setCachedTmdb(memKey, data);
-      return data;
-    } catch (e) {
-      return null;
-    }
+
+      try {
+        // fetchWithTimeout prüft Edge Cache & TMDb-429-Guard zuerst (0 Subrequests bei Hit/Cooldown!)
+        const res = await fetchWithTimeout(url, options, timeoutMs);
+        if (!res || !res.ok || res.status === 429) return null;
+        const text = await res.text();
+        if (!text || text.trim().startsWith("<!DOCTYPE") || text.trim().startsWith("<html")) {
+          return null;
+        }
+        const data = JSON.parse(text);
+        if (data && (data.tmdb_rate_limited || data.budget_exhausted)) return null;
+        setCachedTmdb(memKey, data);
+        return data;
+      } catch (e) {
+        return null;
+      }
+    });
   }
 
   function hashStringToPositiveInt(str, offsetBase = 900000000, moduloRange = 89999999) {
@@ -2564,15 +2604,15 @@
       let isEnglishFallback = false;
       if (!overview && hasSubrequestBudget(34)) {
         try {
-          const resEn = await fetchWithTimeout(`https://api.themoviedb.org/3/movie/${movieId}?language=en-US`, {
-            headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-          }, 3000);
-          if (resEn.ok) {
-            const dataEn = await resEn.json();
-            if (dataEn.overview && dataEn.overview.trim()) {
-              overview = dataEn.overview.trim();
-              isEnglishFallback = true;
-            }
+          const dataEn = await cachedExternalFetchJson(
+            `https://api.themoviedb.org/3/movie/${movieId}?language=en-US`,
+            { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+            3000,
+            86400
+          );
+          if (dataEn && dataEn.overview && dataEn.overview.trim()) {
+            overview = dataEn.overview.trim();
+            isEnglishFallback = true;
           }
         } catch (e) {}
       }
@@ -2876,15 +2916,15 @@
       let isEnglishFallback = false;
       if (!overview && hasSubrequestBudget(34)) {
         try {
-          const resEn = await fetchWithTimeout(`https://api.themoviedb.org/3/tv/${seriesId}?language=en-US`, {
-            headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-          }, 3000);
-          if (resEn.ok) {
-            const dataEn = await resEn.json();
-            if (dataEn.overview && dataEn.overview.trim()) {
-              overview = dataEn.overview.trim();
-              isEnglishFallback = true;
-            }
+          const dataEn = await cachedExternalFetchJson(
+            `https://api.themoviedb.org/3/tv/${seriesId}?language=en-US`,
+            { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+            3000,
+            86400
+          );
+          if (dataEn && dataEn.overview && dataEn.overview.trim()) {
+            overview = dataEn.overview.trim();
+            isEnglishFallback = true;
           }
         } catch (e) {}
       }
@@ -3185,16 +3225,19 @@
       }, 4500);
       if (!res.ok) return null;
       const data = await res.json();
-      const parts = (data.parts || []).slice().sort((a, b) => {
-        const da = a.release_date || "9999-99-99";
-        const db = b.release_date || "9999-99-99";
-        return da.localeCompare(db);
-      });
+      const parts = (data.parts || [])
+        .map(p => slimTmdbMediaCardForCache(p, "movie"))
+        .filter(Boolean)
+        .sort((a, b) => {
+          const da = a.release_date || "9999-99-99";
+          const db = b.release_date || "9999-99-99";
+          return da.localeCompare(db);
+        });
       if (data.name) memoryFallback.set(`col_name_${collectionId}`, data.name);
       const result = {
         id: data.id,
         name: data.name || "Filmreihe",
-        overview: data.overview || "",
+        overview: String(data.overview || "").trim().slice(0, 600),
         parts
       };
       setCachedTmdb(cacheKey, result);
@@ -3213,30 +3256,40 @@
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
-    const d1ColSearch = await getEntityFromD1(env, cacheKey, D1_SEARCH_TTL_MS);
-    if (d1ColSearch) {
-      return setCachedTmdb(cacheKey, d1ColSearch);
-    }
+    return withTmdbRequestInflightDedup(env, cacheKey, async () => {
+      const d1ColSearch = await getEntityFromD1(env, cacheKey, D1_SEARCH_TTL_MS);
+      if (d1ColSearch) {
+        return setCachedTmdb(cacheKey, d1ColSearch);
+      }
 
-    const url = `https://api.themoviedb.org/3/search/collection?query=${encodeURIComponent(cleanQ)}&language=de-DE&page=${page}`;
-    try {
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) return null;
-      const data = await res.json();
-      const result = {
-        results: (data.results || []).slice(0, 12),
-        total_pages: Math.min(data.total_pages || 1, 10),
-        total_results: data.total_results || 0,
-        current_page: page
-      };
-      setCachedTmdb(cacheKey, result);
-      scheduleBackgroundWork(() => saveEntityToD1(env, cacheKey, "colsearch", result));
-      return result;
-    } catch (e) {
-      return null;
-    }
+      const url = `https://api.themoviedb.org/3/search/collection?query=${encodeURIComponent(cleanQ)}&language=de-DE&page=${page}`;
+      try {
+        const res = await fetchWithTimeout(url, {
+          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
+        }, 4500);
+        if (!res.ok) return null;
+        const data = await res.json();
+        const slimCols = (data.results || []).slice(0, 12).map(c => ({
+          id: Number(c.id),
+          name: String(c.name || ""),
+          poster_path: c.poster_path || null
+        }));
+        const result = {
+          results: slimCols,
+          total_pages: Math.min(data.total_pages || 1, 10),
+          total_results: data.total_results || 0,
+          current_page: page
+        };
+        setCachedTmdb(cacheKey, result);
+        // Nur echte Treffer in D1 persistieren – leere Tippfehler-Suchen bleiben rein im Isolate-RAM!
+        if (slimCols.length > 0) {
+          scheduleBackgroundWork(() => saveEntityToD1(env, cacheKey, "colsearch", result));
+        }
+        return result;
+      } catch (e) {
+        return null;
+      }
+    });
   }
 
   // Einheitliche Filter- & Sortier-Engine für Filmreihen, Filmuniversen, Personen, Genre- & Jahres-Listen (inkl. Unreleased-, Epochen-, FSK-, Studio- & Plattform-Prüfung!)
@@ -3485,7 +3538,7 @@
           poster_path: m.poster_path || m.posterPath || null,
           external_poster_url: m.external_poster_url || "",
           backdrop_path: m.backdrop_path || m.backdropPath || null,
-          overview: m.overview || "",
+          overview: String(m.overview || "").trim().slice(0, 280),
           genre_ids: (m.genresList || []).map(g => Number(g?.id || g)).filter(Boolean),
           fsk: m.fsk,
           media_type: "movie"
@@ -3552,99 +3605,104 @@
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
-    let url = "";
-    if (mode === "new") {
-      const hasMinDateInExtra = extraFilterParams.includes("primary_release_date.gte=") || extraFilterParams.includes("first_air_date.gte=");
-      const minDateClause = hasMinDateInExtra
-        ? ""
-        : (isMovie ? `&primary_release_date.gte=${minRecentDate}` : `&first_air_date.gte=${minRecentDate}`);
-      const hasMaxDateInExtra = extraFilterParams.includes("primary_release_date.lte=") || extraFilterParams.includes("first_air_date.lte=");
-      const maxDateClause = hasMaxDateInExtra
-        ? ""
-        : (isMovie ? `&primary_release_date.lte=${todayStr}` : `&first_air_date.lte=${todayStr}`);
-      url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}${minDateClause}${maxDateClause}&sort_by=${tmdbSortBy}&vote_count.gte=1&page=${pageNum}`;
-    } else if (mode === "pop") {
-      url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
-    } else if (mode === "top") {
-      url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
-    } else if (mode === "gems") {
-      url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_average.gte=7.2&vote_count.gte=25&vote_count.lte=650&page=${pageNum}`;
-    } else {
-      url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=10&page=${pageNum}`;
-    }
+    return withTmdbRequestInflightDedup(env, cacheKey, async () => {
+      const cachedInner = getCachedTmdb(cacheKey);
+      if (cachedInner) return cachedInner;
 
-    try {
-      const fetchPromises = [
-        fetchWithTimeout(url, {
-          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-        }, 4500)
-      ];
-      const hasRestrictiveUserFilter =
-        extraFilterParams.includes("with_watch_providers=") ||
-        extraFilterParams.includes("without_watch_providers=") ||
-        extraFilterParams.includes("with_companies=") ||
-        extraFilterParams.includes("without_companies=") ||
-        extraFilterParams.includes("with_genres=") ||
-        extraFilterParams.includes("without_genres=") ||
-        extraFilterParams.includes("certification=") ||
-        extraFilterParams.includes("primary_release_date.gte=") ||
-        extraFilterParams.includes("first_air_date.gte=");
-      if (mode === "new" && (!genreId || genreId === "all") && !hasRestrictiveUserFilter && (!sortBy || sortBy === "default" || sortBy === "added_desc" || sortBy === "year_desc") && pageNum <= 3) {
-        const liveUrl = isMovie
-          ? `https://api.themoviedb.org/3/movie/now_playing?language=de-DE&region=DE&page=${pageNum}`
-          : `https://api.themoviedb.org/3/tv/on_the_air?language=de-DE&timezone=Europe%2FBerlin&page=${pageNum}`;
-        fetchPromises.push(
-          fetchWithTimeout(liveUrl, {
+      let url = "";
+      if (mode === "new") {
+        const hasMinDateInExtra = extraFilterParams.includes("primary_release_date.gte=") || extraFilterParams.includes("first_air_date.gte=");
+        const minDateClause = hasMinDateInExtra
+          ? ""
+          : (isMovie ? `&primary_release_date.gte=${minRecentDate}` : `&first_air_date.gte=${minRecentDate}`);
+        const hasMaxDateInExtra = extraFilterParams.includes("primary_release_date.lte=") || extraFilterParams.includes("first_air_date.lte=");
+        const maxDateClause = hasMaxDateInExtra
+          ? ""
+          : (isMovie ? `&primary_release_date.lte=${todayStr}` : `&first_air_date.lte=${todayStr}`);
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}${minDateClause}${maxDateClause}&sort_by=${tmdbSortBy}&vote_count.gte=1&page=${pageNum}`;
+      } else if (mode === "pop") {
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
+      } else if (mode === "top") {
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
+      } else if (mode === "gems") {
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_average.gte=7.2&vote_count.gte=25&vote_count.lte=650&page=${pageNum}`;
+      } else {
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=10&page=${pageNum}`;
+      }
+
+      try {
+        const fetchPromises = [
+          fetchWithTimeout(url, {
             headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-          }, 4000).catch(() => null)
-        );
+          }, 4500)
+        ];
+        const hasRestrictiveUserFilter =
+          extraFilterParams.includes("with_watch_providers=") ||
+          extraFilterParams.includes("without_watch_providers=") ||
+          extraFilterParams.includes("with_companies=") ||
+          extraFilterParams.includes("without_companies=") ||
+          extraFilterParams.includes("with_genres=") ||
+          extraFilterParams.includes("without_genres=") ||
+          extraFilterParams.includes("certification=") ||
+          extraFilterParams.includes("primary_release_date.gte=") ||
+          extraFilterParams.includes("first_air_date.gte=");
+        if (mode === "new" && (!genreId || genreId === "all") && !hasRestrictiveUserFilter && (!sortBy || sortBy === "default" || sortBy === "added_desc" || sortBy === "year_desc") && pageNum <= 3) {
+          const liveUrl = isMovie
+            ? `https://api.themoviedb.org/3/movie/now_playing?language=de-DE&region=DE&page=${pageNum}`
+            : `https://api.themoviedb.org/3/tv/on_the_air?language=de-DE&timezone=Europe%2FBerlin&page=${pageNum}`;
+          fetchPromises.push(
+            fetchWithTimeout(liveUrl, {
+              headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
+            }, 4000).catch(() => null)
+          );
+        }
+
+        const [res, liveRes] = await Promise.all(fetchPromises);
+        let rawResults = [];
+        let totalPages = 1;
+        let totalResults = 0;
+
+        if (res && res.ok) {
+          const data = await res.json();
+          rawResults = Array.isArray(data.results) ? data.results : [];
+          totalPages = Math.min(data.total_pages || 1, 500);
+          totalResults = data.total_results || rawResults.length;
+        }
+
+        if (liveRes && liveRes.ok) {
+          try {
+            const liveData = await liveRes.json();
+            const liveItems = Array.isArray(liveData.results) ? liveData.results : [];
+            const seenIds = new Set();
+            const merged = [];
+            for (const it of [...liveItems, ...rawResults]) {
+              if (!it || !it.id || seenIds.has(it.id)) continue;
+              seenIds.add(it.id);
+              merged.push(it);
+            }
+            rawResults = merged;
+            totalPages = Math.max(totalPages, Math.min(liveData.total_pages || 1, 500));
+            totalResults = Math.max(totalResults, liveData.total_results || rawResults.length);
+          } catch (e) {}
+        }
+
+        if (!rawResults.length && (!res || !res.ok)) return null;
+
+        const mediaTypeLabel = isMovie ? "movie" : "tv";
+        const items = rawResults
+          .map(item => slimTmdbMediaCardForCache(item, mediaTypeLabel))
+          .filter(Boolean);
+        const out = {
+          results: items,
+          total_pages: Math.max(1, totalPages),
+          total_results: totalResults || items.length,
+          current_page: pageNum
+        };
+        return setCachedTmdb(cacheKey, out);
+      } catch (e) {
+        return null;
       }
-
-      const [res, liveRes] = await Promise.all(fetchPromises);
-      let rawResults = [];
-      let totalPages = 1;
-      let totalResults = 0;
-
-      if (res && res.ok) {
-        const data = await res.json();
-        rawResults = Array.isArray(data.results) ? data.results : [];
-        totalPages = Math.min(data.total_pages || 1, 500);
-        totalResults = data.total_results || rawResults.length;
-      }
-
-      if (liveRes && liveRes.ok) {
-        try {
-          const liveData = await liveRes.json();
-          const liveItems = Array.isArray(liveData.results) ? liveData.results : [];
-          const seenIds = new Set();
-          const merged = [];
-          for (const it of [...liveItems, ...rawResults]) {
-            if (!it || !it.id || seenIds.has(it.id)) continue;
-            seenIds.add(it.id);
-            merged.push(it);
-          }
-          rawResults = merged;
-          totalPages = Math.max(totalPages, Math.min(liveData.total_pages || 1, 500));
-          totalResults = Math.max(totalResults, liveData.total_results || rawResults.length);
-        } catch (e) {}
-      }
-
-      if (!rawResults.length && (!res || !res.ok)) return null;
-
-      const items = rawResults.map(item => ({
-        ...item,
-        media_type: isMovie ? "movie" : "tv"
-      }));
-      const out = {
-        results: items,
-        total_pages: Math.max(1, totalPages),
-        total_results: totalResults || items.length,
-        current_page: pageNum
-      };
-      return setCachedTmdb(cacheKey, out);
-    } catch (e) {
-      return null;
-    }
+    });
   }
 
   // Direkte D1-Datenbankabfrage für VIP-Streams (inkl. „Neu bei VIP“) ohne mehrseitiges TMDb-Scanning
@@ -3910,40 +3968,45 @@
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
-    const yearFilter = isMovie
-      ? `primary_release_year=${cleanYear}`
-      : `first_air_date_year=${cleanYear}`;
+    return withTmdbRequestInflightDedup(env, cacheKey, async () => {
+      const cachedInner = getCachedTmdb(cacheKey);
+      if (cachedInner) return cachedInner;
 
-    let sortParam = "popularity.desc&vote_count.gte=5";
-    if (mode === "new") {
-      sortParam = isMovie ? "primary_release_date.desc&vote_count.gte=2" : "first_air_date.desc&vote_count.gte=2";
-    } else if (mode === "old") {
-      sortParam = isMovie ? "primary_release_date.asc&vote_count.gte=2" : "first_air_date.asc&vote_count.gte=2";
-    } else if (mode === "rating") {
-      sortParam = "vote_average.desc&vote_count.gte=15";
-    }
+      const yearFilter = isMovie
+        ? `primary_release_year=${cleanYear}`
+        : `first_air_date_year=${cleanYear}`;
 
-    const url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE&${yearFilter}&sort_by=${sortParam}&page=${pageNum}`;
-    try {
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) return null;
-      const data = await res.json();
-      const items = (data.results || []).map(item => ({
-        ...item,
-        media_type: isMovie ? "movie" : "tv"
-      }));
-      const out = {
-        results: items,
-        total_pages: Math.min(data.total_pages || 1, 500),
-        total_results: data.total_results || items.length,
-        current_page: pageNum
-      };
-      return setCachedTmdb(cacheKey, out);
-    } catch (e) {
-      return null;
-    }
+      let sortParam = "popularity.desc&vote_count.gte=5";
+      if (mode === "new") {
+        sortParam = isMovie ? "primary_release_date.desc&vote_count.gte=2" : "first_air_date.desc&vote_count.gte=2";
+      } else if (mode === "old") {
+        sortParam = isMovie ? "primary_release_date.asc&vote_count.gte=2" : "first_air_date.asc&vote_count.gte=2";
+      } else if (mode === "rating") {
+        sortParam = "vote_average.desc&vote_count.gte=15";
+      }
+
+      const url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE&${yearFilter}&sort_by=${sortParam}&page=${pageNum}`;
+      try {
+        const res = await fetchWithTimeout(url, {
+          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
+        }, 4500);
+        if (!res.ok) return null;
+        const data = await res.json();
+        const mediaTypeLabel = isMovie ? "movie" : "tv";
+        const items = (data.results || [])
+          .map(item => slimTmdbMediaCardForCache(item, mediaTypeLabel))
+          .filter(Boolean);
+        const out = {
+          results: items,
+          total_pages: Math.min(data.total_pages || 1, 500),
+          total_results: data.total_results || items.length,
+          current_page: pageNum
+        };
+        return setCachedTmdb(cacheKey, out);
+      } catch (e) {
+        return null;
+      }
+    });
   }
 
   async function fetchPersonDetails(env, personId) {
@@ -3980,9 +4043,11 @@
         const key = `${item.media_type}_${item.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        credits.push(item);
+        const slim = slimTmdbMediaCardForCache(item, item.media_type);
+        if (slim) credits.push(slim);
       }
       credits.sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
+      const trimmedCredits = credits.slice(0, 120);
       if (data.name) memoryFallback.set(`person_name_${personId}`, data.name);
       const result = {
         id: data.id,
@@ -3992,7 +4057,7 @@
         biography: String(data.biography || "").trim().slice(0, 600),
         birthday: data.birthday || "",
         place_of_birth: data.place_of_birth || "",
-        credits
+        credits: trimmedCredits
       };
       setCachedTmdb(cacheKey, result);
       scheduleBackgroundWork(() => saveEntityToD1(env, cacheKey, "person", result));
@@ -4168,25 +4233,42 @@
     return null;
   }
 
-  // Hilfsfunktion: Lädt eine einzelne Roh-Suchseite von TMDB (mit Memory- & D1-Cache)
+  // Hilfsfunktion: Lädt eine einzelne Roh-Suchseite von TMDB (mit Single-Flight-Dedup, verschlanktem Memory- & D1-Cache)
   async function fetchRawSearchMultiPage(env, effectiveQuery, includeAdult, pageNum) {
     const rawCacheKey = `search_${effectiveQuery.toLowerCase()}_${includeAdult}_${pageNum}`;
-    let data = getCachedTmdb(rawCacheKey);
-    if (!data) {
-      data = await getSearchCacheFromD1(env, rawCacheKey);
-      if (data) setCachedTmdb(rawCacheKey, data);
-    }
-    if (!data) {
-      const url = `https://api.themoviedb.org/3/search/multi?query=${encodeURIComponent(effectiveQuery)}&language=de-DE&include_adult=${includeAdult}&page=${pageNum}`;
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 5500);
-      if (!res.ok) return null;
-      data = await res.json();
-      setCachedTmdb(rawCacheKey, data);
-      scheduleBackgroundWork(() => saveSearchCacheToD1(env, rawCacheKey, effectiveQuery, pageNum, data));
-    }
-    return data;
+    const cachedMem = getCachedTmdb(rawCacheKey);
+    if (cachedMem) return cachedMem;
+    return withTmdbRequestInflightDedup(env, rawCacheKey, async () => {
+      let data = getCachedTmdb(rawCacheKey);
+      if (!data) {
+        data = await getSearchCacheFromD1(env, rawCacheKey);
+        if (data) setCachedTmdb(rawCacheKey, data);
+      }
+      if (!data) {
+        const url = `https://api.themoviedb.org/3/search/multi?query=${encodeURIComponent(effectiveQuery)}&language=de-DE&include_adult=${includeAdult}&page=${pageNum}`;
+        const res = await fetchWithTimeout(url, {
+          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
+        }, 5500);
+        if (!res.ok) return null;
+        const rawJson = await res.json();
+        const slimResults = (rawJson?.results || [])
+          .filter(it => it && (it.media_type === "movie" || it.media_type === "tv"))
+          .map(it => slimTmdbMediaCardForCache(it, it.media_type))
+          .filter(Boolean);
+        data = {
+          page: Number(rawJson?.page || pageNum),
+          total_pages: Number(rawJson?.total_pages || 1),
+          total_results: Number(rawJson?.total_results || slimResults.length),
+          results: slimResults
+        };
+        setCachedTmdb(rawCacheKey, data);
+        // Nur echte Medien-Treffer in D1 speichern – leere Tippfehler-Suchen bleiben rein im Isolate-RAM!
+        if (slimResults.length > 0) {
+          scheduleBackgroundWork(() => saveSearchCacheToD1(env, rawCacheKey, effectiveQuery, pageNum, data));
+        }
+      }
+      return data;
+    });
   }
 
   // Erkennt ein Jahr in Klammern (z.B. "Dune (2021)", "1917 (2019)", "(2024)") als Jahresfilter und trennt es vom Suchtitel.

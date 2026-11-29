@@ -7340,7 +7340,9 @@
 
     try {
       // O(1)-Index-Fast-Probe (1 gebündelter D1-Batch: liest im Leerlauf 0 Zeilen und macht 0 D1-Writes!)
-      let probe = await getChannelIngestCronFastProbeFromD1(env, now, filterChatId);
+      let probe = (options.prefetchedProbe && typeof options.prefetchedProbe === "object")
+        ? options.prefetchedProbe
+        : await getChannelIngestCronFastProbeFromD1(env, now, filterChatId);
       if (probe.hasExpiredLocks) {
         const released = await releaseExpiredChannelIngestLocksInD1(env, now);
         if (released > 0) {
@@ -10513,13 +10515,17 @@
           const parts = data.split("_");
           const seriesId = parts[1];
           const seasonNum = parseInt(parts[2], 10) || 1;
-          const sDetails = await fetchSeriesDetails(env, seriesId);
-          const seasonData = await fetchSeasonDetails(env, seriesId, seasonNum);
+          const [sDetails, seasonData, folders, list] = await Promise.all([
+            fetchSeriesDetails(env, seriesId),
+            fetchSeasonDetails(env, seriesId, seasonNum),
+            getFolders(env, chatId),
+            getSavedList(env, chatId)
+          ]);
           const episodes = seasonData?.episodes || [];
           if (episodes.length > 0) {
             const sTitle = (sDetails?.title || `Serie #${seriesId}`).replace(/\s*\(\d{4}\)$/, "").trim();
-            const folders = await getFolders(env, chatId);
             let sFolder = folders.find(f => f.type === "series_show" && (String(f.tmdbRefId) === String(seriesId) || f.name.toLowerCase() === sTitle.toLowerCase()));
+            let folderCreated = false;
             if (!sFolder) {
               sFolder = {
                 id: `f_ser_${seriesId}`,
@@ -10531,9 +10537,8 @@
                 createdAt: Date.now()
               };
               folders.push(sFolder);
-              await saveFolders(env, chatId, folders);
+              folderCreated = true;
             }
-            let list = await getSavedList(env, chatId);
             if (sDetails && !list.some(i => i.contentType === "series" && String(i.tmdbId) === String(seriesId) && i.folderId === sFolder.id)) {
               list.push({
                 uid: `s_${seriesId}_${sFolder.id}`,
@@ -10548,16 +10553,17 @@
                 addedAt: Date.now()
               });
             }
+            const existingEpKeys = new Set();
+            for (const i of list) {
+              if (i && i.contentType === "episode" && String(i.seriesId) === String(seriesId) && Number(i.seasonNumber) === Number(seasonNum)) {
+                existingEpKeys.add(Number(i.episodeNumber));
+              }
+            }
             let addedCount = 0;
             for (const ep of episodes) {
-              const epNum = ep.episode_number || 1;
-              const exists = list.some(
-                i => i.contentType === "episode" &&
-                    String(i.seriesId) === String(seriesId) &&
-                    Number(i.seasonNumber) === Number(seasonNum) &&
-                    Number(i.episodeNumber) === Number(epNum)
-              );
-              if (!exists) {
+              const epNum = Number(ep.episode_number || 1);
+              if (!existingEpKeys.has(epNum)) {
+                existingEpKeys.add(epNum);
                 const sCode = `S${String(seasonNum).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`;
                 const epName = ep.name || `Episode ${epNum}`;
                 list.push({
@@ -10568,7 +10574,7 @@
                   seriesId: Number(seriesId),
                   seriesTitle: sTitle,
                   seasonNumber: Number(seasonNum),
-                  episodeNumber: Number(epNum),
+                  episodeNumber: epNum,
                   episodeName: epName,
                   title: `${sCode} – ${epName}`,
                   year: ep.air_date ? ep.air_date.split("-")[0] : "K. A.",
@@ -10580,7 +10586,10 @@
                 addedCount++;
               }
             }
-            await saveRawList(env, chatId, list);
+            await Promise.all([
+              folderCreated ? saveFolders(env, chatId, folders) : Promise.resolve(),
+              saveRawList(env, chatId, list)
+            ]);
             await answerCallbackQuery(cq.id, `💾 Staffel ${seasonNum} (${addedCount} neue Episoden) unter "${sTitle}" gespeichert!`, true);
           } else {
             await answerCallbackQuery(cq.id, "Keine Episoden gefunden.");
@@ -10696,23 +10705,30 @@
           const parts = data.split("_");
           const kind = parts[2]; // 'col' | 'uni' | 'per'
           const refId = parts.slice(3).join("_");
-          await answerCallbackQuery(cq.id, "💾 Speichere Titel im Ordner...");
-          const settings = await getUserSettings(env, chatId);
+          const [, settings, targetData, list] = await Promise.all([
+            answerCallbackQuery(cq.id, "💾 Speichere Titel im Ordner..."),
+            getUserSettings(env, chatId),
+            kind === "col"
+              ? fetchCollectionDetails(env, refId)
+              : (kind === "uni" ? fetchUniverseDetails(env, refId) : fetchPersonDetails(env, refId)),
+            getSavedList(env, chatId)
+          ]);
 
           if (kind === "col") {
-            const col = await fetchCollectionDetails(env, refId);
+            const col = targetData;
             if (col && Array.isArray(col.parts)) {
               const sortBy = memoryFallback.get(`col_sort_${chatId}_${refId}`) || "year_asc";
               const { visibleItems, isFiltered } = await filterAndSortMediaList(env, col.parts, settings, sortBy);
               const folderDisplayName = isFiltered ? `${col.name} (Filtered)` : col.name;
               const folder = await findOrCreateSpecialFolder(env, chatId, "collection", col.id, folderDisplayName, col.name);
-              let list = await getSavedList(env, chatId);
+              const existingInFolder = new Set(
+                list.filter(i => i && i.contentType === "movie" && i.folderId === folder.id).map(i => String(i.tmdbId))
+              );
               for (const part of visibleItems) {
-                const yr = (part.release_date || "").split("-")[0] || "K. A.";
-                const existsIdx = list.findIndex(
-                  i => String(i.tmdbId) === String(part.id) && i.contentType === "movie" && i.folderId === folder.id
-                );
-                if (existsIdx === -1) {
+                const pid = String(part.id);
+                if (!existingInFolder.has(pid)) {
+                  existingInFolder.add(pid);
+                  const yr = (part.release_date || "").split("-")[0] || "K. A.";
                   list.push({
                     uid: `m_${part.id}_${folder.id}`,
                     tmdbId: part.id,
@@ -10726,23 +10742,26 @@
                   });
                 }
               }
-              await saveRawList(env, chatId, list);
-              await saveWishlistViewState(env, chatId, { currentFolderId: folder.id, page: 1 });
+              await Promise.all([
+                saveRawList(env, chatId, list),
+                saveWishlistViewState(env, chatId, { currentFolderId: folder.id, page: 1 })
+              ]);
             }
           } else if (kind === "uni") {
-            const uni = await fetchUniverseDetails(env, refId);
+            const uni = targetData;
             if (uni && Array.isArray(uni.parts)) {
               const sortBy = memoryFallback.get(`uni_sort_${chatId}_${refId}`) || "year_asc";
               const { visibleItems, isFiltered } = await filterAndSortMediaList(env, uni.parts, settings, sortBy);
               const folderDisplayName = isFiltered ? `${uni.name} (Filtered)` : uni.name;
               const folder = await findOrCreateSpecialFolder(env, chatId, "universe", uni.id, folderDisplayName, uni.name);
-              let list = await getSavedList(env, chatId);
+              const existingInFolder = new Set(
+                list.filter(i => i && i.contentType === "movie" && i.folderId === folder.id).map(i => String(i.tmdbId))
+              );
               for (const part of visibleItems) {
-                const yr = (part.release_date || "").split("-")[0] || "K. A.";
-                const existsIdx = list.findIndex(
-                  i => String(i.tmdbId) === String(part.id) && i.contentType === "movie" && i.folderId === folder.id
-                );
-                if (existsIdx === -1) {
+                const pid = String(part.id);
+                if (!existingInFolder.has(pid)) {
+                  existingInFolder.add(pid);
+                  const yr = (part.release_date || "").split("-")[0] || "K. A.";
                   list.push({
                     uid: `m_${part.id}_${folder.id}`,
                     tmdbId: part.id,
@@ -10756,26 +10775,29 @@
                   });
                 }
               }
-              await saveRawList(env, chatId, list);
-              await saveWishlistViewState(env, chatId, { currentFolderId: folder.id, page: 1 });
+              await Promise.all([
+                saveRawList(env, chatId, list),
+                saveWishlistViewState(env, chatId, { currentFolderId: folder.id, page: 1 })
+              ]);
             }
           } else {
-            const pData = await fetchPersonDetails(env, refId);
+            const pData = targetData;
             if (pData && Array.isArray(pData.credits)) {
               const sortBy = memoryFallback.get(`per_sort_${chatId}_${refId}`) || "pop_desc";
               const { visibleItems } = await filterAndSortMediaList(env, pData.credits, settings, sortBy);
               const isDir = pData.department === "Directing";
               const targetCatFolder = isDir ? "cat_dir" : "cat_act";
               const targetCategory = isDir ? "director" : "actor";
-              let list = await getSavedList(env, chatId);
+              const existingInFolder = new Set(
+                list.filter(i => i && i.folderId === targetCatFolder).map(i => `${i.contentType}_${String(i.tmdbId)}`)
+              );
               for (const cred of visibleItems.slice(0, 25)) {
                 const cType = cred.media_type === "tv" ? "series" : "movie";
-                const prefix = cType === "series" ? "s" : "m";
-                const yr = (cred.release_date || cred.first_air_date || "").split("-")[0] || "K. A.";
-                const existsIdx = list.findIndex(
-                  i => String(i.tmdbId) === String(cred.id) && i.contentType === cType && i.folderId === targetCatFolder
-                );
-                if (existsIdx === -1) {
+                const dedupKey = `${cType}_${String(cred.id)}`;
+                if (!existingInFolder.has(dedupKey)) {
+                  existingInFolder.add(dedupKey);
+                  const prefix = cType === "series" ? "s" : "m";
+                  const yr = (cred.release_date || cred.first_air_date || "").split("-")[0] || "K. A.";
                   list.push({
                     uid: `${prefix}_${cred.id}_${targetCatFolder}`,
                     tmdbId: cred.id,
@@ -10791,8 +10813,10 @@
                   });
                 }
               }
-              await saveRawList(env, chatId, list);
-              await saveWishlistViewState(env, chatId, { currentFolderId: targetCatFolder, page: 1 });
+              await Promise.all([
+                saveRawList(env, chatId, list),
+                saveWishlistViewState(env, chatId, { currentFolderId: targetCatFolder, page: 1 })
+              ]);
             }
           }
           await displaySavedList(env, chatId, msgId);
@@ -10994,9 +11018,11 @@
         if (data.startsWith("fdel_confirm_all_") || data.startsWith("fdel_confirm_keep_")) {
           const keepItems = data.startsWith("fdel_confirm_keep_");
           const folderId = data.replace(/^fdel_confirm_(?:all|keep)_/, "");
-          let folders = await getFolders(env, chatId);
+          let [folders, list] = await Promise.all([
+            getFolders(env, chatId),
+            getSavedList(env, chatId)
+          ]);
           const targetFolder = folders.find(f => f.id === folderId);
-          let list = await getSavedList(env, chatId);
           if (keepItems && targetFolder?.type !== "series_show") {
             list = list.map(i => i.folderId === folderId ? { ...i, folderId: i.contentType === "series" ? "cat_series" : "cat_movies" } : i);
           } else {
@@ -11015,9 +11041,11 @@
               return true;
             });
           }
-          await saveRawList(env, chatId, list);
           folders = folders.filter(f => f.id !== folderId);
-          await saveFolders(env, chatId, folders);
+          await Promise.all([
+            saveRawList(env, chatId, list),
+            saveFolders(env, chatId, folders)
+          ]);
           await cleanupEmptyFolders(env, chatId);
           const nextFolderId = targetFolder?.type === "series_show" ? "cat_series" : "root";
           await saveWishlistViewState(env, chatId, { currentFolderId: nextFolderId, page: 1 });

@@ -8,6 +8,7 @@ const MAX_LOGOS = 120;
 const MAX_STORIES = 80;
 const MAX_ASSETS = 32;
 const APP_SHELL_TIMEOUT_MS = 1800;
+const COLLECTION_SWR_FRESH_MS = 5 * 60 * 1000;
 const APP_SHELL = [
   "/app",
   "/favicon.svg",
@@ -74,6 +75,37 @@ async function putCapped(cacheName, req, res, limit) {
       _swPutCounts[cacheName] = nextCount;
     }
   } catch (_e) {}
+}
+
+function isSwResponseFresh(res, maxAgeMs) {
+  if (!res || !res.headers) return false;
+  const dateHeader = res.headers.get("date");
+  if (!dateHeader) return false;
+  const parsedMs = Date.parse(dateHeader);
+  if (!Number.isFinite(parsedMs)) return false;
+  return (Date.now() - parsedMs) < maxAgeMs;
+}
+
+function parseSwCacheControl(res) {
+  const cc = String((res && res.headers && res.headers.get("cache-control")) || "").toLowerCase();
+  if (!cc) return { noStore: false, maxAgeMs: null };
+  const noStore = cc.includes("no-store") || cc.includes("no-cache") || cc.includes("private");
+  const m = cc.match(/max-age=(\d+)/);
+  const maxAgeMs = m ? (Number(m[1]) * 1000) : null;
+  return { noStore, maxAgeMs };
+}
+
+function isSwCachedApiFresh(res, fallbackMaxAgeMs) {
+  if (!res) return false;
+  const { noStore, maxAgeMs } = parseSwCacheControl(res);
+  if (noStore) return false;
+  const effectiveMaxAgeMs = (typeof maxAgeMs === "number" && Number.isFinite(maxAgeMs))
+    ? maxAgeMs
+    : fallbackMaxAgeMs;
+  if (!(effectiveMaxAgeMs > 0)) return false;
+  const dateHeader = res.headers && res.headers.get("date");
+  if (!dateHeader) return effectiveMaxAgeMs >= 5 * 60 * 1000;
+  return isSwResponseFresh(res, effectiveMaxAgeMs);
 }
 
 self.addEventListener("fetch", (event) => {
@@ -147,43 +179,43 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First im Browser statt wiederholter Worker-Hits
+    // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First mit Cache-Control-Respekt (unvollständige 60s-Batches veralten sauber)
     if (url.pathname === "/api/tma/logo" || url.pathname === "/api/tma/logos") {
       event.respondWith(
         getSwCache(LOGO_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
-            if (cached) return cached;
+            if (cached && isSwCachedApiFresh(cached, 24 * 60 * 60 * 1000)) return cached;
             return fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200) {
+              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
                 event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
               }
               return networkRes;
-            }).catch(() => Response.error());
+            }).catch(() => cached || Response.error());
           })
         )
       );
       return;
     }
 
-    // Episoden-Handlungen & Übersetzungen (GET /api/tma/episode-story & /api/tma/translate): Cache-First im Browser (0 Worker-Hits bei erneutem Öffnen)
+    // Episoden-Handlungen & Übersetzungen (GET /api/tma/episode-story & /api/tma/translate): Cache-First mit Cache-Control-TTL (0 Worker-Hits solange frisch)
     if (url.pathname === "/api/tma/episode-story" || url.pathname === "/api/tma/translate") {
       event.respondWith(
         getSwCache(STORY_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
-            if (cached) return cached;
+            if (cached && isSwCachedApiFresh(cached, 6 * 60 * 60 * 1000)) return cached;
             return fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200) {
+              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
                 event.waitUntil(putCapped(STORY_CACHE, req, networkRes.clone(), MAX_STORIES));
               }
               return networkRes;
-            }).catch(() => Response.error());
+            }).catch(() => cached || Response.error());
           })
         )
       );
       return;
     }
 
-    // Statische Sammlungen-/Universen-Listen (ohne ?id/?q): Stale-While-Revalidate im Browser-Cache
+    // Statische Sammlungen-/Universen-Listen (ohne ?id/?q): Stale-While-Revalidate mit 5-Minuten-Frische-Schutz
     if (
       (url.pathname === "/api/tma/collections" && !url.searchParams.has("id") && !url.searchParams.has("q")) ||
       (url.pathname === "/api/tma/universes" && !url.searchParams.has("id"))
@@ -191,13 +223,20 @@ self.addEventListener("fetch", (event) => {
       event.respondWith(
         getSwCache(LOGO_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
+            if (cached && isSwResponseFresh(cached, COLLECTION_SWR_FRESH_MS)) {
+              return cached;
+            }
             const fetchPromise = fetch(req).then((networkRes) => {
               if (networkRes && networkRes.status === 200) {
                 event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
               }
               return networkRes;
             }).catch(() => cached || Response.error());
-            return cached || fetchPromise;
+            if (cached) {
+              event.waitUntil(fetchPromise.catch(() => {}));
+              return cached;
+            }
+            return fetchPromise;
           })
         )
       );

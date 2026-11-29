@@ -760,6 +760,7 @@
   async function getMediaMetaBatchFromD1(env, items = [], fallbackTypeCode = "m") {
     const metaMap = new Map();
     if (!Array.isArray(items) || items.length === 0) return metaMap;
+    const now = Date.now();
     const movieIdsToQuery = [];
     const seriesIdsToQuery = [];
     for (const it of items) {
@@ -770,11 +771,23 @@
       if (!tid) continue;
       const key = `${tc}_${tid}`;
       if (metaMap.has(key)) continue;
-      const ramHit = getCachedTmdb(isTv ? `tv_${tid}` : `movie_${tid}`) ||
+      const entKey = isTv ? `tv_${tid}` : `movie_${tid}`;
+      const ramHit = getCachedTmdb(entKey) ||
         memoryFallback.get(isTv ? `d1_catalog_series_${tid}` : `d1_catalog_movie_${tid}`);
       if (ramHit && typeof ramHit === "object") {
         metaMap.set(key, ramHit);
         continue;
+      }
+      const entMem = memoryFallback.get(`d1_entity_${entKey}`);
+      if (entMem) {
+        if (entMem.data && typeof entMem.data === "object" && (now - Number(entMem.ts || 0)) < D1_MOVIE_TTL_MS) {
+          metaMap.set(key, entMem.data);
+          setCachedTmdb(entKey, entMem.data);
+          continue;
+        }
+        if (entMem.notInD1 && (now - Number(entMem.ts || 0)) < 180000) {
+          continue;
+        }
       }
       if (isTv) seriesIdsToQuery.push(tid);
       else movieIdsToQuery.push(tid);
@@ -809,6 +822,7 @@
       trackStat("d1Reads");
       countD1Subrequest();
       const results = await rawDb.batch(stmts);
+      const foundEntityKeys = new Set();
       for (let i = 0; i < kinds.length; i++) {
         const k = kinds[i];
         const rows = results?.[i]?.results || [];
@@ -817,16 +831,20 @@
             if (k === "m" && row.details_json) {
               const parsed = JSON.parse(row.details_json);
               if (parsed && parsed.id) {
-                const mk = `m_${Number(row.tmdb_id)}`;
+                const tidNum = Number(row.tmdb_id);
+                const mk = `m_${tidNum}`;
                 metaMap.set(mk, parsed);
-                setCachedTmdb(`movie_${Number(row.tmdb_id)}`, parsed);
+                setCachedTmdb(`movie_${tidNum}`, parsed);
+                foundEntityKeys.add(`movie_${tidNum}`);
               }
             } else if (k === "s" && row.details_json) {
               const parsed = JSON.parse(row.details_json);
               if (parsed && parsed.id) {
-                const sk = `s_${Number(row.tmdb_id)}`;
+                const tidNum = Number(row.tmdb_id);
+                const sk = `s_${tidNum}`;
                 metaMap.set(sk, parsed);
-                setCachedTmdb(`tv_${Number(row.tmdb_id)}`, parsed);
+                setCachedTmdb(`tv_${tidNum}`, parsed);
+                foundEntityKeys.add(`tv_${tidNum}`);
               }
             } else if (k === "ent" && row.data_json && row.cache_key) {
               const ck = String(row.cache_key);
@@ -838,10 +856,18 @@
                 if (parsed && parsed.id) {
                   metaMap.set(mk, parsed);
                   setCachedTmdb(ck, parsed);
+                  foundEntityKeys.add(ck);
                 }
               }
             }
           } catch (_parseErr) {}
+        }
+      }
+      // Fehlende Keys kurzzeitig (3 Min.) negativ cachen -> verhindert wiederholte leere D1-Batch-Reads im selben Isolate
+      const missTs = Date.now();
+      for (const ek of safeEntityKeys) {
+        if (!foundEntityKeys.has(ek)) {
+          memoryFallback.set(`d1_entity_${ek}`, { notInD1: true, ts: missTs, ramTs: missTs });
         }
       }
     } catch (_e) {}
@@ -852,16 +878,30 @@
   async function getClearLogosBatchFromD1(env, items = [], fallbackTypeCode = "m") {
     const logoMap = new Map();
     if (!Array.isArray(items) || items.length === 0) return logoMap;
+    const nowPre = Date.now();
     const keysToQuery = [];
     for (const it of items) {
       if (!it || !it.id) continue;
       const isTv = it.typeCode === "s" || it.media_type === "tv" || (it.media_type !== "movie" && it.typeCode !== "m" && fallbackTypeCode === "s");
       const tid = Number(it.id);
       if (!tid || tid >= 8000000) continue;
-      const key = `logo_${isTv ? "s" : "m"}_${tid}`;
+      const shortKey = `${isTv ? "s" : "m"}_${tid}`;
+      const key = `logo_${shortKey}`;
       if (memoryFallback.has(key)) {
-        logoMap.set(`${isTv ? "s" : "m"}_${tid}`, String(memoryFallback.get(key) || ""));
+        logoMap.set(shortKey, String(memoryFallback.get(key) || ""));
       } else {
+        const entMem = memoryFallback.get(`d1_entity_${key}`);
+        if (entMem) {
+          if (entMem.data && typeof entMem.data.logo_path === "string" && (nowPre - Number(entMem.ts || 0)) < D1_MOVIE_TTL_MS) {
+            const lp = String(entMem.data.logo_path || "");
+            memoryFallback.set(key, lp);
+            logoMap.set(shortKey, lp);
+            continue;
+          }
+          if (entMem.notInD1 && (nowPre - Number(entMem.ts || 0)) < 180000) {
+            continue;
+          }
+        }
         keysToQuery.push(key);
       }
     }
@@ -1524,7 +1564,7 @@
     if (db) {
       try {
         trackStat("d1Writes");
-        await db
+        const row = await db
           .prepare(`INSERT INTO users (
             telegram_id, tg_username, first_name, is_vip, is_admin, created_at, last_seen_at
           ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?5)
@@ -1533,13 +1573,9 @@
             first_name = COALESCE(NULLIF(excluded.first_name, ''), users.first_name),
             is_vip = CASE WHEN excluded.is_admin = 1 THEN 1 ELSE users.is_vip END,
             is_admin = CASE WHEN excluded.is_admin = 1 THEN 1 ELSE users.is_admin END,
-            last_seen_at = excluded.last_seen_at`)
+            last_seen_at = excluded.last_seen_at
+          RETURNING *`)
           .bind(telegramId, tgUsername, firstName, adminFlag, now)
-          .run();
-
-        const row = await db
-          .prepare("SELECT * FROM users WHERE telegram_id = ?1")
-          .bind(telegramId)
           .first();
         if (row) {
           row._cachedAt = now;
@@ -4036,41 +4072,59 @@
         seasonCounts[sn] = epSet.size;
       }
     }
-    const db = await ensureD1Schema(env);
-    let dbQueriedOk = false;
-    if (db) {
-      try {
-        const [sRes, epRes] = await Promise.all([
-          (includeFileCounts && !hasWarmAllEpRows)
-            ? db.prepare("SELECT season_number, COUNT(DISTINCT episode_number) AS ep_cnt FROM episode_files WHERE series_id = ?1 GROUP BY season_number ORDER BY season_number ASC")
+    const needSeasonCountQuery = Boolean(includeFileCounts && !hasWarmAllEpRows);
+    const needEpTitlesQuery = seasonNumber !== null;
+    let dbQueriedOk = !needSeasonCountQuery && !needEpTitlesQuery;
+    if (needSeasonCountQuery || needEpTitlesQuery) {
+      const db = await ensureD1Schema(env);
+      const rawDb = getRawD1Binding(env);
+      if (db && rawDb) {
+        try {
+          const stmts = [];
+          const kinds = [];
+          if (needSeasonCountQuery) {
+            stmts.push(
+              rawDb.prepare("SELECT season_number, COUNT(DISTINCT episode_number) AS ep_cnt FROM episode_files WHERE series_id = ?1 GROUP BY season_number ORDER BY season_number ASC")
                 .bind(sid)
-                .all()
-                .catch(() => ({ results: [] }))
-            : Promise.resolve({ results: [] }),
-          seasonNumber !== null
-            ? db.prepare("SELECT episode_number, title, overview, vote_average, versions_json FROM series_episodes WHERE series_id = ?1 AND season_number = ?2")
-                .bind(sid, Number(seasonNumber))
-                .all()
-                .catch(() => ({ results: [] }))
-            : Promise.resolve({ results: [] })
-        ]);
-        dbQueriedOk = true;
-        for (const r of (sRes?.results || [])) {
-          const sn = r.season_number != null ? Number(r.season_number) : 1;
-          if (sn >= 0) seasonCounts[sn] = Number(r.ep_cnt || 0);
-        }
-        for (const r of (epRes?.results || [])) {
-          const en = Number(r.episode_number || 1);
-          if (en > 0) {
-            episodeTitleMap.set(en, {
-              title: r.title || `Folge ${en}`,
-              overview: r.overview || "",
-              vote_average: Number(r.vote_average || 0),
-              versions_json: r.versions_json || "[]"
-            });
+            );
+            kinds.push("counts");
           }
-        }
-      } catch (e) {}
+          if (needEpTitlesQuery) {
+            stmts.push(
+              rawDb.prepare("SELECT episode_number, title, overview, vote_average, versions_json FROM series_episodes WHERE series_id = ?1 AND season_number = ?2")
+                .bind(sid, Number(seasonNumber))
+            );
+            kinds.push("titles");
+          }
+          trackStat("d1Reads");
+          countD1Subrequest();
+          const batchResults = stmts.length > 1
+            ? await rawDb.batch(stmts)
+            : [await stmts[0].all()];
+          dbQueriedOk = true;
+          for (let bi = 0; bi < kinds.length; bi++) {
+            const rows = batchResults?.[bi]?.results || [];
+            if (kinds[bi] === "counts") {
+              for (const r of rows) {
+                const sn = r.season_number != null ? Number(r.season_number) : 1;
+                if (sn >= 0) seasonCounts[sn] = Number(r.ep_cnt || 0);
+              }
+            } else if (kinds[bi] === "titles") {
+              for (const r of rows) {
+                const en = Number(r.episode_number || 1);
+                if (en > 0) {
+                  episodeTitleMap.set(en, {
+                    title: r.title || `Folge ${en}`,
+                    overview: r.overview || "",
+                    vote_average: Number(r.vote_average || 0),
+                    versions_json: r.versions_json || "[]"
+                  });
+                }
+              }
+            }
+          }
+        } catch (e) {}
+      }
     }
     if (!dbQueriedOk) {
       for (const [k, v] of memoryFallback.entries()) {
@@ -5247,7 +5301,7 @@
   // Wenn `onlyVipStreams` in den Einstellungen aktiviert ist UND der Nutzer VIP-Zugriff hat,
   // werden nur Filme/Serien behalten, für die tatsächlich mindestens ein Stream in D1 hinterlegt ist,
   // und bei Bedarf direkt mit den in D1 gespeicherten VIP-Titeln aufgefüllt.
-  async function applyVipStreamsOnlyFilterIfActive(env, items, fallbackTypeCode = "m", settingsObj = null, hasVipStreamAccess = false) {
+  async function applyVipStreamsOnlyFilterIfActive(env, items, fallbackTypeCode = "m", settingsObj = null, hasVipStreamAccess = false, options = null) {
     const withVip = Array.isArray(items) && items.length > 0
       ? await attachVipQualitiesToMediaList(env, items, fallbackTypeCode, hasVipStreamAccess)
       : [];
@@ -5255,7 +5309,8 @@
       return withVip;
     }
     const filtered = withVip.filter(it => Boolean(it && it.vipQuality));
-    if (filtered.length >= 16) return filtered;
+    const allowD1FallbackPad = options?.allowPad !== false;
+    if (!allowD1FallbackPad || filtered.length >= 16) return filtered;
     try {
       const d1Extra = await getD1VipCatalogCardsForDiscover(env, fallbackTypeCode, 24);
       const existingIds = new Set(filtered.map(it => Number(it.id)));
@@ -6734,11 +6789,15 @@
     };
 
     const memKey = `d1_playlists_${cleanChatId}`;
+    const tsKey = `d1_playlists_ts_${cleanChatId}`;
     const memList = Array.isArray(memoryFallback.get(memKey)) ? [...memoryFallback.get(memKey)] : [];
     const existingIdx = memList.findIndex(f => String(f.id) === normFolder.id);
     if (existingIdx >= 0) memList[existingIdx] = normFolder;
     else memList.push(normFolder);
     memoryFallback.set(memKey, memList);
+    if (Number(memoryFallback.get(tsKey) || 0) > 0) {
+      memoryFallback.set(tsKey, now);
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return normFolder;
@@ -6770,11 +6829,17 @@
     return normFolder;
   }
 
-  async function getPlaylistFoldersFromD1(env, chatId) {
+  async function getPlaylistFoldersFromD1(env, chatId, options = {}) {
     if (!chatId) return [];
     const cleanChatId = String(chatId).trim();
     const memKey = `d1_playlists_${cleanChatId}`;
+    const tsKey = `d1_playlists_ts_${cleanChatId}`;
+    const now = Date.now();
+    const lastTs = Number(memoryFallback.get(tsKey) || 0);
     const memList = Array.isArray(memoryFallback.get(memKey)) ? memoryFallback.get(memKey) : [];
+    if (!options?.forceRefresh && lastTs > 0 && (now - lastTs) < 60000 && memoryFallback.has(memKey)) {
+      return memList;
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return memList;
@@ -6785,7 +6850,11 @@
         .bind(cleanChatId)
         .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
-      if (rows.length === 0) return memList;
+      if (rows.length === 0) {
+        memoryFallback.set(memKey, memList);
+        memoryFallback.set(tsKey, now);
+        return memList;
+      }
       trackStat("d1Hits");
       const byId = new Map();
       for (const f of memList) {
@@ -6810,6 +6879,7 @@
       }
       const merged = Array.from(byId.values());
       memoryFallback.set(memKey, merged);
+      memoryFallback.set(tsKey, now);
       return merged;
     } catch (e) {
       return memList;
@@ -6820,13 +6890,22 @@
     if (!chatId || !folderId) return;
     const cleanChatId = String(chatId).trim();
     const cleanFolderId = String(folderId).trim();
+    const now = Date.now();
     const memKey = `d1_playlists_${cleanChatId}`;
+    const tsKey = `d1_playlists_ts_${cleanChatId}`;
     const memList = Array.isArray(memoryFallback.get(memKey)) ? memoryFallback.get(memKey) : [];
     memoryFallback.set(memKey, memList.filter(f => String(f.id) !== cleanFolderId));
+    if (Number(memoryFallback.get(tsKey) || 0) > 0) {
+      memoryFallback.set(tsKey, now);
+    }
 
     const itemsMemKey = `d1_playlist_items_${cleanChatId}`;
+    const itemsTsKey = `d1_playlist_items_ts_${cleanChatId}`;
     const memItems = Array.isArray(memoryFallback.get(itemsMemKey)) ? memoryFallback.get(itemsMemKey) : [];
     memoryFallback.set(itemsMemKey, memItems.filter(it => String(it.folderId) !== cleanFolderId));
+    if (Number(memoryFallback.get(itemsTsKey) || 0) > 0) {
+      memoryFallback.set(itemsTsKey, now);
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return;
@@ -6879,6 +6958,7 @@
 
     // Memory-Mirror aktualisieren
     const itemsMemKey = `d1_playlist_items_${cleanChatId}`;
+    const itemsTsKey = `d1_playlist_items_ts_${cleanChatId}`;
     const existingMem = Array.isArray(memoryFallback.get(itemsMemKey)) ? memoryFallback.get(itemsMemKey) : [];
     const byUid = new Map();
     for (const oldIt of existingMem) {
@@ -6888,6 +6968,9 @@
       byUid.set(newIt.uid, newIt);
     }
     memoryFallback.set(itemsMemKey, Array.from(byUid.values()));
+    if (Number(memoryFallback.get(itemsTsKey) || 0) > 0) {
+      memoryFallback.set(itemsTsKey, now);
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return normalizedItems.length;
@@ -6943,11 +7026,19 @@
     return normalizedItems.length;
   }
 
-  async function getPlaylistItemsFromD1(env, chatId, folderId = null, limit = 5000) {
+  async function getPlaylistItemsFromD1(env, chatId, folderId = null, limit = 5000, options = {}) {
     if (!chatId) return [];
     const cleanChatId = String(chatId).trim();
     const itemsMemKey = `d1_playlist_items_${cleanChatId}`;
+    const itemsTsKey = `d1_playlist_items_ts_${cleanChatId}`;
+    const now = Date.now();
+    const lastTs = Number(memoryFallback.get(itemsTsKey) || 0);
     const memItems = Array.isArray(memoryFallback.get(itemsMemKey)) ? memoryFallback.get(itemsMemKey) : [];
+    if (!options?.forceRefresh && lastTs > 0 && (now - lastTs) < 60000 && memoryFallback.has(itemsMemKey)) {
+      return folderId
+        ? memItems.filter(it => String(it.folderId) === String(folderId)).slice(0, limit)
+        : memItems.slice(0, limit);
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) {
@@ -6963,6 +7054,10 @@
       const res = await query.all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       if (rows.length === 0) {
+        if (!folderId) {
+          memoryFallback.set(itemsMemKey, memItems);
+          memoryFallback.set(itemsTsKey, now);
+        }
         return folderId
           ? memItems.filter(it => String(it.folderId) === String(folderId)).slice(0, limit)
           : memItems.slice(0, limit);
@@ -7000,6 +7095,7 @@
       const merged = Array.from(byUid.values());
       if (!folderId) {
         memoryFallback.set(itemsMemKey, merged);
+        memoryFallback.set(itemsTsKey, now);
       }
       return merged;
     } catch (e) {
@@ -7014,6 +7110,7 @@
     const cleanChatId = String(chatId).trim();
     const targetStr = String(uidOrTmdbId).trim();
     const itemsMemKey = `d1_playlist_items_${cleanChatId}`;
+    const itemsTsKey = `d1_playlist_items_ts_${cleanChatId}`;
     const memItems = Array.isArray(memoryFallback.get(itemsMemKey)) ? memoryFallback.get(itemsMemKey) : [];
     memoryFallback.set(
       itemsMemKey,
@@ -7022,6 +7119,9 @@
         return String(it.uid) !== targetStr && String(it.tmdbId) !== targetStr;
       })
     );
+    if (Number(memoryFallback.get(itemsTsKey) || 0) > 0) {
+      memoryFallback.set(itemsTsKey, Date.now());
+    }
 
     const db = await ensureD1Schema(env);
     if (!db) return;
@@ -7230,6 +7330,11 @@
         memoryFallback.delete(`d1_movie_best_quality_${oldId}`);
         memoryFallback.delete(`d1_movie_downloads_${oldId}`);
         memoryFallback.delete(`movie_${oldId}`);
+      }
+      for (const k of Array.from(memoryFallback.keys())) {
+        if (k.startsWith("d1_playlist_items_ts_")) {
+          memoryFallback.delete(k);
+        }
       }
       memoryFallback.delete("d1_local_catalog_title_map_ts");
       memoryFallback.delete("d1_series_gaps_cache");
@@ -7708,10 +7813,19 @@
              WHERE updated_at < ?1
              LIMIT 250
            )`
+        ).bind(searchCacheCutoff),
+        // 6. Veraltete Collection-Suchergebnisse (> 14 Tage) aus entity_cache bereinigen
+        db.prepare(
+          `DELETE FROM entity_cache
+           WHERE cache_key IN (
+             SELECT cache_key FROM entity_cache
+             WHERE entity_type = 'colsearch' AND updated_at < ?1
+             LIMIT 250
+           )`
         ).bind(searchCacheCutoff)
       ];
 
-      let changesList = [0, 0, 0, 0, 0];
+      let changesList = [0, 0, 0, 0, 0, 0];
       if (rawDb && typeof rawDb.batch === "function") {
         const resArr = await rawDb.batch(unwrapRawD1Statements(stmts));
         changesList = (resArr || []).map(r => Number(r?.meta?.changes || 0));
@@ -7722,6 +7836,28 @@
         }
       }
 
+      // 7 & 8. Abgelaufene TV-Sync-Räume & TV-Login-Codes aufräumen (Tabellen werden lazy angelegt -> einzeln fehlertolerant geschützt)
+      const [tvSyncRes, tvPairRes] = await Promise.all([
+        db.prepare(
+          `DELETE FROM tma_tv_sync_rooms
+           WHERE room_key IN (
+             SELECT room_key FROM tma_tv_sync_rooms
+             WHERE expires_at <= ?1
+             LIMIT 250
+           )`
+        ).bind(now).run().catch(() => null),
+        db.prepare(
+          `DELETE FROM tma_tv_login_pairs
+           WHERE code IN (
+             SELECT code FROM tma_tv_login_pairs
+             WHERE expires_at <= ?1
+             LIMIT 250
+           )`
+        ).bind(now).run().catch(() => null)
+      ]);
+      const tvSyncDeleted = Number(tvSyncRes?.meta?.changes || 0);
+      const tvPairDeleted = Number(tvPairRes?.meta?.changes || 0);
+
       const summary = {
         lastRunAt: now,
         inboxRetentionDays,
@@ -7730,9 +7866,18 @@
         archiveCompacted: Number(changesList[1] || 0),
         webauthDeleted: Number(changesList[2] || 0),
         chatStateDeleted: Number(changesList[3] || 0),
-        searchCacheDeleted: Number(changesList[4] || 0)
+        searchCacheDeleted: Number(changesList[4] || 0),
+        colSearchDeleted: Number(changesList[5] || 0),
+        tvSyncDeleted,
+        tvPairDeleted
       };
-      summary.cacheDeleted = summary.webauthDeleted + summary.chatStateDeleted + summary.searchCacheDeleted;
+      summary.cacheDeleted =
+        summary.webauthDeleted +
+        summary.chatStateDeleted +
+        summary.searchCacheDeleted +
+        summary.colSearchDeleted +
+        summary.tvSyncDeleted +
+        summary.tvPairDeleted;
       summary.totalAffected = summary.inboxDeleted + summary.archiveCompacted + summary.cacheDeleted;
 
       memoryFallback.set(D1_HYGIENE_META_KEY, summary);
