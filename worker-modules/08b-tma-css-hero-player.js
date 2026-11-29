@@ -18,7 +18,6 @@
           opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
           margin-top 0.42s cubic-bezier(0.22, 1, 0.36, 1),
           margin-bottom 0.42s cubic-bezier(0.22, 1, 0.36, 1);
-        will-change: grid-template-rows, opacity, margin-top;
       }
       .hero-curtain-shell.is-collapsed {
         grid-template-rows: 0fr;
@@ -47,10 +46,10 @@
         --catalog-rubber-y: 0px;
         transform: translate3d(0, var(--catalog-rubber-y, 0px), 0);
         transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-        will-change: opacity, transform;
       }
       #heroBannerSlot + .section.is-rubber-dragging {
         transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.05s linear;
+        will-change: transform;
       }
       #heroBannerSlot + .section.is-bounce-locked {
         --catalog-rubber-y: 0px !important;
