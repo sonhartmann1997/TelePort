@@ -42,9 +42,23 @@
       }
 
       let catalogViewReqSeq = 0;
+      let catalogViewAbortCtrl = null;
+
+      function abortStaleCatalogViewRequestClient(createNext = false) {
+        if (catalogViewAbortCtrl) {
+          try { catalogViewAbortCtrl.abort(); } catch (_e) {}
+          catalogViewAbortCtrl = null;
+        }
+        if (createNext && typeof AbortController === "function") {
+          catalogViewAbortCtrl = new AbortController();
+          return catalogViewAbortCtrl.signal;
+        }
+        return null;
+      }
 
       async function openPersonView(personId, personName, sortOverride = null) {
         const myReqSeq = ++catalogViewReqSeq;
+        abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
         closeAutocomplete();
         const effSort = sortOverride || state.sort || "pop_desc";
@@ -1236,7 +1250,26 @@
                   const baseWait = err && err.isRateLimitOrHtml
                     ? Math.max(backoffDelays[attempt], Math.min(8000, Number(err.retryAfterMs || 0)))
                     : 600 * (attempt + 1);
-                  await new Promise(r => setTimeout(r, baseWait + jitterMs));
+                  await new Promise((resolve, reject) => {
+                    if (opts.signal && opts.signal.aborted) {
+                      reject(new DOMException("Aborted", "AbortError"));
+                      return;
+                    }
+                    let onSleepAbort = null;
+                    const sleepTimer = setTimeout(() => {
+                      if (opts.signal && onSleepAbort) {
+                        try { opts.signal.removeEventListener("abort", onSleepAbort); } catch (_e) {}
+                      }
+                      resolve();
+                    }, baseWait + jitterMs);
+                    if (opts.signal) {
+                      onSleepAbort = () => {
+                        clearTimeout(sleepTimer);
+                        reject(new DOMException("Aborted", "AbortError"));
+                      };
+                      opts.signal.addEventListener("abort", onSleepAbort, { once: true });
+                    }
+                  });
                 }
               }
             }
@@ -1494,31 +1527,36 @@
         if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
       }
 
+      let triggerRandomInFlight = false;
       async function triggerRandom() {
+        if (triggerRandomInFlight) return;
+        triggerRandomInFlight = true;
         const isMovie = state.type !== "s";
         triggerTmaHapticClient("medium");
-        if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
-        const recentSetLocal = new Set(state.recentRandomKeys);
-        if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
-          const localCandidates = state.items.filter(it => {
-            if (!it || !it.id) return false;
-            const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
-            return tc === state.type && !recentSetLocal.has(tc + "_" + it.id);
-          });
-          if (localCandidates.length > 0) {
-            const localPick = localCandidates[Math.floor(Math.random() * localCandidates.length)];
-            const localKey = state.type + "_" + localPick.id;
-            state.recentRandomKeys.push(localKey);
-            if (state.recentRandomKeys.length > 16) state.recentRandomKeys.shift();
-            window._openingViaRandomDice = true;
-            await openDetails(state.type, localPick.id, false, localPick.title || localPick.name || "", localPick.poster_path || "");
-            return;
-          }
-        }
-        setBusyState(true, "🎲 Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit deinen aktiven Filtern...");
+        let showBusy = false;
         try {
+          if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
+          const recentSetLocal = new Set(state.recentRandomKeys);
+          if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
+            const localCandidates = state.items.filter(it => {
+              if (!it || !it.id) return false;
+              const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
+              return tc === state.type && !recentSetLocal.has(tc + "_" + it.id);
+            });
+            if (localCandidates.length > 0) {
+              const localPick = localCandidates[Math.floor(Math.random() * localCandidates.length)];
+              const localKey = state.type + "_" + localPick.id;
+              state.recentRandomKeys.push(localKey);
+              if (state.recentRandomKeys.length > 16) state.recentRandomKeys.shift();
+              window._openingViaRandomDice = true;
+              await openDetails(state.type, localPick.id, false, localPick.title || localPick.name || "", localPick.poster_path || "");
+              return;
+            }
+          }
+          showBusy = true;
+          setBusyState(true, "🎲 Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit deinen aktiven Filtern...");
           const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&bypass=1&skipSaved=1&skipSettings=1&skipMeta=1");
-          if (r.items && r.items.length > 0) {
+          if (r && r.items && r.items.length > 0) {
             const recentSet = new Set(state.recentRandomKeys);
             const pick = r.items.find(it => it && it.id && !recentSet.has(state.type + "_" + it.id)) || r.items[0];
             const pickKey = state.type + "_" + pick.id;
@@ -1532,7 +1570,8 @@
             showHudToast("⚠️ Kein Zufallstreffer mit den aktuellen Filtern gefunden.");
           }
         } catch (e) {} finally {
-          setBusyState(false);
+          triggerRandomInFlight = false;
+          if (showBusy) setBusyState(false);
         }
       }
 
@@ -1553,6 +1592,7 @@
 
       async function loadDiscover(type, genreId, mode, sort, bypass = false, jumpToCards = false, targetPage = 1) {
         const myReqSeq = ++catalogViewReqSeq;
+        const catalogSignal = abortStaleCatalogViewRequestClient(true);
         state.type = type; state.genreId = genreId; state.mode = mode; state.sort = sort;
         state.bypassFilters = Boolean(bypass);
         const pageNum = Math.max(1, Number(targetPage) || 1);
@@ -1593,7 +1633,7 @@
           setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + (pageNum > 1 ? (" (Seite " + pageNum + ")") : "") + "...");
         }
         try {
-          const res = await apiFetchJson(discoverUrl);
+          const res = await apiFetchJson(discoverUrl, catalogSignal ? { signal: catalogSignal } : {});
           if (myReqSeq !== catalogViewReqSeq) return;
           state.items = (res.items || []).map(it => ({ ...it, _pageNum: pageNum }));
           state.totalPages = Math.max(1, Number(res.totalPages) || 1);
@@ -1665,6 +1705,7 @@
         const q = (overrideQuery !== null ? overrideQuery : (inp ? inp.value : "")).trim();
         if (!q) return;
         const myReqSeq = ++catalogViewReqSeq;
+        const catalogSignal = abortStaleCatalogViewRequestClient(true);
         if (typeof hideTmaMobileKeyboardClient === "function") {
           hideTmaMobileKeyboardClient();
         } else if (inp && document.activeElement === inp) {
@@ -1724,7 +1765,7 @@
           setBusyState(true, '🔍 Suche nach "' + q + '"' + (pageNum > 1 ? (' (Seite ' + pageNum + ')') : '') + '...');
         }
         try {
-          const res = await apiFetchJson(searchUrl);
+          const res = await apiFetchJson(searchUrl, catalogSignal ? { signal: catalogSignal } : {});
           if (myReqSeq !== catalogViewReqSeq) return;
           state.searchMatchedCollections = res.collections || [];
           state.searchMatchedUniverses = res.universes || [];
@@ -2640,6 +2681,7 @@
 
       async function loadFranchisesHub(tab) {
         const myReqSeq = ++catalogViewReqSeq;
+        abortStaleCatalogViewRequestClient(false);
         if (tab) state.franchiseTab = tab;
         state.currentView = "franchises";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
@@ -2806,6 +2848,7 @@
 
       async function openCollectionView(colId, sortOverride = null) {
         const myReqSeq = ++catalogViewReqSeq;
+        abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
@@ -2851,6 +2894,7 @@
 
       async function openUniverseView(uniId, sortOverride = null) {
         const myReqSeq = ++catalogViewReqSeq;
+        abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
@@ -2895,8 +2939,11 @@
         }
       }
 
+      let saveCollectionInFlight = false;
       async function saveWholeCollectionOrUniverseTma(kind, refId) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
+        if (saveCollectionInFlight) return;
+        saveCollectionInFlight = true;
         setBusyState(true, "💾 Speichere " + (kind === "col" ? "Filmreihe" : "Filmuniversum") + " als eigenen Ordner in deiner Merkliste...");
         try {
           const r = await apiFetchJson(API_BASE + "/wishlist", {
@@ -2914,7 +2961,10 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Speichern fehlgeschlagen."));
           }
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Speichern fehlgeschlagen."));
         } finally {
+          saveCollectionInFlight = false;
           setBusyState(false);
         }
       }

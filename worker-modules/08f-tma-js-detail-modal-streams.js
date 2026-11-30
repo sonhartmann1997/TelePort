@@ -1193,6 +1193,8 @@
           }
           showHudToast("✅ Neues Cover gespeichert!");
           await openDetails(typeCode, mediaId, false);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Cover konnte nicht gespeichert werden."));
         } finally {
           modalPosterSaveInFlight = false;
           setBusyState(false);
@@ -1476,6 +1478,8 @@
           } else {
             loadDiscover(state.type, state.genreId, state.mode, state.sort, false, false, state.page || 1);
           }
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Neuzuordnung fehlgeschlagen."));
         } finally {
           modalRemapExecuteInFlight = false;
           setBusyState(false);
@@ -1824,7 +1828,10 @@
         syncDynamicDeliveryButtonLabelsClient();
       }
 
+      let settingsDeliveryActionInFlight = false;
+
       async function verifyAndConnectCustomBotInSettingsClient() {
+        if (settingsDeliveryActionInFlight) return;
         const tokenInp = document.getElementById("settingsCustomBotTokenInp");
         const groupInp = document.getElementById("settingsTargetGroupIdInp");
         const topicInp = document.getElementById("settingsTargetTopicIdInp");
@@ -1842,6 +1849,7 @@
           showHudToast("✅ Versand-Einstellungen gespeichert");
           return;
         }
+        settingsDeliveryActionInFlight = true;
         if (statusEl) statusEl.textContent = "⏳ Prüfe eigenes Bot-Token & aktiviere Webhook...";
         try {
           const r = await apiFetchJson(API_BASE + "/custom-bot/verify", {
@@ -1864,14 +1872,22 @@
             showHudToast("🤖 Eigener Bot @" + (r.botUsername || "Bot") + " verbunden!");
             if (typeof loadTmaActivityLogPreviewClient === "function") loadTmaActivityLogPreviewClient();
           } else {
-            if (statusEl) statusEl.textContent = "⚠️ " + (r?.error || "Bot-Token konnte nicht verifiziert werden.");
+            const errMsg = r?.error || "Bot-Token konnte nicht verifiziert werden.";
+            if (statusEl) statusEl.textContent = "⚠️ " + errMsg;
+            showHudToast("⚠️ " + errMsg);
           }
         } catch (e) {
-          if (statusEl) statusEl.textContent = "⚠️ Fehler bei der Bot-Verifizierung.";
+          const errMsg = e?.message || "Fehler bei der Bot-Verifizierung.";
+          if (statusEl) statusEl.textContent = "⚠️ " + errMsg;
+          showHudToast("⚠️ " + errMsg);
+        } finally {
+          settingsDeliveryActionInFlight = false;
         }
       }
 
       async function setTmaRetentionPolicyClient(days) {
+        if (settingsDeliveryActionInFlight) return;
+        settingsDeliveryActionInFlight = true;
         const cleanDays = (Number(days) === 7 || Number(days) === 90) ? Number(days) : 30;
         saveDeliveryPreferencesClient({ retentionDays: cleanDays }, true);
         try {
@@ -1880,25 +1896,41 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ chatId, action: "set_retention", retentionDays: cleanDays })
           });
-          const prunedInfo = (r && typeof r.prunedCount === "number" && r.prunedCount > 0)
-            ? (" (" + r.prunedCount + " abgelaufene Logs bereinigt)")
-            : "";
-          showHudToast("🧹 KV Retention Policy: " + cleanDays + " Tage aktiv" + prunedInfo);
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r.ok === false)) {
+            showHudToast("⚠️ " + (r.error || "Retention Policy konnte nicht synchronisiert werden."));
+          } else {
+            const prunedInfo = (r && typeof r.prunedCount === "number" && r.prunedCount > 0)
+              ? (" (" + r.prunedCount + " abgelaufene Logs bereinigt)")
+              : "";
+            showHudToast("🧹 KV Retention Policy: " + cleanDays + " Tage aktiv" + prunedInfo);
+          }
         } catch (e) {
-          showHudToast("🧹 Retention Policy: " + cleanDays + " Tage gespeichert");
+          showHudToast("🧹 Retention Policy: " + cleanDays + " Tage lokal gespeichert");
+        } finally {
+          settingsDeliveryActionInFlight = false;
         }
         loadSettingsView();
       }
 
       async function clearTmaActivityLogClient() {
+        if (settingsDeliveryActionInFlight) return;
+        settingsDeliveryActionInFlight = true;
         try {
-          await apiFetchJson(API_BASE + "/activity-log", {
+          const r = await apiFetchJson(API_BASE + "/activity-log", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ chatId, action: "clear_log" })
           });
-          showHudToast("🗑️ Telegram Delivery-Logs in KV geleert");
-        } catch (e) {}
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r.ok === false)) {
+            showHudToast("⚠️ " + (r.error || "Delivery-Logs konnten nicht geleert werden."));
+          } else {
+            showHudToast("🗑️ Telegram Delivery-Logs in KV geleert");
+          }
+        } catch (e) {
+          showHudToast("⚠️ " + (e?.message || "Delivery-Logs konnten nicht geleert werden."));
+        } finally {
+          settingsDeliveryActionInFlight = false;
+        }
         loadTmaActivityLogPreviewClient();
       }
 
@@ -1945,6 +1977,8 @@
       let clientAntiSpamErrCount = 0;
       let clientAntiSpamPendingResume = false;
       let clientAntiSpamVisBound = false;
+      let clientAntiSpamPollInFlight = false;
+      let clientAntiSpamPollQueued = false;
 
       function ensureAntiSpamVisibilityResumeClient() {
         if (clientAntiSpamVisBound || typeof document === "undefined") return;
@@ -1965,22 +1999,31 @@
         ensureAntiSpamVisibilityResumeClient();
         if (clientAntiSpamPollTimer) clearTimeout(clientAntiSpamPollTimer);
         clientAntiSpamPollTimer = setTimeout(() => {
+          clientAntiSpamPollTimer = null;
           pollAntiSpamQueueClient(true);
         }, Math.max(400, Number(intervalMs) || 1600));
       }
 
       async function pollAntiSpamQueueClient(autoDrain = true) {
+        if (clientAntiSpamPollTimer) {
+          clearTimeout(clientAntiSpamPollTimer);
+          clientAntiSpamPollTimer = null;
+        }
+        if (clientAntiSpamPollInFlight) {
+          clientAntiSpamPollQueued = true;
+          return;
+        }
+        clientAntiSpamPollInFlight = true;
+        clientAntiSpamPollQueued = false;
+        let authStopped = false;
         try {
           if (typeof backupImportJob !== "undefined" && backupImportJob && backupImportJob.running) {
             return;
           }
           if (!state.isAuthenticated || (!state.authUser?.isVip && !state.authUser?.isAdmin)) {
+            authStopped = true;
             clientAntiSpamErrCount = 0;
             clientAntiSpamPendingResume = false;
-            if (clientAntiSpamPollTimer) {
-              clearTimeout(clientAntiSpamPollTimer);
-              clientAntiSpamPollTimer = null;
-            }
             return;
           }
           const prefs = getDeliveryPreferencesClient();
@@ -1989,12 +2032,9 @@
             API_BASE + "/anti-spam-queue?chatId=" + encodeURIComponent(targetChat || "") + "&drain=" + (autoDrain ? "1" : "0")
           );
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            authStopped = true;
             clientAntiSpamErrCount = 0;
             clientAntiSpamPendingResume = false;
-            if (clientAntiSpamPollTimer) {
-              clearTimeout(clientAntiSpamPollTimer);
-              clientAntiSpamPollTimer = null;
-            }
             return;
           }
           if (!r || !r.ok || !r.snapshot) {
@@ -2049,6 +2089,14 @@
             clientAntiSpamErrCount++;
             const backoffMs = Math.min(16000, 2000 * Math.pow(2, clientAntiSpamErrCount - 1));
             scheduleAntiSpamPollClient(backoffMs);
+          }
+        } finally {
+          clientAntiSpamPollInFlight = false;
+          if (clientAntiSpamPollQueued && !authStopped) {
+            clientAntiSpamPollQueued = false;
+            scheduleAntiSpamPollClient(500);
+          } else {
+            clientAntiSpamPollQueued = false;
           }
         }
       }
@@ -2224,7 +2272,11 @@
           '</div>';
       }
 
+      let antiSpamManualActionInFlight = false;
+
       async function triggerAntiSpamQueueDrainClient(forceImmediate = false) {
+        if (antiSpamManualActionInFlight) return;
+        antiSpamManualActionInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/anti-spam-queue", {
             method: "POST",
@@ -2239,11 +2291,19 @@
             if (typeof loadTmaActivityLogPreviewClient === "function" && state.currentView === "settings") {
               loadTmaActivityLogPreviewClient();
             }
+          } else if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r.ok === false)) {
+            showHudToast("⚠️ " + (r.error || "Warteschleife konnte nicht verarbeitet werden."));
           }
-        } catch (e) {}
+        } catch (e) {
+          showHudToast("⚠️ " + (e?.message || "Warteschleife konnte nicht verarbeitet werden."));
+        } finally {
+          antiSpamManualActionInFlight = false;
+        }
       }
 
       async function simulateAntiSpamBurstClient(count = 5) {
+        if (antiSpamManualActionInFlight) return;
+        antiSpamManualActionInFlight = true;
         try {
           const prefs = getDeliveryPreferencesClient();
           const targetChat = (prefs.targetMode === "group" && prefs.targetGroupChatId)
@@ -2265,11 +2325,19 @@
             renderAntiSpamCockpitDomClient(r.snapshot);
             showHudToast("⚡ Burst-Test: 1 sofort gesendet, " + (r.queuedCount || 0) + " in Anti-Spam Warteschleife eingereiht!");
             scheduleAntiSpamPollClient(950);
+          } else if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r.ok === false)) {
+            showHudToast("⚠️ " + (r.error || "Burst-Test konnte nicht gestartet werden."));
           }
-        } catch (e) {}
+        } catch (e) {
+          showHudToast("⚠️ " + (e?.message || "Burst-Test konnte nicht gestartet werden."));
+        } finally {
+          antiSpamManualActionInFlight = false;
+        }
       }
 
       async function clearAntiSpamQueueClient() {
+        if (antiSpamManualActionInFlight) return;
+        antiSpamManualActionInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/anti-spam-queue", {
             method: "POST",
@@ -2281,8 +2349,14 @@
             renderAntiSpamLiveHudBannerClient(r.snapshot);
             renderAntiSpamCockpitDomClient(r.snapshot);
             showHudToast("🗑️ Anti-Spam Warteschleife geleert.");
+          } else if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r.ok === false)) {
+            showHudToast("⚠️ " + (r.error || "Warteschleife konnte nicht geleert werden."));
           }
-        } catch (e) {}
+        } catch (e) {
+          showHudToast("⚠️ " + (e?.message || "Warteschleife konnte nicht geleert werden."));
+        } finally {
+          antiSpamManualActionInFlight = false;
+        }
       }
 
       function requestTelegramStreamFromBtn(btn) {
@@ -2629,9 +2703,15 @@
         }
       }
 
+      let bulkTelegramDeliveryInFlight = false;
+
       async function sendAllArchiveDownloadsToTelegram() {
         if (!isCurrentUserVip()) {
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
+          return;
+        }
+        if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
+          showHudToast("⏳ Ein Sammel-Versand läuft bereits...");
           return;
         }
         const d = state.activeDetails || {};
@@ -2645,108 +2725,108 @@
         }
         const prefs = getDeliveryPreferencesClient();
         if (!validateDeliveryTargetBeforeSendClient(prefs)) return;
-        const isSeriesModal = Array.isArray(d.seasons) && d.seasons.length > 0;
-        const batchItems = targetList.map((dl, i) => {
-          const fid = dl.telegram_file_id || dl.file_id || "";
-          const fnLabel = dl.file_name || dl.raw_filename || "Archiv-Download";
-          const codecLabel = dl.codec || (/\\.(?:zip|z\\d{2}|zip\\.\\d{3})$/i.test(fnLabel) ? "ZIP" : /\\.7z(?:\\.\\d{3})?$/i.test(fnLabel) ? "7Z" : "RAR");
-          const partLabel = normalizeClientPartLabel(dl.part, fnLabel) || ("Teil " + (i + 1));
-          const hasSeEp = Number.isFinite(Number(dl.season_number)) && Number.isFinite(Number(dl.episode_number)) && Number(dl.episode_number) > 0;
-          const seEpCode = hasSeEp ? (' S' + String(dl.season_number).padStart(2, '0') + 'E' + String(dl.episode_number).padStart(2, '0')) : '';
-          return {
-            fileId: fid,
-            title: (d.title || "Archiv") + seEpCode + " (" + partLabel + ")",
-            quality: codecLabel,
-            fileSize: formatFileSizeClient(dl.file_size),
-            tags: "📦 Archiv-Download",
-            typeCode: isSeriesModal ? "s" : "m",
-            tmdbId: d.id || null,
-            posterUrl: d.poster || d.poster_path || "",
-            backdropUrl: d.backdrop || d.backdrop_path || ""
-          };
-        });
-        if (telegramBatchSendInFlight) {
-          showHudToast("⏳ Ein Batch-Versand läuft bereits...");
-          return;
-        }
-        let sentCount = 0;
-        let queuedCount = 0;
-        let lastSentRes = null;
-        let usedCopyMessages = false;
-        let batchAuthError = "";
-        if (batchItems.length >= 2) {
-          try {
-            const bRes = await sendStreamBatchClient(batchItems, prefs, (d.title || "Archiv") + " (" + batchItems.length + " Teile)");
-            if (bRes && bRes.alreadyInFlight) return;
-            if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-              batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-            } else if (bRes && bRes.ok) {
-              sentCount = bRes.sentCount;
-              queuedCount = bRes.queuedCount;
-              lastSentRes = bRes.lastSentRes;
-              usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
-            }
-          } catch (e) {}
-        }
-        if (batchAuthError) {
-          setBusyState(false);
-          showHudToast("⚠️ " + batchAuthError);
-          return;
-        }
-        if (sentCount + queuedCount === 0) {
-          telegramBatchSendInFlight = true;
-          try {
-            for (let i = 0; i < batchItems.length; i++) {
-              const item = batchItems[i];
-              setBusyState(true, "📦 Sende Archiv " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
-              try {
-                const r = await apiFetchJson(API_BASE + "/stream", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    chatId,
-                    ...item,
-                    targetMode: prefs.targetMode || "dm",
-                    targetGroupChatId: prefs.targetGroupChatId || "",
-                    targetTopicId: prefs.targetTopicId || "",
-                    sourceBridgeChatId: prefs.sourceBridgeChatId || "",
-                    customBotToken: prefs.customBotToken || "",
-                    customBotUsername: prefs.customBotUsername || ""
-                  })
-                });
-                if (r && r.antiSpam) {
-                  clientAntiSpamSnapshot = r.antiSpam;
-                  renderAntiSpamLiveHudBannerClient(r.antiSpam);
-                }
-                if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                  batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
-                  break;
-                }
-                if (r && r.ok) {
-                  if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
-                  if (r.queued) queuedCount++;
-                  else sentCount++;
-                }
-              } catch (e) {}
-            }
-          } finally {
-            telegramBatchSendInFlight = false;
+        bulkTelegramDeliveryInFlight = true;
+        try {
+          const isSeriesModal = Array.isArray(d.seasons) && d.seasons.length > 0;
+          const batchItems = targetList.map((dl, i) => {
+            const fid = dl.telegram_file_id || dl.file_id || "";
+            const fnLabel = dl.file_name || dl.raw_filename || "Archiv-Download";
+            const codecLabel = dl.codec || (/\\.(?:zip|z\\d{2}|zip\\.\\d{3})$/i.test(fnLabel) ? "ZIP" : /\\.7z(?:\\.\\d{3})?$/i.test(fnLabel) ? "7Z" : "RAR");
+            const partLabel = normalizeClientPartLabel(dl.part, fnLabel) || ("Teil " + (i + 1));
+            const hasSeEp = Number.isFinite(Number(dl.season_number)) && Number.isFinite(Number(dl.episode_number)) && Number(dl.episode_number) > 0;
+            const seEpCode = hasSeEp ? (' S' + String(dl.season_number).padStart(2, '0') + 'E' + String(dl.episode_number).padStart(2, '0')) : '';
+            return {
+              fileId: fid,
+              title: (d.title || "Archiv") + seEpCode + " (" + partLabel + ")",
+              quality: codecLabel,
+              fileSize: formatFileSizeClient(dl.file_size),
+              tags: "📦 Archiv-Download",
+              typeCode: isSeriesModal ? "s" : "m",
+              tmdbId: d.id || null,
+              posterUrl: d.poster || d.poster_path || "",
+              backdropUrl: d.backdrop || d.backdrop_path || ""
+            };
+          });
+          let sentCount = 0;
+          let queuedCount = 0;
+          let lastSentRes = null;
+          let usedCopyMessages = false;
+          let batchAuthError = "";
+          if (batchItems.length >= 2) {
+            try {
+              const bRes = await sendStreamBatchClient(batchItems, prefs, (d.title || "Archiv") + " (" + batchItems.length + " Teile)");
+              if (bRes && bRes.alreadyInFlight) return;
+              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
+                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.ok) {
+                sentCount = bRes.sentCount;
+                queuedCount = bRes.queuedCount;
+                lastSentRes = bRes.lastSentRes;
+                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+              }
+            } catch (e) {}
           }
-        }
-        setBusyState(false);
-        scheduleAntiSpamPollClient(950);
-        if (batchAuthError && sentCount + queuedCount === 0) {
-          showHudToast("⚠️ " + batchAuthError);
-          return;
-        }
-        if (sentCount + queuedCount > 0) {
-          const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
-          const msg = queuedCount > 0
-            ? ("⏳ " + sentCount + " sofort gesendet, " + queuedCount + " Archiv-Teil(e) in Warteschleife!" + batchBadge)
-            : ("✅ Alle " + sentCount + "/" + targetList.length + " Archiv-Teile gesendet!" + batchBadge);
-          handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
-        } else {
-          showHudToast("⚠️ Archiv-Teile konnten nicht gesendet werden.");
+          if (batchAuthError) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount === 0) {
+            telegramBatchSendInFlight = true;
+            try {
+              for (let i = 0; i < batchItems.length; i++) {
+                const item = batchItems[i];
+                setBusyState(true, "📦 Sende Archiv " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
+                try {
+                  const r = await apiFetchJson(API_BASE + "/stream", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      chatId,
+                      ...item,
+                      targetMode: prefs.targetMode || "dm",
+                      targetGroupChatId: prefs.targetGroupChatId || "",
+                      targetTopicId: prefs.targetTopicId || "",
+                      sourceBridgeChatId: prefs.sourceBridgeChatId || "",
+                      customBotToken: prefs.customBotToken || "",
+                      customBotUsername: prefs.customBotUsername || ""
+                    })
+                  });
+                  if (r && r.antiSpam) {
+                    clientAntiSpamSnapshot = r.antiSpam;
+                    renderAntiSpamLiveHudBannerClient(r.antiSpam);
+                  }
+                  if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
+                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    break;
+                  }
+                  if (r && r.ok) {
+                    if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
+                    if (r.queued) queuedCount++;
+                    else sentCount++;
+                  }
+                } catch (e) {}
+              }
+            } finally {
+              telegramBatchSendInFlight = false;
+            }
+          }
+          scheduleAntiSpamPollClient(950);
+          if (batchAuthError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount > 0) {
+            const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
+            const msg = queuedCount > 0
+              ? ("⏳ " + sentCount + " sofort gesendet, " + queuedCount + " Archiv-Teil(e) in Warteschleife!" + batchBadge)
+              : ("✅ Alle " + sentCount + "/" + targetList.length + " Archiv-Teile gesendet!" + batchBadge);
+            handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
+          } else {
+            showHudToast("⚠️ Archiv-Teile konnten nicht gesendet werden.");
+          }
+        } finally {
+          bulkTelegramDeliveryInFlight = false;
+          setBusyState(false);
         }
       }
 
@@ -2905,6 +2985,10 @@
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
+        if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
+          showHudToast("⏳ Ein Sammel-Versand läuft bereits...");
+          return;
+        }
         const d = state.activeDetails;
         if (!d || !Array.isArray(d.files)) return;
         const prefs = getDeliveryPreferencesClient();
@@ -2930,103 +3014,103 @@
         const targetList = partFiles.length >= 2 ? partFiles : d.files.filter(f => f && f.telegram_file_id);
         if (targetList.length === 0) return;
 
-        const batchItems = targetList.map((f, i) => {
-          const cleanPartStr = f._normPart || normalizeClientPartLabel(f.part, f.raw_filename || "") || ("CD " + (i + 1));
-          return {
-            fileId: f.telegram_file_id,
-            title: d.title + " (" + cleanPartStr + ")",
-            quality: f.quality || "1080p",
-            fileSize: formatFileSizeClient(f.file_size),
-            tags: cleanUserVisibleStreamTagsClient(f.tags || ""),
-            typeCode: "m",
-            tmdbId: d.id || null,
-            posterUrl: d.poster || d.poster_path || "",
-            backdropUrl: d.backdrop || d.backdrop_path || ""
-          };
-        });
+        bulkTelegramDeliveryInFlight = true;
+        try {
+          const batchItems = targetList.map((f, i) => {
+            const cleanPartStr = f._normPart || normalizeClientPartLabel(f.part, f.raw_filename || "") || ("CD " + (i + 1));
+            return {
+              fileId: f.telegram_file_id,
+              title: d.title + " (" + cleanPartStr + ")",
+              quality: f.quality || "1080p",
+              fileSize: formatFileSizeClient(f.file_size),
+              tags: cleanUserVisibleStreamTagsClient(f.tags || ""),
+              typeCode: "m",
+              tmdbId: d.id || null,
+              posterUrl: d.poster || d.poster_path || "",
+              backdropUrl: d.backdrop || d.backdrop_path || ""
+            };
+          });
 
-        if (telegramBatchSendInFlight) {
-          showHudToast("⏳ Ein Batch-Versand läuft bereits...");
-          return;
-        }
-        let sentCount = 0;
-        let queuedCount = 0;
-        let lastSentRes = null;
-        let usedCopyMessages = false;
-        let batchAuthError = "";
-        if (batchItems.length >= 2) {
-          try {
-            const bRes = await sendStreamBatchClient(batchItems, prefs, d.title + " (" + batchItems.length + " Teile)");
-            if (bRes && bRes.alreadyInFlight) return;
-            if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-              batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-            } else if (bRes && bRes.ok) {
-              sentCount = bRes.sentCount;
-              queuedCount = bRes.queuedCount;
-              lastSentRes = bRes.lastSentRes;
-              usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
-            }
-          } catch (e) {}
-        }
-        if (batchAuthError) {
-          setBusyState(false);
-          showHudToast("⚠️ " + batchAuthError);
-          return;
-        }
-        if (sentCount + queuedCount === 0) {
-          telegramBatchSendInFlight = true;
-          try {
-            for (let i = 0; i < batchItems.length; i++) {
-              const item = batchItems[i];
-              setBusyState(true, "📦 Sende Teil " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
-              try {
-                const r = await apiFetchJson(API_BASE + "/stream", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    chatId,
-                    ...item,
-                    targetMode: prefs.targetMode || "dm",
-                    targetGroupChatId: prefs.targetGroupChatId || "",
-                    targetTopicId: prefs.targetTopicId || "",
-                    sourceBridgeChatId: prefs.sourceBridgeChatId || "",
-                    customBotToken: prefs.customBotToken || "",
-                    customBotUsername: prefs.customBotUsername || ""
-                  })
-                });
-                if (r && r.antiSpam) {
-                  clientAntiSpamSnapshot = r.antiSpam;
-                  renderAntiSpamLiveHudBannerClient(r.antiSpam);
-                }
-                if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                  batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
-                  break;
-                }
-                if (r && r.ok) {
-                  if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
-                  if (r.queued) queuedCount++;
-                  else sentCount++;
-                }
-              } catch (e) {}
-            }
-          } finally {
-            telegramBatchSendInFlight = false;
+          let sentCount = 0;
+          let queuedCount = 0;
+          let lastSentRes = null;
+          let usedCopyMessages = false;
+          let batchAuthError = "";
+          if (batchItems.length >= 2) {
+            try {
+              const bRes = await sendStreamBatchClient(batchItems, prefs, d.title + " (" + batchItems.length + " Teile)");
+              if (bRes && bRes.alreadyInFlight) return;
+              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
+                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.ok) {
+                sentCount = bRes.sentCount;
+                queuedCount = bRes.queuedCount;
+                lastSentRes = bRes.lastSentRes;
+                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+              }
+            } catch (e) {}
           }
-        }
-        setBusyState(false);
-        scheduleAntiSpamPollClient(950);
-        if (batchAuthError && sentCount + queuedCount === 0) {
-          showHudToast("⚠️ " + batchAuthError);
-          return;
-        }
-        if (sentCount + queuedCount > 0) {
-          const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
-          const msg = queuedCount > 0
-            ? ("⏳ " + sentCount + " sofort gesendet, " + queuedCount + " CD(s) in Warteschleife!" + batchBadge)
-            : ("✅ Alle " + sentCount + "/" + targetList.length + " CDs gesendet!" + batchBadge);
-          handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
-        } else {
-          showHudToast("⚠️ Teile konnten nicht gesendet werden.");
+          if (batchAuthError) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount === 0) {
+            telegramBatchSendInFlight = true;
+            try {
+              for (let i = 0; i < batchItems.length; i++) {
+                const item = batchItems[i];
+                setBusyState(true, "📦 Sende Teil " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
+                try {
+                  const r = await apiFetchJson(API_BASE + "/stream", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      chatId,
+                      ...item,
+                      targetMode: prefs.targetMode || "dm",
+                      targetGroupChatId: prefs.targetGroupChatId || "",
+                      targetTopicId: prefs.targetTopicId || "",
+                      sourceBridgeChatId: prefs.sourceBridgeChatId || "",
+                      customBotToken: prefs.customBotToken || "",
+                      customBotUsername: prefs.customBotUsername || ""
+                    })
+                  });
+                  if (r && r.antiSpam) {
+                    clientAntiSpamSnapshot = r.antiSpam;
+                    renderAntiSpamLiveHudBannerClient(r.antiSpam);
+                  }
+                  if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
+                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    break;
+                  }
+                  if (r && r.ok) {
+                    if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
+                    if (r.queued) queuedCount++;
+                    else sentCount++;
+                  }
+                } catch (e) {}
+              }
+            } finally {
+              telegramBatchSendInFlight = false;
+            }
+          }
+          scheduleAntiSpamPollClient(950);
+          if (batchAuthError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount > 0) {
+            const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
+            const msg = queuedCount > 0
+              ? ("⏳ " + sentCount + " sofort gesendet, " + queuedCount + " CD(s) in Warteschleife!" + batchBadge)
+              : ("✅ Alle " + sentCount + "/" + targetList.length + " CDs gesendet!" + batchBadge);
+            handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
+          } else {
+            showHudToast("⚠️ Teile konnten nicht gesendet werden.");
+          }
+        } finally {
+          bulkTelegramDeliveryInFlight = false;
+          setBusyState(false);
         }
       }
 
@@ -3055,6 +3139,10 @@
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
+        if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
+          showHudToast("⏳ Ein Sammel-Versand läuft bereits...");
+          return;
+        }
         const prefs = getDeliveryPreferencesClient();
         if (!validateDeliveryTargetBeforeSendClient(prefs)) return;
         const episodesWithStreams = (activeSeasonCacheEpisodes || []).filter(ep => Array.isArray(ep.files) && ep.files.length > 0);
@@ -3062,129 +3150,133 @@
           showHudToast("⚠️ Keine Episoden-Streams in dieser Staffel hinterlegt.");
           return;
         }
-        const seriesTitle = state.activeDetails?.title || "Serie";
-        const sSummaryPrefix = Number(seasonNum) === 0 ? "Specials" : ("Staffel " + seasonNum);
-        const batchEntries = [];
-        for (let i = 0; i < episodesWithStreams.length; i++) {
-          const ep = episodesWithStreams[i];
-          const bestFile = ep._resolvedActiveFile || (Array.isArray(ep.versions) && ep.versions[0]) || (Array.isArray(ep.files) && ep.files[0]);
-          const targetFileId = bestFile?.telegram_file_id || bestFile?.file_id;
-          if (!bestFile || !targetFileId) continue;
-          const epCode = "S" + String(seasonNum).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
-          batchEntries.push({
-            ep,
-            payload: {
-              fileId: targetFileId,
-              title: seriesTitle + " " + epCode + " - " + (ep.name || ("Folge " + ep.episode_number)),
-              quality: bestFile.quality || "1080p",
-              fileSize: formatFileSizeClient(bestFile.file_size),
-              tags: bestFile.versionLabel || bestFile.tags || "",
-              typeCode: "s",
-              tmdbId: seriesId || state.activeDetails?.id || null,
-              posterUrl: state.activeDetails?.poster || state.activeDetails?.poster_path || "",
-              backdropUrl: ep.still || ep.still_path || state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || "",
-              season: (seasonNum !== undefined && seasonNum !== null && seasonNum !== "") ? Number(seasonNum) : null,
-              episode: ep.episode_number || null
-            }
-          });
-        }
-        if (telegramBatchSendInFlight) {
-          showHudToast("⏳ Ein Batch-Versand läuft bereits...");
-          return;
-        }
-        let sentCount = 0;
-        let queuedCount = 0;
-        let lastSentRes = null;
-        let usedCopyMessages = false;
-        let batchAuthError = "";
-        if (batchEntries.length >= 2) {
-          try {
-            const bRes = await sendStreamBatchClient(
-              batchEntries.map(x => x.payload),
-              prefs,
-              seriesTitle + " · " + sSummaryPrefix + " (" + batchEntries.length + " Folgen)"
-            );
-            if (bRes && bRes.alreadyInFlight) return;
-            if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-              batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-            } else if (bRes && bRes.ok) {
-              sentCount = bRes.sentCount;
-              queuedCount = bRes.queuedCount;
-              lastSentRes = bRes.lastSentRes;
-              usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
-              for (const idx of (bRes.deliveredIndices || [])) {
-                const deliveredEp = batchEntries[idx]?.ep;
-                if (deliveredEp) setSeriesProgress(seriesId, seasonNum, deliveredEp.episode_number, deliveredEp.name || "");
+        bulkTelegramDeliveryInFlight = true;
+        let shouldReloadSeason = false;
+        try {
+          const seriesTitle = state.activeDetails?.title || "Serie";
+          const sSummaryPrefix = Number(seasonNum) === 0 ? "Specials" : ("Staffel " + seasonNum);
+          const batchEntries = [];
+          for (let i = 0; i < episodesWithStreams.length; i++) {
+            const ep = episodesWithStreams[i];
+            const bestFile = ep._resolvedActiveFile || (Array.isArray(ep.versions) && ep.versions[0]) || (Array.isArray(ep.files) && ep.files[0]);
+            const targetFileId = bestFile?.telegram_file_id || bestFile?.file_id;
+            if (!bestFile || !targetFileId) continue;
+            const epCode = "S" + String(seasonNum).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
+            batchEntries.push({
+              ep,
+              payload: {
+                fileId: targetFileId,
+                title: seriesTitle + " " + epCode + " - " + (ep.name || ("Folge " + ep.episode_number)),
+                quality: bestFile.quality || "1080p",
+                fileSize: formatFileSizeClient(bestFile.file_size),
+                tags: bestFile.versionLabel || bestFile.tags || "",
+                typeCode: "s",
+                tmdbId: seriesId || state.activeDetails?.id || null,
+                posterUrl: state.activeDetails?.poster || state.activeDetails?.poster_path || "",
+                backdropUrl: ep.still || ep.still_path || state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || "",
+                season: (seasonNum !== undefined && seasonNum !== null && seasonNum !== "") ? Number(seasonNum) : null,
+                episode: ep.episode_number || null
               }
-            }
-          } catch (e) {}
-        }
-        if (batchAuthError) {
-          setBusyState(false);
-          showHudToast("⚠️ " + batchAuthError);
-          return;
-        }
-        if (sentCount + queuedCount === 0) {
-          telegramBatchSendInFlight = true;
-          try {
-            for (let i = 0; i < batchEntries.length; i++) {
-              const { ep, payload } = batchEntries[i];
-              const epCode = "S" + String(seasonNum).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
-              setBusyState(true, "📦 " + sSummaryPrefix + " (" + (i + 1) + "/" + batchEntries.length + "): " + epCode + "...");
-              try {
-                const r = await apiFetchJson(API_BASE + "/stream", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    chatId,
-                    ...payload,
-                    targetMode: prefs.targetMode || "dm",
-                    targetGroupChatId: prefs.targetGroupChatId || "",
-                    targetTopicId: prefs.targetTopicId || "",
-                    topicRoutingMode: prefs.topicRoutingMode || "off",
-                    seriesTitle: seriesTitle || "",
-                    sourceBridgeChatId: prefs.sourceBridgeChatId || "",
-                    customBotToken: prefs.customBotToken || "",
-                    customBotUsername: prefs.customBotUsername || ""
-                  })
-                });
-                if (r && r.antiSpam) {
-                  clientAntiSpamSnapshot = r.antiSpam;
-                  renderAntiSpamLiveHudBannerClient(r.antiSpam);
-                }
-                if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                  batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
-                  break;
-                }
-                if (r && r.ok) {
-                  if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
-                  if (r.queued) queuedCount++;
-                  else sentCount++;
-                  setSeriesProgress(seriesId, seasonNum, ep.episode_number, ep.name || "");
-                }
-              } catch (e) {}
-            }
-          } finally {
-            telegramBatchSendInFlight = false;
+            });
           }
+          let sentCount = 0;
+          let queuedCount = 0;
+          let lastSentRes = null;
+          let usedCopyMessages = false;
+          let batchAuthError = "";
+          if (batchEntries.length >= 2) {
+            try {
+              const bRes = await sendStreamBatchClient(
+                batchEntries.map(x => x.payload),
+                prefs,
+                seriesTitle + " · " + sSummaryPrefix + " (" + batchEntries.length + " Folgen)"
+              );
+              if (bRes && bRes.alreadyInFlight) return;
+              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
+                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.ok) {
+                sentCount = bRes.sentCount;
+                queuedCount = bRes.queuedCount;
+                lastSentRes = bRes.lastSentRes;
+                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+                for (const idx of (bRes.deliveredIndices || [])) {
+                  const deliveredEp = batchEntries[idx]?.ep;
+                  if (deliveredEp) setSeriesProgress(seriesId, seasonNum, deliveredEp.episode_number, deliveredEp.name || "");
+                }
+              }
+            } catch (e) {}
+          }
+          if (batchAuthError) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount === 0) {
+            telegramBatchSendInFlight = true;
+            try {
+              for (let i = 0; i < batchEntries.length; i++) {
+                const { ep, payload } = batchEntries[i];
+                const epCode = "S" + String(seasonNum).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
+                setBusyState(true, "📦 " + sSummaryPrefix + " (" + (i + 1) + "/" + batchEntries.length + "): " + epCode + "...");
+                try {
+                  const r = await apiFetchJson(API_BASE + "/stream", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      chatId,
+                      ...payload,
+                      targetMode: prefs.targetMode || "dm",
+                      targetGroupChatId: prefs.targetGroupChatId || "",
+                      targetTopicId: prefs.targetTopicId || "",
+                      topicRoutingMode: prefs.topicRoutingMode || "off",
+                      seriesTitle: seriesTitle || "",
+                      sourceBridgeChatId: prefs.sourceBridgeChatId || "",
+                      customBotToken: prefs.customBotToken || "",
+                      customBotUsername: prefs.customBotUsername || ""
+                    })
+                  });
+                  if (r && r.antiSpam) {
+                    clientAntiSpamSnapshot = r.antiSpam;
+                    renderAntiSpamLiveHudBannerClient(r.antiSpam);
+                  }
+                  if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
+                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    break;
+                  }
+                  if (r && r.ok) {
+                    if (!lastSentRes || (!r.queued && r.openMessageUrl)) lastSentRes = r;
+                    if (r.queued) queuedCount++;
+                    else sentCount++;
+                    setSeriesProgress(seriesId, seasonNum, ep.episode_number, ep.name || "");
+                  }
+                } catch (e) {}
+              }
+            } finally {
+              telegramBatchSendInFlight = false;
+            }
+          }
+          scheduleAntiSpamPollClient(950);
+          if (batchAuthError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchAuthError);
+            return;
+          }
+          if (sentCount + queuedCount > 0) {
+            const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
+            const topicBadge = formatResolvedTopicToastSuffixClient(lastSentRes);
+            const msg = queuedCount > 0
+              ? ("⏳ " + sSummaryPrefix + ": " + sentCount + " sofort, " + queuedCount + " Folge(n) in Warteschleife!" + batchBadge + topicBadge)
+              : ("✅ " + sSummaryPrefix + ": " + sentCount + "/" + episodesWithStreams.length + " Folgen gesendet!" + batchBadge + topicBadge);
+            handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
+          } else {
+            showHudToast("⚠️ Folgen konnten nicht gesendet werden.");
+          }
+          shouldReloadSeason = true;
+        } finally {
+          bulkTelegramDeliveryInFlight = false;
+          setBusyState(false);
         }
-        setBusyState(false);
-        scheduleAntiSpamPollClient(950);
-        if (batchAuthError && sentCount + queuedCount === 0) {
-          showHudToast("⚠️ " + batchAuthError);
-          return;
+        if (shouldReloadSeason) {
+          loadSeason(seriesId, seasonNum, false, false);
         }
-        if (sentCount + queuedCount > 0) {
-          const batchBadge = usedCopyMessages ? " ⚡ Batch-API" : "";
-          const topicBadge = formatResolvedTopicToastSuffixClient(lastSentRes);
-          const msg = queuedCount > 0
-            ? ("⏳ " + sSummaryPrefix + ": " + sentCount + " sofort, " + queuedCount + " Folge(n) in Warteschleife!" + batchBadge + topicBadge)
-            : ("✅ " + sSummaryPrefix + ": " + sentCount + "/" + episodesWithStreams.length + " Folgen gesendet!" + batchBadge + topicBadge);
-          handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
-        } else {
-          showHudToast("⚠️ Folgen konnten nicht gesendet werden.");
-        }
-        loadSeason(seriesId, seasonNum, false, false);
       }
 
       async function loadSeason(seriesId, seasonNum, jumpToFirstEpisode = false, forceRefresh = false) {

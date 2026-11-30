@@ -544,6 +544,8 @@
           if (state.currentView === "admin") {
             await loadAdminPanelView(true);
           }
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Korrektur konnte nicht gespeichert werden."));
         } finally {
           epCorrSubmitInFlight = false;
           setBusyState(false);
@@ -675,6 +677,8 @@
           }
           closeSubModalOverlayClient();
           showHudToast("✅ Danke! Deine Fehlermeldung wurde gespeichert und an den Admin gemeldet.");
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Meldung konnte nicht gesendet werden."));
         } finally {
           mediaReportSubmitInFlight = false;
           setBusyState(false);
@@ -712,7 +716,11 @@
         }
       }
 
+      let adminReportMutationInFlight = false;
+
       async function adminResolveMediaReportClient(reportId) {
+        if (adminReportMutationInFlight) return;
+        adminReportMutationInFlight = true;
         setBusyState(true, "✅ Markiere Meldung als gelöst...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/reports", {
@@ -737,12 +745,17 @@
           }
           showHudToast("✅ Meldung #" + reportId + " als gelöst markiert.");
           await loadAdminPanelView(true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Meldung konnte nicht als gelöst markiert werden."));
         } finally {
+          adminReportMutationInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminDeleteMediaReportClient(reportId) {
+        if (adminReportMutationInFlight) return;
+        adminReportMutationInFlight = true;
         setBusyState(true, "🗑️ Lösche Meldung...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/reports", {
@@ -763,15 +776,20 @@
           }
           showHudToast("🗑️ Meldung gelöscht.");
           await loadAdminPanelView(true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Meldung konnte nicht gelöscht werden."));
         } finally {
+          adminReportMutationInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminClearAllMediaReportsClient(onlyResolved = false) {
+        if (adminReportMutationInFlight) return;
         const label = onlyResolved ? "alle bereits gelösten Fehlermeldungen" : "ALLE Fehlermeldungen (offene & gelöste)";
         const ok = await showCustomConfirm("Möchtest du wirklich " + label + " unwiderruflich aus D1 löschen?", "🗑️ Jetzt löschen");
-        if (!ok) return;
+        if (!ok || adminReportMutationInFlight) return;
+        adminReportMutationInFlight = true;
         setBusyState(true, "🗑️ Bereinige Fehlermeldungen in D1...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/reports", {
@@ -790,7 +808,10 @@
           }
           showHudToast(onlyResolved ? "🧹 Alle gelösten Meldungen entfernt." : "🗑️ Alle Fehlermeldungen komplett zurückgesetzt.");
           await loadAdminPanelView(true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Fehlermeldungen konnten nicht bereinigt werden."));
         } finally {
+          adminReportMutationInFlight = false;
           setBusyState(false);
         }
       }
@@ -1280,41 +1301,50 @@
         renderWishlistListItemsMountOnly();
       }
 
+      let wishlistFolderMutationInFlight = false;
+
       async function moveWishlistItemToFolderClient(uid, targetFolderId) {
-        if (!state.isAuthenticated || !uid) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId, action: "move_item_folder", uid, targetFolderId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ Konnte Eintrag nicht verschieben.");
-          return;
-        }
-        const folders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
-        const fObj = folders.find(f => String(f.id) === String(r.folderId));
-        showHudToast("📁 Verschoben nach: " + (fObj ? fObj.name : "Standard-Merkliste"));
-        closeSubModalOverlayClient();
-        if (Array.isArray(state.cachedWishlistItems)) {
-          const nextItems = state.cachedWishlistItems.slice();
-          const idx = nextItems.findIndex(i => i && String(i.uid) === String(uid));
-          if (idx !== -1) {
-            const nextUid = String(r.uid || uid);
-            const nextFolder = r.folderId || targetFolderId;
-            const movedItem = { ...nextItems[idx], uid: nextUid, folderId: nextFolder };
-            const dupIdx = nextItems.findIndex((i, iIdx) => iIdx !== idx && i && String(i.uid) === nextUid);
-            if (dupIdx !== -1) {
-              nextItems[dupIdx] = movedItem;
-              nextItems.splice(idx, 1);
-            } else {
-              nextItems[idx] = movedItem;
-            }
-            commitLocalWishlistCacheMutationClient(nextItems, folders);
+        if (!state.isAuthenticated || !uid || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId, action: "move_item_folder", uid, targetFolderId })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Konnte Eintrag nicht verschieben."));
             return;
           }
+          const folders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+          const fObj = folders.find(f => String(f.id) === String(r.folderId));
+          showHudToast("📁 Verschoben nach: " + (fObj ? fObj.name : "Standard-Merkliste"));
+          closeSubModalOverlayClient();
+          if (Array.isArray(state.cachedWishlistItems)) {
+            const nextItems = state.cachedWishlistItems.slice();
+            const idx = nextItems.findIndex(i => i && String(i.uid) === String(uid));
+            if (idx !== -1) {
+              const nextUid = String(r.uid || uid);
+              const nextFolder = r.folderId || targetFolderId;
+              const movedItem = { ...nextItems[idx], uid: nextUid, folderId: nextFolder };
+              const dupIdx = nextItems.findIndex((i, iIdx) => iIdx !== idx && i && String(i.uid) === nextUid);
+              if (dupIdx !== -1) {
+                nextItems[dupIdx] = movedItem;
+                nextItems.splice(idx, 1);
+              } else {
+                nextItems[idx] = movedItem;
+              }
+              commitLocalWishlistCacheMutationClient(nextItems, folders);
+              return;
+            }
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Konnte Eintrag nicht verschieben."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       function openWishlistFolderAssignPopupClient(uid, title, currentFolderId, isSer) {
@@ -2001,136 +2031,172 @@
 
       async function createNewFolderPrompt(isPlaylist = true) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
+        if (wishlistFolderMutationInFlight) return;
         const name = await showCustomPrompt(isPlaylist ? "🎵 Custom Name für die neue Playlist:" : "📁 Name für den neuen Merklisten-Ordner:", "");
-        if (!name || !name.trim()) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", {
-          method: "POST",
-          headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ chatId, action: "create_folder", name: name.trim(), isPlaylist: Boolean(isPlaylist) })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Konnte nicht erstellt werden."));
-          return;
+        if (!name || !name.trim() || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: {"Content-Type":"application/json"},
+            body: JSON.stringify({ chatId, action: "create_folder", name: name.trim(), isPlaylist: Boolean(isPlaylist) })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Konnte nicht erstellt werden."));
+            return;
+          }
+          showHudToast("✅ " + (isPlaylist ? "Playlist" : "Ordner") + " „" + name.trim() + "“ erstellt");
+          if (r.folder && Array.isArray(state.cachedWishlistItems)) {
+            const prevFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+            const nextFolders = prevFolders.some(f => f && String(f.id) === String(r.folder.id))
+              ? prevFolders.map(f => (f && String(f.id) === String(r.folder.id)) ? r.folder : f)
+              : prevFolders.concat([r.folder]);
+            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
+            return;
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Konnte nicht erstellt werden."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        showHudToast("✅ " + (isPlaylist ? "Playlist" : "Ordner") + " „" + name.trim() + "“ erstellt");
-        if (r.folder && Array.isArray(state.cachedWishlistItems)) {
-          const prevFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
-          const nextFolders = prevFolders.some(f => f && String(f.id) === String(r.folder.id))
-            ? prevFolders.map(f => (f && String(f.id) === String(r.folder.id)) ? r.folder : f)
-            : prevFolders.concat([r.folder]);
-          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-          return;
-        }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       async function togglePlaylistFolderTma(folderId) {
-        if (!state.isAuthenticated) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", {
-          method: "POST",
-          headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ chatId, action: "toggle_playlist", folderId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
-          return;
-        }
-        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-          const nextFolders = state.cachedWishlistFolders.map(f => {
-            if (!f || String(f.id) !== String(folderId)) return f;
-            if (r.folder && typeof r.folder === "object") return { ...f, ...r.folder };
-            return { ...f, enabled: r.enabled !== undefined ? Boolean(r.enabled) : !(f.enabled !== false) };
+        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: {"Content-Type":"application/json"},
+            body: JSON.stringify({ chatId, action: "toggle_playlist", folderId })
           });
-          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-          return;
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
+            return;
+          }
+          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+            const nextFolders = state.cachedWishlistFolders.map(f => {
+              if (!f || String(f.id) !== String(folderId)) return f;
+              if (r.folder && typeof r.folder === "object") return { ...f, ...r.folder };
+              return { ...f, enabled: r.enabled !== undefined ? Boolean(r.enabled) : !(f.enabled !== false) };
+            });
+            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
+            return;
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Status konnte nicht geändert werden."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       async function renamePlaylistFolderTma(folderId, currentName) {
-        if (!state.isAuthenticated) return;
+        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
         const nextName = await showCustomPrompt("✏️ Neuer Custom Name für die Playlist / den Ordner:", currentName || "");
-        if (!nextName || !nextName.trim()) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", {
-          method: "POST",
-          headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ chatId, action: "rename_playlist", folderId, name: nextName.trim() })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Umbenennen fehlgeschlagen."));
-          return;
+        if (!nextName || !nextName.trim() || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: {"Content-Type":"application/json"},
+            body: JSON.stringify({ chatId, action: "rename_playlist", folderId, name: nextName.trim() })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Umbenennen fehlgeschlagen."));
+            return;
+          }
+          const finalName = String((r.folder && r.folder.name) || nextName.trim());
+          showHudToast("✅ Umbenannt in „" + finalName + "“");
+          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+            const nextFolders = state.cachedWishlistFolders.map(f =>
+              (f && String(f.id) === String(folderId)) ? { ...f, ...(r.folder || {}), name: finalName } : f
+            );
+            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
+            return;
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Umbenennen fehlgeschlagen."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        const finalName = String((r.folder && r.folder.name) || nextName.trim());
-        showHudToast("✅ Umbenannt in „" + finalName + "“");
-        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-          const nextFolders = state.cachedWishlistFolders.map(f =>
-            (f && String(f.id) === String(folderId)) ? { ...f, ...(r.folder || {}), name: finalName } : f
-          );
-          commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-          return;
-        }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       async function deletePlaylistFolderTma(folderId, currentName) {
-        if (!state.isAuthenticated) return;
+        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
         const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" inklusive aller zugehörigen Einträge aus der Merkliste löschen?', '🗑️ Löschen');
-        if (!ok) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", {
-          method: "POST",
-          headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ chatId, action: "delete_playlist", folderId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht gelöscht werden."));
-          return;
-        }
-        if (state.wlFolder === folderId) state.wlFolder = "root";
-        showHudToast("🗑️ Playlist gelöscht");
-        if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-          const targetFolder = state.cachedWishlistFolders.find(f => f && String(f.id) === String(folderId));
-          const deletedSeriesIds = new Set(
-            state.cachedWishlistItems
-              .filter(i => i && String(i.folderId) === String(folderId) && i.contentType === "series" && i.tmdbId)
-              .map(i => String(i.tmdbId))
-          );
-          if (targetFolder && targetFolder.type === "series_show" && targetFolder.tmdbRefId) {
-            deletedSeriesIds.add(String(targetFolder.tmdbRefId));
-          }
-          const nextItems = state.cachedWishlistItems.filter(i => {
-            if (!i) return false;
-            if (String(i.folderId) === String(folderId)) return false;
-            if (targetFolder && targetFolder.type === "series_show") {
-              if (i.contentType === "episode" && deletedSeriesIds.has(String(i.seriesId))) return false;
-              if (i.contentType === "series" && deletedSeriesIds.has(String(i.tmdbId))) return false;
-            }
-            return true;
+        if (!ok || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: {"Content-Type":"application/json"},
+            body: JSON.stringify({ chatId, action: "delete_playlist", folderId })
           });
-          const nextFolders = state.cachedWishlistFolders.filter(f => f && String(f.id) !== String(folderId));
-          commitLocalWishlistCacheMutationClient(nextItems, nextFolders);
-          return;
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht gelöscht werden."));
+            return;
+          }
+          if (state.wlFolder === folderId) state.wlFolder = "root";
+          showHudToast("🗑️ Playlist gelöscht");
+          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
+            const targetFolder = state.cachedWishlistFolders.find(f => f && String(f.id) === String(folderId));
+            const deletedSeriesIds = new Set(
+              state.cachedWishlistItems
+                .filter(i => i && String(i.folderId) === String(folderId) && i.contentType === "series" && i.tmdbId)
+                .map(i => String(i.tmdbId))
+            );
+            if (targetFolder && targetFolder.type === "series_show" && targetFolder.tmdbRefId) {
+              deletedSeriesIds.add(String(targetFolder.tmdbRefId));
+            }
+            const nextItems = state.cachedWishlistItems.filter(i => {
+              if (!i) return false;
+              if (String(i.folderId) === String(folderId)) return false;
+              if (targetFolder && targetFolder.type === "series_show") {
+                if (i.contentType === "episode" && deletedSeriesIds.has(String(i.seriesId))) return false;
+                if (i.contentType === "series" && deletedSeriesIds.has(String(i.tmdbId))) return false;
+              }
+              return true;
+            });
+            const nextFolders = state.cachedWishlistFolders.filter(f => f && String(f.id) !== String(folderId));
+            commitLocalWishlistCacheMutationClient(nextItems, nextFolders);
+            return;
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Playlist konnte nicht gelöscht werden."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       async function deleteSavedUid(uid) {
-        if (!state.isAuthenticated) return;
-        const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "delete_uid", uid }) });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Eintrag konnte nicht entfernt werden."));
-          return;
+        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        wishlistFolderMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "delete_uid", uid }) });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Eintrag konnte nicht entfernt werden."));
+            return;
+          }
+          if (Array.isArray(state.cachedWishlistItems)) {
+            const nextItems = state.cachedWishlistItems.filter(i => i && String(i.uid) !== String(uid));
+            commitLocalWishlistCacheMutationClient(nextItems, state.cachedWishlistFolders || []);
+            return;
+          }
+          invalidateClientWishlistCache();
+          loadWishlist(state.wlFolder, true);
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Eintrag konnte nicht entfernt werden."));
+        } finally {
+          wishlistFolderMutationInFlight = false;
         }
-        if (Array.isArray(state.cachedWishlistItems)) {
-          const nextItems = state.cachedWishlistItems.filter(i => i && String(i.uid) !== String(uid));
-          commitLocalWishlistCacheMutationClient(nextItems, state.cachedWishlistFolders || []);
-          return;
-        }
-        invalidateClientWishlistCache();
-        loadWishlist(state.wlFolder, true);
       }
 
       let activeSettingsSectionTab = "general";

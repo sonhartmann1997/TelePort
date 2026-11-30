@@ -1401,15 +1401,27 @@
 
   async function deleteImportQueueIdsFromD1(env, ids = []) {
     if (!Array.isArray(ids) || ids.length === 0) return;
+    const cleanIds = Array.from(new Set(ids.map(Number).filter(n => Number.isFinite(n) && n > 0)));
+    if (cleanIds.length === 0) return;
     const db = await ensureD1Schema(env);
     if (db) {
       try {
         trackStat("d1Writes");
-        const stmts = ids.map(id => db.prepare("DELETE FROM import_queue WHERE id = ?1").bind(Number(id)));
-        await db.batch(stmts);
+        const CHUNK = 80; // Strikt unter Cloudflare D1 100-Parameter-Limit
+        const stmts = [];
+        for (let i = 0; i < cleanIds.length; i += CHUNK) {
+          const part = cleanIds.slice(i, i + CHUNK);
+          const ph = part.map((_, idx) => `?${idx + 1}`).join(",");
+          stmts.push(db.prepare(`DELETE FROM import_queue WHERE id IN (${ph})`).bind(...part));
+        }
+        if (stmts.length === 1) {
+          await stmts[0].run();
+        } else if (stmts.length > 1) {
+          await db.batch(stmts);
+        }
       } catch (e) {}
     }
-    const idSet = new Set(ids.map(Number));
+    const idSet = new Set(cleanIds);
     const memQueue = memoryFallback.get("d1_import_queue") || [];
     memoryFallback.set("d1_import_queue", memQueue.filter(item => !idSet.has(Number(item.id))));
   }
@@ -3414,22 +3426,40 @@
           db.prepare("SELECT id, telegram_file_id FROM movie_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%'").all().catch(() => ({ results: [] })),
           db.prepare("SELECT id, telegram_file_id FROM episode_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%'").all().catch(() => ({ results: [] }))
         ]);
+        const nowUpgradeTs = Date.now();
+        const upgradeStmts = [];
         for (const r of (brokenM?.results || [])) {
           const msgId = extractExportMessageIdFromFileId(r.telegram_file_id);
           if (msgId > 0) {
             const fixedFid = `tg_export_${cleanChannelId}_${msgId}`;
-            await db.prepare("UPDATE movie_files SET telegram_file_id = ?1, telegram_unique_id = ?2, updated_at = ?3 WHERE id = ?4")
-              .bind(fixedFid, fixedFid, Date.now(), r.id).run().catch(() => null);
-            upgradedChannelRows++;
+            upgradeStmts.push(
+              db.prepare("UPDATE OR IGNORE movie_files SET telegram_file_id = ?1, telegram_unique_id = ?2, updated_at = ?3 WHERE id = ?4")
+                .bind(fixedFid, fixedFid, nowUpgradeTs, r.id)
+            );
           }
         }
         for (const r of (brokenE?.results || [])) {
           const msgId = extractExportMessageIdFromFileId(r.telegram_file_id);
           if (msgId > 0) {
             const fixedFid = `tg_export_${cleanChannelId}_${msgId}`;
-            await db.prepare("UPDATE episode_files SET telegram_file_id = ?1, telegram_unique_id = ?2, updated_at = ?3 WHERE id = ?4")
-              .bind(fixedFid, fixedFid, Date.now(), r.id).run().catch(() => null);
-            upgradedChannelRows++;
+            upgradeStmts.push(
+              db.prepare("UPDATE OR IGNORE episode_files SET telegram_file_id = ?1, telegram_unique_id = ?2, updated_at = ?3 WHERE id = ?4")
+                .bind(fixedFid, fixedFid, nowUpgradeTs, r.id)
+            );
+          }
+        }
+        for (let i = 0; i < upgradeStmts.length; i += 60) {
+          const batchSlice = upgradeStmts.slice(i, i + 60);
+          try {
+            const batchResults = await db.batch(batchSlice);
+            for (const br of (batchResults || [])) {
+              upgradedChannelRows += Number(br?.meta?.changes || 0);
+            }
+          } catch (_batchErr) {
+            for (const stmt of batchSlice) {
+              const singleRes = await stmt.run().catch(() => null);
+              upgradedChannelRows += Number(singleRes?.meta?.changes || 0);
+            }
           }
         }
       }
@@ -3498,15 +3528,26 @@
         }
       }
 
-      for (let i = 0; i < deleteMovieIds.length; i += 40) {
-        const chunk = deleteMovieIds.slice(i, i + 40);
+      const dedupeDeleteStmts = [];
+      for (let i = 0; i < deleteMovieIds.length; i += 80) {
+        const chunk = deleteMovieIds.slice(i, i + 80);
         const ph = chunk.map((_, idx) => `?${idx + 1}`).join(",");
-        await db.prepare(`DELETE FROM movie_files WHERE id IN (${ph})`).bind(...chunk).run().catch(() => null);
+        dedupeDeleteStmts.push(db.prepare(`DELETE FROM movie_files WHERE id IN (${ph})`).bind(...chunk));
       }
-      for (let i = 0; i < deleteEpIds.length; i += 40) {
-        const chunk = deleteEpIds.slice(i, i + 40);
+      for (let i = 0; i < deleteEpIds.length; i += 80) {
+        const chunk = deleteEpIds.slice(i, i + 80);
         const ph = chunk.map((_, idx) => `?${idx + 1}`).join(",");
-        await db.prepare(`DELETE FROM episode_files WHERE id IN (${ph})`).bind(...chunk).run().catch(() => null);
+        dedupeDeleteStmts.push(db.prepare(`DELETE FROM episode_files WHERE id IN (${ph})`).bind(...chunk));
+      }
+      for (let i = 0; i < dedupeDeleteStmts.length; i += 50) {
+        const slice = dedupeDeleteStmts.slice(i, i + 50);
+        if (slice.length === 1) {
+          await slice[0].run().catch(() => null);
+        } else {
+          await db.batch(slice).catch(async () => {
+            for (const s of slice) await s.run().catch(() => null);
+          });
+        }
       }
       removedDuplicateRows += deleteMovieIds.length + deleteEpIds.length;
 
@@ -7943,14 +7984,23 @@
     try {
       trackStat("d1Writes");
       const CHUNK = 80; // Strikt unter Cloudflare D1 100-Parameter-Limit
-      let totalChanged = 0;
+      const stmts = [];
       for (let i = 0; i < cleanIds.length; i += CHUNK) {
         const part = cleanIds.slice(i, i + CHUNK);
         const placeholders = part.map((_, idx) => `?${idx + 1}`).join(", ");
-        const res = await db.prepare(
-          `UPDATE channel_ingest_inbox SET reaction_pending = 0 WHERE id IN (${placeholders})`
-        ).bind(...part).run();
+        stmts.push(
+          db.prepare(`UPDATE channel_ingest_inbox SET reaction_pending = 0 WHERE id IN (${placeholders})`).bind(...part)
+        );
+      }
+      let totalChanged = 0;
+      if (stmts.length === 1) {
+        const res = await stmts[0].run();
         totalChanged += Number(res?.meta?.changes || 0);
+      } else if (stmts.length > 1) {
+        const batchRes = await db.batch(stmts);
+        for (const res of (batchRes || [])) {
+          totalChanged += Number(res?.meta?.changes || 0);
+        }
       }
       return totalChanged;
     } catch (_e) {
@@ -8033,15 +8083,23 @@
       trackStat("d1Reads");
       const out = [];
       const CHUNK = 80;
+      const stmts = [];
       for (let i = 0; i < cleanIds.length; i += CHUNK) {
         const part = cleanIds.slice(i, i + CHUNK);
         const placeholders = part.map((_, idx) => `?${idx + 2}`).join(", ");
-        const res = await db.prepare(
-          `SELECT id, chat_id, chat_title, message_id, reply_to_message_id, media_group_id, msg_kind, payload_json, status, locked_until, created_at, ingest_priority, suppress_reaction, source_job_id
-           FROM channel_ingest_inbox
-           WHERE chat_id = ?1 AND id IN (${placeholders})
-           ORDER BY message_id ASC`
-        ).bind(String(chatId), ...part).all();
+        stmts.push(
+          db.prepare(
+            `SELECT id, chat_id, chat_title, message_id, reply_to_message_id, media_group_id, msg_kind, payload_json, status, locked_until, created_at, ingest_priority, suppress_reaction, source_job_id
+             FROM channel_ingest_inbox
+             WHERE chat_id = ?1 AND id IN (${placeholders})
+             ORDER BY message_id ASC`
+          ).bind(String(chatId), ...part)
+        );
+      }
+      const chunkResults = stmts.length === 1
+        ? [await stmts[0].all()]
+        : await db.batch(stmts);
+      for (const res of (chunkResults || [])) {
         for (const r of (res?.results || [])) {
           let payload = {};
           try { payload = JSON.parse(r.payload_json || "{}"); } catch (_e) {}
@@ -8062,6 +8120,9 @@
             createdAt: Number(r.created_at || 0)
           });
         }
+      }
+      if (stmts.length > 1 && out.length > 1) {
+        out.sort((a, b) => a.messageId - b.messageId);
       }
       return out;
     } catch (_e) {

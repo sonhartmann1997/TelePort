@@ -3183,7 +3183,7 @@
             }
 
             if (!copyRes.ok) {
-              const copyErrJson = await copyRes.clone().json().catch(() => null);
+              const copyErrJson = await copyRes.json().catch(() => null);
               const copyErrDesc = String(copyErrJson?.description || "");
               if (copyRes.status === 400 && threadId && isTelegramThreadNotFoundError(copyErrDesc)) {
                 clearActiveChatThreadId(targetChatId);
@@ -3206,6 +3206,7 @@
             }
 
             if (!copyRes.ok) {
+              cancelResponseBody(copyRes);
               // Fallback ohne HTML parse_mode falls Sonderzeichen im Caption-Text
               const plainCaption = unescapeMdChars(String(caption || "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")).replace(/[*_`]/g, "");
               const fallbackCopyPayload = {
@@ -3333,6 +3334,7 @@
                 result: copyData?.result || { message_id: Date.now() }
               };
             }
+            cancelResponseBody(copyRes);
             return null;
           }
 
@@ -6423,6 +6425,8 @@
             return translated;
           }
         }
+      } else {
+        cancelResponseBody(res);
       }
     } catch (e) {}
 
@@ -6437,6 +6441,8 @@
           const part = Array.isArray(json2[0]) ? json2[0][0] : json2[0];
           if (typeof part === "string" && part.trim()) return part.trim();
         }
+      } else {
+        cancelResponseBody(res2);
       }
     } catch (e) {}
 
@@ -6449,6 +6455,8 @@
         if (json3?.responseData?.translatedText) {
           return String(json3.responseData.translatedText).trim();
         }
+      } else {
+        cancelResponseBody(res3);
       }
     } catch (e) {}
 

@@ -179,6 +179,7 @@
               }
             }
           } else {
+            cancelResponseBody(res);
             cachedRemoteApkVersionMeta = { repo: baseCfg.repo, version: "", versionCode: null, fetchedAt: now };
           }
         } catch (_e) {}
@@ -895,6 +896,8 @@
             if (Array.isArray(gData) && Array.isArray(gData[0])) {
               translatedText = gData[0].map(part => (Array.isArray(part) && part[0] ? String(part[0]) : "")).join("").trim();
             }
+          } else {
+            cancelResponseBody(gRes);
           }
         } catch (_err) {}
         if (!translatedText) {
@@ -906,6 +909,8 @@
               if (mData?.responseData?.translatedText) {
                 translatedText = String(mData.responseData.translatedText).trim();
               }
+            } else {
+              cancelResponseBody(mRes);
             }
           } catch (_err2) {}
         }
@@ -2394,7 +2399,7 @@
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ chat_id: auth.chatId, message_id: copyRes.result.message_id })
-                    }, 4000));
+                    }, 4000).then((r) => cancelResponseBody(r)).catch(() => {}));
                   }
                 }
                 diagnosticSummary = `✅ Kanal "${chatTitle}" (${channelId}) verifiziert${copyTestPassed ? ` • Test-Kopie Msg #${sampleMsgId} erfolgreich` : ""}.`;
@@ -8814,6 +8819,7 @@
             if (staticRes && staticRes.ok && !staticCt.includes("text/html")) {
               return staticRes;
             }
+            cancelResponseBody(staticRes);
           }
           if (
             url.pathname === "/studio" ||

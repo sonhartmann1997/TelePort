@@ -34,6 +34,8 @@
           await saveEntityToD1(env, "telegraph_account", "telegraph", { access_token: token });
           return token;
         }
+      } else {
+        cancelResponseBody(res);
       }
       memoryFallback.set("telegraph_token_fail_ts", Date.now());
     } catch (e) {
@@ -62,6 +64,8 @@
         if (json?.ok && json?.result?.url) {
           return String(json.result.url);
         }
+      } else {
+        cancelResponseBody(res);
       }
     } catch (e) {}
     return null;
@@ -567,7 +571,10 @@
       try {
         // fetchWithTimeout prüft Edge Cache & TMDb-429-Guard zuerst (0 Subrequests bei Hit/Cooldown!)
         const res = await fetchWithTimeout(url, options, timeoutMs);
-        if (!res || !res.ok || res.status === 429) return null;
+        if (!res || !res.ok || res.status === 429) {
+          cancelResponseBody(res);
+          return null;
+        }
         const text = await res.text();
         if (!text || text.trim().startsWith("<!DOCTYPE") || text.trim().startsWith("<html")) {
           return null;
@@ -2292,6 +2299,7 @@
           const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${key}`)}&format=json`;
           const res = await fetchWithTimeout(oembedUrl, { method: "GET" }, 1100);
           if (res.status === 401 || res.status === 403 || res.status === 404) {
+            cancelResponseBody(res);
             memoryFallback.set(memKey, false);
           } else if (res.ok) {
             memoryFallback.set(memKey, true);
@@ -2304,6 +2312,8 @@
                 });
               }
             } catch (_parseErr) {}
+          } else {
+            cancelResponseBody(res);
           }
         } catch (_e) {
           // Bei Timeout Kandidaten nicht verwerfen; Client prüft per IFrame-API weiter
@@ -2388,7 +2398,10 @@
           const kcUrl = `https://api.kinocheck.com/${endpoint}?tmdb_id=${cleanId}&language=${lang}`;
           const res = await fetchWithTimeout(kcUrl, { method: "GET", headers }, 2000);
           if (res && (res.ok || res.status === 404)) anyUpstreamSuccess = true;
-          if (!res || !res.ok) continue;
+          if (!res || !res.ok) {
+            cancelResponseBody(res);
+            continue;
+          }
           const payload = await res.json().catch(() => null);
           const extracted = collectFromPayload(payload, lang);
           for (const k of extracted.keys) {
@@ -2458,6 +2471,8 @@
           };
           if (keys.length >= 3) break;
         }
+      } else {
+        cancelResponseBody(res);
       }
     } catch (_e) {}
     const result = { keys, meta };
@@ -2555,6 +2570,7 @@
           2200
         );
         if (!res || !res.ok) {
+          cancelResponseBody(res);
           if (res && res.status === 404) {
             memoryFallback.set(memKey, "");
           }

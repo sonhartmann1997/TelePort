@@ -17,6 +17,7 @@
       let heroBgTeaserUnmuteRetries = 0;
       let heroBgTeaserUnmuteRetryTimers = [];
       let heroBgTeaserDeferTimer = null;
+      let heroBgTeaserIdleHandle = null;
       let heroBgTeaserPaused = false;
       let heroBgTeaserEnded = false;
       let heroBgTeaserStoppedByUser = false;
@@ -585,12 +586,24 @@
           clearInterval(heroBgTeaserHandshakeTimer);
           heroBgTeaserHandshakeTimer = null;
         }
+        clearHeroBgTeaserDeferHandlesClient();
+        stopHeroCinemaLiveClockClient();
+        clearHeroUnmuteRetryTimersClient();
+      }
+
+      function clearHeroBgTeaserDeferHandlesClient() {
         if (heroBgTeaserDeferTimer) {
           clearTimeout(heroBgTeaserDeferTimer);
           heroBgTeaserDeferTimer = null;
         }
-        stopHeroCinemaLiveClockClient();
-        clearHeroUnmuteRetryTimersClient();
+        if (heroBgTeaserIdleHandle !== null) {
+          try {
+            if (typeof window.cancelIdleCallback === "function") {
+              window.cancelIdleCallback(heroBgTeaserIdleHandle);
+            }
+          } catch (_e) {}
+          heroBgTeaserIdleHandle = null;
+        }
       }
 
       function stopHeroCinemaLiveClockClient() {
@@ -1197,10 +1210,7 @@
       function mountHeroTrailerCandidateAtIndexClient(idx, startUnmuted = false, startSeconds = 0, overrideCcMode = null, opts = {}) {
         clearHeroBgTeaserTimersClient();
         clearHeroUnmuteRetryTimersClient();
-        if (heroBgTeaserDeferTimer) {
-          clearTimeout(heroBgTeaserDeferTimer);
-          heroBgTeaserDeferTimer = null;
-        }
+        clearHeroBgTeaserDeferHandlesClient();
         if (idx < 0 || idx >= heroBgTeaserCandidates.length) {
           stopHeroBackgroundVideoTeaserClient();
           return;
@@ -1549,10 +1559,7 @@
 
       // Lädt den schweren YouTube-Iframe im Hero-Slider erst als Letztes – nachdem sichtbare Elemente & Cover Priorität hatten!
       function scheduleDeferredHeroIframeMountClient(reqSeq, slideKey, mountFn) {
-        if (heroBgTeaserDeferTimer) {
-          clearTimeout(heroBgTeaserDeferTimer);
-          heroBgTeaserDeferTimer = null;
-        }
+        clearHeroBgTeaserDeferHandlesClient();
         const runWhenIdle = () => {
           if (reqSeq !== heroBgTeaserRequestSeq) return;
           const finishMount = () => {
@@ -1565,7 +1572,9 @@
             mountFn();
           };
           if (typeof window.requestIdleCallback === "function") {
-            window.requestIdleCallback(() => {
+            heroBgTeaserIdleHandle = window.requestIdleCallback(() => {
+              heroBgTeaserIdleHandle = null;
+              if (reqSeq !== heroBgTeaserRequestSeq) return;
               heroBgTeaserDeferTimer = setTimeout(finishMount, 450);
             }, { timeout: 1400 });
           } else {
@@ -1587,6 +1596,7 @@
           let done = false;
           let remaining = pendingImgs.length;
           const onOneDone = () => {
+            if (reqSeq !== heroBgTeaserRequestSeq) return;
             remaining -= 1;
             if (!done && remaining <= 0) {
               done = true;
@@ -1599,6 +1609,7 @@
             img.addEventListener("error", onOneDone, { once: true });
           });
           heroBgTeaserDeferTimer = setTimeout(() => {
+            if (reqSeq !== heroBgTeaserRequestSeq) return;
             if (!done) {
               done = true;
               runWhenIdle();
@@ -1611,7 +1622,7 @@
         } else {
           let loadFired = false;
           const onDocLoad = () => {
-            if (loadFired) return;
+            if (loadFired || reqSeq !== heroBgTeaserRequestSeq) return;
             loadFired = true;
             if (heroBgTeaserDeferTimer) clearTimeout(heroBgTeaserDeferTimer);
             waitForVisibleImagesThenRun();
@@ -1657,10 +1668,7 @@
           clearTimeout(heroBgTeaserTimer);
           heroBgTeaserTimer = null;
         }
-        if (heroBgTeaserDeferTimer) {
-          clearTimeout(heroBgTeaserDeferTimer);
-          heroBgTeaserDeferTimer = null;
-        }
+        clearHeroBgTeaserDeferHandlesClient();
         const delayMs = immediateForeground ? 0 : 750;
         const reqSeq = ++heroBgTeaserRequestSeq;
         heroBgTeaserTimer = setTimeout(async () => {
@@ -1764,10 +1772,7 @@
           clearTimeout(heroBgTeaserTimer);
           heroBgTeaserTimer = null;
         }
-        if (heroBgTeaserDeferTimer) {
-          clearTimeout(heroBgTeaserDeferTimer);
-          heroBgTeaserDeferTimer = null;
-        }
+        clearHeroBgTeaserDeferHandlesClient();
         heroBgTeaserActiveSlideKey = slideKey;
         heroBgTeaserCandidates = candidates;
         heroBgTeaserCandidatesSlideKey = slideKey;

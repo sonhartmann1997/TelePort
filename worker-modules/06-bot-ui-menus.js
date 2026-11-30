@@ -3771,7 +3771,10 @@
           continue;
         }
 
-        if (!res || !res.ok) continue;
+        if (!res || !res.ok) {
+          cancelResponseBody(res);
+          continue;
+        }
         const json = await res.json();
         let results = (json.results || []).filter(i => i && i.id);
         if (results.length === 0) continue;
@@ -4674,6 +4677,8 @@
         if (res.ok) {
           const json = await res.json();
           results = (json.results || []).filter(i => i && i.id);
+        } else {
+          cancelResponseBody(res);
         }
         if (results.length < 5) {
           const urlSim = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/similar?language=de-DE&page=1`;
@@ -4684,6 +4689,8 @@
             const jsonSim = await resSim.json();
             const more = (jsonSim.results || []).filter(i => i && i.id && !results.some(r => r.id === i.id));
             results = [...results, ...more];
+          } else {
+            cancelResponseBody(resSim);
           }
         }
         if (results.length > 0) {

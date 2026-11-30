@@ -901,7 +901,10 @@
         }
       }
 
+      let migrate900mInFlight = false;
+
       async function submitMigrate900mToRealTmdbClient() {
+        if (migrate900mInFlight) return;
         const oldInp = document.getElementById("manualMigrateOld900mInp");
         const newInp = document.getElementById("manualMigrateNewTmdbInp");
         const typeSel = document.getElementById("manualNoTmdbTypeSel");
@@ -912,6 +915,7 @@
           showHudToast("⚠️ Bitte eine gültige 900M-ID (>= 900.000.000) und eine echte TMDb-ID (< 900.000.000) eingeben.");
           return;
         }
+        migrate900mInFlight = true;
         setBusyState(true, "🔄 Migriere #" + oldSyntheticId + " inkl. Episoden, Streams & Playlisten auf TMDb #" + newTmdbId + "...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/migrate-synthetic-id", {
@@ -933,7 +937,10 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Migration fehlgeschlagen"));
           }
+        } catch (err) {
+          showHudToast("⚠️ " + (err?.message || "Migration fehlgeschlagen"));
         } finally {
+          migrate900mInFlight = false;
           setBusyState(false);
         }
       }
@@ -1128,7 +1135,10 @@
         });
       }
 
+      let manualNoTmdbSubmitInFlight = false;
+
       async function submitManualNoTmdbConfirmModalClient() {
+        if (manualNoTmdbSubmitInFlight) return;
         const ctx = activeManualNoTmdbContext;
         if (!ctx) return;
         const title = String(document.getElementById("manualNoTmdbTitleInp")?.value || "").trim();
@@ -1149,192 +1159,218 @@
           return;
         }
 
-        const manualCustomMeta = {
-          title,
-          originalTitle: title,
-          year: year || "k.A.",
-          poster,
-          genres: genres || "Manuell bestätigt",
-          overview: overview || "Manuell ohne TMDb-ID bestätigter Titel.",
-          reuseSyntheticId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
-          source: "Manuell bestätigt"
-        };
+        manualNoTmdbSubmitInFlight = true;
+        try {
+          const manualCustomMeta = {
+            title,
+            originalTitle: title,
+            year: year || "k.A.",
+            poster,
+            genres: genres || "Manuell bestätigt",
+            overview: overview || "Manuell ohne TMDb-ID bestätigter Titel.",
+            reuseSyntheticId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
+            source: "Manuell bestätigt"
+          };
 
-        const prevMode = ctx.mode;
-        closeManualNoTmdbConfirmModalClient();
-        if (continueQueue) {
-          manualNoTmdbQueueState.active = true;
-          manualNoTmdbQueueState.source = prevMode === "review" ? "review" : "diag";
-        }
-
-        const maybeOpenNextInQueue = () => {
-          if (!continueQueue) return;
-          const remaining = getOpenTmdbNotFoundQueueTargetsClient(prevMode === "review" ? "review" : "diag");
-          if (remaining.length > 0) {
-            setTimeout(() => {
-              if (prevMode === "review") openManualNoTmdbConfirmForReviewItem(remaining[0].id);
-              else openManualNoTmdbConfirmForDiagItem(remaining[0].diagIdx);
-            }, 160);
-          } else {
-            manualNoTmdbQueueState.active = false;
-            showHudToast("🎉 Queue abgeschlossen – alle offenen Einträge wurden abgearbeitet!");
+          const prevMode = ctx.mode;
+          closeManualNoTmdbConfirmModalClient();
+          if (continueQueue) {
+            manualNoTmdbQueueState.active = true;
+            manualNoTmdbQueueState.source = prevMode === "review" ? "review" : "diag";
           }
-        };
 
-        if (ctx.mode === "review" && ctx.itemId) {
-          const baseItem = (backupImportJob.reviewItems || []).find(x => String(x.id) === String(ctx.itemId));
-          if (!baseItem) return;
-          const sInp = document.getElementById("revSeasonInp_" + ctx.itemId);
-          const eInp = document.getElementById("revEpInp_" + ctx.itemId);
-          if (sInp) sInp.value = String(season);
-          if (eInp) eInp.value = String(episode);
-          baseItem.season = season;
-          baseItem.episode = episode;
-          baseItem.cleanTitle = title;
-          if (year) baseItem.year = year;
+          const maybeOpenNextInQueue = () => {
+            if (!continueQueue) return;
+            const remaining = getOpenTmdbNotFoundQueueTargetsClient(prevMode === "review" ? "review" : "diag");
+            if (remaining.length > 0) {
+              setTimeout(() => {
+                if (prevMode === "review") openManualNoTmdbConfirmForReviewItem(remaining[0].id);
+                else openManualNoTmdbConfirmForDiagItem(remaining[0].diagIdx);
+              }, 160);
+            } else {
+              manualNoTmdbQueueState.active = false;
+              showHudToast("🎉 Queue abgeschlossen – alle offenen Einträge wurden abgearbeitet!");
+            }
+          };
 
-          const siblings = (typeCode === "s" && applySiblings)
-            ? getMatchingOpenSeriesSiblingItems(baseItem, null)
-            : [baseItem];
-          const targetList = siblings.length > 0 ? siblings : [baseItem];
+          if (ctx.mode === "review" && ctx.itemId) {
+            const baseItem = (backupImportJob.reviewItems || []).find(x => String(x.id) === String(ctx.itemId));
+            if (!baseItem) return;
+            const sInp = document.getElementById("revSeasonInp_" + ctx.itemId);
+            const eInp = document.getElementById("revEpInp_" + ctx.itemId);
+            if (sInp) sInp.value = String(season);
+            if (eInp) eInp.value = String(episode);
+            baseItem.season = season;
+            baseItem.episode = episode;
+            baseItem.cleanTitle = title;
+            if (year) baseItem.year = year;
 
-          setBusyState(true, "✨ Vergib kollisionsfreie 900M-ID & speichere „" + title + "“ in D1...");
-          try {
-            let sharedAllocatedId = reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0;
-            let okCount = 0;
-            for (const sib of targetList) {
-              const ok = await applyBackupCandidateRemap(sib.id, sharedAllocatedId, typeCode, {
-                isConfirmAction: true,
-                confirmManualWithoutTmdb: true,
-                manualCustomMeta,
-                candidateMeta: manualCustomMeta,
-                silentBusy: true
-              });
-              if (ok) {
-                okCount++;
-                if (!sharedAllocatedId && sib.tmdbId) {
-                  sharedAllocatedId = Number(sib.tmdbId);
+            const siblings = (typeCode === "s" && applySiblings)
+              ? getMatchingOpenSeriesSiblingItems(baseItem, null)
+              : [baseItem];
+            const targetList = siblings.length > 0 ? siblings : [baseItem];
+
+            setBusyState(true, "✨ Vergib kollisionsfreie 900M-ID & speichere „" + title + "“ in D1...");
+            try {
+              let sharedAllocatedId = reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0;
+              let okCount = 0;
+              const authAbortRef = { aborted: false, error: "" };
+              for (const sib of targetList) {
+                const ok = await applyBackupCandidateRemap(sib.id, sharedAllocatedId, typeCode, {
+                  isConfirmAction: true,
+                  confirmManualWithoutTmdb: true,
+                  manualCustomMeta,
+                  candidateMeta: manualCustomMeta,
+                  silentBusy: true,
+                  authAbortRef
+                });
+                if (authAbortRef.aborted) {
+                  manualNoTmdbQueueState.active = false;
+                  showHudToast("🔒 Abgebrochen: " + (authAbortRef.error || "Admin-Sitzung abgelaufen oder keine Berechtigung (HTTP 401/403)."));
+                  break;
+                }
+                if (ok) {
+                  okCount++;
+                  if (!sharedAllocatedId && sib.tmdbId) {
+                    sharedAllocatedId = Number(sib.tmdbId);
+                  }
                 }
               }
+              if (okCount > 0) {
+                clearClientMediaCaches();
+                showHudToast("✨ Manuell ohne TMDb-ID gespeichert: " + title + (sharedAllocatedId ? (" (#" + sharedAllocatedId + ")") : "") + (targetList.length > 1 ? (" [" + okCount + " Folgen]") : ""));
+                if (!authAbortRef.aborted) maybeOpenNextInQueue();
+              } else if (!authAbortRef.aborted) {
+                showHudToast("⚠️ Manuelle Speicherung fehlgeschlagen.");
+              }
+            } catch (err) {
+              showHudToast("⚠️ " + (err?.message || "Manuelle Speicherung fehlgeschlagen."));
+            } finally {
+              setBusyState(false);
             }
-            clearClientMediaCaches();
-            showHudToast("✨ Manuell ohne TMDb-ID gespeichert: " + title + (sharedAllocatedId ? (" (#" + sharedAllocatedId + ")") : "") + (targetList.length > 1 ? (" [" + okCount + " Folgen]") : ""));
-            maybeOpenNextInQueue();
-          } finally {
-            setBusyState(false);
+            return;
           }
-          return;
-        }
 
-        if (ctx.mode === "diag" && ctx.diagIdx !== undefined) {
-          loadClientDiagnosticLogsFromStorage();
-          const item = clientDiagnosticLogState.logs[ctx.diagIdx];
-          if (!item) return;
-          setBusyState(true, "✨ Weise Diagnose-Eintrag kollisionsfreie 900M-ID zu...");
-          try {
-            const rawEntry = item.rawEntry && typeof item.rawEntry === "object"
-              ? { ...item.rawEntry }
-              : {
-                  filename: item.fileName,
-                  raw_file_name: item.fileName,
-                  raw_text: item.rawText,
-                  msg_id: item.msgId,
-                  message_id: item.msgId
-                };
-            if (typeCode === "s") {
-              rawEntry.season = season;
-              rawEntry.episode = episode;
-              rawEntry.isSeries = true;
-            }
-            const r = await apiFetchJson(API_BASE + "/admin/remap-import-item", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                newTmdbId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
-                reuseSyntheticId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
-                newTypeCode: typeCode,
-                confirmManualWithoutTmdb: true,
-                manualCustomMeta,
-                msgId: item.msgId || null,
-                season: typeCode === "s" ? season : null,
-                episode: typeCode === "s" ? episode : null,
-                oldTmdbId: item.tmdbId || null,
-                oldTypeCode: item.detectedType === "series" ? "s" : "m",
-                targetChatId: backupImportJob.targetPlaylistChatId || chatId,
-                playlistFolderId: backupImportJob.playlistFolderId || null,
-                playlistMode: backupImportJob.playlistMode || "both",
-                rawEntry
-              })
-            });
-            if (r && r.ok && r.matchedItem) {
-              item.status = "OK";
-              item.tmdbId = r.matchedItem.tmdbId;
-              item.matchedTitle = r.matchedItem.matchedTitle || r.matchedItem.cleanTitle;
-              item.detectedType = typeCode === "s" ? "series" : "movie";
-              item.seasonNumber = typeCode === "s" ? season : null;
-              item.episodeNumber = typeCode === "s" ? episode : null;
-              item.reason = "Manuell ohne TMDb-ID bestätigt → " + r.matchedItem.cleanTitle + " (#" + r.matchedItem.tmdbId + ")";
-              saveClientDiagnosticLogsToStorage();
-              await apiFetchJson(API_BASE + "/admin/import-logs", {
+          if (ctx.mode === "diag" && ctx.diagIdx !== undefined) {
+            loadClientDiagnosticLogsFromStorage();
+            const item = clientDiagnosticLogState.logs[ctx.diagIdx];
+            if (!item) return;
+            setBusyState(true, "✨ Weise Diagnose-Eintrag kollisionsfreie 900M-ID zu...");
+            try {
+              const rawEntry = item.rawEntry && typeof item.rawEntry === "object"
+                ? { ...item.rawEntry }
+                : {
+                    filename: item.fileName,
+                    raw_file_name: item.fileName,
+                    raw_text: item.rawText,
+                    msg_id: item.msgId,
+                    message_id: item.msgId
+                  };
+              if (typeCode === "s") {
+                rawEntry.season = season;
+                rawEntry.episode = episode;
+                rawEntry.isSeries = true;
+              }
+              const r = await apiFetchJson(API_BASE + "/admin/remap-import-item", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                  action: "resolve",
-                  id: item.id,
-                  msgId: item.msgId,
-                  tmdbId: r.matchedItem.tmdbId,
-                  reason: item.reason
+                  newTmdbId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
+                  reuseSyntheticId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
+                  newTypeCode: typeCode,
+                  confirmManualWithoutTmdb: true,
+                  manualCustomMeta,
+                  msgId: item.msgId || null,
+                  season: typeCode === "s" ? season : null,
+                  episode: typeCode === "s" ? episode : null,
+                  oldTmdbId: item.tmdbId || null,
+                  oldTypeCode: item.detectedType === "series" ? "s" : "m",
+                  targetChatId: backupImportJob.targetPlaylistChatId || chatId,
+                  playlistFolderId: backupImportJob.playlistFolderId || null,
+                  playlistMode: backupImportJob.playlistMode || "both",
+                  rawEntry
                 })
-              }).catch(() => {});
-              clearClientMediaCaches();
-              showHudToast("✨ Manuell ohne TMDb-ID verknüpft: " + r.matchedItem.cleanTitle + " (#" + r.matchedItem.tmdbId + ")");
-              refreshDiagnosticLogMountDom();
-              maybeOpenNextInQueue();
-            } else {
-              showHudToast("⚠️ " + (r?.error || "Manuelle Zuweisung fehlgeschlagen"));
+              });
+              if (r && r.ok && r.matchedItem) {
+                item.status = "OK";
+                item.tmdbId = r.matchedItem.tmdbId;
+                item.matchedTitle = r.matchedItem.matchedTitle || r.matchedItem.cleanTitle;
+                item.detectedType = typeCode === "s" ? "series" : "movie";
+                item.seasonNumber = typeCode === "s" ? season : null;
+                item.episodeNumber = typeCode === "s" ? episode : null;
+                item.reason = "Manuell ohne TMDb-ID bestätigt → " + r.matchedItem.cleanTitle + " (#" + r.matchedItem.tmdbId + ")";
+                saveClientDiagnosticLogsToStorage();
+                await apiFetchJson(API_BASE + "/admin/import-logs", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    action: "resolve",
+                    id: item.id,
+                    msgId: item.msgId,
+                    tmdbId: r.matchedItem.tmdbId,
+                    reason: item.reason
+                  })
+                }).catch(() => {});
+                clearClientMediaCaches();
+                showHudToast("✨ Manuell ohne TMDb-ID verknüpft: " + r.matchedItem.cleanTitle + " (#" + r.matchedItem.tmdbId + ")");
+                refreshDiagnosticLogMountDom();
+                maybeOpenNextInQueue();
+              } else {
+                if (r && (r._httpStatus === 401 || r._httpStatus === 403)) manualNoTmdbQueueState.active = false;
+                showHudToast("⚠️ " + (r?.error || "Manuelle Zuweisung fehlgeschlagen"));
+              }
+            } catch (err) {
+              showHudToast("⚠️ " + (err?.message || "Manuelle Zuweisung fehlgeschlagen"));
+            } finally {
+              setBusyState(false);
             }
-          } finally {
-            setBusyState(false);
+            return;
           }
-          return;
-        }
 
-        if (ctx.mode === "crud") {
-          const fileId = document.getElementById("crudFileIdInp")?.value.trim() || "";
-          const quality = document.getElementById("crudQualityInp")?.value.trim() || "1080p";
-          const fileSize = document.getElementById("crudFileSizeInp")?.value.trim() || "";
-          const tags = document.getElementById("crudTagsInp")?.value.trim() || "";
-          setBusyState(true, "✨ Lege manuellen Titel ohne TMDb-ID in D1 an...");
-          try {
-            const r = await apiFetchJson(API_BASE + "/admin/media", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: "upsert",
-                confirmManualWithoutTmdb: true,
-                typeCode,
-                tmdbId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
-                title,
-                year,
-                poster,
-                genres,
-                overview,
-                season,
-                episode,
-                fileId,
-                quality,
-                fileSize,
-                tags
-              })
-            });
-            clearClientMediaCaches();
-            if (!r || !r.ok) showHudToast("⚠️ " + (r?.error || "Fehler beim Anlegen"));
-            else showHudToast("✨ Manuell angelegt: " + title + " (#" + (r.item?.id || r.item?.tmdbId || "") + ")");
-            state.adminMediaType = typeCode;
-            await loadAdminPanelView();
-          } finally {
-            setBusyState(false);
+          if (ctx.mode === "crud") {
+            const fileId = document.getElementById("crudFileIdInp")?.value.trim() || "";
+            const quality = document.getElementById("crudQualityInp")?.value.trim() || "1080p";
+            const fileSize = document.getElementById("crudFileSizeInp")?.value.trim() || "";
+            const tags = document.getElementById("crudTagsInp")?.value.trim() || "";
+            setBusyState(true, "✨ Lege manuellen Titel ohne TMDb-ID in D1 an...");
+            try {
+              const r = await apiFetchJson(API_BASE + "/admin/media", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: "upsert",
+                  confirmManualWithoutTmdb: true,
+                  typeCode,
+                  tmdbId: reuseSyntheticId >= 900000000 ? reuseSyntheticId : 0,
+                  title,
+                  year,
+                  poster,
+                  genres,
+                  overview,
+                  season,
+                  episode,
+                  fileId,
+                  quality,
+                  fileSize,
+                  tags
+                })
+              });
+              if (!r || !r.ok) {
+                showHudToast("⚠️ " + (r?.error || "Fehler beim Anlegen"));
+                return;
+              }
+              clearClientMediaCaches();
+              showHudToast("✨ Manuell angelegt: " + title + " (#" + (r.item?.id || r.item?.tmdbId || "") + ")");
+              state.adminMediaType = typeCode;
+              await loadAdminPanelView();
+            } catch (err) {
+              showHudToast("⚠️ " + (err?.message || "Fehler beim Anlegen"));
+            } finally {
+              setBusyState(false);
+            }
           }
+        } finally {
+          manualNoTmdbSubmitInFlight = false;
         }
       }
 
@@ -1361,10 +1397,15 @@
         });
       }
 
+      const reviewItemRemapInFlightSet = new Set();
+
       async function applyBackupCandidateRemap(itemId, newTmdbId, newTypeCode, options = null) {
-        const it = (backupImportJob.reviewItems || []).find(x => String(x.id) === String(itemId));
+        const itemKey = String(itemId || "");
+        if (!itemKey || reviewItemRemapInFlightSet.has(itemKey)) return false;
+        const it = (backupImportJob.reviewItems || []).find(x => String(x.id) === itemKey);
         const isManualNoTmdb = Boolean(options?.confirmManualWithoutTmdb);
         if (!it || (!newTmdbId && !isManualNoTmdb)) return false;
+        reviewItemRemapInFlightSet.add(itemKey);
         syncReviewCardDomInputsToItemState(it);
 
         const cands = Array.isArray(it.candidates) ? it.candidates : [];
@@ -1436,6 +1477,14 @@
               episode: manualEpisode
             })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            if (options?.authAbortRef && typeof options.authAbortRef === "object") {
+              options.authAbortRef.aborted = true;
+              options.authAbortRef.error = r.error || ("HTTP " + (r._httpStatus || 403));
+            }
+            if (!silentBusy) showHudToast("🔒 " + (r.error || "Admin-Sitzung abgelaufen oder keine Berechtigung."));
+            return false;
+          }
           if (!r || !r.ok || !r.matchedItem) {
             if (!silentBusy) showHudToast("⚠️ " + (r?.error || "Speicherung fehlgeschlagen."));
             return false;
@@ -1486,13 +1535,20 @@
             showHudToast("✅ In D1 gespeichert: " + r.matchedItem.cleanTitle + seSuffix + " (" + r.matchedItem.year + ")");
           }
           return true;
+        } catch (err) {
+          if (!silentBusy) showHudToast("⚠️ " + (err?.message || "Speicherung fehlgeschlagen."));
+          return false;
         } finally {
+          reviewItemRemapInFlightSet.delete(itemKey);
           if (!silentBusy) setBusyState(false);
         }
       }
 
+      let reviewConfirmAllInFlight = false;
+
       // 1-Klick Sammel-Bestätigung für alle Folgen derselben Serie (jede Folge behält ihre eigene S/E Nummer!)
       async function confirmAllSeriesEpisodesInReview(itemId, targetTmdbId, targetTypeCode = "s") {
+        if (reviewConfirmAllInFlight) return;
         const baseItem = (backupImportJob.reviewItems || []).find(x => String(x.id) === String(itemId));
         if (!baseItem) return;
         const effTmdbId = Number(targetTmdbId || baseItem.tmdbId || 0);
@@ -1501,6 +1557,7 @@
         const siblings = getMatchingOpenSeriesSiblingItems(baseItem, effTmdbId);
         if (siblings.length === 0) return;
 
+        reviewConfirmAllInFlight = true;
         const cands = Array.isArray(baseItem.candidates) ? baseItem.candidates : [];
         const matchedCand = cands.find(c => Number(c.tmdbId) === effTmdbId) || null;
         const sharedCandidateMeta = matchedCand ? {
@@ -1520,18 +1577,27 @@
         };
 
         let okCount = 0;
+        const authAbortRef = { aborted: false, error: "" };
         setBusyState(true, "⚡ Speichere alle " + siblings.length + " Folgen von „" + (sharedCandidateMeta.title || baseItem.cleanTitle) + "“ in D1...");
         try {
           for (const sib of siblings) {
             const success = await applyBackupCandidateRemap(sib.id, effTmdbId, targetTypeCode || "s", {
               isConfirmAction: true,
               silentBusy: true,
-              candidateMeta: sharedCandidateMeta
+              candidateMeta: sharedCandidateMeta,
+              authAbortRef
             });
+            if (authAbortRef.aborted) {
+              showHudToast("🔒 Sammel-Bestätigung gestoppt: " + (authAbortRef.error || "Admin-Sitzung abgelaufen oder keine Berechtigung (HTTP 401/403)."));
+              break;
+            }
             if (success) okCount++;
           }
-          showHudToast("🎉 " + okCount + " / " + siblings.length + " Folgen von „" + (sharedCandidateMeta.title || baseItem.cleanTitle) + "“ in D1 gespeichert!");
+          if (!authAbortRef.aborted) {
+            showHudToast("🎉 " + okCount + " / " + siblings.length + " Folgen von „" + (sharedCandidateMeta.title || baseItem.cleanTitle) + "“ in D1 gespeichert!");
+          }
         } finally {
+          reviewConfirmAllInFlight = false;
           setBusyState(false);
         }
       }
@@ -1646,10 +1712,18 @@
         return catalog[code] || catalog.PARSER_AMBIGUITY;
       }
 
+      let reviewSyncD1InFlight = false;
+
       async function syncReviewItemsFromD1MetadataClient(silent = true) {
+        if (reviewSyncD1InFlight) return;
+        reviewSyncD1InFlight = true;
         try {
           if (!silent) setBusyState(true, "🔄 Lade Konflikt-Metadaten & Review-Flags aus D1...");
           const r = await apiFetchJson(API_BASE + "/admin/import-logs?status=PROBLEMS&limit=600");
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            if (!silent) showHudToast("🔒 " + (r.error || "Admin-Sitzung abgelaufen oder keine Berechtigung (HTTP " + (r._httpStatus || 403) + ")."));
+            return;
+          }
           if (r && r.ok && Array.isArray(r.logs)) {
             appendClientDiagnosticLogs(r.logs, false);
           }
@@ -1749,6 +1823,7 @@
         } catch (e) {
           if (!silent) showHudToast("⚠️ D1-Synchronisierung fehlgeschlagen");
         } finally {
+          reviewSyncD1InFlight = false;
           if (!silent) setBusyState(false);
         }
       }
