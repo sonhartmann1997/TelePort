@@ -226,21 +226,43 @@
         }
       }
 
+      let adminDiagMutationInFlight = false;
+
       async function clearAllDiagnosticLogsClient() {
-        const ok = await showCustomConfirm("Diagnose-Log in D1 und im Browser wirklich komplett leeren?", "🗑️ Logs leeren");
-        if (!ok) return;
-        clientDiagnosticLogState.logs = [];
-        clientDiagnosticLogState.summaryCounts = { SUBREQUEST_PAUSE: 0, SKIPPED_HEADER: 0, SKIPPED_JUNK: 0 };
-        saveClientDiagnosticLogsToStorage();
+        if (adminDiagMutationInFlight) {
+          showHudToast("⏳ Diagnose-Aktion läuft bereits...");
+          return;
+        }
+        adminDiagMutationInFlight = true;
         try {
-          await apiFetchJson(API_BASE + "/admin/import-logs", {
+          const ok = await showCustomConfirm("Diagnose-Log in D1 und im Browser wirklich komplett leeren?", "🗑️ Logs leeren");
+          if (!ok) return;
+          setBusyState(true, "🗑️ Leere Diagnose-Logs in D1...");
+          const r = await apiFetchJson(API_BASE + "/admin/import-logs", {
             method: "POST",
+            noRetry: true,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "clear" })
           });
-        } catch (e) {}
-        showHudToast("🗑️ Diagnose-Logs geleert");
-        refreshDiagnosticLogMountDom();
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ Diagnose-Logs konnten nicht geleert werden: " + (r?.error || "Serverfehler"));
+            return;
+          }
+          clientDiagnosticLogState.logs = [];
+          clientDiagnosticLogState.summaryCounts = { SUBREQUEST_PAUSE: 0, SKIPPED_HEADER: 0, SKIPPED_JUNK: 0 };
+          saveClientDiagnosticLogsToStorage();
+          showHudToast("🗑️ Diagnose-Logs geleert");
+          refreshDiagnosticLogMountDom();
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Leeren der Diagnose-Logs: " + (err?.message || "unbekannt"));
+        } finally {
+          adminDiagMutationInFlight = false;
+          setBusyState(false);
+        }
       }
 
       let rehealConflictsInFlight = false;
@@ -380,6 +402,10 @@
       }
 
       async function quickAssignDiagLogEntryClient(diagIdx) {
+        if (adminDiagMutationInFlight) {
+          showHudToast("⏳ Diagnose-Aktion läuft bereits...");
+          return;
+        }
         loadClientDiagnosticLogsFromStorage();
         const item = clientDiagnosticLogState.logs[diagIdx];
         if (!item) return;
@@ -395,6 +421,7 @@
           showHudToast("⚠️ Bitte eine gültige TMDb-ID eingeben!");
           return;
         }
+        adminDiagMutationInFlight = true;
         setBusyState(true, "🔧 Weise Eintrag direkt TMDb #" + newTmdbId + " zu...");
         try {
           const rawEntry = item.rawEntry && typeof item.rawEntry === "object"
@@ -426,6 +453,10 @@
               rawEntry
             })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
           if (r && r.ok) {
             item.status = "OK";
             item.tmdbId = newTmdbId;
@@ -452,7 +483,10 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Zuweisung fehlgeschlagen"));
           }
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei der Zuweisung: " + (err?.message || "unbekannt"));
         } finally {
+          adminDiagMutationInFlight = false;
           setBusyState(false);
         }
       }
@@ -1882,7 +1916,11 @@
         renderBackupImportBoxDom();
       }
 
+      let adminD1QueueActionInFlight = false;
+
       async function runServerD1QueueStepAdmin(rounds = 2) {
+        if (adminD1QueueActionInFlight) return;
+        adminD1QueueActionInFlight = true;
         setBusyState(true, "⏳ Verarbeite nächsten Batch aus der D1-Import-Warteschlange...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/import-queue", {
@@ -1890,33 +1928,49 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "step", rounds })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
           if (!r || !r.ok) {
             showHudToast("⚠️ " + (r?.error || "D1-Import-Batch konnte nicht ausgeführt werden."));
             return;
           }
           await loadAdminPanelView(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim D1-Import-Batch: " + (err?.message || "unbekannt"));
         } finally {
+          adminD1QueueActionInFlight = false;
           setBusyState(false);
         }
       }
 
       async function clearServerD1QueueAdmin() {
-        const ok = await showCustomConfirm("Gesamte D1-Import-Warteschlange wirklich leeren?", "🗑️ Queue leeren");
-        if (!ok) return;
-        setBusyState(true, "🗑️ Leere D1-Import-Warteschlange...");
+        if (adminD1QueueActionInFlight) return;
+        adminD1QueueActionInFlight = true;
         try {
+          const ok = await showCustomConfirm("Gesamte D1-Import-Warteschlange wirklich leeren?", "🗑️ Queue leeren");
+          if (!ok) return;
+          setBusyState(true, "🗑️ Leere D1-Import-Warteschlange...");
           const r = await apiFetchJson(API_BASE + "/admin/import-queue", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "clear" })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
           if (!r || !r.ok) {
             showHudToast("⚠️ " + (r?.error || "D1-Warteschlange konnte nicht geleert werden."));
             return;
           }
           showHudToast("🗑️ D1-Warteschlange geleert");
           await loadAdminPanelView(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Leeren der D1-Warteschlange: " + (err?.message || "unbekannt"));
         } finally {
+          adminD1QueueActionInFlight = false;
           setBusyState(false);
         }
       }
@@ -4393,23 +4447,37 @@
         await openReportCorrectionWorkflowClient(found);
       }
 
+      let adminVipToggleInFlight = false;
+
       async function toggleUserVipAdmin(targetTelegramId, nextVipState) {
-        const r = await apiFetchJson(API_BASE + "/admin/vip", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ telegramId: targetTelegramId, isVip: Boolean(nextVipState) })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "VIP-Status konnte nicht gespeichert werden."));
-          return;
+        if (adminVipToggleInFlight) return;
+        adminVipToggleInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/vip", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ telegramId: targetTelegramId, isVip: Boolean(nextVipState) })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "VIP-Status konnte nicht gespeichert werden."));
+            return;
+          }
+          if (r.user && state.authUser && String(state.authUser.telegramId) === String(targetTelegramId)) {
+            state.authUser = r.user;
+            updateSyncBadge();
+          }
+          clearClientMediaCaches();
+          showHudToast(nextVipState ? "🌟 VIP-Status aktiviert" : "⚪ VIP-Status entzogen");
+          await loadAdminPanelView();
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Speichern des VIP-Status: " + (err?.message || "unbekannt"));
+        } finally {
+          adminVipToggleInFlight = false;
         }
-        if (r.user && state.authUser && String(state.authUser.telegramId) === String(targetTelegramId)) {
-          state.authUser = r.user;
-          updateSyncBadge();
-        }
-        clearClientMediaCaches();
-        showHudToast(nextVipState ? "🌟 VIP-Status aktiviert" : "⚪ VIP-Status entzogen");
-        loadAdminPanelView();
       }
 
       let adminMediaCrudInFlight = false;
@@ -4669,43 +4737,63 @@
         }
       }
 
+      let adminInboxActionInFlight = false;
+
       async function toggleAdminChannelInboxChatClient(targetChatId, nextEnabled, chatTitle, chatType) {
-        const r = await apiFetchJson(API_BASE + "/admin/ingest-inbox/toggle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId: targetChatId, enabled: Boolean(nextEnabled), title: chatTitle, type: chatType })
-        });
-        if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-          showHudToast("⛔ Abgebrochen (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
-          return;
+        if (adminInboxActionInFlight) return;
+        adminInboxActionInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/ingest-inbox/toggle", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId: targetChatId, enabled: Boolean(nextEnabled), title: chatTitle, type: chatType })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Abgebrochen (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
+            return;
+          }
+          showHudToast(nextEnabled ? "🟢 Auto-Ingest aktiviert" : "⚪ Auto-Ingest pausiert");
+          await refreshAdminChannelInboxClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Umschalten des Auto-Ingest: " + (err?.message || "unbekannt"));
+        } finally {
+          adminInboxActionInFlight = false;
         }
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
-          return;
-        }
-        showHudToast(nextEnabled ? "🟢 Auto-Ingest aktiviert" : "⚪ Auto-Ingest pausiert");
-        await refreshAdminChannelInboxClient(true);
       }
 
       async function toggleAdminChannelInboxArchiveMirrorClient(targetChatId, nextArchEnabled, chatTitle, chatType) {
-        const r = await apiFetchJson(API_BASE + "/admin/ingest-inbox/toggle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId: targetChatId, archiveMirrorEnabled: Boolean(nextArchEnabled), title: chatTitle, type: chatType })
-        });
-        if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-          showHudToast("⛔ Abgebrochen (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
-          return;
+        if (adminInboxActionInFlight) return;
+        adminInboxActionInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/ingest-inbox/toggle", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId: targetChatId, archiveMirrorEnabled: Boolean(nextArchEnabled), title: chatTitle, type: chatType })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Abgebrochen (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Live-Archiv-Status konnte nicht geändert werden."));
+            return;
+          }
+          showHudToast(nextArchEnabled ? "🗂️ Live-Archiv für diese Quelle aktiviert" : "⚪ Live-Archiv für diese Quelle pausiert");
+          await refreshAdminChannelInboxClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Umschalten des Live-Archivs: " + (err?.message || "unbekannt"));
+        } finally {
+          adminInboxActionInFlight = false;
         }
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Live-Archiv-Status konnte nicht geändert werden."));
-          return;
-        }
-        showHudToast(nextArchEnabled ? "🗂️ Live-Archiv für diese Quelle aktiviert" : "⚪ Live-Archiv für diese Quelle pausiert");
-        await refreshAdminChannelInboxClient(true);
       }
 
       async function flushAdminChannelInboxServerClient(targetChatId) {
+        if (adminInboxActionInFlight) return;
+        adminInboxActionInFlight = true;
         setBusyState(true, "⚡ Verarbeite nächsten 6er Server-Batch...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/ingest-inbox/flush", {
@@ -4724,7 +4812,10 @@
           const res = r.result || {};
           showHudToast("✅ Verarbeitet: " + Number(res.processedVideos || 0) + " (👍" + Number(res.added || 0) + " 🔥" + Number(res.upgraded || 0) + " 👀" + Number(res.review || 0) + ")");
           await refreshAdminChannelInboxClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Server-Flush: " + (err?.message || "unbekannt"));
         } finally {
+          adminInboxActionInFlight = false;
           setBusyState(false);
         }
       }
@@ -5998,6 +6089,9 @@
           showHudToast("✅ Index-Kanäle & Archiv-Einstellungen gespeichert!");
           d.cfgHydrated = false;
           await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          d.error = "Netzwerkfehler beim Speichern der Konfiguration: " + (err?.message || "unbekannt");
+          showHudToast("⚠️ " + d.error);
         } finally {
           d.savingConfig = false;
           renderAdminHistoryScanDomInPlace();
@@ -6029,6 +6123,9 @@
           d.validationResult = r;
           showHudToast(r.readyToCrawl ? "✅ Alle aktiven Index-Kanäle bereit!" : "⚠️ Bitte Prüf-Hinweise bei den Kanälen beachten.");
           await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          d.error = "Netzwerkfehler bei der Kanal-Prüfung: " + (err?.message || "unbekannt");
+          showHudToast("⚠️ " + d.error);
         } finally {
           d.validatingPool = false;
           renderAdminHistoryScanDomInPlace();
@@ -6061,6 +6158,7 @@
           });
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
             d.error = "⛔ HTTP " + Number(r._httpStatus || 403) + ": " + (r.error || "Keine Admin-Rechte.");
+            showHudToast(d.error);
             return;
           }
           d.sourceValidationResult = r?.sourceResult || { ok: false, error: r?.error || "Quelle konnte nicht geprüft werden." };
@@ -6069,6 +6167,9 @@
           } else {
             showHudToast("⚠️ " + (d.sourceValidationResult.error || "Quelle hat ein Problem."));
           }
+        } catch (err) {
+          d.error = "Netzwerkfehler bei der Quellen-Prüfung: " + (err?.message || "unbekannt");
+          showHudToast("⚠️ " + d.error);
         } finally {
           d.validatingSource = false;
           renderAdminHistoryScanDomInPlace();
@@ -6124,75 +6225,108 @@
           showHudToast("🚀 Verlaufs-Job #" + Number(r.job?.id || 0) + " angelegt!");
           d.sourceValidationResult = null;
           await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          d.error = "Netzwerkfehler beim Anlegen des Jobs: " + (err?.message || "unbekannt");
+          showHudToast("⚠️ " + d.error);
         } finally {
           d.creatingJob = false;
           renderAdminHistoryScanDomInPlace();
         }
       }
 
+      let adminHistoryActionInFlight = false;
+
       async function runHistoryJobActionClient(jobId, action) {
-        const d = window._adminHistoryData;
-        if (action === "delete") d.pendingDeleteJobId = 0;
-        if (action === "pause" && window._historyTurboState?.running && Number(window._historyTurboState.jobId) === Number(jobId)) {
-          stopHistoryBrowserTurboClient();
+        if (adminHistoryActionInFlight) return;
+        adminHistoryActionInFlight = true;
+        try {
+          const d = window._adminHistoryData;
+          if (action === "delete") d.pendingDeleteJobId = 0;
+          if (action === "pause" && window._historyTurboState?.running && Number(window._historyTurboState.jobId) === Number(jobId)) {
+            stopHistoryBrowserTurboClient();
+          }
+          const r = await apiFetchJson(API_BASE + "/admin/history-jobs/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jobId, action })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": " + (r.error || "Keine Admin-Rechte."));
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Aktion fehlgeschlagen."));
+            return;
+          }
+          showHudToast("✅ Job #" + jobId + " aktualisiert.");
+          await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei Job-Aktion: " + (err?.message || "unbekannt"));
+        } finally {
+          adminHistoryActionInFlight = false;
         }
-        const r = await apiFetchJson(API_BASE + "/admin/history-jobs/action", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jobId, action })
-        });
-        if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-          showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": " + (r.error || "Keine Admin-Rechte."));
-          return;
-        }
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Aktion fehlgeschlagen."));
-          return;
-        }
-        showHudToast("✅ Job #" + jobId + " aktualisiert.");
-        await refreshAdminHistoryScanClient(true);
       }
 
       async function flushHistoryProbeDeletesClient() {
-        const r = await apiFetchJson(API_BASE + "/admin/history-jobs/action", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "flush_deletes" })
-        });
-        if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-          showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": Keine Admin-Rechte.");
-          return;
+        if (adminHistoryActionInFlight) return;
+        adminHistoryActionInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/history-jobs/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "flush_deletes" })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": Keine Admin-Rechte.");
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Rest-Probes konnten nicht gelöscht werden."));
+            return;
+          }
+          showHudToast("🧹 " + Number(r?.deleted || 0) + " Rest-Probes gelöscht" + (Number(r?.remaining || 0) > 0 ? (" (" + Number(r.remaining) + " offen)") : "!"));
+          await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Löschen der Rest-Probes: " + (err?.message || "unbekannt"));
+        } finally {
+          adminHistoryActionInFlight = false;
         }
-        showHudToast("🧹 " + Number(r?.deleted || 0) + " Rest-Probes gelöscht" + (Number(r?.remaining || 0) > 0 ? (" (" + Number(r.remaining) + " offen)") : "!"));
-        await refreshAdminHistoryScanClient(true);
       }
 
       async function runHistoryArchiveActionClient(action) {
-        const r = await apiFetchJson(API_BASE + "/admin/history-archive/action", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action })
-        });
-        if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-          showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": Keine Admin-Rechte.");
-          return;
+        if (adminHistoryActionInFlight) return;
+        adminHistoryActionInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/history-archive/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action })
+          });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ HTTP " + Number(r._httpStatus || 403) + ": Keine Admin-Rechte.");
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Archiv-Aktion fehlgeschlagen."));
+            return;
+          }
+          if (action === "step") {
+            showHudToast(r.waiting
+              ? ("⏳ Archiv-Pacing aktiv – bitte " + Math.ceil(Number(r.waitMs || 3000) / 1000) + "s warten.")
+              : ("🗂️ " + Number(r.postedCount || 0) + " Medien ins Archiv gesendet (" + Number(r.newTopicsCreated || 0) + " neue Themen)."));
+          } else if (action === "release_held") {
+            showHudToast("🔓 " + Number(r.released || 0) + " zurückgehaltene Archiv-Einträge freigegeben!");
+          } else if (action === "retry_failed") {
+            showHudToast("🔁 " + Number(r.retried || 0) + " fehlgeschlagene Archiv-Einträge erneut eingereiht!");
+          } else if (action === "sync_directory") {
+            showHudToast("📌 Inhaltsverzeichnis aktualisiert (" + Number(r.topicCount || 0) + " Themen · " + Number(r.totalPostedFiles || 0) + " Dateien)!");
+          }
+          await refreshAdminHistoryScanClient(true);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei Archiv-Aktion: " + (err?.message || "unbekannt"));
+        } finally {
+          adminHistoryActionInFlight = false;
         }
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Archiv-Aktion fehlgeschlagen."));
-          return;
-        }
-        if (action === "step") {
-          showHudToast(r.waiting
-            ? ("⏳ Archiv-Pacing aktiv – bitte " + Math.ceil(Number(r.waitMs || 3000) / 1000) + "s warten.")
-            : ("🗂️ " + Number(r.postedCount || 0) + " Medien ins Archiv gesendet (" + Number(r.newTopicsCreated || 0) + " neue Themen)."));
-        } else if (action === "release_held") {
-          showHudToast("🔓 " + Number(r.released || 0) + " zurückgehaltene Archiv-Einträge freigegeben!");
-        } else if (action === "retry_failed") {
-          showHudToast("🔁 " + Number(r.retried || 0) + " fehlgeschlagene Archiv-Einträge erneut eingereiht!");
-        } else if (action === "sync_directory") {
-          showHudToast("📌 Inhaltsverzeichnis aktualisiert (" + Number(r.topicCount || 0) + " Themen · " + Number(r.totalPostedFiles || 0) + " Dateien)!");
-        }
-        await refreshAdminHistoryScanClient(true);
       }
 
       async function runHistoryD1HygieneClient() {
@@ -6222,6 +6356,9 @@
             Number(r.cacheDeleted || 0) + " abgelaufene Cache-Einträge bereinigt.";
           d.lastHygieneSummary = summaryMsg;
           showHudToast(summaryMsg);
+        } catch (err) {
+          d.error = "Netzwerkfehler bei der D1-Hygiene: " + (err?.message || "unbekannt");
+          showHudToast("⚠️ " + d.error);
         } finally {
           d.runningHygiene = false;
           renderAdminHistoryScanDomInPlace();
@@ -6262,7 +6399,12 @@
         const maxAttempts = 5;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           if (tb.stopRequested) return { ok: false, _stopped: true };
-          const r = await apiFetchJson(url, opts);
+          let r = null;
+          try {
+            r = await apiFetchJson(url, opts);
+          } catch (netErr) {
+            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+          }
           const status = Number(r?._httpStatus || (r?.ok ? 200 : 0));
 
           // HARTER ABBRUCH BEI HTTP 401 / 403 – sofort stoppen, niemals endlos weiterfeuern!
@@ -6469,7 +6611,12 @@
         const maxAttempts = 5;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           if (atb.stopRequested) return { ok: false, _stopped: true };
-          const r = await apiFetchJson(url, opts);
+          let r = null;
+          try {
+            r = await apiFetchJson(url, opts);
+          } catch (netErr) {
+            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+          }
           const status = Number(r?._httpStatus || (r?.ok ? 200 : 0));
 
           // HARTER ABBRUCH BEI HTTP 401 / 403 – sofort stoppen, niemals endlos weiterfeuern!
@@ -6612,6 +6759,11 @@
             }
             await waitWithArchiveTurboCountdownClient(waitMs);
           }
+        } catch (err) {
+          atb.phase = "error";
+          atb.lastError = "Unerwarteter Fehler im Archiv-Turbo: " + (err?.message || "unbekannt");
+          atb.statusText = "⛔ Archiv-Browser-Turbo gestoppt.";
+          showHudToast("⚠️ " + atb.lastError);
         } finally {
           atb.running = false;
           atb.countdownSec = 0;
@@ -6774,6 +6926,11 @@
               : ("⏱️ Respektiere Telegram-Limit (15/Min je Index-Kanal) – nächster Schritt in");
             await waitWithHistoryTurboCountdownClient(waitMs);
           }
+        } catch (err) {
+          tb.phase = "error";
+          tb.lastError = "Unerwarteter Fehler im Verlaufs-Turbo: " + (err?.message || "unbekannt");
+          tb.statusText = "⛔ Verlaufs-Scan gestoppt.";
+          showHudToast("⚠️ " + tb.lastError);
         } finally {
           tb.running = false;
           tb.countdownSec = 0;
@@ -6796,47 +6953,114 @@
       }
       /* @TMA_LAZY_ADMIN_JS_END */
 
+      let tmdbSyncActionInFlight = false;
+
       async function startTmdbAuth() {
+        if (tmdbSyncActionInFlight) return;
+        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
         if (st) st.textContent = "⏳ Erstelle TMDB-Freigabelink...";
-        const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_token" }) });
-        if (r.ok && r.requestToken) {
-          state.pendingTmdbToken = r.requestToken;
-          if (typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient() && tg && typeof tg.openLink === "function") tg.openLink(r.authUrl);
-          else openExternalUrlSafe(r.authUrl);
-          loadSettingsView();
-          const st2 = document.getElementById("tmdbSyncStatus");
-          if (st2) st2.textContent = "👉 Bitte im geöffneten TMDB-Fenster auf 'Approve / Zulassen' tippen und danach auf '✅ 2. Nach Freigabe hier bestätigen' klicken.";
-        } else if (st) {
-          st.textContent = "⚠️ Fehler: " + (r.error || "Token konnte nicht erstellt werden.");
+        try {
+          const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_token" }) });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const msg = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 401) + "): Bitte neu einloggen.";
+            if (st) st.textContent = msg;
+            showHudToast(msg);
+            return;
+          }
+          if (r && r.ok && r.requestToken) {
+            state.pendingTmdbToken = r.requestToken;
+            if (typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient() && tg && typeof tg.openLink === "function") tg.openLink(r.authUrl);
+            else openExternalUrlSafe(r.authUrl);
+            await loadSettingsView();
+            const st2 = document.getElementById("tmdbSyncStatus");
+            if (st2) st2.textContent = "👉 Bitte im geöffneten TMDB-Fenster auf 'Approve / Zulassen' tippen und danach auf '✅ 2. Nach Freigabe hier bestätigen' klicken.";
+          } else if (st) {
+            st.textContent = "⚠️ Fehler: " + (r?.error || "Token konnte nicht erstellt werden.");
+          }
+        } catch (err) {
+          const msg = "⚠️ Netzwerkfehler beim Erstellen des TMDB-Links: " + (err?.message || "unbekannt");
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+        } finally {
+          tmdbSyncActionInFlight = false;
         }
       }
       async function completeTmdbAuth() {
+        if (tmdbSyncActionInFlight) return;
+        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
         if (st) st.textContent = "⏳ Verbinde TMDB-Konto & synchronisiere Merkliste...";
-        const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_session", requestToken: state.pendingTmdbToken }) });
-        if (r.ok) {
-          state.pendingTmdbToken = "";
-          await loadSettingsView();
-          const st2 = document.getElementById("tmdbSyncStatus");
-          if (st2) st2.textContent = "✅ Verbunden! " + (r.syncResult?.importedCount || 0) + " Titel von TMDB importiert & " + (r.syncResult?.pushedCount || 0) + " zu TMDB übertragen.";
-        } else if (st) {
-          st.textContent = "⚠️ " + (r.error || "Freigabe wurde auf TMDB noch nicht bestätigt.");
+        try {
+          const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_session", requestToken: state.pendingTmdbToken }) });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const msg = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 401) + "): Bitte neu einloggen.";
+            if (st) st.textContent = msg;
+            showHudToast(msg);
+            return;
+          }
+          if (r && r.ok) {
+            state.pendingTmdbToken = "";
+            await loadSettingsView();
+            const st2 = document.getElementById("tmdbSyncStatus");
+            if (st2) st2.textContent = "✅ Verbunden! " + (r.syncResult?.importedCount || 0) + " Titel von TMDB importiert & " + (r.syncResult?.pushedCount || 0) + " zu TMDB übertragen.";
+          } else if (st) {
+            st.textContent = "⚠️ " + (r?.error || "Freigabe wurde auf TMDB noch nicht bestätigt.");
+          }
+        } catch (err) {
+          const msg = "⚠️ Netzwerkfehler beim Verbinden mit TMDB: " + (err?.message || "unbekannt");
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+        } finally {
+          tmdbSyncActionInFlight = false;
         }
       }
       async function runTmdbSyncNow() {
+        if (tmdbSyncActionInFlight) return;
+        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
         if (st) st.textContent = "⏳ Synchronisiere mit TMDB...";
-        const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "sync_now" }) });
-        if (st) {
-          st.textContent = r.ok
-            ? ("✅ Sync abgeschlossen: " + r.importedCount + " neu von TMDB importiert, " + r.pushedCount + " zu TMDB übertragen.")
-            : ("⚠️ " + (r.error || "Synchronisierung fehlgeschlagen."));
+        try {
+          const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "sync_now" }) });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const msg = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 401) + "): Bitte neu einloggen.";
+            if (st) st.textContent = msg;
+            showHudToast(msg);
+            return;
+          }
+          if (st) {
+            st.textContent = (r && r.ok)
+              ? ("✅ Sync abgeschlossen: " + Number(r.importedCount || 0) + " neu von TMDB importiert, " + Number(r.pushedCount || 0) + " zu TMDB übertragen.")
+              : ("⚠️ " + (r?.error || "Synchronisierung fehlgeschlagen."));
+          }
+        } catch (err) {
+          const msg = "⚠️ Netzwerkfehler bei der TMDB-Synchronisierung: " + (err?.message || "unbekannt");
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+        } finally {
+          tmdbSyncActionInFlight = false;
         }
       }
       async function disconnectTmdbSync() {
-        await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "disconnect" }) });
-        loadSettingsView();
+        if (tmdbSyncActionInFlight) return;
+        tmdbSyncActionInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "disconnect" }) });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 401) + "): Bitte neu einloggen.");
+            return;
+          }
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "TMDB-Verbindung konnte nicht getrennt werden."));
+            return;
+          }
+          showHudToast("🔌 TMDB-Verbindung getrennt");
+          await loadSettingsView();
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Trennen von TMDB: " + (err?.message || "unbekannt"));
+        } finally {
+          tmdbSyncActionInFlight = false;
+        }
       }
 
       function saveCachedAuthUserSnapshot(tok, userObj, hasInit) {
