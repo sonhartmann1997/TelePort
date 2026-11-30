@@ -4514,14 +4514,19 @@
         }
 
         // --- 1-Klick TV-Anmeldung (6-stelliger Einmal-Code) ---
+        let tvPairRunSeq = 0;
+        let tvPairApproveInFlight = false;
+
         function stopTvPairPollClient() {
+          tvPairRunSeq++;
           if (activeTvPairTimer) { clearTimeout(activeTvPairTimer); activeTvPairTimer = null; }
           if (activeTvPairCountdownTimer) { clearInterval(activeTvPairCountdownTimer); activeTvPairCountdownTimer = null; }
         }
 
         async function startTvPairLoginClient() {
           if (typeof stopBotCodePollClient === "function") stopBotCodePollClient();
-          else stopTvPairPollClient();
+          stopTvPairPollClient();
+          const mySeq = tvPairRunSeq;
           const box = document.getElementById("tvPairChallengeBox");
           if (box) box.innerHTML = '<div style="font-size:12px;color:#34d399;padding:8px 0">⏳ Erzeuge 6-stelligen TV-Anmeldecode...</div>';
           try {
@@ -4530,20 +4535,22 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({})
             });
+            if (mySeq !== tvPairRunSeq || (state && state.isAuthenticated)) return;
+            const liveBox = document.getElementById("tvPairChallengeBox");
+            if (!liveBox) return;
             if (!r || !r.ok || !r.code || !r.claimToken) {
-              if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ Konnte TV-Code nicht erstellen.</div>';
+              liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(r?.error || "Konnte TV-Code nicht erstellen.") + '</div>';
               return;
             }
             const formatted = String(r.code).replace(/^(\\d{3})(\\d{3})$/, "$1 $2");
             const expAt = Number(r.expiresAt || (Date.now() + 180000));
-            if (box) {
-              box.innerHTML =
-                '<div style="margin-top:8px;padding:12px;border-radius:10px;background:rgba(6,10,20,0.88);border:1px solid rgba(52,211,153,0.45);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center">' +
-                  '<div class="tv-pair-code-display">' + esc(formatted) + '</div>' +
-                  '<div id="tvPairStatusText" style="font-size:12px;color:#cbd5e1">⏳ Warte auf Freigabe vom Handy (<span id="tvPairCountdownSec">180</span>s)...</div>' +
-                '</div>';
-            }
+            liveBox.innerHTML =
+              '<div style="margin-top:8px;padding:12px;border-radius:10px;background:rgba(6,10,20,0.88);border:1px solid rgba(52,211,153,0.45);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center">' +
+                '<div class="tv-pair-code-display">' + esc(formatted) + '</div>' +
+                '<div id="tvPairStatusText" style="font-size:12px;color:#cbd5e1">⏳ Warte auf Freigabe vom Handy (<span id="tvPairCountdownSec">180</span>s)...</div>' +
+              '</div>';
             activeTvPairCountdownTimer = setInterval(() => {
+              if (mySeq !== tvPairRunSeq) { stopTvPairPollClient(); return; }
               if (typeof document !== "undefined" && document.hidden) return;
               const cdEl = document.getElementById("tvPairCountdownSec");
               if (!cdEl) { stopTvPairPollClient(); return; }
@@ -4559,7 +4566,10 @@
             let tvPairPollInFlight = false;
             let tvPairErrCount = 0;
             const runTvPairPollTick = async () => {
-              if (!document.getElementById("tvPairStatusText") || (state && state.isAuthenticated)) { stopTvPairPollClient(); return; }
+              if (mySeq !== tvPairRunSeq || !document.getElementById("tvPairStatusText") || (state && state.isAuthenticated)) {
+                if (mySeq === tvPairRunSeq) stopTvPairPollClient();
+                return;
+              }
               if (Date.now() >= expAt) {
                 stopTvPairPollClient();
                 const st = document.getElementById("tvPairStatusText");
@@ -4582,7 +4592,10 @@
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ claimToken })
                 });
-                if (state && state.isAuthenticated) { stopTvPairPollClient(); return; }
+                if (mySeq !== tvPairRunSeq || (state && state.isAuthenticated)) {
+                  if (mySeq === tvPairRunSeq) stopTvPairPollClient();
+                  return;
+                }
                 const stCode = Number(pr?._httpStatus || 0);
                 if (stCode === 400 || stCode === 401 || stCode === 403) {
                   stopTvPairPollClient();
@@ -4625,19 +4638,22 @@
               } finally {
                 tvPairPollInFlight = false;
               }
-              if (document.getElementById("tvPairStatusText") && !(state && state.isAuthenticated)) {
+              if (mySeq === tvPairRunSeq && document.getElementById("tvPairStatusText") && !(state && state.isAuthenticated)) {
                 activeTvPairTimer = setTimeout(runTvPairPollTick, nextDelayMs);
-              } else {
+              } else if (mySeq === tvPairRunSeq) {
                 stopTvPairPollClient();
               }
             };
             activeTvPairTimer = setTimeout(runTvPairPollTick, 3000);
           } catch (err) {
-            if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
+            if (mySeq !== tvPairRunSeq) return;
+            const liveBox = document.getElementById("tvPairChallengeBox");
+            if (liveBox) liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
           }
         }
 
         async function submitTvPairApproveClient() {
+          if (tvPairApproveInFlight) return;
           const inp = document.getElementById("tvPairApproveCodeInp");
           const fb = document.getElementById("tvPairApproveFeedback");
           const code = String(inp ? inp.value : "").replace(/[^0-9]/g, "").trim();
@@ -4645,6 +4661,7 @@
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Bitte den 6-stelligen Code vom Fernseher eingeben."; }
             return;
           }
+          tvPairApproveInFlight = true;
           if (fb) { fb.style.color = "#38bdf8"; fb.textContent = "⏳ Gebe Fernseher frei..."; }
           try {
             const r = await apiFetchJson(API_BASE + "/auth/tv-pair/approve", {
@@ -4662,6 +4679,8 @@
             setTimeout(() => refreshTvSyncDevicesLazyClient(true), 3500);
           } catch (err) {
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (err?.message || "Fehler"); }
+          } finally {
+            tvPairApproveInFlight = false;
           }
         }
 
@@ -4670,8 +4689,11 @@
           tvLastActivityAt = Date.now();
         }
 
+        let tvDisconnectGraceTimer = null;
+
         function teardownTvReceiverPeer() {
           tvP2pConnected = false;
+          if (tvDisconnectGraceTimer) { clearTimeout(tvDisconnectGraceTimer); tvDisconnectGraceTimer = null; }
           if (tvP2pHeartbeatCheckTimer) { clearInterval(tvP2pHeartbeatCheckTimer); tvP2pHeartbeatCheckTimer = null; }
           try { if (tvDataChannel) tvDataChannel.close(); } catch (_e) {}
           try { if (tvPeerConn) tvPeerConn.close(); } catch (_e) {}
@@ -4827,8 +4849,23 @@
             };
 
             pc.onconnectionstatechange = () => {
-              if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
-                if (tvPeerConn === pc) handleTvPeerLost();
+              if (tvPeerConn !== pc) return;
+              if (pc.connectionState === "connected") {
+                if (tvDisconnectGraceTimer) { clearTimeout(tvDisconnectGraceTimer); tvDisconnectGraceTimer = null; }
+                return;
+              }
+              if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+                handleTvPeerLost();
+                return;
+              }
+              if (pc.connectionState === "disconnected") {
+                if (tvDisconnectGraceTimer) clearTimeout(tvDisconnectGraceTimer);
+                tvDisconnectGraceTimer = setTimeout(() => {
+                  tvDisconnectGraceTimer = null;
+                  if (tvPeerConn === pc && pc.connectionState === "disconnected") {
+                    handleTvPeerLost();
+                  }
+                }, 3500);
               }
             };
 
@@ -5150,7 +5187,10 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ action: "list" })
               });
-              if (r && r.ok && Array.isArray(r.devices)) {
+              if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+                cachedOnlineTvs = [];
+                lastTvListFetchAt = Date.now();
+              } else if (r && r.ok && Array.isArray(r.devices)) {
                 cachedOnlineTvs = r.devices;
                 lastTvListFetchAt = Date.now();
               }
@@ -5165,9 +5205,15 @@
           return tvListFetchPromise;
         }
 
+        let phoneDisconnectGraceTimer = null;
+        let phoneIceFinalizeTimer = null;
+        let phoneP2pScrollTrailingTimer = null;
+
         function teardownPhonePeer(clearReconnect = false) {
           if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
           if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
+          if (phoneDisconnectGraceTimer) { clearTimeout(phoneDisconnectGraceTimer); phoneDisconnectGraceTimer = null; }
+          if (phoneIceFinalizeTimer) { clearTimeout(phoneIceFinalizeTimer); phoneIceFinalizeTimer = null; }
           if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
           if (clearReconnect && phoneP2pReconnectTimer) { clearTimeout(phoneP2pReconnectTimer); phoneP2pReconnectTimer = null; }
           try { if (phoneDataChannel) phoneDataChannel.close(); } catch (_e) {}
@@ -5179,9 +5225,15 @@
         function sendTvSyncPayloadFromPhone(eventObj, immediate = false) {
           if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
           // Sofortige Aktionen (detail:open, view:sync, remote:back) brechen hängende Scroll-Timer ab -> keine Event-Kollision!
-          if (immediate && phoneScrollThrottleTimer) {
-            clearTimeout(phoneScrollThrottleTimer);
-            phoneScrollThrottleTimer = null;
+          if (immediate) {
+            if (phoneScrollThrottleTimer) {
+              clearTimeout(phoneScrollThrottleTimer);
+              phoneScrollThrottleTimer = null;
+            }
+            if (phoneP2pScrollTrailingTimer) {
+              clearTimeout(phoneP2pScrollTrailingTimer);
+              phoneP2pScrollTrailingTimer = null;
+            }
           }
           if (phoneDataChannel && phoneDataChannel.readyState === "open") {
             try {
@@ -5192,10 +5244,19 @@
           // Fallback Relay via D1 (0 KV writes, server-seitig streng monotoner seq)
           const targetTvId = phoneControllingTvId;
           const doPush = () => {
+            if (!phoneControllingTvId || phoneControllingTvId !== targetTvId) return;
             apiFetchJson(API_BASE + "/tv-sync/state", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ action: "push", targetTvId, event: eventObj })
+            }).then((r) => {
+              if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+                if (phoneControllingTvId === targetTvId) {
+                  cachedOnlineTvs = [];
+                  stopPhoneTvControlClient(true);
+                  showHudToast("🔐 Sitzung abgelaufen – TV-Steuerung getrennt. Bitte neu anmelden.");
+                }
+              }
             }).catch(() => {});
           };
           if (immediate) {
@@ -5309,8 +5370,23 @@
 
             ch.onclose = handlePhonePeerDrop;
             pc.onconnectionstatechange = () => {
-              if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+              if (phonePeerConn !== pc) return;
+              if (pc.connectionState === "connected") {
+                if (phoneDisconnectGraceTimer) { clearTimeout(phoneDisconnectGraceTimer); phoneDisconnectGraceTimer = null; }
+                return;
+              }
+              if (pc.connectionState === "failed" || pc.connectionState === "closed") {
                 handlePhonePeerDrop();
+                return;
+              }
+              if (pc.connectionState === "disconnected") {
+                if (phoneDisconnectGraceTimer) clearTimeout(phoneDisconnectGraceTimer);
+                phoneDisconnectGraceTimer = setTimeout(() => {
+                  phoneDisconnectGraceTimer = null;
+                  if (phonePeerConn === pc && pc.connectionState === "disconnected") {
+                    handlePhonePeerDrop();
+                  }
+                }, 3500);
               }
             };
 
@@ -5319,7 +5395,7 @@
             await waitForIceGatheringComplete(pc, 1500, 350);
             if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId) return;
             const finalOffer = pc.localDescription || offer;
-            await apiFetchJson(API_BASE + "/tv-sync/signal", {
+            const offerRes = await apiFetchJson(API_BASE + "/tv-sync/signal", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -5331,6 +5407,25 @@
                 ice: gatheredIce.slice(0, 20)
               })
             });
+            if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId) return;
+            if (offerRes && (offerRes._httpStatus === 401 || offerRes._httpStatus === 403 || offerRes._authError)) {
+              cachedOnlineTvs = [];
+              stopPhoneTvControlClient(true);
+              showHudToast("🔐 Sitzung abgelaufen – TV-Verbindung abgebrochen. Bitte neu anmelden.");
+              return;
+            }
+            if (!offerRes || !offerRes.ok) {
+              teardownPhonePeer(false);
+              if (phoneControllingTvId === targetTvId) {
+                phoneTransportMode = "relay";
+                renderSofaRemoteDock();
+                if (!phoneInitialViewSyncedForSession) {
+                  phoneInitialViewSyncedForSession = true;
+                  notifyTvSyncViewChangedClient();
+                }
+              }
+              return;
+            }
 
             let appliedAnswer = false;
             let appliedIceCount = 0;
@@ -5368,7 +5463,9 @@
                 }
                 if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
                   phoneSignalPollTimer = null;
-                  teardownPhonePeer(false);
+                  cachedOnlineTvs = [];
+                  stopPhoneTvControlClient(true);
+                  showHudToast("🔐 Sitzung abgelaufen – TV-Verbindung getrennt.");
                   return;
                 }
                 if (!r || !r.ok) {
@@ -5387,7 +5484,9 @@
                   // TV sendet Answer + alle ICE-Kandidaten gebündelt -> sekündliches Signaling-Polling sofort beenden!
                   if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
                   const remainingIceWaitMs = Math.max(4000, 26000 - (Date.now() - signalPollStartedAt));
-                  setTimeout(() => {
+                  if (phoneIceFinalizeTimer) clearTimeout(phoneIceFinalizeTimer);
+                  phoneIceFinalizeTimer = setTimeout(() => {
+                    phoneIceFinalizeTimer = null;
                     if (phonePeerConn === pc && phoneTransportMode !== "p2p") {
                       teardownPhonePeer(false);
                     }
@@ -5458,6 +5557,7 @@
           const wasActive = Boolean(phoneControllingTvId);
           teardownPhonePeer(true);
           if (phoneScrollThrottleTimer) { clearTimeout(phoneScrollThrottleTimer); phoneScrollThrottleTimer = null; }
+          if (phoneP2pScrollTrailingTimer) { clearTimeout(phoneP2pScrollTrailingTimer); phoneP2pScrollTrailingTimer = null; }
           if (phoneDebouncedViewSyncTimer) { clearTimeout(phoneDebouncedViewSyncTimer); phoneDebouncedViewSyncTimer = null; }
           phoneControllingTvId = "";
           phoneControllingTvLabel = "";
@@ -5552,7 +5652,6 @@
 
         let lastP2pScrollEmitAt = 0;
         let phoneP2pScrollRafPending = false;
-        let phoneP2pScrollTrailingTimer = null;
         if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
           window.addEventListener("scroll", () => {
             if (!phoneControllingTvId || isRemoteTvSyncApplying) return;

@@ -1917,7 +1917,10 @@
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ query: gqlQuery, variables: { search: q } })
       }, 3800);
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cancelResponseBody(res);
+        return null;
+      }
       const json = await res.json();
       const mediaList = json?.data?.Page?.media;
       if (!Array.isArray(mediaList) || mediaList.length === 0) return null;
@@ -2729,7 +2732,10 @@
     try {
       const url = `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(cleanTitle)}&embed[]=episodes&embed[]=cast&embed[]=seasons`;
       const res = await fetchWithTimeout(url, { headers: { accept: "application/json" } }, 4000);
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cancelResponseBody(res);
+        return null;
+      }
       const show = await res.json();
       if (!show || !show.id) return null;
 

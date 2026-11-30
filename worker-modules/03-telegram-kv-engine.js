@@ -2298,7 +2298,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
           }, 5000);
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2380,7 +2384,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           }, 4500);
-          return res.ok ? await res.json() : { ok: false, status: res.status };
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return { ok: false, status: res.status };
+          }
+          return await res.json();
         } catch (e) {
           return { ok: false, error: e?.message || "setChatMenuButton failed" };
         }
@@ -2520,7 +2528,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ commands })
           }, 4500);
-          return res.ok ? await res.json() : { ok: false, status: res.status };
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return { ok: false, status: res.status };
+          }
+          return await res.json();
         } catch (e) {
           return { ok: false, error: e?.message || "setMyCommands failed" };
         }
@@ -2688,7 +2700,7 @@
           }
 
           if (!res.ok) {
-            let errJson = await res.clone().json().catch(() => null);
+            let errJson = await res.json().catch(() => null);
             let errDesc = String(errJson?.description || "");
             if (res.status === 400 && body.message_thread_id && isTelegramThreadNotFoundError(errDesc)) {
               clearActiveChatThreadId(chatId);
@@ -2700,7 +2712,7 @@
                 _criticalSubrequest: true
               }, 6000);
               if (!res.ok) {
-                errJson = await res.clone().json().catch(() => null);
+                errJson = await res.json().catch(() => null);
                 errDesc = String(errJson?.description || "");
               }
             }
@@ -2716,11 +2728,16 @@
                   _criticalSubrequest: true
                 }, 6000);
               } else {
+                cancelResponseBody(res);
                 return null;
               }
             }
           }
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2785,7 +2802,7 @@
           }
 
           if (!res.ok) {
-            let errJson = await res.clone().json().catch(() => null);
+            let errJson = await res.json().catch(() => null);
             let errDesc = String(errJson?.description || "");
             if (res.status === 400 && body.message_thread_id && isTelegramThreadNotFoundError(errDesc)) {
               clearActiveChatThreadId(chatId);
@@ -2797,7 +2814,7 @@
                 _criticalSubrequest: true
               }, 7000);
               if (!res.ok) {
-                errJson = await res.clone().json().catch(() => null);
+                errJson = await res.json().catch(() => null);
                 errDesc = String(errJson?.description || "");
               }
             }
@@ -2819,11 +2836,16 @@
                   _criticalSubrequest: true
                 }, 7000);
               } else {
+                cancelResponseBody(res);
                 return null;
               }
             }
           }
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2839,7 +2861,11 @@
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 5000);
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2864,7 +2890,11 @@
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 5000);
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2897,7 +2927,7 @@
             return null;
           }
           if (!res.ok) {
-            const errJson = await res.clone().json().catch(() => null);
+            const errJson = await res.json().catch(() => null);
             const errDesc = String(errJson?.description || "").toLowerCase();
             // WICHTIG: Wenn sich der Nachrichtentext/Markup nicht geändert hat (z.B. erneuter Klick auf denselben Button),
             // NIEMALS den Plain-Text-Fallback ausführen, da sonst alle Markdown-Links verschwinden!
@@ -2920,10 +2950,15 @@
                 _criticalSubrequest: true
               }, 6000);
             } else {
+              cancelResponseBody(res);
               return null;
             }
           }
-          return res.ok ? await res.json() : null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
+          return await res.json();
         } catch (e) {
           return null;
         }
@@ -2937,12 +2972,13 @@
           const safeText = String(text || "").length > 198 ? (String(text).slice(0, 195) + "…") : String(text || "");
           const body = { callback_query_id: callbackQueryId, text: safeText, show_alert: showAlert };
           if (url && typeof url === "string") body.url = url;
-          await fetchWithTimeout(`${TELEGRAM_API}/answerCallbackQuery`, {
+          const res = await fetchWithTimeout(`${TELEGRAM_API}/answerCallbackQuery`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 4000);
+          cancelResponseBody(res);
         } catch (e) {}
       },
 
@@ -2977,9 +3013,7 @@
         try {
           trackStat("telegramCalls");
           const apiMeUrl = `https://api.telegram.org/bot${activeToken}/getMe`;
-          const res = typeof fetchWithTimeout === "function"
-            ? await fetchWithTimeout(apiMeUrl, {}, 3000)
-            : await fetch(apiMeUrl);
+          const res = await fetchWithTimeout(apiMeUrl, {}, 3000);
           if (res.ok) {
             const data = await res.json();
             if (data?.result?.username) {
@@ -2987,6 +3021,8 @@
               memoryFallback.set(cacheKey, data.result.username);
               return data.result.username;
             }
+          } else {
+            cancelResponseBody(res);
           }
           memoryFallback.set(failKey, Date.now());
         } catch (e) {
@@ -3000,13 +3036,19 @@
         try {
           trackStat("telegramCalls");
           const res = await fetchWithTimeout(`${TELEGRAM_API}/getFile?file_id=${encodeURIComponent(fileId)}`, {}, 4000);
-          if (!res.ok) return null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
           const data = await res.json();
           const filePath = data?.result?.file_path;
           if (!filePath) return null;
           const fileUrl = `https://api.telegram.org/file/bot${resolvedBotToken}/${filePath}`;
           const fileRes = await fetchWithTimeout(fileUrl, {}, 6000);
-          if (!fileRes.ok) return null;
+          if (!fileRes.ok) {
+            cancelResponseBody(fileRes);
+            return null;
+          }
           return await fileRes.text();
         } catch (e) {
           return null;
@@ -3235,13 +3277,16 @@
                         await replaceExportFileIdInD1(env, String(fileIdOrExportRef).trim(), harvestedFileId, mediaObj.file_unique_id || null);
                       }
                       if (fwdMsgId) {
-                        await fetchWithTimeout(`${apiBase}/deleteMessage`, {
+                        const delRes = await fetchWithTimeout(`${apiBase}/deleteMessage`, {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
                           body: JSON.stringify({ chat_id: harvestTargetChat, message_id: fwdMsgId }),
                           _criticalSubrequest: true
-                        }, 4000).catch(() => {});
+                        }, 4000).catch(() => null);
+                        cancelResponseBody(delRes);
                       }
+                    } else {
+                      cancelResponseBody(fwdRes);
                     }
                   } catch (e) {}
                 }
@@ -3272,6 +3317,7 @@
                   if (editRes.ok) {
                     coverEmbedded = true;
                   }
+                  cancelResponseBody(editRes);
                 } catch (e) {}
               }
 
@@ -3317,7 +3363,7 @@
             return null;
           }
           if (!res.ok && threadId) {
-            const vidErrJson = await res.clone().json().catch(() => null);
+            const vidErrJson = await res.json().catch(() => null);
             const vidErrDesc = String(vidErrJson?.description || "");
             if (res.status === 400 && isTelegramThreadNotFoundError(vidErrDesc)) {
               clearActiveChatThreadId(targetChatId);
@@ -3339,6 +3385,7 @@
           }
           // Falls Telegram das Cover-Bild ablehnt (z. B. temporärer Fetch-Fehler bei Bild-URL), versuche sendVideo ohne cover
           if (!res.ok && usedCover) {
+            cancelResponseBody(res);
             usedCover = false;
             const fallbackVideoBody = { ...videoBody };
             delete fallbackVideoBody.cover;
@@ -3355,6 +3402,7 @@
             }
           }
           if (!res.ok) {
+            cancelResponseBody(res);
             usedCover = false;
             const docBody = {
               chat_id: targetChatId,
@@ -3375,7 +3423,10 @@
               return null;
             }
           }
-          if (!res.ok) return null;
+          if (!res.ok) {
+            cancelResponseBody(res);
+            return null;
+          }
           const jsonRes = await res.json().catch(() => ({ ok: true }));
           return {
             ...jsonRes,

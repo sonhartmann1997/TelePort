@@ -443,12 +443,16 @@
         openInBot(state.type === "s" ? "discover_series" : "discover_movies");
       }
 
+      let shareActionInFlight = false;
+
       async function shareItemFromTma(typeCode, id) {
+        if (shareActionInFlight) return;
         const d = state.activeDetails;
         const botName = state.botUsername || "";
         const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
         const inRealTg = isRealTelegramMiniAppClient();
         if (inRealTg && liveTg && typeof liveTg.shareMessage === "function" && state && state.isAuthenticated) {
+          shareActionInFlight = true;
           setBusyState(true, "📤 Bereite 1-Klick-Empfehlung vor...");
           try {
             const prep = await apiFetchJson(API_BASE + "/prepare-share", {
@@ -467,6 +471,7 @@
             }
           } catch (_e) {
           } finally {
+            shareActionInFlight = false;
             setBusyState(false);
           }
         }
@@ -518,6 +523,8 @@
       }
 
       async function sendSharePostToBotChat(typeCode, id) {
+        if (shareActionInFlight) return;
+        shareActionInFlight = true;
         setBusyState(true, "📤 Sende einheitlichen Teilen-Post in deinen Bot-Chat...");
         try {
           const r = await apiFetchJson(API_BASE + "/share-in-bot", {
@@ -533,6 +540,7 @@
         } catch (e) {
           openInBot("sh_" + typeCode + "_" + id);
         } finally {
+          shareActionInFlight = false;
           setBusyState(false);
         }
       }
@@ -1685,6 +1693,7 @@
 
       async function startBotCodeLoginChallengeClient() {
         stopBotCodePollClient();
+        const myRunId = botCodePollRunId;
         const box = document.getElementById("botCodeChallengeBox");
         if (box) {
           box.innerHTML = '<div style="font-size:12px;color:#38bdf8;padding:8px 0">⏳ Erzeuge sicheren 6-stelligen Einmal-Code & Bot-Deep-Link...</div>';
@@ -1695,36 +1704,36 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "create" })
           });
+          if (myRunId !== botCodePollRunId || (state && state.isAuthenticated)) return;
+          const liveBox = document.getElementById("botCodeChallengeBox");
+          if (!liveBox) return;
           if (!r || !r.ok || !r.challengeId) {
-            if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ Konnte Login-Code nicht erstellen.</div>';
+            liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(r?.error || "Konnte Login-Code nicht erstellen.") + '</div>';
             return;
           }
           activeBotCodeChallenge = r;
           if (r.botUsername && !state.botUsername) state.botUsername = r.botUsername;
           const formattedCode = String(r.code || "").replace(/^(\\d{3})(\\d{3})$/, "$1 $2");
-          if (box) {
-            box.innerHTML =
-              '<div style="background:rgba(7,11,25,0.92);border:1px solid rgba(0,240,255,0.4);border-radius:10px;padding:12px;margin-top:6px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center">' +
-                '<div style="font-size:11.5px;color:#94a3b8">Sende diesen 6-stelligen Code an den Telegram-Bot oder klicke auf <b>Direkt in Telegram bestätigen</b>:</div>' +
-                '<div style="font-family:monospace;font-variant-numeric:tabular-nums;font-size:26px;font-weight:900;letter-spacing:4px;color:#00f0ff;background:rgba(0,240,255,0.08);border:1px solid rgba(0,240,255,0.3);padding:6px 18px;border-radius:8px;user-select:all">' +
-                  esc(formattedCode) +
-                '</div>' +
-                '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
-                  (r.deepLink ? (
-                    '<a href="' + esc(safeHttpUrl(r.deepLink)) + '" target="_blank" rel="noopener noreferrer" onclick="if(window.TelePortNative&&typeof window.TelePortNative.openExternalUrl===\\'function\\'){event.preventDefault();window.TelePortNative.openExternalUrl(this.href);}" class="btn blue" style="text-decoration:none;font-weight:800">' +
-                      '🚀 1-Klick: Direkt in Telegram bestätigen' +
-                    '</a>'
-                  ) : '') +
-                  (r.canSimulateConfirm ? (
-                    '<button type="button" class="btn" onclick="simulateBotCodeConfirmClient(\\'' + escJs(r.challengeId) + '\\')" title="Bestätigt den Code im lokalen Simulator / Vorschau-Modus">' +
-                      '🧪 Im Simulator bestätigen' +
-                    '</button>'
-                  ) : '') +
-                '</div>' +
-                '<div id="botCodePollStatusText" style="font-size:11.5px;color:#fbbf24">⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...</div>' +
-              '</div>';
-          }
-          const myRunId = botCodePollRunId;
+          liveBox.innerHTML =
+            '<div style="background:rgba(7,11,25,0.92);border:1px solid rgba(0,240,255,0.4);border-radius:10px;padding:12px;margin-top:6px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center">' +
+              '<div style="font-size:11.5px;color:#94a3b8">Sende diesen 6-stelligen Code an den Telegram-Bot oder klicke auf <b>Direkt in Telegram bestätigen</b>:</div>' +
+              '<div style="font-family:monospace;font-variant-numeric:tabular-nums;font-size:26px;font-weight:900;letter-spacing:4px;color:#00f0ff;background:rgba(0,240,255,0.08);border:1px solid rgba(0,240,255,0.3);padding:6px 18px;border-radius:8px;user-select:all">' +
+                esc(formattedCode) +
+              '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
+                (r.deepLink ? (
+                  '<a href="' + esc(safeHttpUrl(r.deepLink)) + '" target="_blank" rel="noopener noreferrer" onclick="if(window.TelePortNative&&typeof window.TelePortNative.openExternalUrl===\\'function\\'){event.preventDefault();window.TelePortNative.openExternalUrl(this.href);}" class="btn blue" style="text-decoration:none;font-weight:800">' +
+                    '🚀 1-Klick: Direkt in Telegram bestätigen' +
+                  '</a>'
+                ) : '') +
+                (r.canSimulateConfirm ? (
+                  '<button type="button" class="btn" onclick="simulateBotCodeConfirmClient(\\'' + escJs(r.challengeId) + '\\')" title="Bestätigt den Code im lokalen Simulator / Vorschau-Modus">' +
+                    '🧪 Im Simulator bestätigen' +
+                  '</button>'
+                ) : '') +
+              '</div>' +
+              '<div id="botCodePollStatusText" style="font-size:11.5px;color:#fbbf24">⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...</div>' +
+            '</div>';
           let botCodePollAttempts = 0;
           let botCodeConsecutiveErrors = 0;
           const activeChallengeId = r.challengeId;
@@ -1795,7 +1804,9 @@
           }
           scheduleNextBotCodePoll(3500);
         } catch (err) {
-          if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
+          if (myRunId !== botCodePollRunId) return;
+          const liveBox = document.getElementById("botCodeChallengeBox");
+          if (liveBox) liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
         }
       }
 
@@ -1815,6 +1826,15 @@
           });
           if (!r || (state && state.isAuthenticated)) return "skip";
           const stEl = document.getElementById("botCodePollStatusText");
+          const httpStatus = Number(r?._httpStatus || 0);
+          if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403) {
+            stopBotCodePollClient();
+            if (stEl) {
+              stEl.style.color = "#f87171";
+              stEl.textContent = "⛔ Anmeldung abgebrochen (HTTP " + httpStatus + "). Bitte Code neu anfordern.";
+            }
+            return "fatal";
+          }
           if (r.status === "expired") {
             stopBotCodePollClient();
             if (stEl) {
@@ -1860,14 +1880,21 @@
         }
       }
 
+      let botCodeSimulateInFlight = false;
+
       async function simulateBotCodeConfirmClient(challengeId) {
-        if (!challengeId) return;
-        await apiFetchJson(API_BASE + "/auth/bot-code", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "simulate_confirm", challengeId })
-        });
-        await pollBotCodeChallengeClient(challengeId);
+        if (!challengeId || botCodeSimulateInFlight) return;
+        botCodeSimulateInFlight = true;
+        try {
+          await apiFetchJson(API_BASE + "/auth/bot-code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "simulate_confirm", challengeId })
+          });
+          await pollBotCodeChallengeClient(challengeId);
+        } finally {
+          botCodeSimulateInFlight = false;
+        }
       }
 
       function toggleAccountSecurityDrawerClient() {

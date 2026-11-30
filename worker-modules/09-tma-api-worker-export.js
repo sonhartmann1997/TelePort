@@ -8647,7 +8647,9 @@
 
         if (body.action === "create_token") {
           const res = await fetchWithTimeout("https://api.themoviedb.org/3/authentication/token/new", { headers }, 4500);
-          const data = res.ok ? await res.json() : null;
+          let data = null;
+          if (res.ok) data = await res.json().catch(() => null);
+          else cancelResponseBody(res);
           if (!data || !data.request_token) {
             return new Response(JSON.stringify({ ok: false, error: "TMDB Request-Token konnte nicht erstellt werden." }), { status: 200, headers: corsHeaders });
           }
@@ -8665,12 +8667,16 @@
             headers,
             body: JSON.stringify({ request_token: reqTok })
           }, 4500);
-          const data = res.ok ? await res.json() : null;
+          let data = null;
+          if (res.ok) data = await res.json().catch(() => null);
+          else cancelResponseBody(res);
           if (!data || !data.session_id) {
             return new Response(JSON.stringify({ ok: false, error: "TMDB-Token wurde noch nicht im Browser freigegeben." }), { status: 200, headers: corsHeaders });
           }
           const accRes = await fetchWithTimeout(`https://api.themoviedb.org/3/account?session_id=${encodeURIComponent(data.session_id)}`, { headers, _skipEdgeCache: true }, 4500);
-          const acc = accRes.ok ? await accRes.json() : null;
+          let acc = null;
+          if (accRes.ok) acc = await accRes.json().catch(() => null);
+          else cancelResponseBody(accRes);
           if (!acc || !Number(acc.id)) {
             return new Response(JSON.stringify({ ok: false, error: "TMDB-Konto-Details konnten nicht geladen werden. Bitte erneut versuchen." }), { status: 200, headers: corsHeaders });
           }

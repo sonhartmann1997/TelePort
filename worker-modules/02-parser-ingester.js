@@ -2484,6 +2484,15 @@
 
   var tmdbRateLimitUntilMs = 0;
 
+  // Gibt ungenutzte Response-Bodies in Cloudflare Workers sofort frei (verhindert "stalled HTTP response" & 6-Socket-Engpass)
+  function cancelResponseBody(res) {
+    try {
+      if (res && res.body && !res.bodyUsed && typeof res.body.cancel === "function") {
+        res.body.cancel().catch(() => {});
+      }
+    } catch (_e) {}
+  }
+
   // --- Fetch mit Timeout, Edge-Cache (caches.default), Subrequest-Circuit-Breaker, TMDb-429-Guard & Auth-Normalisierung ---
   async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
     const controller = new AbortController();
