@@ -339,12 +339,26 @@
 
       function registerTrailerMetaMapClient(trailersInput) {
         if (!trailersInput || typeof trailersInput !== "object") return;
+        const putMeta = (kStr, valObj) => {
+          if (!kStr) return;
+          if (typeof setLruMapEntryClient === "function") {
+            setLruMapEntryClient(trailerCandidateMetaCache, kStr, valObj, 150);
+            return;
+          }
+          if (trailerCandidateMetaCache.has(kStr)) {
+            trailerCandidateMetaCache.delete(kStr);
+          } else if (trailerCandidateMetaCache.size >= 150) {
+            const oldestKey = trailerCandidateMetaCache.keys().next().value;
+            if (oldestKey !== undefined) trailerCandidateMetaCache.delete(oldestKey);
+          }
+          trailerCandidateMetaCache.set(kStr, valObj);
+        };
         const metaObj = trailersInput.meta && typeof trailersInput.meta === "object" ? trailersInput.meta : null;
         if (metaObj) {
           Object.keys(metaObj).forEach(k => {
             const m = metaObj[k];
             if (k && m && typeof m === "object") {
-              trailerCandidateMetaCache.set(String(k).trim(), {
+              putMeta(String(k).trim(), {
                 lang: String(m.lang || "").trim().toLowerCase(),
                 name: String(m.name || "").trim(),
                 type: String(m.type || "Trailer").trim()
@@ -352,7 +366,7 @@
             }
           });
         } else if (trailersInput.key && trailersInput.lang) {
-          trailerCandidateMetaCache.set(String(trailersInput.key).trim(), {
+          putMeta(String(trailersInput.key).trim(), {
             lang: String(trailersInput.lang || "").trim().toLowerCase(),
             name: "",
             type: "Trailer"
@@ -1142,6 +1156,7 @@
         }
         let ticks = 0;
         const sendHandshake = () => {
+          if (typeof document !== "undefined" && document.hidden) return;
           const frame = document.getElementById("heroBgVideoIframe");
           if (!frame || !frame.contentWindow) {
             if (heroBgTeaserHandshakeTimer) {
@@ -2780,9 +2795,24 @@
       }
 
       let _lastAppliedBodyAmbiSig = "";
+      let _heroAmbilightReqSeq = 0;
+      let _heroAmbilightCanvas = null;
+      let _heroAmbilightCtx = null;
+
+      function getSharedAmbilightCtxClient(w, h) {
+        if (!_heroAmbilightCanvas) {
+          _heroAmbilightCanvas = document.createElement("canvas");
+          _heroAmbilightCanvas.width = w;
+          _heroAmbilightCanvas.height = h;
+          _heroAmbilightCtx = _heroAmbilightCanvas.getContext("2d", { willReadFrequently: true });
+        }
+        return _heroAmbilightCtx;
+      }
+
       function applyDynamicHeroAmbilightClient(backdropUrl) {
         if (!backdropUrl) return;
         if (document.body && document.body.getAttribute("data-device") === "tv") return;
+        const reqSeq = ++_heroAmbilightReqSeq;
         const sampleUrl = String(backdropUrl).replace(/\\/t\\/p\\/(?:w1280|w780|original)\\//i, "/t/p/w300/");
         const applyPalette = (pal) => {
           if (!pal) return;
@@ -2819,13 +2849,11 @@
           img.decoding = "async";
           img.onload = function () {
             try {
-              const canvas = document.createElement("canvas");
               const w = 24;
               const h = 14;
-              canvas.width = w;
-              canvas.height = h;
-              const ctx = canvas.getContext("2d");
+              const ctx = getSharedAmbilightCtxClient(w, h);
               if (!ctx) return;
+              ctx.clearRect(0, 0, w, h);
               ctx.drawImage(img, 0, 0, w, h);
               const data = ctx.getImageData(0, 0, w, h).data;
               const sampleZone = (xStart, xEnd, yStart, yEnd) => {
@@ -2867,11 +2895,18 @@
                 isBrightLeft: avgLeftLum > 136
               };
               if (typeof setLruMapEntryClient === "function") {
-                setLruMapEntryClient(heroAmbilightColorCache, sampleUrl, palette, 30);
+                setLruMapEntryClient(heroAmbilightColorCache, sampleUrl, palette, 120);
               } else {
+                if (heroAmbilightColorCache.has(sampleUrl)) heroAmbilightColorCache.delete(sampleUrl);
+                else if (heroAmbilightColorCache.size >= 120) {
+                  const oldestAmbiKey = heroAmbilightColorCache.keys().next().value;
+                  if (oldestAmbiKey !== undefined) heroAmbilightColorCache.delete(oldestAmbiKey);
+                }
                 heroAmbilightColorCache.set(sampleUrl, palette);
               }
-              applyPalette(palette);
+              if (reqSeq === _heroAmbilightReqSeq) {
+                applyPalette(palette);
+              }
             } catch (_e) {}
           };
           img.src = sampleUrl;
@@ -2975,6 +3010,32 @@
       const clientClearLogoPreloadPromises = new Map();
       const clientClearLogoFetchPromises = new Map();
 
+      function setClientClearLogoCacheEntry(key, val) {
+        if (!key) return;
+        const cleanVal = String(val || "");
+        if (typeof setLruMapEntryClient === "function") {
+          setLruMapEntryClient(clientClearLogoCache, key, cleanVal, 300);
+          return;
+        }
+        if (clientClearLogoCache.has(key)) clientClearLogoCache.delete(key);
+        else if (clientClearLogoCache.size >= 300) {
+          const oldestLogoKey = clientClearLogoCache.keys().next().value;
+          if (oldestLogoKey !== undefined) clientClearLogoCache.delete(oldestLogoKey);
+        }
+        clientClearLogoCache.set(key, cleanVal);
+      }
+
+      function markDecodedClearLogoUrlClient(logoUrl) {
+        if (!logoUrl) return;
+        if (clientDecodedClearLogoUrls.has(logoUrl)) {
+          clientDecodedClearLogoUrls.delete(logoUrl);
+        } else if (clientDecodedClearLogoUrls.size >= 200) {
+          const oldestUrl = clientDecodedClearLogoUrls.values().next().value;
+          if (oldestUrl !== undefined) clientDecodedClearLogoUrls.delete(oldestUrl);
+        }
+        clientDecodedClearLogoUrls.add(logoUrl);
+      }
+
       (function hydratePersistedClearLogoCacheClient() {
         try {
           const raw = localStorage.getItem("tma_clearlogo_map_v1");
@@ -2983,7 +3044,7 @@
           if (parsed && typeof parsed === "object") {
             for (const [k, v] of Object.entries(parsed)) {
               if (k && typeof v === "string") {
-                clientClearLogoCache.set(k, v);
+                setClientClearLogoCacheEntry(k, v);
               }
             }
           }
@@ -3033,7 +3094,7 @@
             if (settled) return;
             settled = true;
             clientClearLogoPreloadPromises.delete(logoUrl);
-            if (ok) clientDecodedClearLogoUrls.add(logoUrl);
+            if (ok) markDecodedClearLogoUrlClient(logoUrl);
             resolve(Boolean(ok));
           };
           const timer = setTimeout(() => finish(false), 3500);
@@ -3065,7 +3126,7 @@
       function onClearLogoImgLoadSuccessClient(imgEl) {
         if (!imgEl) return;
         const src = String(imgEl.getAttribute("src") || imgEl.src || "").trim();
-        if (src) clientDecodedClearLogoUrls.add(src);
+        if (src) markDecodedClearLogoUrlClient(src);
         const wrap = imgEl.closest ? imgEl.closest(".cinema-clear-logo-wrap") : imgEl.parentElement;
         if (wrap) {
           wrap.classList.remove("is-logo-loading");
@@ -3115,7 +3176,7 @@
           hero.logo_path = lp;
         }
         if (lp) {
-          clientClearLogoCache.set(key, lp);
+          setClientClearLogoCacheEntry(key, lp);
           const ready = await preloadClearLogoBitmapClient(lp);
           if (ready) {
             const activeHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
@@ -3137,8 +3198,11 @@
         const fetchPromise = (async () => {
           try {
             const r = await apiFetchJson(API_BASE + "/logo?type=" + encodeURIComponent(normType) + "&id=" + encodeURIComponent(hero.id));
-            const fetchedLp = String(r?.logo_path || "").trim();
-            clientClearLogoCache.set(key, fetchedLp);
+            if (!r || r.ok === false || r.transient) {
+              return "";
+            }
+            const fetchedLp = String(r.logo_path || "").trim();
+            setClientClearLogoCacheEntry(key, fetchedLp);
             schedulePersistClearLogoCacheClient();
             hero.logo_path = fetchedLp;
             if (!fetchedLp) return "";
@@ -3175,7 +3239,7 @@
           const existingLp = String(sl.logo_path || "").trim() || (clientClearLogoCache.has(key) ? String(clientClearLogoCache.get(key) || "").trim() : "");
           if (existingLp) {
             sl.logo_path = existingLp;
-            clientClearLogoCache.set(key, existingLp);
+            setClientClearLogoCacheEntry(key, existingLp);
             preloadClearLogoBitmapClient(existingLp);
           } else if (!clientClearLogoCache.has(key) && !clientClearLogoFetchPromises.has(key)) {
             missingKeys.push(key);
@@ -3188,12 +3252,15 @@
         const batchPromise = (async () => {
           try {
             const res = await apiFetchJson(API_BASE + "/logos?items=" + encodeURIComponent(uniqMissing.join(",")));
-            const logosMap = (res && res.logos && typeof res.logos === "object") ? res.logos : {};
+            if (!res || res.ok === false || !res.logos || typeof res.logos !== "object") {
+              return {};
+            }
+            const logosMap = res.logos;
             let cacheDirty = false;
             for (const key of uniqMissing) {
               if (!Object.prototype.hasOwnProperty.call(logosMap, key)) continue;
               const fetchedLp = String(logosMap[key] || "").trim();
-              clientClearLogoCache.set(key, fetchedLp);
+              setClientClearLogoCacheEntry(key, fetchedLp);
               cacheDirty = true;
               const sl = slideByKey.get(key);
               if (sl) sl.logo_path = fetchedLp;
@@ -3929,12 +3996,18 @@
         closeLightbox();
         if (typeof closeManualNoTmdbConfirmModalClient === "function") closeManualNoTmdbConfirmModalClient();
         if (typeof closeSubModalOverlayClient === "function") closeSubModalOverlayClient();
-        document.getElementById("modalRoot").innerHTML = "";
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else {
+          const mr = document.getElementById("modalRoot");
+          if (mr) mr.innerHTML = "";
+        }
         loadDiscover(state.type || "m", "all", "trend", "default");
       }
 
       // Klick auf "Neu starten" -> Setzt auch alle aktiven Filter zurück und startet frisch auf der Hauptseite
       async function restartApp() {
+        const myRestartSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
         state.history = [];
         state.isSearchMode = false;
         state.searchQuery = "";
@@ -3965,7 +4038,12 @@
         closeLightbox();
         if (typeof closeManualNoTmdbConfirmModalClient === "function") closeManualNoTmdbConfirmModalClient();
         if (typeof closeSubModalOverlayClient === "function") closeSubModalOverlayClient();
-        document.getElementById("modalRoot").innerHTML = "";
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else {
+          const mr = document.getElementById("modalRoot");
+          if (mr) mr.innerHTML = "";
+        }
         setBusyState(true, "🔄 Setze alle Filter zurück & starte Mini-App neu...");
         try {
           const res = await apiFetchJson(API_BASE + "/settings", {
@@ -3983,6 +4061,7 @@
             })
           });
           if (res && res.settings) state.settings = res.settings;
+          if (typeof catalogViewReqSeq === "number" && myRestartSeq !== catalogViewReqSeq) return;
           if (res && res.discover) {
             state.type = "m";
             state.genreId = "all";
@@ -4001,9 +4080,13 @@
             return;
           }
         } catch (e) {} finally {
-          setBusyState(false);
+          if (typeof catalogViewReqSeq !== "number" || myRestartSeq === catalogViewReqSeq) {
+            setBusyState(false);
+          }
         }
-        loadDiscover("m", "all", "trend", "default");
+        if (typeof catalogViewReqSeq !== "number" || myRestartSeq === catalogViewReqSeq) {
+          loadDiscover("m", "all", "trend", "default");
+        }
       }
 
       function updateSearchClearBtnVisibility() {

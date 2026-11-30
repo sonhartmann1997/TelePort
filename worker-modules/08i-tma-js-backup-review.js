@@ -2505,14 +2505,13 @@
       function ensureFloatingImportStatusPolling() {
         const j = backupImportJob;
         const total = Array.isArray(j?.entries) ? j.entries.length : 0;
-        const done = Number(j?.cursor || 0);
-        const hasActiveOrPausedJob = Boolean(
+        const hasActivelyRunningJob = Boolean(
           state.isAuthenticated &&
           state.authUser?.isAdmin &&
           total > 0 &&
-          (j.running || (done > 0 && done < total))
+          j.running
         );
-        if (!hasActiveOrPausedJob) {
+        if (!hasActivelyRunningJob) {
           stopFloatingImportStatusPolling();
           return;
         }
@@ -2521,15 +2520,14 @@
             if (typeof document !== "undefined" && document.hidden) return;
             const cur = backupImportJob;
             const curTotal = Array.isArray(cur?.entries) ? cur.entries.length : 0;
-            const curDone = Number(cur?.cursor || 0);
-            const stillActive = Boolean(
+            const stillRunning = Boolean(
               state.isAuthenticated &&
               state.authUser?.isAdmin &&
               curTotal > 0 &&
-              (cur.running || (curDone > 0 && curDone < curTotal))
+              cur.running
             );
             updateFloatingImportStatusBarDom();
-            if (!stillActive) {
+            if (!stillRunning) {
               stopFloatingImportStatusPolling();
             }
           }, 600);

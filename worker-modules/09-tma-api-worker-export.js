@@ -16,6 +16,21 @@
   let tvSyncD1SchemaReady = false;
   const tvSyncMemoryPairs = new Map();
   const tvSyncMemoryRooms = new Map();
+  function setCappedTvSyncMemoryEntry(map, key, val, nowMs, maxEntries = 256) {
+    if (map.size >= maxEntries) {
+      for (const [k, v] of map.entries()) {
+        const exp = Number(v?.expiresAt ?? v?.expires_at ?? 0);
+        if (!v || (exp > 0 && exp <= nowMs)) map.delete(k);
+      }
+      while (map.size >= maxEntries) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    }
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+  }
   const tvSyncPresenceLastCleanupMap = new Map();
   let tvPairLastCleanupAt = 0;
   const tvSyncPresenceListCache = new Map();
@@ -24,6 +39,7 @@
   const botCodeCreateRateMap = new Map();
   const translateIpRateMap = new Map();
   const episodeStoryIpRateMap = new Map();
+  const collectionSearchIpRateMap = new Map();
   const translateMemCache = new Map();
   const MAX_TRANSLATE_MEM_ENTRIES = 200;
   let cachedFeaturedCollectionsJson = null;
@@ -35,6 +51,14 @@
     if (rateMap.size > 128) {
       for (const [k, v] of rateMap.entries()) {
         if (!v || v.resetAt <= now) rateMap.delete(k);
+      }
+      if (rateMap.size >= 512) {
+        let evicted = 0;
+        for (const oldKey of rateMap.keys()) {
+          rateMap.delete(oldKey);
+          evicted++;
+          if (evicted >= 64) break;
+        }
       }
     }
     const entry = rateMap.get(clientIp);
@@ -557,7 +581,7 @@
     }
 
     if (path === "/sw.js" || path === "/service-worker.js") {
-      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=1800;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(await c.match("/app"))):null;const np=fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"){e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,21600000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()))})));return}});`;
+      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=1800;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const isHtml=u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp";const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(isHtml?await c.match("/app"):null)):null;const np=fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"||(u.pathname==="/api/tma/collections"&&u.searchParams.has("q")&&!u.searchParams.has("id"))){const fbTtl=u.pathname==="/api/tma/collections"?900000:21600000;e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,fbTtl))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})).catch(()=>fetch(r)));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()).catch(()=>Response.error()))})).catch(()=>fetch(r)));return}});`;
       return new Response(swCode, {
         status: 200,
         headers: {
@@ -632,7 +656,9 @@
         (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
         (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted())
       );
-      const payloadStr = JSON.stringify({ ok: true, id: Number(id), typeCode, logo_path: logoPath || "" });
+      const payloadObj = { ok: true, id: Number(id), typeCode, logo_path: logoPath || "" };
+      if (isTransientEmptyLogo) payloadObj.transient = true;
+      const payloadStr = JSON.stringify(payloadObj);
       if (edgeCache && cacheKeyReq && !isTransientEmptyLogo) {
         const cacheableRes = new Response(payloadStr, {
           status: 200,
@@ -694,7 +720,13 @@
         await Promise.all(stillMissing.slice(0, 4).map(async (p) => {
           if (!hasSubrequestBudget(34)) return;
           const lp = await resolveMediaClearLogoPath(env, p.typeCode, p.id, "").catch(() => "");
-          logosOut[p.key] = lp || "";
+          const isTransientEmpty = !lp && (
+            (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
+            (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted())
+          );
+          if (!isTransientEmpty) {
+            logosOut[p.key] = lp || "";
+          }
         }));
       }
       const isCompleteLogoBatch = Object.keys(logosOut).length === parsed.length;
@@ -713,7 +745,7 @@
     }
 
     if (path === "/api/tma/collections" && request.method === "GET" && !url.searchParams.get("id")) {
-      const colSearchQ = (url.searchParams.get("q") || "").trim();
+      const colSearchQ = (url.searchParams.get("q") || "").trim().slice(0, 100);
       if (!colSearchQ) {
         if (!cachedFeaturedCollectionsJson) {
           cachedFeaturedCollectionsJson = JSON.stringify({
@@ -742,6 +774,13 @@
             });
           }
         } catch (_e) {}
+      }
+      const colQRate = checkInMemoryIpRateLimit(collectionSearchIpRateMap, request, 25, 60000);
+      if (colQRate.blocked) {
+        return new Response(JSON.stringify({ ok: false, error: `Zu viele Suchanfragen. Bitte warte ${colQRate.waitSec} Sekunden.` }), {
+          status: 429,
+          headers: { ...corsHeaders, "Retry-After": String(colQRate.waitSec) }
+        });
       }
       const found = await searchCollectionsTMDB(env, colSearchQ, 1);
       const qResults = found?.results || [];
@@ -893,13 +932,16 @@
       try {
         const isGetEpStory = request.method === "GET";
         const body = isGetEpStory ? {} : await request.json().catch(() => ({}));
-        const rawSeriesId = isGetEpStory ? (url.searchParams.get("seriesId") || "0") : String(body.seriesId || "0");
-        const rawSeason = isGetEpStory ? (url.searchParams.get("season") ?? "1") : String(body.season ?? "1");
-        const rawEpisode = isGetEpStory ? (url.searchParams.get("episode") || "0") : String(body.episode || "0");
-        const seriesIdNum = parseInt(rawSeriesId, 10);
-        const seasonNum = parseInt(rawSeason, 10);
-        const episodeNum = parseInt(rawEpisode, 10);
-        if (!Number.isFinite(seriesIdNum) || seriesIdNum <= 0 || !Number.isFinite(seasonNum) || seasonNum < 0 || !Number.isFinite(episodeNum) || episodeNum <= 0) {
+        const rawSeriesId = String(isGetEpStory ? (url.searchParams.get("seriesId") || "") : (body.seriesId ?? "")).trim();
+        const rawSeason = String(isGetEpStory ? (url.searchParams.get("season") ?? "1") : (body.season ?? "1")).trim();
+        const rawEpisode = String(isGetEpStory ? (url.searchParams.get("episode") || "") : (body.episode ?? "")).trim();
+        if (!/^\d+$/.test(rawSeriesId) || !/^\d+$/.test(rawSeason) || !/^\d+$/.test(rawEpisode)) {
+          return new Response(JSON.stringify({ ok: false, error: "Ungültige Serien-, Staffel- oder Episodennummer." }), { status: 400, headers: corsHeaders });
+        }
+        const seriesIdNum = Number(rawSeriesId);
+        const seasonNum = Number(rawSeason);
+        const episodeNum = Number(rawEpisode);
+        if (!Number.isSafeInteger(seriesIdNum) || seriesIdNum <= 0 || !Number.isSafeInteger(seasonNum) || seasonNum < 0 || seasonNum > 500 || !Number.isSafeInteger(episodeNum) || episodeNum <= 0 || episodeNum > 5000) {
           return new Response(JSON.stringify({ ok: false, error: "Ungültige Serien-, Staffel- oder Episodennummer." }), { status: 400, headers: corsHeaders });
         }
         const epResponseHeaders = isGetEpStory
@@ -1784,7 +1826,7 @@
           for (const [k, v] of tvSyncMemoryPairs.entries()) {
             if (!v || v.expiresAt <= now) tvSyncMemoryPairs.delete(k);
           }
-          tvSyncMemoryPairs.set(code, { code, claimToken, status: "pending", attempts: 0, createdAt: now, expiresAt });
+          setCappedTvSyncMemoryEntry(tvSyncMemoryPairs, code, { code, claimToken, status: "pending", attempts: 0, createdAt: now, expiresAt }, now, 256);
         }
         return new Response(JSON.stringify({
           ok: true,
@@ -1988,7 +2030,7 @@
                 await upsertStmt.run();
               }
             } else {
-              tvSyncMemoryRooms.set(roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "presence", device_id: deviceId, device_label: deviceLabel, payload_json: payloadStr, seq: 0, updated_at: now, expires_at: expiresAt });
+              setCappedTvSyncMemoryEntry(tvSyncMemoryRooms, roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "presence", device_id: deviceId, device_label: deviceLabel, payload_json: payloadStr, seq: 0, updated_at: now, expires_at: expiresAt }, now, 256);
             }
             tvSyncPresenceListCache.delete(ownerId);
             return new Response(JSON.stringify({ ok: true, deviceId, deviceLabel, expiresAt }), { status: 200, headers: corsHeaders });
@@ -2075,7 +2117,7 @@
                 "INSERT INTO tma_tv_sync_rooms (room_key, telegram_id, kind, device_id, device_label, payload_json, seq, updated_at, expires_at) VALUES (?, ?, 'signal', ?, '', ?, ?, ?, ?) ON CONFLICT(room_key) DO UPDATE SET payload_json = excluded.payload_json, seq = excluded.seq, updated_at = excluded.updated_at, expires_at = excluded.expires_at"
               ).bind(roomKey, ownerId, targetTvId, payloadStr, nextSeq, now, expiresAt).run();
             } else {
-              tvSyncMemoryRooms.set(roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "signal", device_id: targetTvId, device_label: "", payload_json: payloadStr, seq: nextSeq, updated_at: now, expires_at: expiresAt });
+              setCappedTvSyncMemoryEntry(tvSyncMemoryRooms, roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "signal", device_id: targetTvId, device_label: "", payload_json: payloadStr, seq: nextSeq, updated_at: now, expires_at: expiresAt }, now, 256);
             }
           };
 
@@ -2173,7 +2215,7 @@
             } else {
               const prev = tvSyncMemoryRooms.get(roomKey);
               seq = Math.max(now, Number(prev?.seq || 0) + 1);
-              tvSyncMemoryRooms.set(roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "state", device_id: targetTvId, device_label: "", payload_json: payloadStr, seq, updated_at: now, expires_at: expiresAt });
+              setCappedTvSyncMemoryEntry(tvSyncMemoryRooms, roomKey, { room_key: roomKey, telegram_id: ownerId, kind: "state", device_id: targetTvId, device_label: "", payload_json: payloadStr, seq, updated_at: now, expires_at: expiresAt }, now, 256);
             }
             return new Response(JSON.stringify({ ok: true, seq }), { status: 200, headers: corsHeaders });
           }
@@ -2193,7 +2235,7 @@
             const presPayloadStr = JSON.stringify({ platform, allowRemote: true });
             tvSyncPresenceListCache.delete(ownerId);
             if (!tvDb) {
-              tvSyncMemoryRooms.set(presRoomKey, {
+              setCappedTvSyncMemoryEntry(tvSyncMemoryRooms, presRoomKey, {
                 room_key: presRoomKey,
                 telegram_id: ownerId,
                 kind: "presence",
@@ -2203,7 +2245,7 @@
                 seq: 0,
                 updated_at: now,
                 expires_at: presExpiresAt
-              });
+              }, now, 256);
               return null;
             }
             return tvDb.prepare(
@@ -2858,7 +2900,7 @@
                 series: [],
                 lazyDeferred: !shouldComputeSeriesGapsNow
               };
-          const [users, media, queueStats, targetFolders, rawTargetItems, reports, seriesGaps] = await Promise.all([
+          const [users, media, queueStats, targetFolders, rawTargetItems, reports, seriesGaps, botSetupRaw] = await Promise.all([
             needUsers ? listAllUsersFromD1(env).catch(() => []) : Promise.resolve([]),
             needMedia ? listAllMediaFromD1(env, mediaType).catch(() => []) : Promise.resolve([]),
             needQueueStats
@@ -2869,7 +2911,17 @@
             needReports ? listMediaReportsFromD1(env, "all").catch(() => []) : Promise.resolve([]),
             shouldComputeSeriesGapsNow
               ? computeSeriesGapsOverview(env, isFullRefresh).catch(() => cachedSeriesGaps)
-              : Promise.resolve(cachedSeriesGaps)
+              : Promise.resolve(cachedSeriesGaps),
+            needBotSetup
+              ? Promise.all([
+                  getVideoCoverMode(env).catch(() => "backdrop"),
+                  tgApi(env).getBotUsername(env).catch(() => ""),
+                  getWorkerSpeedProfile(env).catch(() => WORKER_SPEED_PROFILES.free_turbo),
+                  typeof getWebhookSecurityConfig === "function"
+                    ? getWebhookSecurityConfig(env).catch(() => ({ secretToken: "", maxConnections: 8 }))
+                    : Promise.resolve({ secretToken: "", maxConnections: 8 })
+                ])
+              : Promise.resolve(null)
           ]);
           const targetItems = needPlaylistItems
             ? await enrichSavedListWithD1EpisodesAndPosters(env, playlistChatId, rawTargetItems).catch(() => rawTargetItems || [])
@@ -2890,13 +2942,8 @@
             : [];
           const openReportsCount = (reports || []).filter(r => r && r.status === "open").length;
           let botSetupObj = null;
-          if (needBotSetup) {
-            const [videoCoverMode, botUsername, speedProfileConfig, webhookSecurity] = await Promise.all([
-              getVideoCoverMode(env).catch(() => "backdrop"),
-              tgApi(env).getBotUsername(env).catch(() => ""),
-              getWorkerSpeedProfile(env).catch(() => WORKER_SPEED_PROFILES.free_turbo),
-              typeof getWebhookSecurityConfig === "function" ? getWebhookSecurityConfig(env).catch(() => ({ secretToken: "", maxConnections: 8 })) : Promise.resolve({ secretToken: "", maxConnections: 8 })
-            ]);
+          if (needBotSetup && Array.isArray(botSetupRaw)) {
+            const [videoCoverMode, botUsername, speedProfileConfig, webhookSecurity] = botSetupRaw;
             const cleanWorkerOrigin = resolveCleanWorkerOrigin(env, url.origin);
             const effectiveWebAppUrl = String(env.WEBAPP_URL || cleanWorkerOrigin).replace(/\/$/, "");
             const officialWebhookUrl = `${cleanWorkerOrigin}/webhook`;
@@ -5287,6 +5334,7 @@
 
           // Seite 1: Gecachte ClearLogos, Beschreibungen & Bot-Username parallel aus RAM + D1-Batch anreichern; max. 3 fehlende Overviews per TMDb
           let resolvedBotUsername = "";
+          const needDiscoverBotUsername = !(skipMetaDiscover && (!edgeCache || !discoverCacheKey));
           if (page === 1 && Array.isArray(items) && items.length > 0) {
             const topCandidates = items.slice(0, 14);
             const missingOvCandidates = topCandidates.filter(it => it && it.id && (!it.overview || !String(it.overview).trim()));
@@ -5297,7 +5345,7 @@
               (missingOvCandidates.length > 0 && typeof getMediaMetaBatchFromD1 === "function")
                 ? getMediaMetaBatchFromD1(env, missingOvCandidates, typeCode).catch(() => new Map())
                 : Promise.resolve(new Map()),
-              tgApi(env).getBotUsername(env).catch(() => "")
+              needDiscoverBotUsername ? tgApi(env).getBotUsername(env).catch(() => "") : Promise.resolve("")
             ]);
             resolvedBotUsername = botUserParallel || "";
             for (const it of topCandidates) {
@@ -5332,7 +5380,7 @@
                 new Promise(resolve => setTimeout(resolve, 900))
               ]);
             }
-          } else if (page === 1) {
+          } else if (page === 1 && needDiscoverBotUsername) {
             resolvedBotUsername = await tgApi(env).getBotUsername(env).catch(() => "");
           }
 
@@ -5433,13 +5481,16 @@
       }
 
       if (path === "/api/tma/collections" && request.method === "GET") {
-        const colId = url.searchParams.get("id");
+        const colId = String(url.searchParams.get("id") || "").trim();
         const q = (url.searchParams.get("q") || "").trim();
         const sortBy = url.searchParams.get("sort") || "year_asc";
         const forceRefresh = url.searchParams.get("refresh") === "1";
         const edgeCacheCol = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
 
         if (colId) {
+          if (!/^\d+$/.test(colId)) {
+            return new Response(JSON.stringify({ ok: false, error: "Ungültige Filmreihen-ID" }), { status: 400, headers: corsHeaders });
+          }
           const colFilterHash = buildCatalogEdgeFilterHash(settings, hasVipStreamAccess);
           const colCacheKey = edgeCacheCol
             ? new Request(
@@ -5579,6 +5630,9 @@
         const searchFilterHash = buildCatalogEdgeFilterHash(effectiveSettings, hasVipStreamAccess);
 
         if (personIdParam) {
+          if (!/^\d+$/.test(personIdParam)) {
+            return new Response(JSON.stringify({ ok: false, error: "Ungültige Personen-ID" }), { status: 400, headers: corsHeaders });
+          }
           const personCacheKey = edgeCacheSearch
             ? new Request(
                 `${url.origin}/__edge_cache/api/tma/search/person/v1?personId=${encodeURIComponent(personIdParam)}&sort=${encodeURIComponent(sortBy)}&bypass=${bypass ? 1 : 0}&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(searchFilterHash)}`,
@@ -6346,8 +6400,8 @@
         const sortBy = url.searchParams.get("sort") || "pop_desc";
         const forceOnlyVip = url.searchParams.get("onlyVip") === "1" || Boolean(settings?.onlyVipStreams);
         const forceRefresh = url.searchParams.get("refresh") === "1";
-        if (!id) {
-          return new Response(JSON.stringify({ ok: false, error: "Keine ID angegeben" }), { status: 400, headers: corsHeaders });
+        if (!/^\d+$/.test(id)) {
+          return new Response(JSON.stringify({ ok: false, error: "Ungültige Titel-ID" }), { status: 400, headers: corsHeaders });
         }
         const simEdgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
         const simFilterHash = typeof buildCatalogEdgeFilterHash === "function"
@@ -6582,10 +6636,11 @@
 
       if (path === "/api/tma/season" && request.method === "GET") {
         const seriesId = String(url.searchParams.get("seriesId") || "").trim();
-        const seasonNum = parseInt(String(url.searchParams.get("season") || "1"), 10);
+        const rawSeasonParam = String(url.searchParams.get("season") ?? "1").trim();
+        const seasonNum = /^\d+$/.test(rawSeasonParam) ? Number(rawSeasonParam) : -1;
         const forceRefresh = url.searchParams.get("refresh") === "1";
         const skipSavedRead = url.searchParams.get("skipSaved") === "1";
-        if (!/^\d+$/.test(seriesId) || !Number.isFinite(seasonNum) || seasonNum < 0) {
+        if (!/^\d+$/.test(seriesId) || !Number.isSafeInteger(seasonNum) || seasonNum < 0 || seasonNum > 500) {
           return new Response(JSON.stringify({ ok: false, error: "Ungültige Serien- oder Staffelnummer." }), { status: 400, headers: corsHeaders });
         }
 

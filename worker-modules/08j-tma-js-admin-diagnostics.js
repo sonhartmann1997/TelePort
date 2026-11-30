@@ -174,14 +174,22 @@
 
       async function syncDiagnosticLogsFromD1Client(silent = false) {
         loadClientDiagnosticLogsFromStorage();
-        if (!silent) clientDiagnosticLogState.syncing = true;
+        if (clientDiagnosticLogState.syncing) return;
+        clientDiagnosticLogState.syncing = true;
         try {
           const r = await apiFetchJson(API_BASE + "/admin/import-logs?limit=600");
-          if (r && r.ok && Array.isArray(r.logs)) {
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            if (!silent) showHudToast("⛔ Diagnose-Logs abgelehnt (HTTP " + (r._httpStatus || 403) + "): " + (r.error || "Sitzung abgelaufen."));
+          } else if (r && r.ok && Array.isArray(r.logs)) {
             appendClientDiagnosticLogs(r.logs, false);
+          } else if (!silent && r && r.ok === false) {
+            showHudToast("⚠️ " + (r.error || "Diagnose-Logs konnten nicht synchronisiert werden."));
           }
-        } catch (e) {}
-        clientDiagnosticLogState.syncing = false;
+        } catch (e) {
+          if (!silent) showHudToast("⚠️ Fehler beim Laden der Diagnose-Logs.");
+        } finally {
+          clientDiagnosticLogState.syncing = false;
+        }
         if (state.adminTab === "diaglog") loadAdminPanelView();
         else if (backupImportJob.activeSubTab === "diaglog") renderBackupImportBoxDom();
       }
@@ -235,7 +243,14 @@
         refreshDiagnosticLogMountDom();
       }
 
+      let rehealConflictsInFlight = false;
+
       async function rehealOldConflictsWithNewPipelineClient() {
+        if (rehealConflictsInFlight) {
+          showHudToast("⏳ Konflikt-Nachprüfung läuft bereits...");
+          return;
+        }
+        rehealConflictsInFlight = true;
         loadClientDiagnosticLogsFromStorage();
         const openProblems = (clientDiagnosticLogState.logs || []).filter(l => {
           const st = String(l.status || "").toUpperCase();
@@ -252,12 +267,17 @@
             const slice = openProblems.slice(cursor, cursor + 10);
             const r = await apiFetchJson(API_BASE + "/admin/reheal-conflicts", {
               method: "POST",
+              noRetry: true,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 limit: 10,
                 items: slice.length > 0 ? slice : undefined
               })
             });
+            if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+              firstErrorMsg = "Zugriff abgelehnt (HTTP " + (r._httpStatus || 403) + "): " + (r.error || "Sitzung abgelaufen.");
+              break;
+            }
             if (!r || !r.ok) {
               firstErrorMsg = r?.error || "Serverfehler bei der Konflikt-Nachprüfung";
               break;
@@ -291,6 +311,7 @@
         } catch (e) {
           showHudToast("⚠️ Fehler bei der Konflikt-Nachprüfung: " + (e?.message || "Unbekannt"));
         } finally {
+          rehealConflictsInFlight = false;
           setBusyState(false);
         }
       }
@@ -978,41 +999,66 @@
         const flushPendingBothModePlaylistLinks = async (isFinalFlush = false) => {
           const pendingMap = backupImportJob._pendingBothModePlaylistLinks;
           if (!(pendingMap instanceof Map) || pendingMap.size === 0) return 0;
-          const allPending = Array.from(pendingMap.values());
+          const allEntries = Array.from(pendingMap.entries());
           pendingMap.clear();
           let totalLinked = 0;
           const CHUNK = 80;
-          for (let off = 0; off < allPending.length; off += CHUNK) {
-            const chunkItems = allPending.slice(off, off + CHUNK);
-            const isLastChunk = isFinalFlush && (off + CHUNK >= allPending.length);
-            try {
-              const lkRes = await apiFetchJson(API_BASE + "/admin/playlist-bulk-link", {
-                method: "POST",
-                noRetry: true,
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  items: chunkItems,
-                  targetChatId: backupImportJob.targetPlaylistChatId || chatId,
-                  playlistFolderId: backupImportJob.playlistFolderId || null,
-                  playlistName: backupImportJob.customPlaylistName || backupImportJob.fileName || "JSON-Import",
-                  playlistMode: backupImportJob.playlistMode || "both",
-                  sourceLabel: backupImportJob.isTelegramBackup ? ("Telegram Backup: " + backupImportJob.backupChatName) : backupImportJob.fileName,
-                  deferKvWrite: true,
-                  isFinalBatch: isLastChunk
-                })
-              });
-              if (lkRes && (lkRes._httpStatus === 401 || lkRes._httpStatus === 403 || lkRes._authError)) {
-                abortBackupImportOnAuthError(lkRes._httpStatus || 403, lkRes, "playlist-bulk-link");
-                return totalLinked;
-              }
-              if (lkRes && lkRes.ok) {
-                totalLinked += Number(lkRes.linkedCount || 0);
-                if (lkRes.playlistFolder?.id) {
-                  backupImportJob.playlistFolderId = lkRes.playlistFolder.id;
-                  backupImportJob.customPlaylistName = lkRes.playlistFolder.name;
+          const requeueFrom = (startIdx) => {
+            for (let ri = startIdx; ri < allEntries.length; ri++) {
+              const pair = allEntries[ri];
+              if (pair && !pendingMap.has(pair[0])) pendingMap.set(pair[0], pair[1]);
+            }
+          };
+          for (let off = 0; off < allEntries.length; off += CHUNK) {
+            const chunkItems = allEntries.slice(off, off + CHUNK).map(pair => pair[1]);
+            const isLastChunk = isFinalFlush && (off + CHUNK >= allEntries.length);
+            let chunkLinked = false;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const lkRes = await apiFetchJson(API_BASE + "/admin/playlist-bulk-link", {
+                  method: "POST",
+                  noRetry: true,
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    items: chunkItems,
+                    targetChatId: backupImportJob.targetPlaylistChatId || chatId,
+                    playlistFolderId: backupImportJob.playlistFolderId || null,
+                    playlistName: backupImportJob.customPlaylistName || backupImportJob.fileName || "JSON-Import",
+                    playlistMode: backupImportJob.playlistMode || "both",
+                    sourceLabel: backupImportJob.isTelegramBackup ? ("Telegram Backup: " + backupImportJob.backupChatName) : backupImportJob.fileName,
+                    deferKvWrite: true,
+                    isFinalBatch: isLastChunk
+                  })
+                });
+                if (lkRes && (lkRes._httpStatus === 401 || lkRes._httpStatus === 403 || lkRes._authError)) {
+                  requeueFrom(off);
+                  abortBackupImportOnAuthError(lkRes._httpStatus || 403, lkRes, "playlist-bulk-link");
+                  return totalLinked;
                 }
+                if (lkRes && lkRes.ok) {
+                  chunkLinked = true;
+                  totalLinked += Number(lkRes.linkedCount || 0);
+                  if (lkRes.playlistFolder?.id) {
+                    backupImportJob.playlistFolderId = lkRes.playlistFolder.id;
+                    backupImportJob.customPlaylistName = lkRes.playlistFolder.name;
+                  }
+                  break;
+                }
+                const stCode = Number(lkRes?._httpStatus || 0);
+                const isTransient = stCode === 503 || stCode === 429 || stCode === 502 || stCode === 504 || stCode === 0 || Boolean(lkRes?.skippedDueToCooldown);
+                if (!isTransient || attempt >= 2) break;
+                const retrySec = Number(lkRes?.retryAfterSec || lkRes?.retry_after || 0);
+                const waitMs = Math.max(attempt === 0 ? 1500 : 3500, retrySec > 0 ? Math.min(12000, retrySec * 1000) : 0);
+                await new Promise(resolve => setTimeout(resolve, waitMs));
+              } catch (_e) {
+                if (attempt >= 2) break;
+                await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 1500 : 3500));
               }
-            } catch (e) {}
+            }
+            if (!chunkLinked) {
+              requeueFrom(off);
+              break;
+            }
           }
           if (totalLinked > 0) {
             backupImportJob.recentLog.push("⚡ Both-Modus Bulk-Link: " + totalLinked + " bereits vorhandene D1-Titel in 1 Request mit Playlist verknüpft (0 TMDb-Calls)");
@@ -1875,74 +1921,133 @@
         }
       }
 
+      let adminPlaylistMutationInFlight = false;
+
       async function adminCreatePlaylistPrompt() {
-        const targetUid = state.adminPlaylistTargetChatId || chatId;
-        const defaultMode = targetUid === "bot_vip" ? "vip_stream" : "both";
-        const name = await showCustomPrompt("🎵 Name für die neue Custom Playlist (Ziel: " + (targetUid === "bot_vip" ? "🤖 Globale Bot-VIP-Playlist" : ("User ID " + targetUid)) + "):", "");
-        if (!name || !name.trim()) return;
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "create", targetChatId: targetUid, name: name.trim(), playlistMode: defaultMode })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht angelegt werden."));
-          return;
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const targetUid = state.adminPlaylistTargetChatId || chatId;
+          const defaultMode = targetUid === "bot_vip" ? "vip_stream" : "both";
+          const name = await showCustomPrompt("🎵 Name für die neue Custom Playlist (Ziel: " + (targetUid === "bot_vip" ? "🤖 Globale Bot-VIP-Playlist" : ("User ID " + targetUid)) + "):", "");
+          if (!name || !name.trim()) return;
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "create", targetChatId: targetUid, name: name.trim(), playlistMode: defaultMode })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht angelegt werden."));
+            return;
+          }
+          if (r?.folder?.id) {
+            state.adminEditingFolderId = r.folder.id;
+          }
+          showHudToast("✅ Playlist „" + name.trim() + "“ angelegt");
+          await loadAdminPanelView();
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
-        if (r?.folder?.id) {
-          state.adminEditingFolderId = r.folder.id;
-        }
-        showHudToast("✅ Playlist „" + name.trim() + "“ angelegt");
-        loadAdminPanelView();
       }
 
       async function adminTogglePlaylist(targetUid, folderId) {
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "toggle", targetChatId: targetUid, folderId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Playlist-Status konnte nicht geändert werden."));
-          return;
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "toggle", targetChatId: targetUid, folderId })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Playlist-Status konnte nicht geändert werden."));
+            return;
+          }
+          await loadAdminPanelView();
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
-        loadAdminPanelView();
+      }
+
+      let adminPlaylistBatchOpInFlight = false;
+
+      async function postAdminPlaylistBatchWithBackoffClient(payload, progBox, statusLabel) {
+        const MAX_ATTEMPTS = 3;
+        let lastRes = null;
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+          let r = null;
+          try {
+            r = await apiFetchJson(API_BASE + "/admin/playlists", {
+              method: "POST",
+              noRetry: true,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+          } catch (netErr) {
+            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+          }
+          lastRes = r;
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            return {
+              ok: false,
+              authAborted: true,
+              _httpStatus: Number(r._httpStatus || 403),
+              error: "Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Sitzung abgelaufen.")
+            };
+          }
+          if (r && r.ok) return r;
+          const st = Number(r?._httpStatus || 0);
+          const isTransient = st === 0 || st === 429 || st === 502 || st === 503 || st === 504 || st === 524;
+          if (!isTransient || attempt >= MAX_ATTEMPTS - 1) {
+            return r || { ok: false, error: "Serverfehler" };
+          }
+          const waitMs = Math.min(8000, 1500 * Math.pow(2, attempt));
+          if (progBox) {
+            progBox.innerHTML = '<div style="font-size:12px;color:#fbbf24">⏳ ' + esc(statusLabel) + ': Server kurz ausgelastet (HTTP ' + (st || "Netzwerk") + '), warte ' + (waitMs / 1000).toFixed(1) + 's vor Versuch ' + (attempt + 2) + '/' + MAX_ATTEMPTS + '...</div>';
+          }
+          await new Promise(res => setTimeout(res, waitMs));
+        }
+        return lastRes || { ok: false, error: "Serverfehler" };
       }
 
       async function adminSetPlaylistMode(targetUid, folderId, nextMode) {
+        if (adminPlaylistBatchOpInFlight) {
+          showHudToast("⏳ Eine Playlist-Batch-Aktion läuft bereits...");
+          return;
+        }
+        adminPlaylistBatchOpInFlight = true;
         const progBox = document.getElementById("adminPlaylistBatchProgressBox");
         let offset = 0;
         const limit = 25;
         let hasMore = true;
         let totalSynced = 0;
         let abortedOnError = false;
+        let batchSteps = 0;
 
         if (progBox) {
           progBox.style.display = "block";
           progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">⚙️ Schalte Playlist-Modus in 25er-Batches um...</div>';
         }
         try {
-          while (hasMore) {
-            const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: "set_mode",
-                targetChatId: targetUid,
-                folderId,
-                playlistMode: nextMode,
-                offset,
-                limit
-              })
-            });
+          while (hasMore && batchSteps < 2000) {
+            batchSteps++;
+            const r = await postAdminPlaylistBatchWithBackoffClient({
+              action: "set_mode",
+              targetChatId: targetUid,
+              folderId,
+              playlistMode: nextMode,
+              offset,
+              limit
+            }, progBox, "Modus-Wechsel");
             if (!r || !r.ok) {
               abortedOnError = true;
               showHudToast("⚠️ Modus-Wechsel abgebrochen: " + (r?.error || "Serverfehler"));
               break;
             }
             totalSynced += Number(r.syncedVipCount || 0);
-            hasMore = Boolean(r.hasMore);
-            offset = Number(r.nextOffset || (offset + limit));
+            const nextOffsetVal = Number(r.nextOffset || (offset + limit));
+            hasMore = Boolean(r.hasMore && Number.isFinite(nextOffsetVal) && nextOffsetVal > offset);
+            offset = Number.isFinite(nextOffsetVal) && nextOffsetVal > offset ? nextOffsetVal : (offset + limit);
             const total = Math.max(1, Number(r.total || offset));
             const pct = Math.min(100, Math.round((offset / total) * 100));
             if (progBox) {
@@ -1955,6 +2060,7 @@
                   '<div style="width:' + pct + '%;height:100%;background:#10b981;transition:width 0.2s"></div>' +
                 '</div>';
             }
+            if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
           clearClientMediaCaches();
           if (!abortedOnError) {
@@ -1963,14 +2069,24 @@
           }
           await loadAdminPanelView();
         } finally {
+          adminPlaylistBatchOpInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminCopyPlaylistBatchClient(sourceUid, sourceFolderId, sourceFolderName) {
+        if (adminPlaylistBatchOpInFlight) {
+          showHudToast("⏳ Eine Playlist-Batch-Aktion läuft bereits...");
+          return;
+        }
         const defaultName = String(sourceFolderName || "Playlist") + " (VIP-Kopie)";
         const targetName = await showCustomPrompt("📋 Name der Ziel-Playlist (wird in 25er-Batches ohne Cloudflare-Limit kopiert):", defaultName);
         if (!targetName || !targetName.trim()) return;
+        if (adminPlaylistBatchOpInFlight) {
+          showHudToast("⏳ Eine Playlist-Batch-Aktion läuft bereits...");
+          return;
+        }
+        adminPlaylistBatchOpInFlight = true;
 
         const progBox = document.getElementById("adminPlaylistBatchProgressBox");
         let offset = 0;
@@ -1978,17 +2094,17 @@
         let hasMore = true;
         let totalCopied = 0;
         let abortedOnError = false;
+        let batchSteps = 0;
 
         if (progBox) {
           progBox.style.display = "block";
           progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">📋 Starte 25er-Batch-Kopie für „' + esc(targetName.trim()) + '“...</div>';
         }
 
-        while (hasMore) {
-          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
+        try {
+          while (hasMore && batchSteps < 2000) {
+            batchSteps++;
+            const r = await postAdminPlaylistBatchWithBackoffClient({
               action: "copy_playlist_batch",
               sourceChatId: sourceUid,
               sourceFolderId: sourceFolderId,
@@ -1997,36 +2113,40 @@
               targetMode: "both",
               offset,
               limit
-            })
-          });
-          if (!r || !r.ok) {
-            abortedOnError = true;
-            showHudToast("⚠️ Batch-Kopie gestoppt bei #" + offset + ": " + (r?.error || "Fehler"));
-            break;
+            }, progBox, "Batch-Kopie");
+            if (!r || !r.ok) {
+              abortedOnError = true;
+              showHudToast("⚠️ Batch-Kopie gestoppt bei #" + offset + ": " + (r?.error || "Fehler"));
+              break;
+            }
+            totalCopied += Number(r.copiedInBatch || 0);
+            const nextOffsetVal = Number(r.nextOffset || (offset + limit));
+            hasMore = Boolean(r.hasMore && Number.isFinite(nextOffsetVal) && nextOffsetVal > offset);
+            offset = Number.isFinite(nextOffsetVal) && nextOffsetVal > offset ? nextOffsetVal : (offset + limit);
+            const total = Math.max(1, Number(r.total || offset));
+            const pct = Math.min(100, Math.round((offset / total) * 100));
+            if (progBox) {
+              progBox.innerHTML =
+                '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
+                  '<span>📋 Kopiere in 25er-Batches nach „' + esc(r.targetFolderName || targetName.trim()) + '“...</span>' +
+                  '<b>' + Math.min(offset, total) + ' / ' + total + ' (' + pct + '%)</b>' +
+                '</div>' +
+                '<div style="width:100%;height:8px;background:#1e293b;border-radius:999px;overflow:hidden">' +
+                  '<div style="width:' + pct + '%;height:100%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.2s"></div>' +
+                '</div>';
+            }
+            if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
-          totalCopied += Number(r.copiedInBatch || 0);
-          hasMore = Boolean(r.hasMore);
-          offset = Number(r.nextOffset || (offset + limit));
-          const total = Math.max(1, Number(r.total || offset));
-          const pct = Math.min(100, Math.round((offset / total) * 100));
-          if (progBox) {
-            progBox.innerHTML =
-              '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
-                '<span>📋 Kopiere in 25er-Batches nach „' + esc(r.targetFolderName || targetName.trim()) + '“...</span>' +
-                '<b>' + Math.min(offset, total) + ' / ' + total + ' (' + pct + '%)</b>' +
-              '</div>' +
-              '<div style="width:100%;height:8px;background:#1e293b;border-radius:999px;overflow:hidden">' +
-                '<div style="width:' + pct + '%;height:100%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.2s"></div>' +
-              '</div>';
-          }
-          await new Promise(res => setTimeout(res, 120));
-        }
 
-        clearClientMediaCaches();
-        if (!abortedOnError) {
-          showHudToast("✅ Playlist komplett kopiert (" + totalCopied + " Titel in 25er-Batches übertragen)!");
+          clearClientMediaCaches();
+          if (!abortedOnError) {
+            showHudToast("✅ Playlist komplett kopiert (" + totalCopied + " Titel in 25er-Batches übertragen)!");
+          }
+          await loadAdminPanelView();
+        } finally {
+          adminPlaylistBatchOpInFlight = false;
+          setBusyState(false);
         }
-        await loadAdminPanelView();
       }
 
       async function adminOpenPlaylistEditor(targetUid, folderId) {
@@ -2044,29 +2164,41 @@
       }
 
       async function adminReorderPlaylistItem(targetUid, folderId, itemUid, direction) {
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "reorder_item", targetChatId: targetUid, folderId, uid: itemUid, direction })
-        });
-        if (r && r.ok) {
-          loadAdminPanelView();
-        } else {
-          showHudToast("⚠️ " + (r?.error || "Reihenfolge konnte nicht geändert werden."));
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "reorder_item", targetChatId: targetUid, folderId, uid: itemUid, direction })
+          });
+          if (r && r.ok) {
+            await loadAdminPanelView();
+          } else {
+            showHudToast("⚠️ " + (r?.error || "Reihenfolge konnte nicht geändert werden."));
+          }
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
       }
 
       async function adminRemovePlaylistItem(targetUid, folderId, itemUid) {
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "remove_item", targetChatId: targetUid, folderId, uid: itemUid })
-        });
-        if (r && r.ok) {
-          showHudToast("➖ Titel nur aus Playlist entfernt (bleibt in D1 erhalten)");
-          loadAdminPanelView();
-        } else {
-          showHudToast("⚠️ " + (r?.error || "Titel konnte nicht aus Playlist entfernt werden."));
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "remove_item", targetChatId: targetUid, folderId, uid: itemUid })
+          });
+          if (r && r.ok) {
+            showHudToast("➖ Titel nur aus Playlist entfernt (bleibt in D1 erhalten)");
+            await loadAdminPanelView();
+          } else {
+            showHudToast("⚠️ " + (r?.error || "Titel konnte nicht aus Playlist entfernt werden."));
+          }
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
       }
 
@@ -2082,13 +2214,15 @@
       }
 
       async function adminDeletePlaylistItemFromD1(targetUid, folderId, itemUid, typeCode, tmdbId, title) {
-        const ok = await showCustomConfirm(
-          'Möchtest du "' + (title || ('TMDb #' + tmdbId)) + '" wirklich KOMPLETT aus der D1-Datenbank & dem Telegram-Bot löschen (inkl. aller verknüpften Video-Streams) UND aus der Playlist entfernen?',
-          '🗑️ Komplett aus D1 + Bot löschen'
-        );
-        if (!ok) return;
-        setBusyState(true, "🗑️ Lösche Titel + Streams aus D1 & Playlist...");
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
         try {
+          const ok = await showCustomConfirm(
+            'Möchtest du "' + (title || ('TMDb #' + tmdbId)) + '" wirklich KOMPLETT aus der D1-Datenbank & dem Telegram-Bot löschen (inkl. aller verknüpften Video-Streams) UND aus der Playlist entfernen?',
+            '🗑️ Komplett aus D1 + Bot löschen'
+          );
+          if (!ok) return;
+          setBusyState(true, "🗑️ Lösche Titel + Streams aus D1 & Playlist...");
           const r = await apiFetchJson(API_BASE + "/admin/playlists", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2109,11 +2243,17 @@
             showHudToast("⚠️ " + (r?.error || "Löschen aus D1 fehlgeschlagen."));
           }
         } finally {
+          adminPlaylistMutationInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminSyncBotVipFromD1Client(forceIncludeHidden) {
+        if (adminPlaylistBatchOpInFlight) {
+          showHudToast("⏳ Eine Playlist-Batch-Aktion läuft bereits...");
+          return;
+        }
+        adminPlaylistBatchOpInFlight = true;
         const progBox = document.getElementById("adminPlaylistBatchProgressBox");
         let offset = 0;
         const limit = 25;
@@ -2121,25 +2261,23 @@
         let totalAdded = 0;
         let lastTotalInPlaylist = 0;
         let abortedOnError = false;
+        let batchSteps = 0;
 
         if (progBox) {
           progBox.style.display = "block";
           progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">🔄 Synchronisiere D1-Katalog in 25er-Batches (umgeht Cloudflare 50-Subrequest-Limit)...</div>';
         }
         try {
-          while (hasMore) {
-            const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: "sync_d1",
-                targetChatId: "bot_vip",
-                folderId: state.adminEditingFolderId || "pl_bot_vip_default",
-                forceIncludeHidden: Boolean(forceIncludeHidden && offset === 0),
-                offset,
-                limit
-              })
-            });
+          while (hasMore && batchSteps < 2000) {
+            batchSteps++;
+            const r = await postAdminPlaylistBatchWithBackoffClient({
+              action: "sync_d1",
+              targetChatId: "bot_vip",
+              folderId: state.adminEditingFolderId || "pl_bot_vip_default",
+              forceIncludeHidden: Boolean(forceIncludeHidden && offset === 0),
+              offset,
+              limit
+            }, progBox, "D1-Bot-Sync");
             if (!r || !r.ok) {
               abortedOnError = true;
               showHudToast("⚠️ " + (r?.error || "D1-Synchronisation fehlgeschlagen."));
@@ -2147,8 +2285,9 @@
             }
             totalAdded += Number(r.addedCount || r.syncedAddedCount || 0);
             lastTotalInPlaylist = Number(r.totalInPlaylist || lastTotalInPlaylist);
-            hasMore = Boolean(r.hasMore);
-            offset = Number(r.nextOffset || (offset + limit));
+            const nextOffsetVal = Number(r.nextOffset || (offset + limit));
+            hasMore = Boolean(r.hasMore && Number.isFinite(nextOffsetVal) && nextOffsetVal > offset);
+            offset = Number.isFinite(nextOffsetVal) && nextOffsetVal > offset ? nextOffsetVal : (offset + limit);
             const totalInD1 = Math.max(1, Number(r.totalInD1 || offset));
             const pct = Math.min(100, Math.round((offset / totalInD1) * 100));
             if (progBox) {
@@ -2161,6 +2300,7 @@
                   '<div style="width:' + pct + '%;height:100%;background:#38bdf8;transition:width 0.2s"></div>' +
                 '</div>';
             }
+            if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
           clearClientMediaCaches();
           state.adminPlaylistTargetChatId = "bot_vip";
@@ -2169,11 +2309,13 @@
           }
           await loadAdminPanelView();
         } finally {
+          adminPlaylistBatchOpInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminAddPlaylistItemClient(targetUid, folderId) {
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
         const qInp = document.getElementById("plEditorAddQueryInp");
         const tSel = document.getElementById("plEditorAddTypeSel");
         const qualInp = document.getElementById("plEditorAddQualInp");
@@ -2184,6 +2326,7 @@
           showHudToast("⚠️ Bitte Titel oder TMDb-ID eingeben.");
           return;
         }
+        adminPlaylistMutationInFlight = true;
         setBusyState(true, "➕ Suche & füge „" + query + "“ zur Playlist hinzu...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/playlists", {
@@ -2200,6 +2343,7 @@
           showHudToast("✅ Hinzugefügt: " + (r.addedItem?.cleanTitle || query));
           await loadAdminPanelView();
         } finally {
+          adminPlaylistMutationInFlight = false;
           setBusyState(false);
         }
       }
@@ -2229,38 +2373,50 @@
       }
 
       async function adminRenamePlaylist(targetUid, folderId, currentName) {
-        const nextName = await showCustomPrompt("✏️ Neuer Custom Name für diese Playlist:", currentName || "");
-        if (!nextName || !nextName.trim()) return;
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "rename", targetChatId: targetUid, folderId, name: nextName.trim() })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht umbenannt werden."));
-          return;
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const nextName = await showCustomPrompt("✏️ Neuer Custom Name für diese Playlist:", currentName || "");
+          if (!nextName || !nextName.trim()) return;
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "rename", targetChatId: targetUid, folderId, name: nextName.trim() })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht umbenannt werden."));
+            return;
+          }
+          showHudToast("✅ Playlist umbenannt");
+          await loadAdminPanelView();
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
-        showHudToast("✅ Playlist umbenannt");
-        loadAdminPanelView();
       }
 
       async function adminDeletePlaylist(targetUid, folderId, currentName) {
-        const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" (User ' + targetUid + ') samt aller Einträge wirklich löschen?', '🗑️ Löschen');
-        if (!ok) return;
-        const r = await apiFetchJson(API_BASE + "/admin/playlists", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "delete", targetChatId: targetUid, folderId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht gelöscht werden."));
-          return;
+        if (adminPlaylistMutationInFlight || adminPlaylistBatchOpInFlight) return;
+        adminPlaylistMutationInFlight = true;
+        try {
+          const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" (User ' + targetUid + ') samt aller Einträge wirklich löschen?', '🗑️ Löschen');
+          if (!ok) return;
+          const r = await apiFetchJson(API_BASE + "/admin/playlists", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "delete", targetChatId: targetUid, folderId })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht gelöscht werden."));
+            return;
+          }
+          if (String(state.adminEditingFolderId) === String(folderId)) {
+            state.adminEditingFolderId = "";
+          }
+          showHudToast("🗑️ Playlist gelöscht");
+          await loadAdminPanelView();
+        } finally {
+          adminPlaylistMutationInFlight = false;
         }
-        if (String(state.adminEditingFolderId) === String(folderId)) {
-          state.adminEditingFolderId = "";
-        }
-        showHudToast("🗑️ Playlist gelöscht");
-        loadAdminPanelView();
       }
 
       async function copyAdminTextToClipboardClient(text, label = "Text") {
@@ -2284,8 +2440,12 @@
         showHudToast("📋 " + label + " kopiert!");
       }
 
+      let adminBotSetupInFlight = false;
+
       async function adminSetVideoCoverModeClient(mode) {
+        if (adminBotSetupInFlight) return;
         const cleanMode = ["backdrop", "poster", "off"].includes(mode) ? mode : "backdrop";
+        adminBotSetupInFlight = true;
         setBusyState(true, "🖼️ Speichere Bot API 8.3 Video-Cover-Modus (" + cleanMode + ")...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -2309,9 +2469,10 @@
             showHudToast("✅ Bot API 8.3 Video-Cover: " + (labelMap[state.adminVideoCoverMode] || state.adminVideoCoverMode));
             loadAdminPanelView(false);
           } else {
-            showHudToast("⚠️ Konnte Cover-Modus nicht speichern.");
+            showHudToast("⚠️ " + (r?.error || "Konnte Cover-Modus nicht speichern."));
           }
         } finally {
+          adminBotSetupInFlight = false;
           setBusyState(false);
         }
       }
@@ -2331,8 +2492,10 @@
       }
 
       async function adminSetWorkerSpeedProfileClient(profileKey) {
+        if (adminBotSetupInFlight) return;
         const cleanProf = ["free_turbo", "balanced", "paid_pro"].includes(profileKey) ? profileKey : "free_turbo";
         const prevProf = state.adminWorkerSpeedProfile || "free_turbo";
+        adminBotSetupInFlight = true;
         setBusyState(true, "⚡ Aktiviere Worker Geschwindigkeits-Profil (" + cleanProf + ")...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -2367,15 +2530,18 @@
             loadAdminPanelView(false);
           }
         } finally {
+          adminBotSetupInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminRunBotMiniAppSetupClient() {
+        if (adminBotSetupInFlight) return;
         const urlInp = document.getElementById("adminBotMiniAppUrlInp");
         const btnTextInp = document.getElementById("adminBotMenuBtnTextInp");
         const webAppUrl = (urlInp && urlInp.value ? urlInp.value.trim() : window.location.origin).replace(/\\/+$/, "");
         const buttonText = (btnTextInp && btnTextInp.value ? btnTextInp.value.trim() : "🍿 Mediathek") || "🍿 Mediathek";
+        adminBotSetupInFlight = true;
         setBusyState(true, "🚀 Aktiviere Telegram Chat-Menü-Button (setChatMenuButton) & Bot-Befehle (setMyCommands)...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -2405,11 +2571,12 @@
             if (statusEl) {
               statusEl.style.display = "block";
               statusEl.style.color = "#f87171";
-              statusEl.textContent = "⚠️ Fehler bei der Telegram-Aktivierung. Prüfe, ob TELEGRAM_BOT_TOKEN in Cloudflare gesetzt ist.";
+              statusEl.textContent = "⚠️ " + (r?.error || "Fehler bei der Telegram-Aktivierung. Prüfe, ob TELEGRAM_BOT_TOKEN in Cloudflare gesetzt ist.");
             }
-            showHudToast("⚠️ Telegram API Rückmeldung prüfen.");
+            showHudToast("⚠️ " + (r?.error || "Telegram API Rückmeldung prüfen."));
           }
         } finally {
+          adminBotSetupInFlight = false;
           setBusyState(false);
         }
       }
@@ -2829,6 +2996,7 @@
       }
 
       async function adminSaveAndRegisterWebhookClient(clearPassword = false) {
+        if (adminBotSetupInFlight) return;
         const pwInp = document.getElementById("adminWebhookPasswordInp");
         const maxConnSel = document.getElementById("adminWebhookMaxConnSel");
         const dropChk = document.getElementById("adminWebhookDropPendingChk");
@@ -2839,6 +3007,7 @@
         const dropPendingUpdates = Boolean(dropChk && dropChk.checked);
         const webhookUrl = urlInp ? String(urlInp.value || "").trim() : "";
 
+        adminBotSetupInFlight = true;
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
@@ -2895,11 +3064,15 @@
             statusBox.style.color = "#f87171";
             statusBox.innerHTML = "❌ <b>Netzwerkfehler:</b> " + esc(e.message || String(e));
           }
+        } finally {
+          adminBotSetupInFlight = false;
         }
       }
 
       async function adminCheckWebhookLiveStatusClient() {
+        if (adminBotSetupInFlight) return;
         const statusBox = document.getElementById("adminWebhookStatusBox");
+        adminBotSetupInFlight = true;
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
@@ -2998,11 +3171,15 @@
             statusBox.style.color = "#f87171";
             statusBox.innerHTML = "❌ Fehler bei getWebhookInfo: " + esc(e.message || String(e));
           }
+        } finally {
+          adminBotSetupInFlight = false;
         }
       }
 
       async function adminDropPendingWebhookUpdatesClient() {
+        if (adminBotSetupInFlight) return;
         const statusBox = document.getElementById("adminWebhookStatusBox");
+        adminBotSetupInFlight = true;
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#fbbf24";
@@ -3033,6 +3210,8 @@
             statusBox.style.color = "#f87171";
             statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e));
           }
+        } finally {
+          adminBotSetupInFlight = false;
         }
       }
 
@@ -3069,7 +3248,9 @@
       }
 
       async function adminLoadBotFullInfoClient() {
+        if (adminBotSetupInFlight) return;
         const statusBox = document.getElementById("adminBot105StatusBox");
+        adminBotSetupInFlight = true;
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
@@ -3099,10 +3280,13 @@
           showHudToast("✅ BotFullInfo aktualisiert!");
         } catch (e) {
           if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e)); }
+        } finally {
+          adminBotSetupInFlight = false;
         }
       }
 
       async function adminSaveBotApi105SettingsClient() {
+        if (adminBotSetupInFlight) return;
         const statusBox = document.getElementById("adminBot105StatusBox");
         const settings = {
           supports_inline_queries: Boolean(document.getElementById("adminBot105InlineChk")?.checked),
@@ -3113,6 +3297,7 @@
         };
         const phVal = String(document.getElementById("adminBot105InlinePlaceholderInp")?.value || "").trim();
         if (phVal) settings.inline_query_placeholder = phVal.slice(0, 64);
+        adminBotSetupInFlight = true;
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
@@ -3143,6 +3328,8 @@
           showHudToast("✅ Bot API 10.5 Einstellungen übernommen!");
         } catch (e) {
           if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e)); }
+        } finally {
+          adminBotSetupInFlight = false;
         }
       }
 
@@ -3172,6 +3359,12 @@
         if (!state.isAuthenticated || !state.authUser?.isAdmin) {
           showHudToast("⛔ Zugriff verweigert: Nur für autorisierte Administratoren.");
           return;
+        }
+        if (typeof catalogViewReqSeq === "number") catalogViewReqSeq++;
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else if (document.getElementById("modalRoot")?.firstElementChild) {
+          closeDetailModal();
         }
         const myLoadSeq = ++_adminPanelLoadSeq;
         const wasAlreadyInAdmin = state.currentView === "admin";
@@ -3272,11 +3465,11 @@
               root.innerHTML =
                 '<div style="max-width:680px;margin:28px auto;padding:20px;border-radius:16px;background:rgba(127,29,29,0.22);border:1px solid rgba(248,113,113,0.45);color:#fff;">' +
                 '<div style="font-size:18px;font-weight:800;margin-bottom:8px;">⛔ Admin-Zugriff abgelehnt (HTTP ' + authStatus + ')</div>' +
-                '<div style="font-size:13px;color:#fecaca;line-height:1.5;margin-bottom:14px;">' + escHtml(r.error || "Keine gültige Admin-Sitzung.") + '</div>' +
+                '<div style="font-size:13px;color:#fecaca;line-height:1.5;margin-bottom:14px;">' + esc(r.error || "Keine gültige Admin-Sitzung.") + '</div>' +
                 '<div style="font-size:12px;color:#e2e8f0;background:rgba(2,6,23,0.65);border:1px solid rgba(148,163,184,0.25);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-family:monospace;">' +
-                'Telegram-ID: ' + escHtml(String(detectedTid)) + '<br>' +
-                'Auth-Methode: ' + escHtml(String(diag.authMethod || "unbekannt")) + '<br>' +
-                'Ursache: ' + escHtml(String(failReason)) + '<br>' +
+                'Telegram-ID: ' + esc(String(detectedTid)) + '<br>' +
+                'Auth-Methode: ' + esc(String(diag.authMethod || "unbekannt")) + '<br>' +
+                'Ursache: ' + esc(String(failReason)) + '<br>' +
                 'Admin-Env gesetzt: ' + (diag.hasAdminEnvConfigured === false ? 'NEIN (ADMIN_ID / ADMIN_IDS fehlt im Worker)' : 'Ja') +
                 '</div>' +
                 '<div style="display:flex;gap:10px;flex-wrap:wrap;">' +
@@ -4219,7 +4412,10 @@
         loadAdminPanelView();
       }
 
+      let adminMediaCrudInFlight = false;
+
       async function submitAdminMediaCrud() {
+        if (adminMediaCrudInFlight) return;
         const typeCode = document.getElementById("crudTypeSel")?.value || "m";
         const tmdbId = document.getElementById("crudTmdbIdInp")?.value.trim() || "";
         const title = document.getElementById("crudTitleInp")?.value.trim() || "";
@@ -4232,6 +4428,7 @@
           showHudToast("⚠️ Bitte mindestens eine TMDB-ID oder einen Titel angeben.");
           return;
         }
+        adminMediaCrudInFlight = true;
         setBusyState(true, "💾 Speichere Eintrag in D1...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/media", {
@@ -4239,31 +4436,41 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "upsert", typeCode, tmdbId, title, year, fileId, quality, fileSize, tags })
           });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Fehler beim Speichern"));
+            return;
+          }
           clearClientMediaCaches();
-          if (!r || !r.ok) showHudToast("⚠️ " + (r?.error || "Fehler beim Speichern"));
-          else showHudToast("✅ Eintrag in D1 gespeichert");
+          showHudToast("✅ Eintrag in D1 gespeichert");
           state.adminMediaType = typeCode;
           await loadAdminPanelView();
         } finally {
+          adminMediaCrudInFlight = false;
           setBusyState(false);
         }
       }
 
       async function deleteAdminMediaCrud(typeCode, tmdbId) {
-        const ok = await showCustomConfirm("Diesen Titel (#" + tmdbId + ") wirklich aus D1 löschen?", "🗑️ Löschen");
-        if (!ok) return;
-        const r = await apiFetchJson(API_BASE + "/admin/media", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "delete", typeCode, tmdbId })
-        });
-        if (!r || !r.ok) {
-          showHudToast("⚠️ " + (r?.error || "Löschen aus D1 fehlgeschlagen."));
-          return;
+        if (adminMediaCrudInFlight) return;
+        adminMediaCrudInFlight = true;
+        try {
+          const ok = await showCustomConfirm("Diesen Titel (#" + tmdbId + ") wirklich aus D1 löschen?", "🗑️ Löschen");
+          if (!ok) return;
+          const r = await apiFetchJson(API_BASE + "/admin/media", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "delete", typeCode, tmdbId })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Löschen aus D1 fehlgeschlagen."));
+            return;
+          }
+          clearClientMediaCaches();
+          showHudToast("🗑️ Eintrag #" + tmdbId + " gelöscht");
+          await loadAdminPanelView();
+        } finally {
+          adminMediaCrudInFlight = false;
         }
-        clearClientMediaCaches();
-        showHudToast("🗑️ Eintrag #" + tmdbId + " gelöscht");
-        loadAdminPanelView();
       }
       // =========================================================================
       // SCHRITT 3: KANAL- & GRUPPEN-INBOX + BROWSER-TURBO-OFFLOAD (500+ DROPS)

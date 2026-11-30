@@ -505,12 +505,14 @@
       if (typeof hasSubrequestBudget !== "function" || hasSubrequestBudget(34)) {
         try {
           const urlRec = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/recommendations?language=de-DE&page=${pageNum}`;
-          const res = await fetchWithTimeout(urlRec, {
-            headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` }
-          }, 4500);
-          if (res && res.ok) {
+          const json = await cachedExternalFetchJson(
+            urlRec,
+            { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+            4500,
+            14400
+          );
+          if (json && typeof json === "object") {
             fetchedOk = true;
-            const json = await res.json();
             results = (json.results || []).map(i => slimTmdbMediaCardForCache(i, typePath)).filter(Boolean);
           }
         } catch (e) {}
@@ -518,12 +520,14 @@
       if (results.length < 5 && (typeof hasSubrequestBudget !== "function" || hasSubrequestBudget(35))) {
         try {
           const urlSim = `https://api.themoviedb.org/3/${typePath}/${sourceItemId}/similar?language=de-DE&page=${pageNum}`;
-          const resSim = await fetchWithTimeout(urlSim, {
-            headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` }
-          }, 4000);
-          if (resSim && resSim.ok) {
+          const jsonSim = await cachedExternalFetchJson(
+            urlSim,
+            { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+            4000,
+            14400
+          );
+          if (jsonSim && typeof jsonSim === "object") {
             fetchedOk = true;
-            const jsonSim = await resSim.json();
             const seenSimIds = new Set(results.map(r => Number(r.id)));
             const more = (jsonSim.results || [])
               .filter(i => i && i.id && !seenSimIds.has(Number(i.id)))
@@ -2394,9 +2398,11 @@
       }
 
       const result = { keys: combinedKeys.slice(0, 5), meta: combinedMeta };
-      memoryFallback.set(memKey, result);
-      if (anyUpstreamSuccess && typeof saveEntityToD1 === "function") {
-        scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "kinocheck_trailer", result).catch(() => {}));
+      if (anyUpstreamSuccess) {
+        memoryFallback.set(memKey, result);
+        if (typeof saveEntityToD1 === "function") {
+          scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "kinocheck_trailer", result).catch(() => {}));
+        }
       }
       return result;
     });
@@ -2417,6 +2423,7 @@
     const queryStr = [cleanTitle, cleanYear].filter(Boolean).join(" ");
     const keys = [];
     const meta = {};
+    let rapidUpstreamSuccess = false;
     try {
       const apiUrl = `https://${rapidHost}/search?q=${encodeURIComponent(queryStr)}`;
       const res = await fetchWithTimeout(apiUrl, {
@@ -2427,7 +2434,10 @@
           "X-RapidAPI-Host": rapidHost
         }
       }, 2000);
-      if (res.ok) {
+      if (res && (res.ok || res.status === 404)) {
+        rapidUpstreamSuccess = true;
+      }
+      if (res && res.ok) {
         const data = await res.json().catch(() => null);
         const list = Array.isArray(data)
           ? data
@@ -2448,7 +2458,9 @@
       }
     } catch (_e) {}
     const result = { keys, meta };
-    memoryFallback.set(memKey, result);
+    if (rapidUpstreamSuccess) {
+      memoryFallback.set(memKey, result);
+    }
     return result;
   }
 
@@ -2584,11 +2596,10 @@
     }
     const urlDe = `https://api.themoviedb.org/3/movie/${movieId}?append_to_response=credits,release_dates,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
     try {
-      const res = await fetchWithTimeout(urlDe, {
+      const data = await cachedExternalFetchJson(urlDe, {
         headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) return null;
-      const data = await res.json();
+      }, 4500, 21600);
+      if (!data) return null;
 
       let posterPath = data.poster_path;
       if (!posterPath && Array.isArray(data.images?.posters) && data.images.posters.length > 0) {
@@ -2840,10 +2851,14 @@
     }
     const urlDe = `https://api.themoviedb.org/3/tv/${seriesId}?append_to_response=credits,content_ratings,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
     try {
-      const res = await fetchWithTimeout(urlDe, {
+      const data = await cachedExternalFetchJson(urlDe, {
         headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) {
+      }, 4500, 21600);
+      if (!data) {
+        const isTransientThrottle = (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
+          (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted()) ||
+          !hasSubrequestBudget(38);
+        if (isTransientThrottle) return null;
         const knownTitle = memoryFallback.get(`title_cache_s_${seriesId}`) || "";
         const tvMazeOnly = knownTitle ? await fetchTvMazeSeriesFallback(knownTitle) : null;
         if (!tvMazeOnly) return null;
@@ -2880,7 +2895,6 @@
         };
         return setCachedTmdb(cacheKey, fallbackResult);
       }
-      const data = await res.json();
 
       let posterPath = data.poster_path;
       if (!posterPath && Array.isArray(data.images?.posters) && data.images.posters.length > 0) {
@@ -3129,19 +3143,18 @@
     const url = `https://api.themoviedb.org/3/tv/${seriesId}/season/${sNum}?language=de-DE`;
     try {
       // Synthetische Fallback-IDs (>= 8.000.000) niemals an TMDb /season senden (immer 404!) -> direkt TVMaze Fallback nutzen
-      let res = null;
+      let data = null;
       if (isRealTmdbId(sidNum)) {
-        res = await fetchWithTimeout(url, {
+        data = await cachedExternalFetchJson(url, {
           headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-        }, 4500);
+        }, 4500, 21600);
       }
 
       let episodes = [];
       let seasonName = `Staffel ${sNum}`;
       let seasonId = `${seriesId}_${sNum}`;
 
-      if (res && res.ok) {
-        const data = await res.json();
+      if (data && typeof data === "object") {
         seasonId = data.id || seasonId;
         seasonName = data.name || seasonName;
         episodes = (data.episodes || []).map(ep => ({
@@ -3220,11 +3233,13 @@
 
     const url = `https://api.themoviedb.org/3/collection/${collectionId}?language=de-DE`;
     try {
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) return null;
-      const data = await res.json();
+      const data = await cachedExternalFetchJson(
+        url,
+        { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+        4500,
+        21600
+      );
+      if (!data) return null;
       const parts = (data.parts || [])
         .map(p => slimTmdbMediaCardForCache(p, "movie"))
         .filter(Boolean)
@@ -3264,11 +3279,13 @@
 
       const url = `https://api.themoviedb.org/3/search/collection?query=${encodeURIComponent(cleanQ)}&language=de-DE&page=${page}`;
       try {
-        const res = await fetchWithTimeout(url, {
-          headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-        }, 4500);
-        if (!res.ok) return null;
-        const data = await res.json();
+        const data = await cachedExternalFetchJson(
+          url,
+          { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+          4500,
+          3600
+        );
+        if (!data) return null;
         const slimCols = (data.results || []).slice(0, 12).map(c => ({
           id: Number(c.id),
           name: String(c.name || ""),
@@ -3632,9 +3649,9 @@
 
       try {
         const fetchPromises = [
-          fetchWithTimeout(url, {
+          cachedExternalFetchJson(url, {
             headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-          }, 4500)
+          }, 4500, 1800)
         ];
         const hasRestrictiveUserFilter =
           extraFilterParams.includes("with_watch_providers=") ||
@@ -3651,27 +3668,25 @@
             ? `https://api.themoviedb.org/3/movie/now_playing?language=de-DE&region=DE&page=${pageNum}`
             : `https://api.themoviedb.org/3/tv/on_the_air?language=de-DE&timezone=Europe%2FBerlin&page=${pageNum}`;
           fetchPromises.push(
-            fetchWithTimeout(liveUrl, {
+            cachedExternalFetchJson(liveUrl, {
               headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-            }, 4000).catch(() => null)
+            }, 4000, 1800).catch(() => null)
           );
         }
 
-        const [res, liveRes] = await Promise.all(fetchPromises);
+        const [data, liveData] = await Promise.all(fetchPromises);
         let rawResults = [];
         let totalPages = 1;
         let totalResults = 0;
 
-        if (res && res.ok) {
-          const data = await res.json();
+        if (data && typeof data === "object") {
           rawResults = Array.isArray(data.results) ? data.results : [];
           totalPages = Math.min(data.total_pages || 1, 500);
           totalResults = data.total_results || rawResults.length;
         }
 
-        if (liveRes && liveRes.ok) {
+        if (liveData && typeof liveData === "object") {
           try {
-            const liveData = await liveRes.json();
             const liveItems = Array.isArray(liveData.results) ? liveData.results : [];
             const seenIds = new Set();
             const merged = [];
@@ -3686,7 +3701,7 @@
           } catch (e) {}
         }
 
-        if (!rawResults.length && (!res || !res.ok)) return null;
+        if (!rawResults.length && !data) return null;
 
         const mediaTypeLabel = isMovie ? "movie" : "tv";
         const items = rawResults
@@ -3987,11 +4002,10 @@
 
       const url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE&${yearFilter}&sort_by=${sortParam}&page=${pageNum}`;
       try {
-        const res = await fetchWithTimeout(url, {
+        const data = await cachedExternalFetchJson(url, {
           headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-        }, 4500);
-        if (!res.ok) return null;
-        const data = await res.json();
+        }, 4500, 7200);
+        if (!data) return null;
         const mediaTypeLabel = isMovie ? "movie" : "tv";
         const items = (data.results || [])
           .map(item => slimTmdbMediaCardForCache(item, mediaTypeLabel))
@@ -4027,11 +4041,13 @@
 
     const url = `https://api.themoviedb.org/3/person/${personId}?append_to_response=combined_credits&language=de-DE`;
     try {
-      const res = await fetchWithTimeout(url, {
-        headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 4500);
-      if (!res.ok) return null;
-      const data = await res.json();
+      const data = await cachedExternalFetchJson(
+        url,
+        { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+        4500,
+        21600
+      );
+      if (!data) return null;
       const rawCredits = [
         ...(data.combined_credits?.cast || []),
         ...(data.combined_credits?.crew || []).filter(c => c.job === "Director" || c.job === "Creator" || c.department === "Directing")
@@ -4221,11 +4237,10 @@
     // Ein einziger gebündelter TMDb-Call (de, en & sprachneutral) statt 2 sequentieller Calls!
     const urlAll = `https://api.themoviedb.org/3/${typePath}/${itemId}/videos?language=de-DE&include_video_language=de,en,null`;
     try {
-      const res = await fetchWithTimeout(urlAll, {
+      const data = await cachedExternalFetchJson(urlAll, {
         headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-      }, 3200);
-      if (res.ok) {
-        const data = await res.json();
+      }, 3200, 14400);
+      if (data) {
         const key = extractYoutubeTrailerFromVideos(data);
         if (key) return key;
       }
@@ -4246,11 +4261,10 @@
       }
       if (!data) {
         const url = `https://api.themoviedb.org/3/search/multi?query=${encodeURIComponent(effectiveQuery)}&language=de-DE&include_adult=${includeAdult}&page=${pageNum}`;
-        const res = await fetchWithTimeout(url, {
+        const rawJson = await cachedExternalFetchJson(url, {
           headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
-        }, 5500);
-        if (!res.ok) return null;
-        const rawJson = await res.json();
+        }, 5500, 1800);
+        if (!rawJson) return null;
         const slimResults = (rawJson?.results || [])
           .filter(it => it && (it.media_type === "movie" || it.media_type === "tv"))
           .map(it => slimTmdbMediaCardForCache(it, it.media_type))

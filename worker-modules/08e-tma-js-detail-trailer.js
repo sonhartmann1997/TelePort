@@ -1,5 +1,5 @@
       async function openStudioView(companyId, companyName, presetStudioId = "") {
-        document.getElementById("modalRoot").innerHTML = "";
+        closeDetailModalForViewNavigationClient();
         closeAutocomplete();
         if (presetStudioId) {
           prepareDiscoverContextFromModal();
@@ -41,7 +41,10 @@
         if (m) m.innerHTML = "";
       }
 
+      let catalogViewReqSeq = 0;
+
       async function openPersonView(personId, personName, sortOverride = null) {
+        const myReqSeq = ++catalogViewReqSeq;
         closeDetailModalForViewNavigationClient();
         closeAutocomplete();
         const effSort = sortOverride || state.sort || "pop_desc";
@@ -81,6 +84,7 @@
         }
         try {
           const res = await apiFetchJson(personUrl);
+          if (myReqSeq !== catalogViewReqSeq) return;
           state.items = sortMediaItemsLocallyClient(res.items || [], effSort, "pop_desc");
           state.totalPages = 1;
           state.hasMorePages = false;
@@ -91,7 +95,7 @@
           }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
         } finally {
-          if (!isInstantPerson) setBusyState(false);
+          if (myReqSeq === catalogViewReqSeq && !isInstantPerson) setBusyState(false);
         }
       }
 
@@ -1547,8 +1551,6 @@
         return html;
       }
 
-      let catalogViewReqSeq = 0;
-
       async function loadDiscover(type, genreId, mode, sort, bypass = false, jumpToCards = false, targetPage = 1) {
         const myReqSeq = ++catalogViewReqSeq;
         state.type = type; state.genreId = genreId; state.mode = mode; state.sort = sort;
@@ -2272,8 +2274,41 @@
         if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
       }
 
+      const clientCollectionSearchCache = new Map();
+      const clientCollectionSearchInflight = new Map();
+
+      async function fetchCollectionSearchCachedClient(q) {
+        const cleanQ = String(q || "").trim();
+        if (!cleanQ) return { ok: true, results: [] };
+        const qKey = cleanQ.toLowerCase();
+        const cached = clientCollectionSearchCache.get(qKey);
+        if (cached && (Date.now() - cached.ts) < 600000) {
+          return cached.data;
+        }
+        let p = clientCollectionSearchInflight.get(qKey);
+        if (!p) {
+          const colSearchUrl = API_BASE + "/collections?q=" + encodeURIComponent(cleanQ);
+          p = apiFetchJson(colSearchUrl).finally(() => {
+            clientCollectionSearchInflight.delete(qKey);
+          });
+          clientCollectionSearchInflight.set(qKey, p);
+        }
+        const r = await p;
+        if (r && r.ok !== false && Array.isArray(r.results)) {
+          if (clientCollectionSearchCache.size >= 30) {
+            const oldestQ = clientCollectionSearchCache.keys().next().value;
+            if (oldestQ !== undefined) clientCollectionSearchCache.delete(oldestQ);
+          }
+          clientCollectionSearchCache.set(qKey, { ts: Date.now(), data: r });
+        }
+        return r;
+      }
+
       let worldsTraySearchTimer = null;
+      let worldsTraySearchSeq = 0;
       function onWorldsTraySearchInput(val) {
+        worldsTraySearchSeq++;
+        const reqSeq = worldsTraySearchSeq;
         state.worldsTrayQuery = String(val || "");
         const clearBtn = document.getElementById("worldsSearchClearBtn");
         if (clearBtn) {
@@ -2281,12 +2316,25 @@
         }
         const gridEl = document.getElementById("worldsPortalGridMount");
         if (gridEl) gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
-        if (worldsTraySearchTimer) clearTimeout(worldsTraySearchTimer);
+        if (worldsTraySearchTimer) {
+          clearTimeout(worldsTraySearchTimer);
+          worldsTraySearchTimer = null;
+        }
         const q = state.worldsTrayQuery.trim();
         if (q.length >= 2) {
+          const cachedCol = clientCollectionSearchCache.get(q.toLowerCase());
+          if (cachedCol && (Date.now() - cachedCol.ts) < 600000 && Array.isArray(cachedCol.data?.results)) {
+            state.worldsTrayRemoteCols = cachedCol.data.results.slice(0, 12);
+            const gFast = document.getElementById("worldsPortalGridMount");
+            if (gFast) gFast.innerHTML = buildWorldsPortalCardsOnlyHtml();
+            return;
+          }
           worldsTraySearchTimer = setTimeout(async () => {
+            worldsTraySearchTimer = null;
+            if (reqSeq !== worldsTraySearchSeq) return;
             try {
-              const r = await apiFetchJson(API_BASE + "/collections?q=" + encodeURIComponent(q));
+              const r = await fetchCollectionSearchCachedClient(q);
+              if (reqSeq !== worldsTraySearchSeq || state.worldsTrayQuery.trim() !== q) return;
               if (r && Array.isArray(r.results)) {
                 state.worldsTrayRemoteCols = r.results.slice(0, 12);
                 const g2 = document.getElementById("worldsPortalGridMount");
@@ -2300,6 +2348,11 @@
       }
 
       function clearWorldsTraySearchClient() {
+        worldsTraySearchSeq++;
+        if (worldsTraySearchTimer) {
+          clearTimeout(worldsTraySearchTimer);
+          worldsTraySearchTimer = null;
+        }
         triggerTmaHapticClient("selection");
         state.worldsTrayQuery = "";
         state.worldsTrayRemoteCols = [];
@@ -2586,6 +2639,7 @@
       let clientFranchisesHubCache = null;
 
       async function loadFranchisesHub(tab) {
+        const myReqSeq = ++catalogViewReqSeq;
         if (tab) state.franchiseTab = tab;
         state.currentView = "franchises";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
@@ -2611,6 +2665,7 @@
               clientFranchisesHubCache = { cols, unis };
             }
           }
+          if (myReqSeq !== catalogViewReqSeq) return;
           const isUni = state.franchiseTab === "universes";
 
           root.innerHTML = '<div class="section">' +
@@ -2641,7 +2696,7 @@
             jumpSpatialFocus(firstHubOption, false);
           }
         } finally {
-          setBusyState(false);
+          if (myReqSeq === catalogViewReqSeq && !hasCachedHub) setBusyState(false);
         }
       }
 
@@ -2650,23 +2705,33 @@
         const q = inp ? inp.value.trim() : "";
         if (!q) return;
         if (inp && document.activeElement === inp) inp.blur();
-        setBusyState(true, '🔍 Suche Filmreihe "' + q + '"...');
+        const qKey = q.toLowerCase();
+        const cached = clientCollectionSearchCache.get(qKey);
+        const isFresh = Boolean(cached && (Date.now() - cached.ts) < 600000);
+        const colSearchUrl = API_BASE + "/collections?q=" + encodeURIComponent(q);
+        const isInstant = isFresh || (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(colSearchUrl));
+        if (!isInstant) {
+          setBusyState(true, '🔍 Suche Filmreihe "' + q + '"...');
+        }
         try {
-          const r = await apiFetchJson(API_BASE + "/collections?q=" + encodeURIComponent(q));
+          const r = await fetchCollectionSearchCachedClient(q);
           const grid = document.getElementById("colHubGrid");
           if (!grid) return;
-          const list = r.results || [];
+          const list = r?.results || [];
           if (list.length === 0) {
             grid.innerHTML = '<div class="panel-box">Keine Filmreihen zu "' + esc(q) + '" gefunden.</div>';
             return;
           }
-          grid.innerHTML = list.map(c => '<button class="btn" style="padding:9px 12px;font-size:12.5px" onclick="openCollectionView(' + c.id + ')">🍿 ' + esc(c.name) + '</button>').join("");
+          grid.innerHTML = list
+            .filter(c => c && Number.isFinite(Number(c.id)) && Number(c.id) > 0)
+            .map(c => '<button class="btn" style="padding:9px 12px;font-size:12.5px" onclick="openCollectionView(' + Number(c.id) + ')">🍿 ' + esc(c.name) + '</button>')
+            .join("");
           const firstColBtn = grid.querySelector(".btn");
           if (firstColBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(firstColBtn, true);
           }
         } finally {
-          setBusyState(false);
+          if (!isInstant) setBusyState(false);
         }
       }
 
@@ -2740,6 +2805,7 @@
       }
 
       async function openCollectionView(colId, sortOverride = null) {
+        const myReqSeq = ++catalogViewReqSeq;
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
@@ -2763,6 +2829,7 @@
         if (!isInstantCol) setBusyState(true, "🍿 Lade Filmreihe...");
         try {
           const r = await fetchCollectionDetailCanonicalClient(colId);
+          if (myReqSeq !== catalogViewReqSeq) return;
           if (!r || !r.ok) return;
           state.isSearchMode = false;
           state.currentView = "collection";
@@ -2778,11 +2845,12 @@
           }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(true);
         } finally {
-          if (!isInstantCol) setBusyState(false);
+          if (myReqSeq === catalogViewReqSeq && !isInstantCol) setBusyState(false);
         }
       }
 
       async function openUniverseView(uniId, sortOverride = null) {
+        const myReqSeq = ++catalogViewReqSeq;
         closeDetailModalForViewNavigationClient();
         const effSort = sortOverride || state.sort || "year_asc";
         if (sortOverride) state.sort = sortOverride;
@@ -2806,6 +2874,7 @@
         if (!isInstantUni) setBusyState(true, "🌌 Lade Filmuniversum...");
         try {
           const r = await fetchUniverseDetailCanonicalClient(uniId);
+          if (myReqSeq !== catalogViewReqSeq) return;
           if (!r || !r.ok) return;
           state.isSearchMode = false;
           state.currentView = "universe";
@@ -2822,7 +2891,7 @@
           }
           if (typeof focusFirstResultCard === "function") focusFirstResultCard(true);
         } finally {
-          if (!isInstantUni) setBusyState(false);
+          if (myReqSeq === catalogViewReqSeq && !isInstantUni) setBusyState(false);
         }
       }
 
@@ -3939,6 +4008,7 @@
         }
         let ticks = 0;
         const sendHandshake = () => {
+          if (typeof document !== "undefined" && document.hidden) return;
           const frame = document.getElementById("detailBgVideoIframe");
           if (!frame || !frame.contentWindow) {
             if (detailBgTeaserHandshakeTimer) {
@@ -4694,8 +4764,12 @@
       }
 
       // Wow-Effekt #3: Schauspieler- & Regie-Spotlight-Overlay (Mini-Filmografie direkt über der Detailansicht)
+      let personSpotlightReqSeq = 0;
+      const clientPersonSpotlightInflight = new Map();
+
       function closePersonSpotlightOverlayClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        personSpotlightReqSeq++;
         const root = document.getElementById("personSpotlightOverlayRoot");
         if (root) root.innerHTML = "";
       }
@@ -4788,6 +4862,7 @@
       }
 
       async function openPersonSpotlightOverlayClient(personId, personName, roleLabel = "", photoUrl = "") {
+        const reqSeq = ++personSpotlightReqSeq;
         let root = document.getElementById("personSpotlightOverlayRoot");
         if (!root) {
           const m = document.getElementById("modalRoot");
@@ -4846,10 +4921,17 @@
           if (cachedP && (Date.now() - cachedP.ts) < 600000) {
             res = cachedP.data;
           } else {
-            const url = API_BASE + "/search?" +
-              (personId ? ("personId=" + encodeURIComponent(personId)) : ("scope=person&q=" + encodeURIComponent(cleanName))) +
-              "&bypass=1&sort=pop_desc";
-            res = await apiFetchJson(url);
+            let inflightP = clientPersonSpotlightInflight.get(pCacheKey);
+            if (!inflightP) {
+              const url = API_BASE + "/search?" +
+                (personId ? ("personId=" + encodeURIComponent(personId)) : ("scope=person&q=" + encodeURIComponent(cleanName))) +
+                "&bypass=1&sort=pop_desc";
+              inflightP = apiFetchJson(url).finally(() => {
+                clientPersonSpotlightInflight.delete(pCacheKey);
+              });
+              clientPersonSpotlightInflight.set(pCacheKey, inflightP);
+            }
+            res = await inflightP;
             if (res && res.ok !== false) {
               if (!window._clientPersonSpotlightCache) window._clientPersonSpotlightCache = new Map();
               if (window._clientPersonSpotlightCache.size >= 30) {
@@ -4859,6 +4941,7 @@
               window._clientPersonSpotlightCache.set(pCacheKey, { ts: Date.now(), data: res });
             }
           }
+          if (reqSeq !== personSpotlightReqSeq) return;
           const gridEl = document.getElementById("personSpotlightGridEl");
           if (!gridEl) return;
           const pInfo = Array.isArray(res?.persons) && res.persons[0] ? res.persons[0] : null;
@@ -4886,6 +4969,7 @@
           activePersonSpotlightItemsCache = Array.isArray(res?.items) ? res.items : [];
           renderPersonSpotlightGridCardsClient("all");
         } catch (_err) {
+          if (reqSeq !== personSpotlightReqSeq) return;
           const gridEl = document.getElementById("personSpotlightGridEl");
           if (gridEl) gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:#94a3b8">Titel konnten nicht geladen werden.</div>';
         }

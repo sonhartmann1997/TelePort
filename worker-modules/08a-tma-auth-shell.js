@@ -30,7 +30,8 @@
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings",
       "Vary": "Origin",
-      "Content-Type": "application/json; charset=utf-8"
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "private, no-store"
     };
     if (reqOrigin && allowedOrigins.has(reqOrigin)) {
       headers["Access-Control-Allow-Origin"] = reqOrigin;

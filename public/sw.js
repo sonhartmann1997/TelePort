@@ -123,6 +123,10 @@ self.addEventListener("fetch", (event) => {
       url.pathname === "/favicon.svg" ||
       url.pathname === "/manifest.json"
     ) {
+      const isHtmlShell =
+        url.pathname === "/" ||
+        url.pathname === "/app" ||
+        url.pathname === "/miniapp";
       const hasSensitiveQuery =
         url.searchParams.has("tgLaunch") ||
         url.searchParams.has("token") ||
@@ -131,7 +135,7 @@ self.addEventListener("fetch", (event) => {
       event.respondWith((async () => {
         const cache = await getSwCache(CACHE_NAME).catch(() => null);
         const cachedShell = cache
-          ? ((await cache.match(cacheKey)) || (await cache.match("/app")))
+          ? ((await cache.match(cacheKey)) || (isHtmlShell ? await cache.match("/app") : null))
           : null;
         const networkPromise = fetch(req).then((networkRes) => {
           if (networkRes && networkRes.status === 200 && !hasSensitiveQuery && cache) {
@@ -174,7 +178,7 @@ self.addEventListener("fetch", (event) => {
               return networkRes;
             }).catch(() => Response.error());
           })
-        )
+        ).catch(() => fetch(req))
       );
       return;
     }
@@ -192,17 +196,22 @@ self.addEventListener("fetch", (event) => {
               return networkRes;
             }).catch(() => cached || Response.error());
           })
-        )
+        ).catch(() => fetch(req))
       );
       return;
     }
 
-    // Episoden-Handlungen & Übersetzungen (GET /api/tma/episode-story & /api/tma/translate): Cache-First mit Cache-Control-TTL (0 Worker-Hits solange frisch)
-    if (url.pathname === "/api/tma/episode-story" || url.pathname === "/api/tma/translate") {
+    // Episoden-Handlungen, Übersetzungen & öffentliche Filmreihen-Suchen: Cache-First mit Cache-Control-TTL (0 Worker-Hits solange frisch)
+    if (
+      url.pathname === "/api/tma/episode-story" ||
+      url.pathname === "/api/tma/translate" ||
+      (url.pathname === "/api/tma/collections" && url.searchParams.has("q") && !url.searchParams.has("id"))
+    ) {
+      const fallbackTtlMs = url.pathname === "/api/tma/collections" ? (15 * 60 * 1000) : (6 * 60 * 60 * 1000);
       event.respondWith(
         getSwCache(STORY_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
-            if (cached && isSwCachedApiFresh(cached, 6 * 60 * 60 * 1000)) return cached;
+            if (cached && isSwCachedApiFresh(cached, fallbackTtlMs)) return cached;
             return fetch(req).then((networkRes) => {
               if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
                 event.waitUntil(putCapped(STORY_CACHE, req, networkRes.clone(), MAX_STORIES));
@@ -210,7 +219,7 @@ self.addEventListener("fetch", (event) => {
               return networkRes;
             }).catch(() => cached || Response.error());
           })
-        )
+        ).catch(() => fetch(req))
       );
       return;
     }
@@ -227,7 +236,7 @@ self.addEventListener("fetch", (event) => {
               return cached;
             }
             const fetchPromise = fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200) {
+              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
                 event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
               }
               return networkRes;
@@ -238,7 +247,7 @@ self.addEventListener("fetch", (event) => {
             }
             return fetchPromise;
           })
-        )
+        ).catch(() => fetch(req))
       );
       return;
     }
@@ -255,9 +264,9 @@ self.addEventListener("fetch", (event) => {
               event.waitUntil(putCapped(IMG_CACHE, req, networkRes.clone(), MAX_IMG));
             }
             return networkRes;
-          }).catch(() => getSwCache(CACHE_NAME).then((c) => c.match("/favicon.svg")).then((m) => m || Response.error()));
+          }).catch(() => getSwCache(CACHE_NAME).then((c) => c.match("/favicon.svg")).then((m) => m || Response.error()).catch(() => Response.error()));
         })
-      )
+      ).catch(() => fetch(req))
     );
     return;
   }

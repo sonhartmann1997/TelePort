@@ -1598,11 +1598,13 @@
       let activeBotCodePollTimer = null;
       let activeBotCodeChallenge = null;
       let botCodePollInFlight = false;
+      let botCodePollRunId = 0;
 
       function stopBotCodePollClient() {
+        botCodePollRunId++;
         botCodePollInFlight = false;
         if (activeBotCodePollTimer) {
-          clearInterval(activeBotCodePollTimer);
+          clearTimeout(activeBotCodePollTimer);
           activeBotCodePollTimer = null;
         }
         if (typeof document !== "undefined" && window._activeBotCodeVisHandler) {
@@ -1722,11 +1724,66 @@
                 '<div id="botCodePollStatusText" style="font-size:11.5px;color:#fbbf24">⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...</div>' +
               '</div>';
           }
+          const myRunId = botCodePollRunId;
           let botCodePollAttempts = 0;
+          let botCodeConsecutiveErrors = 0;
           const activeChallengeId = r.challengeId;
+
+          const scheduleNextBotCodePoll = (delayMs) => {
+            if (myRunId !== botCodePollRunId) return;
+            if (activeBotCodePollTimer) {
+              clearTimeout(activeBotCodePollTimer);
+              activeBotCodePollTimer = null;
+            }
+            activeBotCodePollTimer = setTimeout(async () => {
+              activeBotCodePollTimer = null;
+              if (myRunId !== botCodePollRunId) return;
+              const statusNode = document.getElementById("botCodePollStatusText");
+              if (!statusNode || botCodePollAttempts > 45) {
+                stopBotCodePollClient();
+                if (statusNode && botCodePollAttempts > 45) {
+                  statusNode.style.color = "#f87171";
+                  statusNode.textContent = "⌛ Zeitlimit erreicht. Bitte Code bei Bedarf neu anfordern.";
+                }
+                return;
+              }
+              if (typeof document !== "undefined" && document.hidden) {
+                scheduleNextBotCodePoll(3500);
+                return;
+              }
+              botCodePollAttempts++;
+              const outcome = await pollBotCodeChallengeClient(activeChallengeId);
+              if (myRunId !== botCodePollRunId) return;
+              if (outcome === "confirmed" || outcome === "expired" || outcome === "fatal") {
+                return;
+              }
+              if (outcome === "transient") {
+                botCodeConsecutiveErrors = Math.min(botCodeConsecutiveErrors + 1, 3);
+                const backoffMs = Math.min(14000, 3500 * Math.pow(2, botCodeConsecutiveErrors));
+                const stNode = document.getElementById("botCodePollStatusText");
+                if (stNode) {
+                  stNode.style.color = "#fbbf24";
+                  stNode.textContent = "⚠️ Kurze Verbindungsstörung – prüfe automatisch in " + Math.round(backoffMs / 1000) + "s erneut...";
+                }
+                scheduleNextBotCodePoll(backoffMs);
+                return;
+              }
+              if (botCodeConsecutiveErrors > 0) {
+                botCodeConsecutiveErrors = 0;
+                const stNode = document.getElementById("botCodePollStatusText");
+                if (stNode) {
+                  stNode.style.color = "#fbbf24";
+                  stNode.textContent = "⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...";
+                }
+              }
+              scheduleNextBotCodePoll(3500);
+            }, Math.max(400, Number(delayMs) || 3500));
+          };
+
           const onBotCodeReturnVisible = () => {
-            if (typeof document !== "undefined" && !document.hidden && activeBotCodePollTimer) {
-              pollBotCodeChallengeClient(activeChallengeId);
+            if (myRunId !== botCodePollRunId) return;
+            if (typeof document !== "undefined" && !document.hidden) {
+              scheduleNextBotCodePoll(450);
             }
           };
           if (typeof document !== "undefined") {
@@ -1736,35 +1793,18 @@
             window._activeBotCodeVisHandler = onBotCodeReturnVisible;
             document.addEventListener("visibilitychange", onBotCodeReturnVisible);
           }
-          activeBotCodePollTimer = setInterval(() => {
-            const statusNode = document.getElementById("botCodePollStatusText");
-            if (!statusNode || botCodePollAttempts > 45) {
-              stopBotCodePollClient();
-              if (typeof document !== "undefined" && window._activeBotCodeVisHandler) {
-                document.removeEventListener("visibilitychange", window._activeBotCodeVisHandler);
-                window._activeBotCodeVisHandler = null;
-              }
-              if (statusNode && botCodePollAttempts > 45) {
-                statusNode.style.color = "#f87171";
-                statusNode.textContent = "⌛ Zeitlimit erreicht. Bitte Code bei Bedarf neu anfordern.";
-              }
-              return;
-            }
-            if (typeof document !== "undefined" && document.hidden) return;
-            botCodePollAttempts++;
-            pollBotCodeChallengeClient(activeChallengeId);
-          }, 3500);
+          scheduleNextBotCodePoll(3500);
         } catch (err) {
           if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
         }
       }
 
       async function pollBotCodeChallengeClient(challengeId) {
-        if (!challengeId || botCodePollInFlight || (state && state.isAuthenticated)) return;
+        if (!challengeId || botCodePollInFlight || (state && state.isAuthenticated)) return "skip";
         const stElPre = document.getElementById("botCodePollStatusText");
         if (!stElPre) {
           stopBotCodePollClient();
-          return;
+          return "fatal";
         }
         botCodePollInFlight = true;
         try {
@@ -1773,7 +1813,7 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "poll", challengeId })
           });
-          if (!r || !r.ok || (state && state.isAuthenticated)) return;
+          if (!r || (state && state.isAuthenticated)) return "skip";
           const stEl = document.getElementById("botCodePollStatusText");
           if (r.status === "expired") {
             stopBotCodePollClient();
@@ -1781,7 +1821,10 @@
               stEl.style.color = "#f87171";
               stEl.textContent = "⌛ Code abgelaufen. Bitte neuen Code anfordern.";
             }
-            return;
+            return "expired";
+          }
+          if (!r.ok) {
+            return "transient";
           }
           if (r.status === "confirmed" && r.user && r.sessionToken) {
             stopBotCodePollClient();
@@ -1797,8 +1840,21 @@
             if (m) m.innerHTML = "";
             showHudToast("✅ Telegram Bot-Login erfolgreich bestätigt!");
             loadDiscover(state.type, state.genreId, state.mode, state.sort);
+            return "confirmed";
           }
-        } catch (e) {
+          return "pending";
+        } catch (err) {
+          const stCode = Number(err?.status || err?.httpStatus || 0);
+          if (stCode === 400 || stCode === 401 || stCode === 403) {
+            stopBotCodePollClient();
+            const stEl = document.getElementById("botCodePollStatusText");
+            if (stEl) {
+              stEl.style.color = "#f87171";
+              stEl.textContent = "⛔ Anmeldung abgebrochen (" + stCode + "). Bitte Code neu anfordern.";
+            }
+            return "fatal";
+          }
+          return "transient";
         } finally {
           botCodePollInFlight = false;
         }
@@ -1992,9 +2048,13 @@
         }
       }
 
+      let authActionInFlight = false;
+
       async function start2faQrSetup() {
+        if (authActionInFlight) return;
         const mount = document.getElementById("totpSetupMount");
         const fb = document.getElementById("totpFeedback");
+        authActionInFlight = true;
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Generiere TOTP-Schlüssel & QR-Code..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -2028,10 +2088,13 @@
           }
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
+        } finally {
+          authActionInFlight = false;
         }
       }
 
       async function confirm2faSetupEnable() {
+        if (authActionInFlight) return;
         const inp = document.getElementById("verifyTotpSetupInp");
         const fb = document.getElementById("totpFeedback");
         const code = (inp ? inp.value : "").trim();
@@ -2039,6 +2102,7 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Bitte einen gültigen 6-stelligen Zahlencode eingeben."; }
           return;
         }
+        authActionInFlight = true;
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Prüfe TOTP-Code..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -2051,17 +2115,24 @@
             return;
           }
           state.authUser = r.user;
+          if (sessionToken && r.user && typeof window.saveCachedAuthUserSnapshot === "function") {
+            window.saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(state.hasInitData));
+          }
           updateSyncBadge();
           openAccountModal();
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
+        } finally {
+          authActionInFlight = false;
         }
       }
 
       async function disable2faProtection() {
+        if (authActionInFlight) return;
         const inp = document.getElementById("disable2faCodeInp");
         const fb = document.getElementById("totpFeedback");
         const code = (inp ? inp.value : "").trim();
+        authActionInFlight = true;
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Deaktiviere 2FA..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -2074,14 +2145,20 @@
             return;
           }
           state.authUser = r.user;
+          if (sessionToken && r.user && typeof window.saveCachedAuthUserSnapshot === "function") {
+            window.saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(state.hasInitData));
+          }
           updateSyncBadge();
           openAccountModal();
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
+        } finally {
+          authActionInFlight = false;
         }
       }
 
       async function submitWebLogin() {
+        if (authActionInFlight) return;
         const uInp = document.getElementById("loginUsernameInp");
         const pInp = document.getElementById("loginPasswordInp");
         const tInp = document.getElementById("loginTotpInp");
@@ -2094,6 +2171,7 @@
           if (fb) fb.textContent = "⚠️ Bitte Username und Passwort eingeben.";
           return;
         }
+        authActionInFlight = true;
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Prüfe Zugangsdaten..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/login", {
@@ -2126,10 +2204,13 @@
           loadDiscover(state.type, state.genreId, state.mode, state.sort);
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
+        } finally {
+          authActionInFlight = false;
         }
       }
 
       async function submitSaveAccountCredentials() {
+        if (authActionInFlight) return;
         const uInp = document.getElementById("setAccUsernameInp");
         const pInp = document.getElementById("setAccPasswordInp");
         const fb = document.getElementById("setAccFeedback");
@@ -2139,6 +2220,7 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Username (mind. 3 Zeichen) und Passwort (mind. 6 Zeichen) erforderlich."; }
           return;
         }
+        authActionInFlight = true;
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Verschlüssele Passwort (PBKDF2-SHA256) & sichere Account..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/set-account", {
@@ -2162,6 +2244,8 @@
           if (fb) { fb.style.color = "#34d399"; fb.textContent = "✅ Account erfolgreich abgesichert! Du kannst dich jetzt von überall (auch ohne Telegram initData) als „" + customUsername + "“ einloggen."; }
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
+        } finally {
+          authActionInFlight = false;
         }
       }
 
@@ -2253,7 +2337,7 @@
               '<button type="button" id="lbCloseBtn" class="btn close-slate" onclick="closeLightbox()">✖ Schließen</button>' +
             '</div>' +
           '</div>' +
-          '<img id="lbImg" class="lightbox-img" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
+          '<img id="lbImg" class="lightbox-img" decoding="async" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
           '<div style="position:relative;z-index:5;font-size:11px;color:#94a3b8;margin-top:10px;background:rgba(7,12,26,0.75);padding:4px 12px;border-radius:999px">💡 Auf das Bild tippen zum Vergrößern / Verkleinern · ESC zum Schließen</div>' +
         '</div>';
         setTimeout(() => {

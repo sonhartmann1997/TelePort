@@ -1106,7 +1106,25 @@ import { AsyncLocalStorage } from "node:async_hooks";
     };
     return map;
   })();
-  const tmdbCache = new Map();
+  const tmdbCache = (() => {
+    const map = new Map();
+    const MAX_TMDB_CACHE_ENTRIES = 240;
+    const origSet = map.set.bind(map);
+    map.set = (k, v) => {
+      if (map.has(k)) {
+        map.delete(k);
+      } else if (map.size >= MAX_TMDB_CACHE_ENTRIES) {
+        let evicted = 0;
+        for (const oldKey of map.keys()) {
+          map.delete(oldKey);
+          evicted++;
+          if (evicted >= 32) break;
+        }
+      }
+      return origSet(k, v);
+    };
+    return map;
+  })();
   const tmdbMemoryCache = tmdbCache;
   const externalFallbackCache = (() => {
     const map = new Map();

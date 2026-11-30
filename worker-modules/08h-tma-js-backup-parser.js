@@ -2363,7 +2363,11 @@
         }
       }
 
+      let verifyBackupChannelInFlight = false;
+      let backupAdminMaintenanceInFlight = false;
+
       async function verifyBackupChannelClient() {
+        if (verifyBackupChannelInFlight) return;
         const inp = document.getElementById("backupSourceChannelInp");
         const msgInp = document.getElementById("backupSampleMsgIdInp");
         const statusBanner = document.getElementById("backupChannelVerifyBanner");
@@ -2379,6 +2383,7 @@
           if (firstWithMsg) sampleMessageId = Number(firstWithMsg.message_id || firstWithMsg.msg_id);
         }
 
+        verifyBackupChannelInFlight = true;
         if (statusBanner) {
           statusBanner.style.display = "block";
           statusBanner.style.color = "#38bdf8";
@@ -2449,10 +2454,17 @@
             statusBanner.style.color = "#f87171";
             statusBanner.innerHTML = "❌ Fehler bei der Kanal-Validierung: " + esc(err.message);
           }
+        } finally {
+          verifyBackupChannelInFlight = false;
         }
       }
 
       async function adminRunD1DedupeFilesClient() {
+        if (backupAdminMaintenanceInFlight) {
+          showHudToast("⏳ Eine D1-Wartungsaktion läuft bereits...");
+          return;
+        }
+        backupAdminMaintenanceInFlight = true;
         setBusyState(true, "🧹 Bereinige doppelte & defekte Stream-Buttons in D1...");
         try {
           const r = await apiFetchJson(API_BASE + "/admin/d1-diagnostics", {
@@ -2463,53 +2475,60 @@
               fallbackChannelId: backupImportJob.verifiedChannelId || getSavedVerifiedChannelIdClient()
             })
           });
-          clearClientMediaCaches();
           if (r && r.ok) {
+            clearClientMediaCaches();
             showHudToast("✅ Bereinigt: " + Number(r.removedBrokenRows || 0) + " defekte + " + Number(r.removedDuplicateRows || 0) + " doppelte Stream-Buttons entfernt!");
             await loadAdminPanelView();
           } else {
             showHudToast("⚠️ " + (r?.error || "Bereinigung fehlgeschlagen."));
           }
         } finally {
+          backupAdminMaintenanceInFlight = false;
           setBusyState(false);
         }
       }
 
       async function adminRunCompleteMediaResetClient() {
-        const ok = await showCustomConfirm(
-          "🧨 KOMPLETT-RESET BESTÄTIGEN:\\n\\nMöchtest du wirklich ALLE Filme, Serien, Episoden, Datei-IDs, Fehlermeldungen, Diagnose-Logs, Caches und Playlisten in D1 & KV restlos löschen?\\n\\n(Deine Benutzerkonten, VIP-Status, 2FA und Admin-Rechte bleiben vollständig erhalten!)",
-          "🧨 Ja, alles sauber zurücksetzen"
-        );
-        if (!ok) return;
-        setBusyState(true, "🧨 Führe Komplett-Reset aller Medien, Fehlermeldungen & Playlisten in D1 + KV durch...");
+        if (backupAdminMaintenanceInFlight) {
+          showHudToast("⏳ Eine D1-Wartungsaktion läuft bereits...");
+          return;
+        }
+        backupAdminMaintenanceInFlight = true;
         try {
+          const ok = await showCustomConfirm(
+            "🧨 KOMPLETT-RESET BESTÄTIGEN:\\n\\nMöchtest du wirklich ALLE Filme, Serien, Episoden, Datei-IDs, Fehlermeldungen, Diagnose-Logs, Caches und Playlisten in D1 & KV restlos löschen?\\n\\n(Deine Benutzerkonten, VIP-Status, 2FA und Admin-Rechte bleiben vollständig erhalten!)",
+            "🧨 Ja, alles sauber zurücksetzen"
+          );
+          if (!ok) return;
+          setBusyState(true, "🧨 Führe Komplett-Reset aller Medien, Fehlermeldungen & Playlisten in D1 + KV durch...");
           const r = await apiFetchJson(API_BASE + "/admin/d1-diagnostics", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "reset_all_media" })
           });
-          clearBackupCheckpointClient();
-          clearClientMediaCaches();
-          resetBackupImport(true);
-          backupImportJob.fileName = "";
-          backupImportJob.entries = [];
-          backupImportJob.reviewItems = [];
-          backupImportJob.livePosterFeed = [];
-          window._adminReportsCache = [];
-          window._lastAdminOverviewCache = null;
-          if (typeof clientDiagnosticLogState === "object" && clientDiagnosticLogState) {
-            clientDiagnosticLogState.logs = [];
-            if (typeof saveClientDiagnosticLogsToStorage === "function") {
-              saveClientDiagnosticLogsToStorage();
-            }
-          }
           if (r && r.ok) {
+            clearBackupCheckpointClient();
+            clearClientMediaCaches();
+            resetBackupImport(true);
+            backupImportJob.fileName = "";
+            backupImportJob.entries = [];
+            backupImportJob.reviewItems = [];
+            backupImportJob.livePosterFeed = [];
+            window._adminReportsCache = [];
+            window._lastAdminOverviewCache = null;
+            if (typeof clientDiagnosticLogState === "object" && clientDiagnosticLogState) {
+              clientDiagnosticLogState.logs = [];
+              if (typeof saveClientDiagnosticLogsToStorage === "function") {
+                saveClientDiagnosticLogsToStorage();
+              }
+            }
             showHudToast("✅ Komplett-Reset abgeschlossen! Datenbank, Meldungen & Playlisten sind komplett sauber.");
             await loadAdminPanelView(true);
           } else {
             showHudToast("⚠️ " + (r?.error || "Reset fehlgeschlagen."));
           }
         } finally {
+          backupAdminMaintenanceInFlight = false;
           setBusyState(false);
         }
       }

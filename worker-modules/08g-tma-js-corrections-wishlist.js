@@ -396,19 +396,29 @@
         }
       }
 
+      let epCorrSearchReqSeq = 0;
+
       async function searchEpisodeCorrectionTmdbClient() {
         const q = (document.getElementById("epCorrTmdbSearchInp")?.value || "").trim();
         const resBox = document.getElementById("epCorrTmdbResultsBox");
         if (!q || !resBox) return;
+        const reqSeq = ++epCorrSearchReqSeq;
         resBox.innerHTML = '<div style="font-size:11.5px;color:#0284c7;padding:6px">⏳ Suche auf TMDb & Fallback-APIs...</div>';
         try {
           const r = await apiFetchJson(API_BASE + "/search?q=" + encodeURIComponent(q) + "&bypass=1");
-          const items = r?.items || [];
-          if (items.length === 0) {
-            resBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">Keine Treffer gefunden.</div>';
+          if (reqSeq !== epCorrSearchReqSeq || !activeEpisodeCorrectionState) return;
+          const liveResBox = document.getElementById("epCorrTmdbResultsBox");
+          if (!liveResBox) return;
+          if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
+            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ ' + esc(r?.error || "Suche fehlgeschlagen.") + '</div>';
             return;
           }
-          resBox.innerHTML = items.slice(0, 10).map(item => {
+          const items = r?.items || [];
+          if (items.length === 0) {
+            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">Keine Treffer gefunden.</div>';
+            return;
+          }
+          liveResBox.innerHTML = items.slice(0, 10).map(item => {
             const tc = item.media_type === "tv" ? "s" : "m";
             const yr = String(item.release_date || item.first_air_date || "").split("-")[0] || "k.A.";
             const tName = item.title || item.name || "Unbekannt";
@@ -418,7 +428,7 @@
               activeEpisodeCorrectionState.selectedNewTypeCode === tc;
             return '<div class="admin-sub-box" data-cand-id="' + Number(item.id) + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-color:' + (isSel ? '#38bdf8' : 'rgba(148,163,184,0.2)') + ';background:' + (isSel ? 'rgba(14,165,233,0.16)' : '') + '">' +
               '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">' +
-                (pUrl ? '<img src="' + esc(pUrl) + '" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
+                (pUrl ? '<img src="' + esc(pUrl) + '" loading="lazy" decoding="async" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
                 '<div style="min-width:0;flex:1">' +
                   '<div style="font-size:12px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (tc === "s" ? "📺 " : "🎬 ") + esc(tName) + ' (' + esc(yr) + ')</div>' +
                   '<div style="font-size:10.5px;color:#38bdf8">TMDb #' + Number(item.id) + '</div>' +
@@ -428,7 +438,9 @@
             '</div>';
           }).join("");
         } catch (e) {
-          resBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ Suche fehlgeschlagen.</div>';
+          if (reqSeq !== epCorrSearchReqSeq) return;
+          const liveResBox = document.getElementById("epCorrTmdbResultsBox");
+          if (liveResBox) liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ Suche fehlgeschlagen.</div>';
         }
       }
 
@@ -458,9 +470,12 @@
         showHudToast("🎯 Ziel gewählt: " + newTitle + " (#" + newTmdbId + ") – Vorschau oben aktualisiert!");
       }
 
+      let epCorrSubmitInFlight = false;
+
       async function submitEpisodeCorrectionClient() {
         const st = activeEpisodeCorrectionState;
-        if (!st) return;
+        if (!st || epCorrSubmitInFlight) return;
+        epCorrSubmitInFlight = true;
         const payload = {
           mode: st.mode,
           scope: st.relinkScope || "single_episode",
@@ -530,6 +545,7 @@
             await loadAdminPanelView(true);
           }
         } finally {
+          epCorrSubmitInFlight = false;
           setBusyState(false);
         }
       }
@@ -628,9 +644,12 @@
           '</div>';
       }
 
+      let mediaReportSubmitInFlight = false;
+
       async function submitMediaReportClient() {
         const st = activeMediaReportState;
-        if (!st) return;
+        if (!st || mediaReportSubmitInFlight) return;
+        mediaReportSubmitInFlight = true;
         const note = String(document.getElementById("mediaReportNoteInp")?.value || "").trim();
         setBusyState(true, "📨 Sende Fehlermeldung an Admin...");
         try {
@@ -657,6 +676,7 @@
           closeSubModalOverlayClient();
           showHudToast("✅ Danke! Deine Fehlermeldung wurde gespeichert und an den Admin gemeldet.");
         } finally {
+          mediaReportSubmitInFlight = false;
           setBusyState(false);
         }
       }
@@ -883,6 +903,7 @@
       }
 
       const clientEpisodeStoryCache = new Map();
+      const clientEpisodeStoryInflight = new Map();
 
       async function openEpisodeStory(seriesId, season, episode, epName = "") {
         setSeriesProgress(seriesId, season, episode, epName);
@@ -918,12 +939,25 @@
           return;
         }
         try {
-          const r = await apiFetchJson(
-            API_BASE + "/episode-story?seriesId=" + encodeURIComponent(seriesId) +
-            "&season=" + encodeURIComponent(season) +
-            "&episode=" + encodeURIComponent(episode)
+          let p = clientEpisodeStoryInflight.get(epStoryCacheKey);
+          if (!p) {
+            p = apiFetchJson(
+              API_BASE + "/episode-story?seriesId=" + encodeURIComponent(seriesId) +
+              "&season=" + encodeURIComponent(season) +
+              "&episode=" + encodeURIComponent(episode)
+            ).finally(() => {
+              clientEpisodeStoryInflight.delete(epStoryCacheKey);
+            });
+            clientEpisodeStoryInflight.set(epStoryCacheKey, p);
+          }
+          const r = await p;
+          const hasStoryPayload = Boolean(
+            r && r.ok && (
+              (r.telegraphUrl && String(r.telegraphUrl).trim()) ||
+              (r.episode && String(r.episode.overview || "").trim())
+            )
           );
-          if (r && r.ok) {
+          if (hasStoryPayload) {
             if (clientEpisodeStoryCache.size >= 60) {
               const oldestKey = clientEpisodeStoryCache.keys().next().value;
               if (oldestKey !== undefined) clientEpisodeStoryCache.delete(oldestKey);
@@ -1098,6 +1132,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           });
+          if (!r || !r.ok) {
+            syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, prevSaved);
+            showHudToast("⚠️ " + (r?.error || "Fehler beim Aktualisieren der Folge"));
+            return;
+          }
           const serverSaved = Boolean(r && r.saved);
           if (typeof window.patchLocalWishlistToggleClient === "function") {
             window.patchLocalWishlistToggleClient({
@@ -1161,6 +1200,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           });
+          if (!r || !r.ok) {
+            syncCardWishlistBadgeInDom(normType, id, prevSaved, false);
+            showHudToast("⚠️ " + (r?.error || "Fehler beim Aktualisieren der Merkliste"));
+            return;
+          }
           const serverSaved = Boolean(r && r.saved);
           if (typeof window.patchLocalWishlistToggleClient === "function") {
             window.patchLocalWishlistToggleClient({
@@ -1728,7 +1772,11 @@
       window.markClientWishlistCacheFresh = markClientWishlistCacheFresh;
       window.invalidateClientWishlistCache = invalidateClientWishlistCache;
 
+      let wishlistFetchInflightPromise = null;
+      let wishlistFetchInflightChatId = "";
+
       async function loadWishlist(folderFilter, forceRefresh = false) {
+        const myViewReqSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
         if (document.getElementById("modalRoot")?.firstElementChild) {
           closeDetailModal();
         }
@@ -1786,8 +1834,18 @@
           setBusyState(true, "💾 Lade Merkliste & Custom Playlisten...");
         }
         try {
-          const r = await apiFetchJson(API_BASE + "/wishlist");
-          if (!r || !r.ok) return;
+          if (!wishlistFetchInflightPromise || wishlistFetchInflightChatId !== curCid) {
+            const reqCid = curCid;
+            wishlistFetchInflightChatId = reqCid;
+            wishlistFetchInflightPromise = apiFetchJson(API_BASE + "/wishlist").finally(() => {
+              if (wishlistFetchInflightChatId === reqCid) {
+                wishlistFetchInflightPromise = null;
+                wishlistFetchInflightChatId = "";
+              }
+            });
+          }
+          const r = await wishlistFetchInflightPromise;
+          if (!r || !r.ok || String(chatId || "") !== curCid) return;
           const allItems = r.items || [];
           const folders = r.folders || [];
           state.cachedWishlistItems = allItems;
@@ -1808,18 +1866,23 @@
             savedKeysHydratedChatId = String(chatId);
           }
 
+          const isStillWishlistView = (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq) && state.currentView === "wishlist";
+          if (!isStillWishlistView) return;
+
           if (!canInstantSwr) {
             renderWishlistViewDomOnly();
-          } else if (state.currentView === "wishlist") {
+          } else {
             const nextSig = JSON.stringify([allItems.length, folders.length, allItems.map(it => it && (it.uid || it.tmdbId || "") + ":" + (it.folderId || ""))]);
             if (nextSig !== prevSig) {
               renderWishlistViewDomOnly();
             }
           }
         } catch (_swrErr) {
-          if (!canInstantSwr) throw _swrErr;
+          if (!canInstantSwr && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) throw _swrErr;
         } finally {
-          if (!canInstantSwr) setBusyState(false);
+          if (!canInstantSwr && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) {
+            setBusyState(false);
+          }
         }
       }
 
@@ -2085,12 +2148,28 @@
       }
 
       async function loadSettingsView() {
+        const myViewReqSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else if (document.getElementById("modalRoot")?.firstElementChild) {
+          closeDetailModal();
+        }
         state.currentView = "settings";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         updateMediaModeIndicatorDom();
         setBusyState(true, "⚙️ Lade Einstellungen...");
         try {
           const r = await apiFetchJson(API_BASE + "/settings");
+          if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
+            return;
+          }
+          const root = document.getElementById("appRoot");
+          if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
+            if (root) {
+              root.innerHTML = '<div class="section"><div class="panel-box" style="border-color:rgba(248,113,113,0.45)"><div class="section-title"><span>⚠️ Einstellungen konnten nicht geladen werden</span><button class="btn" onclick="goHome()">🏠 Katalog</button></div><p style="font-size:12.5px;color:#fca5a5">' + esc(r?.error || "Sitzung abgelaufen oder Server vorübergehend nicht erreichbar.") + '</p></div></div>';
+            }
+            return;
+          }
           const s = r.settings || {};
           state.settings = s;
           const fskList = r.fskOptions || [];
@@ -2099,7 +2178,6 @@
           const studioList = r.studioOptions || [];
           const platformList = r.platformOptions || [];
           const sync = s.tmdbSync || {};
-          const root = document.getElementById("appRoot");
 
           if (state.sidebarOpen) renderFilterSidebarContent();
 
@@ -2314,7 +2392,9 @@
             if (restoredEl) setSpatialFocus(restoredEl, false);
           }
         } finally {
-          setBusyState(false);
+          if (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq) {
+            setBusyState(false);
+          }
         }
       }
 

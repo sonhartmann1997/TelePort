@@ -4515,7 +4515,7 @@
 
         // --- 1-Klick TV-Anmeldung (6-stelliger Einmal-Code) ---
         function stopTvPairPollClient() {
-          if (activeTvPairTimer) { clearInterval(activeTvPairTimer); activeTvPairTimer = null; }
+          if (activeTvPairTimer) { clearTimeout(activeTvPairTimer); activeTvPairTimer = null; }
           if (activeTvPairCountdownTimer) { clearInterval(activeTvPairCountdownTimer); activeTvPairCountdownTimer = null; }
         }
 
@@ -4544,6 +4544,7 @@
                 '</div>';
             }
             activeTvPairCountdownTimer = setInterval(() => {
+              if (typeof document !== "undefined" && document.hidden) return;
               const cdEl = document.getElementById("tvPairCountdownSec");
               if (!cdEl) { stopTvPairPollClient(); return; }
               const left = Math.max(0, Math.ceil((expAt - Date.now()) / 1000));
@@ -4556,44 +4557,81 @@
             }, 1000);
             const claimToken = r.claimToken;
             let tvPairPollInFlight = false;
-            activeTvPairTimer = setInterval(async () => {
+            let tvPairErrCount = 0;
+            const runTvPairPollTick = async () => {
               if (!document.getElementById("tvPairStatusText") || (state && state.isAuthenticated)) { stopTvPairPollClient(); return; }
-              if (document.hidden || tvPairPollInFlight) return;
+              if (Date.now() >= expAt) {
+                stopTvPairPollClient();
+                const st = document.getElementById("tvPairStatusText");
+                if (st) { st.style.color = "#f87171"; st.textContent = "⌛ TV-Code abgelaufen. Bitte neuen Code erzeugen."; }
+                return;
+              }
+              if (document.hidden) {
+                activeTvPairTimer = setTimeout(runTvPairPollTick, 3000);
+                return;
+              }
+              if (tvPairPollInFlight) {
+                activeTvPairTimer = setTimeout(runTvPairPollTick, 3000);
+                return;
+              }
               tvPairPollInFlight = true;
+              let nextDelayMs = 3000;
               try {
                 const pr = await apiFetchJson(API_BASE + "/auth/tv-pair/poll", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ claimToken })
                 });
-                if (!pr || !pr.ok || (state && state.isAuthenticated)) return;
-                if (pr.status === "expired") {
+                if (state && state.isAuthenticated) { stopTvPairPollClient(); return; }
+                const stCode = Number(pr?._httpStatus || 0);
+                if (stCode === 400 || stCode === 401 || stCode === 403) {
                   stopTvPairPollClient();
                   const st = document.getElementById("tvPairStatusText");
-                  if (st) { st.style.color = "#f87171"; st.textContent = "⌛ TV-Code abgelaufen. Bitte neuen Code erzeugen."; }
+                  if (st) { st.style.color = "#f87171"; st.textContent = "⌛ TV-Code ungültig oder abgelaufen. Bitte neu erzeugen."; }
                   return;
                 }
-                if (pr.status === "confirmed" && pr.user && pr.sessionToken) {
-                  stopTvPairPollClient();
-                  sessionToken = pr.sessionToken;
-                  try { localStorage.setItem("tma_session_token", sessionToken); } catch (_e) {}
-                  if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, pr.user, false);
-                  state.isAuthenticated = true;
-                  state.authUser = pr.user;
-                  chatId = String(pr.user.telegramId);
-                  clearClientMediaCaches();
-                  updateSyncBadge();
-                  onTelePortAuthChanged();
-                  const m = document.getElementById("modalRoot");
-                  if (m) m.innerHTML = "";
-                  showHudToast("✅ Fernseher erfolgreich angemeldet!");
-                  loadDiscover(state.type, state.genreId, state.mode, state.sort);
+                if (!pr || !pr.ok) {
+                  tvPairErrCount = Math.min(4, tvPairErrCount + 1);
+                  nextDelayMs = Math.min(12000, 3000 * Math.pow(2, tvPairErrCount - 1));
+                } else {
+                  tvPairErrCount = 0;
+                  if (pr.status === "expired") {
+                    stopTvPairPollClient();
+                    const st = document.getElementById("tvPairStatusText");
+                    if (st) { st.style.color = "#f87171"; st.textContent = "⌛ TV-Code abgelaufen. Bitte neuen Code erzeugen."; }
+                    return;
+                  }
+                  if (pr.status === "confirmed" && pr.user && pr.sessionToken) {
+                    stopTvPairPollClient();
+                    sessionToken = pr.sessionToken;
+                    try { localStorage.setItem("tma_session_token", sessionToken); } catch (_e) {}
+                    if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, pr.user, false);
+                    state.isAuthenticated = true;
+                    state.authUser = pr.user;
+                    chatId = String(pr.user.telegramId);
+                    clearClientMediaCaches();
+                    updateSyncBadge();
+                    onTelePortAuthChanged();
+                    const m = document.getElementById("modalRoot");
+                    if (m) m.innerHTML = "";
+                    showHudToast("✅ Fernseher erfolgreich angemeldet!");
+                    loadDiscover(state.type, state.genreId, state.mode, state.sort);
+                    return;
+                  }
                 }
               } catch (_e) {
+                tvPairErrCount = Math.min(4, tvPairErrCount + 1);
+                nextDelayMs = Math.min(12000, 3000 * Math.pow(2, tvPairErrCount - 1));
               } finally {
                 tvPairPollInFlight = false;
               }
-            }, 3000);
+              if (document.getElementById("tvPairStatusText") && !(state && state.isAuthenticated)) {
+                activeTvPairTimer = setTimeout(runTvPairPollTick, nextDelayMs);
+              } else {
+                stopTvPairPollClient();
+              }
+            };
+            activeTvPairTimer = setTimeout(runTvPairPollTick, 3000);
           } catch (err) {
             if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
           }
@@ -4757,7 +4795,10 @@
                     if (tvP2pHeartbeatCheckTimer) { clearInterval(tvP2pHeartbeatCheckTimer); tvP2pHeartbeatCheckTimer = null; }
                     return;
                   }
-                  if (typeof document !== "undefined" && document.hidden) return;
+                  if (typeof document !== "undefined" && document.hidden) {
+                    tvLastP2pMsgAt = Date.now();
+                    return;
+                  }
                   if ((Date.now() - tvLastP2pMsgAt) > 38000) {
                     handleTvPeerLost();
                   }
@@ -4800,6 +4841,7 @@
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             await waitForIceGatheringComplete(pc, 1500, 350);
+            if (tvPeerConn !== pc) return;
             const finalLocal = pc.localDescription || answer;
             await apiFetchJson(API_BASE + "/tv-sync/signal", {
               method: "POST",
@@ -4822,6 +4864,7 @@
           if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) return;
 
           // Kombinierter 1-Query-Abruf (Signal + State + gebündelte Präsenz-Verlängerung -> spart extra Worker-Aufrufe)
+          let tvPollErrCount = 0;
           const runCombinedTick = async () => {
             if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
               tvStatePollTimer = null;
@@ -4849,7 +4892,12 @@
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify(pollBody)
                 });
+                if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+                  tvStatePollTimer = null;
+                  return;
+                }
                 if (r && r.ok) {
+                  tvPollErrCount = 0;
                   if (needsPresenceRefresh) tvLastPresenceRefreshAt = Date.now();
                   if (r.signal && r.signal.offer && !r.signal.answer) {
                     gotEvent = true;
@@ -4865,17 +4913,24 @@
                       applyIncomingTvSyncEvent(r.event);
                     }
                   }
+                } else {
+                  tvPollErrCount = Math.min(5, tvPollErrCount + 1);
                 }
-              } catch (_e) {}
+              } catch (_e) {
+                tvPollErrCount = Math.min(5, tvPollErrCount + 1);
+              }
             }
             if (document.hidden || tvP2pConnected || !tvReceiverActive) {
               tvStatePollTimer = null;
               return;
             }
             const hasRecentRemote = tvLastRemoteEventAt > 0 && (Date.now() - tvLastRemoteEventAt) < 180000;
-            const nextDelay = gotEvent
+            const baseDelay = gotEvent
               ? 1800
               : (hasRecentRemote ? 3200 : (idleMs > 900000 ? 25000 : (idleMs > 120000 ? 15000 : 7000)));
+            const nextDelay = tvPollErrCount > 0
+              ? Math.max(baseDelay, Math.min(30000, 4000 * Math.pow(2, tvPollErrCount - 1)))
+              : baseDelay;
             tvStatePollTimer = setTimeout(runCombinedTick, nextDelay);
           };
 
@@ -4890,8 +4945,9 @@
             tvReceiverActive = true;
             markTvReceiverActivity();
             if (tvPresenceTimer) clearInterval(tvPresenceTimer);
-            // Sicherheitsnetz-Intervall: feuert nur, wenn der kombinierte TV-Poll die Präsenz nicht bereits mitverlängert hat
+            // Sicherheitsnetz-Intervall: feuert nur, wenn der kombinierte TV-Poll die Präsenz nicht bereits mitverlängert hat (pausiert im Hintergrund)
             tvPresenceTimer = setInterval(() => {
+              if (typeof document !== "undefined" && document.hidden) return;
               if ((Date.now() - tvLastPresenceRefreshAt) >= 150000) registerTvPresenceNow();
             }, 180000);
             // Erstregistrierung direkt im ersten kombinierten Poll-Batch mitnehmen (1 statt 2 Worker-Requests beim Start!)
@@ -5110,7 +5166,7 @@
         }
 
         function teardownPhonePeer(clearReconnect = false) {
-          if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+          if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
           if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
           if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
           if (clearReconnect && phoneP2pReconnectTimer) { clearTimeout(phoneP2pReconnectTimer); phoneP2pReconnectTimer = null; }
@@ -5212,7 +5268,7 @@
             ch.onopen = () => {
               if (phonePeerConn !== pc || phoneControllingTvId !== targetTvId) return;
               if (phoneConnectFallbackTimer) { clearTimeout(phoneConnectFallbackTimer); phoneConnectFallbackTimer = null; }
-              if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+              if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
               if (phoneP2pReconnectTimer) { clearTimeout(phoneP2pReconnectTimer); phoneP2pReconnectTimer = null; }
               const upgradedFromRelay = phoneTransportMode === "relay";
               phoneTransportMode = "p2p";
@@ -5223,7 +5279,10 @@
                   if (phoneP2pHeartbeatTimer) { clearInterval(phoneP2pHeartbeatTimer); phoneP2pHeartbeatTimer = null; }
                   return;
                 }
-                if (typeof document !== "undefined" && document.hidden) return;
+                if (typeof document !== "undefined" && document.hidden) {
+                  phoneP2pLastPongAt = Date.now();
+                  return;
+                }
                 if ((Date.now() - phoneP2pLastPongAt) > 36000) {
                   handlePhonePeerDrop();
                   return;
@@ -5277,28 +5336,44 @@
             let appliedIceCount = 0;
             let phoneSignalPollInFlight = false;
             const signalPollStartedAt = Date.now();
-            phoneSignalPollTimer = setInterval(async () => {
+            const runPhoneSignalPollTick = async () => {
               if (!phoneControllingTvId || phoneControllingTvId !== targetTvId || phoneTransportMode === "p2p" || phonePeerConn !== pc) {
-                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+                if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
                 return;
               }
-              if ((Date.now() - signalPollStartedAt) > 26000) {
-                if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+              const elapsedMs = Date.now() - signalPollStartedAt;
+              if (elapsedMs > 26000) {
+                if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
                 if (phoneTransportMode !== "p2p" && phonePeerConn === pc) {
                   teardownPhonePeer(false);
                 }
                 return;
               }
-              if (typeof document !== "undefined" && document.hidden) return;
-              if (phoneSignalPollInFlight) return;
+              const baseSignalIntervalMs = elapsedMs < 6000 ? 1000 : 2000;
+              if ((typeof document !== "undefined" && document.hidden) || phoneSignalPollInFlight) {
+                phoneSignalPollTimer = setTimeout(runPhoneSignalPollTick, baseSignalIntervalMs);
+                return;
+              }
               phoneSignalPollInFlight = true;
+              let nextSignalDelayMs = baseSignalIntervalMs;
               try {
                 const r = await apiFetchJson(API_BASE + "/tv-sync/signal", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ action: "poll", targetTvId })
                 });
-                if (phonePeerConn !== pc || phoneTransportMode === "p2p") return;
+                if (phonePeerConn !== pc || phoneTransportMode === "p2p") {
+                  phoneSignalPollTimer = null;
+                  return;
+                }
+                if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+                  phoneSignalPollTimer = null;
+                  teardownPhonePeer(false);
+                  return;
+                }
+                if (!r || !r.ok) {
+                  nextSignalDelayMs = 2500;
+                }
                 const sig = r && r.ok ? r.signal : null;
                 if (sig && sig.answer && !appliedAnswer && phonePeerConn === pc) {
                   appliedAnswer = true;
@@ -5310,19 +5385,27 @@
                     appliedIceCount = sig.answerIce.length;
                   }
                   // TV sendet Answer + alle ICE-Kandidaten gebündelt -> sekündliches Signaling-Polling sofort beenden!
-                  if (phoneSignalPollTimer) { clearInterval(phoneSignalPollTimer); phoneSignalPollTimer = null; }
+                  if (phoneSignalPollTimer) { clearTimeout(phoneSignalPollTimer); phoneSignalPollTimer = null; }
                   const remainingIceWaitMs = Math.max(4000, 26000 - (Date.now() - signalPollStartedAt));
                   setTimeout(() => {
                     if (phonePeerConn === pc && phoneTransportMode !== "p2p") {
                       teardownPhonePeer(false);
                     }
                   }, remainingIceWaitMs);
+                  return;
                 }
               } catch (_e) {
+                nextSignalDelayMs = 2500;
               } finally {
                 phoneSignalPollInFlight = false;
               }
-            }, 1000);
+              if (phoneControllingTvId === targetTvId && phoneTransportMode !== "p2p" && phonePeerConn === pc && !appliedAnswer) {
+                phoneSignalPollTimer = setTimeout(runPhoneSignalPollTick, nextSignalDelayMs);
+              } else {
+                phoneSignalPollTimer = null;
+              }
+            };
+            phoneSignalPollTimer = setTimeout(runPhoneSignalPollTick, 1000);
           } catch (_e) {
             teardownPhonePeer(false);
             if (phoneControllingTvId === targetTvId) {
@@ -5468,15 +5551,17 @@
         }
 
         let lastP2pScrollEmitAt = 0;
+        let phoneP2pScrollRafPending = false;
+        let phoneP2pScrollTrailingTimer = null;
         if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
           window.addEventListener("scroll", () => {
             if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
             if (document.getElementById("modalRoot")?.firstElementChild) return;
             const now = Date.now();
             const isP2p = phoneDataChannel && phoneDataChannel.readyState === "open";
-            if (isP2p && now - lastP2pScrollEmitAt < 130) return;
             const emitAnchor = () => {
               if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
+              if (document.getElementById("modalRoot")?.firstElementChild) return;
               const card = findCenterCatalogCardForSync();
               const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
               const ratio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
@@ -5492,13 +5577,36 @@
                 sendTvSyncPayloadFromPhone({ type: "scroll:anchor", tmdbId, mediaType, pageNum, ratio }, true);
               }
             };
+            const scheduleEmitAnchorRaf = () => {
+              if (phoneP2pScrollRafPending) return;
+              phoneP2pScrollRafPending = true;
+              requestAnimationFrame(() => {
+                phoneP2pScrollRafPending = false;
+                emitAnchor();
+              });
+            };
             if (isP2p) {
-              emitAnchor();
+              if (phoneP2pScrollTrailingTimer) {
+                clearTimeout(phoneP2pScrollTrailingTimer);
+                phoneP2pScrollTrailingTimer = null;
+              }
+              if (now - lastP2pScrollEmitAt >= 130) {
+                scheduleEmitAnchorRaf();
+              } else {
+                phoneP2pScrollTrailingTimer = setTimeout(() => {
+                  phoneP2pScrollTrailingTimer = null;
+                  scheduleEmitAnchorRaf();
+                }, 160);
+              }
             } else {
+              if (phoneP2pScrollTrailingTimer) {
+                clearTimeout(phoneP2pScrollTrailingTimer);
+                phoneP2pScrollTrailingTimer = null;
+              }
               if (phoneScrollThrottleTimer) clearTimeout(phoneScrollThrottleTimer);
               phoneScrollThrottleTimer = setTimeout(() => {
                 phoneScrollThrottleTimer = null;
-                emitAnchor();
+                scheduleEmitAnchorRaf();
               }, 420);
             }
           }, { passive: true });
