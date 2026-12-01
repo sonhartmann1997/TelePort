@@ -10,15 +10,15 @@
   let activeD1WriteBuffer = null;
   let activeD1WriteBufferStartedAt = 0;
   let activeD1WriteBufferDepth = 0;
-  const D1_SCHEMA_VERSION = "20261125_v7";
+  const D1_SCHEMA_VERSION = "20261201_v8";
   const D1_MOVIE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 Tage gültig für Film-/Serien-Details
   const D1_SEARCH_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 Tage gültig für Suchseiten & Listen
 
   function isD1BufferEligibleWrite(sqlStr) {
     const s = String(sqlStr || "");
     if (!/^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(s)) return false;
-    // Kritische Nutzer-, Auth-, Checkpoint-, Meldungs-, Anti-Spam-, Staging-Inbox- & History-Tabellen NIEMALS im Import-Batch-Puffer verzögern!
-    if (/\b(?:users|media_reports|tg_anti_spam_queue|entity_cache|import_queue|d1_import_checkpoints|channel_ingest_inbox|history_index_channels|history_crawl_jobs|archive_topic_map|archive_mirror_queue)\b/i.test(s)) {
+    // Kritische Nutzer-, Auth-, Checkpoint-, Meldungs-, Anti-Spam-, Staging-Inbox-, TV-Sync- & History-Tabellen NIEMALS im Import-Batch-Puffer verzögern!
+    if (/\b(?:users|media_reports|tg_anti_spam_queue|entity_cache|import_queue|d1_import_checkpoints|channel_ingest_inbox|history_index_channels|history_crawl_jobs|archive_topic_map|archive_mirror_queue|tma_tv_login_pairs|tma_tv_sync_rooms)\b/i.test(s)) {
       return false;
     }
     return true;
@@ -663,7 +663,31 @@
           db.prepare("CREATE INDEX IF NOT EXISTS idx_history_index_channels_role_en ON history_index_channels(role, enabled)"),
           db.prepare("CREATE INDEX IF NOT EXISTS idx_history_crawl_jobs_status ON history_crawl_jobs(status, id ASC)"),
           db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_mirror_unique ON archive_mirror_queue(archive_chat_id, file_unique_id)"),
-          db.prepare("CREATE INDEX IF NOT EXISTS idx_archive_mirror_status_order ON archive_mirror_queue(status, next_attempt_at, media_type, tmdb_id, season_number, episode_number, part_number, id)")
+          db.prepare("CREATE INDEX IF NOT EXISTS idx_archive_mirror_status_order ON archive_mirror_queue(status, next_attempt_at, media_type, tmdb_id, season_number, episode_number, part_number, id)"),
+          db.prepare(`CREATE TABLE IF NOT EXISTS tma_tv_login_pairs (
+            code TEXT PRIMARY KEY,
+            claim_token TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'pending',
+            telegram_id TEXT,
+            approved_user_json TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+          )`),
+          db.prepare(`CREATE TABLE IF NOT EXISTS tma_tv_sync_rooms (
+            room_key TEXT PRIMARY KEY,
+            telegram_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            device_label TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            seq INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+          )`),
+          db.prepare("CREATE INDEX IF NOT EXISTS idx_tma_tv_sync_user_kind ON tma_tv_sync_rooms (telegram_id, kind, expires_at)"),
+          db.prepare("CREATE INDEX IF NOT EXISTS idx_tma_tv_sync_expires ON tma_tv_sync_rooms (expires_at)"),
+          db.prepare("CREATE INDEX IF NOT EXISTS idx_tma_tv_login_pairs_expires ON tma_tv_login_pairs (expires_at)")
         ]));
       } catch (e) {}
 
@@ -7845,15 +7869,15 @@
              LIMIT 250
            )`
         ).bind(webauthCutoff),
-        // 4. Abgelaufene temporäre Chat-Assistenten-Zustände (> 24h) entfernen (permanente Konfig-Keys bleiben unberührt!)
+        // 4. Abgelaufene temporäre Chat-Assistenten-Zustände (> 24h) per PK-Bereichs-Scan entfernen (kein Full-Table-Scan durch LIKE!)
         db.prepare(
           `DELETE FROM entity_cache
            WHERE cache_key IN (
              SELECT cache_key FROM entity_cache
-             WHERE cache_key LIKE 'hist_chat_state_%' AND updated_at < ?1
+             WHERE cache_key >= ?1 AND cache_key < ?2 AND updated_at < ?3
              LIMIT 200
            )`
-        ).bind(chatStateCutoff),
+        ).bind("hist_chat_state_", "hist_chat_state\x60", chatStateCutoff),
         // 5. Veralteten Such-Cache (> 14 Tage) bereinigen
         db.prepare(
           `DELETE FROM search_cache
@@ -8521,6 +8545,100 @@
       };
     } catch (_e) {
       return { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
+    }
+  }
+
+  // Kombinierte O(1)-Leerlauf-Fast-Probe für den 2-Minuten-Cron:
+  // Bündelt alle 6 Read-Only-Abfragen (History-System + Channel-Ingest-Inbox) in 1 einzigen D1-Batch-Roundtrip (0 D1-Writes im Leerlauf!).
+  async function getCombinedCronFastProbeFromD1(env, now = Date.now()) {
+    const emptyHist = { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
+    const emptyIngest = { chats: [], totalPending: 0, hasExpiredLocks: false, hasPendingReactions: false };
+    const db = await ensureD1Schema(env);
+    if (!db) return { histProbe: emptyHist, ingestProbe: emptyIngest };
+    try {
+      trackStat("d1Reads");
+      const rawDb = getRawD1Binding(env) || db;
+      const nowNum = Number(now);
+      const stmts = [
+        db.prepare(
+          `SELECT id, source_chat_id, status, cron_enabled, worker_lease_until, flood_until
+           FROM history_crawl_jobs
+           WHERE status IN ('running', 'queued', 'flood_wait')
+           ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'flood_wait' THEN 1 ELSE 2 END, id ASC
+           LIMIT 1`
+        ),
+        db.prepare(
+          `SELECT 1 AS hit FROM archive_mirror_queue WHERE status = 'pending' AND next_attempt_at <= ?1 LIMIT 1`
+        ).bind(nowNum),
+        db.prepare(
+          `SELECT 1 AS hit FROM history_index_channels WHERE pending_delete_ids_json IS NOT NULL AND pending_delete_ids_json != '[]' LIMIT 1`
+        ),
+        db.prepare(
+          `SELECT chat_id, COUNT(*) AS pending_count, MIN(created_at) AS oldest_pending_at, MAX(created_at) AS newest_pending_at
+           FROM channel_ingest_inbox
+           WHERE status = 'pending'
+           GROUP BY chat_id`
+        ),
+        db.prepare(
+          `SELECT 1 AS hit FROM channel_ingest_inbox WHERE status = 'processing' AND locked_until > 0 AND locked_until < ?1 LIMIT 1`
+        ).bind(nowNum),
+        db.prepare(
+          `SELECT 1 AS hit FROM channel_ingest_inbox WHERE reaction_pending = 1 LIMIT 1`
+        )
+      ];
+
+      let out;
+      if (rawDb && typeof rawDb.batch === "function") {
+        countD1Subrequest();
+        out = await rawDb.batch(unwrapRawD1Statements(stmts));
+      } else {
+        out = await Promise.all(stmts.map(s => s.all()));
+      }
+
+      const [jobRes, archRes, cleanupRes, pendingRes, lockRes, reactRes] = out || [];
+      const activeJobRow = jobRes?.results?.[0] || null;
+      const histProbe = {
+        hasActiveOrQueuedJob: Boolean(activeJobRow),
+        activeJob: activeJobRow
+          ? {
+              id: Number(activeJobRow.id),
+              sourceChatId: String(activeJobRow.source_chat_id),
+              status: String(activeJobRow.status),
+              cronEnabled: Number(activeJobRow.cron_enabled || 0) === 1,
+              workerLeaseUntil: Number(activeJobRow.worker_lease_until || 0),
+              floodUntil: Number(activeJobRow.flood_until || 0)
+            }
+          : null,
+        hasPendingArchive: Array.isArray(archRes?.results) && archRes.results.length > 0,
+        hasPendingProbeDeletes: Array.isArray(cleanupRes?.results) && cleanupRes.results.length > 0
+      };
+
+      let totalPending = 0;
+      const chats = (pendingRes?.results || []).map(r => {
+        const p = Number(r.pending_count || 0);
+        totalPending += p;
+        return {
+          chatId: String(r.chat_id),
+          pending: p,
+          oldestPendingAt: r.oldest_pending_at ? Number(r.oldest_pending_at) : null,
+          newestPendingAt: r.newest_pending_at ? Number(r.newest_pending_at) : null
+        };
+      }).sort((a, b) => (b.pending - a.pending) || ((a.oldestPendingAt || 0) - (b.oldestPendingAt || 0)));
+
+      const ingestProbe = {
+        chats,
+        totalPending,
+        hasExpiredLocks: Array.isArray(lockRes?.results) && lockRes.results.length > 0,
+        hasPendingReactions: Array.isArray(reactRes?.results) && reactRes.results.length > 0
+      };
+      return { histProbe, ingestProbe };
+    } catch (_e) {
+      // Fehlertoleranter Fallback auf getrennte Probes, falls eine einzelne Tabelle noch fehlt
+      const [histProbe, ingestProbe] = await Promise.all([
+        getHistorySystemCronFastProbeFromD1(env, now).catch(() => emptyHist),
+        getChannelIngestCronFastProbeFromD1(env, now, null).catch(() => emptyIngest)
+      ]);
+      return { histProbe, ingestProbe };
     }
   }
 

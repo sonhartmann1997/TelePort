@@ -496,13 +496,34 @@
   // 1. Prüft gültiges Session-Token (Authorization: Bearer ...)
   // 2. Oder prüft kryptografisch signiertes Telegram initData (X-Telegram-Init-Data)
   // 3. Ohne beides -> Strikter Gast-Modus (chatId = "guest", kein Speicher, kein Zugriff auf fremde IDs!)
-  async function resolveTmaAuthContext(request, env) {
+  async function resolveTmaAuthContext(request, env, options = {}) {
     const failureReasons = [];
+    const skipUserDbLookup = Boolean(options && options.skipUserDbLookup);
     const authHeader = request.headers.get("Authorization") || "";
     const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearerToken) {
       const verifiedToken = await verifyTmaSessionToken(bearerToken, env);
       if (verifiedToken && verifiedToken.telegramId) {
+        if (skipUserDbLookup) {
+          // Leichtgewichtiger Fast-Path für reine Account-Routen (z. B. /api/tma/tv-sync/*):
+          // HMAC-Signatur & Ablaufzeit sind kryptografisch verifiziert; Admin/VIP bleiben explizit 0 (keine Privilegien-Ableitung ohne D1-Check).
+          const liteUserProfile = {
+            telegramId: String(verifiedToken.telegramId),
+            tgUsername: String(verifiedToken.tgUsername || ""),
+            firstName: String(verifiedToken.firstName || ""),
+            isAdmin: false,
+            isVip: false
+          };
+          return {
+            isAuthenticated: true,
+            isGuest: false,
+            authMethod: verifiedToken.authMethod || "token",
+            hasInitData: Boolean(verifiedToken.hasInitData),
+            chatId: String(verifiedToken.telegramId),
+            user: liteUserProfile,
+            authFailureReason: null
+          };
+        }
         const dbRow = await getUserByTelegramIdFromD1(env, verifiedToken.telegramId).catch(() => null);
         const userProfile = formatUserRowForClient(
           dbRow || {

@@ -375,6 +375,16 @@
   async function ensureTvSyncD1Tables(env) {
     const tvDb = getTvSyncD1Binding(env);
     if (tvSyncD1SchemaReady || !tvDb) return;
+    // Fast-Path: TV-Sync-Tabellen & Indizes sind Teil der versionierten ensureD1Schema()-Migration (0 DDL-Locks auf Cold Starts!)
+    if (typeof ensureD1Schema === "function") {
+      try {
+        const readyDb = await ensureD1Schema(env);
+        if (readyDb) {
+          tvSyncD1SchemaReady = true;
+          return;
+        }
+      } catch (_e) {}
+    }
     try {
       await tvDb.batch([
         tvDb.prepare(`CREATE TABLE IF NOT EXISTS tma_tv_login_pairs (
@@ -398,7 +408,9 @@
           updated_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL
         )`),
-        tvDb.prepare(`CREATE INDEX IF NOT EXISTS idx_tma_tv_sync_user_kind ON tma_tv_sync_rooms (telegram_id, kind, expires_at)`)
+        tvDb.prepare(`CREATE INDEX IF NOT EXISTS idx_tma_tv_sync_user_kind ON tma_tv_sync_rooms (telegram_id, kind, expires_at)`),
+        tvDb.prepare(`CREATE INDEX IF NOT EXISTS idx_tma_tv_sync_expires ON tma_tv_sync_rooms (expires_at)`),
+        tvDb.prepare(`CREATE INDEX IF NOT EXISTS idx_tma_tv_login_pairs_expires ON tma_tv_login_pairs (expires_at)`)
       ]);
       tvSyncD1SchemaReady = true;
     } catch (e) {
@@ -596,7 +608,7 @@
     }
 
     if (path === "/sw.js" || path === "/service-worker.js") {
-      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=1800;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const isHtml=u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp";const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(isHtml?await c.match("/app"):null)):null;const np=fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"||(u.pathname==="/api/tma/collections"&&u.searchParams.has("q")&&!u.searchParams.has("id"))){const fbTtl=u.pathname==="/api/tma/collections"?900000:21600000;e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,fbTtl))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})).catch(()=>fetch(r)));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()).catch(()=>Response.error()))})).catch(()=>fetch(r)));return}});`;
+      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v2";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=900;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const isHtml=u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp";const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(isHtml?await c.match("/app"):null)):null;const np=fetch(r).then(nr=>{if(nr&&nr.status===200&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"||(u.pathname==="/api/tma/collections"&&u.searchParams.has("q")&&!u.searchParams.has("id"))){const fbTtl=u.pathname==="/api/tma/collections"?900000:21600000;e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,fbTtl))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})).catch(()=>fetch(r)));return}}if(u.hostname==="image.tmdb.org"){e.respondWith(getSwCache(IMG_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&(nr.status===200||nr.type==="opaque")){e.waitUntil(putCapped(IMG_CACHE,r,nr.clone(),MAX_IMG))}return nr}).catch(()=>getSwCache(CACHE_NAME).then(sc=>sc.match("/favicon.svg")).then(m=>m||Response.error()).catch(()=>Response.error()))})).catch(()=>fetch(r)));return}});`;
       return new Response(swCode, {
         status: 200,
         headers: {
@@ -610,12 +622,54 @@
 
     if (path === "/" || path === "/app" || path === "/miniapp") {
       const isNativeApkUa = /TelePortAPK\//i.test(String(request.headers.get("User-Agent") || ""));
-      const variantKey = `${url.origin}|${isNativeApkUa ? "apk" : "web"}`;
+      const variantName = isNativeApkUa ? "apk" : "web";
+      const variantKey = `${url.origin}|${variantName}`;
+      const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
       let cachedEntry = cachedAppHtmlByOrigin.get(variantKey);
       if (cachedEntry) {
         cachedAppHtmlByOrigin.delete(variantKey);
         cachedAppHtmlByOrigin.set(variantKey, cachedEntry);
       } else {
+        // Cold-Start Edge-Cache-Fast-Path (automatisch per Build-Hash versioniert -> 0 veraltete Asset-Links nach Deploy!)
+        const appShellEdgeSig = "__TMA_APP_SHELL_SIG__";
+        const canUseAppShellEdge = appShellEdgeSig !== ("__TMA_" + "APP_SHELL_SIG__");
+        const edgeCacheApp = (canUseAppShellEdge && typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+        const appEdgeKey = edgeCacheApp
+          ? new Request(`${url.origin}/__edge_cache/app-shell/v1?variant=${variantName}&sig=${encodeURIComponent(appShellEdgeSig)}`, { method: "GET" })
+          : null;
+        if (edgeCacheApp && appEdgeKey) {
+          try {
+            const edgeHit = await edgeCacheApp.match(appEdgeKey);
+            if (edgeHit && edgeHit.ok) {
+              const hitEtag = String(edgeHit.headers.get("ETag") || "").trim();
+              if (ifNoneMatch && hitEtag && ifNoneMatch === hitEtag) {
+                cancelResponseBody(edgeHit);
+                return new Response(null, {
+                  status: 304,
+                  headers: {
+                    "ETag": hitEtag,
+                    "Vary": "User-Agent",
+                    "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+                    "X-App-Shell-Cache": "EDGE-HIT"
+                  }
+                });
+              }
+              return new Response(edgeHit.body, {
+                status: 200,
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  ...(hitEtag ? { "ETag": hitEtag } : {}),
+                  "Vary": "User-Agent",
+                  "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+                  "X-App-Shell-Cache": "EDGE-HIT"
+                }
+              });
+            } else if (edgeHit) {
+              cancelResponseBody(edgeHit);
+            }
+          } catch (_e) {}
+        }
+
         let html = renderNetflixMiniAppHtml(url.origin);
         if (isNativeApkUa) {
           html = html.replace(/<script\b[^>]*src="https:\/\/telegram\.org\/js\/telegram-web-app\.js"[^>]*><\/script>\s*/i, "");
@@ -627,8 +681,19 @@
           cachedAppHtmlByOrigin.delete(oldestVariant);
         }
         cachedAppHtmlByOrigin.set(variantKey, cachedEntry);
+
+        if (edgeCacheApp && appEdgeKey) {
+          const edgeEntry = new Response(cachedEntry.html, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "ETag": cachedEntry.etag,
+              "Cache-Control": "public, max-age=300"
+            }
+          });
+          scheduleEdgeCachePut(edgeCacheApp, appEdgeKey, edgeEntry);
+        }
       }
-      const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
       if (ifNoneMatch && ifNoneMatch === cachedEntry.etag) {
         return new Response(null, {
           status: 304,
@@ -1059,9 +1124,10 @@
         path === "/api/tma/auth/tv-pair/start" ||
         path === "/api/tma/auth/tv-pair/poll"
       );
+      const isTvSyncAccountRoute = path.startsWith("/api/tma/tv-sync/");
       const auth = skipPreResolveAuth
         ? { isAuthenticated: false, isGuest: true, authMethod: "guest", hasInitData: false, chatId: "guest", user: null, authFailureReason: null }
-        : await resolveTmaAuthContext(request, env);
+        : await resolveTmaAuthContext(request, env, { skipUserDbLookup: isTvSyncAccountRoute });
       const chatId = auth.isAuthenticated ? auth.chatId : "guest";
       // VIP-Zugriffsweiche: Qualitäten & Streams werden serverseitig ausschließlich für VIP-Mitglieder (oder Admins) ausgeliefert!
       const hasVipStreamAccess = Boolean(auth.isAuthenticated && (auth.user?.isVip || auth.user?.isAdmin));
@@ -9395,18 +9461,28 @@
         async () => {
           try {
             const now = Date.now();
-            // 1. O(1)-Fast-Probes für History-System & Ingest-Inbox parallel ausführen (0 D1-Writes im Leerlauf!)
+            // 1. Kombinierte O(1)-Fast-Probe für History-System & Ingest-Inbox in 1 einzigen D1-Batch (0 D1-Writes im Leerlauf!)
             const emptyHistProbe = { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
-            const [histProbe, ingestProbe] = await Promise.all([
-              typeof getHistorySystemCronFastProbeFromD1 === "function"
-                ? getHistorySystemCronFastProbeFromD1(env, now).catch(() => emptyHistProbe)
-                : Promise.resolve(emptyHistProbe),
-              typeof getChannelIngestCronFastProbeFromD1 === "function"
-                ? getChannelIngestCronFastProbeFromD1(env, now, null).catch(() => null)
-                : Promise.resolve(null)
-            ]);
+            let histProbe = emptyHistProbe;
+            let ingestProbe = null;
+            if (typeof getCombinedCronFastProbeFromD1 === "function") {
+              const combined = await getCombinedCronFastProbeFromD1(env, now).catch(() => null);
+              if (combined) {
+                histProbe = combined.histProbe || emptyHistProbe;
+                ingestProbe = combined.ingestProbe || null;
+              }
+            } else {
+              [histProbe, ingestProbe] = await Promise.all([
+                typeof getHistorySystemCronFastProbeFromD1 === "function"
+                  ? getHistorySystemCronFastProbeFromD1(env, now).catch(() => emptyHistProbe)
+                  : Promise.resolve(emptyHistProbe),
+                typeof getChannelIngestCronFastProbeFromD1 === "function"
+                  ? getChannelIngestCronFastProbeFromD1(env, now, null).catch(() => null)
+                  : Promise.resolve(null)
+              ]);
+            }
 
-            // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen.
+            // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen – im reinen Leerlauf komplett überspringen.
             // Wenn ein History-Job aktiv ist, reservieren wir fair Subrequest-Budget für Stufe A + Stufe B.
             const hasCronHistoryWork = Boolean(
               histProbe.hasActiveOrQueuedJob &&
@@ -9414,7 +9490,13 @@
               (histProbe.activeJob?.workerLeaseUntil || 0) <= now &&
               (histProbe.activeJob?.floodUntil || 0) <= now
             );
-            if (typeof runScheduledChannelIngestFlush === "function") {
+            const hasCronIngestWork = Boolean(
+              !ingestProbe ||
+              Number(ingestProbe.totalPending || 0) > 0 ||
+              ingestProbe.hasExpiredLocks ||
+              ingestProbe.hasPendingReactions
+            );
+            if (hasCronIngestWork && typeof runScheduledChannelIngestFlush === "function") {
               await runScheduledChannelIngestFlush(env, {
                 source: "cron",
                 forceFlush: false,

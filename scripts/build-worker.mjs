@@ -187,12 +187,21 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const jsReplacement = `<script defer src="/assets/${jsFileName}"></script>`;
 
   // Splice from end to start so indices remain exact
-  const unminifiedSlimWorkerCode =
+  let unminifiedSlimWorkerCode =
     assembledCode.slice(0, cssStartIdx) +
     cssReplacement +
     assembledCode.slice(cssEndIdx + TMA_STATIC_MARKERS.cssEnd.length, jsStartIdx) +
     jsReplacement +
     assembledCode.slice(jsEndIdx + TMA_STATIC_MARKERS.jsEnd.length);
+
+  const appShellBuildSig = crypto
+    .createHash('sha256')
+    .update(unminifiedSlimWorkerCode)
+    .digest('hex')
+    .slice(0, 12);
+  if (unminifiedSlimWorkerCode.includes('__TMA_APP_SHELL_SIG__')) {
+    unminifiedSlimWorkerCode = unminifiedSlimWorkerCode.replaceAll('__TMA_APP_SHELL_SIG__', appShellBuildSig);
+  }
 
   let slimWorkerCode = unminifiedSlimWorkerCode;
   if (minifyWorker) {
