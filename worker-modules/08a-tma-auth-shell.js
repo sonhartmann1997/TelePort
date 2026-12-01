@@ -876,6 +876,7 @@
         --exc-text: #b91c1c;
         --exc-solid: #dc2626;
         color-scheme: light;
+        -webkit-font-smoothing: auto;
       }
       body[data-theme="light"][data-colorblind="1"] {
         --inc-bg: rgba(2, 132, 199, 0.14);
@@ -1808,7 +1809,10 @@
       body {
         background: var(--bg);
         color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        text-rendering: optimizeLegibility;
         padding-bottom: max(32px, calc(env(safe-area-inset-bottom, 0px) + 24px));
         overflow-x: hidden;
         overscroll-behavior-y: none;
@@ -1844,6 +1848,7 @@
         row-gap: calc(16px * var(--scale-cover));
       }
       body[data-device="mobile"] header {
+        --top-bar-h: 42px;
         padding: calc(6px * var(--scale-menu) + var(--tg-safe-top, 0px)) calc(8px * var(--scale-menu) + var(--tg-safe-right, 0px)) calc(6px * var(--scale-menu)) calc(8px * var(--scale-menu) + var(--tg-safe-left, 0px));
         gap: 5px;
       }

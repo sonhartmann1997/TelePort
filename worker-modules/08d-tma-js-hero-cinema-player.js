@@ -2820,7 +2820,7 @@
 
       function applyDynamicHeroAmbilightClient(backdropUrl) {
         if (!backdropUrl) return;
-        if (document.body && document.body.getAttribute("data-device") === "tv") return;
+        if (document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")) return;
         const reqSeq = ++_heroAmbilightReqSeq;
         const sampleUrl = String(backdropUrl).replace(/\\/t\\/p\\/(?:w1280|w780|original)\\//i, "/t/p/w300/");
         const setAmbiVarsIfChanged = (el, pal) => {

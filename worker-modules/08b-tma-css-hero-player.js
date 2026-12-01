@@ -310,10 +310,11 @@
       .hero-title-text {
         font-size: var(--cinema-title-size);
         font-weight: 900;
-        line-height: 1.04;
+        line-height: 1.05;
         color: #ffffff;
-        letter-spacing: -0.6px;
+        letter-spacing: -0.02em;
         text-transform: uppercase;
+        text-wrap: balance;
         text-shadow: 0 4px 20px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.9);
       }
       .cinema-clear-logo-wrap {
@@ -370,10 +371,11 @@
         flex-wrap: wrap;
         align-items: center;
         font-weight: 700;
+        font-variant-numeric: tabular-nums;
         text-shadow: 0 2px 8px rgba(0, 0, 0, 0.95);
       }
       .hero-meta-star {
-        color: #ef4444;
+        color: #fbbf24;
         font-weight: 900;
       }
       .hero-meta-sep {
@@ -926,11 +928,11 @@
       }
       @media (max-width: 760px) {
         header {
-          --top-bar-h: 36px;
+          --top-bar-h: 42px;
           padding: calc(6px + var(--tg-safe-top, 0px)) calc(8px + var(--tg-safe-right, 0px)) 6px calc(8px + var(--tg-safe-left, 0px));
           gap: 5px;
         }
-        /* Mobilansicht: Nur klare Symbole ohne Text (☰, 🎬|📺, 💾, ▴) + exakt gleiche Höhe (36px) */
+        /* Mobilansicht: Nur klare Symbole ohne Text (☰, 🎬|📺, 💾, ▴) + ergonomische Touch-Höhe (42px) */
         header .top-btn-label,
         header .brand-text-wrap {
           display: none !important;
@@ -1018,15 +1020,20 @@
         .genre-overlay-grid {
           grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
         }
-        .hero-curtain-shell { margin-top: -48px; margin-bottom: 0px; }
+        .hero-curtain-shell { margin-top: -54px; margin-bottom: 0px; }
         .hero-stage-wrap { margin: 0; }
-        .hero { min-height: 100vh; min-height: 100dvh; height: 100dvh; padding: 58px 14px 10px; border-radius: 0; }
+        .hero { min-height: 100vh; min-height: 100dvh; height: 100dvh; padding: 64px 14px 10px; border-radius: 0; }
         .hero-inner { min-height: clamp(320px, 64dvh, 540px); gap: 8px; }
         .hero-title-text { font-size: clamp(24px, 7vw, 34px); }
         .hero-desc { font-size: 12.5px; margin-bottom: 8px; }
         .hero-desc:not(.is-expanded) .expandable-desc-scroll { -webkit-line-clamp: 2; }
         .hero-desc.is-expanded .expandable-desc-scroll { max-height: 112px; }
-        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist { padding: 8px 13px !important; font-size: 12px !important; }
+        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist { min-height: 42px; padding: 9px 14px !important; font-size: 12.5px !important; }
+      }
+      @media (max-width: 370px) {
+        header {
+          gap: 4px;
+        }
       }
       @media (max-height: 500px) {
         .hero,
@@ -1103,15 +1110,42 @@
         .ff-controls-grid {
           display: grid;
           grid-template-columns: 1fr 1fr;
-          gap: 6px;
+          gap: 8px;
         }
         .ff-controls-grid > select,
         .ff-controls-grid > .btn {
           width: 100%;
           min-width: 0;
+          min-height: calc(42px * var(--scale-menu));
+          height: auto;
           justify-content: center;
           overflow: hidden;
           text-overflow: ellipsis;
+        }
+        .sort-select,
+        .mode-filter-select,
+        .new-filter-select {
+          min-height: calc(42px * var(--scale-menu));
+          height: auto;
+        }
+        .ff-tab-btn {
+          min-height: calc(42px * var(--scale-menu));
+          padding: calc(8px * var(--scale-menu)) calc(12px * var(--scale-menu));
+        }
+      }
+      @media (pointer: coarse) {
+        body:not([data-device="tv"]) .ff-controls-grid > select,
+        body:not([data-device="tv"]) .ff-controls-grid > .btn,
+        body:not([data-device="tv"]) .sort-select,
+        body:not([data-device="tv"]) .mode-filter-select,
+        body:not([data-device="tv"]) .new-filter-select,
+        body:not([data-device="tv"]) .ff-tab-btn {
+          min-height: calc(44px * var(--scale-menu));
+          height: auto;
+        }
+        body:not([data-device="tv"]) .wl-az-btn {
+          min-width: 36px;
+          height: 36px;
         }
       }
       .ff-top-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
@@ -1327,8 +1361,8 @@
         overflow: hidden;
         background: linear-gradient(110deg, #0f172a 25%, #19253d 48%, #0f172a 72%);
         background-size: 200% 100%;
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 6px 18px rgba(0, 0, 0, 0.42);
         transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease, box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
         touch-action: pan-y;
       }
@@ -1384,10 +1418,34 @@
         }
       }
       .card-poster-wrap img.lazy-cover-img.is-loading {
-        opacity: 0.18;
+        opacity: 0;
       }
       .card-poster-wrap img.lazy-cover-img.is-loaded {
         opacity: 1;
+      }
+      .card-poster-wrap img.is-poster-broken {
+        opacity: 0 !important;
+      }
+      .card-poster-wrap.has-poster-fallback {
+        background: radial-gradient(circle at 50% 34%, rgba(56, 189, 248, 0.16) 0%, rgba(15, 23, 42, 0.96) 72%);
+      }
+      .card-poster-wrap.has-poster-fallback::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: 34px;
+        height: 34px;
+        opacity: 0.36;
+        pointer-events: none;
+        background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23cbd5e1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='4' width='20' height='16' rx='2.5'/%3E%3Cpath d='M7 4v16M17 4v16M2 9.5h5M17 9.5h5M2 14.5h5M17 14.5h5'/%3E%3C/svg%3E");
+      }
+      body[data-theme="light"] .card-poster-wrap.has-poster-fallback {
+        background: radial-gradient(circle at 50% 34%, rgba(2, 132, 199, 0.10) 0%, #e2e8f0 74%);
+      }
+      body[data-theme="light"] .card-poster-wrap.has-poster-fallback::before {
+        opacity: 0.45;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='4' width='20' height='16' rx='2.5'/%3E%3Cpath d='M7 4v16M17 4v16M2 9.5h5M17 9.5h5M2 14.5h5M17 14.5h5'/%3E%3C/svg%3E");
       }
       .card-top-left-stack {
         position: absolute;
@@ -2383,7 +2441,11 @@
         padding: var(--sticky-header-height, 54px) 0 0 0;
         scroll-padding-top: calc(var(--sticky-header-height, 54px) + 18px);
         scroll-padding-bottom: 32px;
-        animation: fadeIn 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+        animation: detailBackdropOpenIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      @keyframes detailBackdropOpenIn {
+        from { opacity: 0; }
+        to { opacity: 1; }
       }
       .modal {
         background: var(--bg);
@@ -2526,12 +2588,13 @@
         transform: translateX(var(--adj-slide-dir, 14px));
         transition: opacity 0.16s ease, transform 0.16s ease;
       }
+      .detail-morph-enter .detail-hero-content,
       .detail-morph-enter .detail-content-body {
-        animation: detailBodyRevealIn 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        animation: detailBodyRevealIn 0.165s cubic-bezier(0.22, 1, 0.36, 1);
       }
       @keyframes detailBodyRevealIn {
-        from { opacity: 0; transform: translateY(14px); }
-        to { opacity: 1; transform: translateY(0); }
+        from { opacity: 0; transform: translate3d(0, 10px, 0); }
+        to { opacity: 1; transform: translate3d(0, 0, 0); }
       }
       .detail-backdrop-layer {
         position: absolute;
@@ -2545,7 +2608,6 @@
         transform: translate3d(0, var(--detail-parallax-y, 0px), 0);
         backface-visibility: hidden;
         -webkit-backface-visibility: hidden;
-        will-change: transform;
       }
       @media (orientation: portrait) {
         .detail-backdrop-layer {
@@ -2609,11 +2671,10 @@
         z-index: 1;
         pointer-events: none;
         background:
-          radial-gradient(58% 52% at 74% 26%, rgba(var(--ambi-1, 14, 165, 233), 0.16) 0%, transparent 72%),
-          radial-gradient(50% 46% at 22% 72%, rgba(var(--ambi-2, 99, 102, 241), 0.14) 0%, transparent 74%);
-        mix-blend-mode: screen;
-        opacity: 0.78;
-        transition: opacity 0.36s ease;
+          radial-gradient(58% 52% at 74% 26%, rgba(var(--ambi-1, 14, 165, 233), 0.15) 0%, transparent 72%),
+          radial-gradient(50% 46% at 22% 72%, rgba(var(--ambi-2, 99, 102, 241), 0.12) 0%, transparent 74%);
+        opacity: 0.72;
+        transition: opacity 0.28s ease;
       }
       /* 1:1 Exakt derselbe kristallklare Scrim-Verlauf wie im Haupt-Slider (.hero-scrim-layer) */
       .detail-scrim-layer {
@@ -3782,9 +3843,10 @@
         margin: 0;
         font-size: var(--cinema-title-size);
         font-weight: 900;
-        line-height: 1.04;
-        letter-spacing: -0.6px;
+        line-height: 1.05;
+        letter-spacing: -0.02em;
         text-transform: uppercase;
+        text-wrap: balance;
         color: #ffffff;
         text-shadow: 0 4px 20px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.9);
         cursor: pointer;
@@ -3800,13 +3862,15 @@
         gap: 7px;
         font-size: var(--cinema-meta-size);
         font-weight: 700;
+        font-variant-numeric: tabular-nums;
         color: #f8fafc;
         margin-bottom: 4px;
         text-shadow: 0 2px 8px rgba(0, 0, 0, 0.95);
       }
       .detail-meta-rating {
-        color: #ef4444;
+        color: #fbbf24;
         font-weight: 900;
+        font-variant-numeric: tabular-nums;
         display: inline-flex;
         align-items: center;
         gap: 4px;
@@ -5754,6 +5818,8 @@
       body[data-device="tv"] .detail-scroll-dim-overlay {
         display: none !important;
       }
+      body[data-device="tv"] .modal-backdrop,
+      body[data-device="tv"] .detail-morph-enter .detail-hero-content,
       body[data-device="tv"] .detail-morph-enter .detail-content-body {
         animation: none !important;
       }
@@ -5894,6 +5960,279 @@
       body[data-tv-overscan]:not([data-tv-overscan="0"]) #smartPageIndicatorBtn {
         right: calc(14px + var(--tv-os-x, 0px));
         bottom: calc(16px + var(--tv-os-y, 0px));
+      }
+
+      /* Taktiles Tap-/Klick-Feedback für Desktop & Mobile (auf TV bewusst deaktiviert für 0-Transition 60 FPS) */
+      body:not([data-device="tv"]) .btn:active:not(:disabled),
+      body:not([data-device="tv"]) .ff-tab-btn:active,
+      body:not([data-device="tv"]) .f-pill:active,
+      body:not([data-device="tv"]) .media-mode-tab:active,
+      body:not([data-device="tv"]) .hero-btn-play:active,
+      body:not([data-device="tv"]) .hero-btn-info:active,
+      body:not([data-device="tv"]) .hero-btn-wishlist:active,
+      body:not([data-device="tv"]) .detail-btn-play-white:active {
+        transform: scale(0.97);
+        transition-duration: 90ms;
+      }
+
+      /* Ruhige, Theme-bewusste Custom-Scrollbars für Modals, Sidebar & Suchvorschläge (nicht auf TV) */
+      body:not([data-device="tv"]) .modal,
+      body:not([data-device="tv"]) .sidebar-body,
+      body:not([data-device="tv"]) .sidebar-right-subpanel,
+      body:not([data-device="tv"]) .rm-entries-scroll,
+      body:not([data-device="tv"]) .search-autocomplete-box {
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb {
+        background: rgba(148, 163, 184, 0.28);
+        border-radius: 999px;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb:hover {
+        background: rgba(56, 189, 248, 0.55);
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box {
+        scrollbar-color: rgba(15, 23, 42, 0.24) transparent;
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb {
+        background: rgba(15, 23, 42, 0.22);
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb:hover {
+        background: rgba(2, 132, 199, 0.52);
+      }
+
+      /* Automatischer Lite-Performance-Modus für schwache Smartphones, Tablets & ältere Desktops (data-perf="lite", ohne TV anzutasten) */
+      body[data-perf="lite"]:not([data-device="tv"]) header,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-section,
+      body[data-perf="lite"]:not([data-device="tv"]) .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-focus-info-bar,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-back-to-top-fab,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-edge-trigger-left,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-edge-trigger-right,
+      body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .submodal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .lightbox-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .elevator-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .page-jump-modal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]) #tvSofaRemoteDock,
+      body[data-perf="lite"]:not([data-device="tv"]) #controllerHudBar,
+      body[data-perf="lite"]:not([data-device="tv"]) #hudToast,
+      body[data-perf="lite"]:not([data-device="tv"]) #liveZoomBadgeEl,
+      body[data-perf="lite"]:not([data-device="tv"]) #smartPageIndicatorBtn,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-btn-info,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-btn-wishlist,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-circle-arrow,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-down-hint,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-btn-glass,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-carousel-side-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-cinema-player-dock,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-credits-glass-strip,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-kicker-link,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-seek-ripple-badge,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-version-select,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-dock-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-end-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-overlay-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-pause-bottom-curtain,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-top-hud-close,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-vol-popover,
+      body[data-perf="lite"]:not([data-device="tv"]) .expandable-desc-box.is-expanded,
+      body[data-perf="lite"]:not([data-device="tv"]) .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"]) .search-genre-dropdown-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .season-toolbar-row {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-genre-dropdown-overlay {
+        background: rgba(8, 13, 26, 0.95);
+      }
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-info,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-wishlist,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-btn-glass {
+        background: rgba(15, 23, 42, 0.88);
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
+        background: rgba(248, 250, 252, 0.96);
+      }
+      /* Ultraleichte Open-Animation auf schwachen Geräten: reines 110ms Opacity-Fade ohne Vertikal-Slide oder Glow-Layer */
+      body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop {
+        animation: detailBackdropOpenIn 0.11s ease-out;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-morph-enter .detail-hero-content,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-morph-enter .detail-content-body,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-down-chevron {
+        animation: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-ambilight-glow,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-scroll-dim-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap::after {
+        display: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-dim-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-backdrop-layer,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-inner,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-backdrop-layer {
+        will-change: auto !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .grid .card,
+      body[data-perf="lite"]:not([data-device="tv"]) .carousel .card {
+        content-visibility: auto;
+        contain: layout style;
+        contain-intrinsic-size: auto 220px;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-section-block {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 320px;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap {
+        box-shadow: none !important;
+      }
+
+      /* Vollständige Barrierefreiheit bei reduzierter Bewegung (Hero, Marquee, Modals, Detail-Morph, Skeletons, Buttons) */
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto !important;
+        }
+        .card,
+        .skeleton-poster,
+        .skeleton-line,
+        .skeleton-poster::after,
+        .skeleton-line::after,
+        .hero-scroll-down-chevron,
+        .hero-dot.active .hero-thumb-progress-fill,
+        .card-title.is-marquee-overflow .card-title-text,
+        .modal-backdrop,
+        .detail-morph-enter .detail-hero-content,
+        .detail-morph-enter .detail-content-body {
+          animation: none !important;
+          will-change: auto !important;
+        }
+        .hero-curtain-shell,
+        .hero-backdrop-layer,
+        .hero-inner,
+        .card-poster-wrap,
+        .lazy-cover-img,
+        .modal,
+        .modal-backdrop,
+        .sidebar-drawer,
+        .btn,
+        .ff-tab-btn,
+        .f-pill,
+        .media-mode-tab,
+        .hero-btn-play,
+        .hero-btn-info,
+        .hero-btn-wishlist,
+        .detail-btn-play-white,
+        .detail-meta-link,
+        .detail-meta-studio,
+        .hero-meta-year,
+        .hero-meta-genre,
+        .modal-genre-link,
+        .modal-meta-item.clickable {
+          transition-duration: 0.01ms !important;
+        }
+        body:not([data-device="tv"]) .btn:active:not(:disabled),
+        body:not([data-device="tv"]) .ff-tab-btn:active,
+        body:not([data-device="tv"]) .f-pill:active,
+        body:not([data-device="tv"]) .media-mode-tab:active,
+        body:not([data-device="tv"]) .hero-btn-play:active,
+        body:not([data-device="tv"]) .hero-btn-info:active,
+        body:not([data-device="tv"]) .hero-btn-wishlist:active,
+        body:not([data-device="tv"]) .detail-btn-play-white:active {
+          transform: none !important;
+        }
+        body:not([data-device="tv"]) .card-poster-wrap::after {
+          display: none !important;
+        }
+      }
+
+      /* ===== CINEMA-EDITORIAL FEINSCHLIFF (DESKTOP & MOBILE, STRIKT DEAKTIVIERT AUF TV) ===== */
+      .card-sub-meta {
+        font-variant-numeric: tabular-nums;
+        letter-spacing: 0.01em;
+      }
+      body:not([data-device="tv"]) .detail-content-body {
+        border-top: 1px solid rgba(var(--ambi-2, 56, 189, 248), 0.16);
+        background-image: radial-gradient(68% 220px at 50% 0%, rgba(var(--ambi-1, 14, 165, 233), 0.08) 0%, transparent 72%);
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .detail-content-body {
+        border-top-color: rgba(15, 23, 42, 0.10);
+        background-image: radial-gradient(68% 200px at 50% 0%, rgba(var(--ambi-1, 14, 165, 233), 0.06) 0%, transparent 70%);
+      }
+
+      /* 3. Dezenter Apple-TV Specular-Lichtglanz auf Desktop-Posterkarten (nur Maus/Fine-Pointer, nie TV) */
+      @media (hover: hover) and (pointer: fine) {
+        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card-poster-wrap::after {
+          content: "";
+          position: absolute;
+          inset: 0;
+          border-radius: inherit;
+          pointer-events: none;
+          z-index: 3;
+          opacity: 0;
+          background: radial-gradient(
+            210px circle at var(--sheen-x, 50%) var(--sheen-y, 20%),
+            rgba(255, 255, 255, 0.16) 0%,
+            rgba(255, 255, 255, 0.04) 38%,
+            transparent 68%
+          );
+          transition: opacity 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card:hover .card-poster-wrap::after {
+          opacity: 1;
+        }
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->

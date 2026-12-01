@@ -65,11 +65,15 @@
         abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
         closeAutocomplete();
-        const effSort = sortOverride || state.sort || "pop_desc";
-        if (sortOverride) state.sort = sortOverride;
+        const isSamePersonView = state.currentView === "person" && String(state.currentPersonId || "") === String(personId || "");
+        if (sortOverride) {
+          state.sort = sortOverride;
+        } else if (!isSamePersonView) {
+          state.sort = "default";
+        }
+        const effSort = sanitizeSortForCurrentContextClient(state.sort || "default");
         if (
-          state.currentView === "person" &&
-          String(state.currentPersonId || "") === String(personId || "") &&
+          isSamePersonView &&
           Array.isArray(state.items) &&
           state.items.length > 0
         ) {
@@ -157,13 +161,79 @@
         return pl ? (pl.icon + " " + pl.label) : String(pid || "");
       }
 
+      // Zentrale Standard-Sortierlogik pro Ansicht & Modus (Single Source of Truth für Dropdown, lokale Sortierung & Backend-Sync)
+      function resolveCatalogDefaultSortSpecClient(overrideMode = null) {
+        const s = state.settings || {};
+        const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
+        const isColView = state.currentView === "collection" && Boolean(state.currentCollectionId);
+        const isUniView = state.currentView === "universe" && Boolean(state.currentUniverseId);
+        const isPerView = state.currentView === "person" && Boolean(state.currentPersonId);
+        const curMode = String(overrideMode || state.mode || "trend");
+
+        if (isColView || isUniView) {
+          return { sortKey: "year_asc", label: "✨ Standard (Chronologisch)" };
+        }
+        if (isPerView) {
+          return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
+        }
+        if (state.isSearchMode) {
+          return { sortKey: "pop_desc", label: "✨ Standard (Relevanz)" };
+        }
+        if (isVipActive) {
+          if (curMode === "top" || curMode === "gems") {
+            return { sortKey: "rating_desc", label: "✨ Standard (Bewertung ▼)" };
+          }
+          if (curMode === "pop") {
+            return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
+          }
+          return { sortKey: "added_desc", label: "✨ Standard (Hinzugefügt ▼)" };
+        }
+        if (curMode === "new") {
+          return { sortKey: "year_desc", label: "✨ Standard (Neueste ▼)" };
+        }
+        if (curMode === "top") {
+          return { sortKey: "rating_desc", label: "✨ Standard (Bewertung ▼)" };
+        }
+        if (curMode === "gems") {
+          return { sortKey: "rating_desc", label: "✨ Standard (Geheimtipps)" };
+        }
+        if (curMode === "pop") {
+          return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
+        }
+        return { sortKey: "pop_desc", label: "✨ Standard (Trending)" };
+      }
+
+      function sanitizeSortForCurrentContextClient(sortVal, overrideMode = null) {
+        const raw = String(sortVal || "default").trim() || "default";
+        if (raw === "default") return "default";
+        const s = state.settings || {};
+        const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
+        if (!isVipActive && (raw === "added_desc" || raw === "added_asc")) {
+          return "default";
+        }
+        const curMode = String(overrideMode || state.mode || "trend");
+        const isDiscoverView = !state.isSearchMode && state.currentView === "discover";
+        if (raw === "dir_asc" && (!isDiscoverView || curMode === "trend")) {
+          return "default";
+        }
+        return raw;
+      }
+
+      function flipSortDirectionClient(sortKey) {
+        const k = String(sortKey || "pop_desc");
+        if (k.endsWith("_desc")) return k.slice(0, -5) + "_asc";
+        if (k.endsWith("_asc")) return k.slice(0, -4) + "_desc";
+        return "pop_asc";
+      }
+
       function selectMode(m) {
         if (!m) return;
         if (m === "franchises") {
           loadFranchisesHub();
           return;
         }
-        const nextSort = (state.sort && state.sort !== "default") ? state.sort : "default";
+        // Beim Moduswechsel sauber auf den Standard des neuen Modus zurücksetzen (verhindert hängenbleibendes dir_asc / year_asc)
+        const nextSort = "default";
         state.isSearchMode = false;
         state.searchFocused = false;
         document.body.classList.remove("search-active-dim");
@@ -177,7 +247,10 @@
 
       function sortMediaItemsLocallyClient(items, sortMode, fallbackSort = "year_asc") {
         const list = Array.isArray(items) ? items.slice() : [];
-        const mode = (sortMode && sortMode !== "default") ? String(sortMode) : fallbackSort;
+        const rawMode = String(sortMode || "default");
+        const mode = rawMode === "dir_asc"
+          ? flipSortDirectionClient(fallbackSort)
+          : (rawMode && rawMode !== "default" ? rawMode : fallbackSort);
         if (mode === "added_desc") {
           list.sort((a, b) => {
             const diff = (Number(b.latest_stream_at) || 0) - (Number(a.latest_stream_at) || 0);
@@ -195,23 +268,41 @@
         } else if (mode === "pop_asc") {
           list.sort((a, b) => (Number(a.popularity || a.vote_count || 0)) - (Number(b.popularity || b.vote_count || 0)));
         } else if (mode === "rating_desc") {
-          list.sort((a, b) => (Number(b.vote_average || 0)) - (Number(a.vote_average || 0)));
+          list.sort((a, b) => {
+            const diff = (Number(b.vote_average || 0)) - (Number(a.vote_average || 0));
+            if (diff !== 0) return diff;
+            return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
+          });
         } else if (mode === "rating_asc") {
-          list.sort((a, b) => (Number(a.vote_average || 0)) - (Number(b.vote_average || 0)));
+          list.sort((a, b) => {
+            const diff = (Number(a.vote_average || 0)) - (Number(b.vote_average || 0));
+            if (diff !== 0) return diff;
+            return (Number(a.popularity || a.vote_count || 0)) - (Number(b.popularity || b.vote_count || 0));
+          });
         } else if (mode === "year_desc") {
-          list.sort((a, b) => String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00")));
+          list.sort((a, b) => {
+            const cmp = String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00"));
+            if (cmp !== 0) return cmp;
+            return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
+          });
         } else if (mode === "year_asc") {
-          list.sort((a, b) => String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99")));
+          list.sort((a, b) => {
+            const cmp = String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99"));
+            if (cmp !== 0) return cmp;
+            return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
+          });
         }
         return list;
       }
 
       function applySortValue(next) {
         if (!next) return;
+        const cleanNext = sanitizeSortForCurrentContextClient(next);
+        const defaultSpec = resolveCatalogDefaultSortSpecClient();
         if (state.currentView === "collection" && state.currentCollectionId) {
-          state.sort = next;
+          state.sort = cleanNext;
           if (Array.isArray(state.items) && state.items.length > 0) {
-            state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
+            state.items = sortMediaItemsLocallyClient(state.items, cleanNext, "year_asc");
             rebuildHeroSlides(state.items);
             renderDiscover("🍿 Filmreihe: " + (state.currentCollectionName || "Kollektion"));
             if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
@@ -220,9 +311,9 @@
           }
           openCollectionView(state.currentCollectionId);
         } else if (state.currentView === "universe" && state.currentUniverseId) {
-          state.sort = next;
+          state.sort = cleanNext;
           if (Array.isArray(state.items) && state.items.length > 0) {
-            state.items = sortMediaItemsLocallyClient(state.items, next, "year_asc");
+            state.items = sortMediaItemsLocallyClient(state.items, cleanNext, "year_asc");
             rebuildHeroSlides(state.items);
             renderDiscover((state.currentUniverseIcon || "🌌") + " " + (state.currentUniverseName || "Filmuniversum"));
             if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
@@ -231,9 +322,9 @@
           }
           openUniverseView(state.currentUniverseId);
         } else if (state.currentView === "person" && state.currentPersonId) {
-          state.sort = next;
+          state.sort = cleanNext;
           if (Array.isArray(state.items) && state.items.length > 0) {
-            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+            state.items = sortMediaItemsLocallyClient(state.items, cleanNext, "pop_desc");
             renderDiscover("🌟 Person: " + (state.currentPersonName || "Person"));
             if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
@@ -241,9 +332,9 @@
           }
           openPersonView(state.currentPersonId, state.currentPersonName);
         } else if (state.isSearchMode && state.searchQuery) {
-          state.sort = next;
-          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && next !== "default" && Array.isArray(state.items) && state.items.length > 0) {
-            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+          state.sort = cleanNext;
+          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && cleanNext !== "default" && Array.isArray(state.items) && state.items.length > 0) {
+            state.items = sortMediaItemsLocallyClient(state.items, cleanNext, defaultSpec.sortKey);
             if (state.items.length >= 2) rebuildHeroSlides(state.items);
             renderDiscover("🔍 Suchergebnisse: " + state.searchQuery);
             if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
@@ -252,16 +343,16 @@
           }
           runSearch(false);
         } else {
-          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && next !== "default" && Array.isArray(state.items) && state.items.length > 0) {
-            state.sort = next;
-            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && cleanNext !== "default" && Array.isArray(state.items) && state.items.length > 0) {
+            state.sort = cleanNext;
+            state.items = sortMediaItemsLocallyClient(state.items, cleanNext, defaultSpec.sortKey);
             if (state.items.length >= 2) rebuildHeroSlides(state.items);
             renderDiscover();
             if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
             if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             return;
           }
-          loadDiscover(state.type, state.genreId, state.mode, next, false, false);
+          loadDiscover(state.type, state.genreId, state.mode, cleanNext, false, false);
         }
       }
 
@@ -279,25 +370,19 @@
         if (val === "all") {
           s.onlyVipStreams = false;
           s.includedPlatforms = [];
-          if (state.sort === "added_desc" || state.sort === "added_asc") {
-            state.sort = "default";
-          }
         } else if (val === "vip") {
           s.onlyVipStreams = true;
           s.includedPlatforms = [];
-          if (!state.sort || state.sort === "default") {
-            state.sort = "added_desc";
-          }
+          // Bei VIP übernimmt "default" sauber den jeweiligen Modus-Standard (Hinzugefügt ▼ / Bewertung ▼ / Beliebt ▼)
+          if (state.sort === "dir_asc") state.sort = "default";
         } else {
           s.onlyVipStreams = false;
           s.includedPlatforms = [val];
           s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
             .map(normalizePlatformIdClient)
             .filter(x => x !== val);
-          if (state.sort === "added_desc" || state.sort === "added_asc") {
-            state.sort = "default";
-          }
         }
+        state.sort = sanitizeSortForCurrentContextClient(state.sort);
         try {
           localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
         } catch (e) {}
@@ -1440,6 +1525,9 @@
           s.includedPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.map(normalizePlatformIdClient) : [];
           s.excludedPlatforms = Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms.map(normalizePlatformIdClient) : [];
           applyLocalDirect("includedPlatforms", "excludedPlatforms", effectiveVal, mode);
+          if (s.includedPlatforms.length > 0 && s.onlyVipStreams) {
+            s.onlyVipStreams = false;
+          }
         }
         else if (category === "era") applyLocalDirect("includedEras", "excludedEras", effectiveVal, mode);
         else if (category === "studio") applyLocalDirect("includedStudios", "excludedStudios", effectiveVal, mode);
@@ -1453,6 +1541,10 @@
           if (mode === "include" || mode === "force_include") s.onlyVipStreams = true;
           else if (mode === "exclude" || mode === "neutral") s.onlyVipStreams = false;
           else s.onlyVipStreams = !Boolean(s.onlyVipStreams);
+          if (s.onlyVipStreams) {
+            s.includedPlatforms = [];
+            if (state.sort === "dir_asc") state.sort = "default";
+          }
         }
         else if (category === "reset_category") {
           if (effectiveVal === "genres") {
@@ -1480,8 +1572,13 @@
           s.onlyVipStreams = false;
           state.newReleaseSource = "all";
           state.genreId = "all";
+          state.currentCompanyId = null;
+          state.currentCompanyName = "";
+          state.sort = "default";
+          syncSearchGenreSelectDom();
         }
         s.filtersActive = true;
+        state.sort = sanitizeSortForCurrentContextClient(state.sort);
 
         try {
           localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
@@ -1837,6 +1934,9 @@
         state.searchQuery = q;
         if (isNewSearchQuery && pageNum === 1) {
           state.searchEntitiesExpanded = false;
+          state.sort = "default";
+        } else {
+          state.sort = sanitizeSortForCurrentContextClient(state.sort);
         }
         state.openFilterDropdown = null;
         state.filtersCollapsedInSearch = false;
@@ -2272,16 +2372,18 @@
 
         const isDiscoverView = !state.isSearchMode && state.currentView === 'discover';
         const curMode = state.mode || 'trend';
-        const curSort = state.sort || "default";
+        const curSort = sanitizeSortForCurrentContextClient(state.sort || "default");
+        const defaultSortSpec = resolveCatalogDefaultSortSpecClient(curMode);
 
-        // Smart-Cockpit Sortierlogik (inspiriert von JustWatch & Netflix):
+        // Smart-Cockpit Sortierlogik mit einheitlichen Standards pro Ansicht:
         // - "📥 Hinzugefügt am ▼/▲" NUR anzeigen, wenn 🌟 Nur VIP-Streams aktiv ist!
-        // - Volle Sortier-Kriterien (Beliebt, Bewertung, Jahr) zeigen bei Suche, Genre-Filter, Studio-Filter, Kollektion/Universum/Person.
-        // - Bei reinem Modus-Browsen (Trending/Beliebt/Top/Neuheiten + z.B. Netflix) kompakte Auf-/Absteigend-Richtungswahl anbieten statt redundanter Kriterien.
+        // - Volle Sortier-Kriterien (Beliebt, Bewertung, Jahr) zeigen bei Suche, VIP, Genre-/Studio-/Epochen-/Anbieter-Filter sowie Kollektion/Universum/Person.
+        // - Bei reinem Modus-Browsen ohne Filter (Beliebt/Top/Geheimtipps/Neuheiten) kompakte Auf-/Absteigend-Richtungswahl anbieten.
         const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
-        const hasGenreOrStudioActive = Boolean(
+        const hasContextualFilterActive = Boolean(
           (state.genreId && state.genreId !== "all") ||
           state.currentCompanyId ||
+          incPlatforms.length > 0 ||
           (Array.isArray(s.includedGenres) && s.includedGenres.length > 0) ||
           (Array.isArray(s.includedStudios) && s.includedStudios.length > 0) ||
           (Array.isArray(s.includedEras) && s.includedEras.length > 0)
@@ -2289,7 +2391,7 @@
         const showFullSortCriteria = Boolean(
           state.isSearchMode ||
           isVipActive ||
-          hasGenreOrStudioActive ||
+          hasContextualFilterActive ||
           isColView ||
           isUniView ||
           isPerView
@@ -2298,7 +2400,7 @@
         let sortGroupHtml = "";
         if (showFullSortCriteria) {
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Sortierreihenfolge wählen">' +
-            '<option value="default"' + (curSort === 'default' ? ' selected' : '') + '>✨ Sortierung: Standard</option>' +
+            '<option value="default"' + (curSort === 'default' ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
             (isVipActive ? (
               '<option value="added_desc"' + (curSort === 'added_desc' ? ' selected' : '') + '>📥 Hinzugefügt am ▼</option>' +
               '<option value="added_asc"' + (curSort === 'added_asc' ? ' selected' : '') + '>📥 Hinzugefügt am ▲</option>'
@@ -2313,7 +2415,7 @@
         } else if (curMode !== 'trend') {
           const isAsc = curSort === 'dir_asc' || curSort.endsWith('_asc');
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Reihenfolge umkehren (Absteigend / Aufsteigend)">' +
-            '<option value="default"' + (!isAsc ? ' selected' : '') + '>✨ Sortierung: ▼ Absteigend (Standard)</option>' +
+            '<option value="default"' + (!isAsc ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
             '<option value="dir_asc"' + (isAsc ? ' selected' : '') + '>✨ Sortierung: ▲ Aufsteigend</option>' +
           '</select>';
         }
@@ -2779,6 +2881,9 @@
           const heroSlot = document.getElementById("heroBannerSlot");
           if (heroSlot) setTimeout(() => window.refreshModalAndEpisodeMarquees(heroSlot), 40);
         }
+        if (typeof initDesktopCardSpecularSheenClient === "function") {
+          initDesktopCardSpecularSheenClient();
+        }
       }
 
       let clientFranchisesHubCache = null;
@@ -2954,11 +3059,15 @@
         const myReqSeq = ++catalogViewReqSeq;
         abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
-        const effSort = sortOverride || state.sort || "year_asc";
-        if (sortOverride) state.sort = sortOverride;
+        const isSameColView = state.currentView === "collection" && String(state.currentCollectionId || "") === String(colId || "");
+        if (sortOverride) {
+          state.sort = sortOverride;
+        } else if (!isSameColView) {
+          state.sort = "default";
+        }
+        const effSort = sanitizeSortForCurrentContextClient(state.sort || "default");
         if (
-          state.currentView === "collection" &&
-          String(state.currentCollectionId || "") === String(colId || "") &&
+          isSameColView &&
           Array.isArray(state.items) &&
           state.items.length > 0
         ) {
@@ -3000,11 +3109,15 @@
         const myReqSeq = ++catalogViewReqSeq;
         abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
-        const effSort = sortOverride || state.sort || "year_asc";
-        if (sortOverride) state.sort = sortOverride;
+        const isSameUniView = state.currentView === "universe" && String(state.currentUniverseId || "") === String(uniId || "");
+        if (sortOverride) {
+          state.sort = sortOverride;
+        } else if (!isSameUniView) {
+          state.sort = "default";
+        }
+        const effSort = sanitizeSortForCurrentContextClient(state.sort || "default");
         if (
-          state.currentView === "universe" &&
-          String(state.currentUniverseId || "") === String(uniId || "") &&
+          isSameUniView &&
           Array.isArray(state.items) &&
           state.items.length > 0
         ) {
@@ -4887,7 +5000,10 @@
         requestAnimationFrame(() => {
           detailModalScrollRafPending = false;
           const st = Number(scrollEl.scrollTop || 0);
-          const isTvLite = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+          const isTvLite = Boolean(
+            document.body &&
+            (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")
+          );
           if (!isTvLite) {
             const stageEl = document.getElementById("detailHeroStageEl");
             if (stageEl) {
@@ -5891,3 +6007,77 @@
           _isSeedStageOnly: true
         };
       }
+
+      /* ===== DESKTOP SUCH-KURZBEFEHL (⌘K / Ctrl+K / /) & SPECULAR-GLANZ (STRIKT OHNE TV) ===== */
+      function isTeleportTvDeviceClient() {
+        return Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+      }
+
+      function prefersTeleportReducedMotionClient() {
+        try {
+          return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      if (!window.__tpSearchFocusShortcutBound) {
+        window.__tpSearchFocusShortcutBound = true;
+        document.addEventListener("keydown", (ev) => {
+          if (isTeleportTvDeviceClient()) return;
+          const isCmdK = (ev.metaKey || ev.ctrlKey) && String(ev.key || "").toLowerCase() === "k";
+          const isSlash = ev.key === "/" && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+          if (!isCmdK && !isSlash) return;
+          const tag = (ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "");
+          if (isSlash && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ev.target && ev.target.isContentEditable))) return;
+          const modalRootEl = document.getElementById("modalRoot");
+          if (isSlash && modalRootEl && modalRootEl.innerHTML.trim()) return;
+          ev.preventDefault();
+          if (typeof focusSearchWithoutScrollClient === "function") {
+            focusSearchWithoutScrollClient(ev);
+          } else {
+            const inp = document.getElementById("searchInput");
+            if (inp) {
+              inp.focus({ preventScroll: true });
+              if (typeof inp.select === "function") inp.select();
+            }
+          }
+        });
+      }
+
+      let _tpSheenBound = false;
+      let _tpSheenRaf = 0;
+      let _tpSheenTarget = null;
+      let _tpSheenX = 50;
+      let _tpSheenY = 20;
+
+      function initDesktopCardSpecularSheenClient() {
+        const isLitePerf = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+        if (_tpSheenBound || isTeleportTvDeviceClient() || isLitePerf || prefersTeleportReducedMotionClient()) return;
+        const canFineHover = Boolean(window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+        if (!canFineHover) return;
+        const appRootEl = document.getElementById("appRoot");
+        if (!appRootEl) return;
+        _tpSheenBound = true;
+        appRootEl.addEventListener("pointermove", (ev) => {
+          if (isTeleportTvDeviceClient() || (document.body && document.body.getAttribute("data-perf") === "lite") || ev.pointerType !== "mouse") return;
+          const wrap = ev.target && ev.target.closest ? ev.target.closest(".card-poster-wrap") : null;
+          if (!wrap) return;
+          const rect = wrap.getBoundingClientRect();
+          if (!rect || rect.width <= 0 || rect.height <= 0) return;
+          _tpSheenTarget = wrap;
+          _tpSheenX = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+          _tpSheenY = Math.max(0, Math.min(100, ((ev.clientY - rect.top) / rect.height) * 100));
+          if (!_tpSheenRaf) {
+            _tpSheenRaf = window.requestAnimationFrame(() => {
+              _tpSheenRaf = 0;
+              if (_tpSheenTarget && _tpSheenTarget.style) {
+                _tpSheenTarget.style.setProperty("--sheen-x", _tpSheenX.toFixed(1) + "%");
+                _tpSheenTarget.style.setProperty("--sheen-y", _tpSheenY.toFixed(1) + "%");
+              }
+            });
+          }
+        }, { passive: true });
+      }
+
+

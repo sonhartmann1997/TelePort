@@ -3462,9 +3462,11 @@
       });
     }
 
-    // 3. Sortierung anwenden (Standard, Hinzugefügt am ▲/▼, Beliebtheit ▲/▼, Bewertung ▲/▼, Erscheinungsjahr/Datum ▲/▼)
+    // 3. Sortierung anwenden (Standard, Hinzugefügt am ▲/▼, Beliebtheit ▲/▼, Bewertung ▲/▼, Erscheinungsjahr/Datum ▲/▼, dir_asc)
     const sorted = candidates.slice();
-    if (sortBy === "added_desc") {
+    if (sortBy === "dir_asc") {
+      sorted.reverse();
+    } else if (sortBy === "added_desc") {
       sorted.sort((a, b) => {
         const diff = (Number(b.latest_stream_at) || 0) - (Number(a.latest_stream_at) || 0);
         if (diff !== 0) return diff;
@@ -3485,20 +3487,32 @@
     } else if (sortBy === "pop_asc") {
       sorted.sort((a, b) => (a.popularity || a.vote_count || 0) - (b.popularity || b.vote_count || 0));
     } else if (sortBy === "rating_desc") {
-      sorted.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
+      sorted.sort((a, b) => {
+        const diff = (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0);
+        if (diff !== 0) return diff;
+        return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
+      });
     } else if (sortBy === "rating_asc") {
-      sorted.sort((a, b) => (a.vote_average || 0) - (b.vote_average || 0));
+      sorted.sort((a, b) => {
+        const diff = (Number(a.vote_average) || 0) - (Number(b.vote_average) || 0);
+        if (diff !== 0) return diff;
+        return (Number(a.popularity || a.vote_count || 0)) - (Number(b.popularity || b.vote_count || 0));
+      });
     } else if (sortBy === "year_desc") {
       sorted.sort((a, b) => {
         const da = a.release_date || a.first_air_date || "0000-00-00";
         const db = b.release_date || b.first_air_date || "0000-00-00";
-        return db.localeCompare(da);
+        const cmp = db.localeCompare(da);
+        if (cmp !== 0) return cmp;
+        return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
       });
     } else if (sortBy === "year_asc") {
       sorted.sort((a, b) => {
         const da = a.release_date || a.first_air_date || "9999-99-99";
         const db = b.release_date || b.first_air_date || "9999-99-99";
-        return da.localeCompare(db);
+        const cmp = da.localeCompare(db);
+        if (cmp !== 0) return cmp;
+        return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
       });
     }
 
@@ -3907,8 +3921,10 @@
         : candidates;
 
       const effectiveD1Sort = (!sortBy || sortBy === "default")
-        ? (mode === "new" ? "added_desc" : (mode === "top" || mode === "gems") ? "rating_desc" : "added_desc")
-        : sortBy;
+        ? ((mode === "top" || mode === "gems") ? "rating_desc" : mode === "pop" ? "pop_desc" : "added_desc")
+        : (sortBy === "dir_asc"
+          ? ((mode === "top" || mode === "gems") ? "rating_asc" : mode === "pop" ? "pop_asc" : "added_asc")
+          : sortBy);
       const filterOut = await filterAndSortMediaList(env, genreFiltered, userSettings, effectiveD1Sort, true);
       let visible = filterOut.visibleItems || [];
 

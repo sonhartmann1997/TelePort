@@ -1048,6 +1048,20 @@
           devLabel = "📱 Mobil";
         }
         document.body.setAttribute("data-device", devType);
+        // Automatische Leistungsstufe (Lite-Profil für schwache Geräte, wenig RAM/CPU, Datensparmodus, Reduced Motion oder TV)
+        let isLitePerf = devType === "tv";
+        if (!isLitePerf) {
+          try {
+            const reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+            const cpuCores = Number(navigator.hardwareConcurrency || 0);
+            const devMemGb = Number(navigator.deviceMemory || 0);
+            const saveData = Boolean(navigator.connection && navigator.connection.saveData);
+            if (reducedMotion || saveData || (cpuCores > 0 && cpuCores <= 4) || (devMemGb > 0 && devMemGb <= 4)) {
+              isLitePerf = true;
+            }
+          } catch (_e) {}
+        }
+        document.body.setAttribute("data-perf", isLitePerf ? "lite" : "full");
         if (devType === "tv") {
           try {
             if (localStorage.getItem("tma_trailer_preview_enabled") === null) {
@@ -1056,6 +1070,19 @@
           } catch (_e) {
             trailerPreviewEnabled = false;
           }
+        } else if (document.head && !document.getElementById("tpDisplayFontLink")) {
+          try {
+            const pc = document.createElement("link");
+            pc.rel = "preconnect";
+            pc.href = "https://fonts.gstatic.com";
+            pc.crossOrigin = "anonymous";
+            document.head.appendChild(pc);
+            const fl = document.createElement("link");
+            fl.id = "tpDisplayFontLink";
+            fl.rel = "stylesheet";
+            fl.href = "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap";
+            document.head.appendChild(fl);
+          } catch (_e) {}
         }
         if (isApkUa) {
           document.body.setAttribute("data-apk", "1");
@@ -1071,7 +1098,23 @@
         if (b) b.textContent = devLabel;
         applyUiScaleToDom();
       }
+      function isTeleportLitePerfClient() {
+        return Boolean(
+          document.body &&
+          (document.body.getAttribute("data-perf") === "lite" || document.body.getAttribute("data-device") === "tv")
+        );
+      }
+      window.isTeleportLitePerfClient = isTeleportLitePerfClient;
       detectClientDeviceAndAdapt();
+      if (!window.__tpReducedMotionListenerBound && typeof window.matchMedia === "function") {
+        window.__tpReducedMotionListenerBound = true;
+        try {
+          const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+          if (rmMq && typeof rmMq.addEventListener === "function") {
+            rmMq.addEventListener("change", detectClientDeviceAndAdapt);
+          }
+        } catch (_e) {}
+      }
       let _clientResizeDebounceTimer = null;
       window.addEventListener("resize", () => {
         if (_clientResizeDebounceTimer) clearTimeout(_clientResizeDebounceTimer);
@@ -4560,11 +4603,19 @@
         }
         try { img.decoding = "async"; } catch (_e) {}
         const finalizeLoaded = () => {
-          img.classList.remove("is-loading");
+          img.classList.remove("is-loading", "is-poster-broken");
           img.classList.add("is-loaded");
+          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+          if (wrap) wrap.classList.remove("has-poster-fallback");
+        };
+        const finalizeError = () => {
+          img.classList.remove("is-loading", "is-loaded");
+          img.classList.add("is-poster-broken");
+          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+          if (wrap) wrap.classList.add("has-poster-fallback");
         };
         img.addEventListener("load", finalizeLoaded, { once: true });
-        img.addEventListener("error", finalizeLoaded, { once: true });
+        img.addEventListener("error", finalizeError, { once: true });
         img.src = targetSrc;
       }
 

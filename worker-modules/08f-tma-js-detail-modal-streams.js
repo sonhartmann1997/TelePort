@@ -16,7 +16,8 @@
         if (!m) return;
         const tr = d.trailers || null;
         const isTvModeNow = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
-        const isCompactDetailNow = isTvModeNow || ((typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) <= 640);
+        const isLitePerfNow = Boolean(isTvModeNow || (document.body && document.body.getAttribute("data-perf") === "lite"));
+        const isCompactDetailNow = isLitePerfNow || ((typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) <= 640);
         const posterOrig = resolvePosterUrlClient(d.poster_path, "original", d.external_poster_url || "");
         const posterW780 = resolvePosterUrlClient(d.poster_path, isTvModeNow ? "w342" : (isCompactDetailNow ? "w500" : "w780"), d.external_poster_url || "");
         const useTvGridPosterSz = Boolean(isTvModeNow && typeof uiScale !== "undefined" && uiScale && Number(uiScale.cover || 100) <= 135);
@@ -476,8 +477,8 @@
           return;
         }
 
-        const isTvDetailTurbo = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-        m.innerHTML = '<div class="modal-backdrop" onwheel="onModalWheelHorizontalClient(event)" onscroll="onDetailModalScrollClient(this)">' +
+        const isTvDetailTurbo = Boolean(isLitePerfNow);
+        const detailStageHtml = '<div class="modal-backdrop" onwheel="onModalWheelHorizontalClient(event)" onscroll="onDetailModalScrollClient(this)">' +
           '<div class="modal' + (isTvDetailTurbo ? '' : ' detail-morph-enter') + '">' +
             /* STICKY MINI-HEADER BEIM RUNTERSCROLLEN */
             '<div id="detailStickyMiniHeader" class="detail-sticky-mini-header">' +
@@ -568,6 +569,7 @@
           '</div>' +
         '</div>';
 
+        m.innerHTML = detailStageHtml;
         if (backdropW1280 || portraitBg) {
           applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
         }
