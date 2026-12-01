@@ -44,6 +44,27 @@
         antiSpamState.groupTimestampsMap.delete(gChatId);
       }
     }
+    const CHAT_IDLE_PRUNE_MS = 10 * 60 * 1000;
+    for (const [cKey, lastTs] of antiSpamState.chatLastSentMap.entries()) {
+      if (!lastTs || (nowMs - lastTs) >= CHAT_IDLE_PRUNE_MS) {
+        antiSpamState.chatLastSentMap.delete(cKey);
+      }
+    }
+    while (antiSpamState.chatLastSentMap.size > 400) {
+      const oldestKey = antiSpamState.chatLastSentMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      antiSpamState.chatLastSentMap.delete(oldestKey);
+    }
+    for (const [cKey, nextSlotTs] of antiSpamState.chatNextSlotMap.entries()) {
+      if (!nextSlotTs || nextSlotTs <= (nowMs - 60000)) {
+        antiSpamState.chatNextSlotMap.delete(cKey);
+      }
+    }
+    while (antiSpamState.chatNextSlotMap.size > 400) {
+      const oldestKey = antiSpamState.chatNextSlotMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      antiSpamState.chatNextSlotMap.delete(oldestKey);
+    }
     if (antiSpamState.floodWaitUntil > 0 && nowMs >= antiSpamState.floodWaitUntil) {
       antiSpamState.floodWaitUntil = 0;
     }
@@ -444,6 +465,7 @@
     antiSpamState.queue.sort((a, b) => (a.scheduledAt || 0) - (b.scheduledAt || 0));
     antiSpamState.totalQueued += 1;
 
+    let d1QueuePersisted = false;
     try {
       const db = await ensureD1Schema(env);
       if (db) {
@@ -451,10 +473,13 @@
         await db.prepare(
           "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
         ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
+        d1QueuePersisted = true;
       }
     } catch (e) {}
 
-    await persistAntiSpamStateToStorage(env);
+    if (!d1QueuePersisted) {
+      await persistAntiSpamStateToStorage(env);
+    }
 
     // Wenn die Wartezeit kurz ist (<= 6,5 Sek.) und ctx.waitUntil verfügbar ist, arbeite den Job automatisch im Hintergrund ab
     const delayMs = Math.max(150, job.scheduledAt - Date.now());
@@ -521,6 +546,7 @@
     antiSpamState.queue.sort((a, b) => (a.scheduledAt || 0) - (b.scheduledAt || 0));
     antiSpamState.totalQueued += jobs.length;
 
+    let d1BatchPersisted = false;
     try {
       const db = await ensureD1Schema(env);
       const rawDb = typeof getRawD1Binding === "function" ? getRawD1Binding(env) : null;
@@ -537,6 +563,7 @@
           if (typeof countD1Subrequest === "function") countD1Subrequest();
           await rawDb.batch(stmts);
         }
+        d1BatchPersisted = true;
       } else if (db) {
         for (const job of jobs) {
           trackStat("d1Writes");
@@ -544,10 +571,13 @@
             "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
           ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
         }
+        d1BatchPersisted = true;
       }
     } catch (e) {}
 
-    await persistAntiSpamStateToStorage(env);
+    if (!d1BatchPersisted) {
+      await persistAntiSpamStateToStorage(env);
+    }
 
     // Ein einziger Hintergrund-Timer statt N paralleler Timer
     const delayMs = Math.max(150, (Number.isFinite(earliestScheduledAt) ? earliestScheduledAt : now + 1200) - Date.now());

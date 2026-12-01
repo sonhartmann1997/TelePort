@@ -18,8 +18,9 @@
         const isTvModeNow = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
         const isCompactDetailNow = isTvModeNow || ((typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) <= 640);
         const posterOrig = resolvePosterUrlClient(d.poster_path, "original", d.external_poster_url || "");
-        const posterW780 = resolvePosterUrlClient(d.poster_path, isCompactDetailNow ? "w500" : "w780", d.external_poster_url || "");
-        const posterThumb = resolvePosterUrlClient(d.poster_path, "w342", d.external_poster_url || "");
+        const posterW780 = resolvePosterUrlClient(d.poster_path, isTvModeNow ? "w342" : (isCompactDetailNow ? "w500" : "w780"), d.external_poster_url || "");
+        const useTvGridPosterSz = Boolean(isTvModeNow && typeof uiScale !== "undefined" && uiScale && Number(uiScale.cover || 100) <= 135);
+        const posterThumb = resolvePosterUrlClient(d.poster_path, useTvGridPosterSz ? "w185" : "w342", d.external_poster_url || "");
         if (posterThumb && !isSeedOnly) {
           syncCardPosterInDom(type, d.id || id, posterThumb);
         }
@@ -475,8 +476,9 @@
           return;
         }
 
+        const isTvDetailTurbo = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
         m.innerHTML = '<div class="modal-backdrop" onwheel="onModalWheelHorizontalClient(event)" onscroll="onDetailModalScrollClient(this)">' +
-          '<div class="modal detail-morph-enter">' +
+          '<div class="modal' + (isTvDetailTurbo ? '' : ' detail-morph-enter') + '">' +
             /* STICKY MINI-HEADER BEIM RUNTERSCROLLEN */
             '<div id="detailStickyMiniHeader" class="detail-sticky-mini-header">' +
               '<div class="detail-sticky-mini-left">' +
@@ -496,9 +498,9 @@
             '<section id="detailHeroStageEl" class="detail-hero-stage' + (autoOpenTrailer ? ' is-trailer-foreground-mode is-cinema-starting' : '') + '" data-detail-key="' + esc(detailKey) + '" data-has-backdrop="' + (d.backdrop_path ? '1' : '') + '" style="' + bgVarsStyle + '" ontouchstart="onModalHeroTouchStart(event)" ontouchend="onModalHeroTouchEnd(event)" onmousedown="onModalHeroMouseDown(event)" onmouseup="onModalHeroMouseUp(event)">' +
               '<div class="detail-backdrop-layer"></div>' +
               '<div id="detailBgVideoLayer" class="detail-bg-video-layer"></div>' +
-              '<div class="detail-ambilight-glow"></div>' +
+              (isTvDetailTurbo ? '' : '<div class="detail-ambilight-glow"></div>') +
               '<div class="detail-scrim-layer"></div>' +
-              '<div class="detail-scroll-dim-overlay"></div>' +
+              (isTvDetailTurbo ? '' : '<div class="detail-scroll-dim-overlay"></div>') +
               '<div class="hero-inner">' +
                 '<div class="hero-widescreen-body">' +
                   '<div class="detail-hero-content">' +
@@ -587,8 +589,17 @@
         if (typeof syncExpandableDescriptionsOverflowClient === "function") {
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(m));
         }
+        if (window._detailMarqueeRefreshTimer) {
+          clearTimeout(window._detailMarqueeRefreshTimer);
+          window._detailMarqueeRefreshTimer = null;
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
-          setTimeout(() => window.refreshModalAndEpisodeMarquees(m), 60);
+          window._detailMarqueeRefreshTimer = setTimeout(() => {
+            window._detailMarqueeRefreshTimer = null;
+            if (m && m.firstElementChild) {
+              window.refreshModalAndEpisodeMarquees(m);
+            }
+          }, 60);
         }
         const initialFocusEl = (autoOpenTrailer && !detailAutoOpenTrailerCancelled)
           ? (document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn") || document.getElementById("detailCinemaTopCloseBtn"))
@@ -694,7 +705,8 @@
         const vipAllowed = isCurrentUserVip();
         const cacheKey = type + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         const cachedEntry = clientDetailsCache.get(cacheKey);
-        const hasValidCache = Boolean(cachedEntry && (Date.now() - cachedEntry.ts < CLIENT_CACHE_TTL_MS));
+        const detailsTtlMs = (typeof CLIENT_DETAILS_TTL_MS === "number") ? CLIENT_DETAILS_TTL_MS : CLIENT_CACHE_TTL_MS;
+        const hasValidCache = Boolean(cachedEntry && (Date.now() - cachedEntry.ts < detailsTtlMs));
 
         if (!hasValidCache && seedItem) {
           // 0ms SOFORT-BÜHNE: Vorhandene Daten aus dem Hero-Slider / Katalog sofort rendern, ohne alles neu zu laden!
@@ -718,6 +730,9 @@
               setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
             } else {
               clientDetailsCache.set(cacheKey, { data: d, ts: Date.now() });
+            }
+            if (typeof schedulePersistDetailsCacheClient === "function") {
+              schedulePersistDetailsCacheClient();
             }
           }
           // Race-Condition-Schutz: Falls inzwischen ein anderer Titel geöffnet oder das Modal geschlossen wurde, veraltete Antwort verwerfen

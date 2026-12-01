@@ -3,6 +3,7 @@ package com.teleport.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -26,6 +27,7 @@ import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -53,6 +55,8 @@ class MainActivity : Activity() {
     private lateinit var setupOverlay: ScrollView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorMessageText: TextView
+    private lateinit var errorRetryHintText: TextView
+    private lateinit var errorRetryBtn: Button
 
     private var customVideoView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -68,6 +72,17 @@ class MainActivity : Activity() {
     private var lastNativeBackTriggerAt: Long = 0L
     private var backInvokedCallback: OnBackInvokedCallback? = null
     private var mainFrameHadError: Boolean = false
+    private var sysMarginLeft: Int = 0
+    private var sysMarginTop: Int = 0
+    private var sysMarginRight: Int = 0
+    private var sysMarginBottom: Int = 0
+    private var jsKeepScreenOnRequested: Boolean = false
+    private var setupQrHostRef: LinearLayout? = null
+    private var setupUrlReceivedHandler: ((String) -> Unit)? = null
+    private var autoRetryAttemptCount: Int = 0
+    private var lastErrorAllowAutoRetry: Boolean = false
+    private var autoRetryRunnable: Runnable? = null
+    private val autoRetryDelaysMs = longArrayOf(2500L, 5000L)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -119,17 +134,37 @@ class MainActivity : Activity() {
         rootContainer.addView(setupOverlay)
         setContentView(rootContainer)
 
-        // Android 15 (targetSdk 35) Edge-to-Edge Schutz: Systemleisten-Abstand über Margins (WebView ignoriert internes Padding), Vollbild-Video bleibt randlos
+        // Android 15 (targetSdk 35) Edge-to-Edge Schutz: Systemleisten + Notch/DisplayCutout + Tastatur (IME), Vollbild-Video bleibt randlos
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val combined = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
+            val safeBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+            )
+            sysMarginLeft = combined.left
+            sysMarginTop = combined.top
+            sysMarginRight = combined.right
+            sysMarginBottom = combined.bottom
             val wvLp = webView.layoutParams as? FrameLayout.LayoutParams
             if (wvLp != null) {
-                wvLp.setMargins(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
+                wvLp.setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
                 webView.layoutParams = wvLp
             }
-            setupOverlay.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
+            setupOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
+            val errBase = dp(24)
+            errorOverlay.setPadding(
+                errBase + safeBars.left,
+                errBase + safeBars.top,
+                errBase + safeBars.right,
+                errBase + safeBars.bottom
+            )
             insets
         }
+        ViewCompat.requestApplyInsets(rootContainer)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val callback = OnBackInvokedCallback { handleNativeBackPress() }
@@ -166,6 +201,11 @@ class MainActivity : Activity() {
         ws.displayZoomControls = false
         ws.cacheMode = WebSettings.LOAD_DEFAULT
         ws.userAgentString = "${ws.userAgentString} TelePortAPK/${BuildConfig.VERSION_NAME} ($platformName)"
+        if (ServerConfigStore.isTvPlatform(platformName)) {
+            wv.overScrollMode = View.OVER_SCROLL_NEVER
+            wv.isVerticalScrollBarEnabled = false
+            wv.isHorizontalScrollBarEnabled = false
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
@@ -186,14 +226,21 @@ class MainActivity : Activity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 mainFrameHadError = false
+                jsKeepScreenOnRequested = false
+                updateKeepScreenOnFlag()
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
-                if (!mainFrameHadError && errorOverlay.visibility == View.VISIBLE) {
-                    errorOverlay.visibility = View.GONE
+                if (!mainFrameHadError) {
+                    autoRetryAttemptCount = 0
+                    lastErrorAllowAutoRetry = false
+                    cancelScheduledAutoRetry()
+                    if (errorOverlay.visibility == View.VISIBLE) {
+                        errorOverlay.visibility = View.GONE
+                    }
                 }
             }
 
@@ -233,17 +280,20 @@ class MainActivity : Activity() {
             }
 
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                // Niemals unsichere Zertifikate durchwinken!
+                // Niemals unsichere Zertifikate durchwinken oder automatisch wiederholen!
                 mainFrameHadError = true
                 handler?.cancel()
-                showErrorOverlay("Sichere HTTPS-Verbindung konnte nicht bestätigt werden (TLS-Zertifikatsfehler). Bitte Server-URL prüfen.")
+                showErrorOverlay(
+                    "Sichere HTTPS-Verbindung konnte nicht bestätigt werden (TLS-Zertifikatsfehler). Bitte Server-URL prüfen.",
+                    allowAutoRetry = false
+                )
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
                     mainFrameHadError = true
                     val desc = error?.description?.toString() ?: "Verbindung fehlgeschlagen"
-                    showErrorOverlay("TelePort konnte nicht geladen werden:\n$desc")
+                    showErrorOverlay("TelePort konnte nicht geladen werden:\n$desc", allowAutoRetry = true)
                 }
             }
 
@@ -252,9 +302,18 @@ class MainActivity : Activity() {
                     val code = errorResponse?.statusCode ?: 0
                     if (code >= 400) {
                         mainFrameHadError = true
-                        showErrorOverlay("Server antwortete mit Fehler HTTP $code.\nBitte Verbindung oder Server-URL prüfen.")
+                        val transientServerErr = (code >= 500 || code == 429)
+                        showErrorOverlay(
+                            "Server antwortete mit Fehler HTTP $code.\nBitte Verbindung oder Server-URL prüfen.",
+                            allowAutoRetry = transientServerErr
+                        )
                     }
                 }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                recoverWebViewAfterRendererCrash()
+                return true
             }
         }
 
@@ -278,7 +337,7 @@ class MainActivity : Activity() {
                 }
                 fullscreenContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                updateKeepScreenOnFlag()
                 hideSystemBarsForVideo(true)
             }
 
@@ -293,6 +352,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateKeepScreenOnFlag() {
+        val shouldKeepOn = (customVideoView != null) || jsKeepScreenOnRequested
+        if (shouldKeepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun exitCustomVideoFullscreen() {
         if (customVideoView == null) return
         fullscreenContainer.visibility = View.GONE
@@ -301,7 +369,7 @@ class MainActivity : Activity() {
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         webView.visibility = View.VISIBLE
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateKeepScreenOnFlag()
         hideSystemBarsForVideo(false)
     }
 
@@ -320,6 +388,9 @@ class MainActivity : Activity() {
 
     private fun loadTelePortUrl(httpsUrl: String) {
         stopLanQrSetupServer()
+        autoRetryAttemptCount = 0
+        lastErrorAllowAutoRetry = false
+        cancelScheduledAutoRetry()
         configuredServerOrigin = ServerConfigStore.extractOrigin(httpsUrl)
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
@@ -328,10 +399,118 @@ class MainActivity : Activity() {
         webView.requestFocus()
     }
 
-    private fun showErrorOverlay(message: String) {
+    private fun recoverWebViewAfterRendererCrash() {
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            jsKeepScreenOnRequested = false
+            exitCustomVideoFullscreen()
+            updateKeepScreenOnFlag()
+            val lastUrl = try {
+                webView.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+            } catch (_e: Exception) {
+                null
+            } ?: ServerConfigStore.getActiveUrl(this) ?: configuredServerOrigin
+
+            try {
+                rootContainer.removeView(webView)
+                webView.stopLoading()
+                webView.removeJavascriptInterface("TelePortNative")
+                webView.destroy()
+            } catch (_e: Exception) {}
+
+            val freshWebView = WebView(this).apply {
+                setBackgroundColor(Color.parseColor("#060A14"))
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                ).apply {
+                    setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
+                }
+                isFocusable = true
+                isFocusableInTouchMode = true
+            }
+            configureWebView(freshWebView)
+            webView = freshWebView
+            rootContainer.addView(freshWebView, 0)
+
+            if (!lastUrl.isNullOrBlank()) {
+                configuredServerOrigin = ServerConfigStore.extractOrigin(lastUrl) ?: configuredServerOrigin
+                freshWebView.loadUrl(lastUrl)
+                freshWebView.requestFocus()
+            } else {
+                showServerSetupScreen(canCancel = false)
+            }
+        }
+    }
+
+    private fun cancelScheduledAutoRetry() {
+        autoRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoRetryRunnable = null
+        if (::errorRetryHintText.isInitialized) {
+            errorRetryHintText.text = ""
+            errorRetryHintText.visibility = View.GONE
+        }
+    }
+
+    private fun reloadOrLoadActiveUrl() {
+        val currentHttps = try {
+            webView.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        } catch (_e: Exception) {
+            null
+        }
+        if (!currentHttps.isNullOrBlank()) {
+            webView.reload()
+        } else {
+            val fallbackUrl = ServerConfigStore.getActiveUrl(this) ?: configuredServerOrigin
+            if (!fallbackUrl.isNullOrBlank()) {
+                webView.loadUrl(fallbackUrl)
+            } else {
+                showServerSetupScreen(canCancel = false)
+                return
+            }
+        }
+        webView.requestFocus()
+    }
+
+    private fun scheduleAutoRetryIfEligible() {
+        cancelScheduledAutoRetry()
+        if (isFinishing || isDestroyed) return
+        if (!lastErrorAllowAutoRetry || setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility != View.VISIBLE) return
+        if (autoRetryAttemptCount >= autoRetryDelaysMs.size) return
+
+        val delayMs = autoRetryDelaysMs[autoRetryAttemptCount]
+        val attemptNum = autoRetryAttemptCount + 1
+        val maxAttempts = autoRetryDelaysMs.size
+        val delayLabel = if (delayMs == 2500L) "2,5 s" else "${delayMs / 1000} s"
+
+        errorRetryHintText.text = "⏳ WLAN-Wiederverbindung – automatischer Versuch $attemptNum/$maxAttempts in $delayLabel …"
+        errorRetryHintText.visibility = View.VISIBLE
+
+        val task = Runnable {
+            autoRetryRunnable = null
+            if (isFinishing || isDestroyed) return@Runnable
+            if (setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility != View.VISIBLE) return@Runnable
+            autoRetryAttemptCount = attemptNum
+            errorRetryHintText.visibility = View.GONE
+            errorOverlay.visibility = View.GONE
+            reloadOrLoadActiveUrl()
+        }
+        autoRetryRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun showErrorOverlay(message: String, allowAutoRetry: Boolean = false) {
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            lastErrorAllowAutoRetry = allowAutoRetry
             errorMessageText.text = message
             errorOverlay.visibility = View.VISIBLE
+            errorRetryBtn.requestFocus()
+            if (allowAutoRetry) {
+                scheduleAutoRetryIfEligible()
+            } else {
+                cancelScheduledAutoRetry()
+            }
         }
     }
 
@@ -359,40 +538,72 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 15f
             gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(20))
+            setPadding(0, dp(12), 0, dp(12))
         }
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        errorRetryHintText = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 13.5f
             gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(16))
+            visibility = View.GONE
         }
-        val retryBtn = createCinemaButton("Erneut versuchen", primary = true) {
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val btnRow = LinearLayout(this).apply {
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        errorRetryBtn = createCinemaButton("Erneut versuchen", primary = true) {
+            autoRetryAttemptCount = 0
+            cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
-            webView.reload()
+            reloadOrLoadActiveUrl()
         }
         val changeUrlBtn = createCinemaButton("Server-URL ändern", primary = false) {
+            cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
             showServerSetupScreen(canCancel = configuredServerOrigin != null)
         }
         val clearCacheBtn = createCinemaButton("Cache leeren", primary = false) {
+            autoRetryAttemptCount = 0
+            cancelScheduledAutoRetry()
             webView.clearCache(true)
             Toast.makeText(this, "WebView-Cache geleert", Toast.LENGTH_SHORT).show()
             errorOverlay.visibility = View.GONE
-            webView.reload()
+            reloadOrLoadActiveUrl()
         }
-        btnRow.addView(retryBtn)
-        btnRow.addView(spaceView(dp(10)))
-        btnRow.addView(changeUrlBtn)
-        btnRow.addView(spaceView(dp(10)))
-        btnRow.addView(clearCacheBtn)
+        if (isTv) {
+            btnRow.addView(errorRetryBtn)
+            btnRow.addView(spaceView(dp(10), 1))
+            btnRow.addView(changeUrlBtn)
+            btnRow.addView(spaceView(dp(10), 1))
+            btnRow.addView(clearCacheBtn)
+        } else {
+            val mobileBtnLp = { topGap: Int ->
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = topGap }
+            }
+            btnRow.addView(errorRetryBtn, mobileBtnLp(0))
+            btnRow.addView(changeUrlBtn, mobileBtnLp(dp(10)))
+            btnRow.addView(clearCacheBtn, mobileBtnLp(dp(10)))
+        }
 
         box.addView(title)
         box.addView(errorMessageText)
+        box.addView(errorRetryHintText)
         box.addView(btnRow)
         return box
     }
 
     private fun showServerSetupScreen(canCancel: Boolean) {
         stopLanQrSetupServer()
+        cancelScheduledAutoRetry()
         errorOverlay.visibility = View.GONE
         setupOverlay.removeAllViews()
 
@@ -476,6 +687,7 @@ class MainActivity : Activity() {
             Thread {
                 val (ok, msg) = ServerConfigStore.testServerReachability(normalized)
                 mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
                     connectBtn.isEnabled = true
                     if (ok) {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
@@ -551,20 +763,24 @@ class MainActivity : Activity() {
         }
 
         // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!)
-        val qrSection = buildLanQrSetupSection { receivedUrl ->
+        val onQrUrlReceived: (String) -> Unit = { receivedUrl ->
             mainHandler.post {
                 urlInput.setText(receivedUrl)
                 Toast.makeText(this@MainActivity, "Server-URL vom Handy empfangen!", Toast.LENGTH_SHORT).show()
                 triggerConnect(receivedUrl)
             }
         }
-        if (qrSection != null) {
-            val qrLp = LinearLayout.LayoutParams(
+        val qrHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(18) }
-            card.addView(qrSection, qrLp)
         }
+        setupQrHostRef = qrHost
+        setupUrlReceivedHandler = onQrUrlReceived
+        refreshLanQrSetupSectionInPlace()
+        card.addView(qrHost)
 
         outer.addView(card)
         setupOverlay.addView(outer)
@@ -573,6 +789,25 @@ class MainActivity : Activity() {
             connectBtn.requestFocus()
         } else {
             urlInput.requestFocus()
+        }
+    }
+
+    private fun refreshLanQrSetupSectionInPlace() {
+        val qrHost = setupQrHostRef ?: return
+        val handler = setupUrlReceivedHandler ?: return
+        qrHost.removeAllViews()
+        val qrSection = buildLanQrSetupSection(handler)
+        if (qrSection != null) {
+            qrHost.addView(
+                qrSection,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            qrHost.visibility = View.VISIBLE
+        } else {
+            qrHost.visibility = View.GONE
         }
     }
 
@@ -651,32 +886,67 @@ class MainActivity : Activity() {
     }
 
     private fun openNativeOptionsDialog() {
-        val items = arrayOf(
-            "Server-URL ändern / QR-Setup",
-            "Seite neu laden",
-            "WebView-Cache leeren",
-            "App-Info (v${BuildConfig.VERSION_NAME} · $platformName)"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("TelePort App-Optionen")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> showServerSetupScreen(canCancel = configuredServerOrigin != null)
-                    1 -> webView.reload()
-                    2 -> {
-                        webView.clearCache(true)
-                        Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
-                        webView.reload()
-                    }
-                    3 -> Toast.makeText(
-                        this,
-                        "TelePort v${BuildConfig.VERSION_NAME} ($platformName)\nServer: ${configuredServerOrigin ?: "-"}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
             }
-            .setNegativeButton("Schließen", null)
-            .show()
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+
+        val titleView = TextView(this).apply {
+            text = "TelePort App-Optionen"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subtitleView = TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME} · $platformName · ${configuredServerOrigin ?: "Kein Server"}"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(14))
+        }
+        container.addView(titleView)
+        container.addView(subtitleView)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val setupBtn = createCinemaButton("Server-URL ändern / QR-Setup", primary = true) {
+            dialog.dismiss()
+            showServerSetupScreen(canCancel = configuredServerOrigin != null)
+        }
+        val reloadBtn = createCinemaButton("Seite neu laden", primary = false) {
+            dialog.dismiss()
+            webView.reload()
+        }
+        val cacheBtn = createCinemaButton("WebView-Cache leeren", primary = false) {
+            dialog.dismiss()
+            webView.clearCache(true)
+            Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
+            webView.reload()
+        }
+        val closeBtn = createCinemaButton("Schließen", primary = false) {
+            dialog.dismiss()
+        }
+
+        container.addView(setupBtn, btnLp(0))
+        container.addView(reloadBtn, btnLp(dp(8)))
+        container.addView(cacheBtn, btnLp(dp(8)))
+        container.addView(closeBtn, btnLp(dp(12)))
+
+        dialog.setView(container)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        setupBtn.requestFocus()
     }
 
     private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
@@ -725,9 +995,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun spaceView(widthPx: Int): View {
+    private fun spaceView(widthPx: Int, heightPx: Int = 1): View {
         return View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(widthPx, 1)
+            layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
         }
     }
 
@@ -761,7 +1031,9 @@ class MainActivity : Activity() {
             }
             if (setupOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE) {
                 when (code) {
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                         dispatchJsMediaKey("MediaPlayPause")
                         return true
                     }
@@ -771,6 +1043,38 @@ class MainActivity : Activity() {
                     }
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
                         dispatchJsMediaKey("MediaRewind")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                        dispatchJsMediaKey("MediaTrackNext")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                        dispatchJsMediaKey("MediaTrackPrevious")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_CHANNEL_UP -> {
+                        dispatchJsMediaKey("ChannelUp")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                        dispatchJsMediaKey("ChannelDown")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_SEARCH -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("BrowserSearch")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_INFO -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("Info")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BOOKMARK -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("Bookmark")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_GUIDE -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("Guide")
                         return true
                     }
                 }
@@ -818,6 +1122,7 @@ class MainActivity : Activity() {
         }
         // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar, Scroll-Position) schließen
         webView.evaluateJavascript("(typeof window.handleTelePortNativeBack==='function'?window.handleTelePortNativeBack():false)") { result ->
+            if (isFinishing || isDestroyed) return@evaluateJavascript
             val handled = result?.trim()?.trim('"') == "true"
             if (handled) return@evaluateJavascript
             if (webView.canGoBack()) {
@@ -841,7 +1146,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        stopLanQrSetupServer()
+        cancelScheduledAutoRetry()
         webView.onPause()
         webView.pauseTimers()
     }
@@ -851,16 +1156,44 @@ class MainActivity : Activity() {
         webView.resumeTimers()
         webView.onResume()
         if (setupOverlay.visibility == View.VISIBLE && lanQrSetupServer == null) {
-            showServerSetupScreen(canCancel = configuredServerOrigin != null)
+            // Eingetippte URL im Eingabefeld behalten und nur den LAN-QR-Server lokal neu binden
+            if (setupQrHostRef != null && setupUrlReceivedHandler != null) {
+                refreshLanQrSetupSectionInPlace()
+            } else {
+                showServerSetupScreen(canCancel = configuredServerOrigin != null)
+            }
+        } else if (errorOverlay.visibility == View.VISIBLE && lastErrorAllowAutoRetry) {
+            // Nach Rückkehr aus dem TV-Standby erneut sauber verbinden (max. 2 automatische Versuche)
+            if (autoRetryAttemptCount >= autoRetryDelaysMs.size) {
+                autoRetryAttemptCount = 0
+            }
+            scheduleAutoRetryIfEligible()
         }
     }
 
     override fun onStop() {
         super.onStop()
+        cancelScheduledAutoRetry()
+        stopLanQrSetupServer()
         CookieManager.getInstance().flush()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::webView.isInitialized) {
+            try {
+                // Nur RAM-Cache freigeben (für 1-GB Fire TV / Android TV Sticks), Disk-Cache bleibt erhalten
+                webView.clearCache(false)
+            } catch (_e: Exception) {}
+        }
+    }
+
     override fun onDestroy() {
+        cancelScheduledAutoRetry()
+        mainHandler.removeCallbacksAndMessages(null)
+        setupQrHostRef = null
+        setupUrlReceivedHandler = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback?.let { cb ->
                 try {
@@ -870,8 +1203,14 @@ class MainActivity : Activity() {
             backInvokedCallback = null
         }
         stopLanQrSetupServer()
+        jsKeepScreenOnRequested = false
         exitCustomVideoFullscreen()
-        webView.destroy()
+        try {
+            rootContainer.removeView(webView)
+            webView.stopLoading()
+            webView.removeJavascriptInterface("TelePortNative")
+            webView.destroy()
+        } catch (_e: Exception) {}
         super.onDestroy()
     }
 
@@ -886,6 +1225,16 @@ class MainActivity : Activity() {
         fun openServerSettings() {
             if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
             mainHandler.post { openNativeOptionsDialog() }
+        }
+
+        @JavascriptInterface
+        fun setKeepScreenOn(enabled: Boolean) {
+            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                jsKeepScreenOnRequested = enabled
+                updateKeepScreenOnFlag()
+            }
         }
 
         @JavascriptInterface

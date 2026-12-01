@@ -7,7 +7,7 @@ const MAX_IMG = 150;
 const MAX_LOGOS = 120;
 const MAX_STORIES = 80;
 const MAX_ASSETS = 32;
-const APP_SHELL_TIMEOUT_MS = 1800;
+const APP_SHELL_TIMEOUT_MS = 900;
 const COLLECTION_SWR_FRESH_MS = 5 * 60 * 1000;
 const APP_SHELL = [
   "/app",
@@ -141,6 +141,13 @@ self.addEventListener("fetch", (event) => {
           if (networkRes && networkRes.status === 200 && !hasSensitiveQuery && cache) {
             const resClone = networkRes.clone();
             event.waitUntil(cache.put(cacheKey, resClone).catch(() => {}));
+          } else if (networkRes && networkRes.status >= 500 && isHtmlShell && cachedShell && !hasSensitiveQuery) {
+            try {
+              if (networkRes.body && typeof networkRes.body.cancel === "function") {
+                networkRes.body.cancel().catch(() => {});
+              }
+            } catch (_cErr) {}
+            return cachedShell;
           }
           return networkRes;
         });

@@ -29,6 +29,7 @@ class LanQrSetupServer(
 ) {
     private val running = AtomicBoolean(false)
     private val failedAttempts = AtomicInteger(0)
+    private val activeClientCount = AtomicInteger(0)
     private val random = SecureRandom()
 
     private var serverSocket: ServerSocket? = null
@@ -60,7 +61,21 @@ class LanQrSetupServer(
                     } catch (_e: Exception) {
                         break
                     }
-                    Thread({ handleClient(client) }, "LanQrSetupClient").start()
+                    if (activeClientCount.incrementAndGet() > 6) {
+                        activeClientCount.decrementAndGet()
+                        try { client.close() } catch (_e: Exception) {}
+                        continue
+                    }
+                    Thread({
+                        try {
+                            handleClient(client)
+                        } finally {
+                            activeClientCount.decrementAndGet()
+                        }
+                    }, "LanQrSetupClient").apply {
+                        isDaemon = true
+                        start()
+                    }
                 }
             }, "LanQrSetupAccept").apply {
                 isDaemon = true
@@ -122,14 +137,14 @@ class LanQrSetupServer(
                 val query = fullTarget.substringAfter("?", "")
 
                 if (failedAttempts.get() >= 5) {
-                    sendHtml(sock.getOutputStream(), 429, buildFeedbackPage(false, "Zu viele falsche PIN-Versuche. Bitte Setup am Fernseher neu öffnen."))
+                    sendHtml(sock.getOutputStream(), 429, buildFeedbackPage(false, "Zu viele falsche PIN-Versuche. Bitte Setup am Fernseher neu öffnen.", showBackLink = false))
                     return
                 }
 
                 if (method == "GET" && path == "/") {
                     val tokenParam = parseFormOrQuery(query)["t"] ?: ""
                     if (!constantTimeEquals(tokenParam, sessionToken)) {
-                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültiger oder abgelaufener QR-Link. Bitte QR-Code am Fernseher erneut scannen."))
+                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültiger oder abgelaufener QR-Link. Bitte QR-Code am Fernseher erneut scannen.", showBackLink = false))
                         return
                     }
                     sendHtml(sock.getOutputStream(), 200, buildFormPage(sessionToken))
@@ -138,7 +153,7 @@ class LanQrSetupServer(
 
                 if (method == "POST" && path == "/submit") {
                     if (bodyPart.length > 4096) {
-                        sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß."))
+                        sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß.", showBackLink = true))
                         return
                     }
                     val fields = parseFormOrQuery(bodyPart)
@@ -147,27 +162,27 @@ class LanQrSetupServer(
                     val rawWorkerUrl = (fields["url"] ?: "").trim()
 
                     if (!constantTimeEquals(tokenVal, sessionToken)) {
-                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Sitzung abgelaufen. Bitte QR-Code am TV erneut scannen."))
+                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Sitzung abgelaufen. Bitte QR-Code am TV erneut scannen.", showBackLink = false))
                         return
                     }
                     if (!constantTimeEquals(pinVal, pinCode)) {
                         val tries = failedAttempts.incrementAndGet()
                         val remaining = (5 - tries).coerceAtLeast(0)
-                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Falscher 4-stelliger PIN. Noch $remaining Versuch(e) übrig."))
+                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Falscher 4-stelliger PIN. Noch $remaining Versuch(e) übrig.", showBackLink = remaining > 0))
                         return
                     }
                     val validHttpsUrl = ServerConfigStore.normalizeAndValidateHttpsUrl(rawWorkerUrl)
                     if (validHttpsUrl == null) {
-                        sendHtml(sock.getOutputStream(), 400, buildFeedbackPage(false, "Bitte eine gültige HTTPS-Worker-URL eingeben (z. B. https://dein-worker.workers.dev)."))
+                        sendHtml(sock.getOutputStream(), 400, buildFeedbackPage(false, "Bitte eine gültige HTTPS-Worker-URL eingeben (z. B. https://dein-worker.workers.dev).", showBackLink = true))
                         return
                     }
 
-                    sendHtml(sock.getOutputStream(), 200, buildFeedbackPage(true, "Adresse wurde an den Fernseher übertragen! Der TV prüft die Verbindung – bei einem Tippfehler kannst du einfach zurückgehen und erneut senden."))
+                    sendHtml(sock.getOutputStream(), 200, buildFeedbackPage(true, "Adresse wurde an den Fernseher übertragen! Der TV prüft die Verbindung – bei einem Tippfehler kannst du einfach zurückgehen und erneut senden.", showBackLink = true))
                     onValidUrlReceived(validHttpsUrl)
                     return
                 }
 
-                sendHtml(sock.getOutputStream(), 404, buildFeedbackPage(false, "Seite nicht gefunden."))
+                sendHtml(sock.getOutputStream(), 404, buildFeedbackPage(false, "Seite nicht gefunden.", showBackLink = false))
             } catch (_e: Exception) {
             }
         }
@@ -236,11 +251,16 @@ button{width:100%;margin-top:18px;padding:14px;border-radius:12px;border:0;backg
 </form></main></body></html>"""
     }
 
-    private fun buildFeedbackPage(ok: Boolean, msg: String): String {
+    private fun buildFeedbackPage(ok: Boolean, msg: String, showBackLink: Boolean = true): String {
         val color = if (ok) "#34d399" else "#f87171"
         val title = if (ok) "Erfolgreich gesendet" else "Hinweis"
-        val backLabel = if (ok) "← Andere URL senden" else "Zurück zum Formular"
-        val backHtml = """<p style="margin-top:16px"><a href="javascript:history.back()" style="color:#38bdf8;font-weight:700">$backLabel</a></p>"""
+        val backLabel = if (ok) "← Andere URL senden" else "← Zurück zum Formular"
+        val safeToken = escapeHtml(sessionToken)
+        val backHtml = if (showBackLink && safeToken.isNotEmpty()) {
+            """<p style="margin-top:16px"><a href="/?t=$safeToken" style="color:#38bdf8;font-weight:700;text-decoration:none">$backLabel</a></p>"""
+        } else {
+            ""
+        }
         return """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>$title</title>
@@ -269,26 +289,62 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    private fun isPrivateLanIpv4(ip: String): Boolean {
+        return ip.startsWith("192.168.") ||
+            ip.startsWith("10.") ||
+            ip.matches(Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*"))
+    }
+
+    private fun isExcludedInterfaceName(name: String): Boolean {
+        val n = name.lowercase()
+        val blockedPrefixes = listOf(
+            "p2p", "tun", "tap", "wg", "ppp", "rmnet", "ccmni", "wwan",
+            "docker", "veth", "br-", "virbr", "dummy", "lo", "ap_br", "swlan"
+        )
+        return blockedPrefixes.any { n.startsWith(it) }
+    }
+
+    private fun isPreferredLanInterfaceName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("eth") || n.startsWith("wlan") || n.startsWith("en")
+    }
+
     private fun findLocalLanIpv4(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-            var fallback: String? = null
+            var preferredPrivateIp: String? = null
+            var otherPrivateIp: String? = null
+            var preferredPublicIp: String? = null
+            var fallbackIp: String? = null
             while (interfaces.hasMoreElements()) {
                 val iface = interfaces.nextElement()
-                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual || iface.isPointToPoint) continue
+                val ifName = iface.name ?: ""
+                if (isExcludedInterfaceName(ifName)) continue
+                val isPreferred = isPreferredLanInterfaceName(ifName)
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.matches(Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*"))) {
-                            return ip
+                        if (ip.startsWith("169.254.")) continue
+                        val isPrivate = isPrivateLanIpv4(ip)
+                        if (isPreferred && isPrivate) {
+                            // Ethernet vor WLAN bevorzugen, ansonsten ersten Treffer behalten
+                            if (preferredPrivateIp == null || ifName.lowercase().startsWith("eth")) {
+                                preferredPrivateIp = ip
+                            }
+                        } else if (isPrivate && otherPrivateIp == null) {
+                            otherPrivateIp = ip
+                        } else if (isPreferred && preferredPublicIp == null) {
+                            preferredPublicIp = ip
+                        } else if (fallbackIp == null) {
+                            fallbackIp = ip
                         }
-                        if (fallback == null) fallback = ip
                     }
                 }
             }
-            fallback
+            preferredPrivateIp ?: otherPrivateIp ?: preferredPublicIp ?: fallbackIp
         } catch (_e: Exception) {
             null
         }
@@ -302,12 +358,15 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
                     EncodeHintType.CHARACTER_SET to "UTF-8"
                 )
                 val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-                val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+                val pixels = IntArray(sizePx * sizePx)
                 for (y in 0 until sizePx) {
+                    val rowOffset = y * sizePx
                     for (x in 0 until sizePx) {
-                        bmp.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+                        pixels[rowOffset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                     }
                 }
+                val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+                bmp.setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
                 bmp
             } catch (_e: Exception) {
                 null

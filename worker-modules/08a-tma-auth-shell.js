@@ -594,9 +594,9 @@
   }
 
   // Optionale TMDB-Account-Synchronisierung (Watchlist & Favoriten <-> Bot Merkliste)
-  async function pushSingleItemToTmdbWatchlist(env, chatId, typeCode, tmdbId, watchlistState) {
+  async function pushSingleItemToTmdbWatchlist(env, chatId, typeCode, tmdbId, watchlistState, existingSettings = null) {
     try {
-      const settings = await getUserSettings(env, chatId);
+      const settings = existingSettings || await getUserSettings(env, chatId);
       const sync = settings?.tmdbSync;
       if (!sync || !sync.enabled || !sync.sessionId || !sync.accountId || !isRealTmdbId(tmdbId)) return false;
       const mediaType = typeCode === "s" || typeCode === "series" ? "tv" : "movie";
@@ -617,7 +617,9 @@
         },
         4500
       );
-      return res.ok;
+      const ok = Boolean(res && res.ok);
+      cancelResponseBody(res);
+      return ok;
     } catch (e) {
       return false;
     }
@@ -641,20 +643,41 @@
       getSavedList(env, chatId)
     ]);
 
-    const wlMov = wlMovRes && wlMovRes.ok ? (await wlMovRes.json()).results || [] : [];
-    const wlTv = wlTvRes && wlTvRes.ok ? (await wlTvRes.json()).results || [] : [];
-    const favMov = favMovRes && favMovRes.ok ? (await favMovRes.json()).results || [] : [];
-    const favTv = favTvRes && favTvRes.ok ? (await favTvRes.json()).results || [] : [];
+    const readTmdbResultsSafe = async (res) => {
+      if (!res) return [];
+      if (!res.ok) {
+        cancelResponseBody(res);
+        return [];
+      }
+      const parsed = await res.json().catch(() => null);
+      return Array.isArray(parsed?.results) ? parsed.results : [];
+    };
+
+    const [wlMov, wlTv, favMov, favTv] = await Promise.all([
+      readTmdbResultsSafe(wlMovRes),
+      readTmdbResultsSafe(wlTvRes),
+      readTmdbResultsSafe(favMovRes),
+      readTmdbResultsSafe(favTvRes)
+    ]);
 
     const remoteMovies = [...wlMov, ...favMov];
     const remoteSeries = [...wlTv, ...favTv];
+
+    const existingMovieIds = new Set();
+    const existingSeriesIds = new Set();
+    for (const i of list) {
+      if (!i) continue;
+      if (i.contentType === "movie") existingMovieIds.add(String(i.tmdbId));
+      else if (i.contentType === "series") existingSeriesIds.add(String(i.tmdbId));
+    }
 
     let importedCount = 0;
 
     for (const m of remoteMovies) {
       if (!m || !m.id) continue;
-      const exists = list.some(i => i.contentType === "movie" && String(i.tmdbId) === String(m.id));
-      if (!exists) {
+      const midKey = String(m.id);
+      if (!existingMovieIds.has(midKey)) {
+        existingMovieIds.add(midKey);
         const yr = (m.release_date || "").split("-")[0] || "K. A.";
         list.push({
           uid: `m_${m.id}_cat_movies`,
@@ -673,13 +696,20 @@
     }
 
     const folders = await getFolders(env, chatId);
+    const seriesFolderByRef = new Map();
+    for (const f of folders) {
+      if (f && f.type === "series_show" && f.tmdbRefId !== undefined && f.tmdbRefId !== null) {
+        seriesFolderByRef.set(String(f.tmdbRefId), f);
+      }
+    }
     let foldersChanged = false;
     for (const s of remoteSeries) {
       if (!s || !s.id) continue;
-      const exists = list.some(i => i.contentType === "series" && String(i.tmdbId) === String(s.id));
-      if (!exists) {
+      const sidKey = String(s.id);
+      if (!existingSeriesIds.has(sidKey)) {
+        existingSeriesIds.add(sidKey);
         const sTitle = (s.name || s.original_name || `Serie #${s.id}`).trim();
-        let sFolder = folders.find(f => f.type === "series_show" && String(f.tmdbRefId) === String(s.id));
+        let sFolder = seriesFolderByRef.get(sidKey);
         if (!sFolder) {
           sFolder = {
             id: `f_ser_${s.id}`,
@@ -691,6 +721,7 @@
             createdAt: Date.now()
           };
           folders.push(sFolder);
+          seriesFolderByRef.set(sidKey, sFolder);
           foldersChanged = true;
         }
         const yr = (s.first_air_date || "").split("-")[0] || "K. A.";
@@ -713,7 +744,7 @@
     if (foldersChanged) await saveFolders(env, chatId, folders);
     if (importedCount > 0) await saveRawList(env, chatId, list);
 
-    // Push lokale Bot-Merkliste (max. 15 neueste Filme/Serien) zu TMDB Watchlist
+    // Push lokale Bot-Merkliste (max. 15 neueste Filme/Serien) zu TMDB Watchlist (respektiert Free-Plan Subrequest-Budget)
     const remoteIds = new Set([
       ...remoteMovies.map(m => `movie_${m.id}`),
       ...remoteSeries.map(s => `tv_${s.id}`)
@@ -721,9 +752,10 @@
     const localMedia = list.filter(i => (i.contentType === "movie" || i.contentType === "series") && isRealTmdbId(i.tmdbId)).slice(-15);
     let pushedCount = 0;
     for (const item of localMedia) {
+      if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(36)) break;
       const mType = item.contentType === "series" ? "tv" : "movie";
       if (!remoteIds.has(`${mType}_${item.tmdbId}`)) {
-        const ok = await pushSingleItemToTmdbWatchlist(env, chatId, item.contentType === "series" ? "s" : "m", item.tmdbId, true);
+        const ok = await pushSingleItemToTmdbWatchlist(env, chatId, item.contentType === "series" ? "s" : "m", item.tmdbId, true, settings);
         if (ok) pushedCount++;
       }
     }

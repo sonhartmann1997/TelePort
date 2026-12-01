@@ -683,6 +683,26 @@
         const DEFAULT_BATCH_SIZE = getEffectiveImportBatchSizeClient();
         if (!backupImportJob.cursorRetries) backupImportJob.cursorRetries = {};
 
+        const pushRecentImportLog = (msg) => {
+          if (!msg) return;
+          if (!Array.isArray(backupImportJob.recentLog)) backupImportJob.recentLog = [];
+          backupImportJob.recentLog.push(String(msg));
+          if (backupImportJob.recentLog.length > 160) {
+            backupImportJob.recentLog = backupImportJob.recentLog.slice(-140);
+          }
+        };
+
+        const trimClientResolvedTitlesCacheIfNeeded = () => {
+          const cacheObj = backupImportJob.resolvedTitlesCache;
+          if (!cacheObj || typeof cacheObj !== "object") return;
+          const keys = Object.keys(cacheObj);
+          if (keys.length <= 4500) return;
+          const removeCount = keys.length - 3500;
+          for (let i = 0; i < removeCount; i++) {
+            delete cacheObj[keys[i]];
+          }
+        };
+
         const abortBackupImportOnAuthError = (httpStatus, serverRes, contextLabel) => {
           const st = Number(httpStatus || serverRes?._httpStatus || 403);
           const diag = serverRes?.diagnostics || {};
@@ -705,7 +725,7 @@
           };
           backupImportJob.currentBatchModeLabel = "⛔ Gestoppt (HTTP " + st + " Auth-Fehler)";
           backupImportJob.currentBatchModeColor = "#ef4444";
-          backupImportJob.recentLog.push(
+          pushRecentImportLog(
             "⛔ IMPORT SOFORT GESTOPPT (HTTP " + st + " bei " + (contextLabel || "import-batch") + "): " + msg +
             (backupImportJob.authAbortError.telegramId ? (" [Telegram-ID: " + backupImportJob.authAbortError.telegramId + "]") : "") +
             " – keine weiteren Anfragen gesendet."
@@ -728,8 +748,9 @@
           }
         };
 
-        const isolateFailedEntryAtCursor = (reasonMsg) => {
-          const badIdx = backupImportJob.cursor;
+        const isolateFailedEntryAtCursor = (reasonMsg, targetRelOffset = 0) => {
+          const safeOffset = Math.max(0, Number(targetRelOffset || 0));
+          const badIdx = backupImportJob.cursor + safeOffset;
           const badEntry = backupImportJob.entries[badIdx] || {};
           const rawLabel = typeof badEntry === "string"
             ? badEntry
@@ -767,7 +788,8 @@
           };
           backupImportJob.reviewItems.push(fallbackItem);
           backupImportJob.failedCount += 1;
-          backupImportJob.cursor += 1;
+          delete backupImportJob.cursorRetries[backupImportJob.cursor];
+          backupImportJob.cursor += (safeOffset + 1);
           appendClientDiagnosticLogs([{
             msgId: fallbackItem.msgId,
             fileName: fallbackItem.rawFileName,
@@ -785,7 +807,7 @@
           }], false);
           saveBackupCheckpointClient(false);
           const isOutdatedWorkerErr = String(reasonMsg || "").includes("normalizeCompareString") || String(reasonMsg || "").includes("externalFallbackCache");
-          backupImportJob.recentLog.push(
+          pushRecentImportLog(
             "⚠️ Eintrag #" + (badIdx + 1) + " (" + String(rawLabel).slice(0, 36) + ") zur Prüfung isoliert" +
             (isOutdatedWorkerErr ? " [Hinweis: Bitte aktualisierte worker.js in Cloudflare deployen!]" : "") +
             " – fahre bei #" + backupImportJob.cursor + " fort."
@@ -1047,7 +1069,7 @@
             const chunkItems = allEntries.slice(off, off + CHUNK).map(pair => pair[1]);
             const isLastChunk = isFinalFlush && (off + CHUNK >= allEntries.length);
             let chunkLinked = false;
-            for (let attempt = 0; attempt < 3; attempt++) {
+            for (let attempt = 0; attempt < 4; attempt++) {
               try {
                 const lkRes = await apiFetchJson(API_BASE + "/admin/playlist-bulk-link", {
                   method: "POST",
@@ -1080,13 +1102,15 @@
                 }
                 const stCode = Number(lkRes?._httpStatus || 0);
                 const isTransient = stCode === 503 || stCode === 429 || stCode === 502 || stCode === 504 || stCode === 0 || Boolean(lkRes?.skippedDueToCooldown);
-                if (!isTransient || attempt >= 2) break;
+                if (!isTransient || attempt >= 3) break;
                 const retrySec = Number(lkRes?.retryAfterSec || lkRes?.retry_after || 0);
-                const waitMs = Math.max(attempt === 0 ? 1500 : 3500, retrySec > 0 ? Math.min(12000, retrySec * 1000) : 0);
+                const expMs = Math.min(20000, Math.round(1500 * Math.pow(2, attempt)));
+                const waitMs = Math.max(expMs, retrySec > 0 ? Math.min(20000, retrySec * 1000) : 0) + Math.floor(Math.random() * 500);
                 await new Promise(resolve => setTimeout(resolve, waitMs));
               } catch (_e) {
-                if (attempt >= 2) break;
-                await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 1500 : 3500));
+                if (attempt >= 3) break;
+                const expMs = Math.min(16000, Math.round(1500 * Math.pow(2, attempt))) + Math.floor(Math.random() * 400);
+                await new Promise(resolve => setTimeout(resolve, expMs));
               }
             }
             if (!chunkLinked) {
@@ -1095,7 +1119,7 @@
             }
           }
           if (totalLinked > 0) {
-            backupImportJob.recentLog.push("⚡ Both-Modus Bulk-Link: " + totalLinked + " bereits vorhandene D1-Titel in 1 Request mit Playlist verknüpft (0 TMDb-Calls)");
+            pushRecentImportLog("⚡ Both-Modus Bulk-Link: " + totalLinked + " bereits vorhandene D1-Titel in 1 Request mit Playlist verknüpft (0 TMDb-Calls)");
           }
           return totalLinked;
         };
@@ -1129,7 +1153,7 @@
             }
             if (preRes && preRes.ok) {
               if (preRes.notModified) {
-                backupImportJob.recentLog.push(
+                pushRecentImportLog(
                   "⚡ D1-Pre-Seed aus IndexedDB (aktuell, 0 MB geladen): " +
                   idbTitlesCount.toLocaleString("de-DE") + " Titel & " +
                   backupImportJob._knownD1FileIds.size.toLocaleString("de-DE") + " Datei-IDs sofort bereit!"
@@ -1149,7 +1173,7 @@
                   entityMappings: Array.isArray(preRes.entityMappings) ? preRes.entityMappings : []
                 }).catch(() => {});
                 if (preSeedAdded > 0 || backupImportJob._knownD1FileIds.size > 0) {
-                  backupImportJob.recentLog.push(
+                  pushRecentImportLog(
                     "🧠 D1-Katalog Pre-Seed geladen & in IndexedDB gecacht: " +
                     preSeedAdded.toLocaleString("de-DE") + " Titel & " +
                     backupImportJob._knownD1FileIds.size.toLocaleString("de-DE") + " Datei-IDs bereit!"
@@ -1159,7 +1183,7 @@
             }
           } catch (preErr) {
             if (idbTitlesCount > 0 || backupImportJob._knownD1FileIds.size > 0) {
-              backupImportJob.recentLog.push("⚡ Offline-Fallback: Nutze lokalen IndexedDB Pre-Seed (" + backupImportJob._knownD1FileIds.size.toLocaleString("de-DE") + " Datei-IDs)");
+              pushRecentImportLog("⚡ Offline-Fallback: Nutze lokalen IndexedDB Pre-Seed (" + backupImportJob._knownD1FileIds.size.toLocaleString("de-DE") + " Datei-IDs)");
             }
           }
           renderBackupImportBoxDom();
@@ -1356,7 +1380,7 @@
             backupImportJob.cursor += rawSlice.length;
             backupImportJob.duplicatesInDb += batchDedupDropped;
             if (browserD1Skipped > 0 && (backupImportJob.cursor % 40 < rawSlice.length)) {
-              backupImportJob.recentLog.push("⚡ Browser-Pre-Filter (" + activePlaylistMode + "): " + Number(backupImportJob.browserPreFilteredCount || browserD1Skipped) + " bereits in D1 vorhandene Dateien lokal übersprungen (0 Worker-Import-Batches)");
+              pushRecentImportLog("⚡ Browser-Pre-Filter (" + activePlaylistMode + "): " + Number(backupImportJob.browserPreFilteredCount || browserD1Skipped) + " bereits in D1 vorhandene Dateien lokal übersprungen (0 Worker-Import-Batches)");
             }
             saveBackupCheckpointClient(false);
             renderBackupImportBoxDom();
@@ -1496,7 +1520,7 @@
                   const bItem = r.batchItems[bi];
                   const isFailedItem = bItem.status === "failed" || !bItem.tmdbId;
                   if (bItem.msgId) backupImportJob._processedMsgIds.add(Number(bItem.msgId));
-                  const origEntry = rawSlice[bi] || bItem.rawEntry || {};
+                  const origEntry = dedupedRawSlice[bi] || slice[bi] || bItem.rawEntry || {};
                   const rawInTitle = origEntry.cleanTitle || origEntry.title || bItem.cleanTitle || "";
                   const normInKey = normClientTitleKey(rawInTitle);
                   const normResKey = normClientTitleKey(bItem.cleanTitle || "");
@@ -1612,13 +1636,14 @@
                   clientDiagnosticLogState.summaryCounts.SUBREQUEST_PAUSE = (clientDiagnosticLogState.summaryCounts.SUBREQUEST_PAUSE || 0) + 1;
                   if (isTmdbRateLimit) {
                     const tmdbWaitMs = Math.min(15000, Math.max(3500, Number(r.retryAfterMs || 4500)));
-                    backupImportJob.recentLog.push("⏳ TMDb Rate-Limit (429) erkannt (" + processedCount + "/" + slice.length + " im Batch) – pausiere " + Math.ceil(tmdbWaitMs / 1000) + "s und setze verlustfrei bei #" + backupImportJob.cursor + " fort...");
+                    pushRecentImportLog("⏳ TMDb Rate-Limit (429) erkannt (" + processedCount + "/" + slice.length + " im Batch) – pausiere " + Math.ceil(tmdbWaitMs / 1000) + "s und setze verlustfrei bei #" + backupImportJob.cursor + " fort...");
                     await sleepWithImportCountdown(tmdbWaitMs, "⏳ TMDb-429-Cooldown");
                   } else {
-                    backupImportJob.recentLog.push("🛡️ " + (isTimeGuard ? "Zeit-Guard" : "Subrequest-Guard") + " aktiv (" + processedCount + "/" + slice.length + " im Batch verarbeitet) – setze nahtlos bei #" + backupImportJob.cursor + " fort...");
+                    pushRecentImportLog("🛡️ " + (isTimeGuard ? "Zeit-Guard" : "Subrequest-Guard") + " aktiv (" + processedCount + "/" + slice.length + " im Batch verarbeitet) – setze nahtlos bei #" + backupImportJob.cursor + " fort...");
                   }
                 }
                 appendClientDiagnosticLogs(batchDiagEntries, false);
+                trimClientResolvedTitlesCacheIfNeeded();
                 schedulePersistBrowserTitlesCache();
                 if (backupImportJob.reviewItems.length > 900) {
                   const priorityReviews = [];
@@ -1723,7 +1748,7 @@
                             const seLabel = targetRev.season
                               ? (" S" + String(targetRev.season).padStart(2, "0") + "E" + String(targetRev.episode || 1).padStart(2, "0"))
                               : "";
-                            backupImportJob.recentLog.push("🩹 Auto-Nachheilung: " + targetRev.cleanTitle + seLabel + " nachträglich mit TMDb #" + healedItem.tmdbId + " verknüpft!");
+                            pushRecentImportLog("🩹 Auto-Nachheilung: " + targetRev.cleanTitle + seLabel + " nachträglich mit TMDb #" + healedItem.tmdbId + " verknüpft!");
                           }
                         }
                       }
@@ -1733,7 +1758,7 @@
               }
 
               if (Array.isArray(r.sampleTitles) && r.sampleTitles.length > 0) {
-                backupImportJob.recentLog.push("✅ Batch #" + Math.ceil(backupImportJob.cursor / DEFAULT_BATCH_SIZE) + " [" + (backupImportJob.customPlaylistName || "Playlist") + "]: " + r.sampleTitles.slice(0, 3).join(", "));
+                pushRecentImportLog("✅ Batch #" + Math.ceil(backupImportJob.cursor / DEFAULT_BATCH_SIZE) + " [" + (backupImportJob.customPlaylistName || "Playlist") + "]: " + r.sampleTitles.slice(0, 3).join(", "));
               }
               saveBackupCheckpointClient(false);
             } else {
@@ -1748,7 +1773,7 @@
               if (state.adminWorkerSpeedProfile && state.adminWorkerSpeedProfile !== "free_turbo") {
                 state.adminWorkerSpeedProfile = "free_turbo";
                 try { localStorage.setItem("tma_worker_speed_profile", "free_turbo"); } catch (e) {}
-                backupImportJob.recentLog.push("🛡️ Automatischer Wechsel auf „Free-Tier Turbo“ nach Server-Warnung.");
+                pushRecentImportLog("🛡️ Automatischer Wechsel auf „Free-Tier Turbo“ nach Server-Warnung.");
               }
               if (isOverloadResponse) {
                 const nextStreak = Number(backupImportJob.overloadStreak || 0) + 1;
@@ -1761,7 +1786,7 @@
                   backupImportJob.circuitBreakerNotice = "⚡ Circuit Breaker aktiv: Worker/D1 meldet wiederholt Überlastung (HTTP " + (httpSt || 503) + ", " + nextStreak + "x in Folge). Import bei Eintrag #" + backupImportJob.cursor + " sauber pausiert – bitte kurz warten und dann auf Fortsetzen klicken.";
                   backupImportJob.currentBatchModeLabel = "⚡ Circuit Breaker Pause (503-Schutz)";
                   backupImportJob.currentBatchModeColor = "#f59e0b";
-                  backupImportJob.recentLog.push(backupImportJob.circuitBreakerNotice);
+                  pushRecentImportLog(backupImportJob.circuitBreakerNotice);
                   showHudToast("⚡ Circuit Breaker: Import nach wiederholtem 503 sauber pausiert.");
                   renderBackupImportBoxDom();
                   break;
@@ -1769,17 +1794,18 @@
                 const expSchedule = [3500, 7000, 14000, 25000, 40000];
                 const baseWaitMs = expSchedule[Math.min(expSchedule.length - 1, nextStreak - 1)];
                 const waitMs = baseWaitMs + Math.floor(Math.random() * 1200);
-                backupImportJob.recentLog.push("⏳ Exponential Backoff (" + nextStreak + "/5 • " + Math.round(waitMs / 1000) + "s Pause) bei #" + backupImportJob.cursor + ": " + errMsg);
+                pushRecentImportLog("⏳ Exponential Backoff (" + nextStreak + "/5 • " + Math.round(waitMs / 1000) + "s Pause) bei #" + backupImportJob.cursor + ": " + errMsg);
                 await sleepWithImportCountdown(waitMs, "⏳ 503-Backoff (" + nextStreak + "/5)");
               } else {
                 const nextRetry = curRetryCount + 1;
                 backupImportJob.cursorRetries[backupImportJob.cursor] = nextRetry;
                 if (nextRetry >= 2) {
-                  isolateFailedEntryAtCursor(errMsg);
+                  const failRelOffset = dedupedOrigIndices.length > 0 ? Number(dedupedOrigIndices[0] || 0) : 0;
+                  isolateFailedEntryAtCursor(errMsg, failRelOffset);
                 } else {
                   saveBackupCheckpointClient(false);
                   const waitMs = 2000 + Math.floor(Math.random() * 600);
-                  backupImportJob.recentLog.push("⏳ Einzel-Prüfung (" + nextRetry + "/2) bei Checkpoint #" + backupImportJob.cursor + ": " + errMsg);
+                  pushRecentImportLog("⏳ Einzel-Prüfung (" + nextRetry + "/2) bei Checkpoint #" + backupImportJob.cursor + ": " + errMsg);
                   await sleepWithImportCountdown(waitMs, "🔍 Einzel-Prüfung");
                 }
               }
@@ -1804,7 +1830,7 @@
             if (state.adminWorkerSpeedProfile && state.adminWorkerSpeedProfile !== "free_turbo") {
               state.adminWorkerSpeedProfile = "free_turbo";
               try { localStorage.setItem("tma_worker_speed_profile", "free_turbo"); } catch (err) {}
-              backupImportJob.recentLog.push("🛡️ Überlastung/Timeout erkannt – schalte automatisch auf „Free-Tier Turbo“ um!");
+              pushRecentImportLog("🛡️ Überlastung/Timeout erkannt – schalte automatisch auf „Free-Tier Turbo“ um!");
             }
             if (isOverloadError) {
               const nextStreak = Number(backupImportJob.overloadStreak || 0) + 1;
@@ -1817,7 +1843,7 @@
                 backupImportJob.circuitBreakerNotice = "⚡ Circuit Breaker aktiv: Cloudflare Worker/D1 meldet dauerhaft HTTP " + (errStatus || 503) + " (" + nextStreak + "x in Folge). Import bei Eintrag #" + backupImportJob.cursor + " verlustfrei pausiert – keine Daten übersprungen!";
                 backupImportJob.currentBatchModeLabel = "⚡ Circuit Breaker Pause (503-Schutz)";
                 backupImportJob.currentBatchModeColor = "#f59e0b";
-                backupImportJob.recentLog.push(backupImportJob.circuitBreakerNotice);
+                pushRecentImportLog(backupImportJob.circuitBreakerNotice);
                 showHudToast("⚡ Circuit Breaker: Import nach wiederholtem 503 pausiert.");
                 renderBackupImportBoxDom();
                 break;
@@ -1828,7 +1854,7 @@
                 Math.min(45000, Number(e?.retryAfterMs || 0))
               );
               const waitMs = baseWaitMs + Math.floor(Math.random() * 1400);
-              backupImportJob.recentLog.push(
+              pushRecentImportLog(
                 "⏳ 503/Rate-Limit Exponential Backoff (" + nextStreak + "/5 • " + Math.round(waitMs / 1000) + "s Pause, kein Eintrag verworfen) bei #" + backupImportJob.cursor + ": " + errMsg
               );
               await sleepWithImportCountdown(waitMs, "⏳ 503-Backoff (" + nextStreak + "/5)");
@@ -1836,11 +1862,12 @@
               const nextRetry = curRetryCount + 1;
               backupImportJob.cursorRetries[backupImportJob.cursor] = nextRetry;
               if (nextRetry >= 2) {
-                isolateFailedEntryAtCursor(errMsg);
+                const failRelOffset = dedupedOrigIndices.length > 0 ? Number(dedupedOrigIndices[0] || 0) : 0;
+                isolateFailedEntryAtCursor(errMsg, failRelOffset);
               } else {
                 saveBackupCheckpointClient(false);
                 const waitMs = 2400 + Math.floor(Math.random() * 600);
-                backupImportJob.recentLog.push("⏳ Einzel-Isolierung (" + nextRetry + "/2) bei #" + backupImportJob.cursor + ": " + errMsg);
+                pushRecentImportLog("⏳ Einzel-Isolierung (" + nextRetry + "/2) bei #" + backupImportJob.cursor + ": " + errMsg);
                 await sleepWithImportCountdown(waitMs, "🔍 Einzel-Prüfung");
               }
             }
@@ -1852,7 +1879,7 @@
             backupImportJob._lastBatchHadLatencyCooldown = true;
             backupImportJob.currentBatchModeLabel = "⏳ Kurz-Pause (2.5s Cooldown)";
             backupImportJob.currentBatchModeColor = "#fbbf24";
-            backupImportJob.recentLog.push("⏳ Kurz-Pause (2.5s Cooldown): Hohe Worker-Batch-Latenz (" + batchLatencyMs + "ms > 6500ms) – drossele Folge-Batch");
+            pushRecentImportLog("⏳ Kurz-Pause (2.5s Cooldown): Hohe Worker-Batch-Latenz (" + batchLatencyMs + "ms > 6500ms) – drossele Folge-Batch");
             await sleepWithImportCountdown(2500, "⏳ Latenz-Cooldown");
           } else if (batchLatencyMs > 4500) {
             backupImportJob._lastBatchHadLatencyCooldown = true;
@@ -1871,10 +1898,16 @@
           await flushPendingBothModePlaylistLinks(true);
         }
         backupImportJob.running = false;
+        const remainingPendingLinks = backupImportJob._pendingBothModePlaylistLinks instanceof Map ? backupImportJob._pendingBothModePlaylistLinks.size : 0;
         if (backupImportJob.cursor >= backupImportJob.entries.length && backupImportJob.entries.length > 0 && !backupImportJob.authAbortError) {
           saveBackupCheckpointClient(true);
           clearClientMediaCaches();
-          showHudToast("🎉 Smart-Import 100% abgeschlossen! Alle Einträge sind dauerhaft in D1 gespeichert.");
+          if (remainingPendingLinks > 0) {
+            pushRecentImportLog("⚠️ Import verarbeitet, aber " + remainingPendingLinks + " Playlist-Verknüpfung(en) konnten wegen Worker-Überlastung (503) noch nicht gesichert werden.");
+            showHudToast("⚠️ Import fertig, aber " + remainingPendingLinks + " Playlist-Verknüpfung(en) noch offen (Worker-Überlastung).");
+          } else {
+            showHudToast("🎉 Smart-Import 100% abgeschlossen! Alle Einträge sind dauerhaft in D1 gespeichert.");
+          }
         }
         renderBackupImportBoxDom();
       }
@@ -2055,7 +2088,7 @@
           if (!isTransient || attempt >= MAX_ATTEMPTS - 1) {
             return r || { ok: false, error: "Serverfehler" };
           }
-          const waitMs = Math.min(8000, 1500 * Math.pow(2, attempt));
+          const waitMs = Math.min(8000, 1500 * Math.pow(2, attempt)) + Math.floor(Math.random() * 450);
           if (progBox) {
             progBox.innerHTML = '<div style="font-size:12px;color:#fbbf24">⏳ ' + esc(statusLabel) + ': Server kurz ausgelastet (HTTP ' + (st || "Netzwerk") + '), warte ' + (waitMs / 1000).toFixed(1) + 's vor Versuch ' + (attempt + 2) + '/' + MAX_ATTEMPTS + '...</div>';
           }
@@ -2076,6 +2109,7 @@
         let hasMore = true;
         let totalSynced = 0;
         let abortedOnError = false;
+        let authAborted = false;
         let batchSteps = 0;
 
         if (progBox) {
@@ -2095,7 +2129,8 @@
             }, progBox, "Modus-Wechsel");
             if (!r || !r.ok) {
               abortedOnError = true;
-              showHudToast("⚠️ Modus-Wechsel abgebrochen: " + (r?.error || "Serverfehler"));
+              authAborted = Boolean(r?.authAborted || r?._httpStatus === 401 || r?._httpStatus === 403);
+              showHudToast((authAborted ? "⛔ " : "⚠️ Modus-Wechsel abgebrochen: ") + (r?.error || "Serverfehler"));
               break;
             }
             totalSynced += Number(r.syncedVipCount || 0);
@@ -2116,12 +2151,14 @@
             }
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
-          clearClientMediaCaches();
-          if (!abortedOnError) {
-            const modeLabel = nextMode === "vip_stream" ? "🌟 VIP-Stream-Playlist" : nextMode === "watchlist" ? "🔖 Merkliste" : "⚡ VIP-Stream + Merkliste";
-            showHudToast("✅ Modus gesetzt: " + modeLabel + " (" + totalSynced + " Einträge in 25er-Batches verarbeitet)");
+          if (!authAborted) {
+            clearClientMediaCaches();
+            if (!abortedOnError) {
+              const modeLabel = nextMode === "vip_stream" ? "🌟 VIP-Stream-Playlist" : nextMode === "watchlist" ? "🔖 Merkliste" : "⚡ VIP-Stream + Merkliste";
+              showHudToast("✅ Modus gesetzt: " + modeLabel + " (" + totalSynced + " Einträge in 25er-Batches verarbeitet)");
+            }
+            await loadAdminPanelView();
           }
-          await loadAdminPanelView();
         } finally {
           adminPlaylistBatchOpInFlight = false;
           setBusyState(false);
@@ -2148,6 +2185,7 @@
         let hasMore = true;
         let totalCopied = 0;
         let abortedOnError = false;
+        let authAborted = false;
         let batchSteps = 0;
 
         if (progBox) {
@@ -2170,7 +2208,8 @@
             }, progBox, "Batch-Kopie");
             if (!r || !r.ok) {
               abortedOnError = true;
-              showHudToast("⚠️ Batch-Kopie gestoppt bei #" + offset + ": " + (r?.error || "Fehler"));
+              authAborted = Boolean(r?.authAborted || r?._httpStatus === 401 || r?._httpStatus === 403);
+              showHudToast((authAborted ? "⛔ " : ("⚠️ Batch-Kopie gestoppt bei #" + offset + ": ")) + (r?.error || "Fehler"));
               break;
             }
             totalCopied += Number(r.copiedInBatch || 0);
@@ -2192,11 +2231,13 @@
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
 
-          clearClientMediaCaches();
-          if (!abortedOnError) {
-            showHudToast("✅ Playlist komplett kopiert (" + totalCopied + " Titel in 25er-Batches übertragen)!");
+          if (!authAborted) {
+            clearClientMediaCaches();
+            if (!abortedOnError) {
+              showHudToast("✅ Playlist komplett kopiert (" + totalCopied + " Titel in 25er-Batches übertragen)!");
+            }
+            await loadAdminPanelView();
           }
-          await loadAdminPanelView();
         } finally {
           adminPlaylistBatchOpInFlight = false;
           setBusyState(false);
@@ -2315,6 +2356,7 @@
         let totalAdded = 0;
         let lastTotalInPlaylist = 0;
         let abortedOnError = false;
+        let authAborted = false;
         let batchSteps = 0;
 
         if (progBox) {
@@ -2334,7 +2376,8 @@
             }, progBox, "D1-Bot-Sync");
             if (!r || !r.ok) {
               abortedOnError = true;
-              showHudToast("⚠️ " + (r?.error || "D1-Synchronisation fehlgeschlagen."));
+              authAborted = Boolean(r?.authAborted || r?._httpStatus === 401 || r?._httpStatus === 403);
+              showHudToast((authAborted ? "⛔ " : "⚠️ ") + (r?.error || "D1-Synchronisation fehlgeschlagen."));
               break;
             }
             totalAdded += Number(r.addedCount || r.syncedAddedCount || 0);
@@ -2356,12 +2399,14 @@
             }
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
-          clearClientMediaCaches();
-          state.adminPlaylistTargetChatId = "bot_vip";
-          if (!abortedOnError) {
-            showHudToast("✅ D1-Bot-Sync abgeschlossen: " + lastTotalInPlaylist + " Titel in Bot-VIP-Playlist (" + totalAdded + " neu in 25er-Batches verknüpft)");
+          if (!authAborted) {
+            clearClientMediaCaches();
+            state.adminPlaylistTargetChatId = "bot_vip";
+            if (!abortedOnError) {
+              showHudToast("✅ D1-Bot-Sync abgeschlossen: " + lastTotalInPlaylist + " Titel in Bot-VIP-Playlist (" + totalAdded + " neu in 25er-Batches verknüpft)");
+            }
+            await loadAdminPanelView();
           }
-          await loadAdminPanelView();
         } finally {
           adminPlaylistBatchOpInFlight = false;
           setBusyState(false);
@@ -2507,6 +2552,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "set_cover_mode", videoCoverMode: cleanMode })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte."));
+            return;
+          }
           if (r && r.ok) {
             state.adminVideoCoverMode = r.videoCoverMode || cleanMode;
             if (window._lastAdminOverviewCache) {
@@ -2525,6 +2574,8 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Konnte Cover-Modus nicht speichern."));
           }
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Speichern des Cover-Modus: " + (err?.message || "unbekannt"));
         } finally {
           adminBotSetupInFlight = false;
           setBusyState(false);
@@ -2557,6 +2608,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "set_speed_profile", speedProfile: cleanProf })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            state.adminWorkerSpeedProfile = prevProf;
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte."));
+            return;
+          }
           if (!r || !r.ok) {
             state.adminWorkerSpeedProfile = prevProf;
             showHudToast("⚠️ " + (r?.error || "Worker-Profil konnte nicht auf dem Server gespeichert werden."));
@@ -2583,6 +2639,9 @@
           if (state.currentView === "admin") {
             loadAdminPanelView(false);
           }
+        } catch (err) {
+          state.adminWorkerSpeedProfile = prevProf;
+          showHudToast("⚠️ Netzwerkfehler beim Speichern des Worker-Profils: " + (err?.message || "unbekannt"));
         } finally {
           adminBotSetupInFlight = false;
           setBusyState(false);
@@ -2608,6 +2667,16 @@
             })
           });
           const statusEl = document.getElementById("adminBotSetupStatusMsg");
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            if (statusEl) {
+              statusEl.style.display = "block";
+              statusEl.style.color = "#f87171";
+              statusEl.textContent = authTxt;
+            }
+            showHudToast(authTxt);
+            return;
+          }
           if (r && r.ok) {
             if (window._lastAdminOverviewCache) {
               window._lastAdminOverviewCache.botSetup = {
@@ -2629,6 +2698,15 @@
             }
             showHudToast("⚠️ " + (r?.error || "Telegram API Rückmeldung prüfen."));
           }
+        } catch (err) {
+          const statusEl = document.getElementById("adminBotSetupStatusMsg");
+          const msg = "⚠️ Netzwerkfehler beim Aktivieren des Bot-Menüs: " + (err?.message || "unbekannt");
+          if (statusEl) {
+            statusEl.style.display = "block";
+            statusEl.style.color = "#f87171";
+            statusEl.textContent = msg;
+          }
+          showHudToast(msg);
         } finally {
           adminBotSetupInFlight = false;
           setBusyState(false);
@@ -3082,6 +3160,15 @@
               webhookUrl
             })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            showHudToast(authTxt);
+            if (statusBox) {
+              statusBox.style.color = "#f87171";
+              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+            }
+            return;
+          }
           if (r && r.ok) {
             if (window._lastAdminOverviewCache && window._lastAdminOverviewCache.botSetup) {
               window._lastAdminOverviewCache.botSetup.webhookUrl = r.webhookUrl || webhookUrl;
@@ -3138,6 +3225,15 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "get_webhook_info" })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            showHudToast(authTxt);
+            if (statusBox) {
+              statusBox.style.color = "#f87171";
+              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+            }
+            return;
+          }
           if (!r || !r.ok) {
             const errTxt = r?.error || r?.message || "Webhook-Status konnte nicht abgefragt werden.";
             showHudToast("⚠️ " + errTxt);
@@ -3245,6 +3341,15 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "drop_pending_updates" })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            showHudToast(authTxt);
+            if (statusBox) {
+              statusBox.style.color = "#f87171";
+              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+            }
+            return;
+          }
           if (!r || !r.ok) {
             const errTxt = r?.error || r?.message || "Hängende Updates konnten nicht verworfen werden.";
             showHudToast("⚠️ " + errTxt);
@@ -3316,6 +3421,12 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "get_bot_full_info", forceRefresh: true })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(authTxt); }
+            showHudToast(authTxt);
+            return;
+          }
           if (!r || !r.ok || !r.botFullInfo) {
             const errTxt = r?.error || "BotFullInfo konnte nicht geladen werden.";
             if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(errTxt); }
@@ -3363,6 +3474,12 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "update_bot_settings", settings })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
+            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(authTxt); }
+            showHudToast(authTxt);
+            return;
+          }
           if (!r || !r.ok) {
             const errTxt = r?.error || "setMySettings fehlgeschlagen.";
             if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(errTxt); }
@@ -4504,6 +4621,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "upsert", typeCode, tmdbId, title, year, fileId, quality, fileSize, tags })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte."));
+            return;
+          }
           if (!r || !r.ok) {
             showHudToast("⚠️ " + (r?.error || "Fehler beim Speichern"));
             return;
@@ -4512,6 +4633,8 @@
           showHudToast("✅ Eintrag in D1 gespeichert");
           state.adminMediaType = typeCode;
           await loadAdminPanelView();
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Speichern: " + (err?.message || "unbekannt"));
         } finally {
           adminMediaCrudInFlight = false;
           setBusyState(false);
@@ -4529,6 +4652,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "delete", typeCode, tmdbId })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte."));
+            return;
+          }
           if (!r || !r.ok) {
             showHudToast("⚠️ " + (r?.error || "Löschen aus D1 fehlgeschlagen."));
             return;
@@ -4536,6 +4663,8 @@
           clearClientMediaCaches();
           showHudToast("🗑️ Eintrag #" + tmdbId + " gelöscht");
           await loadAdminPanelView();
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Löschen: " + (err?.message || "unbekannt"));
         } finally {
           adminMediaCrudInFlight = false;
         }
@@ -4952,7 +5081,17 @@
         const maxAttempts = 5;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           if (tb.stopRequested) return { ok: false, _stopped: true };
-          const r = await apiFetchJson(url, opts);
+          let r = null;
+          try {
+            r = await apiFetchJson(url, opts);
+          } catch (netErr) {
+            r = {
+              ok: false,
+              _httpStatus: Number(netErr?.httpStatus || 0),
+              retryAfterMs: Number(netErr?.retryAfterMs || 0),
+              error: netErr?.message || "Netzwerkfehler"
+            };
+          }
           const status = Number(r?._httpStatus || (r?.ok ? 200 : 0));
 
           // HARTER ABBRUCH BEI HTTP 401 / 403 – niemals endlos weiterfeuern!
@@ -4973,16 +5112,18 @@
             return r;
           }
 
-          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || status === 0 || Boolean(r?.skippedDueToCooldown);
+          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || (status >= 520 && status <= 524) || status === 0 || Boolean(r?.skippedDueToCooldown);
           if (!isRetryable || attempt >= maxAttempts) {
             return r || { ok: false, _httpStatus: status, error: "Unbekannter Fehler" };
           }
 
-          // Bei 503/429 Batch-Größe automatisch verkleinern & Exponential Backoff warten
+          // Bei 503/429 Batch-Größe automatisch verkleinern & Exponential Backoff mit Jitter warten
           if (tb.batchSize > 3) tb.batchSize = Math.max(3, tb.batchSize - 2);
           const retryAfterSec = Number(r?.retryAfterSec || r?.retry_after || 0);
+          const retryAfterMs = Number(r?.retryAfterMs || 0);
           const expDelay = Math.min(24000, Math.round(1500 * Math.pow(2, attempt - 1)));
-          const waitMs = Math.max(expDelay, retryAfterSec > 0 ? (retryAfterSec * 1000) : 0);
+          const jitterMs = Math.floor(Math.random() * 450);
+          const waitMs = Math.max(expDelay, retryAfterMs, retryAfterSec > 0 ? (retryAfterSec * 1000) : 0) + jitterMs;
           tb.backoffMs = waitMs;
           tb.statusText = "⏳ Worker/Rate-Limit (HTTP " + (status || 503) + ") – Exponential Backoff " + (waitMs / 1000).toFixed(1) + "s (Versuch " + attempt + "/" + maxAttempts + ", Batch " + tb.batchSize + ")...";
           renderAdminChannelInboxDomInPlace();
@@ -6403,7 +6544,12 @@
           try {
             r = await apiFetchJson(url, opts);
           } catch (netErr) {
-            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+            r = {
+              ok: false,
+              _httpStatus: Number(netErr?.httpStatus || 0),
+              retryAfterMs: Number(netErr?.retryAfterMs || 0),
+              error: netErr?.message || "Netzwerkfehler"
+            };
           }
           const status = Number(r?._httpStatus || (r?.ok ? 200 : 0));
 
@@ -6424,15 +6570,17 @@
 
           if (r && r.ok) return r;
 
-          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || status === 0 || Boolean(r?.skippedDueToCooldown);
+          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || (status >= 520 && status <= 524) || status === 0 || Boolean(r?.skippedDueToCooldown);
           if (!isRetryable || attempt >= maxAttempts) {
             return r || { ok: false, _httpStatus: status, error: "Unbekannter Fehler" };
           }
 
           if (tb.batchSize > 3) tb.batchSize = Math.max(3, tb.batchSize - 2);
           const retrySec = Number(r?.retryAfterSec || r?.retry_after || 0);
+          const retryAfterMs = Number(r?.retryAfterMs || 0);
           const expMs = Math.min(25000, Math.round(1600 * Math.pow(2, attempt - 1)));
-          const waitMs = Math.max(expMs, retrySec > 0 ? retrySec * 1000 : 0);
+          const jitterMs = Math.floor(Math.random() * 450);
+          const waitMs = Math.max(expMs, retryAfterMs, retrySec > 0 ? retrySec * 1000 : 0) + jitterMs;
           tb.phase = "wait";
           tb.statusText = "⏳ Worker/Rate-Limit (HTTP " + (status || 503) + ") – Exponential Backoff (Versuch " + attempt + "/" + maxAttempts + ", Batch " + tb.batchSize + ")";
           await waitWithHistoryTurboCountdownClient(waitMs);
@@ -6615,7 +6763,12 @@
           try {
             r = await apiFetchJson(url, opts);
           } catch (netErr) {
-            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+            r = {
+              ok: false,
+              _httpStatus: Number(netErr?.httpStatus || 0),
+              retryAfterMs: Number(netErr?.retryAfterMs || 0),
+              error: netErr?.message || "Netzwerkfehler"
+            };
           }
           const status = Number(r?._httpStatus || (r?.ok ? 200 : 0));
 
@@ -6636,14 +6789,16 @@
 
           if (r && r.ok) return r;
 
-          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || status === 0;
+          const isRetryable = status === 503 || status === 429 || status === 502 || status === 504 || (status >= 520 && status <= 524) || status === 0;
           if (!isRetryable || attempt >= maxAttempts) {
             return r || { ok: false, _httpStatus: status, error: "Unbekannter Fehler" };
           }
 
           const retrySec = Number(r?.retryAfterSec || r?.retry_after || 0);
+          const retryAfterMs = Number(r?.retryAfterMs || 0);
           const expMs = Math.min(25000, Math.round(1600 * Math.pow(2, attempt - 1)));
-          const waitMs = Math.max(expMs, retrySec > 0 ? retrySec * 1000 : 0);
+          const jitterMs = Math.floor(Math.random() * 450);
+          const waitMs = Math.max(expMs, retryAfterMs, retrySec > 0 ? retrySec * 1000 : 0) + jitterMs;
           atb.phase = "wait";
           atb.statusText = "⏳ Worker/Rate-Limit (HTTP " + (status || 503) + ") – Exponential Backoff (Versuch " + attempt + "/" + maxAttempts + ")";
           await waitWithArchiveTurboCountdownClient(waitMs);

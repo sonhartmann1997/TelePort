@@ -34,6 +34,10 @@
         if (typeof window.disconnectDetailBelowFoldObserverClient === "function") {
           window.disconnectDetailBelowFoldObserverClient();
         }
+        if (window._detailMarqueeRefreshTimer) {
+          clearTimeout(window._detailMarqueeRefreshTimer);
+          window._detailMarqueeRefreshTimer = null;
+        }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
         if (document.body) document.body.classList.remove("modal-open-pause-hero");
@@ -248,6 +252,15 @@
           }
           runSearch(false);
         } else {
+          if (!state.hasMorePages && Number(state.totalPages || 1) <= 1 && next !== "default" && Array.isArray(state.items) && state.items.length > 0) {
+            state.sort = next;
+            state.items = sortMediaItemsLocallyClient(state.items, next, "pop_desc");
+            if (state.items.length >= 2) rebuildHeroSlides(state.items);
+            renderDiscover();
+            if (typeof window.notifyTvSyncViewChangedClient === "function") window.notifyTvSyncViewChangedClient();
+            if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+            return;
+          }
           loadDiscover(state.type, state.genreId, state.mode, next, false, false);
         }
       }
@@ -441,6 +454,14 @@
         return p.endsWith("/search") && /[?&]personId=[0-9]+/.test(String(urlStr || ""));
       }
 
+      function isPersistentDiscoverPageOneUrlClient(urlStr, pathOnly) {
+        const p = pathOnly || extractBrowserApiPathClient(urlStr);
+        if (!p.endsWith("/discover")) return false;
+        const raw = String(urlStr || "");
+        if (raw.includes("mode=random") || raw.includes("refresh=1")) return false;
+        return !/[?&]page=([2-9]|[1-9][0-9]+)/.test(raw);
+      }
+
       function isPersistentLocalStorageApiRouteClient(urlStr) {
         const p = extractBrowserApiPathClient(urlStr);
         return (
@@ -452,6 +473,7 @@
           p.endsWith("/episode-story") ||
           p.endsWith("/person") ||
           isPersonSearchApiUrlClient(urlStr, p) ||
+          isPersistentDiscoverPageOneUrlClient(urlStr, p) ||
           p.endsWith("/collections") ||
           p.endsWith("/universes") ||
           p.endsWith("/similar")
@@ -461,6 +483,7 @@
       function isSessionStorageApiRouteClient(urlStr) {
         const p = extractBrowserApiPathClient(urlStr);
         if (isPersonSearchApiUrlClient(urlStr, p)) return false;
+        if (isPersistentDiscoverPageOneUrlClient(urlStr, p)) return false;
         return p.endsWith("/discover") || p.endsWith("/search");
       }
 
@@ -633,9 +656,25 @@
         } catch (e) {}
       }
 
+      const _pendingStorageCacheWrites = new Map();
+      let _storageCacheFlushScheduled = false;
+
       function clearPersistentBrowserApiCacheClient(predicateFn) {
         try {
           const hasPredicate = typeof predicateFn === "function";
+          if (_pendingStorageCacheWrites.size > 0) {
+            if (!hasPredicate) {
+              _pendingStorageCacheWrites.clear();
+            } else {
+              for (const [pKey, pItem] of Array.from(_pendingStorageCacheWrites.entries())) {
+                const routePath = extractBrowserApiPathClient(pItem?.urlStr || "");
+                const lsKey = BROWSER_PERSISTENT_CACHE_PREFIX + hashBrowserCacheKeyClient(String(pKey || ""));
+                if (predicateFn(routePath, lsKey)) {
+                  _pendingStorageCacheWrites.delete(pKey);
+                }
+              }
+            }
+          }
           const idx = readPersistentCacheIndexClient();
           const kept = [];
           const seenKeys = new Set();
@@ -666,13 +705,16 @@
         } catch (e) {}
       }
 
-      function readBrowserApiCacheEntryClient(cacheKey, urlStr) {
+      const DISCOVER_SWR_GRACE_MS = 25 * 60 * 1000; // Bis zu 30 Min nach Laden (5 Min frisch + 25 Min Instant-SWR beim App-Neustart)
+
+      function readBrowserApiCacheEntryClient(cacheKey, urlStr, allowSwrGrace = false) {
         const memMap = window._clientApiGetCache;
         if (memMap instanceof Map && memMap.has(cacheKey)) {
           return memMap.get(cacheKey);
         }
         const keyHash = hashBrowserCacheKeyClient(cacheKey);
         const rawUrl = String(urlStr || cacheKey || "");
+        const swrGraceMs = (allowSwrGrace && isPersistentDiscoverPageOneUrlClient(rawUrl)) ? DISCOVER_SWR_GRACE_MS : 0;
         if (isPersistentLocalStorageApiRouteClient(rawUrl)) {
           try {
             const lsKey = BROWSER_PERSISTENT_CACHE_PREFIX + keyHash;
@@ -680,8 +722,11 @@
             if (rawLs) {
               const parsed = JSON.parse(rawLs);
               if (parsed && parsed.key === cacheKey && parsed.data) {
-                if (parsed.exp && Date.now() > Number(parsed.exp)) {
-                  try { localStorage.removeItem(lsKey); } catch (e) {}
+                const maxExp = Number(parsed.exp || 0) + swrGraceMs;
+                if (parsed.exp && Date.now() > maxExp) {
+                  if (!isPersistentDiscoverPageOneUrlClient(rawUrl) || Date.now() > (Number(parsed.exp) + DISCOVER_SWR_GRACE_MS)) {
+                    try { localStorage.removeItem(lsKey); } catch (e) {}
+                  }
                 } else {
                   if (memMap instanceof Map) memMap.set(cacheKey, parsed);
                   return parsed;
@@ -697,8 +742,12 @@
             if (raw) {
               const parsed = JSON.parse(raw);
               if (parsed && parsed.key === cacheKey && parsed.data) {
-                if (memMap instanceof Map) memMap.set(cacheKey, parsed);
-                return parsed;
+                if (parsed.exp && Date.now() > Number(parsed.exp)) {
+                  try { sessionStorage.removeItem(ssKey); } catch (e) {}
+                } else {
+                  if (memMap instanceof Map) memMap.set(cacheKey, parsed);
+                  return parsed;
+                }
               }
             }
           } catch (e) {}
@@ -706,16 +755,27 @@
         return null;
       }
 
+      function readSwrBrowserApiCacheClient(urlStr) {
+        const ttl = getBrowserApiCacheTtlMsClient(urlStr);
+        if (ttl <= 0) return null;
+        const key = buildBrowserApiCacheKeyClient(urlStr);
+        const entry = readBrowserApiCacheEntryClient(key, urlStr, true);
+        if (!entry || !entry.data) return null;
+        const ageMs = Date.now() - Number(entry.ts || 0);
+        return {
+          data: entry.data,
+          ts: Number(entry.ts || 0),
+          isFresh: ageMs >= 0 && ageMs < ttl
+        };
+      }
+
       function hasFreshBrowserApiCacheClient(urlStr) {
         const ttl = getBrowserApiCacheTtlMsClient(urlStr);
         if (ttl <= 0) return false;
         const key = buildBrowserApiCacheKeyClient(urlStr);
-        const entry = readBrowserApiCacheEntryClient(key, urlStr);
+        const entry = readBrowserApiCacheEntryClient(key, urlStr, false);
         return Boolean(entry && entry.data && (Date.now() - Number(entry.ts || 0)) < ttl);
       }
-
-      const _pendingStorageCacheWrites = new Map();
-      let _storageCacheFlushScheduled = false;
 
       function flushPendingStorageCacheWritesClient() {
         _storageCacheFlushScheduled = false;
@@ -741,7 +801,8 @@
                 if (!persistentIdx) {
                   persistentIdx = readPersistentCacheIndexClient().filter(it => {
                     if (!it || !it.k) return false;
-                    if (it.exp && now > Number(it.exp)) {
+                    const grace = String(it.r || "").endsWith("/discover") ? DISCOVER_SWR_GRACE_MS : 0;
+                    if (it.exp && now > (Number(it.exp) + grace)) {
                       try { localStorage.removeItem(it.k); } catch (e) {}
                       persistentIdxDirty = true;
                       return false;
@@ -997,6 +1058,10 @@
               clearPersistentBrowserApiCacheClient((routePath) => (
                 routePath.endsWith("/details") || routePath.endsWith("/season") || routePath.endsWith("/discover")
               ));
+            } else if (isSettingsMut) {
+              clearPersistentBrowserApiCacheClient((routePath) => (
+                routePath.endsWith("/discover") || routePath.endsWith("/collections") || routePath.endsWith("/universes") || routePath.endsWith("/similar")
+              ));
             }
           }
         }
@@ -1061,6 +1126,8 @@
           window._adminPriorityRequestInFlight = (Number(window._adminPriorityRequestInFlight || 0) + 1);
         }
 
+        const { bypassCache: _bcOpt, noRetry: _nrOpt, _authRefreshAttempted: _araOpt, headers: _hdrOpt, signal: _sigOpt, ...cleanFetchBaseOpts } = (opts && typeof opts === "object") ? opts : {};
+
         const executeNetworkFetchWithRetries = async () => {
           try {
             const doSingleFetch = async (isRetry = false, hasRefreshedAuth = false) => {
@@ -1084,7 +1151,7 @@
               }
               try {
                 const fetchOpts = {
-                  ...opts,
+                  ...cleanFetchBaseOpts,
                   headers,
                   signal: timeoutCtrl.signal
                 };
@@ -1100,7 +1167,8 @@
                   res.status === 429 ||
                   res.status === 502 ||
                   res.status === 503 ||
-                  res.status === 524;
+                  res.status === 504 ||
+                  (res.status >= 520 && res.status <= 524);
                 if (isHtmlError) {
                   recordClientWorkerHealthSample({
                     cpuMs: res.status === 503 ? 9.5 : 8.2,
@@ -1145,6 +1213,13 @@
                     !urlStr.includes("/auth/");
                   if (canAttemptSilentRefresh) {
                     clearTimeout(timer);
+                    if (opts.signal && onExternalAbort) {
+                      try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (_e) {}
+                      onExternalAbort = null;
+                    }
+                    if (opts.signal && opts.signal.aborted) {
+                      throw new DOMException("Aborted", "AbortError");
+                    }
                     let refreshedOk = false;
                     if (isHeaderSafeStr(sessionToken) && sessionToken !== sentBearerToken) {
                       // Ein paralleler Request hat die Session bereits erfolgreich erneuert
@@ -1624,17 +1699,9 @@
         const skipDiscoverSettingsParam = (pageNum === 1 && (isGuestDiscoverMode || (typeof isLocalSettingsHydratedClient === "function" && isLocalSettingsHydratedClient()))) ? "&skipSettings=1" : "";
         const skipDiscoverMetaParam = (pageNum === 1 && typeof MOVIE_GENRES_CLIENT === "object" && typeof SERIES_GENRES_CLIENT === "object") ? "&skipMeta=1" : "";
         const discoverUrl = API_BASE + "/discover?type=" + type + "&genreId=" + genreId + "&mode=" + mode + "&sort=" + sort + "&page=" + pageNum + "&bypass=" + (bypass ? "1" : "0") + companyQueryParam + skipDiscoverSavedParam + skipDiscoverSettingsParam + skipDiscoverMetaParam;
-        const isInstantFromCache = hasFreshBrowserApiCacheClient(discoverUrl);
-        if (!isInstantFromCache) {
-          const existingGrid = document.getElementById("resultsGridContainer");
-          if (existingGrid) {
-            existingGrid.innerHTML = buildSkeletonCardsHtml();
-          }
-          setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + (pageNum > 1 ? (" (Seite " + pageNum + ")") : "") + "...");
-        }
-        try {
-          const res = await apiFetchJson(discoverUrl, catalogSignal ? { signal: catalogSignal } : {});
-          if (myReqSeq !== catalogViewReqSeq) return;
+        const swrHit = (pageNum === 1 && !bypass) ? readSwrBrowserApiCacheClient(discoverUrl) : null;
+        const isInstantFromCache = Boolean((swrHit && swrHit.isFresh) || hasFreshBrowserApiCacheClient(discoverUrl));
+        const applyDiscoverResponseToDom = (res, shouldFocusFirst) => {
           state.items = (res.items || []).map(it => ({ ...it, _pageNum: pageNum }));
           state.totalPages = Math.max(1, Number(res.totalPages) || 1);
           state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
@@ -1673,10 +1740,42 @@
             return;
           }
           renderDiscover();
-          if (jumpToCards && typeof focusFirstResultCard === "function") {
+          if (shouldFocusFirst && typeof focusFirstResultCard === "function") {
             focusFirstResultCard(false);
           }
+        };
+
+        let swrRenderedSig = "";
+        if (swrHit && !swrHit.isFresh && swrHit.data && Array.isArray(swrHit.data.items) && swrHit.data.items.length > 0) {
+          // Instant-Start aus persistentem Browser-Cache (SWR): sofort rendern ohne Skeletons, danach still im Hintergrund auffrischen
+          swrRenderedSig = swrHit.data.items.map(it => it && it.id).join(",");
+          applyDiscoverResponseToDom(swrHit.data, jumpToCards);
+        } else if (!isInstantFromCache) {
+          const existingGrid = document.getElementById("resultsGridContainer");
+          if (existingGrid) {
+            existingGrid.innerHTML = buildSkeletonCardsHtml();
+          }
+          setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + (pageNum > 1 ? (" (Seite " + pageNum + ")") : "") + "...");
+        }
+        try {
+          const fetchOpts = catalogSignal ? { signal: catalogSignal } : {};
+          const res = await apiFetchJson(discoverUrl, fetchOpts);
+          if (myReqSeq !== catalogViewReqSeq) return;
+          if (swrRenderedSig) {
+            const freshSig = (res && Array.isArray(res.items)) ? res.items.map(it => it && it.id).join(",") : "";
+            // Wenn sich die Treffer nicht geändert haben, kein erneutes DOM-Rendering (0 Flackern, Fokus bleibt erhalten!)
+            if (freshSig && freshSig === swrRenderedSig) {
+              if (res && res.totalResults) {
+                state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
+              }
+              return;
+            }
+            // Falls der Nutzer bereits weiter nach unten gescrollt oder ein Detail-Modal geöffnet hat, Fokus nicht stören
+            if (state.page > 1 || document.getElementById("modalRoot")?.firstElementChild) return;
+          }
+          applyDiscoverResponseToDom(res, jumpToCards && !swrRenderedSig);
         } catch (err) {
+          if (swrRenderedSig) return;
           if (myReqSeq !== catalogViewReqSeq) return;
           root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:#ccc;margin-bottom:8px">' + esc(err.message) + '</p><button class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button></div></div>';
         } finally {
@@ -1881,7 +1980,8 @@
           ? ('<span class="card-vip-dot" title="VIP-Stream verfügbar: ' + esc(vipQualityText) + '"></span>')
           : "";
         const itemTitleSafe = esc(it.title || it.name || "");
-        const resolvedCardPoster = resolvePosterUrlClient(it.poster_path, "w342", it.external_poster_url || it.poster || "");
+        const isTvGridPoster = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
+        const resolvedCardPoster = resolvePosterUrlClient(it.poster_path, isTvGridPoster ? "w185" : "w342", it.external_poster_url || it.poster || "");
         const yrStr = esc((it.release_date || it.first_air_date || "").slice(0, 4) || "–");
         const ratStr = it.vote_average ? Number(it.vote_average).toFixed(1) : "–";
         const mediaLabel = tc === "s" ? "Serie" : "Film";
@@ -1949,7 +2049,8 @@
               "&sort=" + state.sort +
               "&page=" + nextPage +
               bypassParam +
-              companyQueryParam
+              companyQueryParam +
+              "&skipSaved=1&skipSettings=1&skipMeta=1"
             );
           }
           // Race-Condition-Schutz: Falls der Nutzer während des Nachladens die Ansicht/Kategorie/Suche gewechselt hat, Antwort verwerfen!
@@ -2039,6 +2140,9 @@
               preloadCatalogPageCoversClient(nextPage);
             }
             syncSmartPageIndicatorDomClient(false);
+            if (typeof window.scheduleTvOffscreenCoverPruneClient === "function") {
+              window.scheduleTvOffscreenCoverPruneClient(state.visibleCatalogPage || nextPage);
+            }
           } else {
             renderDiscover(state.isSearchMode ? ("🔍 Suchergebnisse: " + state.searchQuery) : undefined);
           }
@@ -3869,6 +3973,9 @@
           if (stageEl) stageEl.classList.remove("is-cinema-controls-idle");
           const catcher = document.getElementById("detailForegroundStageCatcher");
           if (catcher) catcher.classList.remove("is-cursor-idle");
+        }
+        if (typeof window.syncNativeKeepScreenOnClient === "function") {
+          window.syncNativeKeepScreenOnClient();
         }
 
         const activeD = (typeof state !== "undefined" && state.activeDetails) ? state.activeDetails : null;

@@ -5333,7 +5333,16 @@
       }
       @media (prefers-reduced-motion: reduce) {
         #tmaBootSplashscreen { transition: opacity 0.15s linear; transform: none !important; }
-        .neon-splash-bar-fill { animation: none; width: 100%; will-change: auto; }
+        .neon-splash-bar-fill,
+        .cinema-start-center-shield::after,
+        .detail-seek-ripple-badge.is-loading-pulse,
+        .card-quick-save.quick-save-pop,
+        .ep-name-wrap.is-marquee-overflow .ep-name-text,
+        .inline-marquee-wrap.is-marquee-overflow .inline-marquee-text {
+          animation: none !important;
+          will-change: auto !important;
+        }
+        .neon-splash-bar-fill { width: 100%; }
       }
       /* Tastatur-/Controller-Modus aktiv: Am Ende des Stylesheets alle Kind-Elemente (inkl. pointer-events: auto !important) zuverlässig vom Maus-Hover entkoppeln */
       body.kb-nav-active #appRoot,
@@ -5543,24 +5552,70 @@
         background: rgba(185, 28, 28, 0.28);
         color: #fecaca;
       }
-      body.theme-light #tvSofaRemoteDock {
+      body[data-theme="light"] #tvSofaRemoteDock {
         background: rgba(248, 250, 252, 0.95);
         border-color: rgba(2, 132, 199, 0.45);
         color: #0f172a;
       }
-      body.theme-light .tv-sofa-btn {
+      body[data-theme="light"] .tv-sofa-btn {
         background: rgba(226, 232, 240, 0.92);
         color: #0f172a;
         border-color: rgba(100, 116, 139, 0.35);
       }
-      body.theme-cyberpunk #tvSofaRemoteDock {
+      body[data-theme="light"] .tv-sofa-btn.is-danger {
+        border-color: rgba(220, 38, 38, 0.4);
+        background: rgba(254, 226, 226, 0.9);
+        color: #b91c1c;
+      }
+      body[data-theme="cyberpunk"] #tvSofaRemoteDock {
         background: rgba(10, 6, 24, 0.95);
         border-color: rgba(0, 240, 255, 0.55);
       }
-      /* Android TV / Fire TV Lite-GPU Performance-Profil: deaktiviert teure Blur-Ebenen & Karten-Zooms für 60fps D-Pad-Navigation */
-      body[data-device="tv"] *,
-      body[data-device="tv"] *::before,
-      body[data-device="tv"] *::after {
+      /* Android TV / Fire TV Lite-GPU Performance-Profil: deaktiviert teure Blur-Ebenen gezielt (ohne Universal-Selektor * für 0ms Style-Recalc!) */
+      body[data-device="tv"] header,
+      body[data-device="tv"] .sidebar-drawer,
+      body[data-device="tv"] .sidebar-right-subpanel,
+      body[data-device="tv"] .sidebar-backdrop,
+      body[data-device="tv"] .sidebar-section,
+      body[data-device="tv"] .floating-filter-bar,
+      body[data-device="tv"] .catalog-focus-info-bar,
+      body[data-device="tv"] .catalog-back-to-top-fab,
+      body[data-device="tv"] .catalog-edge-trigger-left,
+      body[data-device="tv"] .catalog-edge-trigger-right,
+      body[data-device="tv"] .modal-backdrop,
+      body[data-device="tv"] .submodal-backdrop,
+      body[data-device="tv"] .lightbox-backdrop,
+      body[data-device="tv"] .elevator-backdrop,
+      body[data-device="tv"] .page-jump-modal-backdrop,
+      body[data-device="tv"] .person-spotlight-backdrop,
+      body[data-device="tv"] .tv-quick-jump-elevator,
+      body[data-device="tv"] #tvSofaRemoteDock,
+      body[data-device="tv"] #controllerHudBar,
+      body[data-device="tv"] #hudToast,
+      body[data-device="tv"] #liveZoomBadgeEl,
+      body[data-device="tv"] #smartPageIndicatorBtn,
+      body[data-device="tv"] .hero-btn-info,
+      body[data-device="tv"] .hero-btn-wishlist,
+      body[data-device="tv"] .hero-circle-arrow,
+      body[data-device="tv"] .hero-scroll-down-hint,
+      body[data-device="tv"] .detail-btn-glass,
+      body[data-device="tv"] .detail-carousel-side-btn,
+      body[data-device="tv"] .detail-cinema-player-dock,
+      body[data-device="tv"] .detail-credits-glass-strip,
+      body[data-device="tv"] .detail-kicker-link,
+      body[data-device="tv"] .detail-seek-ripple-badge,
+      body[data-device="tv"] .detail-sticky-mini-header,
+      body[data-device="tv"] .detail-version-select,
+      body[data-device="tv"] .cinema-dock-btn,
+      body[data-device="tv"] .cinema-end-overlay,
+      body[data-device="tv"] .cinema-overlay-btn,
+      body[data-device="tv"] .cinema-pause-bottom-curtain,
+      body[data-device="tv"] .cinema-top-hud-close,
+      body[data-device="tv"] .cinema-vol-popover,
+      body[data-device="tv"] .expandable-desc-box.is-expanded,
+      body[data-device="tv"] .search-autocomplete-box,
+      body[data-device="tv"] .search-genre-dropdown-overlay,
+      body[data-device="tv"] .season-toolbar-row {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
       }
@@ -5586,24 +5641,56 @@
       }
       body[data-device="tv"] .card {
         animation: none !important;
+        transition: none !important;
       }
       body[data-device="tv"] .grid .card,
       body[data-device="tv"] .carousel .card {
+        content-visibility: auto;
+        contain: layout style;
         contain-intrinsic-size: auto 220px;
       }
+      /* Niemals content-visibility oder z-index beim Fokuswechsel umschalten (verhindert sofortigen Layout-Reflow auf Fire TV / Android TV!) */
+      body[data-device="tv"] .grid .card.spatial-focus,
+      body[data-device="tv"] .grid .card:hover,
+      body[data-device="tv"] .carousel .card.spatial-focus,
+      body[data-device="tv"] .carousel .card:hover {
+        content-visibility: auto !important;
+        z-index: auto !important;
+      }
       body[data-device="tv"] .card-poster-wrap {
+        background: #0f172a !important;
         box-shadow: none !important;
-        transition: border-color 75ms linear, transform 75ms linear !important;
+        transition: none !important;
+        transform: none !important;
       }
       body[data-device="tv"] .card-poster-wrap img {
-        transition: opacity 0.14s ease !important;
+        transition: none !important;
       }
       body[data-device="tv"] .card.spatial-focus .card-poster-wrap {
-        transform: translateY(-2px);
-        box-shadow: 0 0 0 2.5px #38bdf8 !important;
+        transform: none !important;
+        border-color: #38bdf8 !important;
+        box-shadow: none !important;
+        outline: 3px solid #38bdf8 !important;
+        outline-offset: -3px !important;
       }
       body[data-device="tv"] .card.spatial-focus .card-poster-wrap img {
         transform: none !important;
+      }
+      body[data-device="tv"] .btn,
+      body[data-device="tv"] .f-pill,
+      body[data-device="tv"] .sidebar-menu-row,
+      body[data-device="tv"] .tv-elevator-btn,
+      body[data-device="tv"] .hero-btn-play,
+      body[data-device="tv"] .hero-btn-info,
+      body[data-device="tv"] .hero-btn-wishlist,
+      body[data-device="tv"] .hero-dot,
+      body[data-device="tv"] .hero-circle-arrow,
+      body[data-device="tv"] .media-mode-tab {
+        transition: none !important;
+      }
+      body[data-device="tv"] .hero-title-logo,
+      body[data-device="tv"] .hero-title {
+        filter: none !important;
       }
       body[data-device="tv"] .hero-curtain-shell,
       body[data-device="tv"] #heroBannerSlot + .section,
@@ -5618,7 +5705,7 @@
       }
       body[data-device="tv"] #heroBannerSlot + .section {
         transform: none !important;
-        transition: opacity 0.14s linear !important;
+        transition: none !important;
       }
       body[data-device="tv"] .detail-backdrop-layer.is-ken-burns-active {
         animation: none !important;
@@ -5634,11 +5721,16 @@
       body[data-device="tv"] .detail-cast-card,
       body[data-device="tv"] .detail-sim-card {
         box-shadow: none !important;
-        transition: border-color 75ms linear, transform 75ms linear !important;
+        transition: none !important;
+        transform: none !important;
       }
       body[data-device="tv"] .detail-cast-card.spatial-focus,
       body[data-device="tv"] .detail-sim-card.spatial-focus {
-        box-shadow: 0 0 0 2px #38bdf8 !important;
+        content-visibility: auto !important;
+        box-shadow: none !important;
+        transform: none !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: -2.5px !important;
       }
       body[data-device="tv"] .detail-cast-photo,
       body[data-device="tv"] .detail-cast-card.spatial-focus .detail-cast-photo {
@@ -5651,50 +5743,157 @@
       }
       body[data-device="tv"] .ep-row {
         box-shadow: none !important;
-        transition: border-color 75ms linear !important;
+        transition: none !important;
       }
       body[data-device="tv"] .ep-row:focus-within {
         box-shadow: none !important;
         transform: none !important;
       }
-      /* TV-GPU-Lite (60fps auf Mi Box / Fire TV): Echtzeit-backdrop-filter auf Scroll-Flächen, Drawern & Overlays durch edle Dunkel-Glas-Hintergründe ersetzen */
-      body[data-device="tv"] header,
-      body[data-device="tv"] .floating-filter-bar,
-      body[data-device="tv"] .sidebar-backdrop,
-      body[data-device="tv"] .sidebar-drawer,
-      body[data-device="tv"] .sidebar-section,
-      body[data-device="tv"] .modal-backdrop,
-      body[data-device="tv"] .submodal-backdrop,
-      body[data-device="tv"] .hero-btn-info,
-      body[data-device="tv"] .hero-btn-wishlist,
-      body[data-device="tv"] .hero-thumb-strip,
-      body[data-device="tv"] .expandable-desc-box.is-expanded,
-      body[data-device="tv"] .card-quick-save-btn,
-      body[data-device="tv"] .card-badge,
-      body[data-device="tv"] .tv-quick-jump-elevator,
-      body[data-device="tv"] .cinema-player-dock,
-      body[data-device="tv"] .cinema-top-hud,
-      body[data-device="tv"] #hudToast,
-      body[data-device="tv"] #busyOverlayBar,
-      body[data-device="tv"] #catalogFocusInfoBar {
-        backdrop-filter: none !important;
-        -webkit-backdrop-filter: none !important;
+      /* TV-GPU-Lite (60fps auf Mi Box / Fire TV): Teure Blend-Ebenen, Detail-Schatten & Transitions abschalten */
+      body[data-device="tv"] .detail-ambilight-glow,
+      body[data-device="tv"] .detail-scroll-dim-overlay {
+        display: none !important;
       }
-      body[data-device="tv"] header,
-      body[data-device="tv"] .floating-filter-bar {
-        background: rgba(8, 13, 24, 0.94) !important;
+      body[data-device="tv"] .detail-morph-enter .detail-content-body {
+        animation: none !important;
       }
-      body[data-device="tv"] .sidebar-drawer {
-        background: rgba(10, 16, 30, 0.97) !important;
+      body[data-device="tv"] .detail-hero-stage,
+      body[data-device="tv"] .detail-content-body,
+      body[data-device="tv"] .detail-sticky-mini-header,
+      body[data-device="tv"] .detail-stage-transitioning .detail-hero-stage,
+      body[data-device="tv"] .detail-stage-transitioning .detail-content-body {
+        transition: none !important;
+        transform: none !important;
       }
-      body[data-device="tv"] .sidebar-backdrop,
-      body[data-device="tv"] .modal-backdrop,
-      body[data-device="tv"] .submodal-backdrop {
-        background: rgba(2, 6, 18, 0.84) !important;
+      body[data-device="tv"] .detail-sticky-mini-header {
+        box-shadow: none !important;
+      }
+      body[data-device="tv"] .detail-btn-play-white,
+      body[data-device="tv"] .detail-btn-glass,
+      body[data-device="tv"] .detail-kicker-link,
+      body[data-device="tv"] .detail-version-select,
+      body[data-device="tv"] .detail-credit-pill {
+        transition: none !important;
+        box-shadow: none !important;
+      }
+      body[data-device="tv"] .detail-btn-play-white:hover,
+      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
+      body[data-device="tv"] .detail-btn-glass:hover,
+      body[data-device="tv"] .detail-btn-glass.spatial-focus,
+      body[data-device="tv"] .detail-kicker-link:hover,
+      body[data-device="tv"] .detail-kicker-link.spatial-focus {
+        transform: none !important;
+        box-shadow: none !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: 2px !important;
+      }
+      body[data-device="tv"] .detail-section-heading::before {
+        box-shadow: none !important;
+      }
+      body[data-device="tv"] .detail-section-block {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 320px;
+      }
+      body[data-device="tv"]:not([data-theme="light"]) header,
+      body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar {
+        background: rgba(8, 13, 24, 0.94);
+      }
+      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer {
+        background: rgba(10, 16, 30, 0.97);
+      }
+      body[data-device="tv"]:not([data-theme="light"]) .sidebar-backdrop,
+      body[data-device="tv"]:not([data-theme="light"]) .modal-backdrop,
+      body[data-device="tv"]:not([data-theme="light"]) .submodal-backdrop {
+        background: rgba(2, 6, 18, 0.84);
       }
       body[data-device="tv"] .hero-btn-info,
       body[data-device="tv"] .hero-btn-wishlist {
         background: rgba(15, 23, 42, 0.88) !important;
+      }
+      body[data-device="tv"] .hero-dot.active .hero-thumb-progress-fill {
+        animation-duration: 15s;
+        will-change: auto;
+      }
+      /* Klarer 10-Foot-Fokusrahmen auf dem TV (aus 3–4 m Entfernung sofort erkennbar, 0ms GPU-Kosten ohne Blur-Shadow) */
+      body[data-device="tv"] header .btn.spatial-focus,
+      body[data-device="tv"] header .media-mode-tab.spatial-focus,
+      body[data-device="tv"] header .brand-logo.spatial-focus,
+      body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
+      body[data-device="tv"] header #searchInput.spatial-focus,
+      body[data-device="tv"] header #searchInput:focus,
+      body[data-device="tv"] header .search-submit-btn.spatial-focus,
+      body[data-device="tv"] header .hero-hide-btn.spatial-focus,
+      body[data-device="tv"] .ff-tab-btn.spatial-focus,
+      body[data-device="tv"] .f-pill.spatial-focus,
+      body[data-device="tv"] .sort-chip.spatial-focus,
+      body[data-device="tv"] .sort-select.spatial-focus,
+      body[data-device="tv"] .mode-filter-select.spatial-focus,
+      body[data-device="tv"] .new-filter-select.spatial-focus,
+      body[data-device="tv"] .sidebar-menu-row.spatial-focus,
+      body[data-device="tv"] .tv-elevator-btn.spatial-focus,
+      body[data-device="tv"] .df-btn.spatial-focus,
+      body[data-device="tv"] .hero-btn-play.spatial-focus,
+      body[data-device="tv"] .hero-btn-info.spatial-focus,
+      body[data-device="tv"] .hero-btn-wishlist.spatial-focus,
+      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
+      body[data-device="tv"] .detail-btn-glass.spatial-focus,
+      body[data-device="tv"] .detail-version-select.spatial-focus,
+      body[data-device="tv"] .detail-credit-pill.spatial-focus {
+        box-shadow: none !important;
+        outline: 3px solid #38bdf8 !important;
+        outline-offset: 2px !important;
+      }
+      /* TV-Bildrand / Overscan-Sicherheitsrand (0 % / 2,5 % / 5 %): hält Header, Karten, Fokus-Leiste & Menüs im sichtbaren TV-Bereich, während Backdrops randlos bleiben */
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) header {
+        padding-top: calc(8px + var(--tg-safe-top, 0px) + var(--tv-os-y, 0px));
+        padding-left: calc(16px + var(--tg-safe-left, 0px) + var(--tv-os-x, 0px));
+        padding-right: calc(16px + var(--tg-safe-right, 0px) + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .section {
+        padding-left: calc(14px + var(--tv-os-x, 0px));
+        padding-right: calc(14px + var(--tv-os-x, 0px));
+        padding-bottom: calc(36px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .hero,
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .detail-hero-stage {
+        padding-left: calc(28px + var(--tv-os-x, 0px));
+        padding-right: calc(28px + var(--tv-os-x, 0px));
+        padding-bottom: calc(14px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .detail-content-body {
+        padding-left: calc(28px + var(--tv-os-x, 0px));
+        padding-right: calc(28px + var(--tv-os-x, 0px));
+        padding-bottom: calc(64px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .detail-sticky-mini-header {
+        padding-left: calc(28px + var(--tv-os-x, 0px));
+        padding-right: calc(28px + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .catalog-focus-info-bar {
+        bottom: calc(22px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .catalog-edge-trigger-left {
+        left: var(--tv-os-x, 0px);
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .catalog-edge-trigger-right {
+        right: var(--tv-os-x, 0px);
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .sidebar-drawer.open {
+        padding-left: var(--tv-os-x, 0px);
+        padding-top: var(--tv-os-y, 0px);
+        padding-bottom: var(--tv-os-y, 0px);
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-visible,
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.has-subpanel,
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-hover-expanded {
+        right: var(--tv-os-x, 0px);
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #hudToast {
+        bottom: calc(18px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #smartPageIndicatorBtn {
+        right: calc(14px + var(--tv-os-x, 0px));
+        bottom: calc(16px + var(--tv-os-y, 0px));
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->

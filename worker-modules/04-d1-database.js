@@ -200,6 +200,7 @@
     memoryFallback.delete("d1_vip_discover_rows_m");
     memoryFallback.delete("d1_vip_discover_rows_s");
     memoryFallback.delete("d1_catalog_preseed_cache");
+    memoryFallback.delete("d1_catalog_preseed_ver_cache");
     memoryFallback.delete("d1_all_series_ep_map_cache");
     memoryFallback.delete("d1_admin_media_list_cache_m");
     memoryFallback.delete("d1_admin_media_list_cache_s");
@@ -3900,15 +3901,16 @@
           try {
             let bestTv = null;
             for (const lang of ["de-DE", "en-US", ""]) {
+              if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(36)) break;
               const langParam = lang ? `&language=${lang}` : "";
               const res = await fetchWithTimeout(
                 `https://api.themoviedb.org/3/search/tv?query=${encodeURIComponent(cleanLookupTitle)}&include_adult=false${langParam}`,
                 { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
                 3500
               );
-              if (res.ok) {
-                const data = await res.json();
-                const tvResults = Array.isArray(data.results) ? data.results : [];
+              if (res && res.ok) {
+                const data = await res.json().catch(() => null);
+                const tvResults = Array.isArray(data?.results) ? data.results : [];
                 if (tvResults.length > 0) {
                   if (isWrongBlackBox2014) {
                     bestTv = tvResults.find(r => Number((r.first_air_date || "").slice(0, 4)) >= 2020 && r.poster_path) ||
@@ -3921,6 +3923,8 @@
                   }
                   if (bestTv && Number(bestTv.id) && Number(bestTv.id) !== sid) break;
                 }
+              } else {
+                cancelResponseBody(res);
               }
             }
             if (bestTv && Number(bestTv.id) && Number(bestTv.id) !== sid) {
@@ -3950,14 +3954,18 @@
                 { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
                 3500
               );
-              if (imgRes.ok) {
-                const imgData = await imgRes.json();
-                foundPosterPath = imgData.poster_path ||
-                  imgData.images?.posters?.[0]?.file_path ||
-                  (imgData.seasons || []).find(s => s && s.poster_path)?.poster_path ||
-                  imgData.backdrop_path ||
-                  imgData.images?.backdrops?.[0]?.file_path ||
-                  null;
+              if (imgRes && imgRes.ok) {
+                const imgData = await imgRes.json().catch(() => null);
+                if (imgData) {
+                  foundPosterPath = imgData.poster_path ||
+                    imgData.images?.posters?.[0]?.file_path ||
+                    (imgData.seasons || []).find(s => s && s.poster_path)?.poster_path ||
+                    imgData.backdrop_path ||
+                    imgData.images?.backdrops?.[0]?.file_path ||
+                    null;
+                }
+              } else {
+                cancelResponseBody(imgRes);
               }
             }
             if (!foundPosterPath) {

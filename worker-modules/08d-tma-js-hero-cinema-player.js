@@ -783,6 +783,9 @@
           const catcher = document.getElementById("heroForegroundStageCatcher");
           if (catcher) catcher.classList.remove("is-cursor-idle");
         }
+        if (typeof window.syncNativeKeepScreenOnClient === "function") {
+          window.syncNativeKeepScreenOnClient();
+        }
 
         const curHero = (state && Array.isArray(state.heroSlides)) ? (state.heroSlides[state.heroIndex] || state.heroSlides[0]) : null;
         const heroTitle = curHero ? String(curHero.title || curHero.name || "").trim() : "";
@@ -2278,7 +2281,8 @@
         if (typeof document !== "undefined" && document.hidden) return;
         if (state.heroHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
-        const intervalMs = 7000;
+        const isTvHeroCalm = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
+        const intervalMs = isTvHeroCalm ? 15000 : 7000;
         heroRotationTimer = setInterval(() => {
           if (typeof document !== "undefined" && document.hidden) return;
           if (typeof window !== "undefined" && window._tmaAppDeactivated) return;
@@ -2819,27 +2823,27 @@
         if (document.body && document.body.getAttribute("data-device") === "tv") return;
         const reqSeq = ++_heroAmbilightReqSeq;
         const sampleUrl = String(backdropUrl).replace(/\\/t\\/p\\/(?:w1280|w780|original)\\//i, "/t/p/w300/");
+        const setAmbiVarsIfChanged = (el, pal) => {
+          if (!el || !el.style) return;
+          if (el.style.getPropertyValue("--ambi-1") !== pal.c1) el.style.setProperty("--ambi-1", pal.c1);
+          if (el.style.getPropertyValue("--ambi-2") !== pal.c2) el.style.setProperty("--ambi-2", pal.c2);
+          if (el.style.getPropertyValue("--ambi-3") !== pal.c3) el.style.setProperty("--ambi-3", pal.c3);
+        };
         const applyPalette = (pal) => {
           if (!pal) return;
           const nextSig = pal.c1 + "|" + pal.c2 + "|" + pal.c3;
           if (document.body && _lastAppliedBodyAmbiSig !== nextSig) {
             _lastAppliedBodyAmbiSig = nextSig;
-            document.body.style.setProperty("--ambi-1", pal.c1);
-            document.body.style.setProperty("--ambi-2", pal.c2);
-            document.body.style.setProperty("--ambi-3", pal.c3);
+            setAmbiVarsIfChanged(document.body, pal);
           }
           const target = document.getElementById("heroStageWrapEl") || document.querySelector(".hero-stage-wrap");
           if (target) {
-            target.style.setProperty("--ambi-1", pal.c1);
-            target.style.setProperty("--ambi-2", pal.c2);
-            target.style.setProperty("--ambi-3", pal.c3);
+            setAmbiVarsIfChanged(target, pal);
             target.classList.toggle("hero-bright-backdrop", Boolean(pal.isBrightLeft));
           }
           const detailStage = document.getElementById("detailHeroStageEl");
           if (detailStage) {
-            detailStage.style.setProperty("--ambi-1", pal.c1);
-            detailStage.style.setProperty("--ambi-2", pal.c2);
-            detailStage.style.setProperty("--ambi-3", pal.c3);
+            setAmbiVarsIfChanged(detailStage, pal);
             detailStage.classList.toggle("hero-bright-backdrop", Boolean(pal.isBrightLeft));
           }
         };
@@ -2853,6 +2857,7 @@
           img.referrerPolicy = "no-referrer";
           img.decoding = "async";
           img.onload = function () {
+            if (reqSeq !== _heroAmbilightReqSeq) return;
             try {
               const w = 24;
               const h = 14;

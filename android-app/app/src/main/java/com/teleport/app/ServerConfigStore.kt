@@ -18,13 +18,18 @@ object ServerConfigStore {
     fun detectDevicePlatform(context: Context): String {
         val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
         val model = (Build.MODEL ?: "").lowercase()
-        if (manufacturer.contains("amazon") && (model.startsWith("aft") || model.contains("fire"))) {
-            return "FireTV"
-        }
         val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         val isTvUiMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
         val hasLeanback = context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         val hasTouch = context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        val hasAmazonFireTvFeature = context.packageManager.hasSystemFeature("amazon.hardware.fire_tv")
+
+        if (manufacturer.contains("amazon")) {
+            if (hasAmazonFireTvFeature || model.startsWith("aft") || isTvUiMode || (hasLeanback && !hasTouch)) {
+                return "FireTV"
+            }
+            return "Mobile"
+        }
         if (isTvUiMode || (hasLeanback && !hasTouch)) {
             return "AndroidTV"
         }

@@ -1849,7 +1849,7 @@
             hydratedFromStorage = true;
           }
         }
-        const isFreshWishlistCache = !hydratedFromStorage && hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
+        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
         if (!forceRefresh && isFreshWishlistCache) {
           renderWishlistViewDomOnly();
           return;

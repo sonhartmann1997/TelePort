@@ -19,10 +19,12 @@
       window.addEventListener("wheel", () => { userScrolledRecently = true; }, { passive: true });
       window.addEventListener("touchmove", () => { userScrolledRecently = true; }, { passive: true });
 
+      let _activeCardSubnavEl = null;
       function clearCardSubnavState(exceptCard = null) {
-        document.querySelectorAll(".card.card-subnav-active").forEach(c => {
-          if (c !== exceptCard) c.classList.remove("card-subnav-active");
-        });
+        if (_activeCardSubnavEl && _activeCardSubnavEl !== exceptCard) {
+          try { _activeCardSubnavEl.classList.remove("card-subnav-active"); } catch (_e) {}
+          _activeCardSubnavEl = null;
+        }
       }
 
       function isCardSubElement(el) {
@@ -358,7 +360,7 @@
           catalogFocusBarSyncTimer = setTimeout(() => {
             catalogFocusBarSyncTimer = null;
             syncCatalogFocusInfoBarClient();
-          }, 60);
+          }, 180);
         } else if (typeof requestAnimationFrame === "function") {
           catalogFocusBarSyncRaf = requestAnimationFrame(() => {
             catalogFocusBarSyncRaf = 0;
@@ -723,26 +725,26 @@
         const resultsGridVisible = Boolean(resultsGridEl && resultsGridEl.offsetParent !== null);
         const isModalScope = scopeRoot === modalEl;
         return nodes.filter(el => {
-          if (el.disabled) return false;
+          if (el.disabled || el.hidden || el.style.display === "none") return false;
           if (!state.sidebarOpen && sidebarEl && sidebarEl.contains(el)) return false;
           const cl = el.classList;
-          const isGridCard = Boolean(cl && cl.contains("card") && resultsGridEl && resultsGridEl.contains(el));
-          if (isGridCard) {
-            if (!resultsGridVisible) return false;
-            return el.style.display !== "none" && !el.hidden;
-          }
-          if (isModalScope && cl && (cl.contains("detail-cast-card") || cl.contains("detail-sim-card") || cl.contains("ep-title"))) {
-            if (el.style.display === "none" || el.hidden) return false;
-            const mr = getCachedSpatialRect(el);
-            return mr.width > 4 && mr.height > 4;
-          }
-          if (el.closest && el.closest(".hero-curtain-shell.is-collapsed")) return false;
-          if (el.closest && el.closest(".detail-sticky-mini-header:not(.is-visible)")) return false;
-          // Player-Controls, Top-HUD, Pause- & Endcard-Overlays dürfen NUR fokussierbar sein, wenn der Trailer-Player im Vordergrund aktiv ist!
-          if (el.closest && el.closest(".detail-cinema-player-dock, .hero-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
           if (cl && (cl.contains("cinema-dock-btn") || cl.contains("cinema-dock-scrubber") || cl.contains("cinema-vol-step-btn") || cl.contains("cinema-top-hud-close") || cl.contains("cinema-pause-center-btn") || cl.contains("cinema-overlay-btn"))) return false;
+          if (el.closest) {
+            if (el.closest(".hero-curtain-shell.is-collapsed")) return false;
+            if (el.closest(".detail-sticky-mini-header:not(.is-visible)")) return false;
+            // Player-Controls, Top-HUD, Pause- & Endcard-Overlays dürfen NUR fokussierbar sein, wenn der Trailer-Player im Vordergrund aktiv ist!
+            if (el.closest(".detail-cinema-player-dock, .hero-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
+          }
           if (cl && cl.contains("tv-elevator-btn")) {
             return !(document.body && document.body.classList.contains("in-hero-slider")) && !isModalActive;
+          }
+          const isGridCard = Boolean(cl && cl.contains("card") && resultsGridEl && resultsGridEl.contains(el));
+          if (isGridCard) {
+            return resultsGridVisible;
+          }
+          if (isModalScope && cl && (cl.contains("detail-cast-card") || cl.contains("detail-sim-card") || cl.contains("ep-title"))) {
+            const mr = getCachedSpatialRect(el);
+            return mr.width > 4 && mr.height > 4;
           }
           const r = getCachedSpatialRect(el);
           const minDim = (cl && cl.contains("hero-dot")) ? 2 : 4;
@@ -802,6 +804,9 @@
       }
 
       let _stickyHeaderResizeRafPending = false;
+      let _cachedGridColsMeta = { grid: null, childCount: 0, width: 0, cols: 0 };
+      let _cachedStickyHeaderBottomPx = 0;
+      let _cachedStickyMetaTs = 0;
       window.addEventListener("resize", () => {
         if (_stickyHeaderResizeRafPending) return;
         _stickyHeaderResizeRafPending = true;
@@ -809,6 +814,9 @@
           _stickyHeaderResizeRafPending = false;
           _lastVerifiedCatalogRowTop = null;
           _lastVerifiedCatalogScrollY = -1;
+          _cachedGridColsMeta.cols = 0;
+          _cachedStickyHeaderBottomPx = 0;
+          _cachedStickyMetaTs = 0;
           invalidateSpatialTickRectCache();
           syncStickyHeaderCssVars();
         });
@@ -817,23 +825,30 @@
 
       function getStickyTopObstructionOffset(el, navDir = "down") {
         let topObstruction = 0;
-
-        const headerEl = document.querySelector("header");
-        if (headerEl) {
-          const hr = getCachedSpatialRect(headerEl);
-          if (hr.height > 0 && hr.bottom > topObstruction) {
-            topObstruction = hr.bottom;
-          }
-        }
-
-        const searchOuter = document.querySelector(".search-bar-outer");
-        if (searchOuter && !(el && el.closest && el.closest(".search-bar-outer"))) {
-          const sr = getCachedSpatialRect(searchOuter);
-          if (sr.height > 0 && sr.bottom > topObstruction) {
-            const cs = window.getComputedStyle(searchOuter);
-            if (cs.position === "sticky" || cs.position === "fixed") {
-              topObstruction = sr.bottom;
+        const nowTs = Date.now();
+        if (_cachedStickyHeaderBottomPx > 0 && (nowTs - _cachedStickyMetaTs) < 1500) {
+          topObstruction = _cachedStickyHeaderBottomPx;
+        } else {
+          const headerEl = document.querySelector("header");
+          if (headerEl) {
+            const hr = getCachedSpatialRect(headerEl);
+            if (hr.height > 0 && hr.bottom > topObstruction) {
+              topObstruction = hr.bottom;
             }
+          }
+          const searchOuter = document.querySelector(".search-bar-outer");
+          if (searchOuter && !(el && el.closest && el.closest(".search-bar-outer"))) {
+            const sr = getCachedSpatialRect(searchOuter);
+            if (sr.height > 0 && sr.bottom > topObstruction) {
+              const cs = window.getComputedStyle(searchOuter);
+              if (cs.position === "sticky" || cs.position === "fixed") {
+                topObstruction = sr.bottom;
+              }
+            }
+          }
+          if (topObstruction > 0) {
+            _cachedStickyHeaderBottomPx = topObstruction;
+            _cachedStickyMetaTs = nowTs;
           }
         }
 
@@ -841,8 +856,8 @@
         if (filterBar && !(el && el.closest && el.closest(".floating-filter-bar"))) {
           const fr = getCachedSpatialRect(filterBar);
           if (fr.height > 0) {
-            const cs = window.getComputedStyle(filterBar);
-            if (cs.position === "sticky" || cs.position === "fixed") {
+            const fbPos = filterBar._cachedStickyPos || (filterBar._cachedStickyPos = window.getComputedStyle(filterBar).position);
+            if (fbPos === "sticky" || fbPos === "fixed") {
               if (fr.bottom > topObstruction) {
                 topObstruction = fr.bottom;
               }
@@ -863,6 +878,7 @@
 
       let _lastVerifiedCatalogRowTop = null;
       let _lastVerifiedCatalogScrollY = -1;
+      let _pendingSpatialScrollVerifyRaf = 0;
 
       function getSpatialScrollBehaviorClient() {
         return (document.body && document.body.getAttribute("data-device") === "tv") ? "auto" : "smooth";
@@ -870,19 +886,43 @@
 
       function useSpatialScrollIntoView(el, navDir = lastSpatialNavDir) {
         if (!el) return;
+        if (_pendingSpatialScrollVerifyRaf && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(_pendingSpatialScrollVerifyRaf);
+          _pendingSpatialScrollVerifyRaf = 0;
+        }
         const applyScrollPass = (isVerifyPass = false) => {
           try {
             if (isVerifyPass) invalidateSpatialTickRectCache();
-            const modalBackdrop = el.closest ? el.closest(".modal-backdrop") : null;
-            const sidebarBody = el.closest ? el.closest(".sidebar-body") : null;
-            const acBox = el.closest ? el.closest(".search-autocomplete-box") : null;
-            const dialogBox = el.closest ? el.closest("#customDialogRoot") : null;
+            // O(1) TV-Fast-Path GANZ OBEN: Direkt im Hauptkatalog-Raster (#resultsGridContainer) gibt es weder
+            // horizontale Detail-Slider noch innere Scrollboxen – erspart 8x scrollHeight/getComputedStyle Forced-Reflow bei jedem Tastendruck!
+            const isCatalogGridCard = Boolean(
+              el.classList &&
+              el.classList.contains("card") &&
+              el.parentElement &&
+              el.parentElement.id === "resultsGridContainer"
+            );
+            const curScrollYFast = window.scrollY || window.pageYOffset || 0;
+            if (
+              !isVerifyPass &&
+              isCatalogGridCard &&
+              (navDir === "left" || navDir === "right") &&
+              _lastVerifiedCatalogRowTop !== null &&
+              Math.abs(curScrollYFast - _lastVerifiedCatalogScrollY) < 2 &&
+              Math.abs(el.offsetTop - _lastVerifiedCatalogRowTop) < 12
+            ) {
+              return false;
+            }
+
+            const modalBackdrop = isCatalogGridCard ? null : (el.closest ? el.closest(".modal-backdrop") : null);
+            const sidebarBody = isCatalogGridCard ? null : (el.closest ? el.closest(".sidebar-body") : null);
+            const acBox = isCatalogGridCard ? null : (el.closest ? el.closest(".search-autocomplete-box") : null);
+            const dialogBox = isCatalogGridCard ? null : (el.closest ? el.closest("#customDialogRoot") : null);
 
             let didMutateScroll = false;
 
             // 0. Horizontale Slider-Tracks (.detail-cast-track, .detail-similar-track, .season-toolbar-row, .detail-credits-strip)
             // immer zuerst horizontal nachscrollen, damit fokussierte Karten niemals seitlich außerhalb des Sichtfeldes wandern!
-            const horizTrack = el.closest
+            const horizTrack = (!isCatalogGridCard && el.closest)
               ? el.closest(".detail-cast-track, .detail-similar-track, .season-toolbar-row, .detail-credits-strip")
               : null;
             if (horizTrack) {
@@ -905,39 +945,41 @@
             }
 
             // 0b. Innere vertikale Scrollboxen (z.B. .worlds-portal-grid, Genre-Dropdown, Personen-Spotlight, Sub-Modals)
-            // automatisch mitscrollen, damit fokussierte Einträge niemals aus inneren Scroll-Containern herauswandern!
-            let innerScrollParent = el.parentElement;
-            let walkDepth = 0;
-            while (
-              innerScrollParent &&
-              walkDepth < 8 &&
-              innerScrollParent !== document.body &&
-              innerScrollParent !== document.documentElement &&
-              innerScrollParent !== modalBackdrop &&
-              innerScrollParent !== sidebarBody &&
-              !(innerScrollParent.classList && innerScrollParent.classList.contains("sidebar-sub-body"))
-            ) {
-              if (innerScrollParent.scrollHeight > innerScrollParent.clientHeight + 2) {
-                const oy = window.getComputedStyle(innerScrollParent).overflowY;
-                if (oy === "auto" || oy === "scroll") {
-                  const boxRect = innerScrollParent.getBoundingClientRect();
-                  const elRectInner = el.getBoundingClientRect();
-                  const padY = 10;
-                  const prevInnerTop = innerScrollParent.scrollTop;
-                  if (elRectInner.top < boxRect.top + padY) {
-                    innerScrollParent.scrollTop += (elRectInner.top - (boxRect.top + padY));
-                  } else if (elRectInner.bottom > boxRect.bottom - padY) {
-                    innerScrollParent.scrollTop += (elRectInner.bottom - (boxRect.bottom - padY));
+            // Für Hauptkatalog-Karten überspringen (liegen direkt im Dokument-Flow -> vermeidet synchronen Reflow!)
+            if (!isCatalogGridCard) {
+              let innerScrollParent = el.parentElement;
+              let walkDepth = 0;
+              while (
+                innerScrollParent &&
+                walkDepth < 8 &&
+                innerScrollParent !== document.body &&
+                innerScrollParent !== document.documentElement &&
+                innerScrollParent !== modalBackdrop &&
+                innerScrollParent !== sidebarBody &&
+                !(innerScrollParent.classList && innerScrollParent.classList.contains("sidebar-sub-body"))
+              ) {
+                if (innerScrollParent.scrollHeight > innerScrollParent.clientHeight + 2) {
+                  const oy = window.getComputedStyle(innerScrollParent).overflowY;
+                  if (oy === "auto" || oy === "scroll") {
+                    const boxRect = innerScrollParent.getBoundingClientRect();
+                    const elRectInner = el.getBoundingClientRect();
+                    const padY = 10;
+                    const prevInnerTop = innerScrollParent.scrollTop;
+                    if (elRectInner.top < boxRect.top + padY) {
+                      innerScrollParent.scrollTop += (elRectInner.top - (boxRect.top + padY));
+                    } else if (elRectInner.bottom > boxRect.bottom - padY) {
+                      innerScrollParent.scrollTop += (elRectInner.bottom - (boxRect.bottom - padY));
+                    }
+                    if (Math.abs(innerScrollParent.scrollTop - prevInnerTop) > 1) {
+                      didMutateScroll = true;
+                      invalidateSpatialTickRectCache();
+                    }
+                    break;
                   }
-                  if (Math.abs(innerScrollParent.scrollTop - prevInnerTop) > 1) {
-                    didMutateScroll = true;
-                    invalidateSpatialTickRectCache();
-                  }
-                  break;
                 }
+                innerScrollParent = innerScrollParent.parentElement;
+                walkDepth++;
               }
-              innerScrollParent = innerScrollParent.parentElement;
-              walkDepth++;
             }
 
             if (modalBackdrop) {
@@ -1062,7 +1104,7 @@
                 el.closest(".floating-filter-bar")
               )
             );
-            const curScrollY = window.scrollY || window.pageYOffset || 0;
+            const curScrollY = curScrollYFast;
             if (inTopZone) {
               _lastVerifiedCatalogRowTop = null;
               _lastVerifiedCatalogScrollY = -1;
@@ -1070,25 +1112,6 @@
                 window.scrollTo({ top: 0, behavior: "auto" });
                 invalidateSpatialTickRectCache();
               }
-              return false;
-            }
-
-            // O(1) TV-Fast-Path: Bei Links/Rechts innerhalb derselben bereits sichtbar geprüften Kartenreihe im Hauptkatalog
-            // sind Header-/Filterbar-Messung und Vertikal-Scroll komplett überflüssig!
-            const isCatalogGridCard = Boolean(
-              el.classList &&
-              el.classList.contains("card") &&
-              el.parentElement &&
-              el.parentElement.id === "resultsGridContainer"
-            );
-            if (
-              !isVerifyPass &&
-              isCatalogGridCard &&
-              (navDir === "left" || navDir === "right") &&
-              _lastVerifiedCatalogRowTop !== null &&
-              Math.abs(curScrollY - _lastVerifiedCatalogScrollY) < 2 &&
-              Math.abs(el.offsetTop - _lastVerifiedCatalogRowTop) < 12
-            ) {
               return false;
             }
 
@@ -1153,13 +1176,16 @@
         // 1. Sofortiger Scroll-Durchlauf
         const didScroll = applyScrollPass(false);
 
-        // 2. Post-Scroll-Verifikation im nächsten Frame (bis zu 2 Frames, falls content-visibility beim Reinscrollen die Reihenhöhe anpasst)
+        // 2. Post-Scroll-Verifikation im nächsten Frame (abbrechbar & auf TV auf max. 1 Frame begrenzt gegen Reflow-Stau)
         if (didScroll && typeof window.requestAnimationFrame === "function") {
-          window.requestAnimationFrame(() => {
+          const isTvDevPass = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+          _pendingSpatialScrollVerifyRaf = window.requestAnimationFrame(() => {
+            _pendingSpatialScrollVerifyRaf = 0;
             if (currentSpatialEl !== el) return;
             const didAdjust = applyScrollPass(true);
-            if (didAdjust) {
-              window.requestAnimationFrame(() => {
+            if (didAdjust && !isTvDevPass) {
+              _pendingSpatialScrollVerifyRaf = window.requestAnimationFrame(() => {
+                _pendingSpatialScrollVerifyRaf = 0;
                 if (currentSpatialEl === el) {
                   applyScrollPass(true);
                 }
@@ -1204,9 +1230,52 @@
         }
       }
 
+      let _cachedTvElevBoxEl = null;
+
       function setSpatialFocus(el, scrollIntoView = true, navDir = lastSpatialNavDir) {
         if (!el) return;
         clearAllSpatialFocusClasses(el);
+        const isDirectCatalogCard = Boolean(
+          el.classList &&
+          el.classList.contains("card") &&
+          el.parentElement &&
+          el.parentElement.id === "resultsGridContainer"
+        );
+        const isTvModeFast = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+
+        if (isDirectCatalogCard) {
+          if (
+            document.activeElement &&
+            document.activeElement !== el &&
+            document.activeElement !== document.body &&
+            typeof document.activeElement.blur === "function"
+          ) {
+            try { document.activeElement.blur(); } catch (e) {}
+          }
+          currentSpatialEl = el;
+          currentSpatialEl.classList.add("spatial-focus");
+          _activeSpatialFocusEls.add(currentSpatialEl);
+          if (_cachedTvElevBoxEl && !document.body.contains(_cachedTvElevBoxEl)) {
+            _cachedTvElevBoxEl = null;
+          }
+          const elevBox = _cachedTvElevBoxEl || (_cachedTvElevBoxEl = document.getElementById("tvQuickJumpElevator"));
+          if (elevBox && (elevBox.classList.contains("is-visible") || elevBox.classList.contains("is-hover-expanded"))) {
+            elevBox.classList.remove("is-visible", "is-hover-expanded");
+          }
+          clearCardSubnavState(null);
+          if (!isTvModeFast && typeof window.syncActiveCardMarquee === "function") {
+            window.syncActiveCardMarquee(el);
+          }
+          if (searchShortcutReturnCardEl) {
+            searchShortcutReturnCardEl = null;
+          }
+          if (scrollIntoView) {
+            useSpatialScrollIntoView(el, navDir);
+          }
+          scheduleCatalogFocusInfoBarSyncClient();
+          return;
+        }
+
         const isTargetInSearchDropdown = Boolean(
           el.closest && (el.closest("#searchAutocompleteBox") || el.closest("#searchGenreDropdownOverlay"))
         );
@@ -1225,7 +1294,10 @@
         if (typeof syncCinemaVolPopoverFocusStateClient === "function") {
           syncCinemaVolPopoverFocusStateClient(currentSpatialEl);
         }
-        const elevBox = document.getElementById("tvQuickJumpElevator");
+        if (_cachedTvElevBoxEl && !document.body.contains(_cachedTvElevBoxEl)) {
+          _cachedTvElevBoxEl = null;
+        }
+        const elevBox = _cachedTvElevBoxEl || (_cachedTvElevBoxEl = document.getElementById("tvQuickJumpElevator"));
         if (elevBox) {
           const goingIntoElev = Boolean(el.closest && el.closest("#tvQuickJumpElevator"));
           if (goingIntoElev) {
@@ -1249,7 +1321,10 @@
         }
         const parentCard = isCardSubElement(el) ? el.closest(".card") : null;
         clearCardSubnavState(parentCard);
-        if (parentCard) parentCard.classList.add("card-subnav-active");
+        if (parentCard) {
+          parentCard.classList.add("card-subnav-active");
+          _activeCardSubnavEl = parentCard;
+        }
         if (typeof window.syncActiveCardMarquee === "function") {
           window.syncActiveCardMarquee(parentCard || el);
         }
@@ -1572,98 +1647,155 @@
       let edgePushLastStepAt = 0;
       let edgePushArrivedEl = null;
       let edgePushArrivedAt = 0;
+      let _tvLastRepeatStepAt = 0;
+
+      function getCachedGridColumnCountClient(parentGrid) {
+        if (!parentGrid) return 1;
+        const winW = window.innerWidth || 1024;
+        const childLen = parentGrid.children ? parentGrid.children.length : 0;
+        if (
+          _cachedGridColsMeta.grid === parentGrid &&
+          _cachedGridColsMeta.width === winW &&
+          _cachedGridColsMeta.childCount === childLen &&
+          _cachedGridColsMeta.cols > 0
+        ) {
+          return _cachedGridColsMeta.cols;
+        }
+        let firstCard = null;
+        let cols = 0;
+        let firstTop = 0;
+        const chs = parentGrid.children;
+        for (let i = 0; i < chs.length && cols < 20; i++) {
+          const c = chs[i];
+          if (!c.classList || !c.classList.contains("card")) continue;
+          if (!firstCard) {
+            firstCard = c;
+            firstTop = c.offsetTop;
+            cols = 1;
+          } else if (Math.abs(c.offsetTop - firstTop) < 28) {
+            cols++;
+          } else {
+            break;
+          }
+        }
+        const safeCols = Math.max(1, cols);
+        _cachedGridColsMeta = { grid: parentGrid, childCount: childLen, width: winW, cols: safeCols };
+        return safeCols;
+      }
+
+      function stepCardSiblingByOffsetClient(startCard, delta) {
+        if (!startCard || !delta) return null;
+        let cur = startCard;
+        let stepsLeft = Math.abs(delta);
+        const forward = delta > 0;
+        let lastSeenCard = null;
+        while (cur && stepsLeft > 0) {
+          cur = forward ? cur.nextElementSibling : cur.previousElementSibling;
+          if (!cur) break;
+          if (cur.classList && cur.classList.contains("card")) {
+            lastSeenCard = cur;
+            stepsLeft--;
+          }
+        }
+        return stepsLeft === 0 ? cur : null;
+      }
 
       function moveSpatialFocus(dir, suppressScroll = false, isRepeatEvent = false) {
+        // Anti-Nachlauf auf Android TV / Fire TV: Bei gedrückter Pfeiltaste (ev.repeat) max. 1 Schritt alle 55ms
+        // verhindert Event-Stau in der WebView-Queue, während einzelne Klicks (!isRepeatEvent) 0ms sofort reagieren!
+        const isTvNavDev = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        if (isRepeatEvent && isTvNavDev) {
+          const nowRep = Date.now();
+          if (nowRep - _tvLastRepeatStepAt < 55) return;
+          _tvLastRepeatStepAt = nowRep;
+        } else {
+          _tvLastRepeatStepAt = Date.now();
+        }
         engageKeyboardNavMode();
         lastSpatialNavDir = dir || "down";
         invalidateSpatialTickRectCache();
 
-        // O(1) Android-TV / Fire-TV Fast-Path innerhalb eines Katalog-Kartenrasters (.grid):
-        // Vermeidet komplette DOM-Abfrage + 500x getComputedStyle/getBoundingClientRect bei normaler D-Pad-Steuerung im Raster!
-        // Greift NUR, wenn das aktuell fokussierte Cover noch im Sichtbereich liegt (sonst greift Viewport-Recovery!).
-        const _curFastRect = (currentSpatialEl && document.body && document.body.contains(currentSpatialEl))
-          ? currentSpatialEl.getBoundingClientRect()
-          : null;
-        const _isCurFastOffscreen = Boolean(
-          _curFastRect && (_curFastRect.bottom < 64 || _curFastRect.top > window.innerHeight - 24)
-        );
+        // Echtes O(1) Android-TV / Fire-TV Fast-Path innerhalb eines Katalog-Kartenrasters (.grid/.carousel):
+        // Kein Array-Rebuild über alle Kinder, kein 20x offsetTop-Scan, kein getBoundingClientRect-Zwang bei verifizierter Reihe!
         if (
           currentSpatialEl &&
           !userScrolledRecently &&
-          !_isCurFastOffscreen &&
           !state.sidebarOpen &&
           currentSpatialEl.classList &&
           currentSpatialEl.classList.contains("card") &&
           document.body.contains(currentSpatialEl)
         ) {
-          const elevHoverFast = document.getElementById("tvQuickJumpElevator");
-          const hasBlockingFastOverlay = Boolean(
-            (elevHoverFast && elevHoverFast.classList.contains("is-hover-expanded")) ||
-            isManualNoTmdbModalOpenClient() ||
-            document.getElementById("customDialogRoot")?.firstElementChild ||
-            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
-            document.getElementById("modalRoot")?.firstElementChild ||
-            document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
-            document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")
-          );
-          if (!hasBlockingFastOverlay) {
-            const parentGrid = currentSpatialEl.parentElement;
-            if (parentGrid && parentGrid.classList && (parentGrid.classList.contains("carousel") || parentGrid.classList.contains("grid"))) {
-              const gridChildren = parentGrid.children;
-              const cards = [];
-              let curIdx = -1;
-              for (let i = 0; i < gridChildren.length; i++) {
-                const ch = gridChildren[i];
-                if (ch.classList && ch.classList.contains("card")) {
-                  if (ch === currentSpatialEl) curIdx = cards.length;
-                  cards.push(ch);
-                }
+          const parentGrid = currentSpatialEl.parentElement;
+          const isGridParent = Boolean(parentGrid && parentGrid.classList && (parentGrid.classList.contains("carousel") || parentGrid.classList.contains("grid")));
+          if (isGridParent) {
+            const elevHoverFast = document.getElementById("tvQuickJumpElevator");
+            const hasBlockingFastOverlay = Boolean(
+              (elevHoverFast && elevHoverFast.classList.contains("is-hover-expanded")) ||
+              isManualNoTmdbModalOpenClient() ||
+              document.getElementById("customDialogRoot")?.firstElementChild ||
+              document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+              document.getElementById("lightboxRoot")?.firstElementChild ||
+              document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+              document.getElementById("modalRoot")?.firstElementChild ||
+              document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
+              document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")
+            );
+            if (!hasBlockingFastOverlay) {
+              const curWinYFast = window.scrollY || window.pageYOffset || 0;
+              const isRowAlreadyVerified = Boolean(
+                parentGrid.id === "resultsGridContainer" &&
+                _lastVerifiedCatalogRowTop !== null &&
+                Math.abs(curWinYFast - _lastVerifiedCatalogScrollY) < 2 &&
+                Math.abs(currentSpatialEl.offsetTop - _lastVerifiedCatalogRowTop) < 12
+              );
+              let isCurFastOffscreen = false;
+              if (!isRowAlreadyVerified) {
+                const curFastRect = currentSpatialEl.getBoundingClientRect();
+                isCurFastOffscreen = curFastRect.bottom < 64 || curFastRect.top > window.innerHeight - 24;
               }
-              if (curIdx !== -1) {
+              if (!isCurFastOffscreen) {
                 const curTop = currentSpatialEl.offsetTop;
-                if (dir === "right" && curIdx + 1 < cards.length) {
-                  const nextCard = cards[curIdx + 1];
-                  if (Math.abs(nextCard.offsetTop - curTop) < 28) {
+                if (dir === "right") {
+                  const nextCard = stepCardSiblingByOffsetClient(currentSpatialEl, 1);
+                  if (nextCard && Math.abs(nextCard.offsetTop - curTop) < 28) {
                     edgePushLastStepAt = Date.now();
                     edgePushArrivedEl = null;
                     setSpatialFocus(nextCard, !suppressScroll, "right");
                     return;
                   }
-                } else if (dir === "left" && curIdx > 0) {
-                  const prevCard = cards[curIdx - 1];
-                  if (Math.abs(prevCard.offsetTop - curTop) < 28) {
+                } else if (dir === "left") {
+                  const prevCard = stepCardSiblingByOffsetClient(currentSpatialEl, -1);
+                  if (prevCard && Math.abs(prevCard.offsetTop - curTop) < 28) {
                     edgePushLastStepAt = Date.now();
                     edgePushArrivedEl = null;
                     setSpatialFocus(prevCard, !suppressScroll, "left");
                     return;
                   }
                 } else if (dir === "down" || dir === "up") {
-                  let cols = 1;
-                  const firstTop = cards[0].offsetTop;
-                  for (let c = 1; c < cards.length && c < 20; c++) {
-                    if (Math.abs(cards[c].offsetTop - firstTop) < 28) cols++;
-                    else break;
+                  const cols = getCachedGridColumnCountClient(parentGrid);
+                  const stepDelta = dir === "down" ? cols : -cols;
+                  const targetCard = stepCardSiblingByOffsetClient(currentSpatialEl, stepDelta);
+                  if (targetCard) {
+                    edgePushLastStepAt = Date.now();
+                    edgePushArrivedEl = null;
+                    setSpatialFocus(targetCard, !suppressScroll, dir);
+                    return;
                   }
-                  if (cols >= 1) {
-                    const targetIdx = dir === "down" ? (curIdx + cols) : (curIdx - cols);
-                    if (targetIdx >= 0 && targetIdx < cards.length) {
+                  // Letzte unvollständige Reihe beim Runterdrücken direkt auf das letzte Element dieser Reihe springen
+                  if (dir === "down") {
+                    let probe = currentSpatialEl.nextElementSibling;
+                    let lastCardBelow = null;
+                    while (probe) {
+                      if (probe.classList && probe.classList.contains("card") && probe.offsetTop > curTop + 28) {
+                        lastCardBelow = probe;
+                      }
+                      probe = probe.nextElementSibling;
+                    }
+                    if (lastCardBelow) {
                       edgePushLastStepAt = Date.now();
                       edgePushArrivedEl = null;
-                      setSpatialFocus(cards[targetIdx], !suppressScroll, dir);
+                      setSpatialFocus(lastCardBelow, !suppressScroll, "down");
                       return;
-                    }
-                    // Letzte unvollständige Reihe beim Runterdrücken direkt auf das letzte Element dieser Reihe springen
-                    if (dir === "down" && targetIdx >= cards.length) {
-                      const curRowStart = Math.floor(curIdx / cols) * cols;
-                      const nextRowStart = curRowStart + cols;
-                      if (nextRowStart < cards.length) {
-                        edgePushLastStepAt = Date.now();
-                        edgePushArrivedEl = null;
-                        setSpatialFocus(cards[cards.length - 1], !suppressScroll, "down");
-                        return;
-                      }
                     }
                   }
                 }
@@ -3688,6 +3820,65 @@
             }
             return;
           }
+          if (ev.key === "BrowserSearch") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              if (typeof focusSearchWithoutScrollClient === "function") {
+                focusSearchWithoutScrollClient(ev);
+              } else {
+                const sEl = document.getElementById("searchInput");
+                if (sEl) {
+                  setSpatialFocus(sEl, false);
+                  sEl.focus();
+                }
+              }
+            }
+            return;
+          }
+          if (ev.key === "Bookmark") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              if (isCatalogCardDirectlyActiveClient()) {
+                triggerCardWishlistByElClient(currentSpatialEl, ev);
+              } else {
+                const modalWlBtn = document.getElementById("modalWishlistBtn");
+                if (modalWlBtn && document.getElementById("modalRoot")?.firstElementChild) {
+                  modalWlBtn.click();
+                } else if (typeof toggleRightMenuSubPanelClient === "function") {
+                  toggleRightMenuSubPanelClient("wishlist");
+                } else if (typeof loadWishlist === "function") {
+                  loadWishlist("root");
+                }
+              }
+            }
+            return;
+          }
+          if (ev.key === "Info") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              if (isCatalogCardDirectlyActiveClient() && currentSpatialEl) {
+                currentSpatialEl.click();
+              } else if (isHeroSliderBlockingCardBarClient()) {
+                const heroDetBtn = document.getElementById("heroBtnDetails");
+                if (heroDetBtn) heroDetBtn.click();
+              } else if (document.getElementById("modalRoot")?.firstElementChild) {
+                const moreBtn = document.getElementById("modalMoreActionsToggleBtn") || document.getElementById("detailPrimaryPlayBtn");
+                if (moreBtn) moreBtn.click();
+              }
+            }
+            return;
+          }
+          if (ev.key === "Guide") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat && typeof toggleFilterSidebar === "function") {
+              toggleFilterSidebar();
+            }
+            return;
+          }
           const isSpaceKey = ev.code === "Space" || ev.key === " ";
           if (isSpaceKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && isCatalogCardDirectlyActiveClient()) {
             ev.preventDefault();
@@ -4442,6 +4633,49 @@
           showHudToast("ℹ️ Server-URL-Einstellungen sind in der TelePort Android/TV APK verfügbar.");
         }
 
+        let _lastNativeKeepScreenOnVal = null;
+        let _nativeKeepScreenOnSofaTimer = null;
+        function syncNativeKeepScreenOnClient() {
+          if (typeof window === "undefined" || !window.TelePortNative || typeof window.TelePortNative.setKeepScreenOn !== "function") return;
+          const hidden = Boolean(typeof document !== "undefined" && document.hidden);
+          const heroStage = document.getElementById("heroStageEl");
+          const detailStage = document.getElementById("detailHeroStageEl");
+          const heroTrailerPlaying = Boolean(
+            heroStage &&
+            heroStage.classList.contains("is-trailer-foreground-mode") &&
+            !heroStage.classList.contains("is-cinema-paused") &&
+            !heroStage.classList.contains("is-cinema-ended")
+          );
+          const detailTrailerPlaying = Boolean(
+            detailStage &&
+            detailStage.classList.contains("is-trailer-foreground-mode") &&
+            !detailStage.classList.contains("is-cinema-paused") &&
+            !detailStage.classList.contains("is-cinema-ended")
+          );
+          const sofaActive = Boolean(
+            tvP2pConnected ||
+            (tvReceiverActive && tvLastRemoteEventAt > 0 && (Date.now() - tvLastRemoteEventAt) < 180000)
+          );
+          const shouldKeepOn = !hidden && (heroTrailerPlaying || detailTrailerPlaying || sofaActive);
+          if (_nativeKeepScreenOnSofaTimer) {
+            clearTimeout(_nativeKeepScreenOnSofaTimer);
+            _nativeKeepScreenOnSofaTimer = null;
+          }
+          if (!hidden && !heroTrailerPlaying && !detailTrailerPlaying && !tvP2pConnected && sofaActive) {
+            const remainingMs = Math.max(5000, 182000 - (Date.now() - tvLastRemoteEventAt));
+            _nativeKeepScreenOnSofaTimer = setTimeout(() => {
+              _nativeKeepScreenOnSofaTimer = null;
+              syncNativeKeepScreenOnClient();
+            }, remainingMs);
+          }
+          if (shouldKeepOn === _lastNativeKeepScreenOnVal) return;
+          _lastNativeKeepScreenOnVal = shouldKeepOn;
+          try {
+            window.TelePortNative.setKeepScreenOn(shouldKeepOn);
+          } catch (_e) {}
+        }
+        window.syncNativeKeepScreenOnClient = syncNativeKeepScreenOnClient;
+
         function openApkUpdateDownloadClient() {
           const url = location.origin + "/download/teleport.apk";
           try {
@@ -4699,9 +4933,11 @@
           try { if (tvPeerConn) tvPeerConn.close(); } catch (_e) {}
           tvDataChannel = null;
           tvPeerConn = null;
+          syncNativeKeepScreenOnClient();
         }
 
         let tvLastPresenceRefreshAt = 0;
+        let tvReceiverPollSeq = 0;
 
         async function registerTvPresenceNow() {
           if (!tvReceiverActive || !state?.isAuthenticated || document.hidden) return;
@@ -4776,12 +5012,25 @@
         let pendingRemoteScrollAnchor = null;
         let pendingRemoteScrollTimer = null;
 
+        function resetTvReceiverSyncState() {
+          tvReceiverPollSeq++;
+          tvLastPresenceRefreshAt = 0;
+          tvLastAppliedStateSeq = 0;
+          tvLastSeenSignalCreatedAt = 0;
+          lastAppliedViewSig = "";
+          isRemoteTvSyncApplying = false;
+          pendingRemoteScrollAnchor = null;
+          if (remoteTvSyncReleaseTimer) { clearTimeout(remoteTvSyncReleaseTimer); remoteTvSyncReleaseTimer = null; }
+          if (pendingRemoteScrollTimer) { clearTimeout(pendingRemoteScrollTimer); pendingRemoteScrollTimer = null; }
+        }
+
         async function handleIncomingTvOffer(sig) {
           if (!sig || !sig.offer || !sig.offer.sdp || typeof RTCPeerConnection === "undefined") return;
           if (Number(sig.createdAt || 0) <= tvLastSeenSignalCreatedAt) return;
           tvLastSeenSignalCreatedAt = Number(sig.createdAt || Date.now());
           tvLastRemoteEventAt = Date.now();
           markTvReceiverActivity();
+          syncNativeKeepScreenOnClient();
           teardownTvReceiverPeer();
           const myDeviceId = getOrCreateSyncDeviceId();
           try {
@@ -4826,6 +5075,7 @@
                   }
                 }, 15000);
                 showHudToast("📱 Handy direkt verbunden (Live-Sync)");
+                syncNativeKeepScreenOnClient();
               };
               ch.onclose = () => {
                 if (tvPeerConn === pc) handleTvPeerLost();
@@ -4896,6 +5146,7 @@
         }
 
         function scheduleTvReceiverPollLoops(runImmediate = false) {
+          const myPollSeq = ++tvReceiverPollSeq;
           if (tvSignalPollTimer) { clearTimeout(tvSignalPollTimer); tvSignalPollTimer = null; }
           if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
           if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) return;
@@ -4903,8 +5154,8 @@
           // Kombinierter 1-Query-Abruf (Signal + State + gebündelte Präsenz-Verlängerung -> spart extra Worker-Aufrufe)
           let tvPollErrCount = 0;
           const runCombinedTick = async () => {
-            if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
-              tvStatePollTimer = null;
+            if (myPollSeq !== tvReceiverPollSeq || !tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
+              if (myPollSeq === tvReceiverPollSeq) tvStatePollTimer = null;
               return;
             }
             const idleMs = Date.now() - tvLastActivityAt;
@@ -4929,6 +5180,10 @@
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify(pollBody)
                 });
+                if (myPollSeq !== tvReceiverPollSeq || !tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
+                  if (myPollSeq === tvReceiverPollSeq) tvStatePollTimer = null;
+                  return;
+                }
                 if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
                   tvStatePollTimer = null;
                   return;
@@ -4940,6 +5195,7 @@
                     gotEvent = true;
                     tvLastRemoteEventAt = Date.now();
                     await handleIncomingTvOffer(r.signal);
+                    if (myPollSeq !== tvReceiverPollSeq) return;
                   }
                   if (r.hasUpdate && r.event) {
                     const isStalePreBoot = (tvLastAppliedStateSeq === 0 && Number(r.updatedAt || 0) > 0 && Number(r.updatedAt) < tvSessionBootAt - 6000);
@@ -4954,11 +5210,12 @@
                   tvPollErrCount = Math.min(5, tvPollErrCount + 1);
                 }
               } catch (_e) {
+                if (myPollSeq !== tvReceiverPollSeq) return;
                 tvPollErrCount = Math.min(5, tvPollErrCount + 1);
               }
             }
-            if (document.hidden || tvP2pConnected || !tvReceiverActive) {
-              tvStatePollTimer = null;
+            if (myPollSeq !== tvReceiverPollSeq || document.hidden || tvP2pConnected || !tvReceiverActive) {
+              if (myPollSeq === tvReceiverPollSeq) tvStatePollTimer = null;
               return;
             }
             const hasRecentRemote = tvLastRemoteEventAt > 0 && (Date.now() - tvLastRemoteEventAt) < 180000;
@@ -4994,8 +5251,10 @@
             if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
             if (tvSignalPollTimer) { clearTimeout(tvSignalPollTimer); tvSignalPollTimer = null; }
             if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
+            resetTvReceiverSyncState();
             teardownTvReceiverPeer();
             unregisterTvPresenceBeacon();
+            syncNativeKeepScreenOnClient();
           }
         }
 
@@ -5026,7 +5285,9 @@
         // --- Applying Incoming Events on TV (Unidirectional, Idempotent) ---
         function applyIncomingTvSyncEvent(ev) {
           if (!ev || !ev.type) return;
+          tvLastRemoteEventAt = Date.now();
           markTvReceiverActivity();
+          syncNativeKeepScreenOnClient();
           isRemoteTvSyncApplying = true;
           if (remoteTvSyncReleaseTimer) clearTimeout(remoteTvSyncReleaseTimer);
           try {
@@ -5091,21 +5352,36 @@
               const tmdbId = String(ev.tmdbId || "").replace(/[^0-9]/g, "");
               const mType = ev.mediaType === "s" ? "s" : (ev.mediaType === "m" ? "m" : "");
               const targetPage = Math.max(1, Number(ev.pageNum || 1));
-              if (!focusCardOnTvById(tmdbId, mType)) {
+              if (focusCardOnTvById(tmdbId, mType)) {
+                pendingRemoteScrollAnchor = null;
+                if (pendingRemoteScrollTimer) { clearTimeout(pendingRemoteScrollTimer); pendingRemoteScrollTimer = null; }
+              } else {
                 if (tmdbId && targetPage > 1 && Number(state.page || 1) !== targetPage && !state.loadingMore) {
-                  pendingRemoteScrollAnchor = { tmdbId, mType };
+                  pendingRemoteScrollAnchor = { tmdbId, mType, attempts: 0 };
                   if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
                     runSearch(false, state.searchQuery, state.searchScope || "all", false, targetPage);
                   } else if (typeof loadDiscover === "function") {
                     loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, targetPage);
                   }
                   if (pendingRemoteScrollTimer) clearTimeout(pendingRemoteScrollTimer);
-                  pendingRemoteScrollTimer = setTimeout(() => {
-                    if (pendingRemoteScrollAnchor) {
-                      focusCardOnTvById(pendingRemoteScrollAnchor.tmdbId, pendingRemoteScrollAnchor.mType);
+                  const tryFocusPendingAnchor = () => {
+                    pendingRemoteScrollTimer = null;
+                    if (!tvReceiverActive || !pendingRemoteScrollAnchor) {
+                      pendingRemoteScrollAnchor = null;
+                      return;
+                    }
+                    if (focusCardOnTvById(pendingRemoteScrollAnchor.tmdbId, pendingRemoteScrollAnchor.mType)) {
+                      pendingRemoteScrollAnchor = null;
+                      return;
+                    }
+                    pendingRemoteScrollAnchor.attempts++;
+                    if (pendingRemoteScrollAnchor.attempts < 20) {
+                      pendingRemoteScrollTimer = setTimeout(tryFocusPendingAnchor, 160);
+                    } else {
                       pendingRemoteScrollAnchor = null;
                     }
-                  }, 950);
+                  };
+                  pendingRemoteScrollTimer = setTimeout(tryFocusPendingAnchor, 220);
                 } else if (typeof ev.ratio === "number" && ev.ratio >= 0 && ev.ratio <= 1) {
                   const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
                   const scrollBeh = typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "auto";
@@ -5124,12 +5400,29 @@
                 closeDetailModal();
               }
             } else if (ev.type === "trailer:control") {
-              if (ev.action === "toggle" && typeof toggleDetailCinemaPlayPauseClient === "function") {
-                toggleDetailCinemaPlayPauseClient();
-              } else if (ev.action === "open" && typeof enterDetailForegroundTrailerModeClient === "function") {
-                enterDetailForegroundTrailerModeClient();
-              } else if (ev.action === "close" && typeof exitDetailForegroundTrailerModeClient === "function") {
-                exitDetailForegroundTrailerModeClient();
+              const hasDetailModal = Boolean(document.getElementById("modalRoot")?.firstElementChild);
+              const heroStageEl = document.getElementById("heroStageEl");
+              const heroTrailerActive = Boolean(!hasDetailModal && heroStageEl && heroStageEl.classList.contains("is-trailer-foreground-mode"));
+              if (ev.action === "toggle") {
+                if (hasDetailModal && typeof toggleDetailCinemaPlayPauseClient === "function") {
+                  toggleDetailCinemaPlayPauseClient();
+                } else if (heroTrailerActive && typeof toggleHeroCinemaPlayPauseClient === "function") {
+                  toggleHeroCinemaPlayPauseClient();
+                } else if (!hasDetailModal && typeof enterHeroForegroundTrailerModeClient === "function") {
+                  enterHeroForegroundTrailerModeClient();
+                }
+              } else if (ev.action === "open") {
+                if (hasDetailModal && typeof enterDetailForegroundTrailerModeClient === "function") {
+                  enterDetailForegroundTrailerModeClient();
+                } else if (!hasDetailModal && typeof enterHeroForegroundTrailerModeClient === "function") {
+                  enterHeroForegroundTrailerModeClient();
+                }
+              } else if (ev.action === "close") {
+                if (hasDetailModal && typeof exitDetailForegroundTrailerModeClient === "function") {
+                  exitDetailForegroundTrailerModeClient();
+                } else if (heroTrailerActive && typeof exitHeroForegroundTrailerModeClient === "function") {
+                  exitHeroForegroundTrailerModeClient();
+                }
               }
             } else if (ev.type === "season:select") {
               const sid = Number(ev.seriesId || 0);
@@ -5510,6 +5803,10 @@
             if (phoneControllingTvId === targetTvId) {
               phoneTransportMode = "relay";
               renderSofaRemoteDock();
+              if (!phoneInitialViewSyncedForSession) {
+                phoneInitialViewSyncedForSession = true;
+                notifyTvSyncViewChangedClient();
+              }
             }
           }
         }
@@ -5531,6 +5828,7 @@
           phoneTransportMode = "connecting";
           phoneInitialViewSyncedForSession = false;
           sofaDockCollapsed = false;
+          attachPhoneTvSyncScrollListenerClient();
           syncTvReceiverLifecycle();
           renderSofaRemoteDock();
           if (state && state.sidebarOpen && typeof renderFilterSidebarContent === "function") {
@@ -5555,6 +5853,7 @@
 
         function stopPhoneTvControlClient(silent = false) {
           const wasActive = Boolean(phoneControllingTvId);
+          detachPhoneTvSyncScrollListenerClient();
           teardownPhonePeer(true);
           if (phoneScrollThrottleTimer) { clearTimeout(phoneScrollThrottleTimer); phoneScrollThrottleTimer = null; }
           if (phoneP2pScrollTrailingTimer) { clearTimeout(phoneP2pScrollTrailingTimer); phoneP2pScrollTrailingTimer = null; }
@@ -5575,35 +5874,51 @@
           }
         }
 
+        let castItemToTvInFlight = false;
+
         async function castItemToTvClient(mediaType, tmdbId, title) {
+          if (castItemToTvInFlight) return;
           if (!state || !state.isAuthenticated) {
             showHudToast("🔐 Bitte zuerst anmelden.");
             return;
           }
-          const tvs = await refreshTvSyncDevicesLazyClient(false);
-          const targetId = phoneControllingTvId || (tvs[0] && tvs[0].deviceId) || "";
-          const targetLabel = phoneControllingTvLabel || (tvs[0] && tvs[0].deviceLabel) || "Fernseher";
-          if (!targetId) {
-            showHudToast("📺 Kein aktiver Fernseher im Konto gefunden.");
-            return;
-          }
-          const ev = { type: "detail:open", mediaType: mediaType === "s" ? "s" : "m", tmdbId: Number(tmdbId), autoOpenTrailer: false };
-          if (phoneControllingTvId === targetId && phoneDataChannel && phoneDataChannel.readyState === "open") {
-            try {
-              phoneDataChannel.send(JSON.stringify(ev));
-              showHudToast("📺 „" + (title || "Titel") + "“ am " + targetLabel + " geöffnet");
-              return;
-            } catch (_e) {}
-          }
+          castItemToTvInFlight = true;
           try {
-            await apiFetchJson(API_BASE + "/tv-sync/state", {
+            const tvs = await refreshTvSyncDevicesLazyClient(false);
+            const targetId = phoneControllingTvId || (tvs[0] && tvs[0].deviceId) || "";
+            const targetLabel = phoneControllingTvLabel || (tvs[0] && tvs[0].deviceLabel) || "Fernseher";
+            if (!targetId) {
+              showHudToast("📺 Kein aktiver Fernseher im Konto gefunden.");
+              return;
+            }
+            const ev = { type: "detail:open", mediaType: mediaType === "s" ? "s" : "m", tmdbId: Number(tmdbId), autoOpenTrailer: false };
+            if (phoneControllingTvId === targetId && phoneDataChannel && phoneDataChannel.readyState === "open") {
+              try {
+                phoneDataChannel.send(JSON.stringify(ev));
+                showHudToast("📺 „" + (title || "Titel") + "“ am " + targetLabel + " geöffnet");
+                return;
+              } catch (_e) {}
+            }
+            const r = await apiFetchJson(API_BASE + "/tv-sync/state", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ action: "push", targetTvId: targetId, event: ev })
             });
+            if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+              cachedOnlineTvs = [];
+              if (phoneControllingTvId === targetId) stopPhoneTvControlClient(true);
+              showHudToast("🔐 Sitzung abgelaufen – Bitte neu anmelden.");
+              return;
+            }
+            if (!r || !r.ok) {
+              showHudToast("⚠️ " + (r?.error || "Konnte Titel nicht an den Fernseher senden."));
+              return;
+            }
             showHudToast("📺 „" + (title || "Titel") + "“ wird am " + targetLabel + " geöffnet");
           } catch (_e) {
             showHudToast("⚠️ Konnte Titel nicht an den Fernseher senden.");
+          } finally {
+            castItemToTvInFlight = false;
           }
         }
 
@@ -5650,65 +5965,88 @@
           return best;
         }
 
+        function isPhoneScrollOverlayBlockingClient() {
+          return Boolean(
+            (state && state.sidebarOpen) ||
+            document.getElementById("modalRoot")?.firstElementChild ||
+            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+            document.getElementById("customDialogRoot")?.firstElementChild ||
+            document.getElementById("lightboxRoot")?.firstElementChild
+          );
+        }
+
         let lastP2pScrollEmitAt = 0;
         let phoneP2pScrollRafPending = false;
-        if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
-          window.addEventListener("scroll", () => {
+        let phoneTvSyncScrollListenerAttached = false;
+
+        function onPhoneTvSyncWindowScrollClient() {
+          if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
+          if (isPhoneScrollOverlayBlockingClient()) return;
+          const now = Date.now();
+          const isP2p = phoneDataChannel && phoneDataChannel.readyState === "open";
+          const emitAnchor = () => {
             if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
-            if (document.getElementById("modalRoot")?.firstElementChild) return;
-            const now = Date.now();
-            const isP2p = phoneDataChannel && phoneDataChannel.readyState === "open";
-            const emitAnchor = () => {
-              if (!phoneControllingTvId || isRemoteTvSyncApplying) return;
-              if (document.getElementById("modalRoot")?.firstElementChild) return;
-              const card = findCenterCatalogCardForSync();
-              const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-              const ratio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
-              if (card) {
-                const tmdbId = card.getAttribute("data-card-id") || "";
-                const mediaType = card.getAttribute("data-card-type") || state.type || "m";
-                const pageNum = Math.max(1, Number(card.getAttribute("data-page-num") || state.page || 1));
-                const key = mediaType + ":" + tmdbId;
-                if (key === phoneLastSentAnchorKey) return;
-                phoneLastSentAnchorKey = key;
-                lastP2pScrollEmitAt = Date.now();
-                // Im Relay-Modus wurde bereits einmalig 420ms entprellt -> direkt senden (kein Doppel-Throttle mehr!)
-                sendTvSyncPayloadFromPhone({ type: "scroll:anchor", tmdbId, mediaType, pageNum, ratio }, true);
-              }
-            };
-            const scheduleEmitAnchorRaf = () => {
-              if (phoneP2pScrollRafPending) return;
-              phoneP2pScrollRafPending = true;
-              requestAnimationFrame(() => {
-                phoneP2pScrollRafPending = false;
-                emitAnchor();
-              });
-            };
-            if (isP2p) {
-              if (phoneP2pScrollTrailingTimer) {
-                clearTimeout(phoneP2pScrollTrailingTimer);
-                phoneP2pScrollTrailingTimer = null;
-              }
-              if (now - lastP2pScrollEmitAt >= 130) {
-                scheduleEmitAnchorRaf();
-              } else {
-                phoneP2pScrollTrailingTimer = setTimeout(() => {
-                  phoneP2pScrollTrailingTimer = null;
-                  scheduleEmitAnchorRaf();
-                }, 160);
-              }
-            } else {
-              if (phoneP2pScrollTrailingTimer) {
-                clearTimeout(phoneP2pScrollTrailingTimer);
-                phoneP2pScrollTrailingTimer = null;
-              }
-              if (phoneScrollThrottleTimer) clearTimeout(phoneScrollThrottleTimer);
-              phoneScrollThrottleTimer = setTimeout(() => {
-                phoneScrollThrottleTimer = null;
-                scheduleEmitAnchorRaf();
-              }, 420);
+            if (isPhoneScrollOverlayBlockingClient()) return;
+            const card = findCenterCatalogCardForSync();
+            const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+            const ratio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+            if (card) {
+              const tmdbId = card.getAttribute("data-card-id") || "";
+              const mediaType = card.getAttribute("data-card-type") || state.type || "m";
+              const pageNum = Math.max(1, Number(card.getAttribute("data-page-num") || state.page || 1));
+              const key = mediaType + ":" + tmdbId;
+              if (key === phoneLastSentAnchorKey) return;
+              phoneLastSentAnchorKey = key;
+              lastP2pScrollEmitAt = Date.now();
+              // Im Relay-Modus wurde bereits einmalig 420ms entprellt -> direkt senden (kein Doppel-Throttle mehr!)
+              sendTvSyncPayloadFromPhone({ type: "scroll:anchor", tmdbId, mediaType, pageNum, ratio }, true);
             }
-          }, { passive: true });
+          };
+          const scheduleEmitAnchorRaf = () => {
+            if (phoneP2pScrollRafPending) return;
+            phoneP2pScrollRafPending = true;
+            requestAnimationFrame(() => {
+              phoneP2pScrollRafPending = false;
+              emitAnchor();
+            });
+          };
+          if (isP2p) {
+            if (phoneP2pScrollTrailingTimer) {
+              clearTimeout(phoneP2pScrollTrailingTimer);
+              phoneP2pScrollTrailingTimer = null;
+            }
+            if (now - lastP2pScrollEmitAt >= 130) {
+              scheduleEmitAnchorRaf();
+            } else {
+              phoneP2pScrollTrailingTimer = setTimeout(() => {
+                phoneP2pScrollTrailingTimer = null;
+                scheduleEmitAnchorRaf();
+              }, 160);
+            }
+          } else {
+            if (phoneP2pScrollTrailingTimer) {
+              clearTimeout(phoneP2pScrollTrailingTimer);
+              phoneP2pScrollTrailingTimer = null;
+            }
+            if (phoneScrollThrottleTimer) clearTimeout(phoneScrollThrottleTimer);
+            phoneScrollThrottleTimer = setTimeout(() => {
+              phoneScrollThrottleTimer = null;
+              scheduleEmitAnchorRaf();
+            }, 420);
+          }
+        }
+
+        function attachPhoneTvSyncScrollListenerClient() {
+          if (phoneTvSyncScrollListenerAttached) return;
+          phoneTvSyncScrollListenerAttached = true;
+          window.addEventListener("scroll", onPhoneTvSyncWindowScrollClient, { passive: true });
+        }
+
+        function detachPhoneTvSyncScrollListenerClient() {
+          if (!phoneTvSyncScrollListenerAttached) return;
+          phoneTvSyncScrollListenerAttached = false;
+          window.removeEventListener("scroll", onPhoneTvSyncWindowScrollClient);
         }
 
         function getCompactFilterPayload() {
@@ -5963,6 +6301,7 @@
             if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
             if (tvSignalPollTimer) { clearTimeout(tvSignalPollTimer); tvSignalPollTimer = null; }
             if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
+            resetTvReceiverSyncState();
             teardownTvReceiverPeer();
           }
         }
@@ -5978,6 +6317,7 @@
 
         // Lifecycle Listeners (zero polling while backgrounded, clean unregister on unload)
         document.addEventListener("visibilitychange", () => {
+          syncNativeKeepScreenOnClient();
           if (document.hidden) {
             if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
             return;

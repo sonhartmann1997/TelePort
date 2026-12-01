@@ -5,43 +5,55 @@
   // Erstellt automatisch Instant-View Artikel auf telegra.ph und speichert den Link
   // dauerhaft in der Cloudflare D1 SQLite Datenbank (movies, series, series_seasons, series_episodes).
   // ============================================================================
+  let telegraphTokenInFlight = null;
+
   async function getTelegraphAccessToken(env) {
     if (env?.TELEGRAPH_ACCESS_TOKEN) return env.TELEGRAPH_ACCESS_TOKEN;
     if (memoryFallback.has("telegraph_access_token")) {
       return memoryFallback.get("telegraph_access_token");
     }
-    const d1TokenObj = await getEntityFromD1(env, "telegraph_account", 365 * 24 * 60 * 60 * 1000);
-    if (d1TokenObj && d1TokenObj.access_token) {
-      memoryFallback.set("telegraph_access_token", d1TokenObj.access_token);
-      return d1TokenObj.access_token;
+    if (telegraphTokenInFlight) {
+      return await telegraphTokenInFlight;
     }
-    const lastFailTs = Number(memoryFallback.get("telegraph_token_fail_ts") || 0);
-    if (lastFailTs && (Date.now() - lastFailTs) < 300000) {
-      return null;
-    }
-    try {
-      const res = await fetchWithTimeout(
-        "https://api.telegra.ph/createAccount?short_name=MovieSeriesBot&author_name=Film+%26+Serien+Bot",
-        {},
-        3500
-      );
-      if (res.ok) {
-        const json = await res.json();
-        const token = json?.result?.access_token;
-        if (token) {
-          memoryFallback.delete("telegraph_token_fail_ts");
-          memoryFallback.set("telegraph_access_token", token);
-          await saveEntityToD1(env, "telegraph_account", "telegraph", { access_token: token });
-          return token;
-        }
-      } else {
-        cancelResponseBody(res);
+    telegraphTokenInFlight = (async () => {
+      const d1TokenObj = await getEntityFromD1(env, "telegraph_account", 365 * 24 * 60 * 60 * 1000);
+      if (d1TokenObj && d1TokenObj.access_token) {
+        memoryFallback.set("telegraph_access_token", d1TokenObj.access_token);
+        return d1TokenObj.access_token;
       }
-      memoryFallback.set("telegraph_token_fail_ts", Date.now());
-    } catch (e) {
-      memoryFallback.set("telegraph_token_fail_ts", Date.now());
+      const lastFailTs = Number(memoryFallback.get("telegraph_token_fail_ts") || 0);
+      if (lastFailTs && (Date.now() - lastFailTs) < 300000) {
+        return null;
+      }
+      try {
+        const res = await fetchWithTimeout(
+          "https://api.telegra.ph/createAccount?short_name=MovieSeriesBot&author_name=Film+%26+Serien+Bot",
+          {},
+          3500
+        );
+        if (res.ok) {
+          const json = await res.json();
+          const token = json?.result?.access_token;
+          if (token) {
+            memoryFallback.delete("telegraph_token_fail_ts");
+            memoryFallback.set("telegraph_access_token", token);
+            await saveEntityToD1(env, "telegraph_account", "telegraph", { access_token: token });
+            return token;
+          }
+        } else {
+          cancelResponseBody(res);
+        }
+        memoryFallback.set("telegraph_token_fail_ts", Date.now());
+      } catch (e) {
+        memoryFallback.set("telegraph_token_fail_ts", Date.now());
+      }
+      return null;
+    })();
+    try {
+      return await telegraphTokenInFlight;
+    } finally {
+      telegraphTokenInFlight = null;
     }
-    return null;
   }
 
   async function createTelegraphPage(env, title, contentNodes, authorName = "Film & Serien Bot") {

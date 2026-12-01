@@ -2438,6 +2438,15 @@
             }
             showHudToast("✅ Kanal verifiziert: " + r.channelId + " – JSON-Upload ist freigeschaltet!");
             renderBackupImportBoxDom();
+          } else if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            const authMsg = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Sitzung abgelaufen oder keine Admin-Rechte.");
+            if (statusBanner) {
+              statusBanner.style.display = "block";
+              statusBanner.style.color = "#f87171";
+              statusBanner.innerHTML = "<b>" + esc(authMsg) + "</b>";
+            }
+            showHudToast(authMsg);
+            renderBackupImportBoxDom();
           } else {
             backupImportJob.verifiedChannelId = "";
             if (statusBanner) {
@@ -2475,6 +2484,10 @@
               fallbackChannelId: backupImportJob.verifiedChannelId || getSavedVerifiedChannelIdClient()
             })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
           if (r && r.ok) {
             clearClientMediaCaches();
             showHudToast("✅ Bereinigt: " + Number(r.removedBrokenRows || 0) + " defekte + " + Number(r.removedDuplicateRows || 0) + " doppelte Stream-Buttons entfernt!");
@@ -2482,6 +2495,8 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Bereinigung fehlgeschlagen."));
           }
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei der D1-Bereinigung: " + (err?.message || "unbekannt"));
         } finally {
           backupAdminMaintenanceInFlight = false;
           setBusyState(false);
@@ -2506,6 +2521,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "reset_all_media" })
           });
+          if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
+            showHudToast("⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte"));
+            return;
+          }
           if (r && r.ok) {
             clearBackupCheckpointClient();
             clearClientMediaCaches();
@@ -2527,6 +2546,8 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Reset fehlgeschlagen."));
           }
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler beim Komplett-Reset: " + (err?.message || "unbekannt"));
         } finally {
           backupAdminMaintenanceInFlight = false;
           setBusyState(false);

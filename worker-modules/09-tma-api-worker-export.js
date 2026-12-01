@@ -45,6 +45,18 @@
   let cachedFeaturedCollectionsJson = null;
   let cachedCinematicUniversesJson = null;
 
+  function scheduleEdgeCachePut(cacheObj, cacheKeyReq, cacheRes) {
+    if (!cacheObj || !cacheKeyReq || !cacheRes) return;
+    const putTask = () => Promise.resolve(cacheObj.put(cacheKeyReq, cacheRes)).catch(() => {
+      cancelResponseBody(cacheRes);
+    });
+    if (typeof scheduleBackgroundWork === "function") {
+      scheduleBackgroundWork(putTask);
+    } else {
+      putTask();
+    }
+  }
+
   function checkInMemoryIpRateLimit(rateMap, request, maxCount = 20, windowMs = 60000) {
     const now = Date.now();
     const clientIp = String(request?.headers?.get("CF-Connecting-IP") || request?.headers?.get("X-Forwarded-For") || "local").split(",")[0].trim().slice(0, 64) || "local";
@@ -149,6 +161,8 @@
               };
               cachedRemoteApkVersionMeta = remoteMeta;
             }
+          } else if (hit) {
+            cancelResponseBody(hit);
           }
         } catch (_e) {}
       }
@@ -598,13 +612,20 @@
       const isNativeApkUa = /TelePortAPK\//i.test(String(request.headers.get("User-Agent") || ""));
       const variantKey = `${url.origin}|${isNativeApkUa ? "apk" : "web"}`;
       let cachedEntry = cachedAppHtmlByOrigin.get(variantKey);
-      if (!cachedEntry) {
+      if (cachedEntry) {
+        cachedAppHtmlByOrigin.delete(variantKey);
+        cachedAppHtmlByOrigin.set(variantKey, cachedEntry);
+      } else {
         let html = renderNetflixMiniAppHtml(url.origin);
         if (isNativeApkUa) {
           html = html.replace(/<script\b[^>]*src="https:\/\/telegram\.org\/js\/telegram-web-app\.js"[^>]*><\/script>\s*/i, "");
         }
         cachedEntry = { html, etag: computeLightweightEtag(html) };
-        if (cachedAppHtmlByOrigin.size > 12) cachedAppHtmlByOrigin.clear();
+        while (cachedAppHtmlByOrigin.size >= 12) {
+          const oldestVariant = cachedAppHtmlByOrigin.keys().next().value;
+          if (oldestVariant === undefined) break;
+          cachedAppHtmlByOrigin.delete(oldestVariant);
+        }
         cachedAppHtmlByOrigin.set(variantKey, cachedEntry);
       }
       const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
@@ -643,12 +664,14 @@
       if (edgeCache && cacheKeyReq) {
         try {
           const hit = await edgeCache.match(cacheKeyReq);
-          if (hit) {
+          if (hit && hit.ok) {
             if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
             return new Response(hit.body, {
               status: hit.status,
               headers: { ...corsHeaders, "Cache-Control": "public, max-age=86400" }
             });
+          } else if (hit) {
+            cancelResponseBody(hit);
           }
         } catch (_e) {}
       }
@@ -665,7 +688,7 @@
           status: 200,
           headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=86400" }
         });
-        scheduleBackgroundWork(() => edgeCache.put(cacheKeyReq, cacheableRes));
+        scheduleEdgeCachePut(edgeCache, cacheKeyReq, cacheableRes);
       }
       return new Response(payloadStr, {
         status: 200,
@@ -695,12 +718,14 @@
       if (edgeCache && cacheKeyReq) {
         try {
           const hit = await edgeCache.match(cacheKeyReq);
-          if (hit) {
+          if (hit && hit.ok) {
             if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
             return new Response(hit.body, {
               status: hit.status,
               headers: { ...corsHeaders, "Cache-Control": "public, max-age=86400" }
             });
+          } else if (hit) {
+            cancelResponseBody(hit);
           }
         } catch (_e) {}
       }
@@ -737,7 +762,7 @@
           status: 200,
           headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=86400" }
         });
-        scheduleBackgroundWork(() => edgeCache.put(cacheKeyReq, cacheableRes));
+        scheduleEdgeCachePut(edgeCache, cacheKeyReq, cacheableRes);
       }
       return new Response(payloadStr, {
         status: 200,
@@ -773,6 +798,8 @@
               status: 200,
               headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=900", "X-Edge-Cache": "HIT" }
             });
+          } else if (cachedQRes) {
+            cancelResponseBody(cachedQRes);
           }
         } catch (_e) {}
       }
@@ -791,7 +818,7 @@
           status: 200,
           headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=900" }
         });
-        scheduleBackgroundWork(() => edgeCacheColQ.put(qCacheKey, edgeQEntry));
+        scheduleEdgeCachePut(edgeCacheColQ, qCacheKey, edgeQEntry);
       }
       return new Response(qBodyStr, {
         status: 200,
@@ -864,6 +891,8 @@
                 "X-Translate-Cache": "EDGE"
               }
             });
+          } else if (hitTr) {
+            cancelResponseBody(hitTr);
           }
         } catch (_e) {}
       }
@@ -918,12 +947,12 @@
       if (translatedText) {
         putTrMemCapped(cacheKey, translatedText);
         const payloadStr = JSON.stringify({ ok: true, translatedText });
-        if (edgeCacheTr && trCacheReq && typeof scheduleBackgroundWork === "function") {
+        if (edgeCacheTr && trCacheReq) {
           const cacheableTrRes = new Response(payloadStr, {
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=604800" }
           });
-          scheduleBackgroundWork(() => edgeCacheTr.put(trCacheReq, cacheableTrRes));
+          scheduleEdgeCachePut(edgeCacheTr, trCacheReq, cacheableTrRes);
         }
         return new Response(payloadStr, {
           status: 200,
@@ -962,6 +991,8 @@
             if (cachedEpRes && cachedEpRes.ok) {
               if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
               return new Response(cachedEpRes.body, { status: 200, headers: epResponseHeaders });
+            } else if (cachedEpRes) {
+              cancelResponseBody(cachedEpRes);
             }
           } catch (_e) {}
         }
@@ -1005,7 +1036,7 @@
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=21600" }
           });
-          scheduleBackgroundWork(() => edgeCacheEp.put(epStoryEdgeKey, epCacheEntry));
+          scheduleEdgeCachePut(edgeCacheEp, epStoryEdgeKey, epCacheEntry);
         }
         const finalEpHeaders = hasValidEpStory
           ? epResponseHeaders
@@ -2023,8 +2054,15 @@
                 "INSERT INTO tma_tv_sync_rooms (room_key, telegram_id, kind, device_id, device_label, payload_json, seq, updated_at, expires_at) VALUES (?, ?, 'presence', ?, ?, ?, 0, ?, ?) ON CONFLICT(room_key) DO UPDATE SET device_label = excluded.device_label, payload_json = excluded.payload_json, updated_at = excluded.updated_at, expires_at = excluded.expires_at"
               ).bind(roomKey, ownerId, deviceId, deviceLabel, payloadStr, now, expiresAt);
               if (shouldCleanupExpired) {
-                if (tvSyncPresenceLastCleanupMap.size > 256) {
-                  tvSyncPresenceLastCleanupMap.clear();
+                if (tvSyncPresenceLastCleanupMap.has(ownerId)) {
+                  tvSyncPresenceLastCleanupMap.delete(ownerId);
+                } else if (tvSyncPresenceLastCleanupMap.size >= 256) {
+                  let evicted = 0;
+                  for (const oldOwner of tvSyncPresenceLastCleanupMap.keys()) {
+                    tvSyncPresenceLastCleanupMap.delete(oldOwner);
+                    evicted++;
+                    if (evicted >= 32) break;
+                  }
                 }
                 tvSyncPresenceLastCleanupMap.set(ownerId, now);
                 await tvDb.batch([
@@ -2143,14 +2181,21 @@
               controllerLabel: String(body.controllerLabel || "Smartphone").slice(0, 36),
               offer,
               answer: null,
-              offerIce: Array.isArray(body.ice) ? body.ice.slice(0, 16) : [],
+              offerIce: Array.isArray(body.ice) ? body.ice.slice(0, 20) : [],
               answerIce: [],
               createdAt: now
             };
             try {
               await saveSignalRow(nextObj, 1);
-            } catch (_e) {
-              return new Response(JSON.stringify({ ok: false, error: "Signaling-Nutzlast zu groß" }), { status: 413, headers: corsHeaders });
+            } catch (sigErr) {
+              if (sigErr && sigErr.message === "SIGNAL_TOO_LARGE") {
+                return new Response(JSON.stringify({ ok: false, error: "Signaling-Nutzlast zu groß" }), { status: 413, headers: corsHeaders });
+              }
+              return new Response(JSON.stringify({
+                ok: false,
+                retryAfterSec: 3,
+                error: "TV-Sync Signaling vorübergehend überlastet (D1) – bitte kurz warten."
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
             }
             return new Response(JSON.stringify({ ok: true }), { status: 200, headers: corsHeaders });
           }
@@ -2166,8 +2211,15 @@
             }
             try {
               await saveSignalRow(cur.data, cur.seq + 1);
-            } catch (_e) {
-              return new Response(JSON.stringify({ ok: false, error: "Signaling-Nutzlast zu groß" }), { status: 413, headers: corsHeaders });
+            } catch (sigErr) {
+              if (sigErr && sigErr.message === "SIGNAL_TOO_LARGE") {
+                return new Response(JSON.stringify({ ok: false, error: "Signaling-Nutzlast zu groß" }), { status: 413, headers: corsHeaders });
+              }
+              return new Response(JSON.stringify({
+                ok: false,
+                retryAfterSec: 3,
+                error: "TV-Sync Signaling vorübergehend überlastet (D1) – bitte kurz warten."
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
             }
             return new Response(JSON.stringify({ ok: true }), { status: 200, headers: corsHeaders });
           }
@@ -3255,8 +3307,34 @@
                   _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
                 }), { status: 200, headers: corsHeaders });
               }
-              const infoRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/getWebhookInfo`, {}, 5000);
-              const infoJson = await infoRes.json().catch(() => ({}));
+              let infoJson = {};
+              let infoHttpStatus = 200;
+              try {
+                const infoRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/getWebhookInfo`, {}, 5000);
+                infoHttpStatus = Number(infoRes.status || 200);
+                infoJson = await infoRes.json().catch(() => ({}));
+              } catch (infoErr) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  retryAfterSec: 4,
+                  webhookDiag,
+                  hasWebhookPassword: Boolean(webhookSecurity.secretToken),
+                  error: `Telegram getWebhookInfo Timeout/Netzwerkfehler: ${infoErr?.message || "Bitte kurz warten"}`,
+                  _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+              }
+              if (infoHttpStatus === 429 || infoHttpStatus >= 500 || Number(infoJson?.error_code || 0) === 429) {
+                const retrySec = Math.max(2, Math.min(30, Number(infoJson?.parameters?.retry_after || 4)));
+                return new Response(JSON.stringify({
+                  ok: false,
+                  retryAfterSec: retrySec,
+                  webhookDiag,
+                  telegramResponse: infoJson,
+                  hasWebhookPassword: Boolean(webhookSecurity.secretToken),
+                  error: `Telegram API vorübergehend überlastet (HTTP ${infoHttpStatus || infoJson?.error_code || 503}): ${infoJson?.description || "Bitte kurz warten"}`,
+                  _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": String(retrySec) } });
+              }
               const liveInfo = infoJson?.result || null;
               return new Response(JSON.stringify({
                 ok: Boolean(infoJson?.ok),
@@ -3289,12 +3367,34 @@
               if (webhookSecurity.secretToken) {
                 whPayload.secret_token = webhookSecurity.secretToken;
               }
-              const dropRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/setWebhook`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(whPayload)
-              }, 6000);
-              const dropJson = await dropRes.json().catch(() => ({}));
+              let dropJson = {};
+              let dropHttpStatus = 200;
+              try {
+                const dropRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/setWebhook`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(whPayload)
+                }, 6000);
+                dropHttpStatus = Number(dropRes.status || 200);
+                dropJson = await dropRes.json().catch(() => ({}));
+              } catch (dropErr) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  retryAfterSec: 4,
+                  error: `Telegram setWebhook (drop_pending_updates) Timeout/Netzwerkfehler: ${dropErr?.message || "Bitte kurz warten"}`,
+                  _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+              }
+              if (dropHttpStatus === 429 || dropHttpStatus >= 500 || Number(dropJson?.error_code || 0) === 429) {
+                const retrySec = Math.max(2, Math.min(30, Number(dropJson?.parameters?.retry_after || 4)));
+                return new Response(JSON.stringify({
+                  ok: false,
+                  retryAfterSec: retrySec,
+                  telegramResponse: dropJson,
+                  error: `Telegram API vorübergehend überlastet (HTTP ${dropHttpStatus || dropJson?.error_code || 503}): ${dropJson?.description || "Bitte kurz warten"}`,
+                  _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": String(retrySec) } });
+              }
               return new Response(JSON.stringify({
                 ok: Boolean(dropJson?.ok),
                 telegramResponse: dropJson,
@@ -3331,21 +3431,30 @@
                   message: "Menü-Button & Bot-Befehle im Simulator konfiguriert (setChatMenuButton + setMyCommands)."
                 }), { status: 200, headers: corsHeaders });
               }
-              const [globalMenuRes, adminMenuRes, commandsRes] = await Promise.all([
-                tgApi(env).setChatMenuButton(null, customUrl, buttonText),
-                auth.chatId && /^\d+$/.test(String(auth.chatId))
-                  ? tgApi(env).setChatMenuButton(auth.chatId, customUrl, buttonText)
-                  : Promise.resolve({ ok: true }),
-                tgApi(env).setMyCommands()
-              ]);
-              return new Response(JSON.stringify({
-                ok: Boolean((globalMenuRes && globalMenuRes.ok) || (adminMenuRes && adminMenuRes.ok)),
-                webAppUrl: customUrl,
-                buttonText,
-                globalMenuRes,
-                adminMenuRes,
-                commandsRes
-              }), { status: 200, headers: corsHeaders });
+              try {
+                const [globalMenuRes, adminMenuRes, commandsRes] = await Promise.all([
+                  tgApi(env).setChatMenuButton(null, customUrl, buttonText),
+                  auth.chatId && /^\d+$/.test(String(auth.chatId))
+                    ? tgApi(env).setChatMenuButton(auth.chatId, customUrl, buttonText)
+                    : Promise.resolve({ ok: true }),
+                  tgApi(env).setMyCommands()
+                ]);
+                return new Response(JSON.stringify({
+                  ok: Boolean((globalMenuRes && globalMenuRes.ok) || (adminMenuRes && adminMenuRes.ok)),
+                  webAppUrl: customUrl,
+                  buttonText,
+                  globalMenuRes,
+                  adminMenuRes,
+                  commandsRes
+                }), { status: 200, headers: corsHeaders });
+              } catch (menuErr) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  retryAfterSec: 4,
+                  error: `Telegram Menü-Setup Timeout/Netzwerkfehler: ${menuErr?.message || "Bitte kurz warten"}`,
+                  _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+              }
             }
             if (action === "get_bot_full_info") {
               const infoRes = await tgApi(env).getBotFullInfo(Boolean(body.forceRefresh !== false));
@@ -3532,6 +3641,7 @@
           const fileTmdbMap = [];
           const fpTmdbMap = [];
           const entityMappings = [];
+          let preseedD1Error = null;
           try {
             await ensureD1Schema(env);
             const rawDb = getRawD1Binding(env);
@@ -3607,7 +3717,16 @@
                 }
               }
             }
-          } catch (e) {}
+          } catch (e) {
+            preseedD1Error = e || new Error("D1 Pre-Seed Abfrage fehlgeschlagen");
+          }
+          if (preseedD1Error) {
+            return new Response(JSON.stringify({
+              ok: false,
+              error: String(preseedD1Error?.message || "D1 Pre-Seed vorübergehend nicht verfügbar (503)."),
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           const preseedPayload = {
             ok: true,
             notModified: false,
@@ -3671,6 +3790,9 @@
             ? await batchSaveIngestedItemsToPlaylist(env, targetChatId, playlistFolder.id, resolvedForLink, { playlistMode: playlistFolder.playlistMode || playlistMode })
             : 0;
           const shouldDeferLinkKv = Boolean(body.deferKvWrite && !body.isFinalBatch);
+          if (!shouldDeferLinkKv && typeof flushUserSession === "function") {
+            await flushUserSession(env, targetChatId).catch(() => {});
+          }
           const linkHeaders = shouldDeferLinkKv
             ? { ...corsHeaders, "X-Internal-Defer-Kv-Flush": "1" }
             : corsHeaders;
@@ -5314,6 +5436,8 @@
                 edgeCacheHit = true;
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
               }
+            } else if (cachedDiscoverRes) {
+              cancelResponseBody(cachedDiscoverRes);
             }
           } catch (_e) {}
         }
@@ -5423,7 +5547,7 @@
                 "Cache-Control": "public, max-age=300"
               }
             });
-            scheduleBackgroundWork(() => edgeCache.put(discoverCacheKey, edgeEntryRes));
+            scheduleEdgeCachePut(edgeCache, discoverCacheKey, edgeEntryRes);
           }
         }
 
@@ -5517,6 +5641,8 @@
                     "X-Edge-Cache": "HIT"
                   }
                 });
+              } else if (cachedColRes) {
+                cancelResponseBody(cachedColRes);
               }
             } catch (_e) {}
           }
@@ -5538,7 +5664,7 @@
               status: 200,
               headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=900" }
             });
-            scheduleBackgroundWork(() => edgeCacheCol.put(colCacheKey, edgeEntry));
+            scheduleEdgeCachePut(edgeCacheCol, colCacheKey, edgeEntry);
           }
           return new Response(colBodyStr, {
             status: 200,
@@ -5583,6 +5709,8 @@
                     "X-Edge-Cache": "HIT"
                   }
                 });
+              } else if (cachedUniRes) {
+                cancelResponseBody(cachedUniRes);
               }
             } catch (_e) {}
           }
@@ -5605,7 +5733,7 @@
               status: 200,
               headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=900" }
             });
-            scheduleBackgroundWork(() => edgeCacheUni.put(uniCacheKey, edgeUniEntry));
+            scheduleEdgeCachePut(edgeCacheUni, uniCacheKey, edgeUniEntry);
           }
           return new Response(uniBodyStr, {
             status: 200,
@@ -5658,6 +5786,8 @@
                     "X-Edge-Cache": "HIT"
                   }
                 });
+              } else if (cachedPersonRes) {
+                cancelResponseBody(cachedPersonRes);
               }
             } catch (_e) {}
           }
@@ -5694,7 +5824,7 @@
               status: 200,
               headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=900" }
             });
-            scheduleBackgroundWork(() => edgeCacheSearch.put(personCacheKey, edgePersonEntry));
+            scheduleEdgeCachePut(edgeCacheSearch, personCacheKey, edgePersonEntry);
           }
           return new Response(personBodyStr, {
             status: 200,
@@ -5744,6 +5874,8 @@
                   "X-Edge-Cache": "HIT"
                 }
               });
+            } else if (cachedSearchRes) {
+              cancelResponseBody(cachedSearchRes);
             }
           } catch (_e) {}
         }
@@ -5925,7 +6057,7 @@
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" }
           });
-          scheduleBackgroundWork(() => edgeCacheSearch.put(searchCacheKey, edgeSearchEntry));
+          scheduleEdgeCachePut(edgeCacheSearch, searchCacheKey, edgeSearchEntry);
         }
         return new Response(searchBodyStr, {
           status: 200,
@@ -5970,6 +6102,8 @@
                   "X-Details-Base-Cache": "HIT-ZC"
                 }
               });
+            } else if (cachedStdDetRes) {
+              cancelResponseBody(cachedStdDetRes);
             }
           } catch (_e) {}
         }
@@ -5989,6 +6123,8 @@
                 detailsEdgeHit = true;
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
               }
+            } else if (cachedBaseRes) {
+              cancelResponseBody(cachedBaseRes);
             }
           } catch (_e) {}
         }
@@ -6276,7 +6412,7 @@
               status: 200,
               headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=1800" }
             });
-            scheduleBackgroundWork(() => edgeCacheDet.put(detBaseCacheKey, edgeDetEntry));
+            scheduleEdgeCachePut(edgeCacheDet, detBaseCacheKey, edgeDetEntry);
           }
         }
 
@@ -6387,7 +6523,7 @@
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=1800" }
           });
-          scheduleBackgroundWork(() => edgeCacheDet.put(detStdCacheKey, edgeStdDetEntry));
+          scheduleEdgeCachePut(edgeCacheDet, detStdCacheKey, edgeStdDetEntry);
         }
         return new Response(detailsRespStr, {
           status: 200,
@@ -6434,6 +6570,8 @@
                   "X-Similar-Edge-Cache": "HIT"
                 }
               });
+            } else if (cachedSimRes) {
+              cancelResponseBody(cachedSimRes);
             }
           } catch (_e) {}
         }
@@ -6471,7 +6609,7 @@
             status: 200,
             headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=900" }
           });
-          scheduleBackgroundWork(() => simEdgeCache.put(simEdgeKey, edgeSimEntry));
+          scheduleEdgeCachePut(simEdgeCache, simEdgeKey, edgeSimEntry);
         }
         return new Response(simPayloadJson, {
           status: 200,
@@ -6670,6 +6808,8 @@
                   "X-Season-Base-Cache": "HIT-ZC"
                 }
               });
+            } else if (cachedStdSeaRes) {
+              cancelResponseBody(cachedStdSeaRes);
             }
           } catch (_e) {}
         }
@@ -6689,6 +6829,8 @@
                 seasonEdgeHit = true;
                 if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
               }
+            } else if (cachedSeaRes) {
+              cancelResponseBody(cachedSeaRes);
             }
           } catch (_e) {}
         }
@@ -6747,7 +6889,7 @@
               status: 200,
               headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=1800" }
             });
-            scheduleBackgroundWork(() => edgeCacheSea.put(seaBaseCacheKey, edgeSeaEntry));
+            scheduleEdgeCachePut(edgeCacheSea, seaBaseCacheKey, edgeSeaEntry);
           }
         }
 
@@ -6916,7 +7058,7 @@
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=1800" }
           });
-          scheduleBackgroundWork(() => edgeCacheSea.put(seaStdCacheKey, edgeStdSeaEntry));
+          scheduleEdgeCachePut(edgeCacheSea, seaStdCacheKey, edgeStdSeaEntry);
         }
         return new Response(seasonRespStr, {
           status: 200,
@@ -7814,7 +7956,12 @@
           }), { status: 400, headers: corsHeaders });
         }
         const meRes = await fetchWithTimeout(`https://api.telegram.org/bot${botToken}/getMe`, {}, 4000);
-        const meJson = meRes.ok ? await meRes.json() : null;
+        let meJson = null;
+        if (meRes && meRes.ok) {
+          meJson = await meRes.json().catch(() => null);
+        } else {
+          cancelResponseBody(meRes);
+        }
         if (!meJson || !meJson.ok || !meJson.result) {
           await recordAndPruneWorkerActivityLog(env, {
             eventType: "token_check",
@@ -7850,7 +7997,12 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(setWebhookPayload)
             }, 4500);
-            const whJson = whRes.ok ? await whRes.json() : null;
+            let whJson = null;
+            if (whRes && whRes.ok) {
+              whJson = await whRes.json().catch(() => null);
+            } else {
+              cancelResponseBody(whRes);
+            }
             webhookRegistered = Boolean(whJson && whJson.ok);
             if (webhookRegistered && customSecretToken && typeof saveEntityToD1 === "function") {
               await saveEntityToD1(env, `custom_bot_reg_${customSecretToken.slice(0, 24)}`, "custom_bot_reg", {
@@ -8197,6 +8349,8 @@
                           genres: parsed.genres || ""
                         };
                       }
+                    } else if (hit) {
+                      cancelResponseBody(hit);
                     }
                   }
                 } catch (_e) {}
@@ -8533,6 +8687,8 @@
                         }
                       };
                     }
+                  } else if (cachedDiscoverRes) {
+                    cancelResponseBody(cachedDiscoverRes);
                   }
                 } catch (_e) {}
               }
@@ -8604,7 +8760,7 @@
                     "Cache-Control": "public, max-age=300"
                   }
                 });
-                scheduleBackgroundWork(() => edgeCache.put(discoverCacheKey, edgeEntryRes));
+                scheduleEdgeCachePut(edgeCache, discoverCacheKey, edgeEntryRes);
               }
 
               return {
@@ -8769,7 +8925,16 @@
 
       return new Response(JSON.stringify({ ok: false, error: "Unknown TMA route" }), { status: 404, headers: corsHeaders });
     } catch (err) {
-      return new Response(JSON.stringify({ ok: false, error: String(err?.message || err) }), { status: 500, headers: corsHeaders });
+      const errMsg = String(err?.message || err || "Unbekannter Fehler");
+      const isTransientOverload = /D1_ERROR|database is locked|overloaded|busy|too many subrequests|rate.?limit|429|503|timed?\s*out/i.test(errMsg);
+      if (isTransientOverload) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: errMsg,
+          retryAfterSec: 4
+        }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+      }
+      return new Response(JSON.stringify({ ok: false, error: errMsg }), { status: 500, headers: corsHeaders });
     }
   }
 
@@ -9022,12 +9187,33 @@
             if (activeSetWhSecret) {
               whPayload.secret_token = activeSetWhSecret;
             }
-            const whRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/setWebhook`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(whPayload)
-            }, 6000);
-            const whJson = await whRes.json().catch(() => ({}));
+            let whJson = {};
+            let whNetError = "";
+            try {
+              const whRes = await fetchWithTimeout(`https://api.telegram.org/bot${effBotToken}/setWebhook`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(whPayload)
+              }, 6000);
+              whJson = await whRes.json().catch(() => ({}));
+            } catch (whErr) {
+              whNetError = String(whErr?.message || "Telegram setWebhook Netzwerkfehler/Timeout");
+            }
+            if (whNetError) {
+              return new Response(JSON.stringify({
+                ok: false,
+                webhookUrl: officialWebhookEndpoint,
+                hasWebhookPassword: Boolean(activeSetWhSecret),
+                maxConnections: effectiveMaxConn,
+                dropPendingUpdates: dropPendingFlag,
+                error: whNetError,
+                telegramResponse: null,
+                webhookInfo: null
+              }, null, 2), {
+                status: 503,
+                headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "4" }
+              });
+            }
             let liveInfo = null;
             if (whJson?.ok) {
               try {
@@ -9045,7 +9231,7 @@
               telegramResponse: whJson,
               webhookInfo: liveInfo
             }, null, 2), {
-              status: 200,
+              status: whJson?.ok ? 200 : 502,
               headers: { "Content-Type": "application/json; charset=utf-8" }
             });
           }
@@ -9175,10 +9361,19 @@
         console.error("[Worker Root Error]:", err);
         let reqPath = "";
         try { reqPath = new URL(request.url).pathname; } catch (_e) {}
-        if (reqPath.startsWith("/api/")) {
-          return new Response(JSON.stringify({ ok: false, error: "Interner Serverfehler im Worker." }), {
-            status: 500,
-            headers: { "Content-Type": "application/json; charset=utf-8" }
+        if (reqPath.startsWith("/api/") || reqPath === "/setwebhook") {
+          const errMsg = String(err?.message || err || "Interner Serverfehler im Worker.");
+          const isTransientOverload = /D1_ERROR|database is locked|overloaded|busy|too many subrequests|rate.?limit|429|503|timed?\s*out/i.test(errMsg);
+          return new Response(JSON.stringify({
+            ok: false,
+            error: isTransientOverload ? errMsg : "Interner Serverfehler im Worker.",
+            ...(isTransientOverload ? { retryAfterSec: 4 } : {})
+          }), {
+            status: isTransientOverload ? 503 : 500,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              ...(isTransientOverload ? { "Retry-After": "4" } : {})
+            }
           });
         }
         return new Response("OK", { status: 200 });
@@ -9198,89 +9393,99 @@
       await runWithWorkerRequestContext(
         { env, ctx, origin: "", route: `cron:${controller?.cron || "scheduled"}` },
         async () => {
-          const now = Date.now();
-          // 1. O(1)-Fast-Probes für History-System & Ingest-Inbox parallel ausführen (0 D1-Writes im Leerlauf!)
-          const [histProbe, ingestProbe] = await Promise.all([
-            typeof getHistorySystemCronFastProbeFromD1 === "function"
-              ? getHistorySystemCronFastProbeFromD1(env, now)
-              : Promise.resolve({ hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false }),
-            typeof getChannelIngestCronFastProbeFromD1 === "function"
-              ? getChannelIngestCronFastProbeFromD1(env, now, null)
-              : Promise.resolve(null)
-          ]);
+          try {
+            const now = Date.now();
+            // 1. O(1)-Fast-Probes für History-System & Ingest-Inbox parallel ausführen (0 D1-Writes im Leerlauf!)
+            const emptyHistProbe = { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
+            const [histProbe, ingestProbe] = await Promise.all([
+              typeof getHistorySystemCronFastProbeFromD1 === "function"
+                ? getHistorySystemCronFastProbeFromD1(env, now).catch(() => emptyHistProbe)
+                : Promise.resolve(emptyHistProbe),
+              typeof getChannelIngestCronFastProbeFromD1 === "function"
+                ? getChannelIngestCronFastProbeFromD1(env, now, null).catch(() => null)
+                : Promise.resolve(null)
+            ]);
 
-          // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen.
-          // Wenn ein History-Job aktiv ist, reservieren wir fair Subrequest-Budget für Stufe A + Stufe B.
-          const hasCronHistoryWork = Boolean(
-            histProbe.hasActiveOrQueuedJob &&
-            histProbe.activeJob?.cronEnabled &&
-            (histProbe.activeJob?.workerLeaseUntil || 0) <= now &&
-            (histProbe.activeJob?.floodUntil || 0) <= now
-          );
-          if (typeof runScheduledChannelIngestFlush === "function") {
-            await runScheduledChannelIngestFlush(env, {
-              source: "cron",
-              forceFlush: false,
-              maxResolvePerRun: hasCronHistoryWork ? 4 : 6,
-              prefetchedProbe: ingestProbe
-            });
-          }
-
-          // 3. Stufe A: History-Probe-Crawler oder Crash-Recovery-Löschung nur bei echtem Bedarf & ausreichendem Budget
-          let crawlStepRes = null;
-          if (hasCronHistoryWork && typeof runHistoryCrawlStep === "function" && hasSubrequestBudget(24)) {
-            crawlStepRes = await runHistoryCrawlStep(env, {
-              source: "cron",
-              maxHitsPerStep: 12,
-              maxProbesPerStep: 18,
-              subrequestCeiling: 36
-            });
-            // Wenn der Job gerade abgeschlossen wurde, letzte freigegebene Zeilen direkt im selben Tick anstoßen
-            if (crawlStepRes?.jobCompleted && crawlStepRes?.job?.sourceChatId && hasSubrequestBudget(32) && typeof runScheduledChannelIngestFlush === "function") {
+            // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen.
+            // Wenn ein History-Job aktiv ist, reservieren wir fair Subrequest-Budget für Stufe A + Stufe B.
+            const hasCronHistoryWork = Boolean(
+              histProbe.hasActiveOrQueuedJob &&
+              histProbe.activeJob?.cronEnabled &&
+              (histProbe.activeJob?.workerLeaseUntil || 0) <= now &&
+              (histProbe.activeJob?.floodUntil || 0) <= now
+            );
+            if (typeof runScheduledChannelIngestFlush === "function") {
               await runScheduledChannelIngestFlush(env, {
                 source: "cron",
-                forceFlush: true,
-                filterChatId: crawlStepRes.job.sourceChatId,
-                maxResolvePerRun: 4
-              });
+                forceFlush: false,
+                maxResolvePerRun: hasCronHistoryWork ? 4 : 6,
+                prefetchedProbe: ingestProbe
+              }).catch(() => null);
             }
-          } else if (histProbe.hasPendingProbeDeletes && typeof flushPendingHistoryProbeDeletes === "function" && hasSubrequestBudget(38)) {
-            await flushPendingHistoryProbeDeletes(env, { subrequestCeiling: 42 });
-          }
 
-          // 4. Stufe C: Entkoppeltes Sortiertes Themen-Archiv (max. 4 Posts / max. 2 neue Topics je Tick, 14/Min-Pacing)
-          if (
-            (histProbe.hasPendingArchive || crawlStepRes?.jobCompleted) &&
-            typeof processArchiveMirrorQueueBatch === "function" &&
-            hasSubrequestBudget(34)
-          ) {
-            const archBatchRes = await processArchiveMirrorQueueBatch(env, {
-              maxPosts: 4,
-              maxNewTopics: 2,
-              subrequestCeiling: 42
-            });
+            // 3. Stufe A: History-Probe-Crawler oder Crash-Recovery-Löschung nur bei echtem Bedarf & ausreichendem Budget
+            let crawlStepRes = null;
+            if (hasCronHistoryWork && typeof runHistoryCrawlStep === "function" && hasSubrequestBudget(24)) {
+              crawlStepRes = await runHistoryCrawlStep(env, {
+                source: "cron",
+                maxHitsPerStep: 12,
+                maxProbesPerStep: 18,
+                subrequestCeiling: 36
+              }).catch(() => null);
+              // Wenn der Job gerade abgeschlossen wurde, letzte freigegebene Zeilen direkt im selben Tick anstoßen
+              if (crawlStepRes?.jobCompleted && crawlStepRes?.job?.sourceChatId && hasSubrequestBudget(32) && typeof runScheduledChannelIngestFlush === "function") {
+                await runScheduledChannelIngestFlush(env, {
+                  source: "cron",
+                  forceFlush: true,
+                  filterChatId: crawlStepRes.job.sourceChatId,
+                  maxResolvePerRun: 4
+                }).catch(() => null);
+              }
+            } else if (histProbe.hasPendingProbeDeletes && typeof flushPendingHistoryProbeDeletes === "function" && hasSubrequestBudget(38)) {
+              await flushPendingHistoryProbeDeletes(env, { subrequestCeiling: 42 }).catch(() => null);
+            }
+
+            // 4. Stufe C: Entkoppeltes Sortiertes Themen-Archiv (max. 4 Posts / max. 2 neue Topics je Tick, 14/Min-Pacing)
             if (
-              (Number(archBatchRes?.postedCount || 0) > 0 || Number(archBatchRes?.newTopicsCreated || 0) > 0) &&
-              typeof maybeAutoSyncArchiveDirectory === "function" &&
+              (histProbe.hasPendingArchive || crawlStepRes?.jobCompleted) &&
+              typeof processArchiveMirrorQueueBatch === "function" &&
+              hasSubrequestBudget(34)
+            ) {
+              const archBatchRes = await processArchiveMirrorQueueBatch(env, {
+                maxPosts: 4,
+                maxNewTopics: 2,
+                subrequestCeiling: 42
+              }).catch(() => null);
+              if (
+                (Number(archBatchRes?.postedCount || 0) > 0 || Number(archBatchRes?.newTopicsCreated || 0) > 0) &&
+                typeof maybeAutoSyncArchiveDirectory === "function" &&
+                hasSubrequestBudget(36)
+              ) {
+                await maybeAutoSyncArchiveDirectory(env, { subrequestCeiling: 42 }).catch(() => null);
+              }
+            }
+
+            // 5. D1-Hygiene (30T Inbox-Löschung, 30T verlustfreie Archiv-Kompaktierung, TTL-Caches) – max. 1x alle 6 Stunden
+            const utcNow = new Date(now);
+            if (
+              utcNow.getUTCHours() % 6 === 0 &&
+              utcNow.getUTCMinutes() < 2 &&
+              typeof runD1HygienePassInD1 === "function" &&
               hasSubrequestBudget(36)
             ) {
-              await maybeAutoSyncArchiveDirectory(env, { subrequestCeiling: 42 }).catch(() => null);
+              await runD1HygienePassInD1(env, {
+                inboxRetentionDays: 30,
+                archiveCompactDays: 30,
+                force: false
+              }).catch(() => null);
             }
-          }
-
-          // 5. D1-Hygiene (30T Inbox-Löschung, 30T verlustfreie Archiv-Kompaktierung, TTL-Caches) – max. 1x alle 6 Stunden
-          const utcNow = new Date(now);
-          if (
-            utcNow.getUTCHours() % 6 === 0 &&
-            utcNow.getUTCMinutes() < 2 &&
-            typeof runD1HygienePassInD1 === "function" &&
-            hasSubrequestBudget(36)
-          ) {
-            await runD1HygienePassInD1(env, {
-              inboxRetentionDays: 30,
-              archiveCompactDays: 30,
-              force: false
-            }).catch(() => null);
+          } finally {
+            if (typeof flushD1BatchBuffer === "function") {
+              await flushD1BatchBuffer(env).catch(() => {});
+            }
+            if (typeof flushDirtyKvBatch === "function") {
+              await flushDirtyKvBatch(env).catch(() => {});
+            }
           }
         }
       );

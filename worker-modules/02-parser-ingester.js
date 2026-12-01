@@ -2500,9 +2500,15 @@
     try {
       let targetUrl = String(url || "");
       let effectiveOptions = { ...options };
+      const skipEdgeCache = Boolean(effectiveOptions._skipEdgeCache);
+      const isCriticalSubrequest = Boolean(effectiveOptions._criticalSubrequest);
+      const isCountedSubrequest = Boolean(effectiveOptions._countedSubrequest);
+      delete effectiveOptions._skipEdgeCache;
+      delete effectiveOptions._criticalSubrequest;
+      delete effectiveOptions._countedSubrequest;
       const method = String(effectiveOptions.method || "GET").toUpperCase();
       const isTmdbReq = targetUrl.includes("api.themoviedb.org");
-      const edgeCacheTtl = method === "GET" && !effectiveOptions._skipEdgeCache
+      const edgeCacheTtl = method === "GET" && !skipEdgeCache
         ? resolveExternalEdgeCacheTtl(targetUrl)
         : 0;
       const edgeCacheApi = (edgeCacheTtl > 0 && typeof caches !== "undefined" && caches && caches.default)
@@ -2519,6 +2525,8 @@
             const tel = typeof getActiveWorkerTelemetry === "function" ? getActiveWorkerTelemetry() : null;
             if (tel) tel.cacheHit = true;
             return cachedEdgeRes;
+          } else if (cachedEdgeRes) {
+            cancelResponseBody(cachedEdgeRes);
           }
         } catch (_cacheErr) {}
       }
@@ -2540,7 +2548,7 @@
       }
 
       // 2. Harter Subrequest-Circuit-Breaker für Cloudflare Free Plan (50 Subrequests Limit)
-      const hardSubrequestCap = effectiveOptions._criticalSubrequest ? 47 : 42;
+      const hardSubrequestCap = isCriticalSubrequest ? 47 : 42;
       if (typeof getInvocationSubrequests === "function" && getInvocationSubrequests() >= hardSubrequestCap) {
         clearTimeout(id);
         if (typeof setSubrequestBudgetExhausted === "function") {
@@ -2594,7 +2602,7 @@
         }
         effectiveOptions.headers = hdrs;
       }
-      if (!options?._countedSubrequest && typeof incrementInvocationSubrequests === "function") {
+      if (!isCountedSubrequest && typeof incrementInvocationSubrequests === "function") {
         incrementInvocationSubrequests(1);
       }
       const res = await fetch(targetUrl, { ...effectiveOptions, signal: controller.signal });
@@ -2616,8 +2624,9 @@
 
       // Erfolgreiche GET-Antworten asynchron im Cloudflare Edge Cache sichern (blockiert nicht die Antwort)
       if (edgeCacheApi && edgeCacheKey && res && res.ok && edgeCacheTtl > 0) {
+        let resClone = null;
         try {
-          const resClone = res.clone();
+          resClone = res.clone();
           const cacheHeaders = new Headers(resClone.headers);
           cacheHeaders.set("Cache-Control", `public, max-age=${edgeCacheTtl}`);
           cacheHeaders.delete("Set-Cookie");
@@ -2626,8 +2635,12 @@
             statusText: resClone.statusText,
             headers: cacheHeaders
           });
-          scheduleBackgroundWork(() => edgeCacheApi.put(edgeCacheKey, cacheableRes));
-        } catch (_putErr) {}
+          scheduleBackgroundWork(() =>
+            edgeCacheApi.put(edgeCacheKey, cacheableRes).catch(() => cancelResponseBody(cacheableRes))
+          );
+        } catch (_putErr) {
+          cancelResponseBody(resClone);
+        }
       }
       return res;
     } catch (err) {
@@ -2636,17 +2649,19 @@
     }
   }
 
+  const UTF8_TEXT_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
   // Kürzt callback_data sicher auf max. 64 UTF-8-Bytes (hartes Telegram Bot API Limit -> verhindert 400 BUTTON_DATA_INVALID!)
   function clampTelegramCallbackData(rawData) {
     const str = String(rawData || "");
     if (!str) return "wl_noop";
+    if (!UTF8_TEXT_ENCODER) return str.slice(0, 60);
     try {
-      const enc = new TextEncoder();
-      if (enc.encode(str).length <= 64) return str;
+      if (UTF8_TEXT_ENCODER.encode(str).length <= 64) return str;
       let out = "";
       let usedBytes = 0;
       for (const ch of str) {
-        const bLen = enc.encode(ch).length;
+        const bLen = UTF8_TEXT_ENCODER.encode(ch).length;
         if (usedBytes + bLen > 64) break;
         out += ch;
         usedBytes += bLen;

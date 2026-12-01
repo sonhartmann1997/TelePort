@@ -616,6 +616,12 @@
       let colorblindMode = (function() {
         try { return localStorage.getItem("tma_colorblind") === "1"; } catch (e) { return false; }
       })();
+      let tvOverscanLevel = (function() {
+        try {
+          const v = String(localStorage.getItem("tma_tv_overscan") || "0").trim();
+          return (v === "2.5" || v === "5") ? v : "0";
+        } catch (e) { return "0"; }
+      })();
       let mouseHoverNavEnabled = (function() {
         try {
           const v = localStorage.getItem("tma_mouse_hover_nav");
@@ -746,10 +752,40 @@
       }
       setTimeout(dismissBootSplashscreen, 1500);
 
+      function applyTvOverscanToDom() {
+        const lvl = (tvOverscanLevel === "2.5" || tvOverscanLevel === "5") ? tvOverscanLevel : "0";
+        const xVal = lvl === "5" ? "5vw" : lvl === "2.5" ? "2.5vw" : "0px";
+        const yVal = lvl === "5" ? "4vh" : lvl === "2.5" ? "2.2vh" : "0px";
+        if (document.documentElement) {
+          document.documentElement.style.setProperty("--tv-os-x", xVal);
+          document.documentElement.style.setProperty("--tv-os-y", yVal);
+        }
+        if (document.body) {
+          document.body.setAttribute("data-tv-overscan", lvl);
+        }
+        if (typeof syncStickyHeaderCssVars === "function") {
+          requestAnimationFrame(() => {
+            try { syncStickyHeaderCssVars(); } catch (_e) {}
+          });
+        }
+      }
+
+      function setTvOverscanLevel(nextLevel) {
+        const normalized = (String(nextLevel) === "2.5" || String(nextLevel) === "5") ? String(nextLevel) : "0";
+        tvOverscanLevel = normalized;
+        try { localStorage.setItem("tma_tv_overscan", normalized); } catch (e) {}
+        applyTvOverscanToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false);
+        const label = normalized === "0" ? "0 % (Vollbild)" : (normalized.replace(".", ",") + " % Sicherheitsrand");
+        showHudToast("📺 TV-Bildrand (Overscan): " + label);
+      }
+      window.setTvOverscanLevel = setTvOverscanLevel;
+
       function applyThemeAndAccessibilityToDom() {
         document.body.setAttribute("data-theme", appTheme || "dark");
         document.body.setAttribute("data-colorblind", colorblindMode ? "1" : "0");
         document.body.setAttribute("data-hover-nav", mouseHoverNavEnabled ? "1" : "0");
+        applyTvOverscanToDom();
         syncTelegramWebAppColorsClient(appTheme || "dark");
       }
       applyThemeAndAccessibilityToDom();
@@ -1551,6 +1587,14 @@
                   buildScaleRow("🔤 Text", "text", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
                   buildScaleRow("🖼️ Cover", "cover", [{l:"80%",v:80},{l:"100%",v:100},{l:"125%",v:125},{l:"150%",v:150}]) +
                   buildScaleRow("🎛️ Menü", "menu", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"125%",v:125}]) +
+                  '<div class="scale-row">' +
+                    '<span class="scale-label">📺 TV-Bildrand (Overscan) <b style="color:var(--blue)">' + (tvOverscanLevel === "0" ? "0%" : (tvOverscanLevel.replace(".", ",") + "%")) + '</b></span>' +
+                    '<div class="scale-opts">' +
+                      '<button id="sbOverscan_0" class="btn ' + (tvOverscanLevel === "0" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'0\\')">0% Vollbild</button>' +
+                      '<button id="sbOverscan_2_5" class="btn ' + (tvOverscanLevel === "2.5" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'2.5\\')">2,5%</button>' +
+                      '<button id="sbOverscan_5" class="btn ' + (tvOverscanLevel === "5" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'5\\')">5%</button>' +
+                    '</div>' +
+                  '</div>' +
                 '</div>';
             } else if (curTab === "tvsync") {
               subTitle = "📺 TV-Fernsteuerung & Live-Sync";
@@ -1630,7 +1674,11 @@
         openAccountModal();
       }
 
+      let authActionInFlight = false;
+
       async function onTelegramWidgetAuthClient(tgUser) {
+        if (authActionInFlight) return;
+        authActionInFlight = true;
         const fb = document.getElementById("loginModalFeedback");
         if (fb) {
           fb.style.color = "#38bdf8";
@@ -1667,6 +1715,8 @@
             fb.style.color = "#f87171";
             fb.textContent = "❌ " + (err?.message || "Verbindungsfehler");
           }
+        } finally {
+          authActionInFlight = false;
         }
       }
       window.onTelegramWidgetAuthClient = onTelegramWidgetAuthClient;
@@ -1886,12 +1936,18 @@
         if (!challengeId || botCodeSimulateInFlight) return;
         botCodeSimulateInFlight = true;
         try {
-          await apiFetchJson(API_BASE + "/auth/bot-code", {
+          const r = await apiFetchJson(API_BASE + "/auth/bot-code", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action: "simulate_confirm", challengeId })
           });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Simulator-Bestätigung fehlgeschlagen."));
+            return;
+          }
           await pollBotCodeChallengeClient(challengeId);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei der Simulator-Bestätigung: " + (err?.message || "unbekannt"));
         } finally {
           botCodeSimulateInFlight = false;
         }
@@ -2074,8 +2130,6 @@
           btnEl.title = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
         }
       }
-
-      let authActionInFlight = false;
 
       async function start2faQrSetup() {
         if (authActionInFlight) return;
@@ -2395,14 +2449,68 @@
       let lastModalTriggerEl = null;
       let lastModalHeroReturnId = "";
 
-      // Clientseitiger Instant-Cache (5 Min TTL, LRU-begrenzt + In-Flight Deduplizierung) für Detailansichten & Staffeln (#3)
+      // Clientseitiger Instant-Cache (5 Min TTL für Staffeln/Ähnliche, 15 Min + localStorage für die letzten 12 Titel-Details)
       const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+      const CLIENT_DETAILS_TTL_MS = 15 * 60 * 1000;
       const CLIENT_DETAILS_CACHE_MAX = 60;
       const CLIENT_SEASON_CACHE_MAX = 40;
+      const PERSISTENT_DETAILS_CACHE_KEY = "tma_details_cache_v1";
+      const PERSISTENT_DETAILS_MAX = 12;
+      const PERSISTENT_DETAILS_MAX_BYTES = 180000;
       const clientDetailsCache = new Map();
       const clientSeasonCache = new Map();
       const inFlightDetailsFetchMap = new Map();
       const inFlightSeasonFetchMap = new Map();
+      let _persistDetailsCacheTimer = null;
+
+      function hydratePersistentDetailsCacheClient() {
+        try {
+          const raw = localStorage.getItem(PERSISTENT_DETAILS_CACHE_KEY);
+          if (!raw) return;
+          const arr = JSON.parse(raw);
+          if (!Array.isArray(arr)) return;
+          const now = Date.now();
+          for (let i = 0; i < arr.length && clientDetailsCache.size < PERSISTENT_DETAILS_MAX; i++) {
+            const pair = arr[i];
+            if (!Array.isArray(pair) || pair.length !== 2) continue;
+            const k = String(pair[0] || "");
+            const entry = pair[1];
+            if (!k || !entry || !entry.data || typeof entry.ts !== "number") continue;
+            if ((now - entry.ts) >= CLIENT_DETAILS_TTL_MS) continue;
+            clientDetailsCache.set(k, entry);
+          }
+        } catch (_e) {}
+      }
+
+      function schedulePersistDetailsCacheClient() {
+        if (_persistDetailsCacheTimer) clearTimeout(_persistDetailsCacheTimer);
+        _persistDetailsCacheTimer = setTimeout(() => {
+          _persistDetailsCacheTimer = null;
+          try {
+            const now = Date.now();
+            const fresh = [];
+            for (const [k, v] of clientDetailsCache.entries()) {
+              if (!v || !v.data || typeof v.ts !== "number") continue;
+              if ((now - v.ts) >= CLIENT_DETAILS_TTL_MS) continue;
+              fresh.push([k, v]);
+            }
+            let slice = fresh.slice(-PERSISTENT_DETAILS_MAX);
+            if (!slice.length) {
+              localStorage.removeItem(PERSISTENT_DETAILS_CACHE_KEY);
+              return;
+            }
+            let serialized = JSON.stringify(slice);
+            while (serialized.length > PERSISTENT_DETAILS_MAX_BYTES && slice.length > 1) {
+              slice = slice.slice(1);
+              serialized = JSON.stringify(slice);
+            }
+            if (serialized.length <= PERSISTENT_DETAILS_MAX_BYTES) {
+              localStorage.setItem(PERSISTENT_DETAILS_CACHE_KEY, serialized);
+            }
+          } catch (_e) {}
+        }, 400);
+      }
+      hydratePersistentDetailsCacheClient();
 
       function setLruMapEntryClient(map, key, value, maxSize) {
         if (!(map instanceof Map)) return;
@@ -2444,7 +2552,7 @@
         const vipAllowed = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
         const cacheKey = tc + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         const cached = clientDetailsCache.get(cacheKey);
-        if (cached && (Date.now() - cached.ts < CLIENT_CACHE_TTL_MS)) {
+        if (cached && (Date.now() - cached.ts < CLIENT_DETAILS_TTL_MS)) {
           if (cached.data && isLocalSavedKeysHydratedClient()) {
             cached.data.isSaved = savedKeysSet.has(tc + "_" + (cached.data.id || id));
           }
@@ -2461,6 +2569,7 @@
                 d.isSaved = savedKeysSet.has(tc + "_" + (d.id || id));
               }
               setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
+              schedulePersistDetailsCacheClient();
             }
             return d;
           })
@@ -2553,6 +2662,11 @@
 
       function clearClientMediaCaches() {
         clientDetailsCache.clear();
+        if (_persistDetailsCacheTimer) {
+          clearTimeout(_persistDetailsCacheTimer);
+          _persistDetailsCacheTimer = null;
+        }
+        try { localStorage.removeItem(PERSISTENT_DETAILS_CACHE_KEY); } catch (_e) {}
         clientSeasonCache.clear();
         clientSimilarCache.clear();
         inFlightDetailsFetchMap.clear();
@@ -2661,10 +2775,17 @@
         if (typeof window.disconnectDetailBelowFoldObserverClient === "function") {
           window.disconnectDetailBelowFoldObserverClient();
         }
+        if (window._detailMarqueeRefreshTimer) {
+          clearTimeout(window._detailMarqueeRefreshTimer);
+          window._detailMarqueeRefreshTimer = null;
+        }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
         if (document.body) document.body.classList.remove("modal-open-pause-hero");
         if (m) m.innerHTML = "";
+        if (typeof window.syncNativeKeepScreenOnClient === "function") {
+          window.syncNativeKeepScreenOnClient();
+        }
         if (typeof window.notifyTvSyncDetailClosedClient === "function") {
           window.notifyTvSyncDetailClosedClient(false);
         }
@@ -3767,8 +3888,6 @@
       }, { passive: false });
 
       // Intelligenter Lauftext (Marquee) für überlange Kartentitel, Folgennamen & Modal-Titel bei Hover, Fokus oder Auswahl
-      let cardHoverPrewarmTimer = null;
-      let cardTouchPrewarmTimer = null;
       const prewarmedDetailKeysInFlightSet = new Set();
 
       function prewarmItemDetailsClient(typeCode, id) {
@@ -3793,12 +3912,6 @@
           .finally(() => {
             prewarmedDetailKeysInFlightSet.delete(cacheKey);
           });
-      }
-
-      function scheduleCardIntentPrewarmClient(_cardEl, _delayMs = 70) {
-        // Deaktiviert zur drastischen Worker-Entlastung (kein Hover-/Fokus-Request-Sturm auf /api/tma/details).
-        // Details laden dank schlankem Backend & Edge-Cache direkt bei Klick/OK blitzschnell.
-        return;
       }
 
       function activateCardTitleMarquee(card) {
@@ -3912,13 +4025,15 @@
           _activeMarqueeInlineWraps = remaining;
         }
         if (!activeCard && !activeEpRow) return;
-        const settleDelayMs = (document.body && document.body.getAttribute("data-device") === "tv") ? 190 : 120;
+        const isTvMarqueeSkip = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        // Am TV zeigt die Fokus-Info-Leiste bereits den vollen Titel -> kein Karten-Marquee-Reflow/innerHTML beim Zappen!
+        if (isTvMarqueeSkip && !activeEpRow) return;
+        const settleDelayMs = isTvMarqueeSkip ? 190 : 120;
         _activeCardMarqueeTimer = setTimeout(() => {
           _activeCardMarqueeTimer = null;
-          if (activeCard && document.body && document.body.contains(activeCard)) {
+          if (!isTvMarqueeSkip && activeCard && document.body && document.body.contains(activeCard)) {
             activateCardTitleMarquee(activeCard);
             _activeMarqueeCardEl = activeCard;
-            scheduleCardIntentPrewarmClient(activeCard, 60);
           }
           if (activeEpRow && document.body && document.body.contains(activeEpRow)) {
             const wraps = activeEpRow.classList && (activeEpRow.classList.contains("ep-name-wrap") || activeEpRow.classList.contains("inline-marquee-wrap"))
@@ -3934,53 +4049,50 @@
         }, settleDelayMs);
       };
 
-      let lastMouseOverCardEl = null;
-      document.addEventListener("mouseover", function(ev) {
-        const card = ev.target && ev.target.closest ? ev.target.closest(".card") : null;
-        if (card) {
-          if (card !== lastMouseOverCardEl) {
-            lastMouseOverCardEl = card;
-            activateCardTitleMarquee(card);
-            scheduleCardIntentPrewarmClient(card, 75);
-          }
-        }
-        const epRow = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
-        if (epRow) {
-          if (epRow.classList.contains("inline-marquee-wrap")) {
-            activateInlineTextMarquee(epRow);
-          } else {
-            epRow.querySelectorAll(".ep-name-wrap, .inline-marquee-wrap").forEach(w => activateInlineTextMarquee(w));
-          }
-        }
-      }, { passive: true });
-
-      document.addEventListener("mouseout", function(ev) {
-        const card = ev.target && ev.target.closest ? ev.target.closest(".card") : null;
-        if (card) {
-          const rel = ev.relatedTarget;
-          if (!rel || !card.contains(rel)) {
-            if (lastMouseOverCardEl === card) lastMouseOverCardEl = null;
-            if (cardHoverPrewarmTimer) {
-              clearTimeout(cardHoverPrewarmTimer);
-              cardHoverPrewarmTimer = null;
-            }
-            if (!card.classList.contains("spatial-focus") && !card.classList.contains("card-subnav-active")) {
-              deactivateCardTitleMarquee(card);
+      if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
+        let lastMouseOverCardEl = null;
+        document.addEventListener("mouseover", function(ev) {
+          const card = ev.target && ev.target.closest ? ev.target.closest(".card") : null;
+          if (card) {
+            if (card !== lastMouseOverCardEl) {
+              lastMouseOverCardEl = card;
+              activateCardTitleMarquee(card);
             }
           }
-        }
-        const epRow = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
-        if (epRow) {
-          const rel = ev.relatedTarget;
-          if (!rel || !epRow.contains(rel)) {
+          const epRow = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
+          if (epRow) {
             if (epRow.classList.contains("inline-marquee-wrap")) {
-              deactivateInlineTextMarquee(epRow);
+              activateInlineTextMarquee(epRow);
             } else {
-              epRow.querySelectorAll(".ep-name-wrap, .inline-marquee-wrap").forEach(w => deactivateInlineTextMarquee(w));
+              epRow.querySelectorAll(".ep-name-wrap, .inline-marquee-wrap").forEach(w => activateInlineTextMarquee(w));
             }
           }
-        }
-      }, { passive: true });
+        }, { passive: true });
+
+        document.addEventListener("mouseout", function(ev) {
+          const card = ev.target && ev.target.closest ? ev.target.closest(".card") : null;
+          if (card) {
+            const rel = ev.relatedTarget;
+            if (!rel || !card.contains(rel)) {
+              if (lastMouseOverCardEl === card) lastMouseOverCardEl = null;
+              if (!card.classList.contains("spatial-focus") && !card.classList.contains("card-subnav-active")) {
+                deactivateCardTitleMarquee(card);
+              }
+            }
+          }
+          const epRow = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
+          if (epRow) {
+            const rel = ev.relatedTarget;
+            if (!rel || !epRow.contains(rel)) {
+              if (epRow.classList.contains("inline-marquee-wrap")) {
+                deactivateInlineTextMarquee(epRow);
+              } else {
+                epRow.querySelectorAll(".ep-name-wrap, .inline-marquee-wrap").forEach(w => deactivateInlineTextMarquee(w));
+              }
+            }
+          }
+        }, { passive: true });
+      }
 
       document.addEventListener("touchstart", function(ev) {
         if (!ev.touches || ev.touches.length !== 1) return;
@@ -3998,10 +4110,6 @@
         const tc = parts[0] === "s" ? "s" : "m";
         const idNum = Number(parts[1]);
         if (!idNum) return;
-        if (cardTouchPrewarmTimer) {
-          clearTimeout(cardTouchPrewarmTimer);
-          cardTouchPrewarmTimer = null;
-        }
         const titleEl = card.querySelector(".card-title");
         const titleTxt = card.getAttribute("data-card-title") || (titleEl ? titleEl.textContent : "") || "Titel";
 
@@ -4026,10 +4134,6 @@
       }, { passive: true });
 
       document.addEventListener("touchmove", function(ev) {
-        if (cardTouchPrewarmTimer) {
-          clearTimeout(cardTouchPrewarmTimer);
-          cardTouchPrewarmTimer = null;
-        }
         if (!cardLongPressTimer || !ev.touches || !ev.touches[0]) return;
         const dx = ev.touches[0].clientX - cardLongPressStartX;
         const dy = ev.touches[0].clientY - cardLongPressStartY;
@@ -4449,6 +4553,7 @@
           img.classList.add("is-loaded");
           return;
         }
+        img._origLazyCoverSrc = targetSrc;
         img.removeAttribute("data-lazy-src");
         if (lazyCoverObserver) {
           try { lazyCoverObserver.unobserve(img); } catch (_e) {}
@@ -4463,10 +4568,53 @@
         img.src = targetSrc;
       }
 
+      let _tvCoverPruneTimer = null;
+      function scheduleTvOffscreenCoverPruneClient(centerPageNum) {
+        if (!(document.body && document.body.getAttribute("data-device") === "tv")) return;
+        const loadedSpan = (Number(state.page) || 1) - (Number(state.startPage) || 1);
+        if (loadedSpan < 3) return;
+        if (_tvCoverPruneTimer) clearTimeout(_tvCoverPruneTimer);
+        _tvCoverPruneTimer = setTimeout(() => {
+          _tvCoverPruneTimer = null;
+          if (!(document.body && document.body.getAttribute("data-device") === "tv")) return;
+          const grid = document.getElementById("resultsGridContainer");
+          if (!grid) return;
+          const anchorPage = Math.max(1, Number(centerPageNum || state.visibleCatalogPage || state.page || 1));
+          const obs = ensureLazyCoverIntersectionObserverClient();
+          const imgs = grid.querySelectorAll("img.lazy-cover-img[data-page-num]");
+          for (let i = 0; i < imgs.length; i++) {
+            const img = imgs[i];
+            const pNum = Number(img.getAttribute("data-page-num") || 0);
+            if (!pNum || Math.abs(pNum - anchorPage) <= 2) continue;
+            const origSrc = img._origLazyCoverSrc;
+            if (!origSrc || img.hasAttribute("data-lazy-src")) continue;
+            const parentCard = img.closest ? img.closest(".card") : null;
+            if (parentCard && parentCard.classList.contains("spatial-focus")) continue;
+            img.setAttribute("data-lazy-src", origSrc);
+            img.classList.remove("is-loaded");
+            img.src = LAZY_POSTER_PLACEHOLDER_SVG;
+            if (_observedLazyCoverImgs) {
+              try { _observedLazyCoverImgs.delete(img); } catch (_e) {}
+            }
+            if (obs) {
+              try {
+                obs.observe(img);
+                if (_observedLazyCoverImgs) _observedLazyCoverImgs.add(img);
+              } catch (_e) {}
+            }
+          }
+        }, 280);
+      }
+      window.scheduleTvOffscreenCoverPruneClient = scheduleTvOffscreenCoverPruneClient;
+
+      let _tvLastScrollMoveTs = 0;
+
       function ensureLazyCoverIntersectionObserverClient() {
         if (lazyCoverObserver || typeof IntersectionObserver === "undefined") return lazyCoverObserver;
         lazyCoverObserver = new IntersectionObserver(
           (entries) => {
+            const isTvMode = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+            const isTvFastScrolling = isTvMode && _tvLastScrollMoveTs > 0 && (Date.now() - _tvLastScrollMoveTs) < 220;
             for (const entry of entries) {
               const img = entry.target;
               if (!img) continue;
@@ -4476,7 +4624,20 @@
                   pendingIntersectedCoversSet.add(img);
                   continue;
                 }
-                hydrateLazyCoverImageClient(img);
+                if (isTvFastScrolling) {
+                  const parentCard = img.closest ? img.closest(".card") : null;
+                  if (parentCard && parentCard.classList.contains("spatial-focus")) {
+                    hydrateLazyCoverImageClient(img);
+                  } else if (!img._dwellTimer) {
+                    img._dwellTimer = setTimeout(() => {
+                      img._dwellTimer = null;
+                      if (!img._isIntersectingViewportZone || !catalogCoversUnlocked) return;
+                      hydrateLazyCoverImageClient(img);
+                    }, 140);
+                  }
+                } else {
+                  hydrateLazyCoverImageClient(img);
+                }
               } else {
                 img._isIntersectingViewportZone = false;
                 pendingIntersectedCoversSet.delete(img);
@@ -4665,6 +4826,7 @@
               if (bestPage && bestPage !== state.visibleCatalogPage) {
                 state.visibleCatalogPage = bestPage;
                 syncSmartPageIndicatorDomClient(true);
+                scheduleTvOffscreenCoverPruneClient(bestPage);
               }
             },
             {
@@ -4972,6 +5134,9 @@
 
       let catalogWindowScrollRafPending = false;
       window.addEventListener("scroll", () => {
+        if (document.body && document.body.getAttribute("data-device") === "tv") {
+          _tvLastScrollMoveTs = Date.now();
+        }
         if (catalogWindowScrollRafPending) return;
         catalogWindowScrollRafPending = true;
         requestAnimationFrame(() => {
@@ -5184,32 +5349,34 @@
         return false;
       }
 
-      window.addEventListener("wheel", (ev) => {
-        if (!isAnySideMenuOpenClient()) return;
+      function handleSideMenuWheelLockClient(ev) {
+        if (!isAnySideMenuOpenClient()) return false;
         const scrollHost = ev.target && typeof ev.target.closest === "function"
           ? ev.target.closest(".sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll")
           : null;
         if (!scrollHost) {
-          ev.preventDefault();
-          return;
+          if (ev.cancelable) ev.preventDefault();
+          return true;
         }
         const dy = Number(ev.deltaY) || 0;
         const atTop = scrollHost.scrollTop <= 0 && dy < 0;
         const atBottom = (scrollHost.scrollTop + scrollHost.clientHeight >= scrollHost.scrollHeight - 1) && dy > 0;
         if (atTop || atBottom) {
-          ev.preventDefault();
+          if (ev.cancelable) ev.preventDefault();
         }
-      }, { passive: false });
+        return true;
+      }
 
-      window.addEventListener("touchmove", (ev) => {
-        if (!isAnySideMenuOpenClient()) return;
+      function handleSideMenuTouchMoveLockClient(ev) {
+        if (!isAnySideMenuOpenClient()) return false;
         const scrollHost = ev.target && typeof ev.target.closest === "function"
           ? ev.target.closest(".sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll")
           : null;
-        if (!scrollHost) {
+        if (!scrollHost && ev.cancelable) {
           ev.preventDefault();
         }
-      }, { passive: false });
+        return true;
+      }
 
       function isHeroScrollCouplingActiveClient() {
         if (!isHeroStageAvailableForCurrentViewClient()) return false;
@@ -5564,7 +5731,10 @@
       let heroTouchLastTime = 0;
       let heroTouchInstantVy = 0;
 
-      window.addEventListener("wheel", onHeroCatalogWheelClient, { passive: false });
+      window.addEventListener("wheel", (ev) => {
+        if (handleSideMenuWheelLockClient(ev)) return;
+        onHeroCatalogWheelClient(ev);
+      }, { passive: false });
       window.addEventListener("touchstart", (ev) => {
         if (performance.now() < heroBounceLockUntil) {
           heroPageTouchActive = false;
@@ -5589,9 +5759,10 @@
         }
       }, { passive: true });
 
-      // Aktiver TouchMove-Wächter am oberen Katalogrand (scrollY <= 6):
+      // Aktiver TouchMove-Wächter (Seitenmenü-Lock + oberer Katalogrand scrollY <= 6):
       // Blockiert Browser-Pull-to-Refresh ("Seite aktualisieren") sofort, baut Gummiband-Widerstand auf und löst bei zu schnellem Wischen direkt den Bounce-Lock aus!
       window.addEventListener("touchmove", (ev) => {
+        if (handleSideMenuTouchMoveLockClient(ev)) return;
         if (!heroPageTouchActive || !ev.touches || !ev.touches[0]) return;
         const nowPerf = performance.now();
         if (nowPerf < heroBounceLockUntil) {
