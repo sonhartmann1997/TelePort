@@ -5961,7 +5961,7 @@
         const needPersonSearch = page === 1 && (scope === "all" || scope === "person") && hasSubrequestBudget(28);
         const needCompanySearch = page === 1 && (scope === "all" || scope === "studio") && hasSubrequestBudget(28);
         const [searchData, colSearchData, multiRes, companyRes] = await Promise.all([
-          needMainTmdbSearch ? searchTMDBPage(env, q, settings, page, sortBy, bypass) : Promise.resolve(null),
+          needMainTmdbSearch ? searchTMDBPage(env, q, effectiveSettings, page, sortBy, bypass) : Promise.resolve(null),
           needColSearch ? searchCollectionsTMDB(env, strippedQueryForEntities, 1).catch(() => null) : Promise.resolve(null),
           needPersonSearch ? cachedExternalFetchJson(
             `https://api.themoviedb.org/3/search/person?query=${encodeURIComponent(strippedQueryForEntities)}&language=de-DE&page=1`,
@@ -8697,8 +8697,14 @@
           const refreshPayloadPromise = (async () => {
             if (body.includeSearch && body.searchQuery) {
               const sortBy = body.sort || "pop_desc";
+              const searchScope = String(body.searchScope || "all").trim();
               const searchData = await searchTMDBPage(env, String(body.searchQuery), effectiveCur, 1, sortBy, false);
               let rawSearchItems = searchData?.results || [];
+              if (searchScope === "movie") {
+                rawSearchItems = rawSearchItems.filter(i => i && i.media_type === "movie");
+              } else if (searchScope === "series") {
+                rawSearchItems = rawSearchItems.filter(i => i && i.media_type === "tv");
+              }
               const searchItemsWithVip = await applyVipStreamsOnlyFilterIfActive(env, rawSearchItems, "m", effectiveCur, hasVipStreamAccess, { allowPad: false });
               const rawCount = searchData?.rawUnfilteredCount || 0;
               const rawTotalPages = Math.max(1, Number(searchData?.total_pages || 1));

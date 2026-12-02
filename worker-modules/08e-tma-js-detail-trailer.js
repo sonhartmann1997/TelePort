@@ -40,7 +40,9 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
-        if (document.body) document.body.classList.remove("modal-open-pause-hero");
+        if (document.body) {
+          document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
+        }
         const m = document.getElementById("modalRoot");
         if (m) m.innerHTML = "";
       }
@@ -158,7 +160,7 @@
       function getPlatformDisplayLabelClient(pid) {
         const normId = normalizePlatformIdClient(pid);
         const pl = PLATFORM_OPTIONS_CLIENT.find(p => p.id === normId);
-        return pl ? (pl.icon + " " + pl.label) : String(pid || "");
+        return pl ? pl.label : String(pid || "");
       }
 
       // Zentrale Standard-Sortierlogik pro Ansicht & Modus (Single Source of Truth für Dropdown, lokale Sortierung & Backend-Sync)
@@ -171,36 +173,30 @@
         const curMode = String(overrideMode || state.mode || "trend");
 
         if (isColView || isUniView) {
-          return { sortKey: "year_asc", label: "✨ Standard (Chronologisch)" };
+          return { sortKey: "year_asc", label: "Sortierung: Chronologisch" };
         }
         if (isPerView) {
-          return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
+          return { sortKey: "pop_desc", label: "Sortierung: Beliebt ▼" };
         }
         if (state.isSearchMode) {
-          return { sortKey: "pop_desc", label: "✨ Standard (Relevanz)" };
+          return { sortKey: "pop_desc", label: "Sortierung: Relevanz" };
         }
         if (isVipActive) {
-          if (curMode === "top" || curMode === "gems") {
-            return { sortKey: "rating_desc", label: "✨ Standard (Bewertung ▼)" };
-          }
-          if (curMode === "pop") {
-            return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
-          }
-          return { sortKey: "added_desc", label: "✨ Standard (Hinzugefügt ▼)" };
+          return { sortKey: "added_desc", label: "Zuletzt hinzugefügt ▼" };
         }
         if (curMode === "new") {
-          return { sortKey: "year_desc", label: "✨ Standard (Neueste ▼)" };
+          return { sortKey: "year_desc", label: "Sortierung: Neueste ▼" };
         }
         if (curMode === "top") {
-          return { sortKey: "rating_desc", label: "✨ Standard (Bewertung ▼)" };
+          return { sortKey: "rating_desc", label: "Sortierung: Bewertung ▼" };
         }
         if (curMode === "gems") {
-          return { sortKey: "rating_desc", label: "✨ Standard (Geheimtipps)" };
+          return { sortKey: "rating_desc", label: "Sortierung: Geheimtipps" };
         }
         if (curMode === "pop") {
-          return { sortKey: "pop_desc", label: "✨ Standard (Beliebt ▼)" };
+          return { sortKey: "pop_desc", label: "Sortierung: Beliebt ▼" };
         }
-        return { sortKey: "pop_desc", label: "✨ Standard (Trending)" };
+        return { sortKey: "pop_desc", label: "Sortierung: Trending" };
       }
 
       function sanitizeSortForCurrentContextClient(sortVal, overrideMode = null) {
@@ -213,6 +209,9 @@
         }
         const curMode = String(overrideMode || state.mode || "trend");
         const isDiscoverView = !state.isSearchMode && state.currentView === "discover";
+        if (isVipActive && isDiscoverView && raw === "dir_asc") {
+          return "added_asc";
+        }
         if (raw === "dir_asc" && (!isDiscoverView || curMode === "trend")) {
           return "default";
         }
@@ -1620,8 +1619,10 @@
                 includeDiscover: shouldLoadDiscover,
                 includeSearch: state.isSearchMode && state.currentView !== "person",
                 searchQuery: state.searchQuery,
+                searchScope: state.searchScope || "all",
                 type: state.type,
                 genreId: state.genreId,
+                companyId: state.currentCompanyId || "",
                 discoverMode: state.mode,
                 sort: state.sort
               })
@@ -2117,7 +2118,7 @@
         state.loadingMore = true;
         const statusLbl = document.getElementById("infiniteScrollStatusLabel");
         if (statusLbl) {
-          statusLbl.innerHTML = "⏳ Lade Seite " + nextPage + " von " + Math.max(nextPage, Number(state.totalPages) || 1) + " automatisch nach…";
+          statusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade Seite ' + nextPage + ' von ' + Math.max(nextPage, Number(state.totalPages) || 1) + ' automatisch nach…</span>';
         }
         const gridEl = document.getElementById("resultsGridContainer");
         if (gridEl && !isAutoScroll) {
@@ -2127,7 +2128,7 @@
           }
         }
         if (!isAutoScroll) {
-          setBusyState(true, "⏳ Lade Seite " + nextPage + " nach...");
+          setBusyState(true, "Lade Seite " + nextPage + " nach...");
         }
         try {
           let res = null;
@@ -2214,23 +2215,23 @@
             const nextStatusLbl = document.getElementById("infiniteScrollStatusLabel");
             if (nextStatusLbl) {
               if (state.hasMorePages) {
-                nextStatusLbl.innerHTML = '📜 Seite ' + state.page + ' von ' + state.totalPages + ' geladen';
+                nextStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + state.page + ' von ' + state.totalPages + ' geladen</span>';
               } else {
-                nextStatusLbl.innerHTML = '✅ Alle verfügbaren Treffer bis Seite ' + state.page + ' geladen';
+                nextStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-xs") + 'Alle verfügbaren Treffer bis Seite ' + state.page + ' geladen</span>';
               }
             }
             const manualMoreBtn = document.getElementById("manualLoadMoreBtn");
             if (manualMoreBtn) {
               if (state.hasMorePages && state.page < state.totalPages) {
                 manualMoreBtn.style.display = "inline-flex";
-                manualMoreBtn.innerHTML = "➕ Seite " + (state.page + 1) + " laden";
+                manualMoreBtn.innerHTML = uiIcoClient("plus", "ui-ico-xs") + "Seite " + (state.page + 1) + " laden";
               } else {
                 manualMoreBtn.style.display = "none";
               }
             }
             const bottomPill = document.getElementById("bottomPageCounterPill");
             if (bottomPill) {
-              bottomPill.innerHTML = "🎯 Seite wählen (" + (state.visibleCatalogPage || state.page) + " / " + state.totalPages + ") ▾";
+              bottomPill.innerHTML = uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + (state.visibleCatalogPage || state.page) + " / " + state.totalPages + ") ▾";
             }
 
             observeLazyCoversInContainerClient(liveGridEl);
@@ -2244,7 +2245,7 @@
               window.scheduleTvOffscreenCoverPruneClient(state.visibleCatalogPage || nextPage);
             }
           } else {
-            renderDiscover(state.isSearchMode ? ("🔍 Suchergebnisse: " + state.searchQuery) : undefined);
+            renderDiscover(state.isSearchMode ? ("Suchergebnisse: " + state.searchQuery) : undefined);
           }
         } catch (e) {
           if (myReqSeq === catalogViewReqSeq) {
@@ -2305,7 +2306,7 @@
         }
 
         if (state.currentCompanyId) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="clearStudioView()" title="Aktiver Studio-Filter – Antippen zum Entfernen">🏢 ' + esc(state.currentCompanyName || "Studio") + ' ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="clearStudioView()" title="Aktiver Studio-Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(state.currentCompanyName || "") + '<span>' + esc(state.currentCompanyName || "Studio") + '</span><span>✕</span></span>');
         }
 
         if (state.genreId && state.genreId !== "all") {
@@ -2314,56 +2315,56 @@
             : (state.type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT);
           const gEntry = Object.entries(genreMap).find(([, id]) => String(id) === String(state.genreId));
           const gName = gEntry ? gEntry[0] : "Genre";
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="onSearchGenreSelectChange(\\'all\\')" title="Aktiver Filter – Antippen zum Entfernen">' + genreEmoji(gName) + ' ' + esc(gName) + ' ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="onSearchGenreSelectChange(\\'all\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span><span>✕</span></span>');
         }
 
         (s.includedGenres || []).forEach(g => {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + genreEmoji(g) + ' ' + esc(g) + ' ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
         (s.excludedGenres || []).forEach(g => {
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + genreEmoji(g) + ' ' + esc(g) + ' ✕</span>');
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
 
         if (incPlatforms.length > 1) {
           incPlatforms.forEach(pid => {
             const label = getPlatformDisplayLabelClient(pid);
-            pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + esc(label) + ' ✕</span>');
+            pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
           });
         }
         excPlatforms.forEach(pid => {
           const label = getPlatformDisplayLabelClient(pid);
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + esc(label) + ' ✕</span>');
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
 
         (s.includedEras || []).forEach(eid => {
           const er = ERA_OPTIONS_CLIENT.find(e => e.id === eid);
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">📅 ' + esc(er ? er.label : eid) + ' ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
         });
         (s.excludedEras || []).forEach(eid => {
           const er = ERA_OPTIONS_CLIENT.find(e => e.id === eid);
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">📅 ' + esc(er ? er.label : eid) + ' ✕</span>');
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
         });
 
         (s.includedStudios || []).forEach(sid => {
           const st = STUDIO_OPTIONS_CLIENT.find(x => x.id === sid);
-          const label = st ? (st.icon + " " + st.label) : sid;
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + esc(label) + ' ✕</span>');
+          const label = st ? st.label : sid;
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
         (s.excludedStudios || []).forEach(sid => {
           const st = STUDIO_OPTIONS_CLIENT.find(x => x.id === sid);
-          const label = st ? (st.icon + " " + st.label) : sid;
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + esc(label) + ' ✕</span>');
+          const label = st ? st.label : sid;
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
 
         (s.includedFsk || []).forEach(f => {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">🔞 ' + esc(f) + ' ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getFskIconSvgClient(f) + '<span>' + esc(f) + '</span><span>✕</span></span>');
         });
         (s.excludedFsk || []).forEach(f => {
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">🔞 ' + esc(f) + ' ✕</span>');
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getFskIconSvgClient(f) + '<span>' + esc(f) + '</span><span>✕</span></span>');
         });
 
         if (s.showUnreleased) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">🗓️ Unreleased ✕</span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unreleased</span><span>✕</span></span>');
         }
 
         const isColView = state.currentView === "collection" && state.currentCollectionId;
@@ -2397,50 +2398,66 @@
           isPerView
         );
 
+        const isVipDiscoverOnly = Boolean(isVipActive && isDiscoverView);
         let sortGroupHtml = "";
-        if (showFullSortCriteria) {
+        if (isVipDiscoverOnly) {
+          const effVipSort = (curSort === "default" || curSort === "dir_asc") ? (curSort === "dir_asc" ? "added_asc" : "added_desc") : curSort;
+          sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="VIP-Sortierung wählen">' +
+            '<option value="added_desc"' + (effVipSort === 'added_desc' ? ' selected' : '') + '>Zuletzt hinzugefügt ▼</option>' +
+            '<option value="added_asc"' + (effVipSort === 'added_asc' ? ' selected' : '') + '>Zuletzt hinzugefügt ▲</option>' +
+            '<option value="pop_desc"' + (effVipSort === 'pop_desc' ? ' selected' : '') + '>Beliebt ▼</option>' +
+            '<option value="pop_asc"' + (effVipSort === 'pop_asc' ? ' selected' : '') + '>Beliebt ▲</option>' +
+            '<option value="rating_desc"' + (effVipSort === 'rating_desc' ? ' selected' : '') + '>Bewertung ▼</option>' +
+            '<option value="rating_asc"' + (effVipSort === 'rating_asc' ? ' selected' : '') + '>Bewertung ▲</option>' +
+            '<option value="year_desc"' + (effVipSort === 'year_desc' ? ' selected' : '') + '>Jahr ▼</option>' +
+            '<option value="year_asc"' + (effVipSort === 'year_asc' ? ' selected' : '') + '>Jahr ▲</option>' +
+          '</select>';
+        } else if (showFullSortCriteria) {
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Sortierreihenfolge wählen">' +
             '<option value="default"' + (curSort === 'default' ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
             (isVipActive ? (
-              '<option value="added_desc"' + (curSort === 'added_desc' ? ' selected' : '') + '>📥 Hinzugefügt am ▼</option>' +
-              '<option value="added_asc"' + (curSort === 'added_asc' ? ' selected' : '') + '>📥 Hinzugefügt am ▲</option>'
+              '<option value="added_desc"' + (curSort === 'added_desc' ? ' selected' : '') + '>Hinzugefügt am ▼</option>' +
+              '<option value="added_asc"' + (curSort === 'added_asc' ? ' selected' : '') + '>Hinzugefügt am ▲</option>'
             ) : '') +
-            '<option value="pop_desc"' + (curSort === 'pop_desc' ? ' selected' : '') + '>🔥 Beliebt ▼</option>' +
-            '<option value="pop_asc"' + (curSort === 'pop_asc' ? ' selected' : '') + '>🔥 Beliebt ▲</option>' +
-            '<option value="rating_desc"' + (curSort === 'rating_desc' ? ' selected' : '') + '>⭐ Bewertung ▼</option>' +
-            '<option value="rating_asc"' + (curSort === 'rating_asc' ? ' selected' : '') + '>⭐ Bewertung ▲</option>' +
-            '<option value="year_desc"' + (curSort === 'year_desc' ? ' selected' : '') + '>📅 Jahr ▼</option>' +
-            '<option value="year_asc"' + (curSort === 'year_asc' ? ' selected' : '') + '>📅 Jahr ▲</option>' +
+            '<option value="pop_desc"' + (curSort === 'pop_desc' ? ' selected' : '') + '>Beliebt ▼</option>' +
+            '<option value="pop_asc"' + (curSort === 'pop_asc' ? ' selected' : '') + '>Beliebt ▲</option>' +
+            '<option value="rating_desc"' + (curSort === 'rating_desc' ? ' selected' : '') + '>Bewertung ▼</option>' +
+            '<option value="rating_asc"' + (curSort === 'rating_asc' ? ' selected' : '') + '>Bewertung ▲</option>' +
+            '<option value="year_desc"' + (curSort === 'year_desc' ? ' selected' : '') + '>Jahr ▼</option>' +
+            '<option value="year_asc"' + (curSort === 'year_asc' ? ' selected' : '') + '>Jahr ▲</option>' +
           '</select>';
         } else if (curMode !== 'trend') {
           const isAsc = curSort === 'dir_asc' || curSort.endsWith('_asc');
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Reihenfolge umkehren (Absteigend / Aufsteigend)">' +
             '<option value="default"' + (!isAsc ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
-            '<option value="dir_asc"' + (isAsc ? ' selected' : '') + '>✨ Sortierung: ▲ Aufsteigend</option>' +
+            '<option value="dir_asc"' + (isAsc ? ' selected' : '') + '>Sortierung: Aufsteigend ▲</option>' +
           '</select>';
         }
 
-        // Im Suchmodus KEIN "Modus wählen..." / "Trending" Dropdown anzeigen! Stattdessen den Such-Bereich (Alles / Filme / Serien / Person / Reihe) anbieten:
+        // Im Suchmodus Such-Bereich anbieten; bei „Nur VIP-Streams“ im Katalog KEIN doppeltes Modus-Dropdown anzeigen (ein klares Sortierfeld reicht)!
         const curScope = state.searchScope || 'all';
         const modeOrScopeHtml = state.isSearchMode
           ? (
             '<select id="searchScopeSelect" class="mode-filter-select active-mode" onchange="onSearchScopeChange(this.value)" title="Suchbereich einschränken">' +
-              '<option value="all"' + (curScope === 'all' ? ' selected' : '') + '>⚡ Bereich: Alles</option>' +
-              '<option value="movie"' + (curScope === 'movie' ? ' selected' : '') + '>🎬 Nur Filme</option>' +
-              '<option value="series"' + (curScope === 'series' ? ' selected' : '') + '>📺 Nur Serien</option>' +
-              '<option value="person"' + (curScope === 'person' ? ' selected' : '') + '>🌟 Person / Cast</option>' +
-              '<option value="collection"' + (curScope === 'collection' ? ' selected' : '') + '>🍿 Filmreihe</option>' +
+              '<option value="all"' + (curScope === 'all' ? ' selected' : '') + '>Bereich: Alles</option>' +
+              '<option value="movie"' + (curScope === 'movie' ? ' selected' : '') + '>Nur Filme</option>' +
+              '<option value="series"' + (curScope === 'series' ? ' selected' : '') + '>Nur Serien</option>' +
+              '<option value="person"' + (curScope === 'person' ? ' selected' : '') + '>Person / Cast</option>' +
+              '<option value="collection"' + (curScope === 'collection' ? ' selected' : '') + '>Filmreihe</option>' +
             '</select>'
           )
-          : (
-            '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen (Trending, Beliebt, Top, Geheimtipps, Neuheiten)">' +
-              (!isDiscoverView ? '<option value="" selected disabled hidden>📂 Modus wählen...</option>' : '') +
-              '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>🔥 Trending</option>' +
-              '<option value="pop"' + (isDiscoverView && curMode === 'pop' ? ' selected' : '') + '>🌟 Beliebt</option>' +
-              '<option value="top"' + (isDiscoverView && curMode === 'top' ? ' selected' : '') + '>🏆 Top Bewertet</option>' +
-              '<option value="gems"' + (isDiscoverView && curMode === 'gems' ? ' selected' : '') + '>💎 Geheimtipps</option>' +
-              '<option value="new"' + (isDiscoverView && curMode === 'new' ? ' selected' : '') + '>🆕 Neuheiten</option>' +
-            '</select>'
+          : (isVipDiscoverOnly
+            ? ''
+            : (
+              '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen (Trending, Beliebt, Top, Geheimtipps, Neuheiten)">' +
+                (!isDiscoverView ? '<option value="" selected disabled hidden>Modus wählen...</option>' : '') +
+                '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>Trending</option>' +
+                '<option value="pop"' + (isDiscoverView && curMode === 'pop' ? ' selected' : '') + '>Beliebt</option>' +
+                '<option value="top"' + (isDiscoverView && curMode === 'top' ? ' selected' : '') + '>Top Bewertet</option>' +
+                '<option value="gems"' + (isDiscoverView && curMode === 'gems' ? ' selected' : '') + '>Geheimtipps</option>' +
+                '<option value="new"' + (isDiscoverView && curMode === 'new' ? ' selected' : '') + '>Neuheiten</option>' +
+              '</select>'
+            )
           );
 
         const activeProviderVal = s.onlyVipStreams
@@ -2449,20 +2466,22 @@
         const isProviderFiltered = activeProviderVal !== 'all';
 
         const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Nach Streaming-Anbieter filtern">' +
-          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>📺 Alle Anbieter</option>' +
-          (activeProviderVal === '__multi__' ? '<option value="__multi__" selected disabled hidden>📺 ' + incPlatforms.length + ' Anbieter aktiv</option>' : '') +
-          (isCurrentUserVip() ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>🌟 Nur VIP-Streams</option>' : '') +
+          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
+          (activeProviderVal === '__multi__' ? '<option value="__multi__" selected disabled hidden>' + incPlatforms.length + ' Anbieter aktiv</option>' : '') +
+          (isCurrentUserVip() ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>Nur VIP-Streams</option>' : '') +
           PLATFORM_OPTIONS_CLIENT.map(pl =>
-            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.icon + ' ' + pl.label) + '</option>'
+            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.label) + '</option>'
           ).join('') +
         '</select>';
 
         const isFranchiseActive = !state.isSearchMode && (state.currentView === 'franchises' || isColView || isUniView || state.worldsTrayOpen);
         const totalActiveFilters = typeof countActiveUserFiltersClient === "function" ? countActiveUserFiltersClient() : 0;
-        const hasCustomSortOrMode = Boolean(
-          (curSort && curSort !== "default") ||
-          (isDiscoverView && curMode && curMode !== "trend")
-        );
+        const hasCustomSortOrMode = isVipDiscoverOnly
+          ? Boolean(curSort && curSort !== "default" && curSort !== "added_desc")
+          : Boolean(
+              (curSort && curSort !== "default") ||
+              (isDiscoverView && curMode && curMode !== "trend")
+            );
         const showQuickResetBtn = totalActiveFilters > 0 || hasCustomSortOrMode;
 
         if (typeof syncTopBarFilterIndicatorsClient === "function") {
@@ -2470,7 +2489,7 @@
         }
 
         const quickResetBtnHtml = showQuickResetBtn
-          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Alle aktiven Filter, Anbieter & Sortierung mit 1 Klick auf Standard zurücksetzen">↺ ' + (totalActiveFilters > 0 ? ('Reset (' + totalActiveFilters + ')') : 'Standard') + '</button>')
+          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Alle aktiven Filter, Anbieter & Sortierung mit 1 Klick auf Standard zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' + (totalActiveFilters > 0 ? ('Reset (' + totalActiveFilters + ')') : 'Standard') + '</button>')
           : '';
 
         const controlsHtml =
@@ -2478,9 +2497,9 @@
           providerSelectHtml +
           sortGroupHtml +
           quickResetBtnHtml +
-          (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen">🎲 Zufall</button>' : '') +
-          (!state.isSearchMode ? '<button class="btn ' + (isFranchiseActive ? 'blue' : '') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen">🌌 Welten & Reihen ' + (state.worldsTrayOpen ? '▴' : '▾') + '</button>' : '') +
-          (state.isSearchMode ? '<button class="btn" onclick="goHome()">🏠 Hauptseite</button>' : '');
+          (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Zufall</button>' : '') +
+          (!state.isSearchMode ? '<button class="btn ' + (isFranchiseActive ? 'blue' : '') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen ' + (state.worldsTrayOpen ? '▴' : '▾') + '</button>' : '') +
+          (state.isSearchMode ? '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Hauptseite</button>' : '');
 
         return '<div class="floating-filter-bar">' +
           '<div class="ff-controls-grid">' +
@@ -2621,7 +2640,7 @@
         if (!isColsTab && !q) {
           return (CINEMATIC_UNIVERSES_CLIENT || []).map(u =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
-              '<div class="world-portal-icon">' + esc(u.icon || '🌌') + '</div>' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
                 '<div class="world-portal-sub">' + esc(u.desc || 'Filmuniversum') + '</div>' +
@@ -2633,7 +2652,7 @@
         if (isColsTab && !q) {
           return (FEATURED_COLLECTIONS_CLIENT || []).map(c =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="world-portal-icon">' + esc(c.icon || '🍿') + '</div>' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
                 '<div class="world-portal-sub">Filmreihe öffnen</div>' +
@@ -2655,28 +2674,28 @@
         const cards = [
           ...matchedUnis.map(u =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
-              '<div class="world-portal-icon">' + esc(u.icon || '🌌') + '</div>' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
-                '<div class="world-portal-sub">🌌 Universum • ' + esc(u.desc || '') + '</div>' +
+                '<div class="world-portal-sub">Universum · ' + esc(u.desc || '') + '</div>' +
               '</div>' +
             '</button>'
           ),
           ...matchedLocalCols.map(c =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="world-portal-icon">' + esc(c.icon || '🍿') + '</div>' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
-                '<div class="world-portal-sub">🍿 Beliebte Filmreihe</div>' +
+                '<div class="world-portal-sub">Beliebte Filmreihe</div>' +
               '</div>' +
             '</button>'
           ),
           ...extraRemoteCols.map(c =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="world-portal-icon">🍿</div>' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
-                '<div class="world-portal-sub">🍿 TMDb Filmreihe</div>' +
+                '<div class="world-portal-sub">TMDb Filmreihe</div>' +
               '</div>' +
             '</button>'
           )
@@ -2693,16 +2712,16 @@
         return '<div class="worlds-portal-tray">' +
           '<div class="worlds-portal-header">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-              '<button type="button" class="btn ' + (!isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'universes\\')">🌌 Universen (' + (CINEMATIC_UNIVERSES_CLIENT ? CINEMATIC_UNIVERSES_CLIENT.length : 0) + ')</button>' +
-              '<button type="button" class="btn ' + (isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'collections\\')">🍿 Filmreihen (' + (FEATURED_COLLECTIONS_CLIENT ? FEATURED_COLLECTIONS_CLIENT.length : 0) + '+)</button>' +
+              '<button type="button" class="btn ' + (!isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Universen (' + (CINEMATIC_UNIVERSES_CLIENT ? CINEMATIC_UNIVERSES_CLIENT.length : 0) + ')</button>' +
+              '<button type="button" class="btn ' + (isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filmreihen (' + (FEATURED_COLLECTIONS_CLIENT ? FEATURED_COLLECTIONS_CLIENT.length : 0) + '+)</button>' +
             '</div>' +
             '<div style="position:relative;flex:1 1 180px;min-width:150px;display:flex;align-items:center">' +
-              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" placeholder="🔍 Welt oder Filmreihe suchen (z.B. Marvel, Star Wars, Dune)..." />' +
+              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" placeholder="Welt oder Filmreihe suchen (z.B. Marvel, Star Wars, Dune)..." />' +
               '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:#f8fafc;font-size:11px;cursor:pointer">✕</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;align-items:center">' +
-              '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : 'universes') + '\\')" title="Große Vollbild-Übersicht öffnen">🗂️ Vollbild-Hub</button>' +
-              '<button type="button" class="btn" onclick="toggleWorldsTray(false)" title="Welten-Leiste einklappen">✕</button>' +
+              '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : 'universes') + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
+              '<button type="button" class="btn" onclick="toggleWorldsTray(false)" title="Welten-Leiste einklappen" aria-label="Welten-Leiste einklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div id="worldsPortalGridMount" class="worlds-portal-grid">' +
@@ -2734,25 +2753,27 @@
           '<div class="panel-box" style="margin-bottom:10px;padding:10px 12px;border-color:' + (isColView ? 'rgba(91,70,245,0.5)' : 'rgba(16,185,129,0.5)') + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div>' +
-                '<div style="font-size:13.5px;font-weight:800;color:var(--text-main)">' + esc(customTitle || (isColView ? '🍿 Filmreihe' : '🌌 Filmuniversum')) + '</div>' +
+                '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:var(--text-main)">' + getWorldIconSvgClient(isColView ? "collection" : "universe", isColView ? state.currentCollectionName : (state.currentUniverseId || state.currentUniverseName), "ui-ico-sm") + esc(customTitle || (isColView ? 'Filmreihe' : 'Filmuniversum')) + '</div>' +
                 '<div style="font-size:11px;color:var(--text-muted)">Komplette ' + (isColView ? 'Filmreihe' : 'Welt') + ' speichern' + (isTvModeFranchise ? '' : ', teilen') + ' oder weitere Reihen entdecken:</div>' +
               '</div>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn green" onclick="saveWholeCollectionOrUniverseTma(\\'' + (isColView ? 'col' : 'uni') + '\\',\\'' + escJs(isColView ? state.currentCollectionId : state.currentUniverseId) + '\\')">💾 Alle ' + state.items.length + ' speichern</button>' +
-                (!isTvModeFranchise ? '<button class="btn purple" data-kind="' + (isColView ? 'col' : 'uni') + '" data-id="' + esc(isColView ? state.currentCollectionId : state.currentUniverseId) + '" data-title="' + esc(isColView ? state.currentCollectionName : state.currentUniverseName) + '" onclick="shareCollectionOrUniverseFromBtn(this)">📤 Teilen</button>' : '') +
-                '<button class="btn" onclick="loadFranchisesHub(\\'' + (isColView ? 'collections' : 'universes') + '\\')">🌌 Alle ' + (isColView ? 'Reihen' : 'Welten') + '</button>' +
-                '<button class="btn" onclick="goHome()">🏠 Katalog</button>' +
+                '<button class="btn green" onclick="saveWholeCollectionOrUniverseTma(\\'' + (isColView ? 'col' : 'uni') + '\\',\\'' + escJs(isColView ? state.currentCollectionId : state.currentUniverseId) + '\\')">' + uiIcoClient("bookmark", "ui-ico-sm") + 'Alle ' + state.items.length + ' speichern</button>' +
+                (!isTvModeFranchise ? '<button class="btn purple" data-kind="' + (isColView ? 'col' : 'uni') + '" data-id="' + esc(isColView ? state.currentCollectionId : state.currentUniverseId) + '" data-title="' + esc(isColView ? state.currentCollectionName : state.currentUniverseName) + '" onclick="shareCollectionOrUniverseFromBtn(this)">' + uiIcoClient("share", "ui-ico-sm") + 'Teilen</button>' : '') +
+                '<button class="btn" onclick="loadFranchisesHub(\\'' + (isColView ? 'collections' : 'universes') + '\\')">' + uiIcoClient("layers", "ui-ico-sm") + 'Alle ' + (isColView ? 'Reihen' : 'Welten') + '</button>' +
+                '<button class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Katalog</button>' +
               '</div>' +
             '</div>' +
           '</div>'
         ) : (isPerView || isStudioView) ? (
           '<div class="panel-box" style="margin-bottom:10px;padding:9px 12px;border-color:rgba(56,189,248,0.42)">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<div style="font-size:13px;font-weight:800;color:var(--text-main)">' +
-                (isPerView ? ('🌟 Filmografie: ' + esc(state.currentPersonName || 'Person')) : ('🏢 Studio-Katalog: ' + esc(state.currentCompanyName || 'Filmstudio'))) +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text-main)">' +
+                (isPerView
+                  ? (uiIcoClient("user", "ui-ico-sm") + 'Filmografie: ' + esc(state.currentPersonName || 'Person'))
+                  : (getStudioIconSvgClient(state.currentCompanyName || "", "ui-ico-sm") + 'Studio-Katalog: ' + esc(state.currentCompanyName || 'Filmstudio'))) +
               '</div>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn" onclick="goHome()">🏠 Zurück zum Hauptkatalog</button>' +
+                '<button class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Hauptkatalog</button>' +
               '</div>' +
             '</div>' +
           '</div>'
@@ -2769,21 +2790,21 @@
         const searchDetectedEntitiesHtml = hasSearchEntities ? (
           '<div class="panel-box" style="margin-bottom:10px;padding:8px 12px;border-color:rgba(91,70,245,0.45)">' +
             '<div onclick="toggleSearchDetectedEntities()" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;user-select:none;gap:8px">' +
-              '<span style="font-size:12px;font-weight:800;color:#c4b5fd">✨ Automatisch zu deiner Suche erkannt (' + detectedCount + ')</span>' +
+              '<span class="ui-inline" style="font-size:12px;font-weight:800;color:#c4b5fd">' + uiIcoClient("sparkles", "ui-ico-xs") + 'Automatisch zu deiner Suche erkannt (' + detectedCount + ')</span>' +
               '<span id="searchDetectedEntitiesToggleIcon" style="font-size:11.5px;font-weight:700;color:#a78bfa">' + (isEntitiesOpen ? 'Ausblenden ▴' : 'Anzeigen ▾') + '</span>' +
             '</div>' +
             '<div id="searchDetectedEntitiesBody" style="display:' + (isEntitiesOpen ? 'flex' : 'none') + ';gap:6px;flex-wrap:wrap;margin-top:8px">' +
               (state.searchMatchedStudios || []).map(st =>
-                '<button class="btn" style="background:rgba(245,158,11,0.2);border-color:#f59e0b" data-cid="' + esc(st.companyIds || st.id) + '" data-cname="' + esc(st.name) + '" onclick="openStudioView(this.dataset.cid,this.dataset.cname)">' + esc(st.icon || '🏢') + ' Studio: ' + esc(st.name) + '</button>'
+                '<button class="btn" style="background:rgba(245,158,11,0.2);border-color:#f59e0b" data-cid="' + esc(st.companyIds || st.id) + '" data-cname="' + esc(st.name) + '" onclick="openStudioView(this.dataset.cid,this.dataset.cname)">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + 'Studio: ' + esc(st.name) + '</button>'
               ).join("") +
               (state.searchMatchedUniverses || []).map(u =>
-                '<button class="btn" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + esc(u.icon || '🌌') + ' Universum: ' + esc(u.name) + '</button>'
+                '<button class="btn" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + 'Universum: ' + esc(u.name) + '</button>'
               ).join("") +
               (state.searchMatchedCollections || []).map(c =>
-                '<button class="btn" style="background:rgba(91,70,245,0.22);border-color:#7c69ff" onclick="openCollectionView(' + Number(c.id) + ')">🍿 Filmreihe: ' + esc(c.name) + '</button>'
+                '<button class="btn" style="background:rgba(91,70,245,0.22);border-color:#7c69ff" onclick="openCollectionView(' + Number(c.id) + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + 'Filmreihe: ' + esc(c.name) + '</button>'
               ).join("") +
               (state.searchMatchedPersons || []).map(p =>
-                '<button class="btn" style="background:rgba(2,132,199,0.22);border-color:#38bdf8" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="openPersonView(Number(this.dataset.pid),this.dataset.pname)">🌟 ' + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>'
+                '<button class="btn" style="background:rgba(2,132,199,0.22);border-color:#38bdf8" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="openPersonView(Number(this.dataset.pid),this.dataset.pname)">' + uiIcoClient("user", "ui-ico-sm") + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>'
               ).join("") +
             '</div>' +
           '</div>'
@@ -2793,26 +2814,27 @@
         const recentStripMountHtml = "";
 
         const baseModeTitle = state.currentCompanyId
-          ? ("🏢 Studio: " + esc(state.currentCompanyName || "Filmstudio"))
+          ? (getStudioIconSvgClient(state.currentCompanyName || "", "ui-ico") + "Studio: " + esc(state.currentCompanyName || "Filmstudio"))
           : state.mode === "trend"
-            ? "🔥 Trending"
+            ? (uiIcoClient("flame", "ui-ico") + "Trending")
             : state.mode === "pop"
-              ? "🌟 Beliebt"
+              ? (uiIcoClient("star", "ui-ico") + "Beliebt")
               : state.mode === "top"
-                ? "🏆 Top Bewertet"
+                ? (uiIcoClient("trophy", "ui-ico") + "Top Bewertet")
                 : state.mode === "gems"
-                  ? "💎 Geheimtipps"
-                  : "🆕 Neuheiten";
+                  ? (uiIcoClient("gem", "ui-ico") + "Geheimtipps")
+                  : (uiIcoClient("sparkles", "ui-ico") + "Neuheiten");
         const activeIncPlats = Array.isArray(state.settings?.includedPlatforms)
           ? Array.from(new Set(state.settings.includedPlatforms.map(normalizePlatformIdClient).filter(Boolean)))
           : [];
         const providerTitleSuffix = state.settings?.onlyVipStreams
-          ? " • 🌟 VIP-Streams"
+          ? (' • ' + uiIcoClient("star", "ui-ico-sm") + 'VIP-Streams')
           : activeIncPlats.length === 1
-            ? (" • " + esc(getPlatformDisplayLabelClient(activeIncPlats[0])))
+            ? (' • ' + getPlatformIconSvgClient(activeIncPlats[0], "ui-ico-sm") + esc(getPlatformDisplayLabelClient(activeIncPlats[0])))
             : "";
+        const cleanCustomTitle = customTitle ? String(customTitle).replace(/^(?:🔍|🏢|🌟|🍿|🌌|🔥|🏆|💎|🆕|🎬|📺)+\\s*/, "").trim() : "";
         const headerTitle = customTitle
-          ? esc(customTitle)
+          ? ((state.isSearchMode ? uiIcoClient("search", "ui-ico") : (isColView ? getWorldIconSvgClient("collection", cleanCustomTitle, "ui-ico") : (isUniView ? getWorldIconSvgClient("universe", state.currentUniverseId || cleanCustomTitle, "ui-ico") : (isPerView ? uiIcoClient("user", "ui-ico") : "")))) + esc(cleanCustomTitle || customTitle))
           : (baseModeTitle + providerTitleSuffix);
 
         const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
@@ -2832,16 +2854,16 @@
         let paginationBarHtml = "";
         if (canPaginateView) {
           paginationBarHtml = '<div id="infiniteScrollSentinel" class="load-more-wrap" style="padding:14px 12px;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap">' +
-            '<span id="infiniteScrollStatusLabel" style="font-size:12px;color:var(--text-muted);font-weight:700">' +
+            '<span id="infiniteScrollStatusLabel" class="ui-inline" style="font-size:12px;color:var(--text-muted);font-weight:700">' +
               (hasNextPage
-                ? ('📄 Seite ' + curPage + ' von ' + totPages + ' geladen')
-                : ('✅ Alle ' + totPages + ' Seiten geladen')) +
+                ? (uiIcoClient("file", "ui-ico-xs") + 'Seite ' + curPage + ' von ' + totPages + ' geladen')
+                : (uiIcoClient("check", "ui-ico-xs") + 'Alle ' + totPages + ' Seiten geladen')) +
             '</span>' +
             (hasNextPage ? (
-              '<button type="button" id="manualLoadMoreBtn" class="page-counter-pill" style="background:rgba(14,165,233,0.18);border-color:rgba(56,189,248,0.52);color:#e0f2fe" onclick="loadMoreResults(false)" title="Nächste Katalogseite direkt laden">➕ Seite ' + (curPage + 1) + ' laden</button>'
+              '<button type="button" id="manualLoadMoreBtn" class="page-counter-pill" style="background:rgba(14,165,233,0.18);border-color:rgba(56,189,248,0.52);color:#e0f2fe" onclick="loadMoreResults(false)" title="Nächste Katalogseite direkt laden">' + uiIcoClient("plus", "ui-ico-xs") + 'Seite ' + (curPage + 1) + ' laden</button>'
             ) : '') +
             (totPages > 1 ? (
-              '<button type="button" id="bottomPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Gezielten Seitensprung öffnen">🎯 Seite wählen (' + visiblePage + ' / ' + totPages + ') ▾</button>'
+              '<button type="button" id="bottomPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Gezielten Seitensprung öffnen">' + uiIcoClient("target", "ui-ico-xs") + 'Seite wählen (' + visiblePage + ' / ' + totPages + ') ▾</button>'
             ) : '') +
           '</div>';
         }
@@ -2853,9 +2875,9 @@
             searchDetectedEntitiesHtml +
             franchiseActionBannerHtml +
             '<div class="section-title" style="margin-top:6px">' +
-              '<span>' + headerTitle + ' (<span id="sectionHitsCountLabel">' + hitsLabel + '</span>)</span>' +
+              '<span class="ui-inline">' + headerTitle + ' (<span id="sectionHitsCountLabel">' + hitsLabel + '</span>)</span>' +
               ((!isColView && !isUniView && !isPerView && totPages > 1)
-                ? '<button type="button" id="sectionPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Klicken oder Enter für direkte Seitenwahl (TV & Touch)">📄 Seite ' + visiblePage + ' / ' + totPages + ' ▾</button>'
+                ? '<button type="button" id="sectionPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Klicken oder Enter für direkte Seitenwahl (TV & Touch)">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + visiblePage + ' / ' + totPages + ' ▾</button>'
                 : '') +
             '</div>' +
             '<div id="resultsGridContainer" class="carousel">' + (state.items.length > 0 ? state.items.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
@@ -2864,11 +2886,11 @@
               pageNum: it._pageNum || startPage
             })).join("") + paginationBarHtml : (
               '<div class="panel-box" style="grid-column:1 / -1;margin-top:6px">' +
-                '<div class="section-title">⚠️ Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage + '</div>' +
-                '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Passe in der linken Sidebar (☰ Filter) einzelne Filter an oder setze alle Filter zurück:</div>' +
+                '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + 'Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage + '</span></div>' +
+                '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Passe in der linken Sidebar (Filter) einzelne Filter an oder setze alle Filter zurück:</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                  '<button class="btn purple" onclick="toggleFilterSidebar()">☰ Filter-Sidebar öffnen</button>' +
-                  '<button class="btn danger" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button>' +
+                  '<button class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
+                  '<button class="btn danger" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">' + uiIcoClient("trash", "ui-ico-sm") + 'Alle Filter zurücksetzen</button>' +
                 '</div>' +
               '</div>'
             )) + '</div>' +
@@ -2921,24 +2943,24 @@
 
           root.innerHTML = '<div class="section">' +
             '<div class="section-title" style="margin-top:4px">' +
-              '<span>🌌 Welten & 🍿 Filmreihen entdecken</span>' +
+              '<span style="display:inline-flex;align-items:center;gap:7px"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Filmreihen entdecken</span>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn ' + (!isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'collections\\')">🍿 Filmreihen (' + cols.length + ')</button>' +
-                '<button class="btn ' + (isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'universes\\')">🌌 Filmuniversen (' + unis.length + ')</button>' +
-                '<button class="btn" onclick="goHome()">🏠 Katalog</button>' +
+                '<button class="btn ' + (!isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Filmreihen (' + cols.length + ')</button>' +
+                '<button class="btn ' + (isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Filmuniversen (' + unis.length + ')</button>' +
+                '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Katalog</button>' +
               '</div>' +
             '</div>' +
             (!isUni ? (
-              '<div class="floating-filter-bar" style="display:flex;gap:6px;margin-bottom:12px;padding:8px 10px;align-items:center">' +
-                '<input id="colSearchInput" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="🔍 Beliebige Filmreihe suchen (z.B. Saw, Matrix, John Wick, Fast & Furious)..." onkeydown="if(event.key===\\'Enter\\')searchCollectionsInHub()" />' +
-                '<button class="btn blue" onclick="searchCollectionsInHub()">🔍 Suchen</button>' +
+              '<div class="floating-filter-bar" style="display:flex;gap:8px;margin-bottom:12px;padding:8px 12px;align-items:center">' +
+                '<input id="colSearchInput" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="Beliebige Filmreihe suchen (z.B. Saw, Matrix, John Wick, Fast & Furious)..." onkeydown="if(event.key===\\'Enter\\')searchCollectionsInHub()" />' +
+                '<button class="btn blue" onclick="searchCollectionsInHub()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Suchen</button>' +
               '</div>' +
               '<div id="colHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;padding:4px">' +
-                cols.map(c => '<button class="btn" style="padding:10px 12px;font-size:12.5px;justify-content:flex-start;text-align:left" onclick="openCollectionView(' + c.id + ')">' + esc(c.icon || '🍿') + ' <span>' + esc(c.name) + '</span></button>').join("") +
+                cols.map(c => '<button class="btn" style="padding:10px 12px;font-size:12.5px;justify-content:flex-start;text-align:left" onclick="openCollectionView(' + c.id + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '<span>' + esc(c.name) + '</span></button>').join("") +
               '</div>'
             ) : (
               '<div id="uniHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;padding:4px">' +
-                unis.map(u => '<div class="panel-box f-pill neutral" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\''+escJs(u.id)+'\\')"><div style="font-size:14px;font-weight:800;margin-bottom:4px">' + esc(u.icon || '🌌') + ' ' + esc(u.name) + '</div><div style="font-size:11.5px;color:var(--muted);line-height:1.4">' + esc(u.description || '') + '</div></div>').join("") +
+                unis.map(u => '<div class="panel-box f-pill neutral" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\''+escJs(u.id)+'\\')"><div style="font-size:14px;font-weight:800;margin-bottom:4px;display:flex;align-items:center;gap:7px">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico") + '<span>' + esc(u.name) + '</span></div><div style="font-size:11.5px;color:var(--muted);line-height:1.4">' + esc(u.description || '') + '</div></div>').join("") +
               '</div>'
             )) +
           '</div>';
@@ -3831,20 +3853,23 @@
         const trBtn = document.getElementById("detailTrailerBtn");
         const primaryBtn = document.getElementById("detailPrimaryPlayBtn");
         const isPrimaryTrailerBtn = Boolean(primaryBtn && String(primaryBtn.getAttribute("onclick") || "").includes("enterDetailForegroundTrailerModeClient"));
+        const filmIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>';
+        const playIco = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>';
+        const searchIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
         if (isSeedOnly) {
           if (trBtn) {
             trBtn.classList.remove("is-trailer-unavailable");
-            trBtn.innerHTML = "🎬 Trailer";
+            trBtn.innerHTML = filmIco + "Trailer";
           }
           if (isPrimaryTrailerBtn && primaryBtn) {
             primaryBtn.classList.remove("is-trailer-unavailable");
-            primaryBtn.innerHTML = "▶ Trailer";
+            primaryBtn.innerHTML = playIco + "Trailer";
           }
           return;
         }
         if (trBtn) {
           trBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          trBtn.innerHTML = hasTrailer ? "🎬 Trailer" : "🔎 Trailer suchen";
+          trBtn.innerHTML = hasTrailer ? (filmIco + "Trailer") : (searchIco + "Trailer suchen");
           trBtn.setAttribute(
             "title",
             hasTrailer
@@ -3854,7 +3879,7 @@
         }
         if (isPrimaryTrailerBtn && primaryBtn) {
           primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          primaryBtn.innerHTML = hasTrailer ? "▶ Trailer" : "🔎 Trailer auf YouTube";
+          primaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer auf YouTube");
           primaryBtn.setAttribute(
             "title",
             hasTrailer
@@ -5000,6 +5025,12 @@
         requestAnimationFrame(() => {
           detailModalScrollRafPending = false;
           const st = Number(scrollEl.scrollTop || 0);
+          if (document.body) {
+            const shouldDetailScrolled = st > 24;
+            if (document.body.classList.contains("detail-scrolled") !== shouldDetailScrolled) {
+              document.body.classList.toggle("detail-scrolled", shouldDetailScrolled);
+            }
+          }
           const isTvLite = Boolean(
             document.body &&
             (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")
@@ -5755,13 +5786,13 @@
         const s = state.settings || {};
         const chips = [];
         if (state.isSearchMode && state.searchQuery) {
-          chips.push('<span class="detail-active-filter-chip muted" title="Aktive Suche">🔍 „' + esc(state.searchQuery) + '“</span>');
+          chips.push('<span class="detail-active-filter-chip muted" title="Aktive Suche">' + uiIcoClient("search", "ui-ico-xs") + '„' + esc(state.searchQuery) + '“</span>');
         }
         if (state.currentCompanyId && state.currentCompanyName) {
-          chips.push('<span class="detail-active-filter-chip muted" title="Aktives Studio">🏢 ' + esc(state.currentCompanyName) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted" title="Aktives Studio">' + getStudioIconSvgClient(state.currentCompanyName, "ui-ico-xs") + esc(state.currentCompanyName) + '</span>');
         }
         if (state.currentPersonId && state.currentPersonName) {
-          chips.push('<span class="detail-active-filter-chip muted" title="Aktive Person">🌟 ' + esc(state.currentPersonName) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted" title="Aktive Person">' + uiIcoClient("user", "ui-ico-xs") + esc(state.currentPersonName) + '</span>');
         }
         if (state.genreId && state.genreId !== "all") {
           const genreMap = (Object.keys(state.genres || {}).length > 0)
@@ -5769,30 +5800,30 @@
             : (state.type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT);
           const gEntry = Object.entries(genreMap).find(([, id]) => String(id) === String(state.genreId));
           if (gEntry) {
-            chips.push('<span class="detail-active-filter-chip muted">' + genreEmoji(gEntry[0]) + ' ' + esc(gEntry[0]) + '</span>');
+            chips.push('<span class="detail-active-filter-chip muted">' + getGenreIconSvgClient(gEntry[0], "ui-ico-xs") + esc(gEntry[0]) + '</span>');
           }
         }
         (s.includedGenres || []).slice(0, 3).forEach(g => {
-          chips.push('<span class="detail-active-filter-chip muted">' + genreEmoji(g) + ' ' + esc(g) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + getGenreIconSvgClient(g, "ui-ico-xs") + esc(g) + '</span>');
         });
         const rawIncPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
         const incPlatforms = Array.from(new Set(rawIncPlatforms.map(normalizePlatformIdClient).filter(Boolean)));
         incPlatforms.slice(0, 2).forEach(pid => {
-          chips.push('<span class="detail-active-filter-chip muted">' + esc(getPlatformDisplayLabelClient(pid)) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + getPlatformIconSvgClient(pid, "ui-ico-xs") + esc(getPlatformDisplayLabelClient(pid)) + '</span>');
         });
         (s.includedEras || []).slice(0, 2).forEach(eid => {
           const er = ERA_OPTIONS_CLIENT.find(e => e.id === eid);
-          chips.push('<span class="detail-active-filter-chip muted">📅 ' + esc(er ? er.label : eid) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + getEraIconSvgClient(eid, "ui-ico-xs") + esc(er ? er.label : eid) + '</span>');
         });
         (s.includedStudios || []).slice(0, 2).forEach(sid => {
           const st = STUDIO_OPTIONS_CLIENT.find(x => x.id === sid);
-          chips.push('<span class="detail-active-filter-chip muted">' + esc(st ? (st.icon + " " + st.label) : sid) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + getStudioIconSvgClient(sid, "ui-ico-xs") + esc(st ? st.label : sid) + '</span>');
         });
         (s.includedFsk || []).slice(0, 1).forEach(f => {
-          chips.push('<span class="detail-active-filter-chip muted">🔞 ' + esc(f) + '</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + getFskIconSvgClient(f, "ui-ico-xs") + esc(f) + '</span>');
         });
         if (s.onlyVipStreams && isCurrentUserVip()) {
-          chips.push('<span class="detail-active-filter-chip muted">🌟 Nur Streams</span>');
+          chips.push('<span class="detail-active-filter-chip muted">' + uiIcoClient("star", "ui-ico-xs") + 'Nur Streams</span>');
         }
         return chips.slice(0, 6).join("");
       }
@@ -5914,7 +5945,20 @@
         const isHidden = box.style.display === "none";
         box.style.display = isHidden ? "flex" : "none";
         if (btn) {
-          btn.textContent = isHidden ? "⋯ Weniger ▴" : "⋯ Mehr ▾";
+          btn.innerHTML = isHidden
+            ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>Weniger'
+            : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+        }
+        const isNavFocusMode = Boolean(
+          document.body && (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv")
+        );
+        if (isNavFocusMode && typeof setSpatialFocus === "function") {
+          if (isHidden) {
+            const firstMoreBtn = box.querySelector(".btn, .detail-btn-glass, button");
+            if (firstMoreBtn) setSpatialFocus(firstMoreBtn, true, "down");
+          } else if (btn && typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl)) {
+            setSpatialFocus(btn, false, "up");
+          }
         }
       }
 

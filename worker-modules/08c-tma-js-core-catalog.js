@@ -360,6 +360,225 @@
         return GENRE_EMOJIS[name] || "🎞️";
       }
 
+      function wrapUiSvgClient(inner, extraCls) {
+        return '<svg class="ui-ico ' + (extraCls || 'ui-ico-sm') + '" viewBox="0 0 24 24" aria-hidden="true">' + inner + '</svg>';
+      }
+
+      const UI_SVG_PATHS_CLIENT = {
+        film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/>',
+        tv: '<rect x="2" y="6" width="20" height="14" rx="2"/><path d="M8 2l4 4 4-4"/>',
+        star: '<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/>',
+        flame: '<path d="M12 2c2.5 3.5 6 6.2 6 11a6 6 0 0 1-12 0c0-2.5 1.3-4.7 2.8-6.4.4 1.8 1.5 2.7 2.7 2.9-.5-2.6.2-5.4.5-7.5z"/>',
+        trophy: '<path d="M8 21h8M12 17v4M7 4h10v6a5 5 0 0 1-10 0V4zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3"/>',
+        gem: '<polygon points="6 3 18 3 22 9 12 21 2 9 6 3"/><path d="M2 9h20M12 21 8.5 9 12 3l3.5 6z"/>',
+        sparkles: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+        search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+        home: '<path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>',
+        bookmark: '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+        clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+        folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+        music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+        trash: '<path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M6 6l1 14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-14"/>',
+        edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+        alert: '<path d="M10.3 3.9 1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+        check: '<polyline points="20 6 9 17 4 12"/>',
+        x: '<path d="M18 6 6 18M6 6l12 12"/>',
+        plus: '<path d="M12 5v14M5 12h14"/>',
+        reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+        sync: '<path d="M21 12a9 9 0 0 0-15.5-6.3L3 8M3 3v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16M21 21v-5h-5"/>',
+        send: '<path d="m22 2-7 20-4-9-9-4 20-7z"/><path d="M22 2 11 13"/>',
+        share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
+        chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+        users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 14a5 5 0 0 1 5 6"/>',
+        bot: '<rect x="3" y="8" width="18" height="12" rx="3"/><path d="M12 8V4M9 4h6M9 14h.01M15 14h.01"/>',
+        settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+        sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/>',
+        lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+        unlock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.7-1.5"/>',
+        key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 9-9M17 6l3 3M14.5 8.5l2 2"/>',
+        shield: '<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/>',
+        user: '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>',
+        crown: '<path d="m3 18 1.5-10 4.5 4 3-6 3 6 4.5-4L21 18H3z"/>',
+        logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+        eye: '<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>',
+        eye_off: '<path d="M17.9 17.9A10.6 10.6 0 0 1 12 18c-6.5 0-10-6-10-6a18.5 18.5 0 0 1 5.1-5.2M9.9 4.2A10.7 10.7 0 0 1 12 4c6.5 0 10 6 10 6a18.5 18.5 0 0 1-2.2 3.1M2 2l20 20"/>',
+        globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+        link: '<path d="M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11.2 4.7"/><path d="M14 11a5 5 0 0 0-7.1 0L4.1 13.8a5 5 0 0 0 7.1 7.1l1.6-1.6"/>',
+        unlink: '<path d="m18.8 12.2 1.1-1.1a5 5 0 0 0-7.1-7.1l-1.1 1.1M5.2 11.8l-1.1 1.1a5 5 0 0 0 7.1 7.1l1.1-1.1M2 2l20 20"/>',
+        file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
+        box: '<path d="M21 8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.7z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>',
+        target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
+        pin: '<path d="M12 21s6-5.2 6-10a6 6 0 1 0-12 0c0 4.8 6 10 6 10z"/><circle cx="12" cy="11" r="2"/>',
+        layers: '<path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/>',
+        building: '<rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M9 7h1M14 7h1M9 11h1M14 11h1M9 15h1M14 15h1M9 21v-3h6v3"/>',
+        bolt: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+        list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+        menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+        dice: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/>',
+        phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
+        arrow_left: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
+        info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+        mute: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="m22 9-6 6M16 9l6 6"/>',
+        save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+        image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/>',
+        hash: '<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>',
+        radio_on: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>',
+        radio_off: '<circle cx="12" cy="12" r="8"/>',
+        dot: '<circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none"/>',
+        play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>'
+      };
+
+      function uiIcoClient(name, extraCls) {
+        const inner = UI_SVG_PATHS_CLIENT[name] || UI_SVG_PATHS_CLIENT.info;
+        return wrapUiSvgClient(inner, extraCls || 'ui-ico-sm');
+      }
+
+      const GENRE_SVG_PATHS_CLIENT = {
+        "action": '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+        "action & adventure": '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+        "abenteuer": '<circle cx="12" cy="12" r="9"/><polygon points="16.2 7.8 14.1 14.1 7.8 16.2 9.9 9.9 16.2 7.8"/>',
+        "animation": '<path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/>',
+        "dokumentation": '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3z"/>',
+        "dokumentarfilm": '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3z"/>',
+        "drama": '<path d="M4 5h16v7a8 8 0 0 1-16 0V5z"/><path d="M9 10h.01M15 10h.01M9 15c1.5-1.2 4.5-1.2 6 0"/>',
+        "familie": '<circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14a5 5 0 0 1 5 6"/>',
+        "kids": '<polygon points="12 2 15 8.5 22 9.3 17 14 18.3 21 12 17.6 5.7 21 7 14 2 9.3 9 8.5 12 2"/>',
+        "fantasy": '<path d="m3 21 10-10"/><path d="M15 4v3M15 11v3M10 9h3M17 9h3"/>',
+        "sci-fi & fantasy": '<circle cx="12" cy="12" r="4.5"/><ellipse cx="12" cy="12" rx="10" ry="3.8" transform="rotate(-24 12 12)"/>',
+        "historie": '<path d="M3 21h18M4 18h16M6 18V9M10 18V9M14 18V9M18 18V9M3 9l9-6 9 6H3z"/>',
+        "horror": '<path d="M12 3a7 7 0 0 0-7 7v9l2.5-2 2.2 2 2.3-2 2.3 2 2.2-2 2.5 2v-9a7 7 0 0 0-7-7z"/><circle cx="9.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="10.5" r="1" fill="currentColor" stroke="none"/>',
+        "komödie": '<circle cx="12" cy="12" r="9"/><path d="M9 9.5h.01M15 9.5h.01M8.5 14c1 2 6 2 7 0"/>',
+        "kriegsfilm": '<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/><path d="M12 8v8M8 12h8"/>',
+        "war & politics": '<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/><path d="M12 8v8M8 12h8"/>',
+        "krimi": '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.2-4.2M11 8v3l2 1.5"/>',
+        "liebesfilm": '<path d="M12 21s-7-4.5-9-9a5.2 5.2 0 0 1 9-3.5A5.2 5.2 0 0 1 21 12c-2 4.5-9 9-9 9z"/>',
+        "musik": '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+        "mystery": '<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>',
+        "sci-fi": '<path d="M4.5 16.5c-1.5 1.3-2 4.5-2 4.5s3.2-.5 4.5-2c.7-.8.7-2 0-2.6-.7-.7-1.8-.6-2.5.1z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.9A12.8 12.8 0 0 1 22 2c0 2.7-.8 7.5-6 11a22 22 0 0 1-4 2z"/>',
+        "science fiction": '<path d="M4.5 16.5c-1.5 1.3-2 4.5-2 4.5s3.2-.5 4.5-2c.7-.8.7-2 0-2.6-.7-.7-1.8-.6-2.5.1z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.9A12.8 12.8 0 0 1 22 2c0 2.7-.8 7.5-6 11a22 22 0 0 1-4 2z"/>',
+        "thriller": '<path d="M2 12h4l2.5-6 4 12 2.5-6H22"/>',
+        "western": '<polygon points="12 2 14.4 8.2 21 8.8 16 13.2 17.5 19.8 12 16.3 6.5 19.8 8 13.2 3 8.8 9.6 8.2 12 2"/><circle cx="12" cy="12" r="2"/>',
+        "news": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h6M7 12h10M7 16h10"/>',
+        "reality": '<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9 9 0 0 0 0 13M18.5 5.5a9 9 0 0 1 0 13"/>',
+        "soap": '<circle cx="9.5" cy="12" r="5"/><circle cx="14.5" cy="12" r="5"/>',
+        "talk": '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/>'
+      };
+
+      const PLATFORM_SVG_PATHS_CLIENT = {
+        "netflix": '<path d="M6 20V4h3.2l5.6 10.5V4H18v16h-3.2L9.2 9.5V20H6z" fill="currentColor" stroke="none"/>',
+        "disneyplus": '<path d="M3 10.5C6.5 5 14 4.5 19.5 8"/><path d="M5 18v-7h3.5a3.5 3.5 0 0 1 0 7H5z"/><path d="M17.5 11.5v5M15 14h5"/>',
+        "prime": '<path d="M4 15.5c4.5 3 11.5 3 16 0"/><path d="m17 14 3.2 1.1-1.1 3.2"/><polygon points="9.5 6 15.5 9.5 9.5 13 9.5 6"/>',
+        "appletv": '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M12 9v6M9 12h6"/>',
+        "wow": '<path d="M2.5 8.5 5.5 16.5 8.5 10.5 11.5 16.5 14.5 8.5"/><circle cx="18.5" cy="12.5" r="3"/>',
+        "paramountplus": '<path d="M3 19 10.5 7l4 6.5 2.5-3.5L21 19H3z"/><circle cx="12" cy="4" r="1" fill="currentColor" stroke="none"/><circle cx="7" cy="6" r="0.9" fill="currentColor" stroke="none"/><circle cx="17" cy="6" r="0.9" fill="currentColor" stroke="none"/>',
+        "crunchyroll": '<circle cx="12" cy="12" r="9"/><circle cx="13.5" cy="12" r="4.5"/><circle cx="15" cy="10.5" r="1.4" fill="currentColor" stroke="none"/>',
+        "rtlplus": '<rect x="2.5" y="7" width="4.5" height="10" rx="1"/><rect x="9" y="7" width="4.5" height="10" rx="1"/><path d="M18.5 9v6M15.5 12h6"/>',
+        "joyn": '<path d="M15 5v10a4 4 0 0 1-8 0v-1"/><circle cx="15" cy="5" r="1.3" fill="currentColor" stroke="none"/>',
+        "magentatv": '<path d="M6 5h12M12 5v14"/><circle cx="6.5" cy="13" r="1.2" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13" r="1.2" fill="currentColor" stroke="none"/>',
+        "ard_zdf": '<circle cx="12" cy="12" r="9"/><path d="M10.5 9 13 7.5v9M10.5 16.5h5"/>',
+        "mubi": '<circle cx="7" cy="7" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="7" r="1.7" fill="currentColor" stroke="none"/><circle cx="7" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="17" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="7" cy="17" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="17" r="1.7" fill="currentColor" stroke="none"/>',
+        "vip": '<circle cx="12" cy="12" r="9"/><path d="m10 8.5 6 3.5-6 3.5z" fill="currentColor" stroke="none"/>'
+      };
+
+      const STUDIO_SVG_PATHS_CLIENT = {
+        "marvel": '<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/><path d="M9 12h6M12 9v6"/>',
+        "disney": '<path d="M4 20h16M6 20V11l2-2 2 2v9M14 20V11l2-2 2 2v9M10 20V8l2-4 2 4v12"/>',
+        "pixar": '<path d="M8 20h8M12 20v-4l-4-5 5-4 4 3-3 3"/>',
+        "warner": '<path d="M5 4h14v9c0 4-3 6.5-7 8-4-1.5-7-4-7-8V4z"/><path d="M8 9l1.5 5L12 10l2.5 4L16 9"/>',
+        "dc": '<circle cx="12" cy="12" r="9"/><path d="M7.5 9h2a3 3 0 0 1 0 6h-2V9zM16.5 9.8a3 3 0 1 0 0 4.4"/>',
+        "universal": '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4a12 12 0 0 1 0 16M12 4a12 12 0 0 0 0 16"/>',
+        "paramount": '<path d="M3 19 12 5l9 14H3z"/><path d="M8.5 14 12 10l3.5 4"/>',
+        "sony": '<path d="M12 3v4M9 7h6l-1 4h-4L9 7zM10 11v9h4v-9M8 20h8"/>',
+        "fox": '<path d="M4 20h16M7 20l4-14M17 20l-4-14M5 10l6-4M19 10l-6-4"/>',
+        "a24": '<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><text x="12" y="14.8" text-anchor="middle" font-size="8.2" font-weight="800" fill="currentColor" stroke="none" font-family="system-ui,sans-serif">A24</text>',
+        "blumhouse": '<path d="M3 12 12 4l9 8"/><path d="M5 10.5V20h14v-9.5"/><path d="M10 20v-5h4v5"/>',
+        "lionsgate": '<path d="M4 20V7l8-4 8 4v13"/><path d="M9 20v-7a3 3 0 0 1 6 0v7"/>',
+        "dreamworks": '<path d="M18 14.5A7.5 7.5 0 1 1 9.5 6a6 6 0 0 0 8.5 8.5z"/><circle cx="17" cy="6" r="1.2" fill="currentColor" stroke="none"/>',
+        "ghibli": '<path d="M12 21V11"/><path d="M12 13C7 13 5 9 5 5c4 0 7 2 7 8z"/><path d="M12 11c0-4 3-6 7-6 0 4-2 6-7 6z"/>',
+        "lucasfilm": '<path d="m4 20 16-16M4 4l16 16M7 17l-2 2M17 17l2 2"/>',
+        "mgm": '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/>'
+      };
+
+      const ERA_SVG_PATHS_CLIENT = {
+        "pre_1990": '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="7" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="17" r="1" fill="currentColor" stroke="none"/><circle cx="7" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="17" cy="12" r="1" fill="currentColor" stroke="none"/>',
+        "1990_1999": '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="12" r="2"/><path d="M10 12h4"/>',
+        "2000_2009": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>',
+        "2010_2019": '<rect x="2" y="5" width="20" height="13" rx="2"/><path d="M8 21h8M12 18v3"/>',
+        "2020_plus": '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>'
+      };
+
+      function getGenreIconSvgClient(name, extraCls) {
+        const key = String(name || "").trim().toLowerCase();
+        const inner = GENRE_SVG_PATHS_CLIENT[key] || '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/>';
+        return wrapUiSvgClient(inner, extraCls);
+      }
+
+      function getPlatformIconSvgClient(pid, extraCls) {
+        const key = (typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient(pid) : String(pid || "").trim().toLowerCase());
+        const inner = PLATFORM_SVG_PATHS_CLIENT[key] || '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/>';
+        return wrapUiSvgClient(inner, extraCls);
+      }
+
+      function getStudioIconSvgClient(sid, extraCls) {
+        const key = String(sid || "").trim().toLowerCase();
+        let inner = STUDIO_SVG_PATHS_CLIENT[key];
+        if (!inner && key) {
+          const matchedOpt = (STUDIO_OPTIONS_CLIENT || []).find((st) => {
+            const stId = String(st && st.id || "").toLowerCase();
+            const stLbl = String(st && st.label || "").toLowerCase();
+            if (stId === key || stLbl === key || (stLbl && key.includes(stLbl))) return true;
+            const terms = Array.isArray(st && st.match) ? st.match : (Array.isArray(st && st.keywords) ? st.keywords : []);
+            return terms.some((t) => t && key.includes(String(t).toLowerCase()));
+          });
+          if (matchedOpt && STUDIO_SVG_PATHS_CLIENT[String(matchedOpt.id || "").toLowerCase()]) {
+            inner = STUDIO_SVG_PATHS_CLIENT[String(matchedOpt.id || "").toLowerCase()];
+          } else {
+            const directSub = Object.keys(STUDIO_SVG_PATHS_CLIENT).find((k) => k.length > 2 && key.includes(k));
+            if (directSub) inner = STUDIO_SVG_PATHS_CLIENT[directSub];
+          }
+        }
+        return wrapUiSvgClient(
+          inner || '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/>',
+          extraCls
+        );
+      }
+
+      function getEraIconSvgClient(eid, extraCls) {
+        const key = String(eid || "").trim().toLowerCase();
+        const inner = ERA_SVG_PATHS_CLIENT[key] || '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>';
+        return wrapUiSvgClient(inner, extraCls);
+      }
+
+      function getFskIconSvgClient(fskLabel, extraCls) {
+        const raw = String(fskLabel || "").trim();
+        if (raw.toLowerCase() === "unreleased") {
+          return wrapUiSvgClient('<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M12 14v3l2 1"/>', extraCls);
+        }
+        const m = raw.match(/\\d+/);
+        const badgeTxt = m ? m[0] : "?";
+        const fSize = badgeTxt.length > 1 ? "9.5" : "11";
+        return wrapUiSvgClient(
+          '<rect x="2.5" y="2.5" width="19" height="19" rx="4.5"/><text x="12" y="15.4" text-anchor="middle" font-size="' + fSize + '" font-weight="800" fill="currentColor" stroke="none" font-family="system-ui,sans-serif">' + badgeTxt + '</text>',
+          extraCls
+        );
+      }
+
+      function getWorldIconSvgClient(kind, idOrName, extraCls) {
+        const s = String(idOrName || "").toLowerCase();
+        if (kind === "collection") {
+          return wrapUiSvgClient('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/>', extraCls || 'ui-ico');
+        }
+        if (s.includes("mcu") || s.includes("marvel")) return getStudioIconSvgClient("marvel", extraCls || 'ui-ico');
+        if (s.includes("dc")) return getStudioIconSvgClient("dc", extraCls || 'ui-ico');
+        if (s.includes("star") || s.includes("trek")) return getStudioIconSvgClient("lucasfilm", extraCls || 'ui-ico');
+        if (s.includes("ghibli")) return getStudioIconSvgClient("ghibli", extraCls || 'ui-ico');
+        if (s.includes("pixar")) return getStudioIconSvgClient("pixar", extraCls || 'ui-ico');
+        if (s.includes("disney")) return getStudioIconSvgClient("disney", extraCls || 'ui-ico');
+        if (s.includes("lotr") || s.includes("ring") || s.includes("harry") || s.includes("wizarding")) return getGenreIconSvgClient("fantasy", extraCls || 'ui-ico');
+        if (s.includes("conjuring") || s.includes("horror") || s.includes("monster")) return getGenreIconSvgClient("horror", extraCls || 'ui-ico');
+        return wrapUiSvgClient('<path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/>', extraCls || 'ui-ico');
+      }
+
       function normalizeCompareString(str) {
         return String(str || "")
           .toLowerCase()
@@ -579,14 +798,14 @@
           if (state && state.isAuthenticated && state.authUser) {
             const u = state.authUser;
             const label = u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId));
-            const vipTag = u.isVip ? " 🌟VIP" : "";
-            const admTag = u.isAdmin ? " 👑" : "";
+            const vipTag = u.isVip ? (' ' + uiIcoClient("star", "ui-ico-xs") + 'VIP') : "";
+            const admTag = u.isAdmin ? (' ' + uiIcoClient("crown", "ui-ico-xs")) : "";
             b.className = "btn sidebar-account-btn is-auth";
-            b.innerHTML = '<span>🟢 ' + esc(label + vipTag + admTag) + '</span><span class="sidebar-account-cta">🔐 Konto öffnen ▸</span>';
+            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("dot", "ui-ico-xs") + esc(label) + vipTag + admTag + '</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen ▸</span>';
             if (admBtn) admBtn.style.display = u.isAdmin ? "inline-flex" : "none";
           } else {
             b.className = "btn sidebar-account-btn is-guest";
-            b.innerHTML = '<span>👤 Gast • Login</span><span class="sidebar-account-cta">🔐 Konto öffnen ▸</span>';
+            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + 'Gast • Login</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen ▸</span>';
             if (admBtn) admBtn.style.display = "none";
           }
         }
@@ -1294,10 +1513,10 @@
           if (tgWebApp && typeof tgWebApp.requestFullscreen === "function") {
             if (tgWebApp.isFullscreen && typeof tgWebApp.exitFullscreen === "function") {
               tgWebApp.exitFullscreen();
-              showHudToast("🗗 Telegram Vollbild-Modus beendet.");
+              showHudToast("Telegram Vollbild-Modus beendet.");
             } else {
               tgWebApp.requestFullscreen();
-              showHudToast("⛶ Telegram Bot API 8.0 Vollbild-Modus aktiviert!");
+              showHudToast("Telegram Vollbild-Modus aktiviert.");
             }
             syncTelegramSafeAreaInsetsClient(true);
             setTimeout(function() { syncTelegramSafeAreaInsetsClient(true); }, 360);
@@ -1308,35 +1527,35 @@
           }
           if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
             document.documentElement.requestFullscreen().then(() => {
-              showHudToast("⛶ Vollbild-Modus aktiviert!");
+              showHudToast("Vollbild-Modus aktiviert.");
             }).catch(() => {
-              showHudToast("⛶ Mini-App auf maximale Höhe erweitert!");
+              showHudToast("Mini-App auf maximale Höhe erweitert.");
             });
           } else if (document.fullscreenElement && document.exitFullscreen) {
             document.exitFullscreen().catch(() => {});
-            showHudToast("🗗 Vollbild-Modus beendet.");
+            showHudToast("Vollbild-Modus beendet.");
           } else {
-            showHudToast("⛶ Mini-App auf maximale Höhe erweitert!");
+            showHudToast("Mini-App auf maximale Höhe erweitert.");
           }
         } catch (e) {
-          showHudToast("⛶ Vollbild-Umschaltung ausgeführt.");
+          showHudToast("Vollbild-Umschaltung ausgeführt.");
         }
       }
 
       function addTmaToHomeScreenClient() {
         try {
           if (window._tmaHomeScreenStatus === "added") {
-            showHudToast("✅ TelePort ist bereits auf deinem Startbildschirm hinterlegt.");
+            showHudToast("TelePort ist bereits auf deinem Startbildschirm hinterlegt.");
             return;
           }
           const tgWebApp = window.Telegram && window.Telegram.WebApp;
           if (tgWebApp && typeof tgWebApp.addToHomeScreen === "function") {
             tgWebApp.addToHomeScreen();
-            showHudToast("📲 Telegram Home-Screen-Verknüpfung angefragt!");
+            showHudToast("Telegram Home-Screen-Verknüpfung angefragt.");
             return;
           }
         } catch (e) {}
-        showHudToast("📲 Tipp: Öffne die Mini-App in Telegram (ab v11.4 / Bot API 8.0) oder nutze im Browser „Zum Startbildschirm hinzufügen“.");
+        showHudToast("Tipp: Öffne die Mini-App in Telegram oder nutze im Browser „Zum Startbildschirm hinzufügen“.");
       }
 
       function renderFilterSidebarContent(jumpToOptions = false) {
@@ -1358,20 +1577,23 @@
           return '<div class="scale-row">' +
             '<span class="scale-label">' + label + ' <b style="color:var(--blue)">' + cur + '%</b></span>' +
             '<div class="scale-opts">' +
-              '<button id="sbScale_' + key + '_dec" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur - 5) + ')">➖</button>' +
+              '<button id="sbScale_' + key + '_dec" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur - 5) + ')" aria-label="Verkleinern">−</button>' +
               presets.map(p => '<button id="sbScale_' + key + '_' + p.v + '" class="btn ' + (cur === p.v ? 'blue' : '') + '" onclick="setUiScaleValue(\\'' + key + '\\',' + p.v + ')">' + p.l + '</button>' ).join("") +
-              '<button id="sbScale_' + key + '_inc" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur + 5) + ')">➕</button>' +
+              '<button id="sbScale_' + key + '_inc" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur + 5) + ')" aria-label="Vergrößern">+</button>' +
             '</div>' +
           '</div>';
         };
 
-        const themeBadge = appTheme === "light" ? "☀️ Light" : appTheme === "cyberpunk" ? "⚡ Cyber" : "🌙 Dark";
+        const themeBadge = appTheme === "light" ? "Light" : appTheme === "cyberpunk" ? "Cyber" : "Dark";
         const scaleBadge = Number(uiScale.all || 100) + "%";
         const isAuth = Boolean(state && state.isAuthenticated && state.authUser);
         const u = (state && state.authUser) || {};
-        const accLabel = isAuth
-          ? ("🟢 " + (u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId))) + (u.isVip ? " 🌟VIP" : "") + (u.isAdmin ? " 👑" : ""))
-          : "👤 Gast • Login";
+        const accNameText = isAuth
+          ? ((u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId))) + (u.isVip ? " · VIP" : "") + (u.isAdmin ? " · Admin" : ""))
+          : "Gast · Login";
+        const accLeadingHtml = isAuth
+          ? '<span style="display:inline-block;width:7px;height:7px;border-radius:999px;background:#34d399;flex-shrink:0"></span>'
+          : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>';
 
         const prevFocusDfId = (!jumpToOptions && typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.getAttribute)
           ? currentSpatialEl.getAttribute("data-df-id")
@@ -1397,16 +1619,17 @@
           '<div class="sidebar-section">' +
             '<div class="sidebar-nav-grid">' +
               '<button id="syncBadge" class="btn sidebar-account-btn ' + (isAuth ? 'is-auth' : 'is-guest') + '" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openAccountModal()">' +
-                '<span>' + esc(accLabel) + '</span><span class="sidebar-account-cta">🔐 Konto ▸</span>' +
+                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto ▸</span>' +
               '</button>' +
               (u.isAdmin ? (
-                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()">👑 Admin-Dashboard & VIP-Verwaltung</button>'
+                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Dashboard & VIP-Verwaltung</button>'
               ) : '') +
               '<button id="sidebarRandomBtn" class="btn" onclick="closeFilterSidebar();triggerRandom()" title="Zufälligen Titel mit aktiven Filtern ziehen">' +
-                (state.type === 's' ? '🎲 Zufalls-Serie' : '🎲 Zufalls-Film') +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>' +
+                (state.type === 's' ? 'Zufalls-Serie' : 'Zufalls-Film') +
               '</button>' +
               '<button class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
-                '🌌 Welten & Reihen' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen' +
               '</button>' +
             '</div>' +
           '</div>' +
@@ -1414,33 +1637,33 @@
           /* 1. Katalog-Filter direkt im oberen Hauptblickfeld (Rechts öffnen sich die Optionen nach Auswahl) */
           '<div class="sidebar-section">' +
             '<div class="sidebar-section-title">' +
-              '<span>🎛️ Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
+              '<span>Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
               '<span style="font-size:10px;color:var(--muted)">Optionen ▸</span>' +
             '</div>' +
             '<div class="sidebar-menu-stack">' +
               '<button type="button" id="sidebarCatTab_genres" data-sb-cat="genres" class="sidebar-menu-row ' + (curTab === 'genres' ? 'active' : '') + (gCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'genres\\',true)">' +
-                '<span class="sidebar-menu-row-left">🎞️ Genres</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genres</span>' +
                 '<span class="sidebar-menu-row-right">' + (gCount ? (gCount + ' aktiv ') : '') + '▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarCatTab_platforms" data-sb-cat="platforms" class="sidebar-menu-row ' + (curTab === 'platforms' ? 'active' : '') + (pCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'platforms\\',true)">' +
-                '<span class="sidebar-menu-row-left">📺 Streaming-Anbieter</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Streaming-Anbieter</span>' +
                 '<span class="sidebar-menu-row-right">' + (pCount ? (pCount + ' aktiv ') : '') + '▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarCatTab_eras" data-sb-cat="eras" class="sidebar-menu-row ' + (curTab === 'eras' ? 'active' : '') + (eCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'eras\\',true)">' +
-                '<span class="sidebar-menu-row-left">📅 Epochen & Jahrzehnte</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>Epochen & Jahrzehnte</span>' +
                 '<span class="sidebar-menu-row-right">' + (eCount ? (eCount + ' aktiv ') : '') + '▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarCatTab_studios" data-sb-cat="studios" class="sidebar-menu-row ' + (curTab === 'studios' ? 'active' : '') + (stCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'studios\\',true)">' +
-                '<span class="sidebar-menu-row-left">🏢 Studios & Produktion</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Studios & Produktion</span>' +
                 '<span class="sidebar-menu-row-right">' + (stCount ? (stCount + ' aktiv ') : '') + '▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + (fCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',true)">' +
-                '<span class="sidebar-menu-row-left">🔞 Altersfreigabe (FSK)</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Altersfreigabe (FSK)</span>' +
                 '<span class="sidebar-menu-row-right">' + (fCount ? (fCount + ' aktiv ') : '') + '▸</span>' +
               '</button>' +
               (isCurrentUserVip() ? (
                 '<button type="button" id="sidebarVipStreamsOnlyBtn" class="sidebar-menu-row ' + (s.onlyVipStreams ? 'active has-inc' : '') + '" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'toggle\\')">' +
-                  '<span class="sidebar-menu-row-left">🌟 Nur mit verfügbarem Stream</span>' +
+                  '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m10 8.5 6 3.5-6 3.5z"/></svg>Nur mit verfügbarem Stream</span>' +
                   '<span class="sidebar-menu-row-right">' + (s.onlyVipStreams ? 'AKTIV ✓' : 'ALLE') + '</span>' +
                 '</button>'
               ) : '') +
@@ -1450,23 +1673,23 @@
           /* 2. Darstellung & Skalierung ebenfalls einzeilig in der linken Übersicht */
           '<div class="sidebar-section">' +
             '<div class="sidebar-section-title">' +
-              '<span>✨ Ansicht & Komfort</span>' +
+              '<span>Ansicht & Komfort</span>' +
             '</div>' +
             '<div class="sidebar-menu-stack">' +
               '<button type="button" id="sidebarSecBtn_design" data-sb-cat="design" class="sidebar-menu-row ' + (curTab === 'design' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'design\\',true)">' +
-                '<span class="sidebar-menu-row-left">🎨 Darstellung & Komfort</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Darstellung & Komfort</span>' +
                 '<span class="sidebar-menu-row-right">' + themeBadge + ' ▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarSecBtn_scale" data-sb-cat="scale" class="sidebar-menu-row ' + (curTab === 'scale' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'scale\\',true)">' +
-                '<span class="sidebar-menu-row-left">🔠 Skalierung & Textgröße</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>Skalierung & Textgröße</span>' +
                 '<span class="sidebar-menu-row-right">' + scaleBadge + ' ▸</span>' +
               '</button>' +
               '<button type="button" id="sidebarTrailerPreviewQuickBtn" class="sidebar-menu-row ' + (trailerPreviewEnabled ? 'active has-inc' : '') + '" onclick="toggleTrailerPreviewSettingClient()" title="Automatische Trailer-Vorschau auf der Detailbühne ein- oder ausschalten">' +
-                '<span class="sidebar-menu-row-left">🎥 Trailer-Vorschau</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>Trailer-Vorschau</span>' +
                 '<span class="sidebar-menu-row-right">' + (trailerPreviewEnabled ? 'EIN ✓' : 'AUS') + '</span>' +
               '</button>' +
               '<button type="button" id="sidebarSecBtn_tvsync" data-sb-cat="tvsync" class="sidebar-menu-row ' + (curTab === 'tvsync' ? 'active' : '') + ((typeof window.isPhoneControllingTvClient === 'function' && window.isPhoneControllingTvClient()) ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'tvsync\\',true)">' +
-                '<span class="sidebar-menu-row-left">📺 TV-Fernsteuerung</span>' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>TV-Fernsteuerung</span>' +
                 '<span class="sidebar-menu-row-right">' + (typeof window.getTvSyncSidebarBadgeTextClient === 'function' ? esc(window.getTvSyncSidebarBadgeTextClient()) : 'TV') + ' ▸</span>' +
               '</button>' +
             '</div>' +
@@ -1475,48 +1698,49 @@
           /* 3. Kompakte System- & App-Werkzeuge am unteren Rand */
           '<div class="sidebar-section">' +
             '<div class="sidebar-section-title">' +
-              '<span>🛠️ App & Werkzeuge</span>' +
+              '<span>App & Werkzeuge</span>' +
             '</div>' +
             '<div class="sidebar-nav-grid">' +
               '<button class="btn" onclick="closeFilterSidebar();loadSettingsView()" title="Alle Einstellungen öffnen">' +
-                '⚙️ Einstellungen' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Einstellungen' +
               '</button>' +
               (!isTvDev ? (
                 '<button id="sidebarOpenInBotBtn" class="btn" onclick="closeFilterSidebar();openCurrentViewInBot()" title="Aktuelle Ansicht im Telegram-Bot öffnen">' +
-                  '🤖 Im Bot öffnen' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>Im Bot öffnen' +
                 '</button>'
               ) : '') +
               (isInTelegram ? (
                 '<button class="btn" onclick="closeFilterSidebar();toggleTmaFullscreenClient()" title="Bot API 8.0 Vollbild-Modus ein-/ausschalten">' +
-                  ((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.isFullscreen) ? '🗗 Vollbild aus' : '⛶ Vollbild') +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>' +
+                  ((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.isFullscreen) ? 'Vollbild aus' : 'Vollbild') +
                 '</button>'
               ) : '') +
               (isNativeApk ? (
                 '<button class="btn blue" onclick="closeFilterSidebar();openNativeApkServerSettingsClient()" title="Cloudflare-Server-URL ändern, Cache leeren oder App-Infos anzeigen">' +
-                  '🌐 Server-URL & App' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Server-URL & App' +
                 '</button>' +
                 (window._teleportApkUpdateInfo && window._teleportApkUpdateInfo.hasUpdate ? (
                   '<button class="btn green" onclick="closeFilterSidebar();openApkUpdateDownloadClient()" title="Neue TelePort APK-Version verfügbar">' +
-                    '⬆️ Update v' + esc(window._teleportApkUpdateInfo.latestVersion) +
+                    '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Update v' + esc(window._teleportApkUpdateInfo.latestVersion) +
                   '</button>'
                 ) : '')
               ) : (
                 '<a class="btn" href="/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();tg.openLink(window.location.origin+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
-                  '📱 Android / TV APK' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>Android / TV APK' +
                 '</a>'
               )) +
               ((isInTelegram && window._tmaHomeScreenStatus !== "added" && window._tmaHomeScreenStatus !== "unsupported") ? (
                 '<button class="btn" onclick="closeFilterSidebar();addTmaToHomeScreenClient()" title="Bot API 8.0 Mini-App Icon auf dem Smartphone-Startbildschirm ablegen">' +
-                  '📲 Home-Icon' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Home-Icon' +
                 '</button>'
               ) : '') +
               (canShowSidebarBackBtn ? (
                 '<button id="sidebarBackToolBtn" class="btn" onclick="closeFilterSidebar();goBack()" title="Zurück zur vorherigen Ansicht">' +
-                  '⬅️ Zurück' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Zurück' +
                 '</button>'
               ) : '') +
               '<button class="btn" onclick="closeFilterSidebar();restartApp()" title="Alle aktiven Filter zurücksetzen & neu starten">' +
-                '🔄 Neu starten' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu starten' +
               '</button>' +
             '</div>' +
           '</div>';
@@ -1534,7 +1758,7 @@
             let catActiveCount = 0;
             const isFilterCat = curTab === "genres" || curTab === "platforms" || curTab === "eras" || curTab === "studios" || curTab === "fsk";
             if (curTab === "genres") {
-              subTitle = "🎞️ Genres wählen";
+              subTitle = "Genres wählen";
               catActiveCount = gCount;
               const allGenreNames = Array.from(new Set([
                 ...Object.keys(state.genres || {}),
@@ -1546,92 +1770,92 @@
                 allGenreNames.map(gName => {
                   const isInc = (s.includedGenres || []).includes(gName);
                   const isExc = (s.excludedGenres || []).includes(gName);
-                  return renderDirectFilterOptionCard("genre", gName, genreEmoji(gName) + " " + esc(gName), isInc, isExc);
+                  return renderDirectFilterOptionCard("genre", gName, getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>', isInc, isExc);
                 }).join("") +
               '</div>';
             } else if (curTab === "platforms") {
-              subTitle = "📺 Streaming-Anbieter";
+              subTitle = "Streaming-Anbieter";
               catActiveCount = pCount;
               subContentHtml = '<div class="direct-filter-grid">' +
                 PLATFORM_OPTIONS_CLIENT.map(pl => {
                   const isInc = (s.includedPlatforms || []).includes(pl.id);
                   const isExc = (s.excludedPlatforms || []).includes(pl.id);
-                  return renderDirectFilterOptionCard("platform", pl.id, esc((pl.icon || "📺") + " " + pl.label), isInc, isExc);
+                  return renderDirectFilterOptionCard("platform", pl.id, getPlatformIconSvgClient(pl.id) + '<span>' + esc(pl.label) + '</span>', isInc, isExc);
                 }).join("") +
               '</div>';
             } else if (curTab === "eras") {
-              subTitle = "📅 Epochen & Jahrzehnte";
+              subTitle = "Epochen & Jahrzehnte";
               catActiveCount = eCount;
               subContentHtml = '<div class="direct-filter-grid">' +
                 ERA_OPTIONS_CLIENT.map(er => {
                   const isInc = (s.includedEras || []).includes(er.id);
                   const isExc = (s.excludedEras || []).includes(er.id);
-                  return renderDirectFilterOptionCard("era", er.id, "📅 " + esc(er.label), isInc, isExc);
+                  return renderDirectFilterOptionCard("era", er.id, getEraIconSvgClient(er.id) + '<span>' + esc(er.label) + '</span>', isInc, isExc);
                 }).join("") +
               '</div>';
             } else if (curTab === "studios") {
-              subTitle = "🏢 Studios & Produktion";
+              subTitle = "Studios & Produktion";
               catActiveCount = stCount;
               subContentHtml = '<div class="direct-filter-grid">' +
                 STUDIO_OPTIONS_CLIENT.map(st => {
                   const isInc = (s.includedStudios || []).includes(st.id);
                   const isExc = (s.excludedStudios || []).includes(st.id);
-                  return renderDirectFilterOptionCard("studio", st.id, esc((st.icon || "🏢") + " " + st.label), isInc, isExc);
+                  return renderDirectFilterOptionCard("studio", st.id, getStudioIconSvgClient(st.id) + '<span>' + esc(st.label) + '</span>', isInc, isExc);
                 }).join("") +
               '</div>';
             } else if (curTab === "fsk") {
-              subTitle = "🔞 Altersfreigabe (FSK)";
+              subTitle = "Altersfreigabe (FSK)";
               catActiveCount = fCount;
               subContentHtml = '<div class="direct-filter-grid">' +
                 FSK_OPTIONS_CLIENT.map(f => {
                   const isInc = (s.includedFsk || []).includes(f);
                   const isExc = (s.excludedFsk || []).includes(f);
-                  return renderDirectFilterOptionCard("fsk", f, "🔞 " + esc(f), isInc, isExc);
+                  return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(f) + '</span>', isInc, isExc);
                 }).join("") +
-                renderDirectFilterOptionCard("unreleased", "unreleased", "🗓️ Unveröffentlicht", Boolean(s.showUnreleased), false) +
+                renderDirectFilterOptionCard("unreleased", "unreleased", getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span>', Boolean(s.showUnreleased), false) +
               '</div>';
             } else if (curTab === "design") {
-              subTitle = "🎨 Darstellung & Komfort";
+              subTitle = "Darstellung & Komfort";
               subContentHtml =
                 '<div id="sidebarDesignBody" style="display:flex;flex-direction:column;gap:7px">' +
                   '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(95px,1fr));gap:6px">' +
-                    '<button id="sidebarThemeBtn_dark" class="btn ' + (appTheme === 'dark' ? 'blue' : '') + '" onclick="setAppTheme(\\'dark\\')">🌙 Dark</button>' +
-                    '<button id="sidebarThemeBtn_light" class="btn ' + (appTheme === 'light' ? 'blue' : '') + '" onclick="setAppTheme(\\'light\\')">☀️ Light</button>' +
-                    '<button id="sidebarThemeBtn_cyberpunk" class="btn ' + (appTheme === 'cyberpunk' ? 'blue' : '') + '" onclick="setAppTheme(\\'cyberpunk\\')">⚡ Cyber</button>' +
+                    '<button id="sidebarThemeBtn_dark" class="btn ' + (appTheme === 'dark' ? 'blue' : '') + '" onclick="setAppTheme(\\'dark\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>Dark</button>' +
+                    '<button id="sidebarThemeBtn_light" class="btn ' + (appTheme === 'light' ? 'blue' : '') + '" onclick="setAppTheme(\\'light\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Light</button>' +
+                    '<button id="sidebarThemeBtn_cyberpunk" class="btn ' + (appTheme === 'cyberpunk' ? 'blue' : '') + '" onclick="setAppTheme(\\'cyberpunk\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Cyber</button>' +
                   '</div>' +
                   '<button id="sidebarColorblindBtn" class="btn ' + (colorblindMode ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleColorblindMode()">' +
-                    '<span>👁️ Farbenblind-Modus</span>' +
+                    '<span>Farbenblind-Modus</span>' +
                     '<b>' + (colorblindMode ? 'EIN' : 'AUS') + '</b>' +
                   '</button>' +
                   (hasFinePointer ? (
                     '<button id="sidebarMouseHoverNavBtn" class="btn ' + (mouseHoverNavEnabled ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleMouseHoverNav()">' +
-                      '<span>🖱️ Maus-Hover Fokus</span>' +
+                      '<span>Maus-Hover Fokus</span>' +
                       '<b>' + (mouseHoverNavEnabled ? 'EIN' : 'AUS') + '</b>' +
                     '</button>'
                   ) : '') +
                   '<button id="sidebarModalHoldNavBtn" class="btn ' + (modalHoldNavEnabled ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleModalHoldNav()">' +
-                    '<span>⏩ Pfeil halten (450ms) = Nächster</span>' +
+                    '<span>Pfeil halten (450ms) = Nächster</span>' +
                     '<b>' + (modalHoldNavEnabled ? 'EIN' : 'AUS') + '</b>' +
                   '</button>' +
                   '<button id="sidebarHeroToggleBtn" class="btn ' + (!state.heroHidden ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleHeroSliderHidden()">' +
-                    '<span>🎬 Spotlight-Banner</span>' +
+                    '<span>Spotlight-Banner</span>' +
                     '<b>' + (state.heroHidden ? 'AUS' : 'EIN') + '</b>' +
                   '</button>' +
                 '</div>';
             } else if (curTab === "scale") {
-              subTitle = "🔠 Skalierung & Textgröße";
+              subTitle = "Skalierung & Textgröße";
               subContentHtml =
                 '<div id="sidebarScaleBody" style="display:flex;flex-direction:column;gap:6px">' +
                   '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:4px">' +
                     '<span style="font-size:calc(10.5px * var(--scale-text));color:var(--muted)">Tastatur: <b>+</b> / <b>-</b> · Controller: <b>L2</b> / <b>R2</b> (<b>R3</b> = 100%)</span>' +
-                    '<button id="sidebarScaleResetBtn" class="btn blue" style="padding:4px 10px" onclick="resetUiScale()">↺ 100% Standard</button>' +
+                    '<button id="sidebarScaleResetBtn" class="btn blue" style="padding:4px 10px" onclick="resetUiScale()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>100% Standard</button>' +
                   '</div>' +
-                  buildScaleRow("📐 Gesamt", "all", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
-                  buildScaleRow("🔤 Text", "text", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
-                  buildScaleRow("🖼️ Cover", "cover", [{l:"80%",v:80},{l:"100%",v:100},{l:"125%",v:125},{l:"150%",v:150}]) +
-                  buildScaleRow("🎛️ Menü", "menu", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"125%",v:125}]) +
+                  buildScaleRow("Gesamt", "all", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
+                  buildScaleRow("Text", "text", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
+                  buildScaleRow("Cover", "cover", [{l:"80%",v:80},{l:"100%",v:100},{l:"125%",v:125},{l:"150%",v:150}]) +
+                  buildScaleRow("Menü", "menu", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"125%",v:125}]) +
                   '<div class="scale-row">' +
-                    '<span class="scale-label">📺 TV-Bildrand (Overscan) <b style="color:var(--blue)">' + (tvOverscanLevel === "0" ? "0%" : (tvOverscanLevel.replace(".", ",") + "%")) + '</b></span>' +
+                    '<span class="scale-label">TV-Bildrand (Overscan) <b style="color:var(--blue)">' + (tvOverscanLevel === "0" ? "0%" : (tvOverscanLevel.replace(".", ",") + "%")) + '</b></span>' +
                     '<div class="scale-opts">' +
                       '<button id="sbOverscan_0" class="btn ' + (tvOverscanLevel === "0" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'0\\')">0% Vollbild</button>' +
                       '<button id="sbOverscan_2_5" class="btn ' + (tvOverscanLevel === "2.5" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'2.5\\')">2,5%</button>' +
@@ -1640,7 +1864,7 @@
                   '</div>' +
                 '</div>';
             } else if (curTab === "tvsync") {
-              subTitle = "📺 TV-Fernsteuerung & Live-Sync";
+              subTitle = "TV-Fernsteuerung & Live-Sync";
               subContentHtml = (typeof window.buildTvSyncSidebarSubPanelHtmlClient === "function")
                 ? window.buildTvSyncSidebarSubPanelHtmlClient()
                 : '<div class="tv-sync-panel-box">TV-Sync wird geladen...</div>';
@@ -1651,15 +1875,15 @@
                 '<div class="sidebar-subpanel-title">' + subTitle + '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
                   (isFilterCat && catActiveCount > 0
-                    ? ('<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetSidebarCategoryFiltersQuickClient(\\'' + curTab + '\\')" title="Filter dieser Kategorie zurücksetzen">↺ Reset (' + catActiveCount + ')</button>')
+                    ? ('<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetSidebarCategoryFiltersQuickClient(\\'' + curTab + '\\')" title="Filter dieser Kategorie zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset (' + catActiveCount + ')</button>')
                     : '') +
-                  '<button type="button" id="sidebarSubBackBtn" class="btn" onclick="closeSidebarSubPanelToMain()" title="Zurück in die linke Menü-Übersicht (Pfeil links)">← Übersicht</button>' +
+                  '<button type="button" id="sidebarSubBackBtn" class="btn" onclick="closeSidebarSubPanelToMain()" title="Zurück in die linke Menü-Übersicht (Pfeil links)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Übersicht</button>' +
                 '</div>' +
               '</div>' +
               '<div style="font-size:calc(10.5px * var(--scale-text));color:var(--muted);margin-bottom:4px">' +
                 (isFilterCat
-                  ? '✅ = Einschließen · 🚫 = Ausschließen · ◀ Pfeil links = Übersicht'
-                  : '◀ Pfeil nach links führt direkt zurück in die Menü-Übersicht') +
+                  ? 'Grün = Einschließen · Rot = Ausschließen · Pfeil links = Übersicht'
+                  : 'Pfeil nach links führt direkt zurück in die Menü-Übersicht') +
               '</div>' +
               subContentHtml;
           }
@@ -2018,32 +2242,32 @@
           stopBotCodePollClient();
           bodyHtml += '<div class="panel-box" style="border-color:rgba(16,185,129,0.35)">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
-              '<div style="font-size:14px;font-weight:800;color:#34d399">✅ Angemeldet ' + (u.tgUsername ? ('als @' + esc(u.tgUsername)) : ('(ID: ' + esc(u.telegramId) + ')')) + '</div>' +
-              '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.isVip ? 'rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)' : 'rgba(148,163,184,0.15);color:#cbd5e1') + '">' +
-                (u.isVip ? '🌟 VIP Aktiv' : 'Standard-Konto') +
+              '<div class="ui-inline" style="font-size:14px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + 'Angemeldet ' + (u.tgUsername ? ('als @' + esc(u.tgUsername)) : ('(ID: ' + esc(u.telegramId) + ')')) + '</div>' +
+              '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.isVip ? 'rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)' : 'rgba(148,163,184,0.15);color:#cbd5e1') + '">' +
+                (u.isVip ? (uiIcoClient("star", "ui-ico-xs") + 'VIP Aktiv') : 'Standard-Konto') +
               '</span>' +
             '</div>' +
             '<div style="font-size:12px;color:#cbd5e1;line-height:1.65;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:6px;background:rgba(15,23,42,0.55);padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06)">' +
-              '<div>🆔 <b>Telegram-ID:</b> ' + esc(u.telegramId) + '</div>' +
-              '<div>🔐 <b>Web-Login:</b> ' + (u.hasPasswordAccount ? ('<span style="color:#34d399"><b>' + esc(u.customUsername) + '</b></span>') : '<span style="color:#fbbf24">Noch kein Passwort</span>') + '</div>' +
-              '<div>🛡️ <b>2FA-Schutz:</b> ' + (u.totpEnabled ? '<span style="color:#34d399;font-weight:800">🟢 Aktiv</span>' : '<span style="color:#94a3b8">⚪ Optional</span>') + '</div>' +
-              (u.isAdmin ? '<div>👑 <b>Rolle:</b> <span style="color:#f87171;font-weight:800">Administrator</span></div>' : '') +
+              '<div class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + '<b>Telegram-ID:</b> ' + esc(u.telegramId) + '</div>' +
+              '<div class="ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + '<b>Web-Login:</b> ' + (u.hasPasswordAccount ? ('<span style="color:#34d399"><b>' + esc(u.customUsername) + '</b></span>') : '<span style="color:#fbbf24">Noch kein Passwort</span>') + '</div>' +
+              '<div class="ui-inline">' + uiIcoClient("shield", "ui-ico-xs") + '<b>2FA-Schutz:</b> ' + (u.totpEnabled ? '<span class="ui-inline" style="color:#34d399;font-weight:800">' + uiIcoClient("dot", "ui-ico-xs") + 'Aktiv</span>' : '<span style="color:#94a3b8">Optional</span>') + '</div>' +
+              (u.isAdmin ? '<div class="ui-inline">' + uiIcoClient("crown", "ui-ico-xs") + '<b>Rolle:</b> <span style="color:#f87171;font-weight:800">Administrator</span></div>' : '') +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">⚙️ Passwort & 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
-                (u.isAdmin ? '<button class="btn amber" onclick="document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';loadAdminPanelView()">👑 Admin-Panel</button>' : '') +
+                '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("settings", "ui-ico-sm") + 'Passwort &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
+                (u.isAdmin ? '<button class="btn amber" onclick="document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Panel</button>' : '') +
               '</div>' +
-              '<button class="btn danger" onclick="logoutWebSession()">🚪 Abmelden</button>' +
+              '<button class="btn danger" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
           '</div>' +
           (!isTvDev ? (
             '<div class="panel-box" style="border-color:rgba(56,189,248,0.35)">' +
-              '<div style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:4px">📺 Fernseher mit 6-stelligem Code anmelden</div>' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + 'Fernseher mit 6-stelligem Code anmelden</div>' +
               '<p style="font-size:11.5px;color:var(--muted);margin:0 0 8px 0">Zeige auf deinem Fire TV / Android TV den 6-stelligen TV-Code an und bestätige ihn hier mit einem Tipp — kein Passwort-Tippen am TV nötig.</p>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
                 '<input id="tvPairApproveCodeInp" class="tma-input" placeholder="6-stelliger TV-Code" maxlength="7" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')submitTvPairApproveClient()" style="padding:8px 12px;font-size:15px;letter-spacing:3px;font-weight:800;width:190px;text-align:center" />' +
-                '<button type="button" class="btn blue" onclick="submitTvPairApproveClient()">✅ TV freigeben</button>' +
+                '<button type="button" class="btn blue" onclick="submitTvPairApproveClient()">' + uiIcoClient("check", "ui-ico-sm") + 'TV freigeben</button>' +
               '</div>' +
               '<div id="tvPairApproveFeedback" style="font-size:12px;margin-top:6px"></div>' +
             '</div>'
@@ -2051,37 +2275,37 @@
         } else {
           const tvPairBoxHtml =
             '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.38);border-radius:10px;padding:11px">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">📺 1-Klick TV-Anmeldung über deine TelePort-Handy-App (Empfohlen)</div>' +
+              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + '1-Klick TV-Anmeldung über deine TelePort-Handy-App (Empfohlen)</div>' +
               '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.45;margin-bottom:8px">' +
                 'Erzeugt einen 6-stelligen Code für diesen Fernseher. Gib ihn auf deinem eingeloggten Smartphone unter <b>Konto &rarr; TV freigeben</b> ein:' +
               '</div>' +
-              '<button type="button" class="btn green" onclick="startTvPairLoginClient()">📺 6-stelligen TV-Anmeldecode erzeugen</button>' +
+              '<button type="button" class="btn green" onclick="startTvPairLoginClient()">' + uiIcoClient("tv", "ui-ico-sm") + '6-stelligen TV-Anmeldecode erzeugen</button>' +
               '<div id="tvPairChallengeBox"></div>' +
             '</div>';
           const botCodeBoxHtml =
             '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:11px">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + (isTvDev ? '📲 Alternative: Direkt über den Telegram-Bot anmelden' : '📲 Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
+              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-sm") + (isTvDev ? 'Alternative: Direkt über den Telegram-Bot anmelden' : 'Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
               '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.45;margin-bottom:8px">' +
                 (isTvDev
                   ? 'Falls du am Handy noch nicht in TelePort eingeloggt bist, sende diesen Code direkt an deinen Telegram-Bot:'
-                  : 'Funktioniert sofort auf Smartphone, PC & in der Android-APK ohne Drittanbieter-Cookies:') +
+                  : 'Funktioniert sofort auf Smartphone, PC &amp; in der Android-APK ohne Drittanbieter-Cookies:') +
               '</div>' +
-              '<button type="button" class="btn blue" onclick="startBotCodeLoginChallengeClient()">📲 6-stelligen Bot-Code anfordern</button>' +
+              '<button type="button" class="btn blue" onclick="startBotCodeLoginChallengeClient()">' + uiIcoClient("phone", "ui-ico-sm") + '6-stelligen Bot-Code anfordern</button>' +
               '<div id="botCodeChallengeBox"></div>' +
             '</div>';
           const tgWidgetBoxHtml = (!isTvDev && !isNativeApk) ? (
             '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(139,92,246,0.28);border-radius:10px;padding:10px">' +
-              '<div style="font-size:12px;font-weight:800;color:#c4b5fd;margin-bottom:4px">🌐 Alternativ: Browser-Login über Telegram Widget</div>' +
+              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#c4b5fd;margin-bottom:4px">' + uiIcoClient("globe", "ui-ico-sm") + 'Alternativ: Browser-Login über Telegram Widget</div>' +
               '<div id="tgLoginWidgetContainer" style="min-height:34px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>' +
             '</div>'
           ) : '';
 
           bodyHtml += '<div class="panel-box" style="border-color:rgba(56,189,248,0.4);background:linear-gradient(145deg,rgba(11,16,33,0.95),rgba(16,16,24,0.96))">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
-              '<div style="font-size:13.5px;font-weight:800;color:#38bdf8">' + (isTvDev ? '📺 Fernseher anmelden' : '🔐 Anmeldung für Smartphone, Browser & PC') + '</div>' +
+              '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:#38bdf8">' + uiIcoClient(isTvDev ? "tv" : "lock", "ui-ico-sm") + (isTvDev ? 'Fernseher anmelden' : 'Anmeldung für Smartphone, Browser &amp; PC') + '</div>' +
               '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + (isTvDev ? '📺 Code-Anmeldung' : '📲 Per Telegram-Bot') + '</button>' +
-                '<button type="button" class="btn ' + (activeTab === "password" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'password\\')">🔑 Username & Passwort</button>' +
+                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + (isTvDev ? 'Code-Anmeldung' : 'Per Telegram-Bot') + '</button>' +
+                '<button type="button" class="btn ' + (activeTab === "password" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'password\\')">' + uiIcoClient("key", "ui-ico-xs") + 'Username &amp; Passwort</button>' +
               '</div>' +
             '</div>' +
             (activeTab === "telegram" ? (
@@ -2092,18 +2316,18 @@
             ) : (
               '<div style="display:flex;flex-direction:column;gap:8px">' +
                 '<p style="font-size:12px;color:#cbd5e1;line-height:1.45;margin:0 0 4px 0">' +
-                  'Melde dich mit deinem gespeicherten <b>Username & Passwort</b> an:' +
+                  'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
                 '</p>' +
                 '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value)p.focus();else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
                   '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(event.key===\\'Enter\\')submitWebLogin()" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                  '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">👁️</button>' +
+                  '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
                 '</div>' +
                 '<div id="login2faWrap" style="display:none;flex-direction:column;gap:6px;padding:8px;border-radius:6px;background:rgba(91,70,245,0.14);border:1px solid rgba(91,70,245,0.4)">' +
-                  '<div style="font-size:11.5px;font-weight:700;color:#c4b5fd">🛡️ 2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
+                  '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
                   '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')submitWebLogin()" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
                 '</div>' +
-                '<button class="btn green" onclick="submitWebLogin()">🔑 Einloggen</button>' +
+                '<button class="btn green" onclick="submitWebLogin()">' + uiIcoClient("key", "ui-ico-sm") + 'Einloggen</button>' +
                 '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
               '</div>'
             )) +
@@ -2112,35 +2336,35 @@
 
         if ((canCreateOrUpdateAccount || isAuth) && isSecOpen) {
           bodyHtml += '<div class="panel-box">' +
-            '<div style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">🔐 ' + (u.hasPasswordAccount ? 'Username & Passwort ändern' : 'Web-Zugang (Username & Passwort) einrichten') + '</div>' +
+            '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
             '<div style="display:flex;flex-direction:column;gap:8px">' +
               '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value)p.focus();else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
               '<div style="display:flex;gap:6px;align-items:center">' +
                 '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(event.key===\\'Enter\\')submitSaveAccountCredentials()" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">👁️</button>' +
+                '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
               '</div>' +
-              '<button class="btn purple" onclick="submitSaveAccountCredentials()">💾 Zugangsdaten speichern</button>' +
+              '<button class="btn purple" onclick="submitSaveAccountCredentials()">' + uiIcoClient("save", "ui-ico-sm") + 'Zugangsdaten speichern</button>' +
               '<div id="setAccFeedback" style="font-size:12px;color:#fbbf24"></div>' +
             '</div>' +
           '</div>';
 
           bodyHtml += '<div class="panel-box" style="border-color:rgba(91,70,245,0.35)">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<div style="font-size:13px;font-weight:800;color:#c4b5fd">🛡️ Zwei-Faktor-Schutz (TOTP 2FA)</div>' +
-              '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.totpEnabled ? 'rgba(16,185,129,0.2);color:#34d399' : 'rgba(148,163,184,0.16);color:var(--muted)') + '">' +
-                (u.totpEnabled ? '🟢 2FA AKTIV' : '⚪ OPTIONAL') +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-sm") + 'Zwei-Faktor-Schutz (TOTP 2FA)</div>' +
+              '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.totpEnabled ? 'rgba(16,185,129,0.2);color:#34d399' : 'rgba(148,163,184,0.16);color:var(--muted)') + '">' +
+                (u.totpEnabled ? (uiIcoClient("dot", "ui-ico-xs") + '2FA AKTIV') : 'OPTIONAL') +
               '</span>' +
             '</div>' +
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Zusätzlicher Schutz per 6-stelligem Einmalcode (Google Authenticator, Authy, 1Password, Apple Passwörter).</p>' +
             (u.totpEnabled ? (
               '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
                 '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')disable2faProtection()" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
-                '<button class="btn danger" onclick="disable2faProtection()">🔓 2FA deaktivieren</button>' +
+                '<button class="btn danger" onclick="disable2faProtection()">' + uiIcoClient("unlock", "ui-ico-sm") + '2FA deaktivieren</button>' +
               '</div>'
             ) : (
               '<div>' +
-                '<button class="btn blue" onclick="start2faQrSetup()">📲 2FA mit QR-Code einrichten</button>' +
+                '<button class="btn blue" onclick="start2faQrSetup()">' + uiIcoClient("phone", "ui-ico-sm") + '2FA mit QR-Code einrichten</button>' +
                 '<div id="totpSetupMount" style="margin-top:10px"></div>' +
               '</div>'
             )) +
@@ -2149,7 +2373,7 @@
         }
 
         m.innerHTML = '<div class="modal-backdrop" onclick="if(event.target===this){stopBotCodePollClient();this.parentElement.innerHTML=\\'\\';}"><div class="modal"><div class="modal-body" style="max-width:680px;margin:0 auto;width:100%">' +
-          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="font-size:17px">👤 Konto & Anmeldung</h2><button class="btn close-slate" onclick="stopBotCodePollClient();document.getElementById(\\'modalRoot\\').innerHTML=\\'\\'">✖ Schließen</button></div>' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 class="ui-inline" style="font-size:17px">' + uiIcoClient("user", "ui-ico") + 'Konto &amp; Anmeldung</h2><button class="btn close-slate" onclick="stopBotCodePollClient();document.getElementById(\\'modalRoot\\').innerHTML=\\'\\'">' + uiIcoClient("x", "ui-ico-sm") + 'Schließen</button></div>' +
           bodyHtml +
         '</div></div></div>';
 
@@ -2169,7 +2393,7 @@
         const isPwd = inp.type === "password";
         inp.type = isPwd ? "text" : "password";
         if (btnEl) {
-          btnEl.textContent = isPwd ? "🙈" : "👁️";
+          btnEl.innerHTML = uiIcoClient(isPwd ? "eye_off" : "eye", "ui-ico-sm");
           btnEl.title = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
         }
       }
@@ -2179,7 +2403,7 @@
         const mount = document.getElementById("totpSetupMount");
         const fb = document.getElementById("totpFeedback");
         authActionInFlight = true;
-        if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Generiere TOTP-Schlüssel & QR-Code..."; }
+        if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "Generiere TOTP-Schlüssel & Setup-Daten..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
             method: "POST",
@@ -2187,13 +2411,13 @@
             body: JSON.stringify({ action: "setup" })
           });
           if (!r || !r.ok) {
-            if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (r?.error || "2FA-Setup fehlgeschlagen."); }
+            if (fb) { fb.style.color = "#f87171"; fb.textContent = r?.error || "2FA-Setup fehlgeschlagen."; }
             return;
           }
           if (fb) fb.textContent = "";
           if (mount) {
             const otpUriHtml = r.otpauthUrl
-              ? ('<a href="' + esc(safeHttpUrl(r.otpauthUrl, true)) + '" class="btn blue" style="text-decoration:none">🔐 Direkt in Authenticator-App öffnen</a>')
+              ? ('<a href="' + esc(safeHttpUrl(r.otpauthUrl, true)) + '" class="btn blue" style="text-decoration:none">' + uiIcoClient("lock", "ui-ico-sm") + 'Direkt in Authenticator-App öffnen</a>')
               : '';
             mount.innerHTML = '<div class="admin-sub-box" style="padding:12px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center">' +
               '<div style="font-size:12px;color:var(--text);font-weight:700">1. Richte 2FA sicher lokal in deiner Authenticator-App (Google Authenticator, Authy, 1Password) ein:</div>' +
@@ -2202,7 +2426,7 @@
               '<div style="font-size:12px;color:var(--text);font-weight:700;margin-top:4px">2. Gib zur Aktivierung den 6-stelligen Code aus der App ein:</div>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
                 '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')confirm2faSetupEnable()" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
-                '<button class="btn green" onclick="confirm2faSetupEnable()">✅ Code prüfen & 2FA aktivieren</button>' +
+                '<button class="btn green" onclick="confirm2faSetupEnable()">' + uiIcoClient("check", "ui-ico-sm") + 'Code prüfen &amp; 2FA aktivieren</button>' +
               '</div>' +
             '</div>';
             setTimeout(() => {
@@ -2824,7 +3048,9 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
-        if (document.body) document.body.classList.remove("modal-open-pause-hero");
+        if (document.body) {
+          document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
+        }
         if (m) m.innerHTML = "";
         if (typeof window.syncNativeKeepScreenOnClient === "function") {
           window.syncNativeKeepScreenOnClient();
@@ -2993,6 +3219,16 @@
         ];
       }
 
+      function isRightMenuTvModeClient() {
+        return Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+      }
+
+      function getRightMenuPageSizeClient() {
+        if (isRightMenuTvModeClient()) return 24;
+        if (typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) return 28;
+        return 40;
+      }
+
       function ensureRightMenuFilterStateClient() {
         if (!state.rmSort) state.rmSort = "added_desc";
         if (state.rmEra === undefined) state.rmEra = "";
@@ -3003,6 +3239,8 @@
         if (!state.rmLetter) state.rmLetter = "ALL";
         if (!state.rmType) state.rmType = "all";
         if (state.rmQuery === undefined) state.rmQuery = "";
+        if (!state.rmRenderLimit || state.rmRenderLimit < 12) state.rmRenderLimit = getRightMenuPageSizeClient();
+        if (state.rmAzExpanded === undefined) state.rmAzExpanded = !isRightMenuTvModeClient();
       }
 
       function resetRightMenuFiltersClient() {
@@ -3015,7 +3253,18 @@
         state.rmLetter = "ALL";
         state.rmType = "all";
         state.rmQuery = "";
+        state.rmRenderLimit = getRightMenuPageSizeClient();
         renderRightMenuSubPanelContentClient(false);
+      }
+
+      function toggleRightMenuAzStripClient() {
+        ensureRightMenuFilterStateClient();
+        state.rmAzExpanded = !state.rmAzExpanded;
+        renderRightMenuSubPanelContentClient(false);
+        if (typeof setSpatialFocus === "function") {
+          const azBtn = document.getElementById("rmAzToggleBtn");
+          if (azBtn) setSpatialFocus(azBtn, false, "down");
+        }
       }
 
       function normalizeItemFskNumberClient(rawFsk) {
@@ -3151,42 +3400,70 @@
         }
         state.rightMenuTab = tabName;
         ensureRightMenuFilterStateClient();
+        state.rmRenderLimit = getRightMenuPageSizeClient();
+        if (tabName === "wishlist" && state.isAuthenticated && typeof window.hydrateWishlistFromStorageSyncClient === "function") {
+          window.hydrateWishlistFromStorageSyncClient(String(chatId || ""));
+        }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
         renderRightMenuSubPanelContentClient(jumpFocusIntoPanel);
 
         if (tabName === "wishlist" && state.isAuthenticated) {
           const curCid = String(chatId || "");
-          const isWlFresh = (typeof window.isClientWishlistCacheFresh === "function")
-            ? window.isClientWishlistCacheFresh(curCid)
-            : false;
-          if (!isWlFresh) {
-            try {
-              const r = await apiFetchJson(API_BASE + "/wishlist");
-              if (r && Array.isArray(r.items)) {
-                state.cachedWishlistItems = r.items;
-                state.cachedWishlistFolders = r.folders || [];
-                if (typeof window.markClientWishlistCacheFresh === "function") {
-                  window.markClientWishlistCacheFresh(curCid);
-                }
-                savedKeysSet.clear();
-                r.items.forEach(it => {
-                  if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
-                  else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
-                  else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
-                    savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
-                  }
-                });
-                if (state.isAuthenticated && chatId && chatId !== "guest") {
-                  savedKeysHydratedChatId = String(chatId);
-                }
+          if (typeof window.ensureWishlistDataCachedClient === "function") {
+            const res = await window.ensureWishlistDataCachedClient({
+              cid: curCid,
+              onUpdated: () => {
                 syncRightMenuBadgesClient();
                 if (state.rightMenuTab === "wishlist") {
-                  renderRightMenuSubPanelContentClient(false);
+                  renderRightMenuSubPanelEntriesOnlyClient();
                 }
               }
-            } catch (e) {}
+            });
+            if (res && res.ok && !res.changed) {
+              syncRightMenuBadgesClient();
+            }
+          } else {
+            const isWlFresh = (typeof window.isClientWishlistCacheFresh === "function")
+              ? window.isClientWishlistCacheFresh(curCid)
+              : false;
+            if (!isWlFresh) {
+              try {
+                const r = await apiFetchJson(API_BASE + "/wishlist");
+                if (r && Array.isArray(r.items)) {
+                  state.cachedWishlistItems = r.items;
+                  state.cachedWishlistFolders = r.folders || [];
+                  if (typeof window.markClientWishlistCacheFresh === "function") {
+                    window.markClientWishlistCacheFresh(curCid);
+                  }
+                  savedKeysSet.clear();
+                  r.items.forEach(it => {
+                    if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
+                    else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
+                    else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
+                      savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
+                    }
+                  });
+                  if (state.isAuthenticated && chatId && chatId !== "guest") {
+                    savedKeysHydratedChatId = String(chatId);
+                  }
+                  syncRightMenuBadgesClient();
+                  if (state.rightMenuTab === "wishlist") {
+                    renderRightMenuSubPanelEntriesOnlyClient();
+                  }
+                }
+              } catch (e) {}
+            }
           }
+        }
+      }
+
+      function clearRightMenuSubPanelDomClient() {
+        window._rmLastFilteredItems = null;
+        window._rmLastRenderedCount = 0;
+        const subPanel = document.getElementById("rightMenuSubPanel");
+        if (subPanel && subPanel.firstElementChild) {
+          subPanel.innerHTML = "";
         }
       }
 
@@ -3197,6 +3474,7 @@
         if (elev) {
           elev.classList.remove("has-subpanel");
         }
+        clearRightMenuSubPanelDomClient();
         syncRightMenuBadgesClient();
         if (returnFocusToTabBtn && prevTab) {
           const btnId = prevTab === "wishlist" ? "tvElevBtnWishlist" : "tvElevBtnRecent";
@@ -3357,6 +3635,7 @@
           }
         }
         syncRightMenuBadgesClient();
+        clearRightMenuSubPanelDomClient();
         if (wasOpen && suppressHoverUntilLeave) {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
         }
@@ -3464,54 +3743,127 @@
         openDetails(tc, Number(id), false);
       }
 
+      function buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode) {
+        const thumbUrl = resolvePosterUrlClient(it.poster, isTvMode ? "w92" : "w185", "");
+        const typeBadge = it.tc === "s" ? "📺 Serie" : "🎬 Film";
+        const ratingBadge = it.ratingNum > 0 ? ('<span style="color:#fbbf24;font-weight:800">★ ' + it.ratingNum.toFixed(1) + '</span>') : '';
+        const fskBadge = it.fskLabel ? ('<span style="padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);border:1px solid rgba(148,163,184,0.3);font-size:10px">' + esc(it.fskLabel) + '</span>') : '';
+        const epBadge = it.epCount > 0 ? ('<span style="color:#38bdf8;font-size:10.5px;font-weight:700">• ' + it.epCount + ' Flg.</span>') : '';
+        let rightActionsHtml = "";
+        if (!isTvMode) {
+          const delActionHtml = tabMode === "wishlist"
+            ? ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
+            : ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
+          rightActionsHtml =
+            '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
+              '<button type="button" class="btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Trailer direkt abspielen">▶</button>' +
+              delActionHtml +
+            '</div>';
+        }
+        return '<div class="rm-entry-card" tabindex="0" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
+          '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
+            (thumbUrl
+              ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
+              : '<div style="width:36px;height:52px;border-radius:6px;background:var(--bg-elevated);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0">' + (it.tc === "s" ? "📺" : "🎬") + '</div>') +
+            '<div style="min-width:0;flex:1">' +
+              '<div style="font-size:12.5px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(it.title) + '</div>' +
+              '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:3px;font-size:11px;color:var(--muted)">' +
+                '<span>' + typeBadge + '</span>' +
+                (it.yearStr ? '<span>• ' + esc(it.yearStr) + '</span>' : '') +
+                ratingBadge +
+                fskBadge +
+                epBadge +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          rightActionsHtml +
+        '</div>';
+      }
+
+      function buildRightMenuLoadMoreBtnHtmlClient(renderedCount, totalCount) {
+        const remaining = Math.max(0, totalCount - renderedCount);
+        if (remaining <= 0) return "";
+        const nextBatch = Math.min(remaining, getRightMenuPageSizeClient());
+        return '<button type="button" id="rmLoadMoreBtn" class="btn rm-load-more-btn" style="width:100%;justify-content:center;padding:8px 10px;font-size:11.5px;margin-top:2px" onclick="loadMoreRightMenuEntriesClient(true)">' +
+          'Weitere ' + nextBatch + ' Einträge anzeigen (' + renderedCount + ' / ' + totalCount + ')' +
+        '</button>';
+      }
+
       function buildRightMenuEntriesHtmlClient(items, tabMode) {
         if (!items.length) {
-          return '<div style="padding:18px 12px;text-align:center;color:var(--text-muted);font-size:12px;background:rgba(15,23,42,0.38);border-radius:10px;border:1px dashed rgba(148,163,184,0.25)">' +
+          window._rmLastFilteredItems = [];
+          window._rmLastTabMode = tabMode;
+          window._rmLastRenderedCount = 0;
+          return '<div style="padding:18px 12px;text-align:center;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border-radius:10px;border:1px dashed var(--border-subtle)">' +
             (tabMode === "wishlist"
               ? (state.isAuthenticated ? 'Keine passenden Einträge in deiner Merkliste gefunden.' : '🔒 Bitte logge dich ein oder nutze die Mini-App in Telegram, um deine Merkliste zu nutzen.')
               : 'Keine passenden Einträge unter „Zuletzt gesehen“ gefunden.') +
           '</div>';
         }
-        return items.map(it => {
-          const thumbUrl = resolvePosterUrlClient(it.poster, "w185", "");
-          const typeBadge = it.tc === "s" ? "📺 Serie" : "🎬 Film";
-          const ratingBadge = it.ratingNum > 0 ? ('<span style="color:#fbbf24;font-weight:800">★ ' + it.ratingNum.toFixed(1) + '</span>') : '';
-          const fskBadge = it.fskLabel ? ('<span style="padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);border:1px solid rgba(148,163,184,0.3);font-size:10px">' + esc(it.fskLabel) + '</span>') : '';
-          const epBadge = it.epCount > 0 ? ('<span style="color:#38bdf8;font-size:10.5px;font-weight:700">• ' + it.epCount + ' Flg.</span>') : '';
-          const delActionHtml = tabMode === "wishlist"
-            ? ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
-            : ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
-          return '<div class="rm-entry-card" tabindex="0" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
-            '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
-              (thumbUrl
-                ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:#0f172a" />'
-                : '<div style="width:36px;height:52px;border-radius:6px;background:rgba(30,41,59,0.8);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0">' + (it.tc === "s" ? "📺" : "🎬") + '</div>') +
-              '<div style="min-width:0;flex:1">' +
-                '<div style="font-size:12.5px;font-weight:800;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(it.title) + '</div>' +
-                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:3px;font-size:11px;color:#94a3b8">' +
-                  '<span>' + typeBadge + '</span>' +
-                  (it.yearStr ? '<span>• ' + esc(it.yearStr) + '</span>' : '') +
-                  ratingBadge +
-                  fskBadge +
-                  epBadge +
-                '</div>' +
-              '</div>' +
-            '</div>' +
-            '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
-              '<button type="button" class="btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Trailer direkt abspielen">▶</button>' +
-              delActionHtml +
-            '</div>' +
-          '</div>';
-        }).join("");
+        const isTvMode = isRightMenuTvModeClient();
+        const limit = Math.max(getRightMenuPageSizeClient(), Number(state.rmRenderLimit) || getRightMenuPageSizeClient());
+        const visibleSlice = items.slice(0, limit);
+        window._rmLastFilteredItems = items;
+        window._rmLastTabMode = tabMode;
+        window._rmLastRenderedCount = visibleSlice.length;
+        const rowsHtml = visibleSlice.map(it => buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode)).join("");
+        const moreBtnHtml = buildRightMenuLoadMoreBtnHtmlClient(visibleSlice.length, items.length);
+        return rowsHtml + moreBtnHtml;
+      }
+
+      function loadMoreRightMenuEntriesClient(focusFirstNew = false) {
+        const allItems = Array.isArray(window._rmLastFilteredItems) ? window._rmLastFilteredItems : [];
+        const prevCount = Number(window._rmLastRenderedCount) || 0;
+        if (!allItems.length || prevCount >= allItems.length) return false;
+        const listEl = document.getElementById("rmEntriesScrollMount");
+        if (!listEl) return false;
+        const step = getRightMenuPageSizeClient();
+        const nextCount = Math.min(allItems.length, prevCount + step);
+        const tabMode = window._rmLastTabMode || state.rightMenuTab || "wishlist";
+        const isTvMode = isRightMenuTvModeClient();
+        const slice = allItems.slice(prevCount, nextCount);
+        const oldMoreBtn = document.getElementById("rmLoadMoreBtn");
+        if (oldMoreBtn) oldMoreBtn.remove();
+        const existingCardsCount = listEl.querySelectorAll(".rm-entry-card").length;
+        const htmlChunk = slice.map(it => buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode)).join("") +
+          buildRightMenuLoadMoreBtnHtmlClient(nextCount, allItems.length);
+        listEl.insertAdjacentHTML("beforeend", htmlChunk);
+        window._rmLastRenderedCount = nextCount;
+        state.rmRenderLimit = nextCount;
+        if (focusFirstNew && typeof setSpatialFocus === "function") {
+          const cards = listEl.querySelectorAll(".rm-entry-card");
+          const firstNewCard = cards[existingCardsCount] || cards[cards.length - 1];
+          if (firstNewCard) setSpatialFocus(firstNewCard, true, "down");
+        }
+        return true;
+      }
+      window.loadMoreRightMenuEntriesClient = loadMoreRightMenuEntriesClient;
+
+      function bindRightMenuEntriesScrollAutoLoadClient() {
+        const listEl = document.getElementById("rmEntriesScrollMount");
+        if (!listEl || listEl._rmScrollBound) return;
+        listEl._rmScrollBound = true;
+        listEl.addEventListener("scroll", () => {
+          if (isRightMenuTvModeClient()) return;
+          const allItems = Array.isArray(window._rmLastFilteredItems) ? window._rmLastFilteredItems : [];
+          const rendered = Number(window._rmLastRenderedCount) || 0;
+          if (rendered >= allItems.length) return;
+          if ((listEl.scrollTop + listEl.clientHeight) >= (listEl.scrollHeight - 180)) {
+            loadMoreRightMenuEntriesClient(false);
+          }
+        }, { passive: true });
       }
 
       function renderRightMenuSubPanelEntriesOnlyClient() {
         const tabMode = state.rightMenuTab || "wishlist";
+        state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw } = getRightMenuFilteredAndSortedItemsClient(tabMode);
         const listEl = document.getElementById("rmEntriesScrollMount");
         const countEl = document.getElementById("rmHeaderCountBadge");
         if (listEl) {
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
+          listEl.scrollTop = 0;
+          bindRightMenuEntriesScrollAutoLoadClient();
         }
         if (countEl) {
           countEl.textContent = items.length + " / " + totalRaw;
@@ -3523,58 +3875,76 @@
         if (!subPanel) return;
         const tabMode = state.rightMenuTab || "wishlist";
         const isWishlist = tabMode === "wishlist";
+        const isTvMode = isRightMenuTvModeClient();
+        state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw, rawList } = getRightMenuFilteredAndSortedItemsClient(tabMode);
 
         const rawYears = rawList.map(it => extractRightMenuItemYearClient(it)).filter(y => y > 0);
-        const availableYears = Array.from(new Set(rawYears)).sort((a, b) => b - a);
+        const availableYears = isTvMode ? [] : Array.from(new Set(rawYears)).sort((a, b) => b - a);
         const eraCatalog = getRightMenuEraCatalogClient().slice().reverse();
-        const eraIcons = {
-          "2020_plus": "🚀",
-          "2010_2019": "✨",
-          "2000_2009": "📀",
-          "1990_1999": "📼",
-          "pre_1990": "🎞️"
-        };
         const hasManualYear = Boolean(state.rmYear && String(state.rmYear).trim().length > 0);
         const hasActiveEra = Boolean(state.rmEra && !hasManualYear);
         const hasActiveFilter = hasActiveRightMenuFiltersClient();
 
         const azLetters = ["ALL", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""), "#"];
         const curLetter = String(state.rmLetter || "ALL").toUpperCase();
+        const showAzStrip = !isTvMode || Boolean(state.rmAzExpanded) || curLetter !== "ALL";
+        const azSectionHtml = isTvMode
+          ? (
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" id="rmAzToggleBtn" class="btn rm-az-toggle-btn" style="padding:3px 8px;font-size:10.5px" onclick="toggleRightMenuAzStripClient()">' +
+                  'A–Z' + (curLetter !== "ALL" ? (' (' + esc(curLetter) + ')') : '') + (showAzStrip ? ' ▴' : ' ▾') +
+                '</button>' +
+              '</div>' +
+              (showAzStrip
+                ? '<div class="rm-az-strip">' +
+                    azLetters.map(ltr =>
+                      '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                    ).join("") +
+                  '</div>'
+                : '')
+            )
+          : (
+              '<div class="rm-az-strip">' +
+                azLetters.map(ltr =>
+                  '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                ).join("") +
+              '</div>'
+            );
 
         subPanel.innerHTML =
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.22);flex-shrink:0">' +
             '<div style="display:flex;align-items:center;gap:7px">' +
-              '<span style="font-size:14px;font-weight:900;color:#f8fafc">' + (isWishlist ? '💾 Merkliste' : '🕒 Zuletzt gesehen') + '</span>' +
+              '<span class="ui-inline" style="font-size:14px;font-weight:900;color:#f8fafc">' + uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
               '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">' +
               (isWishlist
-                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">📂 Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">🗑️ Leeren</button>' : '')) +
-              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:11px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">↺ Reset</button>' +
+                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:11px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
               '<button type="button" class="btn close-slate" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht →</button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
             '<div class="rm-filter-row">' +
               '<select class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
-                '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>🕒 Hinzugefügt: Neueste zuerst</option>' +
-                '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>🕰️ Hinzugefügt: Älteste zuerst</option>' +
-                '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>⭐ TMDb-Bewertung (Höchste)</option>' +
-                '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>⭐ TMDb-Bewertung (Niedrigste)</option>' +
-                '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>📅 Erscheinungsjahr (Neueste)</option>' +
-                '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>📅 Erscheinungsjahr (Älteste)</option>' +
-                '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>🔤 Alphabetisch (A–Z)</option>' +
-                '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>🔤 Alphabetisch (Z–A)</option>' +
+                '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste zuerst</option>' +
+                '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste zuerst</option>' +
+                '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>TMDb-Bewertung (Höchste)</option>' +
+                '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>TMDb-Bewertung (Niedrigste)</option>' +
+                '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>Erscheinungsjahr (Neueste)</option>' +
+                '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>Erscheinungsjahr (Älteste)</option>' +
+                '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Alphabetisch (A–Z)</option>' +
+                '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Alphabetisch (Z–A)</option>' +
               '</select>' +
               '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
-                '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>🎞️ Alle Typen</option>' +
-                '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>🎬 Filme</option>' +
-                '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>📺 Serien</option>' +
+                '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>Alle Typen</option>' +
+                '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>Filme</option>' +
+                '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>Serien</option>' +
               '</select>' +
               '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
-                '<option value="ALL"' + (state.rmFsk === "ALL" ? " selected" : "") + '>🔞 Alle FSK</option>' +
+                '<option value="ALL"' + (state.rmFsk === "ALL" ? " selected" : "") + '>Alle FSK</option>' +
                 '<option value="0"' + (state.rmFsk === "0" ? " selected" : "") + '>FSK 0</option>' +
                 '<option value="6"' + (state.rmFsk === "6" ? " selected" : "") + '>FSK 6</option>' +
                 '<option value="12"' + (state.rmFsk === "12" ? " selected" : "") + '>FSK 12</option>' +
@@ -3585,21 +3955,18 @@
             '<div class="rm-filter-row">' +
               '<div class="rm-time-filter-group">' +
                 '<select id="rmEraSelect" class="rm-ctrl-select ' + (hasActiveEra ? 'rm-ctrl-active' : (hasManualYear ? 'rm-ctrl-superseded' : '')) + '" onchange="setRightMenuFilterFieldClient(\\'rmEra\\',this.value)" title="' + (hasManualYear ? 'Epoche automatisch deaktiviert (manuelles Jahr aktiv) – Epoche wählen zum Umschalten' : 'Epoche / Jahrzehnt auswählen (deaktiviert manuelles Jahr automatisch)') + '">' +
-                  '<option value=""' + (!hasActiveEra ? " selected" : "") + '>📅 Epoche (Alle)</option>' +
+                  '<option value=""' + (!hasActiveEra ? " selected" : "") + '>Epoche (Alle)</option>' +
                   eraCatalog.map(er => {
                     const cnt = rawYears.filter(y => y >= er.min && y <= er.max).length;
-                    const ico = eraIcons[er.id] || "📅";
                     const suffix = cnt > 0 ? (" (" + cnt + ")") : "";
-                    return '<option value="' + esc(er.id) + '"' + (hasActiveEra && state.rmEra === er.id ? ' selected' : '') + '>' + ico + ' ' + esc(er.label) + suffix + '</option>';
+                    return '<option value="' + esc(er.id) + '"' + (hasActiveEra && state.rmEra === er.id ? ' selected' : '') + '>' + esc(er.label) + suffix + '</option>';
                   }).join("") +
                 '</select>' +
                 '<div class="rm-year-input-wrap">' +
-                  '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4" list="rmAvailableYearsList" class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
+                  '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
                   '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen">✕</button>' +
                 '</div>' +
-                '<datalist id="rmAvailableYearsList">' +
-                  availableYears.map(y => '<option value="' + y + '"></option>').join("") +
-                '</datalist>' +
+                (isTvMode ? '' : ('<datalist id="rmAvailableYearsList">' + availableYears.map(y => '<option value="' + y + '"></option>').join("") + '</datalist>')) +
               '</div>' +
               '<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(8,13,26,0.55);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
                 '<span style="font-size:10.5px;color:#fbbf24;font-weight:800">★</span>' +
@@ -3607,17 +3974,15 @@
                 '<span style="font-size:10px;color:#64748b">–</span>' +
                 '<input type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
               '</div>' +
-              '<input type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="🔍 Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
+              '<input type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
             '</div>' +
-            '<div class="rm-az-strip">' +
-              azLetters.map(ltr =>
-                '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
-              ).join("") +
-            '</div>' +
+            azSectionHtml +
           '</div>' +
           '<div id="rmEntriesScrollMount" class="rm-entries-scroll">' +
             buildRightMenuEntriesHtmlClient(items, tabMode) +
           '</div>';
+
+        bindRightMenuEntriesScrollAutoLoadClient();
 
         if (jumpToFirstEntry && typeof setSpatialFocus === "function") {
           const firstTarget = subPanel.querySelector(".rm-entry-card, .rm-ctrl-select, .rm-az-chip");
@@ -3749,7 +4114,9 @@
         const heroWlBtn = document.getElementById("heroBtnWishlist");
         if (heroWlBtn && heroWlBtn.getAttribute("data-hero-wl-key") === key) {
           heroWlBtn.classList.toggle("saved", Boolean(isSaved));
-          heroWlBtn.innerHTML = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+          heroWlBtn.innerHTML = isSaved
+            ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
+            : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
           heroWlBtn.setAttribute("title", isSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
         }
         // Detail-Modal Buttons mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
@@ -3758,12 +4125,16 @@
           const modalBtn = document.getElementById("modalWishlistBtn");
           if (modalBtn) {
             modalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
-            modalBtn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+            modalBtn.innerHTML = isSaved
+              ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
+              : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
           }
           const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyModalBtn) {
             stickyModalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
-            stickyModalBtn.textContent = isSaved ? "✓ Gespeichert" : "＋ Speichern";
+            stickyModalBtn.innerHTML = isSaved
+              ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
+              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
           }
         }
         for (const [cKey, cVal] of clientDetailsCache.entries()) {
@@ -4950,30 +5321,30 @@
         if (nextSig !== lastPageIndicatorDomSig || (topPill && !topPill._sigSynced)) {
           lastPageIndicatorDomSig = nextSig;
           if (topPill) {
-            topPill.innerHTML = "📄 Seite " + visPage + " / " + totPages + " ▾";
+            topPill.innerHTML = uiIcoClient("file", "ui-ico-xs") + "Seite " + visPage + " / " + totPages + " ▾";
             topPill._sigSynced = true;
           }
 
           const sentinelInfo = document.getElementById("infiniteScrollStatusLabel");
           if (sentinelInfo) {
             if (state.hasMorePages && curLoadedMaxPage < totPages) {
-              sentinelInfo.innerHTML = "📄 Seiten " + startP + (curLoadedMaxPage > startP ? ("–" + curLoadedMaxPage) : "") + " von " + totPages + " geladen";
+              sentinelInfo.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seiten ' + startP + (curLoadedMaxPage > startP ? ("–" + curLoadedMaxPage) : "") + ' von ' + totPages + ' geladen</span>';
             } else if (totPages > 1) {
-              sentinelInfo.innerHTML = "✅ Alle " + totPages + " Seiten geladen";
+              sentinelInfo.innerHTML = '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-xs") + 'Alle ' + totPages + ' Seiten geladen</span>';
             }
           }
           const manualMoreBtn = document.getElementById("manualLoadMoreBtn");
           if (manualMoreBtn) {
             if (state.hasMorePages && curLoadedMaxPage < totPages) {
               manualMoreBtn.style.display = "inline-flex";
-              manualMoreBtn.innerHTML = "➕ Seite " + (curLoadedMaxPage + 1) + " laden";
+              manualMoreBtn.innerHTML = uiIcoClient("plus", "ui-ico-xs") + "Seite " + (curLoadedMaxPage + 1) + " laden";
             } else {
               manualMoreBtn.style.display = "none";
             }
           }
           const bottomPill = document.getElementById("bottomPageCounterPill");
           if (bottomPill) {
-            bottomPill.innerHTML = "🎯 Seite wählen (" + visPage + " / " + totPages + ") ▾";
+            bottomPill.innerHTML = uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + visPage + " / " + totPages + ") ▾";
           }
 
           if (floatBtn) {
@@ -4981,7 +5352,7 @@
               floatBtn.style.display = "none";
             } else {
               floatBtn.style.display = "inline-flex";
-              floatBtn.innerHTML = '<span>📄 Seite ' + visPage + ' / ' + totPages + '</span><span style="font-size:10px;opacity:0.8">▾</span>';
+              floatBtn.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + visPage + ' / ' + totPages + '</span><span style="font-size:10px;opacity:0.8">▾</span>';
             }
           }
         }
@@ -5323,8 +5694,8 @@
               : "Kino-Spotlight sanft nach oben einklappen"
           );
           hideBtn.innerHTML = showCompactSpotlightHint
-            ? '<span class="top-btn-icon">▾</span><span class="top-btn-label"> Spotlight</span>'
-            : '<span class="top-btn-icon">▴</span><span class="top-btn-label"> Einklappen</span>';
+            ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Spotlight</span>'
+            : '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></span><span class="top-btn-label">Einklappen</span>';
         }
         const inp = document.getElementById("searchInput");
         if (!inp) return;
@@ -5924,6 +6295,7 @@
           }
         };
         if (!stageWrap || !isHeroStageAvailableForCurrentViewClient()) {
+          document.body.classList.remove("hero-slider-expanded");
           document.body.classList.toggle("page-scrolled", y > 10);
           if (stageWrap) {
             setStageVarIfChanged(stageWrap, "--hero-scroll-fade", "0");

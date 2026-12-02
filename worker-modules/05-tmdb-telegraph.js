@@ -3365,13 +3365,21 @@
       (Array.isArray(userSettings.excludedPlatforms) && userSettings.excludedPlatforms.length > 0)
     );
 
-    const includedGenreIds = hasIncGenreFilters
-      ? resolveGenreIdsFromNames(userSettings.includedGenres, "both")
+    const incMovieGenreIds = hasIncGenreFilters
+      ? resolveGenreIdsFromNames(userSettings.includedGenres, "m", false)
+      : new Set();
+    const incSeriesGenreIds = hasIncGenreFilters
+      ? resolveGenreIdsFromNames(userSettings.includedGenres, "s", false)
       : new Set();
 
-    const excludedGenreIds = hasGenreFilters
-      ? resolveGenreIdsFromNames(userSettings.excludedGenres, "both")
+    const excMovieGenreIds = hasGenreFilters
+      ? resolveGenreIdsFromNames(userSettings.excludedGenres, "m", true)
       : new Set();
+    const excSeriesGenreIds = hasGenreFilters
+      ? resolveGenreIdsFromNames(userSettings.excludedGenres, "s", true)
+      : new Set();
+    for (const id of incMovieGenreIds) excMovieGenreIds.delete(id);
+    for (const id of incSeriesGenreIds) excSeriesGenreIds.delete(id);
 
     // 1. Schnelle Vorfilterung nach Unreleased-Status, Genre-IDs, Erwachsenen-Flag und Erscheinungsjahr/Epoche
     let candidates = items.filter(item => {
@@ -3379,11 +3387,14 @@
       if (!showUnreleased && !isItemReleased(item)) return false;
       if (!isFilterOn) return true;
       if (hasFsk18Filter && item.adult) return false;
-      if (includedGenreIds.size > 0 && Array.isArray(item.genre_ids) && item.genre_ids.length > 0) {
-        if (!item.genre_ids.some(gid => includedGenreIds.has(gid))) return false;
+      const isItemTv = item.media_type === "tv" || (!item.title && Boolean(item.name));
+      const itemIncGenres = isItemTv ? incSeriesGenreIds : incMovieGenreIds;
+      const itemExcGenres = isItemTv ? excSeriesGenreIds : excMovieGenreIds;
+      if (itemIncGenres.size > 0 && Array.isArray(item.genre_ids) && item.genre_ids.length > 0) {
+        if (!item.genre_ids.some(gid => itemIncGenres.has(Number(gid)))) return false;
       }
-      if (excludedGenreIds.size > 0 && Array.isArray(item.genre_ids) && item.genre_ids.length > 0) {
-        if (item.genre_ids.some(gid => excludedGenreIds.has(gid))) return false;
+      if (itemExcGenres.size > 0 && Array.isArray(item.genre_ids) && item.genre_ids.length > 0) {
+        if (item.genre_ids.some(gid => itemExcGenres.has(Number(gid)))) return false;
       }
       if (hasIncEraFilters || hasEraFilters) {
         const rawDate = item.release_date || item.first_air_date || "";
@@ -3915,17 +3926,28 @@
         };
       });
 
-      const cleanExplicitGenre = (genreId && genreId !== "all" && genreId !== "random_all") ? Number(genreId) : 0;
-      const genreFiltered = cleanExplicitGenre
-        ? candidates.filter(it => Array.isArray(it.genre_ids) && it.genre_ids.includes(cleanExplicitGenre))
+      const mappedExplicitGenres = mapExplicitGenreIdForMedia(genreId, isMovie);
+      const genreFiltered = mappedExplicitGenres.length > 0
+        ? candidates.filter(it => Array.isArray(it.genre_ids) && it.genre_ids.some(gid => mappedExplicitGenres.includes(Number(gid))))
         : candidates;
 
+      // Explizites Header-Genre darf nicht von einem alten Ausschluss-Filter geblockt werden
+      let effectiveVipSettings = userSettings;
+      if (mappedExplicitGenres.length > 0 && userSettings && Array.isArray(userSettings.excludedGenres) && userSettings.excludedGenres.length > 0) {
+        const filteredExc = userSettings.excludedGenres.filter(gName => {
+          const ids = resolveGenreIdsFromNames([gName], isMovie ? "m" : "s", true);
+          return !mappedExplicitGenres.some(mid => ids.has(mid));
+        });
+        if (filteredExc.length !== userSettings.excludedGenres.length) {
+          effectiveVipSettings = { ...userSettings, excludedGenres: filteredExc };
+        }
+      }
+
+      // Bei „Nur VIP-Streams“ immer einheitliche Standard-Sortierung (Zuletzt hinzugefügt ▼) – keine konkurrierende Modus-Doppelsortierung!
       const effectiveD1Sort = (!sortBy || sortBy === "default")
-        ? ((mode === "top" || mode === "gems") ? "rating_desc" : mode === "pop" ? "pop_desc" : "added_desc")
-        : (sortBy === "dir_asc"
-          ? ((mode === "top" || mode === "gems") ? "rating_asc" : mode === "pop" ? "pop_asc" : "added_asc")
-          : sortBy);
-      const filterOut = await filterAndSortMediaList(env, genreFiltered, userSettings, effectiveD1Sort, true);
+        ? "added_desc"
+        : (sortBy === "dir_asc" ? "added_asc" : sortBy);
+      const filterOut = await filterAndSortMediaList(env, genreFiltered, effectiveVipSettings, effectiveD1Sort, true);
       let visible = filterOut.visibleItems || [];
 
       const perPage = Math.max(18, Number(targetPerPage) || 20);
@@ -4425,21 +4447,33 @@
       }
 
       if (hasIncGenres) {
-        const includedGenreIds = resolveGenreIdsFromNames(userSettings.includedGenres, "both");
-        if (includedGenreIds.size > 0) {
+        const incMovieIds = resolveGenreIdsFromNames(userSettings.includedGenres, "m", false);
+        const incSeriesIds = resolveGenreIdsFromNames(userSettings.includedGenres, "s", false);
+        if (incMovieIds.size > 0 || incSeriesIds.size > 0) {
           list = list.filter(item => {
+            const isItemTv = item.media_type === "tv" || (!item.title && Boolean(item.name));
+            const targetSet = isItemTv ? incSeriesIds : incMovieIds;
+            if (targetSet.size === 0) return false;
             const gIds = item.genre_ids || [];
-            return gIds.some(id => includedGenreIds.has(id));
+            return gIds.some(id => targetSet.has(Number(id)));
           });
         }
       }
 
       if (hasExcGenres) {
-        const excludedGenreIds = resolveGenreIdsFromNames(userSettings.excludedGenres, "both");
-        if (excludedGenreIds.size > 0) {
+        const incMovieIds = hasIncGenres ? resolveGenreIdsFromNames(userSettings.includedGenres, "m", false) : new Set();
+        const incSeriesIds = hasIncGenres ? resolveGenreIdsFromNames(userSettings.includedGenres, "s", false) : new Set();
+        const excMovieIds = resolveGenreIdsFromNames(userSettings.excludedGenres, "m", true);
+        const excSeriesIds = resolveGenreIdsFromNames(userSettings.excludedGenres, "s", true);
+        for (const id of incMovieIds) excMovieIds.delete(id);
+        for (const id of incSeriesIds) excSeriesIds.delete(id);
+        if (excMovieIds.size > 0 || excSeriesIds.size > 0) {
           list = list.filter(item => {
+            const isItemTv = item.media_type === "tv" || (!item.title && Boolean(item.name));
+            const targetSet = isItemTv ? excSeriesIds : excMovieIds;
+            if (targetSet.size === 0) return true;
             const gIds = item.genre_ids || [];
-            return !gIds.some(id => excludedGenreIds.has(id));
+            return !gIds.some(id => targetSet.has(Number(id)));
           });
         }
       }

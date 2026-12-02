@@ -3732,14 +3732,15 @@
       const userSettings = await getUserSettings(env, chatId);
       const isFilterOn = userSettings.filtersActive !== false;
 
-      const excludedGenreIds = (isFilterOn && Array.isArray(userSettings.excludedGenres))
-        ? resolveGenreIdsFromNames(userSettings.excludedGenres, isMovie ? "m" : "s")
-        : new Set();
-      // TMDb v3: Pipe (|) = OR-Ausschluss und nur gültige Genre-IDs für das gewählte Medium!
-      const withoutGenresParam = excludedGenreIds.size > 0
-        ? `&without_genres=${Array.from(excludedGenreIds).join("|")}`
-        : "";
       const mappedExplicitIds = genreId === "random_all" ? [] : mapExplicitGenreIdForMedia(genreId, isMovie);
+      const excludedGenreIds = (isFilterOn && Array.isArray(userSettings.excludedGenres))
+        ? resolveGenreIdsFromNames(userSettings.excludedGenres, isMovie ? "m" : "s", true)
+        : new Set();
+      for (const incId of mappedExplicitIds) excludedGenreIds.delete(incId);
+      // TMDb v3: Komma (,) bei without_genres schließt jedes gelistete Genre einzeln aus
+      const withoutGenresParam = excludedGenreIds.size > 0
+        ? `&without_genres=${Array.from(excludedGenreIds).join(",")}`
+        : "";
       const withGenresParam = mappedExplicitIds.length > 0 ? `with_genres=${mappedExplicitIds.join("|")}&` : "";
 
       let validItem = null;

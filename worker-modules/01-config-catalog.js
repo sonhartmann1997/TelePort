@@ -433,7 +433,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
     "Western": 37,
   };
 
-  const ALL_GENRE_ID_TO_NAME = {};
+  const ALL_GENRE_ID_TO_NAME = { 10770: "TV-Film" };
   for (const [n, id] of Object.entries(MOVIE_GENRES)) ALL_GENRE_ID_TO_NAME[id] = n;
   for (const [n, id] of Object.entries(SERIES_GENRES)) ALL_GENRE_ID_TO_NAME[id] = n;
 
@@ -698,14 +698,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
     return rawDate <= todayStr;
   }
 
-  function resolveGenreIdsFromNames(genreNames, targetMedia = "both") {
+  function resolveGenreIdsFromNames(genreNames, targetMedia = "both", strictForExclusion = false) {
     const ids = new Set();
     if (!Array.isArray(genreNames)) return ids;
+    // Verlustbehaftete TV-Fallback-Genres (z.B. Liebesfilm/Historie -> Drama, Horror/Thriller -> Mystery, Musik -> Talk)
+    // dürfen NIEMALS bei Ausschlüssen (without_genres) oder im Film-Kontext greifen, sonst werden alle Dramen/Mystery-Titel geblockt!
+    const LOSSY_TV_FALLBACK_CANONICALS = new Set(["Drama", "Mystery", "Talk"]);
     for (const rawName of genreNames) {
       const name = String(rawName || "").trim();
       if (!name) continue;
-      if (targetMedia !== "s" && MOVIE_GENRES[name]) ids.add(MOVIE_GENRES[name]);
-      if (targetMedia !== "m" && SERIES_GENRES[name]) ids.add(SERIES_GENRES[name]);
+      const directMovieId = MOVIE_GENRES[name] || 0;
+      const directSeriesId = SERIES_GENRES[name] || 0;
+      if (targetMedia !== "s" && directMovieId) ids.add(directMovieId);
+      if (targetMedia !== "m" && directSeriesId) ids.add(directSeriesId);
 
       const norm = normalizeToken(name);
       const syn = GENRE_SYNONYM_MAP[norm] || GENRE_SYNONYM_MAP[name.toLowerCase()];
@@ -714,14 +719,26 @@ import { AsyncLocalStorage } from "node:async_hooks";
           ids.add(MOVIE_GENRES[syn.canonicalMovie]);
         }
         if (targetMedia !== "m" && syn.canonicalSeries && SERIES_GENRES[syn.canonicalSeries]) {
-          ids.add(SERIES_GENRES[syn.canonicalSeries]);
+          const isLossyTvFallback =
+            !directSeriesId &&
+            LOSSY_TV_FALLBACK_CANONICALS.has(syn.canonicalSeries) &&
+            syn.canonicalMovie !== syn.canonicalSeries;
+          if (!isLossyTvFallback || (!strictForExclusion && targetMedia === "s")) {
+            ids.add(SERIES_GENRES[syn.canonicalSeries]);
+          }
         }
       }
       if (name === "Action & Adventure") {
         if (targetMedia !== "s") { ids.add(28); ids.add(12); }
         if (targetMedia !== "m") ids.add(10759);
-      } else if (name === "Sci-Fi & Fantasy" || name === "Science Fiction" || name === "Sci-Fi") {
+      } else if (name === "Sci-Fi & Fantasy") {
+        if (targetMedia !== "s") { ids.add(878); ids.add(14); }
+        if (targetMedia !== "m") ids.add(10765);
+      } else if (name === "Science Fiction" || name === "Sci-Fi") {
         if (targetMedia !== "s") ids.add(878);
+        if (targetMedia !== "m") ids.add(10765);
+      } else if (name === "Fantasy") {
+        if (targetMedia !== "s") ids.add(14);
         if (targetMedia !== "m") ids.add(10765);
       } else if (name === "War & Politics" || name === "Kriegsfilm") {
         if (targetMedia !== "s") ids.add(10752);
@@ -747,7 +764,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
     return PLATFORM_ID_ALIASES[clean] || clean;
   }
 
-  const VALID_MOVIE_GENRE_IDS = new Set(Object.values(MOVIE_GENRES).map(Number));
+  const VALID_MOVIE_GENRE_IDS = new Set([...Object.values(MOVIE_GENRES).map(Number), 10770]);
   const VALID_SERIES_GENRE_IDS = new Set(Object.values(SERIES_GENRES).map(Number));
 
   // Verhindert ungültige TMDb /discover-Abfragen (z.B. Film-Genre-ID 28 an /discover/tv -> immer 0 Treffer!)
@@ -804,15 +821,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
     const excFsk = Array.isArray(userSettings.excludedFsk) ? userSettings.excludedFsk : [];
 
     const targetMedia = isMovie ? "m" : "s";
-    const resolvedIncGenreIds = resolveGenreIdsFromNames(incGenres, targetMedia);
+    const resolvedIncGenreIds = resolveGenreIdsFromNames(incGenres, targetMedia, false);
     for (const mgid of mappedExplicitGenreIds) resolvedIncGenreIds.add(mgid);
     if (resolvedIncGenreIds.size > 0) {
+      // TMDb v3: Pipe (|) bei with_genres = OR (mindestens eines der gewählten Genres)
       params += `&with_genres=${Array.from(resolvedIncGenreIds).join("|")}`;
     }
-    const resolvedExcGenreIds = resolveGenreIdsFromNames(excGenres, targetMedia);
+    const resolvedExcGenreIds = resolveGenreIdsFromNames(excGenres, targetMedia, true);
+    // Explizit gewählte Genres (Header/Include) gewinnen immer gegen Hintergrund-Ausschlüsse!
+    for (const incId of resolvedIncGenreIds) resolvedExcGenreIds.delete(incId);
     if (resolvedExcGenreIds.size > 0) {
-      // TMDb v3: Pipe (|) = OR (jedes einzelne ausgeschlossene Genre blockieren; Komma wäre AND!)
-      params += `&without_genres=${Array.from(resolvedExcGenreIds).join("|")}`;
+      // TMDb v3: Komma (,) bei without_genres = schließt jedes genannte Genre einzeln aus
+      params += `&without_genres=${Array.from(resolvedExcGenreIds).join(",")}`;
     }
     if (incStudios.length > 0 || explicitCompanyId) {
       const ids = STUDIO_OPTIONS.filter(s => incStudios.includes(s.id)).flatMap(s => s.companyIds);

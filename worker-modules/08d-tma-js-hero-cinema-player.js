@@ -397,7 +397,7 @@
           return {
             label: "CC DE",
             active: true,
-            toast: "💬 Untertitel: Deutsch",
+            toast: "Untertitel: Deutsch",
             title: "Untertitel: Deutsch aktiv – Klicken für Englisch (Taste C)"
           };
         }
@@ -405,14 +405,14 @@
           return {
             label: "CC EN",
             active: true,
-            toast: "💬 Untertitel: Englisch",
+            toast: "Untertitel: Englisch",
             title: "Untertitel: Englisch aktiv – Klicken zum Ausschalten (Taste C)"
           };
         }
         return {
           label: "CC",
           active: false,
-          toast: "💬 Untertitel: Aus",
+          toast: "Untertitel: Aus",
           title: "Untertitel: Aus – Klicken für Deutsch (Taste C)"
         };
       }
@@ -427,9 +427,9 @@
         const meta = getTrailerCandidateMetaClient(ytKey);
         const langTag = meta.lang === "en" ? "EN" : (meta.lang === "de" ? "DE" : "");
         const subTag = ccMode === "de" ? "UT DE" : (ccMode === "en" ? "UT EN" : "");
-        if (langTag && subTag) return "🎬 Trailer startet (" + langTag + " · " + subTag + ")…";
-        if (langTag) return "🎬 Trailer startet (" + langTag + ")…";
-        return "🎬 Trailer startet…";
+        if (langTag && subTag) return "Trailer startet (" + langTag + " · " + subTag + ")…";
+        if (langTag) return "Trailer startet (" + langTag + ")…";
+        return "Trailer startet…";
       }
 
       function buildTrailerEmbedUrlClient(cleanKey, startSeconds = 0, ccMode = "off", widgetId = 1) {
@@ -1478,11 +1478,11 @@
         btn.setAttribute("data-trailer-status", status);
         if (status === "none") {
           btn.classList.add("is-trailer-unavailable");
-          btn.innerHTML = "🔎 Trailer suchen";
+          btn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen';
           btn.setAttribute("title", "Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen");
         } else {
           btn.classList.remove("is-trailer-unavailable");
-          btn.innerHTML = "▶ Trailer";
+          btn.innerHTML = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer';
           btn.setAttribute("title", count > 1 ? ("Trailer direkt im Hauptslider abspielen (" + count + " Clips verfügbar)") : "Trailer direkt im Hauptslider einblenden");
         }
       }
@@ -3434,16 +3434,16 @@
                         alwaysRenderTranslateBtn: true
                       }) +
                       '<div id="heroActionsBox" class="hero-actions-box ' + (state.heroActionsEngaged ? 'engaged' : '') + '">' +
-                        '<button type="button" id="heroBtnTrailer" class="hero-btn-play hero-action-btn' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? ' is-trailer-unavailable' : '') + '" onclick="enterHeroForegroundTrailerModeClient(event,false)" title="' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? 'Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen' : 'Trailer direkt im Hauptslider einblenden') + '">' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? '🔎 Trailer suchen' : '▶ Trailer') + '</button>' +
-                        '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')">ⓘ Details</button>' +
-                        '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '">' + (isHeroSaved ? '✓ Gespeichert' : '＋ Speichern') + '</button>' +
+                        '<button type="button" id="heroBtnTrailer" class="hero-btn-play hero-action-btn' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? ' is-trailer-unavailable' : '') + '" onclick="enterHeroForegroundTrailerModeClient(event,false)" title="' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? 'Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen' : 'Trailer direkt im Hauptslider einblenden') + '">' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer') + '</button>' +
+                        '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>Details</button>' +
+                        '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '">' + (isHeroSaved ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
                       '</div>' +
                     '</div>' +
                   '</div>' +
                   '<div class="hero-bottom-bar">' +
                     thumbsNavHtml +
                     '<button type="button" id="heroScrollDownHintBtn" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToCatalogBelowHeroClient(event)" title="Nach unten zu allen Treffern & Covern gleiten" aria-label="Nach unten zu allen Treffern & Covern gleiten">' +
-                      '<span id="heroScrollDownHintLabel" class="hero-scroll-down-label">' + (state.isSearchMode ? '🔍 Zu allen Suchergebnissen' : '🍿 Zum Katalog') + '</span>' +
+                      '<span id="heroScrollDownHintLabel" class="hero-scroll-down-label">' + (state.isSearchMode ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Zu allen Suchergebnissen' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Zum Katalog') + '</span>' +
                       '<svg class="hero-scroll-down-chevron" viewBox="0 0 24 13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
                         '<path d="M2.5 2.25L12 10.75L21.5 2.25" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>' +
                       '</svg>' +
@@ -3537,7 +3537,9 @@
             }
             const scrollHintLbl = document.getElementById("heroScrollDownHintLabel");
             if (scrollHintLbl) {
-              scrollHintLbl.textContent = state.isSearchMode ? "🔍 Zu allen Suchergebnissen" : "🍿 Zum Katalog";
+              scrollHintLbl.innerHTML = state.isSearchMode
+                ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Zu allen Suchergebnissen'
+                : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Zum Katalog';
             }
 
             const heroLogoPath = hero.logo_path || clientClearLogoCache.get(heroCardKey) || "";
@@ -3608,7 +3610,9 @@
               wlBtn.setAttribute("onclick", "quickToggleCardWishlist(event,'" + heroType + "'," + hero.id + ")");
               wlBtn.setAttribute("title", isHeroSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
               wlBtn.classList.toggle("saved", Boolean(isHeroSaved));
-              wlBtn.innerHTML = isHeroSaved ? "✓ Gespeichert" : "＋ Speichern";
+              wlBtn.innerHTML = isHeroSaved
+                ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
+                : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
             }
             const prevArr = document.getElementById("heroPrevArrowBtn");
             if (prevArr) prevArr.setAttribute("onclick", "setHeroSlideIndex(" + (state.heroIndex - 1) + ")");
@@ -3694,22 +3698,21 @@
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const curGenreId = String(state.genreId || "all");
         let activeName = "Alle Genres";
-        let activeEmoji = "🎞️";
-        let optsHtml = '<option value="all"' + (curGenreId === "all" ? ' selected' : '') + '>🎞️ Alle Genres</option>';
+        let optsHtml = '<option value="all"' + (curGenreId === "all" ? ' selected' : '') + '>Alle Genres</option>';
         Object.entries(gMap || {}).forEach(([gName, gId]) => {
           const idStr = String(gId);
-          const em = genreEmoji(gName);
           if (curGenreId === idStr) {
             activeName = gName;
-            activeEmoji = em;
           }
-          optsHtml += '<option value="' + esc(idStr) + '"' + (curGenreId === idStr ? ' selected' : '') + '>' + em + ' ' + esc(gName) + '</option>';
+          optsHtml += '<option value="' + esc(idStr) + '"' + (curGenreId === idStr ? ' selected' : '') + '>' + esc(gName) + '</option>';
         });
         if (sel) {
           sel.innerHTML = optsHtml;
           sel.value = curGenreId;
         }
-        if (trigIcon) trigIcon.textContent = activeEmoji;
+        if (trigIcon) {
+          trigIcon.innerHTML = '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>';
+        }
         if (trigLabel) trigLabel.textContent = activeName;
         const quickResetEl = document.getElementById("searchGenreQuickResetBtn");
         if (quickResetEl) {
@@ -3729,14 +3732,25 @@
       function countActiveUserFiltersClient() {
         const s = state.settings || {};
         let count = 0;
-        if (state.genreId && String(state.genreId) !== "all") count += 1;
+        const incGenresArr = Array.isArray(s.includedGenres) ? s.includedGenres : [];
+        if (state.genreId && String(state.genreId) !== "all") {
+          const isMovie = state.type !== "s";
+          const gMap = (state.genres && Object.keys(state.genres).length > 0)
+            ? state.genres
+            : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
+          const matchEntry = Object.entries(gMap || {}).find(([, id]) => String(id) === String(state.genreId));
+          const headerGenreName = matchEntry ? matchEntry[0] : "";
+          if (!headerGenreName || !incGenresArr.includes(headerGenreName)) {
+            count += 1;
+          }
+        }
         if (state.currentCompanyId) count += 1;
         if (s.onlyVipStreams && isCurrentUserVip()) count += 1;
         if (s.showUnreleased) count += 1;
         const addArr = (arr) => {
           if (Array.isArray(arr) && arr.length > 0) count += arr.length;
         };
-        addArr(s.includedGenres);
+        addArr(incGenresArr);
         addArr(s.excludedGenres);
         addArr(s.includedPlatforms);
         addArr(s.excludedPlatforms);
@@ -3806,22 +3820,21 @@
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const curGenreId = String(state.genreId || "all");
         let chipsHtml = '<button type="button" class="genre-overlay-chip ' + (curGenreId === "all" ? "active" : "") + '" onclick="selectGenreFromSearchOverlay(\\'all\\')">' +
-          '<span>🎞️</span><span>Alle Genres</span>' +
+          '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg><span>Alle Genres</span>' +
         '</button>';
         Object.entries(gMap || {}).forEach(([gName, gId]) => {
           const idStr = String(gId);
-          const em = genreEmoji(gName);
           chipsHtml += '<button type="button" class="genre-overlay-chip ' + (curGenreId === idStr ? "active" : "") + '" onclick="selectGenreFromSearchOverlay(\\'' + escJs(idStr) + '\\')">' +
-            '<span>' + em + '</span><span>' + esc(gName) + '</span>' +
+            getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>' +
           '</button>';
         });
         overlayEl.innerHTML =
           '<div class="genre-overlay-header">' +
             '<div class="genre-overlay-title">' +
-              '<span>🎞️ Genre wählen</span>' +
+              '<span style="display:inline-flex;align-items:center;gap:6px"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genre wählen</span>' +
               '<span class="genre-overlay-type-pills">' +
-                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)">🎬 Filme</button>' +
-                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)">📺 Serien</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
               '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:6px">' +
@@ -3925,21 +3938,35 @@
       async function onSearchGenreSelectChange(genreVal) {
         const val = String(genreVal || "all");
         state.genreId = val;
-        syncSearchGenreSelectDom();
         const isMovie = state.type !== "s";
         const gMap = (state.genres && Object.keys(state.genres).length > 0)
           ? state.genres
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const foundEntry = Object.entries(gMap || {}).find(([, id]) => String(id) === val);
         const gName = foundEntry ? foundEntry[0] : "";
-
-        if (state.isSearchMode && state.searchQuery) {
-          const s = state.settings || (state.settings = {});
-          s.filtersActive = true;
-          s.includedGenres = gName ? [gName] : [];
+        const s = state.settings || (state.settings = {});
+        if (gName && Array.isArray(s.excludedGenres) && s.excludedGenres.includes(gName)) {
+          s.excludedGenres = s.excludedGenres.filter(x => x !== gName);
           try {
             localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
           } catch (e) {}
+        }
+        syncSearchGenreSelectDom();
+
+        if (state.isSearchMode && state.searchQuery) {
+          s.filtersActive = true;
+          if (gName) {
+            if (!Array.isArray(s.includedGenres)) s.includedGenres = [];
+            if (!s.includedGenres.includes(gName)) {
+              s.includedGenres = [gName];
+            }
+          } else {
+            s.includedGenres = [];
+          }
+          try {
+            localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+          } catch (e) {}
+          syncTopBarFilterIndicatorsClient();
           await runSearch(false);
         } else {
           await loadDiscover(state.type || "m", val, state.mode || "trend", state.sort || "default", false, false);
@@ -4344,7 +4371,21 @@
         state.searchMatchedStudios = res.studios || [];
         state.searchEntitiesExpanded = false;
         renderAutocompleteSuggestions(q, res);
-        // Live-Ergebnisse direkt aktualisieren, während man tippt!
+        // Live-Ergebnisse direkt aktualisieren & alte Ansichts-IDs (Collection/Universe/Person/Studio) sauber zurücksetzen!
+        const wasNonDiscoverView = state.currentView !== "discover" || Boolean(state.currentCollectionId || state.currentUniverseId || state.currentPersonId || state.currentCompanyId);
+        state.currentView = "discover";
+        state.currentCollectionId = null;
+        state.currentCollectionName = "";
+        state.currentUniverseId = null;
+        state.currentUniverseName = "";
+        state.currentUniverseIcon = "";
+        state.currentPersonId = null;
+        state.currentPersonName = "";
+        state.currentCompanyId = null;
+        state.currentCompanyName = "";
+        if (wasNonDiscoverView || !state.isSearchMode) {
+          state.sort = "default";
+        }
         state.isSearchMode = true;
         state.searchQuery = q;
         state.startPage = 1;
@@ -4438,66 +4479,66 @@
         }
         activeAutocompleteIndex = -1;
         let html = '<div class="ac-header-row">' +
-          '<span>💡 Direktwahl: Klick / Tipp oder Pfeiltasten ⇅ + Enter</span>' +
-          '<button type="button" class="ac-close-mini-btn" onmousedown="event.preventDefault()" onclick="closeAutocomplete()">✕ Schließen</button>' +
+          '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Direktwahl: Klick / Tipp oder Pfeiltasten ⇅ + Enter</span>' +
+          '<button type="button" class="ac-close-mini-btn ui-inline" onmousedown="event.preventDefault()" onclick="closeAutocomplete()">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
         '</div>';
 
         if (media.length) {
-          html += '<div class="ac-group-title">🎬 Filme & 📺 Serien (Direkt öffnen)</div>';
+          html += '<div class="ac-group-title">' + uiIcoClient("film", "ui-ico-xs") + 'Filme &amp; Serien (Direkt öffnen)</div>';
           media.forEach(m => {
             const tc = m.media_type === "tv" ? "s" : "m";
             const yr = (m.release_date || m.first_air_date || "").slice(0, 4);
             const thumbSrc = m.poster_path ? resolvePosterUrlClient(m.poster_path, "w92", "") : "";
             const thumbHtml = thumbSrc
               ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" alt="" loading="lazy" decoding="async" />'
-              : '<span class="ac-item-icon-box">' + (tc === "s" ? "📺" : "🎬") + '</span>';
+              : '<span class="ac-item-icon-box">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-sm") + '</span>';
             const typeBadge = tc === "s" ? "Serie" : "Film";
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openDetails(\\'' + tc + '\\',' + Number(m.id) + ',false)">' +
               '<div class="ac-item-left">' +
                 thumbHtml +
                 '<div class="ac-item-text">' +
                   '<b>' + esc(m.title || m.name) + '</b>' +
-                  '<div style="font-size:11px;color:#94a3b8;margin-top:1px">' + (tc === "s" ? "📺 " : "🎬 ") + typeBadge + (yr ? " • " + esc(yr) : "") + '</div>' +
+                  '<div class="ui-inline" style="font-size:11px;color:#94a3b8;margin-top:1px">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + typeBadge + (yr ? " • " + esc(yr) : "") + '</div>' +
                 '</div>' +
               '</div>' +
-              '<span class="ac-item-action" style="color:#fbbf24;border-color:rgba(251,191,36,0.35)">⭐ ' + (m.vote_average ? m.vote_average.toFixed(1) : '–') + ' ➔</span>' +
+              '<span class="ac-item-action ui-inline" style="color:#fbbf24;border-color:rgba(251,191,36,0.35)">' + uiIcoClient("star", "ui-ico-xs") + (m.vote_average ? m.vote_average.toFixed(1) : '–') + ' ➔</span>' +
             '</div>';
           });
         }
         if (cols.length || unis.length || studs.length) {
-          html += '<div class="ac-group-title">🍿 Reihen, 🌌 Universen & 🏢 Filmstudios</div>';
+          html += '<div class="ac-group-title">' + uiIcoClient("layers", "ui-ico-xs") + 'Reihen, Universen &amp; Filmstudios</div>';
           unis.forEach(u => {
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + esc(u.icon || '🌌') + '</span><span class="ac-item-text"><b>' + esc(u.name) + '</b></span></div>' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(u.name) + '</b></span></div>' +
               '<span class="ac-item-action" style="color:#34d399;border-color:rgba(52,211,153,0.35)">Universum ➔</span>' +
             '</div>';
           });
           cols.forEach(c => {
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">🍿</span><span class="ac-item-text"><b>' + esc(c.name) + '</b></span></div>' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(c.name) + '</b></span></div>' +
               '<span class="ac-item-action" style="color:#a78bfa;border-color:rgba(167,139,250,0.35)">Filmreihe ➔</span>' +
             '</div>';
           });
           studs.forEach(st => {
             const cid = st.companyIds || st.id;
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" data-cid="' + esc(String(cid)) + '" data-cname="' + esc(st.name) + '" data-cpid="' + esc(st.presetStudioId || '') + '" onclick="closeAutocomplete();openStudioView(this.dataset.cid,this.dataset.cname,this.dataset.cpid)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + esc(st.icon || '🏢') + '</span><span class="ac-item-text"><b>' + esc(st.name) + '</b></span></div>' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(st.name) + '</b></span></div>' +
               '<span class="ac-item-action" style="color:#f59e0b;border-color:rgba(245,158,11,0.35)">Studio ➔</span>' +
             '</div>';
           });
         }
         if (pers.length) {
-          html += '<div class="ac-group-title">🌟 Personen (Schauspieler & Regie)</div>';
+          html += '<div class="ac-group-title">' + uiIcoClient("user", "ui-ico-xs") + 'Personen (Schauspieler &amp; Regie)</div>';
           pers.forEach(p => {
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="closeAutocomplete();openPersonView(Number(this.dataset.pid),this.dataset.pname)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">🌟</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:#94a3b8;font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("user", "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:#94a3b8;font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
               '<span class="ac-item-action" style="color:#38bdf8;border-color:rgba(56,189,248,0.35)">Person ➔</span>' +
             '</div>';
           });
         }
         const totalHitsNum = Math.max(media.length, Number(res.totalResults) || media.length);
         html += '<div class="ac-item" role="option" tabindex="0" style="margin-top:4px;border-top:1px solid rgba(148,163,184,0.16)" onmousedown="event.preventDefault()" onclick="selectFullSearchFromAutocompleteClient()">' +
-          '<div class="ac-item-left"><span class="ac-item-icon-box">🔍</span><span class="ac-item-text">Alle Suchergebnisse für „<b>' + esc(q) + '</b>“ im Katalog anzeigen</span></div>' +
+          '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("search", "ui-ico-sm") + '</span><span class="ac-item-text">Alle Suchergebnisse für „<b>' + esc(q) + '</b>“ im Katalog anzeigen</span></div>' +
           '<span class="ac-item-action" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">' + totalHitsNum + ' Treffer ➔</span>' +
         '</div>';
         box.innerHTML = html;

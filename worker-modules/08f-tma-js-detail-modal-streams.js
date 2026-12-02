@@ -5,6 +5,9 @@
 
         if (document.body) {
           document.body.classList.add("modal-open-pause-hero");
+          if (!isDeltaHydration) {
+            document.body.classList.remove("detail-scrolled");
+          }
         }
         const topSearchInp = document.getElementById("searchInput");
         if (topSearchInp && state.searchQuery && !topSearchInp.value) {
@@ -199,10 +202,13 @@
         const primaryPlayBtnLabel = hasVipStreams
           ? (type === "s"
               ? (savedProg && savedProg.season !== undefined && savedProg.season !== null && savedProg.episode
-                  ? ("▶ Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
-                  : "▶ Abspielen")
-              : "▶ Abspielen")
-          : (hasVerifiedDetailTrailer ? "▶ Trailer" : "🔎 Trailer auf YouTube");
+                  ? ("Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
+                  : "Abspielen")
+              : "Abspielen")
+          : (hasVerifiedDetailTrailer ? "Trailer" : "Trailer auf YouTube");
+        const primaryPlayBtnHtml = (!hasVipStreams && !hasVerifiedDetailTrailer)
+          ? ('<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' + esc(primaryPlayBtnLabel))
+          : ('<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel));
 
         const primaryVersionBadgeText = String(d.primaryVersionLabel || (Array.isArray(d.availableVersions) && d.availableVersions[0]) || "").trim();
         const canReportMedia = Boolean(vipAllowed || state.authUser?.isAdmin);
@@ -254,15 +260,15 @@
         const collectionSectionHtml = (type === "m" && d.collection && d.collection.id) ? (
           '<section id="detailCollectionSectionWrap" class="detail-section-block" style="display:none">' +
             '<div class="detail-section-header">' +
-              '<h3 class="detail-section-heading">🍿 Alle Teile der Filmreihe: ' + esc(d.collection.name || "Filmreihe") + '</h3>' +
+              '<h3 class="detail-section-heading">Alle Teile der Filmreihe: ' + esc(d.collection.name || "Filmreihe") + '</h3>' +
               '<div class="detail-section-header-right">' +
-                '<button type="button" class="btn-tool-quiet" onclick="saveLastClosedDetailItemClient();closeDetailModal();openCollectionView(' + Number(d.collection.id) + ')">Komplette Reihe öffnen ➔</button>' +
+                '<button type="button" class="btn-tool-quiet" onclick="saveLastClosedDetailItemClient();closeDetailModal();openCollectionView(' + Number(d.collection.id) + ')">Komplette Reihe öffnen →</button>' +
               '</div>' +
             '</div>' +
             '<div class="detail-carousel-wrap">' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen">‹</button>' +
               '<div id="detailCollectionTrackEl" class="detail-similar-track">' +
-                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">⏳ Lade alle Teile der Filmreihe...</div>' +
+                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade alle Teile der Filmreihe...</div>' +
               '</div>' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen">›</button>' +
             '</div>' +
@@ -275,23 +281,25 @@
 
         const primaryActionButtonsHtml =
           '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' +
-            esc(primaryPlayBtnLabel) +
+            primaryPlayBtnHtml +
           '</button>' +
           versionSelectHtml +
           (hasVipStreams ? buildModalDeliveryTargetSelectorHtml() : '') +
           (hasVipStreams ? (
-            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '🔎 Trailer suchen' : '🎬 Trailer') + '</button>'
+            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer') + '</button>'
           ) : '') +
           '<button type="button" id="modalWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
-            (d.isSaved ? "✓ Gespeichert" : "＋ Speichern") +
+            (d.isSaved
+              ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
+              : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') +
           '</button>' +
           ((typeof window.canShowCastToTvButtonClient === "function" && window.canShowCastToTvButtonClient()) ? (
-            '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen">📺 Auf TV öffnen</button>'
-          ) : '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" style="display:none" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen">📺 Auf TV öffnen</button>') +
+            '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>Auf TV öffnen</button>'
+          ) : '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" style="display:none" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>Auf TV öffnen</button>') +
           (state.openedFromRandom ? (
-            '<button type="button" id="modalNextRandomBtn" class="detail-btn-glass" style="border-color:rgba(167,139,250,0.55);color:#ede9fe" onclick="triggerRandom()" title="Direkt den nächsten Zufalls-Tipp mit deinen aktiven Filtern ziehen">🎲 Weiterwürfeln</button>'
+            '<button type="button" id="modalNextRandomBtn" class="detail-btn-glass" style="border-color:rgba(167,139,250,0.55);color:#ede9fe" onclick="triggerRandom()" title="Direkt den nächsten Zufalls-Tipp mit deinen aktiven Filtern ziehen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Weiterwürfeln</button>'
           ) : '') +
-          '<button type="button" id="modalMoreActionsBtn" class="detail-btn-glass" onclick="toggleModalMoreActions()" title="Teilen, Melden, Original-Poster, TMDb & weitere Werkzeuge">⋯ Mehr ▾</button>';
+          '<button type="button" id="modalMoreActionsBtn" class="detail-btn-glass" onclick="toggleModalMoreActions()" title="Teilen, Melden, Original-Poster, TMDb & weitere Werkzeuge"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr</button>';
 
         const isInTelegramNow = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
         const canShareToStoryNow = Boolean(
@@ -301,18 +309,18 @@
         );
         const moreActionsInnerHtml =
           (!isTvModeNow ? (
-            '<button class="btn purple" onclick="shareItemFromTma(\\'' + type + '\\',' + Number(d.id) + ')">📤 An Chat teilen</button>' +
-            (canShareToStoryNow ? '<button class="btn" onclick="shareItemToStoryFromTma(\\'' + type + '\\',' + Number(d.id) + ')" title="Filmposter direkt in deine Telegram-Story teilen">✨ In Story teilen</button>' : '') +
-            '<button class="btn" onclick="sendSharePostToBotChat(\\'' + type + '\\',' + Number(d.id) + ')">💬 Teilen-Post im Bot</button>' +
-            '<button class="btn blue" onclick="openInBot(\\'' + type + "_" + Number(d.id) + '\\')">🤖 Im Bot öffnen</button>'
+            '<button class="btn purple" onclick="shareItemFromTma(\\'' + type + '\\',' + Number(d.id) + ')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/></svg>An Chat teilen</button>' +
+            (canShareToStoryNow ? '<button class="btn" onclick="shareItemToStoryFromTma(\\'' + type + '\\',' + Number(d.id) + ')" title="Filmposter direkt in deine Telegram-Story teilen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>In Story teilen</button>' : '') +
+            '<button class="btn" onclick="sendSharePostToBotChat(\\'' + type + '\\',' + Number(d.id) + ')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Teilen-Post im Bot</button>' +
+            '<button class="btn blue" onclick="openInBot(\\'' + type + "_" + Number(d.id) + '\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>Im Bot öffnen</button>'
           ) : '') +
-          (canReportMedia ? '<button class="btn" onclick="openMediaReportModal({typeCode:\\'' + type + '\\',tmdbId:' + Number(d.id) + ',title:\\'' + escJs(d.title) + '\\',versionLabel:\\'' + escJs(primaryVersionBadgeText || "Originalfassung") + '\\'})" title="Defekten Stream oder falsche Zuordnung melden">⚠️ Fehler melden</button>' : '') +
-          (isAdminUser ? '<button class="btn" onclick="toggleModalPosterPicker(\\'' + type + '\\',' + Number(d.id) + ')" title="Cover ändern (Admin)">🖼️ Cover ändern</button>' : '') +
-          (isAdminUser ? '<button class="btn" onclick="toggleModalRemapBox(\\'' + type + '\\',' + Number(d.id) + ')" title="Neu zuordnen (Admin)">🔄 Neu zuordnen</button>' : '') +
-          (d.telegraphUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.telegraphUrl)) + '" target="_blank" rel="noopener noreferrer">📖 Telegraph-Guide</a>' : '') +
-          (posterOrig ? '<button class="btn" onclick="openLightbox(\\'' + escJs(posterOrig) + '\\',\\'' + escJs(d.title) + ' – Original-Poster\\')">🖼️ Original-Poster</button>' : '') +
-          (backdropOrig ? '<button class="btn" onclick="openLightbox(\\'' + escJs(backdropOrig) + '\\',\\'' + escJs(d.title) + ' – Szenenbild\\')">🏞️ Szenenbild</button>' : '') +
-          (d.tmdbDeUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.tmdbDeUrl)) + '" target="_blank" rel="noopener noreferrer">🌐 Auf TMDb ansehen</a>' : '');
+          (canReportMedia ? '<button class="btn" onclick="openMediaReportModal({typeCode:\\'' + type + '\\',tmdbId:' + Number(d.id) + ',title:\\'' + escJs(d.title) + '\\',versionLabel:\\'' + escJs(primaryVersionBadgeText || "Originalfassung") + '\\'})" title="Defekten Stream oder falsche Zuordnung melden"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"/></svg>Fehler melden</button>' : '') +
+          (isAdminUser ? '<button class="btn" onclick="toggleModalPosterPicker(\\'' + type + '\\',' + Number(d.id) + ')" title="Cover ändern (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Cover ändern</button>' : '') +
+          (isAdminUser ? '<button class="btn" onclick="toggleModalRemapBox(\\'' + type + '\\',' + Number(d.id) + ')" title="Neu zuordnen (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu zuordnen</button>' : '') +
+          (d.telegraphUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.telegraphUrl)) + '" target="_blank" rel="noopener noreferrer"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Telegraph-Guide</a>' : '') +
+          (posterOrig ? '<button class="btn" onclick="openLightbox(\\'' + escJs(posterOrig) + '\\',\\'' + escJs(d.title) + ' – Original-Poster\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Original-Poster</button>' : '') +
+          (backdropOrig ? '<button class="btn" onclick="openLightbox(\\'' + escJs(backdropOrig) + '\\',\\'' + escJs(d.title) + ' – Szenenbild\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="10" r="1.5"/><path d="m22 15-5-5L5 19"/></svg>Szenenbild</button>' : '') +
+          (d.tmdbDeUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.tmdbDeUrl)) + '" target="_blank" rel="noopener noreferrer"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Auf TMDb ansehen</a>' : '');
 
         const similarSectionHtml =
           '<section id="detailSimilarSectionWrap" class="detail-section-block" style="display:flex">' +
@@ -322,7 +330,7 @@
             '<div class="detail-carousel-wrap">' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen">‹</button>' +
               '<div id="detailSimilarTrackEl" class="detail-similar-track">' +
-                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">⏳ Lade passende Empfehlungen...</div>' +
+                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade passende Empfehlungen...</div>' +
               '</div>' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen">›</button>' +
             '</div>' +
@@ -331,7 +339,7 @@
         const contentBodyInnerHtml = isSeedOnly
           ? (
               '<div style="padding:18px 4px;font-size:13px;color:#94a3b8;display:flex;align-items:center;gap:8px">' +
-                '<span>⏳ Lade Besetzung, Streams & Empfehlungen...</span>' +
+                '<span>Lade Besetzung, Streams & Empfehlungen...</span>' +
               '</div>' +
               similarSectionHtml
             )
@@ -423,7 +431,7 @@
           }
           const stickyPlayBtn = document.getElementById("detailStickyPrimaryPlayBtn");
           if (stickyPlayBtn) {
-            stickyPlayBtn.textContent = primaryPlayBtnLabel;
+            stickyPlayBtn.innerHTML = primaryPlayBtnHtml;
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
           }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
@@ -488,10 +496,10 @@
                 ((d.vote && d.vote !== "0.0") ? ('<span class="hero-meta-star" style="font-size:13px">★ ' + esc(d.vote) + '</span>') : '') +
               '</div>' +
               '<div class="detail-sticky-mini-actions">' +
-                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white" style="padding:6px 14px;font-size:12.5px" onclick="' + primaryClickJs + '">' + esc(primaryPlayBtnLabel) + '</button>' +
-                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" style="padding:6px 12px;font-size:12px" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen">' + (d.isSaved ? "✓ Gespeichert" : "＋ Speichern") + '</button>' +
-                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Bühne">↑ Oben</button>' +
-                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)">✕</button>' +
+                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white" style="padding:6px 14px;font-size:12.5px" onclick="' + primaryClickJs + '">' + primaryPlayBtnHtml + '</button>' +
+                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" style="padding:6px 12px;font-size:12px" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
+                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Bühne"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Oben</button>' +
+                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
               '</div>' +
             '</div>' +
 
@@ -544,7 +552,7 @@
                 '</div>' +
                 '<div class="hero-bottom-bar">' +
                   '<button type="button" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToDetailBelowFoldClient(event)" title="Nach unten zu Streams, Cast & Empfehlungen scrollen" aria-label="Nach unten zu Streams, Cast & Empfehlungen scrollen">' +
-                    '<span class="hero-scroll-down-label">' + (type === "s" ? "📺 Staffeln, Cast & Infos" : "🎬 Streams, Cast & Infos") + '</span>' +
+                    '<span class="hero-scroll-down-label">' + (type === "s" ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Staffeln, Cast & Infos' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Streams, Cast & Infos') + '</span>' +
                     '<svg class="hero-scroll-down-chevron" viewBox="0 0 24 13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
                       '<path d="M2.5 2.25L12 10.75L21.5 2.25" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
                     '</svg>' +
@@ -874,12 +882,12 @@
           : (Array.isArray(d.files) ? d.files : []);
         if (!vipAllowed && !isAdminUser) {
           return '<div class="panel-box" style="margin:6px 0;text-align:center;color:#94a3b8;font-size:12.5px">' +
-            '🔒 Die detaillierte Versions- & Schnittfassungs-Übersicht ist exklusiv für freigeschaltete <b>VIP-Mitglieder</b> und Administratoren verfügbar.' +
+            '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + 'Die detaillierte Versions- &amp; Schnittfassungs-Übersicht ist exklusiv für freigeschaltete <b>VIP-Mitglieder</b> und Administratoren verfügbar.</span>' +
           '</div>';
         }
         if (allFiles.length === 0) {
           return '<div class="panel-box" style="margin:6px 0;text-align:center;color:#94a3b8;font-size:12.5px">' +
-            'ℹ️ Für diesen Titel sind aktuell noch keine separaten Schnittfassungen oder Stream-Dateien in D1 hinterlegt.' +
+            '<span class="ui-inline">' + uiIcoClient("info", "ui-ico-sm") + 'Für diesen Titel sind aktuell noch keine separaten Schnittfassungen oder Stream-Dateien in D1 hinterlegt.</span>' +
           '</div>';
         }
 
@@ -905,7 +913,7 @@
         for (const f of filteredFiles) {
           if (!f) continue;
           const isRar = String(f.codec || "").toUpperCase() === "RAR" || /^RAR/i.test(String(f.part || "")) || /\\.rar$/i.test(String(f.raw_filename || ""));
-          const baseVer = isRar ? "📦 RAR-Archiv" : (String(f.versionLabel || f.version_label || f.tags || "Originalfassung").trim() || "Originalfassung");
+          const baseVer = isRar ? "RAR-Archiv" : (String(f.versionLabel || f.version_label || f.tags || "Originalfassung").trim() || "Originalfassung");
           const qualClean = String(f.quality || "1080p").trim() || "1080p";
           const groupKey = isRar ? baseVer : (baseVer + " · " + qualClean);
           if (!groupsMap.has(groupKey)) groupsMap.set(groupKey, []);
@@ -918,7 +926,7 @@
         // Staffel-Filterleiste oben im Versionen-Tab
         const seasonFilterBarHtml = (type === "s" && availableSeasons.length > 1) ? (
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-            '<span style="font-size:11.5px;font-weight:800;color:#94a3b8">📺 Staffel-Filter:</span>' +
+            '<span class="ui-inline" style="font-size:11.5px;font-weight:800;color:#94a3b8">' + uiIcoClient("tv", "ui-ico-xs") + 'Staffel-Filter:</span>' +
             '<button type="button" class="season-tab-btn ' + (activeSeasonFilter === -1 ? 'active' : '') + '" style="padding:4px 10px;font-size:11.5px" onclick="setVersionsTabSeasonFilterClient(-1)">Alle Staffeln (' + allFiles.length + ')</button>' +
             availableSeasons.map(sn => {
               const cnt = allFiles.filter(f => f && Number(f.season_number ?? 1) === sn).length;
@@ -995,18 +1003,18 @@
                   '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;flex-shrink:0">' +
                     formatQualityBadgeHtmlClient(chosenQual, chosenFile.codec) +
                     '<span class="stream-meta-pill">' + esc(chosenVerLbl) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + '</span>' +
-                    (isFilledFromOther ? '<span class="ep-autofill-badge" title="Fehlte in ' + esc(dominantProfile) + ' – automatisch aufgefüllt aus ' + esc(chosenVerLbl + ' (' + chosenQual + ')') + '">🔄 Aufgefüllt · ' + esc(chosenQual) + '</span>' : '') +
+                    (isFilledFromOther ? '<span class="ep-autofill-badge" title="Fehlte in ' + esc(dominantProfile) + ' – automatisch aufgefüllt aus ' + esc(chosenVerLbl + ' (' + chosenQual + ')') + '">' + uiIcoClient("sync", "ui-ico-xs") + 'Aufgefüllt · ' + esc(chosenQual) + '</span>' : '') +
                   '</div>' +
                 '</div>' +
                 '<div class="ep-row-bottom">' +
                   '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
                     '<button type="button" class="btn-stream-clean" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode + ' - ' + epTitleStr) + '" data-qual="' + esc(chosenQual) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(chosenSize) + '" data-tags="' + esc(chosenVerLbl) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Stream · ' + esc(chosenQual) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + (chosenSubs.length > 0 ? ' + UT' : '') + '</button>' +
-                    (chosenSubs.length > 0 ? '<button type="button" class="btn-tool-quiet" style="padding:4px 8px;font-size:11px" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)">💬 UT (' + chosenSubs.length + ')</button>' : '') +
-                    (isAdminUser && chosenFile.raw_filename ? '<span style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(chosenFile.raw_filename) + '">📄 ' + esc(chosenFile.raw_filename) + '</span>' : '') +
+                    (chosenSubs.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + chosenSubs.length + ')</button>' : '') +
+                    (isAdminUser && chosenFile.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(chosenFile.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(chosenFile.raw_filename) + '</span>' : '') +
                   '</div>' +
                   '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                    (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="s" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-ver="' + esc(chosenVerLbl) + '" data-qual="' + esc(chosenQual) + '" data-raw="' + esc(chosenFile.raw_filename || '') + '" data-msg="' + esc(chosenFile.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Folge ' + esc(epCode) + ' (' + esc(epTitleStr) + ') neu zuordnen">✏️ ' + esc(epCode) + ' zuordnen</button>' : '') +
-                    (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-ver="' + esc(chosenVerLbl) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + esc(epCode) + ' melden">⚠️</button>' : '') +
+                    (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="s" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-ver="' + esc(chosenVerLbl) + '" data-qual="' + esc(chosenQual) + '" data-raw="' + esc(chosenFile.raw_filename || '') + '" data-msg="' + esc(chosenFile.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Folge ' + esc(epCode) + ' (' + esc(epTitleStr) + ') neu zuordnen">' + uiIcoClient("edit", "ui-ico-xs") + esc(epCode) + ' zuordnen</button>' : '') +
+                    (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-ver="' + esc(chosenVerLbl) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + esc(epCode) + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                   '</div>' +
                 '</div>' +
               '</div>';
@@ -1026,9 +1034,9 @@
               '<div style="margin-bottom:14px;padding:12px;border-radius:12px;background:linear-gradient(135deg,rgba(14,165,233,0.12),rgba(15,23,42,0.85));border:1px solid rgba(56,189,248,0.38)">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                   '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
-                    '<span class="flix-version-badge" style="background:linear-gradient(135deg,#0284c7,#4338ca);border-color:#7dd3fc;color:#fff">✨ Komplette Staffel-Ansicht (Auto-Fill Standard)</span>' +
+                    '<span class="flix-version-badge" style="background:linear-gradient(135deg,#0284c7,#4338ca);border-color:#7dd3fc;color:#fff">' + uiIcoClient("sparkles", "ui-ico-xs") + 'Komplette Staffel-Ansicht (Auto-Fill Standard)</span>' +
                     '<span class="stream-meta-pill size">' + sortedEpKeys.length + ' Folgen lückenlos</span>' +
-                    (autoFilledCount > 0 ? '<span class="ep-autofill-badge">🔄 ' + autoFilledCount + ' Folge' + (autoFilledCount === 1 ? '' : 'n') + ' aus Alternativ-Version ergänzt</span>' : '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.45);color:#6ee7b7">✓ Alle Folgen in ' + esc(dominantProfile) + '</span>') +
+                    (autoFilledCount > 0 ? '<span class="ep-autofill-badge">' + uiIcoClient("sync", "ui-ico-xs") + autoFilledCount + ' Folge' + (autoFilledCount === 1 ? '' : 'n') + ' aus Alternativ-Version ergänzt</span>' : '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.45);color:#6ee7b7">' + uiIcoClient("check", "ui-ico-xs") + 'Alle Folgen in ' + esc(dominantProfile) + '</span>') +
                   '</div>' +
                 '</div>' +
                 '<div style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px">' +
@@ -1044,12 +1052,12 @@
 
         return '<div class="panel-box" style="margin:6px 0">' +
           '<div class="section-title" style="margin-bottom:8px">' +
-            '<span>🎞️ Verfügbare Schnittfassungen & Versionen (' + groupsMap.size + ' Fassung' + (groupsMap.size === 1 ? '' : 'en') + ' • ' + filteredFiles.length + ' Datei' + (filteredFiles.length === 1 ? '' : 'en') + ')</span>' +
+            '<span class="ui-inline">' + uiIcoClient("film", "ui-ico") + 'Verfügbare Schnittfassungen &amp; Versionen (' + groupsMap.size + ' Fassung' + (groupsMap.size === 1 ? '' : 'en') + ' • ' + filteredFiles.length + ' Datei' + (filteredFiles.length === 1 ? '' : 'en') + ')</span>' +
           '</div>' +
           seasonFilterBarHtml +
           completeAutoFillHtml +
-          '<div style="font-size:11.5px;color:#94a3b8;margin-bottom:8px;font-weight:700">' +
-            '📂 Einzelne Schnittfassungen & Qualitäts-Gruppen im Detail:' +
+          '<div class="ui-inline" style="font-size:11.5px;color:#94a3b8;margin-bottom:8px;font-weight:700">' +
+            uiIcoClient("folder", "ui-ico-xs") + 'Einzelne Schnittfassungen &amp; Qualitäts-Gruppen im Detail:' +
           '</div>' +
           Array.from(groupsMap.entries()).map(([vLabel, filesList]) => {
             const sortedGroupFiles = filesList.slice().sort((a, b) => {
@@ -1060,7 +1068,7 @@
             });
             return '<div style="margin-bottom:12px;padding:11px;border-radius:11px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2)">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
-                '<span class="flix-version-badge">🎞️ ' + esc(vLabel) + '</span>' +
+                '<span class="flix-version-badge">' + uiIcoClient(vLabel.includes("RAR") ? "box" : "film", "ui-ico-xs") + esc(vLabel) + '</span>' +
                 '<span class="stream-meta-pill">' + sortedGroupFiles.length + (type === 's' ? (' Folge' + (sortedGroupFiles.length === 1 ? '' : 'n')) : (' Datei' + (sortedGroupFiles.length === 1 ? '' : 'en'))) + '</span>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:5px;max-height:280px;overflow-y:auto;padding-right:2px">' +
@@ -1077,24 +1085,24 @@
                   return '<div class="ep-row" style="margin-bottom:0;padding:8px 10px">' +
                     '<div class="ep-row-top">' +
                       '<div class="ep-title" tabindex="0" ' + (type === 's' ? ('onclick="openEpisodeStory(' + Number(d.id) + ',' + sNum + ',' + eNum + ',\\'' + escJs(epTitleStr) + '\\')"') : '') + '>' +
-                        '<span class="ep-code-badge">' + (epCode ? esc(epCode) : (isRar ? '📦 RAR' : '🎬 Film')) + '</span>' +
+                        '<span class="ep-code-badge ui-inline">' + (epCode ? esc(epCode) : (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR') : (uiIcoClient("film", "ui-ico-xs") + 'Film'))) + '</span>' +
                         '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(type === 's' ? epTitleStr : (partStr || cleanVer || d.title)) + '</span></div>' +
                       '</div>' +
                       '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;flex-shrink:0">' +
                         formatQualityBadgeHtmlClient(f.quality || '1080p', f.codec) +
                         (sizeStr ? '<span class="stream-meta-pill">' + esc(sizeStr) + '</span>' : '') +
-                        (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399">💬 ' + subsList.length + ' UT</span>' : '') +
+                        (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399">' + uiIcoClient("chat", "ui-ico-xs") + subsList.length + ' UT</span>' : '') +
                       '</div>' +
                     '</div>' +
                     '<div class="ep-row-bottom">' +
                       '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? '📦 RAR senden' : ('▶ Stream · ' + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
-                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" data-sid="' + (type === 's' ? Number(d.id) : '') + '" data-sn="' + sNum + '" data-en="' + eNum + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">💬 UT (' + subsList.length + ')</button>' : '') +
-                        (isAdminUser && f.raw_filename ? '<span style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(f.raw_filename) + '">📄 ' + esc(f.raw_filename) + '</span>' : '') +
+                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ('▶ Stream · ' + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
+                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" data-sid="' + (type === 's' ? Number(d.id) : '') + '" data-sn="' + sNum + '" data-en="' + eNum + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
+                        (isAdminUser && f.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(f.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(f.raw_filename) + '</span>' : '') +
                       '</div>' +
                       '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + ' (' + epTitleStr + ') korrigieren / zuordnen') + '">✏️ ' + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
-                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden">⚠️</button>' : '') +
+                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + ' (' + epTitleStr + ') korrigieren / zuordnen') + '">' + uiIcoClient("edit", "ui-ico-xs") + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
+                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                       '</div>' +
                     '</div>' +
                   '</div>';
@@ -1127,7 +1135,7 @@
         if (moreBox) moreBox.style.display = "none";
         box.style.display = "block";
         setTimeout(() => { try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
-        box.innerHTML = '<div style="font-size:12px;color:#cbd5e1">⏳ Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE & OMDb...</div>';
+        box.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#cbd5e1">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE &amp; OMDb...</div>';
         try {
           const title = state.activeDetails?.title || "";
           const year = state.activeDetails?.year || "";
@@ -1137,22 +1145,22 @@
           const liveBox = document.getElementById("modalPosterPickerBox");
           if (!liveBox || liveBox.style.display !== "block") return;
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-            liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">⛔ HTTP ' + Number(r._httpStatus || 403) + ': Keine Admin-Berechtigung oder Sitzung abgelaufen.</div>';
+            liveBox.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#f87171">' + uiIcoClient("lock", "ui-ico-xs") + 'HTTP ' + Number(r._httpStatus || 403) + ': Keine Admin-Berechtigung oder Sitzung abgelaufen.</div>';
             return;
           }
           if (!r || r.ok === false) {
-            liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">⚠️ ' + esc(r?.error || "Cover-Galerie konnte gerade nicht geladen werden.") + '</div>';
+            liveBox.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#f87171">' + uiIcoClient("alert", "ui-ico-xs") + esc(r?.error || "Cover-Galerie konnte gerade nicht geladen werden.") + '</div>';
             return;
           }
           const posters = Array.isArray(r?.posters) ? r.posters : [];
           liveBox.innerHTML =
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
-              '<div style="font-size:13px;font-weight:800;color:#e9d5ff">🖼️ Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
-              '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\'">✖ Schließen</button>' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#e9d5ff">' + uiIcoClient("image", "ui-ico-sm") + 'Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
+              '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\'">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
               '<input id="customPosterUrlInp" class="tma-input" placeholder="Eigene Bild-URL (https://...jpg/png) oder TMDb /path.jpg" style="flex:1;min-width:210px;padding:6px 9px;border-color:rgba(168,85,247,0.4);font-size:12px" />' +
-              '<button type="button" class="btn purple" onclick="applyCustomModalPoster(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">💾 URL als Cover speichern</button>' +
+              '<button type="button" class="btn purple" onclick="applyCustomModalPoster(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("save", "ui-ico-sm") + 'URL als Cover speichern</button>' +
             '</div>' +
             (posters.length > 0 ? (
               '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;max-height:360px;overflow-y:auto;padding:4px">' +
@@ -1270,7 +1278,7 @@
           : (allFiles[0] || {});
         const activeS = Number(activeFile.season_number ?? 1);
         const activeE = Number(activeFile.episode_number ?? 1);
-        const activeEpCode = typeCode === "s" ? ("S" + String(activeS).padStart(2, "0") + "E" + String(activeE).padStart(2, "0")) : "🎬 Film";
+        const activeEpCode = typeCode === "s" ? ("S" + String(activeS).padStart(2, "0") + "E" + String(activeE).padStart(2, "0")) : "Film";
         const activeEpTitle = typeCode === "s" ? resolveClientEpisodeTitle(d.id, activeS, activeE, activeFile) : (d.title || "Spielfilm");
         const origFilename = activeFile.raw_filename || d.rawFilename || d.title || "";
         const origSeedQuery = d.title || (origFilename
@@ -1280,32 +1288,32 @@
         const activeSourceBannerHtml =
           '<div class="ep-remap-compare-grid" style="margin-bottom:10px">' +
             '<div class="ep-remap-card">' +
-              '<div style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">📍 Aktuell ausgewählt (Vorher)</div>' +
+              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell ausgewählt (Vorher)</span></div>' +
               '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                '<span class="ep-code-badge">' + (modalRemapSelectedFileIndex === -1 ? ('📦 Alle ' + allFiles.length + ' Dateien') : esc(activeEpCode)) + '</span>' +
+                '<span class="ep-code-badge ui-inline">' + (modalRemapSelectedFileIndex === -1 ? (uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + allFiles.length + ' Dateien</span>') : (typeCode === "s" ? esc(activeEpCode) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>'))) + '</span>' +
                 '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(modalRemapSelectedFileIndex === -1 ? (d.title + ' (Kompletter Titel)') : activeEpTitle) + '</span></div>' +
                 (activeFile.quality ? formatQualityBadgeHtmlClient(activeFile.quality, activeFile.codec) : '') +
               '</div>' +
-              (origFilename ? '<div style="font-family:monospace;font-size:10.5px;color:#cbd5e1;word-break:break-all">📄 ' + esc(origFilename) + '</div>' : '') +
+              (origFilename ? '<div class="ui-inline" style="font-family:monospace;font-size:10.5px;color:#cbd5e1;word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(origFilename) + '</span></div>' : '') +
             '</div>' +
             '<div class="ep-remap-compare-arrow">➔</div>' +
             '<div class="ep-remap-card target">' +
-              '<div style="font-size:10px;font-weight:800;color:#38bdf8;text-transform:uppercase;letter-spacing:0.4px">🎯 Neues Ziel (Nachher)</div>' +
+              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#38bdf8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("target", "ui-ico-xs") + '<span>Neues Ziel (Nachher)</span></div>' +
               '<div id="modalRemapTargetPreviewText" style="font-size:12px;font-weight:800;color:var(--text)">' +
                 (modalRemapSelectedFileIndex === -1
                   ? 'Kompletten Titel / alle Folgen neu verknüpfen'
                   : ('Nur ' + esc(activeEpCode) + ' (' + esc(activeEpTitle) + ') neu zuordnen')) +
               '</div>' +
-              '<div style="font-size:11px;color:var(--muted)">Wähle unten eine Datei/Folge und klicke beim gewünschten TMDb-Treffer auf <b>✓ Jetzt zuordnen</b>.</div>' +
+              '<div style="font-size:11px;color:var(--muted)">Wähle unten eine Datei/Folge und klicke beim gewünschten TMDb-Treffer auf <b>Jetzt zuordnen</b>.</div>' +
             '</div>' +
           '</div>';
 
         const filesMetaHtml = allFiles.length > 0 ? (
           '<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.22);font-size:11.5px">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<span style="font-weight:800;color:#7dd3fc">📂 1. Welche Folge / Datei soll neu zugeordnet werden? (' + allFiles.length + ' vorhanden)</span>' +
+              '<span class="ui-inline" style="font-weight:800;color:#7dd3fc">' + uiIcoClient("folder", "ui-ico-xs") + '<span>1. Welche Folge / Datei soll neu zugeordnet werden? (' + allFiles.length + ' vorhanden)</span></span>' +
               (allFiles.length > 1 ? (
-                '<button type="button" class="season-tab-btn ' + (modalRemapSelectedFileIndex === -1 ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectModalRemapSourceFileClient(-1,\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">📦 Alle ' + allFiles.length + ' Dateien gemeinsam</button>'
+                '<button type="button" class="season-tab-btn ' + (modalRemapSelectedFileIndex === -1 ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectModalRemapSourceFileClient(-1,\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + allFiles.length + ' Dateien gemeinsam</span></button>'
               ) : '') +
             '</div>' +
             '<div style="display:flex;flex-direction:column;gap:5px;max-height:165px;overflow-y:auto;padding-right:2px">' +
@@ -1315,19 +1323,19 @@
                 const mLink = f.message_link || "";
                 const sNum = Number(f.season_number ?? 1);
                 const eNum = Number(f.episode_number ?? 1);
-                const epCodeStr = typeCode === "s" ? ("S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0")) : "🎬 Film";
+                const epCodeStr = typeCode === "s" ? ("S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0")) : "Film";
                 const epNameStr = typeCode === "s" ? resolveClientEpisodeTitle(d.id, sNum, eNum, f) : (d.title || "Film");
                 return '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:7px;background:' + (isSelected ? 'rgba(14,165,233,0.18)' : 'rgba(2,6,23,0.45)') + ';border:1px solid ' + (isSelected ? 'rgba(56,189,248,0.65)' : 'rgba(148,163,184,0.14)') + ';cursor:pointer" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;min-width:0">' +
-                    '<span class="ep-code-badge">' + esc(epCodeStr) + '</span>' +
+                    '<span class="ep-code-badge ui-inline">' + (typeCode === "s" ? esc(epCodeStr) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>')) + '</span>' +
                     '<b style="color:var(--text);font-size:11.5px">' + esc(epNameStr) + '</b>' +
                     formatQualityBadgeHtmlClient(f.quality || "1080p", f.codec) +
-                    '<code style="font-size:10.5px;color:#94a3b8;word-break:break-all">📄 ' + esc(fn) + '</code>' +
+                    '<code class="ui-inline" style="font-size:10.5px;color:#94a3b8;word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(fn) + '</span></code>' +
                   '</div>' +
                   '<div style="display:flex;gap:5px;align-items:center" onclick="event.stopPropagation()">' +
-                    '<button type="button" class="season-tab-btn ' + (isSelected ? 'active' : '') + '" style="padding:2px 8px;font-size:10.5px" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + (isSelected ? '✓ Ausgewählt' : 'Auswählen') + '</button>' +
-                    '<button type="button" class="btn-tool-quiet" style="padding:2px 7px;font-size:10.5px" onclick="openEpisodeCorrectionModal({typeCode:\\'' + escJs(typeCode) + '\\',tmdbId:' + Number(mediaId) + ',title:\\'' + escJs(d.title || '') + '\\',season:' + sNum + ',episode:' + eNum + ',episodeTitle:\\'' + escJs(epNameStr) + '\\',telegramFileId:\\'' + escJs(f.telegram_file_id || '') + '\\',versionLabel:\\'' + escJs(f.versionLabel || f.version_label || 'Originalfassung') + '\\',quality:\\'' + escJs(f.quality || '1080p') + '\\',rawFilename:\\'' + escJs(fn) + '\\',messageLink:\\'' + escJs(mLink) + '\\'})">✏️ Detail-Korrektur</button>' +
-                    (mLink ? '<a class="btn-tool-quiet" style="padding:2px 7px;font-size:10.5px" href="' + esc(safeHttpUrl(mLink)) + '" target="_blank" rel="noopener noreferrer">🔗 Post</a>' : '') +
+                    '<button type="button" class="season-tab-btn ' + (isSelected ? 'active' : '') + '" style="padding:2px 8px;font-size:10.5px" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + (isSelected ? (uiIcoClient("check", "ui-ico-xs") + '<span>Ausgewählt</span>') : 'Auswählen') + '</button>' +
+                    '<button type="button" class="btn-tool-quiet ui-inline" style="padding:2px 7px;font-size:10.5px" onclick="openEpisodeCorrectionModal({typeCode:\\'' + escJs(typeCode) + '\\',tmdbId:' + Number(mediaId) + ',title:\\'' + escJs(d.title || '') + '\\',season:' + sNum + ',episode:' + eNum + ',episodeTitle:\\'' + escJs(epNameStr) + '\\',telegramFileId:\\'' + escJs(f.telegram_file_id || '') + '\\',versionLabel:\\'' + escJs(f.versionLabel || f.version_label || 'Originalfassung') + '\\',quality:\\'' + escJs(f.quality || '1080p') + '\\',rawFilename:\\'' + escJs(fn) + '\\',messageLink:\\'' + escJs(mLink) + '\\'})">' + uiIcoClient("edit", "ui-ico-xs") + '<span>Detail-Korrektur</span></button>' +
+                    (mLink ? '<a class="btn-tool-quiet ui-inline" style="padding:2px 7px;font-size:10.5px" href="' + esc(safeHttpUrl(mLink)) + '" target="_blank" rel="noopener noreferrer">' + uiIcoClient("link", "ui-ico-xs") + '<span>Post</span></a>' : '') +
                   '</div>' +
                 '</div>';
               }).join("") +
@@ -1337,8 +1345,8 @@
 
         box.innerHTML =
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
-            '<div style="font-size:13px;font-weight:800;color:#38bdf8">🔄 Folge oder Titel neu zuordnen</div>' +
-            '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalRemapMediaBox\\').style.display=\\'none\\'">✖ Schließen</button>' +
+            '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#38bdf8">' + uiIcoClient("sync", "ui-ico-sm") + '<span>Folge oder Titel neu zuordnen</span></div>' +
+            '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalRemapMediaBox\\').style.display=\\'none\\'">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
           '</div>' +
           activeSourceBannerHtml +
           filesMetaHtml +
@@ -1346,13 +1354,13 @@
             '<input id="modalRemapSearchInp" class="tma-input" value="' + esc(origSeedQuery) + '" placeholder="Suchbegriff oder TMDb-ID (z.B. Zur See, Pippi Langstrumpf, tmdb:40964)..." style="flex:1;min-width:190px;padding:6px 9px;font-size:12px" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ');}" />' +
             '<select id="modalRemapTypeSel" class="tma-select" style="padding:6px 8px;font-size:12px">' +
               '<option value="">Alle (Film & Serie)</option>' +
-              '<option value="m">🎬 Nur Filme</option>' +
-              '<option value="s">📺 Nur Serien / Anime</option>' +
+              '<option value="m">Nur Filme</option>' +
+              '<option value="s">Nur Serien / Anime</option>' +
             '</select>' +
             '<span style="font-size:11px;color:var(--muted);font-weight:700">Ziel-Staffel / Folge:</span>' +
             '<input id="modalRemapSeasonInp" class="tma-input" type="number" min="1" max="99" value="' + activeS + '" title="Ziel-Staffel" style="width:52px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
             '<input id="modalRemapEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + activeE + '" title="Ziel-Folge" style="width:58px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
-            '<button type="button" class="btn blue" onclick="searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">🔎 Suchen (8 APIs)</button>' +
+            '<button type="button" class="btn blue ui-inline" onclick="searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("search", "ui-ico-xs") + '<span>Suchen (8 APIs)</span></button>' +
           '</div>' +
           '<div id="modalRemapResultsBox" style="display:flex;flex-direction:column;gap:6px"></div>';
 
@@ -1371,14 +1379,14 @@
         const resBox = document.getElementById("modalRemapResultsBox");
         if (!resBox || !q) return;
         const reqSeq = ++modalRemapSearchReqSeq;
-        resBox.innerHTML = '<div style="font-size:11.5px;color:#94a3b8">⏳ Durchsuche TMDb, Apple iTunes DE, TVMaze, AniList, MyAnimeList, OMDb & Wikidata...</div>';
+        resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#94a3b8">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Durchsuche TMDb, Apple iTunes DE, TVMaze, AniList, MyAnimeList, OMDb & Wikidata...</span></div>';
         try {
           const r = await apiFetchJson(API_BASE + "/admin/tmdb-candidates?q=" + encodeURIComponent(q) + (forceTc ? ("&type=" + encodeURIComponent(forceTc)) : ""));
           if (reqSeq !== modalRemapSearchReqSeq) return;
           const liveResBox = document.getElementById("modalRemapResultsBox");
           if (!liveResBox) return;
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171">⚠️ ' + esc(r?.error || "Kandidaten-Suche fehlgeschlagen (fehlende Berechtigung oder Sitzung abgelaufen).") + '</div>';
+            liveResBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#f87171">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Kandidaten-Suche fehlgeschlagen (fehlende Berechtigung oder Sitzung abgelaufen).") + '</span></div>';
             return;
           }
           const cands = Array.isArray(r?.candidates) ? r.candidates : [];
@@ -1565,12 +1573,12 @@
       function getActiveDeliveryButtonLabelClient() {
         const prefs = getDeliveryPreferencesClient();
         if (prefs.targetMode === "group") {
-          return prefs.targetGroupChatId ? "👥 In Gruppe senden" : "👥 Gruppe wählen & senden";
+          return prefs.targetGroupChatId ? "In Gruppe senden" : "Gruppe wählen & senden";
         }
         if (prefs.targetMode === "custom_bot") {
-          return prefs.customBotUsername ? ("🤖 via @" + prefs.customBotUsername + " senden") : "🤖 Über eigenen Bot senden";
+          return prefs.customBotUsername ? ("via @" + prefs.customBotUsername + " senden") : "Über eigenen Bot senden";
         }
-        return "💬 An Bot-Chat senden";
+        return "An Bot-Chat senden";
       }
 
       function buildModalDeliveryTargetSelectorHtml() {
@@ -1583,56 +1591,56 @@
             ? ("Eigener Bot" + (prefs.customBotUsername ? (" (@" + esc(prefs.customBotUsername) + ")") : ""))
             : "Bot-Privatchat (DM)";
         const topicMode = prefs.topicRoutingMode || "off";
-        const topicBadgeShort = topicMode === "per_series"
-          ? " · 🗂️ Pro Serie"
-          : (topicMode === "by_type" ? " · 🗂️ Filme/Serien" : "");
+        const topicBadgeHtml = topicMode === "per_series"
+          ? ('<span>·</span>' + uiIcoClient("folder", "ui-ico-xs") + '<span>Pro Serie</span>')
+          : (topicMode === "by_type" ? ('<span>·</span>' + uiIcoClient("folder", "ui-ico-xs") + '<span>Filme/Serien</span>') : "");
         return '<div id="modalDeliveryTargetMount" class="delivery-inline-wrap">' +
           '<div class="delivery-inline-pills" title="Aktives Versandziel: ' + activeModeSummary + '">' +
-            '<span class="delivery-inline-label">📤 Senden an:</span>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'dm' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'dm\\')" title="An privaten Bot-Chat senden">💬 Bot-Chat</button>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'group' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'group\\')" title="In eigene Telegram-Gruppe senden">👥 Gruppe</button>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'custom_bot' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'custom_bot\\')" title="Über eigenen Bot senden">🤖 Eigener Bot</button>' +
-            '<button type="button" class="delivery-pill-btn ' + (showConfigInputs ? 'active' : '') + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Themen-Routing, Gruppen-ID & Bot-Token ein-/ausklappen">⚙️' + esc(topicBadgeShort) + (showConfigInputs ? ' ▴' : '') + '</button>' +
+            '<span class="delivery-inline-label ui-inline">' + uiIcoClient("send", "ui-ico-xs") + '<span>Senden an:</span></span>' +
+            '<button type="button" class="delivery-pill-btn ' + (mode === 'dm' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'dm\\')" title="An privaten Bot-Chat senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Chat</span></button>' +
+            '<button type="button" class="delivery-pill-btn ' + (mode === 'group' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'group\\')" title="In eigene Telegram-Gruppe senden">' + uiIcoClient("users", "ui-ico-xs") + '<span>Gruppe</span></button>' +
+            '<button type="button" class="delivery-pill-btn ' + (mode === 'custom_bot' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'custom_bot\\')" title="Über eigenen Bot senden">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
+            '<button type="button" class="delivery-pill-btn ' + (showConfigInputs ? 'active' : '') + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Themen-Routing, Gruppen-ID & Bot-Token ein-/ausklappen">' + uiIcoClient("settings", "ui-ico-xs") + topicBadgeHtml + (showConfigInputs ? ' ▴' : '') + '</button>' +
           '</div>' +
           (showConfigInputs ? (
             '<div class="delivery-config-drawer">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">' +
-                '<span style="font-size:11px;font-weight:800;color:#7dd3fc">⚙️ Ziel- &amp; Themen-Konfiguration (wird automatisch gespeichert)</span>' +
-                '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:10.5px" onclick="toggleModalDeliveryConfigBoxClient()">✓ Einklappen</button>' +
+                '<span class="ui-inline" style="font-size:11px;font-weight:800;color:#7dd3fc">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Ziel- &amp; Themen-Konfiguration (wird automatisch gespeichert)</span></span>' +
+                '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:10.5px" onclick="toggleModalDeliveryConfigBoxClient()">' + uiIcoClient("check", "ui-ico-xs") + '<span>Einklappen</span></button>' +
               '</div>' +
               '<div style="margin-bottom:8px;padding-bottom:7px;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                '<span style="font-size:10.5px;color:var(--muted);font-weight:700">🗂️ Auto-Themen:</span>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">⚪ Aus</button>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch 🎬 Filme & 📺 Serien als Themen an">🎬/📺 Typ</button>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in 🎬 Filme, jede Serie bekommt automatisch ihr eigenes Thema">📺 Pro Serie</button>' +
+                '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Auto-Themen:</span></span>' +
+                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus</span></button>' +
+                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch Filme & Serien als Themen an">' + uiIcoClient("film", "ui-ico-xs") + '<span>/</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Typ</span></button>' +
+                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in Filme, jede Serie bekommt automatisch ihr eigenes Thema">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie</span></button>' +
               '</div>' +
               '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">' +
                 '<div>' +
-                  '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px">👥 Ziel-Gruppen Chat-ID (<code>/id</code>):</div>' +
+                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("users", "ui-ico-xs") + '<span>Ziel-Gruppen Chat-ID (<code>/id</code>):</span></div>' +
                   '<input id="modalDelivGroupIdInp" class="tma-input" value="' + esc(prefs.targetGroupChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="z.B. -1001987654321" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
                 '</div>' +
                 '<div>' +
-                  '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px">🧵 Manuelle Topic-ID (Override):</div>' +
+                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Manuelle Topic-ID (Override):</span></div>' +
                   '<input id="modalDelivTopicIdInp" class="tma-input" value="' + esc(prefs.targetTopicId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Leer = Auto-Themen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
                 '</div>' +
                 '<div>' +
-                  '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px">📦 Quellgruppen-ID (optional):</div>' +
+                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("box", "ui-ico-xs") + '<span>Quellgruppen-ID (optional):</span></div>' +
                   '<input id="modalDelivSourceGroupInp" class="tma-input" value="' + esc(prefs.sourceBridgeChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Auto (-100...) oder leer lassen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
                 '</div>' +
                 '<div>' +
-                  '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px">🤖 Eigenes Bot-Token (optional):</div>' +
+                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigenes Bot-Token (optional):</span></div>' +
                   '<div style="display:flex;gap:4px;align-items:center">' +
                     '<input id="modalDelivBotTokenInp" class="tma-input" type="password" value="' + esc(prefs.customBotToken || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="123456:ABC-DEF..." style="width:100%;padding:5px 8px;font-size:11.5px" />' +
-                    '<button type="button" class="btn" style="padding:4px 7px;font-size:11px" onclick="togglePasswordVisibilityClient(\\'modalDelivBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">👁️</button>' +
+                    '<button type="button" class="btn ui-inline" style="padding:4px 7px;font-size:11px" onclick="togglePasswordVisibilityClient(\\'modalDelivBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
                   '</div>' +
                 '</div>' +
               '</div>' +
               ((typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) ? (
                 '<div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                  '<span style="font-size:10.5px;color:var(--muted);font-weight:700">📲 Nach dem Senden:</span>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">💬 Öffnen &amp; Minimieren</button>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">✖️ Schließen</button>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">📌 In App bleiben</button>' +
+                  '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Nach dem Senden:</span></span>' +
+                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Öffnen &amp; Minimieren</span></button>' +
+                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
+                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In App bleiben</span></button>' +
                 '</div>'
               ) : '') +
             '</div>'
@@ -1674,9 +1682,9 @@
         const mount = document.getElementById("modalDeliveryTargetMount");
         if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
         const labelMap = {
-          open_minimize: "💬 Nach dem Senden: Nachricht öffnen & Mini-App minimieren",
-          open_close: "✖️ Nach dem Senden: Nachricht öffnen & Mini-App schließen",
-          stay: "📌 Nach dem Senden: In Mini-App bleiben (mit Öffnen-Button)"
+          open_minimize: "Nach dem Senden: Nachricht öffnen & Mini-App minimieren",
+          open_close: "Nach dem Senden: Nachricht öffnen & Mini-App schließen",
+          stay: "Nach dem Senden: In Mini-App bleiben (mit Öffnen-Button)"
         };
         showHudToast(labelMap[clean]);
       }
@@ -1688,9 +1696,9 @@
         if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
         if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
         const labelMap = {
-          off: "⚪ Auto-Themen aus (Hauptchat / manuelle Topic-ID)",
-          by_type: "🗂️ Auto-Themen aktiv: 🎬 Filme & 📺 Serien",
-          per_series: "🗂️ Auto-Themen aktiv: 🎬 Filme & eigenes Thema pro Serie"
+          off: "Auto-Themen aus (Hauptchat / manuelle Topic-ID)",
+          by_type: "Auto-Themen aktiv: Filme & Serien",
+          per_series: "Auto-Themen aktiv: Filme & eigenes Thema pro Serie"
         };
         showHudToast(labelMap[clean]);
       }
@@ -2865,7 +2873,7 @@
           const isRarFile = String(f.codec || "").toUpperCase() === "RAR" || /^RAR/i.test(String(f.part || "")) || /\\.rar$/i.test(String(f.raw_filename || ""));
           const normPart = normalizeClientPartLabel(f.part, f.raw_filename || "");
           const partNum = extractClientPartNumber(normPart);
-          const cleanTags = isRarFile ? "📦 RAR-Archiv" : cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "");
+          const cleanTags = isRarFile ? "RAR-Archiv" : cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "");
           return {
             ...f,
             _isRar: isRarFile,
@@ -2921,7 +2929,7 @@
 
         return '<div>' +
           '<div class="season-toolbar-row">' +
-            '<div style="font-size:12.5px;font-weight:800;color:var(--text)">🎬 Verfügbare Releases (' + totalReleaseCount + (rawFiles.length > totalReleaseCount ? ' · ' + rawFiles.length + ' Dateien' : '') + ')</div>' +
+            '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:var(--text)">' + uiIcoClient("film", "ui-ico-sm") + '<span>Verfügbare Releases (' + totalReleaseCount + (rawFiles.length > totalReleaseCount ? ' · ' + rawFiles.length + ' Dateien' : '') + ')</span></div>' +
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:8px">' +
             finalBlocks.map(blk => {
@@ -2940,14 +2948,14 @@
                     '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
                       '<span class="ep-code-badge">' + esc(qual) + '</span>' +
                       '<span class="ep-name-text">' + esc(codec) + '</span>' +
-                      (tagsLabel ? '<span class="stream-meta-pill tags">' + esc(tagsLabel) + '</span>' : '') +
+                      (tagsLabel ? '<span class="stream-meta-pill tags">' + (isRar ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
                       '<span class="stream-meta-pill size">' + parts.length + ' ' + partWord + (totalSizeStr ? (' · Gesamt ' + esc(totalSizeStr)) : '') + '</span>' +
                     '</div>' +
                     '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                      '<button type="button" class="btn-action-glass" style="padding:4px 10px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a" onclick="sendAllMoviePartsToTelegram(\\'' + escJs(blk.key) + '\\')" title="Alle ' + parts.length + ' ' + partWord + ' geordnet von 1 bis ' + parts.length + ' an dein gewähltes Ziel senden">' +
-                        '📦 Alle ' + parts.length + ' ' + partWord + ' senden' +
+                      '<button type="button" class="btn-action-glass ui-inline" style="padding:4px 10px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a" onclick="sendAllMoviePartsToTelegram(\\'' + escJs(blk.key) + '\\')" title="Alle ' + parts.length + ' ' + partWord + ' geordnet von 1 bis ' + parts.length + ' an dein gewähltes Ziel senden">' +
+                        uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + parts.length + ' ' + partWord + ' senden</span>' +
                       '</button>' +
-                      (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(first.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu diesem Mehrteiler-Release melden">⚠️</button>' : '') +
+                      (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(first.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu diesem Mehrteiler-Release melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                     '</div>' +
                   '</div>' +
                   '<div class="release-cd-grid">' +
@@ -2961,7 +2969,7 @@
                           (pSize ? '<span class="cd-size-sub">· ' + esc(pSize) + '</span>' : '') +
                           (pSubs.length > 0 ? '<span class="cd-size-sub">+ UT</span>' : '') +
                         '</button>' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn" style="width:24px;height:24px;font-size:11px" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(p.raw_filename || '') + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten / Details & Quellgruppe prüfen">✏️</button>' : '') +
+                        (isAdminUser ? '<button type="button" class="ep-ghost-btn" style="width:24px;height:24px;font-size:11px" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(p.raw_filename || '') + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten / Details & Quellgruppe prüfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
                       '</div>';
                     }).join("") +
                   '</div>' +
@@ -2980,14 +2988,14 @@
                   '<span class="ep-code-badge">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>' +
                   '<span class="ep-name-text">' + esc(f.codec || 'x264') + (partLabel ? ' · ' + esc(partLabel) : '') + '</span>' +
                   (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
-                  (tagsLabel ? '<span class="stream-meta-pill tags" title="Sprache / Schnittfassung">' + esc(tagsLabel) + '</span>' : '') +
-                  (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399" title="Wird beim Video-Versand automatisch mitgesendet">💬 ' + subsList.length + ' UT</span>' : '') +
+                  (tagsLabel ? '<span class="stream-meta-pill tags" title="Sprache / Schnittfassung">' + (isRarFile ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
+                  (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399" title="Wird beim Video-Versand automatisch mitgesendet">' + uiIcoClient("chat", "ui-ico-xs") + '<span>' + subsList.length + ' UT</span></span>' : '') +
                 '</div>' +
                 '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                  '<button class="btn-stream-clean ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRarFile ? '📦 RAR senden' : ('▶ ' + esc(getActiveDeliveryButtonLabelClient()) + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
-                  (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title) + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur die verknüpfte(n) Untertitel-Datei(en) einzeln senden">💬 UT (' + subsList.length + ')</button>' : '') +
-                  (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern, Quellgruppe prüfen oder mit anderem TMDb-Titel verknüpfen">✏️</button>' : '') +
-                  (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu dieser Datei melden">⚠️</button>' : '') +
+                  '<button class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRarFile ? (uiIcoClient("box", "ui-ico-xs") + '<span>RAR senden</span>') : ('▶ ' + esc(getActiveDeliveryButtonLabelClient()) + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
+                  (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title) + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur die verknüpfte(n) Untertitel-Datei(en) einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + subsList.length + ')</span></button>' : '') +
+                  (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern, Quellgruppe prüfen oder mit anderem TMDb-Titel verknüpfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
+                  (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu dieser Datei melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                 '</div>' +
               '</div>';
             }).join("") +
@@ -3428,15 +3436,15 @@
           const vipEpCnt = (n === seasonNum && maxAllowedEpisodes > 0) ? Math.min(rawCnt, maxAllowedEpisodes) : rawCnt;
           const vipBadgeTxt = vipEpCnt > 0 ? (' · ' + vipEpCnt) : '';
           const sLabel = n === 0 ? 'Specials' : ('Staffel ' + n);
-          return '<button type="button" class="season-tab-btn ' + (n === seasonNum ? 'active' : '') + '" data-season-num="' + n + '" onclick="loadSeason(' + seriesId + ',' + n + ',true)">' + esc(sLabel) + vipBadgeTxt + (isProgSeason ? ' 👁️' : '') + '</button>';
+          return '<button type="button" class="season-tab-btn ' + (n === seasonNum ? 'active' : '') + '" data-season-num="' + n + '" onclick="loadSeason(' + seriesId + ',' + n + ',true)"><span>' + esc(sLabel) + vipBadgeTxt + '</span>' + (isProgSeason ? uiIcoClient("eye", "ui-ico-xs") : '') + '</button>';
         }).join("");
 
         const progressBannerHtml = prog ? (
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;margin-bottom:8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.3);font-size:11.5px">' +
-            '<span>👁️ <b>Fortschritt:</b> Zuletzt bei <b>S' + String(prog.season).padStart(2,'0') + 'E' + String(prog.episode).padStart(2,'0') + '</b>' + (prog.epName ? ' (' + esc(prog.epName) + ')' : '') + '</span>' +
+            '<span class="ui-inline">' + uiIcoClient("eye", "ui-ico-xs") + '<span><b>Fortschritt:</b> Zuletzt bei <b>S' + String(prog.season).padStart(2,'0') + 'E' + String(prog.episode).padStart(2,'0') + '</b>' + (prog.epName ? ' (' + esc(prog.epName) + ')' : '') + '</span></span>' +
             (Number(prog.season) !== Number(seasonNum)
-              ? '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="loadSeason(' + seriesId + ',' + Number(prog.season) + ',true)">↪️ Zu ' + (Number(prog.season) === 0 ? 'Specials' : ('Staffel ' + Number(prog.season))) + '</button>'
-              : '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="scrollToActiveProgressEpisodeClient()">🎯 Zur Folge springen ▾</button>') +
+              ? '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="loadSeason(' + seriesId + ',' + Number(prog.season) + ',true)">' + uiIcoClient("play", "ui-ico-xs") + '<span>Zu ' + (Number(prog.season) === 0 ? 'Specials' : ('Staffel ' + Number(prog.season))) + '</span></button>'
+              : '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="scrollToActiveProgressEpisodeClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Zur Folge springen ▾</span></button>') +
           '</div>'
         ) : '';
 
@@ -3522,7 +3530,7 @@
 
               topQualityBadgeHtml = formatQualityBadgeHtmlClient(activeVer.quality || "1080p", activeVer.codec);
               if (isEpAutoFilled) {
-                topAutoFillBadgeHtml = '<span class="ep-autofill-badge" title="Fehlte in ' + esc(targetPrimaryProfile) + ' – automatisch aufgefüllt mit ' + esc(activeVer.quality + ' (' + activeLabel + ')') + '">🔄 Ergänzt · ' + esc(activeVer.quality) + '</span>';
+                topAutoFillBadgeHtml = '<span class="ep-autofill-badge" title="Fehlte in ' + esc(targetPrimaryProfile) + ' – automatisch aufgefüllt mit ' + esc(activeVer.quality + ' (' + activeLabel + ')') + '">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Ergänzt · ' + esc(activeVer.quality) + '</span></span>';
               }
 
               const hasMultiplePartsInEp = rawVersions.length > 1 && rawVersions.every(v => v._partNum > 0);
@@ -3537,10 +3545,10 @@
               } else {
                 const activeBtnMeta = [activeVer.quality || '1080p', activeVer.codec || '', activeSizeStr ? ('· ' + activeSizeStr) : '', activeLabel ? ('· ' + activeLabel) : ''].filter(Boolean).join(' ');
                 const playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Stream · ' + esc(activeBtnMeta) + (activeSubs.length > 0 ? ' + UT' : '') + '</button>' +
-                  (activeSubs.length > 0 ? ' <button type="button" class="btn-tool-quiet" style="padding:4px 8px;font-size:11px" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">💬 UT (' + activeSubs.length + ')</button>' : '');
+                  (activeSubs.length > 0 ? ' <button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + activeSubs.length + ')</span></button>' : '');
 
                 const switcherTabsHtml = rawVersions.length > 1 ? (
-                  '<div class="version-switcher" style="display:inline-flex;gap:3px;align-items:center;background:rgba(15,23,42,0.65);padding:2px 4px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
+                  '<div class="version-switcher ep-version-switcher-box">' +
                     rawVersions.map((v, vIdx) => {
                       const isSel = vIdx === activeIdx;
                       const pillTxt = (v.quality || "1080p") + " · " + (v.versionLabel || "Originalfassung");
@@ -3564,11 +3572,11 @@
           const hasStreamFile = Boolean(Array.isArray(ep.files) && ep.files.length > 0);
 
           const adminEditBtnHtml = (isAdminUser && hasStreamFile)
-            ? ('<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" data-qual="' + esc(activeQualStr) + '" data-raw="' + esc(activeRawFnStr) + '" data-msg="' + esc(activeMsgLinkStr) + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Folge ' + esc(epCode) + ' (' + esc(ep.name) + ') neu zuordnen oder Schnittfassung ändern">✏️ ' + esc(epCode) + ' zuordnen</button>')
+            ? ('<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" data-qual="' + esc(activeQualStr) + '" data-raw="' + esc(activeRawFnStr) + '" data-msg="' + esc(activeMsgLinkStr) + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Folge ' + esc(epCode) + ' (' + esc(ep.name) + ') neu zuordnen oder Schnittfassung ändern">' + uiIcoClient("edit", "ui-ico-xs") + '<span>' + esc(epCode) + ' zuordnen</span></button>')
             : '';
 
           const reportBtnHtml = canReportMedia
-            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + epCode + ' melden">⚠️</button>')
+            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + epCode + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>')
             : '';
 
           const rowCls = [
@@ -3596,7 +3604,7 @@
               '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
                 adminEditBtnHtml +
                 reportBtnHtml +
-                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?'✓ Gemerkt':'🔖')+'</button>' +
+                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?(uiIcoClient("check","ui-ico-xs")+'<span>Gemerkt</span>'):uiIcoClient("bookmark","ui-ico-xs"))+'</button>' +
               '</div>' +
             '</div>' +
           '</div>';
@@ -3605,8 +3613,8 @@
         const seasonVersionFilterBarHtml = (vipAllowed && sortedSeasonProfiles.length > 1) ? (
           '<div class="season-version-filter-bar">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-              '<span style="font-weight:800;color:#38bdf8">🎞️ Staffel-Version (Smart Auto-Fill):</span>' +
-              '<button type="button" class="delivery-pill-btn ' + (userPrefProfile === 'auto' ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectSeasonPreferredProfileClient(' + seriesId + ',' + seasonNum + ',\\'auto\\')">✨ Komplett · Auto (' + esc(sortedSeasonProfiles[0].key) + ')</button>' +
+              '<span class="ui-inline" style="font-weight:800;color:var(--accent-primary)">' + uiIcoClient("film", "ui-ico-xs") + '<span>Staffel-Version (Smart Auto-Fill):</span></span>' +
+              '<button type="button" class="delivery-pill-btn ' + (userPrefProfile === 'auto' ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectSeasonPreferredProfileClient(' + seriesId + ',' + seasonNum + ',\\'auto\\')">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Komplett · Auto (' + esc(sortedSeasonProfiles[0].key) + ')</span></button>' +
               sortedSeasonProfiles.map(prof => {
                 const isAct = userPrefProfile === prof.key;
                 const missingCnt = Math.max(0, seasonStreamableCount - prof.count);
@@ -3616,18 +3624,29 @@
               }).join("") +
             '</div>' +
             (autoFilledSeasonCount > 0
-              ? '<span class="ep-autofill-badge">🔄 ' + autoFilledSeasonCount + ' fehlende Folge' + (autoFilledSeasonCount === 1 ? '' : 'n') + ' automatisch ergänzt</span>'
-              : '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.45);color:#6ee7b7">✓ Komplett in ' + esc(targetPrimaryProfile) + '</span>') +
+              ? '<span class="ep-autofill-badge">' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + autoFilledSeasonCount + ' fehlende Folge' + (autoFilledSeasonCount === 1 ? '' : 'n') + ' automatisch ergänzt</span></span>'
+              : '<span class="ep-progress-badge">✓ Komplett in ' + esc(targetPrimaryProfile) + '</span>') +
           '</div>'
         ) : '';
 
         const episodeQuickFilterHtml = episodes.length >= 6 ? (
-          '<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(15,23,42,0.72);border:1px solid rgba(148,163,184,0.25);border-radius:8px;padding:2px 7px">' +
-            '<span style="font-size:11px;opacity:0.75">🔍</span>' +
+          '<div class="ep-quick-search-wrap">' +
+            '<span class="ui-inline" style="opacity:0.75">' + uiIcoClient("search", "ui-ico-xs") + '</span>' +
             '<input id="seasonEpQuickSearchInp" type="text" placeholder="Folge / Titel (' + episodes.length + ')..." oninput="filterSeasonEpisodesInlineClient(this.value)" style="background:transparent;border:none;outline:none;color:var(--text);font-size:11.5px;width:130px;padding:3px 2px" />' +
-            '<button type="button" id="seasonEpQuickSearchClearBtn" style="display:none;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:11px;padding:0 3px" onclick="const inp=document.getElementById(\\'seasonEpQuickSearchInp\\');if(inp){inp.value=\\'\\';filterSeasonEpisodesInlineClient(\\'\\');inp.focus();}" title="Episoden-Filter zurücksetzen">✕</button>' +
+            '<button type="button" id="seasonEpQuickSearchClearBtn" style="display:none;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:11px;padding:0 3px" onclick="const inp=document.getElementById(\\'seasonEpQuickSearchInp\\');if(inp){inp.value=\\'\\';filterSeasonEpisodesInlineClient(\\'\\');inp.focus();}" title="Episoden-Filter zurücksetzen">✕</button>' +
           '</div>'
         ) : '';
+
+        const prevFocusedInSeasonBox = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          box.contains(currentSpatialEl)
+        );
+        const prevFocusedWasProfilePill = Boolean(
+          prevFocusedInSeasonBox &&
+          currentSpatialEl.classList &&
+          currentSpatialEl.classList.contains("delivery-pill-btn")
+        );
 
         box.innerHTML =
           '<div class="season-toolbar-row">' +
@@ -3635,8 +3654,8 @@
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
               episodeQuickFilterHtml +
               ((vipAllowed && seasonStreamableCount > 0) ? (
-                '<button type="button" class="btn-action-glass" style="padding:5px 10px;font-size:11.5px;border-color:rgba(56,189,248,0.45);color:#7dd3fc" onclick="sendWholeSeasonToTelegram(' + seriesId + ',' + seasonNum + ')" title="Alle ' + seasonStreamableCount + ' verfügbaren Folgen von ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' (inkl. automatisch ergänzter Folgen) nacheinander senden">' +
-                  '📦 ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' komplett senden (' + seasonStreamableCount + ')' +
+                '<button type="button" class="btn-action-glass ep-season-send-btn ui-inline" onclick="sendWholeSeasonToTelegram(' + seriesId + ',' + seasonNum + ')" title="Alle ' + seasonStreamableCount + ' verfügbaren Folgen von ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' (inkl. automatisch ergänzter Folgen) nacheinander senden">' +
+                  uiIcoClient("box", "ui-ico-xs") + '<span>' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' komplett senden (' + seasonStreamableCount + ')</span>' +
                 '</button>'
               ) : '') +
             '</div>' +
@@ -3666,8 +3685,17 @@
         }
         if (jumpToFirstEpisode) {
           const nextOrFirstEpEl = box.querySelector(".ep-row.ep-next-up .ep-title, .ep-row.ep-watched .ep-title, .ep-title");
-          if (nextOrFirstEpEl && typeof jumpSpatialFocus === "function") {
-            jumpSpatialFocus(nextOrFirstEpEl, true);
+          const fallbackTabEl = box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active, .season-tab-btn');
+          const focusTarget = nextOrFirstEpEl || fallbackTabEl;
+          if (focusTarget && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(focusTarget, true);
+          }
+        } else if (prevFocusedInSeasonBox && typeof jumpSpatialFocus === "function") {
+          const restoreTarget = prevFocusedWasProfilePill
+            ? (box.querySelector(".season-version-filter-bar .delivery-pill-btn.active, .delivery-pill-btn.active") || box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active'))
+            : (box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active') || box.querySelector(".ep-title"));
+          if (restoreTarget) {
+            jumpSpatialFocus(restoreTarget, false);
           }
         }
       }

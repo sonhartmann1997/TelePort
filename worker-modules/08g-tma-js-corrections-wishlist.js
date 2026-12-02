@@ -216,7 +216,7 @@
         const mount = ensureSubModalMountClient();
         const epCodeOnly = st.typeCode === "s"
           ? ('S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0'))
-          : '🎬 Film';
+          : 'Film';
 
         const allAdminFiles = (Array.isArray(state.activeDetails?.allStreamFiles) ? state.activeDetails.allStreamFiles : [])
           .slice()
@@ -229,7 +229,7 @@
 
         const directEpisodeSwitcherHtml = (st.typeCode === "s" && allAdminFiles.length > 1) ? (
           '<div style="margin-bottom:10px;padding:8px 10px;border-radius:9px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.22)">' +
-            '<label style="font-size:11px;font-weight:800;color:#7dd3fc;display:block;margin-bottom:4px">📂 Folge / Datei direkt wechseln (' + allAdminFiles.length + ' Dateien in dieser Serie):</label>' +
+            '<label class="ui-inline" style="font-size:11px;font-weight:800;color:#7dd3fc;margin-bottom:4px">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Folge / Datei direkt wechseln (' + allAdminFiles.length + ' Dateien in dieser Serie):</span></label>' +
             '<select class="tma-select" style="width:100%;padding:7px 9px;font-size:12px;font-weight:700" onchange="switchEpisodeCorrectionTargetFileClient(this.value)">' +
               allAdminFiles.map((f, idx) => {
                 const sn = Number(f.season_number ?? 1);
@@ -238,7 +238,7 @@
                 const epT = resolveClientEpisodeTitle(st.tmdbId, sn, en, f);
                 const isCur = (st.telegramFileId && String(f.telegram_file_id) === String(st.telegramFileId)) ||
                   (!st.telegramFileId && sn === st.season && en === st.episode);
-                const fnShort = f.raw_filename ? (" • 📄 " + f.raw_filename) : "";
+                const fnShort = f.raw_filename ? (" • " + f.raw_filename) : "";
                 return '<option value="' + idx + '" ' + (isCur ? 'selected' : '') + '>' +
                   esc(code + " – " + epT + " [" + (f.quality || "1080p") + " · " + (f.versionLabel || f.version_label || "Originalfassung") + "]" + fnShort) +
                 '</option>';
@@ -261,8 +261,8 @@
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" style="max-width:580px">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
-                '<div style="font-size:15px;font-weight:900;color:var(--text)">✏️ Folge / Datei gezielt zuordnen</div>' +
-                '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">✖</button>' +
+                '<div class="ui-inline" style="font-size:15px;font-weight:900;color:var(--text)">' + uiIcoClient("edit", "ui-ico-sm") + '<span>Folge / Datei gezielt zuordnen</span></div>' +
+                '<button type="button" class="btn close-slate ui-inline" onclick="closeSubModalOverlayClient()">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
               '</div>' +
 
               directEpisodeSwitcherHtml +
@@ -270,18 +270,18 @@
               /* Klare Vorher -> Nachher Vergleichsbox */
               '<div class="ep-remap-compare-grid">' +
                 '<div class="ep-remap-card">' +
-                  '<div style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">📍 Aktuell zugeordnet (Vorher)</div>' +
+                  '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell zugeordnet (Vorher)</span></div>' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                    '<span class="ep-code-badge">' + esc(epCodeOnly) + '</span>' +
+                    '<span class="ep-code-badge ui-inline">' + (st.typeCode === "s" ? esc(epCodeOnly) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>')) + '</span>' +
                     '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(st.episodeTitle || st.title) + '</span></div>' +
                   '</div>' +
                   '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin-top:2px">' +
                     formatQualityBadgeHtmlClient(st.quality) +
                     '<span class="stream-meta-pill">' + esc(st.versionLabel) + '</span>' +
-                    (st.reportId ? '<span class="stream-meta-pill" style="border-color:#10b981;color:#34d399">🚨 Meldung #' + st.reportId + '</span>' : '') +
+                    (st.reportId ? '<span class="stream-meta-pill" style="border-color:#10b981;color:#34d399">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Meldung #' + st.reportId + '</span></span>' : '') +
                   '</div>' +
-                  (st.rawFilename ? '<div style="margin-top:4px;font-family:monospace;font-size:10.5px;color:var(--text);word-break:break-all">📄 ' + esc(st.rawFilename) + '</div>' : '<div style="margin-top:4px;font-size:10.5px;color:var(--muted)">Serie: <b>' + esc(st.title) + '</b></div>') +
-                  (st.messageLink ? '<div style="margin-top:2px"><a href="' + esc(safeHttpUrl(st.messageLink)) + '" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-size:11px;text-decoration:underline">🔗 Original-Nachricht in Telegram öffnen</a></div>' : '') +
+                  (st.rawFilename ? '<div class="ui-inline" style="margin-top:4px;font-family:monospace;font-size:10.5px;color:var(--text);word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(st.rawFilename) + '</span></div>' : '<div style="margin-top:4px;font-size:10.5px;color:var(--muted)">Serie: <b>' + esc(st.title) + '</b></div>') +
+                  (st.messageLink ? '<div style="margin-top:2px"><a class="ui-inline" href="' + esc(safeHttpUrl(st.messageLink)) + '" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-size:11px;text-decoration:underline">' + uiIcoClient("link", "ui-ico-xs") + '<span>Original-Nachricht in Telegram öffnen</span></a></div>' : '') +
                 '</div>' +
                 '<div class="ep-remap-compare-arrow">➔</div>' +
                 '<div id="epCorrTargetPreviewCard" class="ep-remap-card target">' +
@@ -292,10 +292,10 @@
               /* Modus-Umschalter im Ozean-Blau-Design */
               '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">' +
                 (st.typeCode === "s" ? (
-                  '<button type="button" class="season-tab-btn ' + (st.mode === 'move_se' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'move_se\\')">🔢 Staffel & Folge anpassen</button>'
+                  '<button type="button" class="season-tab-btn ' + (st.mode === 'move_se' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'move_se\\')">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Staffel & Folge anpassen</span></button>'
                 ) : '') +
-                '<button type="button" class="season-tab-btn ' + (st.mode === 'change_version' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'change_version\\')">🎞️ Version / Schnittfassung</button>' +
-                '<button type="button" class="season-tab-btn ' + (st.mode === 'relink_tmdb' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'relink_tmdb\\')">🔄 Andere TMDb-ID</button>' +
+                '<button type="button" class="season-tab-btn ' + (st.mode === 'change_version' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'change_version\\')">' + uiIcoClient("film", "ui-ico-xs") + '<span>Version / Schnittfassung</span></button>' +
+                '<button type="button" class="season-tab-btn ' + (st.mode === 'relink_tmdb' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'relink_tmdb\\')">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Andere TMDb-ID</span></button>' +
               '</div>' +
 
               /* MODUS 1: Staffel & Folge anpassen */
@@ -341,21 +341,21 @@
                 '<div class="admin-sub-box" style="padding:12px;margin-bottom:12px">' +
                   '<div style="font-size:12px;color:var(--text);margin-bottom:8px"><b>Umfang der Neu-Verknüpfung:</b></div>' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'single_episode' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'single_episode\\';renderEpisodeCorrectionModalDomClient()">🎯 Nur ' + esc(epCodeOnly) + ' einzeln zuweisen</button>' +
-                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'entire_series' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'entire_series\\';renderEpisodeCorrectionModalDomClient()">📦 Ganze Serie / Alle Folgen umziehen</button>' +
+                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'single_episode' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'single_episode\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Nur ' + esc(epCodeOnly) + ' einzeln zuweisen</span></button>' +
+                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'entire_series' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'entire_series\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("box", "ui-ico-xs") + '<span>Ganze Serie / Alle Folgen umziehen</span></button>' +
                   '</div>' +
 
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
                     '<input id="epCorrTmdbSearchInp" class="tma-input" value="' + esc(st.title) + '" placeholder="Richtigen Titel oder TMDb-ID suchen..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();searchEpisodeCorrectionTmdbClient()}" style="flex:1;min-width:170px;padding:8px 10px;font-size:12px" />' +
-                    '<button type="button" class="btn blue" onclick="searchEpisodeCorrectionTmdbClient()">🔍 Suchen</button>' +
+                    '<button type="button" class="btn blue ui-inline" onclick="searchEpisodeCorrectionTmdbClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Suchen</span></button>' +
                   '</div>' +
 
                   '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px;margin-bottom:8px">' +
                     '<div>' +
                       '<label style="font-size:10.5px;color:var(--muted);display:block;margin-bottom:2px">Ziel-Typ</label>' +
                       '<select id="epCorrNewTypeSel" class="tma-select" onchange="updateEpisodeCorrectionLivePreviewClient()" style="width:100%;padding:7px;font-size:12px">' +
-                        '<option value="s" ' + (st.selectedNewTypeCode === 's' ? 'selected' : '') + '>📺 Serie</option>' +
-                        '<option value="m" ' + (st.selectedNewTypeCode === 'm' ? 'selected' : '') + '>🎬 Film</option>' +
+                        '<option value="s" ' + (st.selectedNewTypeCode === 's' ? 'selected' : '') + '>Serie</option>' +
+                        '<option value="m" ' + (st.selectedNewTypeCode === 'm' ? 'selected' : '') + '>Film</option>' +
                       '</select>' +
                     '</div>' +
                     '<div>' +
@@ -386,7 +386,7 @@
 
               '<div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">' +
                 '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">Abbrechen</button>' +
-                '<button type="button" class="btn green" onclick="submitEpisodeCorrectionClient()">💾 Korrektur speichern</button>' +
+                '<button type="button" class="btn green ui-inline" onclick="submitEpisodeCorrectionClient()">' + uiIcoClient("save", "ui-ico-xs") + '<span>Korrektur speichern</span></button>' +
               '</div>' +
             '</div>' +
           '</div>';
@@ -403,14 +403,14 @@
         const resBox = document.getElementById("epCorrTmdbResultsBox");
         if (!q || !resBox) return;
         const reqSeq = ++epCorrSearchReqSeq;
-        resBox.innerHTML = '<div style="font-size:11.5px;color:#0284c7;padding:6px">⏳ Suche auf TMDb & Fallback-APIs...</div>';
+        resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#0284c7;padding:6px">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Suche auf TMDb & Fallback-APIs...</span></div>';
         try {
           const r = await apiFetchJson(API_BASE + "/search?q=" + encodeURIComponent(q) + "&bypass=1");
           if (reqSeq !== epCorrSearchReqSeq || !activeEpisodeCorrectionState) return;
           const liveResBox = document.getElementById("epCorrTmdbResultsBox");
           if (!liveResBox) return;
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ ' + esc(r?.error || "Suche fehlgeschlagen.") + '</div>';
+            liveResBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#f87171;padding:6px">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Suche fehlgeschlagen.") + '</span></div>';
             return;
           }
           const items = r?.items || [];
@@ -603,19 +603,19 @@
           : '';
 
         const REASONS = [
-          { code: "wrong_media", label: "🎬 Falscher Film / Falsche Serie" },
-          { code: "wrong_episode", label: "🔢 Falsche Staffel- oder Folgennummer" },
-          { code: "broken_video", label: "❌ Video defekt / Lädt nicht" },
-          { code: "audio_sub", label: "🔇 Tonspur / Sprache fehlt oder asynchron" },
-          { code: "other", label: "💬 Sonstiges" }
+          { code: "wrong_media", ico: "film", label: "Falscher Film / Falsche Serie" },
+          { code: "wrong_episode", ico: "hash", label: "Falsche Staffel- oder Folgennummer" },
+          { code: "broken_video", ico: "x", label: "Video defekt / Lädt nicht" },
+          { code: "audio_sub", ico: "mute", label: "Tonspur / Sprache fehlt oder asynchron" },
+          { code: "other", ico: "chat", label: "Sonstiges" }
         ];
 
         mount.innerHTML =
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
-                '<div style="font-size:15px;font-weight:900;color:#f59e0b">⚠️ Fehler melden</div>' +
-                '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">✖</button>' +
+                '<div class="ui-inline" style="font-size:15px;font-weight:900;color:#f59e0b">' + uiIcoClient("alert", "ui-ico-sm") + '<span>Fehler melden</span></div>' +
+                '<button type="button" class="btn close-slate ui-inline" onclick="closeSubModalOverlayClient()">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
               '</div>' +
 
               '<div style="padding:9px 11px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);margin-bottom:12px;font-size:12px">' +
@@ -627,8 +627,10 @@
               '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">' +
                 REASONS.map(r => {
                   const isSel = st.reasonCode === r.code;
-                  return '<button type="button" class="btn ' + (isSel ? 'red' : '') + '" style="justify-content:flex-start;padding:9px 12px;font-size:12.5px;text-align:left;' + (isSel ? '' : 'background:var(--card);') + '" onclick="selectMediaReportReasonClient(\\'' + r.code + '\\')">' +
-                    (isSel ? '🔘 ' : '⚪ ') + esc(r.label) +
+                  return '<button type="button" class="btn ui-inline ' + (isSel ? 'red' : '') + '" style="justify-content:flex-start;padding:9px 12px;font-size:12.5px;text-align:left;' + (isSel ? '' : 'background:var(--card);') + '" onclick="selectMediaReportReasonClient(\\'' + r.code + '\\')">' +
+                    uiIcoClient(isSel ? "radio_on" : "radio_off", "ui-ico-xs") +
+                    uiIcoClient(r.ico, "ui-ico-xs") +
+                    '<span>' + esc(r.label) + '</span>' +
                   '</button>';
                 }).join("") +
               '</div>' +
@@ -640,7 +642,7 @@
 
               '<div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">' +
                 '<button type="button" class="btn" onclick="closeSubModalOverlayClient()">Abbrechen</button>' +
-                '<button type="button" class="btn amber" onclick="submitMediaReportClient()">📨 Meldung absenden</button>' +
+                '<button type="button" class="btn amber ui-inline" onclick="submitMediaReportClient()">' + uiIcoClient("send", "ui-ico-xs") + '<span>Meldung absenden</span></button>' +
               '</div>' +
             '</div>' +
           '</div>';
@@ -653,7 +655,7 @@
         if (!st || mediaReportSubmitInFlight) return;
         mediaReportSubmitInFlight = true;
         const note = String(document.getElementById("mediaReportNoteInp")?.value || "").trim();
-        setBusyState(true, "📨 Sende Fehlermeldung an Admin...");
+        setBusyState(true, "Sende Fehlermeldung an Admin...");
         try {
           const r = await apiFetchJson(API_BASE + "/reports", {
             method: "POST",
@@ -672,13 +674,13 @@
             })
           });
           if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Meldung konnte nicht gesendet werden."));
+            showHudToast(r?.error || "Meldung konnte nicht gesendet werden.");
             return;
           }
           closeSubModalOverlayClient();
-          showHudToast("✅ Danke! Deine Fehlermeldung wurde gespeichert und an den Admin gemeldet.");
+          showHudToast("Danke! Deine Fehlermeldung wurde gespeichert und an den Admin gemeldet.");
         } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Meldung konnte nicht gesendet werden."));
+          showHudToast(err?.message || "Meldung konnte nicht gesendet werden.");
         } finally {
           mediaReportSubmitInFlight = false;
           setBusyState(false);
@@ -857,26 +859,26 @@
                   '</div>' +
                 '</div>'
               ) : (
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:14px 16px 10px;border-bottom:1px solid rgba(56,189,248,0.18)">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:14px 16px 10px;border-bottom:1px solid var(--border-subtle)">' +
                   '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
                     '<span class="ep-code-badge">' + esc(epCode) + '</span>' +
-                    '<div style="font-size:15px;font-weight:900;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(st.epName || ("Folge " + st.episode)) + '</div>' +
+                    '<div style="font-size:15px;font-weight:900;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(st.epName || ("Folge " + st.episode)) + '</div>' +
                   '</div>' +
                   '<button type="button" id="epStoryCloseBtn" class="btn close-slate" onclick="closeSubModalOverlayClient()">✖</button>' +
                 '</div>'
               )) +
 
               '<div style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">' +
-                '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:#94a3b8">' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--muted)">' +
                   (st.airDate ? '<span class="stream-meta-pill">📅 ' + esc(st.airDate) + '</span>' : '') +
                   (st.runtime > 0 ? '<span class="stream-meta-pill">⏱️ ' + Number(st.runtime) + ' Min.</span>' : '') +
-                  (st.voteAverage > 0 ? '<span class="stream-meta-pill" style="color:#fbbf24;border-color:rgba(251,191,36,0.35)">⭐ ' + Number(st.voteAverage).toFixed(1) + '</span>' : '') +
-                  '<span class="stream-meta-pill" style="color:#34d399;border-color:rgba(16,185,129,0.35)">👁️ Als gesehen markiert</span>' +
+                  (st.voteAverage > 0 ? '<span class="stream-meta-pill tags">⭐ ' + Number(st.voteAverage).toFixed(1) + '</span>' : '') +
+                  '<span class="ep-progress-badge">👁️ Als gesehen markiert</span>' +
                 '</div>' +
 
-                '<div style="font-size:13px;line-height:1.6;color:#e2e8f0;background:rgba(15,23,42,0.68);border:1px solid rgba(148,163,184,0.18);border-radius:10px;padding:12px;max-height:220px;overflow-y:auto">' +
+                '<div class="ep-story-body-box">' +
                   (st.loading && !st.overview
-                    ? '<span style="color:#38bdf8">⏳ Lade deutsche Episoden-Beschreibung...</span>'
+                    ? '<span style="color:var(--accent-primary)">⏳ Lade deutsche Episoden-Beschreibung...</span>'
                     : esc(st.overview || "Für diese Episode liegt aktuell noch keine ausführliche deutsche Inhaltsangabe vor.")) +
                 '</div>' +
 
@@ -1424,22 +1426,23 @@
         }
 
         const sorted = [...list];
+        const cmpTitle = (a, b) => String(a.title || "").localeCompare(String(b.title || ""), "de");
         if (state.wlSort === "added_asc") {
-          sorted.sort((a, b) => (Number(a.addedAt) || 0) - (Number(b.addedAt) || 0));
+          sorted.sort((a, b) => ((Number(a.addedAt) || 0) - (Number(b.addedAt) || 0)) || cmpTitle(a, b));
         } else if (state.wlSort === "rating_desc") {
-          sorted.sort((a, b) => (Number(b.rating || b.vote_average) || 0) - (Number(a.rating || a.vote_average) || 0));
+          sorted.sort((a, b) => ((Number(b.rating || b.vote_average) || 0) - (Number(a.rating || a.vote_average) || 0)) || cmpTitle(a, b));
         } else if (state.wlSort === "rating_asc") {
-          sorted.sort((a, b) => (Number(a.rating || a.vote_average) || 0) - (Number(b.rating || b.vote_average) || 0));
+          sorted.sort((a, b) => ((Number(a.rating || a.vote_average) || 0) - (Number(b.rating || b.vote_average) || 0)) || cmpTitle(a, b));
         } else if (state.wlSort === "title_asc") {
-          sorted.sort((a, b) => String(a.title || "").localeCompare(String(b.title || ""), "de"));
+          sorted.sort((a, b) => cmpTitle(a, b));
         } else if (state.wlSort === "title_desc") {
-          sorted.sort((a, b) => String(b.title || "").localeCompare(String(a.title || ""), "de"));
+          sorted.sort((a, b) => cmpTitle(b, a));
         } else if (state.wlSort === "year_desc") {
-          sorted.sort((a, b) => (parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0));
+          sorted.sort((a, b) => ((parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0)) || cmpTitle(a, b));
         } else if (state.wlSort === "year_asc") {
-          sorted.sort((a, b) => (parseInt(a.year, 10) || 9999) - (parseInt(b.year, 10) || 9999));
+          sorted.sort((a, b) => ((parseInt(a.year, 10) || 9999) - (parseInt(b.year, 10) || 9999)) || cmpTitle(a, b));
         } else {
-          sorted.sort((a, b) => (Number(b.addedAt) || 0) - (Number(a.addedAt) || 0));
+          sorted.sort((a, b) => ((Number(b.addedAt) || 0) - (Number(a.addedAt) || 0)) || cmpTitle(a, b));
         }
         return sorted;
       }
@@ -1490,18 +1493,18 @@
             const epsList = Array.isArray(it.episodes) ? it.episodes : [];
             const plObj = it.folderId ? (folderByIdMap.get(it.folderId) || null) : null;
             const epCountBadgeHtml = (isSer && epsList.length > 0)
-              ? ('<span class="card-type-badge" title="' + epsList.length + ' gespeicherte Folge(n) – Tipp für Liste" onclick="event.stopPropagation();setWishlistViewMode(\\'list\\')">📺 ' + epsList.length + ' Flg.</span>')
+              ? ('<span class="card-type-badge ui-inline" title="' + epsList.length + ' gespeicherte Folge(n) – Tipp für Liste" onclick="event.stopPropagation();setWishlistViewMode(\\'list\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Flg.</span></span>')
               : '';
             const subLeftHtml = folders.length > 0
-              ? ('<span class="card-wl-folder-link" title="Antippen, um Playlist / Ordner zuzuweisen" onclick="event.stopPropagation();openWishlistFolderAssignPopupClient(\\'' + escJs(it.uid) + '\\',\\'' + escJs(it.title || 'Titel') + '\\',\\'' + escJs(it.folderId || '') + '\\',' + (isSer ? 'true' : 'false') + ')">' + (plObj ? ('📁 ' + esc(plObj.name.slice(0, 11)) + ' ▾') : ('📁 ' + mediaLabel + ' ▾')) + '</span>')
-              : ('<span>' + (plObj ? ('📁 ' + esc(plObj.name.slice(0, 12))) : mediaLabel) + '</span>');
+              ? ('<span class="card-wl-folder-link ui-inline" title="Antippen, um Playlist / Ordner zuzuweisen" onclick="event.stopPropagation();openWishlistFolderAssignPopupClient(\\'' + escJs(it.uid) + '\\',\\'' + escJs(it.title || 'Titel') + '\\',\\'' + escJs(it.folderId || '') + '\\',' + (isSer ? 'true' : 'false') + ')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>' + (plObj ? (esc(plObj.name.slice(0, 11)) + ' ▾') : (mediaLabel + ' ▾')) + '</span></span>')
+              : ('<span class="ui-inline">' + (plObj ? (uiIcoClient("folder", "ui-ico-xs") + '<span>' + esc(plObj.name.slice(0, 12)) + '</span>') : mediaLabel) + '</span>');
             const wlPosterSrc = resolvedCardPoster ? esc(resolvedCardPoster) : buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM');
             return '<div class="card card-saved" tabindex="0" data-card-key="' + esc(cardKey) + '" data-card-type="' + tc + '" data-card-id="' + targetId + '" data-card-title="' + itemTitleSafe + '" data-card-year="' + yrStr + '" data-card-rating="' + esc(ratStr) + '" data-card-vip="" data-card-saved="1" data-card-media-label="' + mediaLabel + '" data-wl-uid="' + esc(it.uid || '') + '" onclick="openDetails(\\'' + tc + '\\',' + targetId + ')">' +
               '<div class="card-poster-wrap">' +
                 '<div class="card-top-left-stack">' +
                   epCountBadgeHtml +
                 '</div>' +
-                '<button type="button" class="card-quick-save saved" onclick="event.stopPropagation();deleteSavedUid(\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>' +
+                '<button type="button" class="card-quick-save saved" onclick="event.stopPropagation();deleteSavedUid(\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>' +
                 '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + targetId + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
                   '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
                 '</button>' +
@@ -1522,7 +1525,11 @@
           const isEp = it.contentType === 'episode';
           const isSer = it.contentType === 'series' || isEp;
           const targetId = isEp ? it.seriesId : it.tmdbId;
-          const badge = isEp ? '💿 Folge' : isSer ? '📺 Serie' : '🎬 Film';
+          const badge = isEp
+            ? (uiIcoClient("tv", "ui-ico-xs") + '<span>Folge</span>')
+            : isSer
+              ? (uiIcoClient("tv", "ui-ico-xs") + '<span>Serie</span>')
+              : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>');
           const plObj = it.folderId ? (folderByIdMap.get(it.folderId) || null) : null;
           const plTag = plObj ? ' <span style="color:var(--blue);font-size:10.5px">[' + esc(plObj.name) + ']</span>' : '';
           const thumbUrl = resolvePosterUrlClient(it.poster, 'w185', '');
@@ -1530,16 +1537,16 @@
           const drawerId = 'wl_' + esc(it.uid || (targetId + '_' + idx));
           const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ('S' + String(e.season !== undefined && e.season !== null ? e.season : 1).padStart(2, '0') + 'E' + String(e.episode || 1).padStart(2, '0'))).join(', ');
           const epSummaryBtnHtml = (isSer && epsList.length > 0)
-            ? ('<button type="button" class="btn" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
+            ? ('<button type="button" class="btn ui-inline" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ')</span><span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
             : '';
           const defaultFolderVal = isSer ? "cat_series" : "cat_movies";
           const curFolderVal = (it.folderId && folderByIdMap.has(it.folderId)) ? it.folderId : defaultFolderVal;
           const folderSelectHtml = folders.length > 0 ? (
             '<select class="mode-filter-select" style="padding:3px 7px;font-size:11px;max-width:155px" onchange="moveWishlistItemToFolderClient(\\'' + escJs(it.uid) + '\\',this.value)" title="In Playlist oder Ordner verschieben">' +
-              '<option value="' + defaultFolderVal + '"' + (curFolderVal === defaultFolderVal ? ' selected' : '') + '>📁 Standard (' + (isSer ? 'Serien' : 'Filme') + ')</option>' +
+              '<option value="' + defaultFolderVal + '"' + (curFolderVal === defaultFolderVal ? ' selected' : '') + '>Standard (' + (isSer ? 'Serien' : 'Filme') + ')</option>' +
               folders.map(f => {
-                const fIcon = (f.type === 'playlist' || f.isJsonPlaylist) ? '🎵' : '📁';
-                return '<option value="' + esc(f.id) + '"' + (curFolderVal === f.id ? ' selected' : '') + '>' + fIcon + ' ' + esc(f.name) + '</option>';
+                const fPrefix = (f.type === 'playlist' || f.isJsonPlaylist) ? 'Playlist: ' : '';
+                return '<option value="' + esc(f.id) + '"' + (curFolderVal === f.id ? ' selected' : '') + '>' + fPrefix + esc(f.name) + '</option>';
               }).join('') +
             '</select>'
           ) : '';
@@ -1565,16 +1572,16 @@
               '<div style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
                 (thumbUrl
                   ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
-                  : '<div style="width:32px;height:46px;background:var(--card);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0">' + (isSer ? '📺' : '🎬') + '</div>') +
+                  : '<div style="width:32px;height:46px;background:var(--card);border-radius:4px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);flex-shrink:0">' + uiIcoClient(isSer ? "tv" : "film", "ui-ico-sm") + '</div>') +
                 '<div>' +
-                  '<div style="font-size:12.5px;font-weight:800;color:var(--text)"><span style="color:var(--text-muted);font-size:11px;margin-right:6px">' + badge + '</span>' + esc(it.title) + (it.year && it.year !== 'K. A.' ? ' <span style="color:var(--text-muted);font-size:11px">(' + esc(it.year) + ')</span>' : '') + plTag + '</div>' +
+                  '<div style="font-size:12.5px;font-weight:800;color:var(--text)"><span class="ui-inline" style="color:var(--text-muted);font-size:11px;margin-right:6px">' + badge + '</span>' + esc(it.title) + (it.year && it.year !== 'K. A.' ? ' <span style="color:var(--text-muted);font-size:11px">(' + esc(it.year) + ')</span>' : '') + plTag + '</div>' +
                   (it.allQualities || it.quality ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + esc(it.allQualities || it.quality) + '</div>' : '') +
                 '</div>' +
               '</div>' +
               '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
                 folderSelectHtml +
                 epSummaryBtnHtml +
-                '<button class="btn danger" onclick="deleteSavedUid(\\''+escJs(it.uid)+'\\')" title="Aus Merkliste entfernen">🗑️</button>' +
+                '<button class="btn danger ui-inline" onclick="deleteSavedUid(\\''+escJs(it.uid)+'\\')" title="Aus Merkliste entfernen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>' +
               '</div>' +
             '</div>' +
             epDrawerHtml +
@@ -1606,42 +1613,42 @@
         const seriesCount = enabledItems.filter(i => i.contentType === "series" || i.contentType === "episode").length;
 
         const folderBtns = [
-          '<button class="btn '+(cur==='root'?'active':'')+'" onclick="loadWishlist(\\'root\\')">📂 Alle ('+enabledItems.length+')</button>',
-          '<button class="btn '+(cur==='cat_movies'?'active':'')+'" onclick="loadWishlist(\\'cat_movies\\')">🎬 Filme ('+moviesCount+')</button>',
-          '<button class="btn '+(cur==='cat_series'?'active':'')+'" onclick="loadWishlist(\\'cat_series\\')">📺 Serien ('+seriesCount+')</button>',
+          '<button class="btn ui-inline '+(cur==='root'?'active':'')+'" onclick="loadWishlist(\\'root\\')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Alle ('+enabledItems.length+')</span></button>',
+          '<button class="btn ui-inline '+(cur==='cat_movies'?'active':'')+'" onclick="loadWishlist(\\'cat_movies\\')">' + uiIcoClient("film", "ui-ico-xs") + '<span>Filme ('+moviesCount+')</span></button>',
+          '<button class="btn ui-inline '+(cur==='cat_series'?'active':'')+'" onclick="loadWishlist(\\'cat_series\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Serien ('+seriesCount+')</span></button>',
           ...folders.map(f => {
             const isEn = f.enabled !== false;
             const fCount = allItems.filter(i => i.folderId === f.id).length;
-            const fIcon = (f.type === 'playlist' || f.isJsonPlaylist) ? (isEn ? '🎵' : '⚪') : (isEn ? '📁' : '⚪');
-            return '<button class="btn '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + fIcon + ' ' + esc(f.name) + ' (' + fCount + ')</button>';
+            const fIcoName = !isEn ? 'radio_off' : ((f.type === 'playlist' || f.isJsonPlaylist) ? 'music' : 'folder');
+            return '<button class="btn ui-inline '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + uiIcoClient(fIcoName, "ui-ico-xs") + '<span>' + esc(f.name) + ' (' + fCount + ')</span></button>';
           })
         ].join(" ");
 
         const smartPlaylistsPanelHtml = isManageOpen ? (
           '<div class="panel-box" style="margin-bottom:10px;border-color:rgba(14,165,233,0.35)">' +
             '<div class="section-title">' +
-              '<span>🎵 Playlisten & Ordner verwalten (' + folders.length + ')</span>' +
+              '<span class="ui-inline">' + uiIcoClient("music", "ui-ico-sm") + '<span>Playlisten & Ordner verwalten (' + folders.length + ')</span></span>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button type="button" class="btn" style="padding:4px 9px;font-size:11.5px" onclick="createNewFolderPrompt(false)">📁 Neuer Ordner</button>' +
-                '<button type="button" class="btn close-slate" onclick="toggleWishlistFoldersManager()" title="Verwaltung einklappen">✖</button>' +
+                '<button type="button" class="btn ui-inline" style="padding:4px 9px;font-size:11.5px" onclick="createNewFolderPrompt(false)">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Neuer Ordner</span></button>' +
+                '<button type="button" class="btn close-slate ui-inline" onclick="toggleWishlistFoldersManager()" title="Verwaltung einklappen">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
               '</div>' +
             '</div>' +
             (folders.length > 0 ? folders.map(f => {
               const isEn = f.enabled !== false;
               const count = allItems.filter(i => i.folderId === f.id).length;
-              const badgeType = (f.type === 'playlist' || f.isJsonPlaylist) ? '📦 Playlist' : '📁 Ordner';
+              const badgeType = (f.type === 'playlist' || f.isJsonPlaylist) ? 'Playlist' : 'Ordner';
               return '<div class="ep-row" style="' + (isEn ? '' : 'opacity:0.68;') + '">' +
                 '<div class="ep-title" tabindex="0" onclick="loadWishlist(\\'' + escJs(f.id) + '\\')">' +
-                  '<span style="font-size:11px;padding:2px 7px;border-radius:999px;margin-right:6px;background:' + (isEn ? 'rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.18);color:var(--text-muted);border:1px solid rgba(148,163,184,0.3)') + '">' +
-                    (isEn ? '🟢 Aktiv' : '⚪ Pausiert') +
+                  '<span class="ui-inline" style="font-size:11px;padding:2px 7px;border-radius:999px;margin-right:6px;background:' + (isEn ? 'rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.18);color:var(--text-muted);border:1px solid rgba(148,163,184,0.3)') + '">' +
+                    uiIcoClient(isEn ? "dot" : "radio_off", "ui-ico-xs") + '<span>' + (isEn ? 'Aktiv' : 'Pausiert') + '</span>' +
                   '</span>' +
                   '<b style="color:var(--text)">' + esc(f.name) + '</b> <span style="color:var(--text-muted);font-size:11px">(' + count + ' Titel • ' + badgeType + ')</span>' +
                 '</div>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
-                  '<button class="btn ' + (isEn ? 'green' : '') + '" onclick="togglePlaylistFolderTma(\\'' + escJs(f.id) + '\\')">' + (isEn ? '🟢 Ein' : '⚪ Aus') + '</button>' +
-                  '<button class="btn" onclick="loadWishlist(\\'' + escJs(f.id) + '\\')">📂 Öffnen</button>' +
-                  '<button class="btn" onclick="renamePlaylistFolderTma(\\'' + escJs(f.id) + '\\',\\'' + escJs(f.name) + '\\')">✏️ Name</button>' +
-                  '<button class="btn danger" onclick="deletePlaylistFolderTma(\\'' + escJs(f.id) + '\\',\\'' + escJs(f.name) + '\\')">🗑️</button>' +
+                  '<button class="btn ui-inline ' + (isEn ? 'green' : '') + '" onclick="togglePlaylistFolderTma(\\'' + escJs(f.id) + '\\')">' + uiIcoClient(isEn ? "dot" : "radio_off", "ui-ico-xs") + '<span>' + (isEn ? 'Ein' : 'Aus') + '</span></button>' +
+                  '<button class="btn ui-inline" onclick="loadWishlist(\\'' + escJs(f.id) + '\\')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Öffnen</span></button>' +
+                  '<button class="btn ui-inline" onclick="renamePlaylistFolderTma(\\'' + escJs(f.id) + '\\',\\'' + escJs(f.name) + '\\')">' + uiIcoClient("edit", "ui-ico-xs") + '<span>Name</span></button>' +
+                  '<button class="btn danger ui-inline" onclick="deletePlaylistFolderTma(\\'' + escJs(f.id) + '\\',\\'' + escJs(f.name) + '\\')" title="Löschen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>' +
                 '</div>' +
               '</div>';
             }).join("") : '<div style="font-size:12px;color:var(--text-muted)">Noch keine eigenen Playlisten oder Ordner angelegt.</div>') +
@@ -1652,22 +1659,22 @@
           '<div class="panel-box" style="margin-bottom:10px;border-color:' + (activeFolderObj.enabled !== false ? 'rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.35)') + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div>' +
-                '<div style="font-size:13.5px;font-weight:800;color:var(--text)">' + ((activeFolderObj.type === 'playlist' || activeFolderObj.isJsonPlaylist) ? '🎵 Playlist: ' : '📁 Ordner: ') + esc(activeFolderObj.name) + '</div>' +
+                '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:var(--text)">' + uiIcoClient((activeFolderObj.type === 'playlist' || activeFolderObj.isJsonPlaylist) ? "music" : "folder", "ui-ico-sm") + '<span>' + ((activeFolderObj.type === 'playlist' || activeFolderObj.isJsonPlaylist) ? 'Playlist: ' : 'Ordner: ') + esc(activeFolderObj.name) + '</span></div>' +
                 '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">' +
-                  'Status: <b style="color:' + (activeFolderObj.enabled !== false ? '#10b981' : 'var(--text-muted)') + '">' + (activeFolderObj.enabled !== false ? '🟢 In Haupt-Merkliste sichtbar' : '⚪ Ausgeblendet') + '</b>' +
+                  'Status: <b class="ui-inline" style="color:' + (activeFolderObj.enabled !== false ? '#10b981' : 'var(--text-muted)') + '">' + uiIcoClient(activeFolderObj.enabled !== false ? "dot" : "radio_off", "ui-ico-xs") + '<span>' + (activeFolderObj.enabled !== false ? 'In Haupt-Merkliste sichtbar' : 'Ausgeblendet') + '</span></b>' +
                   (activeFolderObj.sourceLabel ? ' • Quelle: ' + esc(activeFolderObj.sourceLabel) : '') +
                 '</div>' +
               '</div>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                 (activeFolderObj.linked && activeFolderObj.tmdbRefId && activeFolderObj.type === 'collection'
-                  ? '<button class="btn purple" onclick="openCollectionView(' + Number(activeFolderObj.tmdbRefId) + ')">🍿 Komplette Filmreihe</button>'
+                  ? '<button class="btn purple ui-inline" onclick="openCollectionView(' + Number(activeFolderObj.tmdbRefId) + ')">' + uiIcoClient("layers", "ui-ico-xs") + '<span>Komplette Filmreihe</span></button>'
                   : '') +
                 (activeFolderObj.linked && activeFolderObj.tmdbRefId && activeFolderObj.type === 'universe'
-                  ? '<button class="btn purple" onclick="openUniverseView(\\'' + escJs(activeFolderObj.tmdbRefId) + '\\')">🌌 Komplettes Universum</button>'
+                  ? '<button class="btn purple ui-inline" onclick="openUniverseView(\\'' + escJs(activeFolderObj.tmdbRefId) + '\\')">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Komplettes Universum</span></button>'
                   : '') +
-                '<button class="btn ' + (activeFolderObj.enabled !== false ? 'green' : 'blue') + '" onclick="togglePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\')">' + (activeFolderObj.enabled !== false ? '🟢 Ausschalten' : '⚪ Einschalten') + '</button>' +
-                '<button class="btn" onclick="renamePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(activeFolderObj.name) + '\\')">✏️ Umbenennen</button>' +
-                '<button class="btn danger" onclick="deletePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(activeFolderObj.name) + '\\')">🗑️ Löschen</button>' +
+                '<button class="btn ui-inline ' + (activeFolderObj.enabled !== false ? 'green' : 'blue') + '" onclick="togglePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\')">' + uiIcoClient(activeFolderObj.enabled !== false ? "dot" : "radio_off", "ui-ico-xs") + '<span>' + (activeFolderObj.enabled !== false ? 'Ausschalten' : 'Einschalten') + '</span></button>' +
+                '<button class="btn ui-inline" onclick="renamePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(activeFolderObj.name) + '\\')">' + uiIcoClient("edit", "ui-ico-xs") + '<span>Umbenennen</span></button>' +
+                '<button class="btn danger ui-inline" onclick="deletePlaylistFolderTma(\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(activeFolderObj.name) + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Löschen</span></button>' +
               '</div>' +
             '</div>' +
           '</div>'
@@ -1691,43 +1698,43 @@
 
         const showSubTypeSelect = (cur !== "cat_movies" && cur !== "cat_series");
         const hasSearchTxt = Boolean(state.wlSearchQuery && state.wlSearchQuery.trim());
-        const quickFilterBarHtml = '<div class="floating-filter-bar" style="margin-bottom:10px;padding:8px 10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">' +
+        const quickFilterBarHtml = '<div class="floating-filter-bar" style="margin-bottom:12px;padding:8px 12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">' +
           '<div style="position:relative;display:flex;align-items:center;min-width:160px;flex:1 1 190px">' +
-            '<input id="wishlistSearchInp" class="tma-input" value="' + esc(state.wlSearchQuery || '') + '" oninput="onWishlistSearchInput(this.value)" placeholder="🔍 In Merkliste suchen..." style="width:100%;padding:6px 28px 6px 10px;border-radius:8px;font-size:12px" />' +
+            '<input id="wishlistSearchInp" class="tma-input" value="' + esc(state.wlSearchQuery || '') + '" oninput="onWishlistSearchInput(this.value)" placeholder="In Merkliste suchen..." style="width:100%;padding:6px 28px 6px 10px;border-radius:8px;font-size:12px" />' +
             '<button type="button" id="wishlistSearchClearBtn" style="position:absolute;right:6px;display:' + (hasSearchTxt ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:2px 4px" onclick="clearWishlistSearchQuickClient()" title="Suchtext löschen">✕</button>' +
           '</div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
             (showSubTypeSelect ? (
               '<select class="mode-filter-select" onchange="setWishlistQuickFilter(this.value)" title="Medientyp in diesem Ordner filtern">' +
-                '<option value="all"' + (state.wlFilterType === "all" || !state.wlFilterType ? " selected" : "") + '>🎞️ Alle Typen</option>' +
-                '<option value="m"' + (state.wlFilterType === "m" ? " selected" : "") + '>🎬 Nur Filme</option>' +
-                '<option value="s"' + (state.wlFilterType === "s" ? " selected" : "") + '>📺 Nur Serien</option>' +
+                '<option value="all"' + (state.wlFilterType === "all" || !state.wlFilterType ? " selected" : "") + '>Alle Typen</option>' +
+                '<option value="m"' + (state.wlFilterType === "m" ? " selected" : "") + '>Nur Filme</option>' +
+                '<option value="s"' + (state.wlFilterType === "s" ? " selected" : "") + '>Nur Serien</option>' +
               '</select>'
             ) : '') +
             '<select class="sort-select" onchange="setWishlistQuickSort(this.value)" title="Merkliste sortieren">' +
-              '<option value="added_desc"' + (state.wlSort === "added_desc" || !state.wlSort ? " selected" : "") + '>🕒 Hinzugefügt: Neueste</option>' +
-              '<option value="added_asc"' + (state.wlSort === "added_asc" ? " selected" : "") + '>🕰️ Hinzugefügt: Älteste</option>' +
-              '<option value="rating_desc"' + (state.wlSort === "rating_desc" ? " selected" : "") + '>⭐ TMDb-Bewertung (Höchste)</option>' +
-              '<option value="rating_asc"' + (state.wlSort === "rating_asc" ? " selected" : "") + '>⭐ TMDb-Bewertung (Niedrigste)</option>' +
-              '<option value="year_desc"' + (state.wlSort === "year_desc" ? " selected" : "") + '>📅 Erscheinungsjahr (Neueste)</option>' +
-              '<option value="year_asc"' + (state.wlSort === "year_asc" ? " selected" : "") + '>📅 Erscheinungsjahr (Älteste)</option>' +
-              '<option value="title_asc"' + (state.wlSort === "title_asc" ? " selected" : "") + '>🔤 Alphabetisch (A–Z)</option>' +
-              '<option value="title_desc"' + (state.wlSort === "title_desc" ? " selected" : "") + '>🔤 Alphabetisch (Z–A)</option>' +
+              '<option value="added_desc"' + (state.wlSort === "added_desc" || !state.wlSort ? " selected" : "") + '>Hinzugefügt: Neueste</option>' +
+              '<option value="added_asc"' + (state.wlSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste</option>' +
+              '<option value="rating_desc"' + (state.wlSort === "rating_desc" ? " selected" : "") + '>Bewertung (Höchste)</option>' +
+              '<option value="rating_asc"' + (state.wlSort === "rating_asc" ? " selected" : "") + '>Bewertung (Niedrigste)</option>' +
+              '<option value="year_desc"' + (state.wlSort === "year_desc" ? " selected" : "") + '>Erscheinungsjahr (Neueste)</option>' +
+              '<option value="year_asc"' + (state.wlSort === "year_asc" ? " selected" : "") + '>Erscheinungsjahr (Älteste)</option>' +
+              '<option value="title_asc"' + (state.wlSort === "title_asc" ? " selected" : "") + '>Alphabetisch (A–Z)</option>' +
+              '<option value="title_desc"' + (state.wlSort === "title_desc" ? " selected" : "") + '>Alphabetisch (Z–A)</option>' +
             '</select>' +
-            '<button type="button" class="btn ' + (isAzVisible ? 'active' : '') + '" style="padding:5px 9px;font-size:11.5px" onclick="toggleWishlistAzBarClient()" title="Alphabetischen A–Z Schnellfilter ein-/ausblenden">🔤 A–Z' + (curWlLetter !== "ALL" ? ' (' + curWlLetter + ')' : ' ▾') + '</button>' +
-            '<button type="button" class="btn ' + (isGridMode ? 'active' : '') + '" style="padding:5px 9px;font-size:11.5px" onclick="setWishlistViewMode(\\'grid\\')" title="Als Poster-Raster anzeigen">🖼️ Poster</button>' +
-            '<button type="button" class="btn ' + (!isGridMode ? 'active' : '') + '" style="padding:5px 9px;font-size:11.5px" onclick="setWishlistViewMode(\\'list\\')" title="Als kompakte Liste mit Episoden-Auswahl anzeigen">📋 Liste</button>' +
-            (hasActiveWlFilters ? '<button type="button" class="btn danger" style="padding:5px 9px;font-size:11.5px" onclick="resetWishlistFiltersQuickClient()" title="Suchtext & Filter zurücksetzen">↺ Reset</button>' : '') +
+            '<button type="button" class="btn ' + (isAzVisible ? 'active' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="toggleWishlistAzBarClient()" title="Alphabetischen A–Z Schnellfilter ein-/ausblenden">A–Z' + (curWlLetter !== "ALL" ? ' (' + curWlLetter + ')' : ' ▾') + '</button>' +
+            '<button type="button" class="btn ' + (isGridMode ? 'active' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="setWishlistViewMode(\\'grid\\')" title="Als Poster-Raster anzeigen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Poster</button>' +
+            '<button type="button" class="btn ' + (!isGridMode ? 'active' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="setWishlistViewMode(\\'list\\')" title="Als kompakte Liste mit Episoden-Auswahl anzeigen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>Liste</button>' +
+            (hasActiveWlFilters ? '<button type="button" class="btn danger" style="padding:5px 10px;font-size:11.5px" onclick="resetWishlistFiltersQuickClient()" title="Suchtext & Filter zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>' : '') +
           '</div>' +
         '</div>';
 
         root.innerHTML = '<div class="section">' +
           '<div class="section-title">' +
-            '<span>💾 Merkliste & Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:7px"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>Merkliste & Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-              '<button class="btn blue" onclick="createNewFolderPrompt(true)">➕ Neue Playlist</button>' +
-              '<button class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()">🗂️ Ordner & Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' +
-              '<button class="btn" onclick="goHome()">🏠 Katalog</button>' +
+              '<button class="btn blue" onclick="createNewFolderPrompt(true)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Neue Playlist</button>' +
+              '<button class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ordner & Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' +
+              '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Katalog</button>' +
             '</div>' +
           '</div>' +
           '<div class="chip-grid" style="margin-bottom:8px">' + folderBtns + '</div>' +
@@ -1743,13 +1750,14 @@
 
       let wishlistCacheLoadedAt = 0;
       let wishlistCacheChatId = "";
+      const WISHLIST_FRESH_TTL_MS = 600000;
       function isClientWishlistCacheFresh(cid) {
         const curCid = String(cid !== undefined ? cid : (chatId || ""));
         return Boolean(
           curCid &&
           wishlistCacheLoadedAt > 0 &&
           wishlistCacheChatId === curCid &&
-          (Date.now() - wishlistCacheLoadedAt) < 120000
+          (Date.now() - wishlistCacheLoadedAt) < WISHLIST_FRESH_TTL_MS
         );
       }
       function markClientWishlistCacheFresh(cid) {
@@ -1780,7 +1788,7 @@
         const key = getWishlistStorageKey(cid);
         if (!key) return;
         try {
-          if (Array.isArray(items) && items.length <= 800) {
+          if (Array.isArray(items) && items.length <= 1200) {
             localStorage.setItem(key, JSON.stringify({
               ts: Date.now(),
               items,
@@ -1788,6 +1796,45 @@
             }));
           }
         } catch (_e) {}
+      }
+      function computeWishlistSignatureClient(items, folders) {
+        const arr = Array.isArray(items) ? items : [];
+        const fArr = Array.isArray(folders) ? folders : [];
+        const parts = [String(arr.length), String(fArr.length)];
+        for (let i = 0; i < arr.length; i++) {
+          const it = arr[i];
+          if (it) parts.push(String(it.uid || it.tmdbId || "") + ":" + String(it.folderId || ""));
+        }
+        return parts.join("|");
+      }
+      function syncSavedKeysFromWishlistItemsClient(itemsArr) {
+        savedKeysSet.clear();
+        (Array.isArray(itemsArr) ? itemsArr : []).forEach(it => {
+          if (!it) return;
+          if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
+          else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
+          else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
+            savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
+          }
+        });
+        if (state.isAuthenticated && chatId && chatId !== "guest") {
+          savedKeysHydratedChatId = String(chatId);
+        }
+      }
+      function hydrateWishlistFromStorageSyncClient(cid) {
+        const curCid = String(cid !== undefined ? cid : (chatId || ""));
+        if (!curCid || curCid === "guest") return false;
+        if (wishlistCacheLoadedAt > 0 && wishlistCacheChatId === curCid && Array.isArray(state.cachedWishlistItems)) {
+          return true;
+        }
+        const stored = readPersistedWishlistSwrClient(curCid);
+        if (!stored) return false;
+        state.cachedWishlistItems = stored.items;
+        state.cachedWishlistFolders = Array.isArray(stored.folders) ? stored.folders : [];
+        wishlistCacheChatId = curCid;
+        wishlistCacheLoadedAt = Number(stored.ts) || 0;
+        syncSavedKeysFromWishlistItemsClient(stored.items);
+        return true;
       }
       function invalidateClientWishlistCache() {
         const prevCid = wishlistCacheChatId || String(chatId || "");
@@ -1798,12 +1845,60 @@
           if (k) localStorage.removeItem(k);
         } catch (_e) {}
       }
-      window.isClientWishlistCacheFresh = isClientWishlistCacheFresh;
-      window.markClientWishlistCacheFresh = markClientWishlistCacheFresh;
-      window.invalidateClientWishlistCache = invalidateClientWishlistCache;
 
       let wishlistFetchInflightPromise = null;
       let wishlistFetchInflightChatId = "";
+
+      async function ensureWishlistDataCachedClient(opts) {
+        const options = opts && typeof opts === "object" ? opts : {};
+        const curCid = String(options.cid !== undefined ? options.cid : (chatId || ""));
+        if (!curCid || curCid === "guest" || !state.isAuthenticated) {
+          return { ok: false, changed: false, fromCache: true };
+        }
+        hydrateWishlistFromStorageSyncClient(curCid);
+        if (!options.forceRefresh && isClientWishlistCacheFresh(curCid)) {
+          return { ok: true, changed: false, fromCache: true };
+        }
+        const prevSig = computeWishlistSignatureClient(state.cachedWishlistItems, state.cachedWishlistFolders);
+        try {
+          if (!wishlistFetchInflightPromise || wishlistFetchInflightChatId !== curCid) {
+            const reqCid = curCid;
+            wishlistFetchInflightChatId = reqCid;
+            wishlistFetchInflightPromise = apiFetchJson(API_BASE + "/wishlist").finally(() => {
+              if (wishlistFetchInflightChatId === reqCid) {
+                wishlistFetchInflightPromise = null;
+                wishlistFetchInflightChatId = "";
+              }
+            });
+          }
+          const r = await wishlistFetchInflightPromise;
+          if (!r || !Array.isArray(r.items) || String(chatId || "") !== curCid) {
+            return { ok: false, changed: false, fromCache: false };
+          }
+          const allItems = r.items;
+          const folders = Array.isArray(r.folders) ? r.folders : [];
+          state.cachedWishlistItems = allItems;
+          state.cachedWishlistFolders = folders;
+          wishlistCacheLoadedAt = Date.now();
+          wishlistCacheChatId = curCid;
+          writePersistedWishlistSwrClient(curCid, allItems, folders);
+          syncSavedKeysFromWishlistItemsClient(allItems);
+          const nextSig = computeWishlistSignatureClient(allItems, folders);
+          const changed = nextSig !== prevSig;
+          if (changed && typeof options.onUpdated === "function") {
+            options.onUpdated(allItems, folders);
+          }
+          return { ok: true, changed, fromCache: false };
+        } catch (_e) {
+          return { ok: false, changed: false, fromCache: false };
+        }
+      }
+      window.isClientWishlistCacheFresh = isClientWishlistCacheFresh;
+      window.markClientWishlistCacheFresh = markClientWishlistCacheFresh;
+      window.invalidateClientWishlistCache = invalidateClientWishlistCache;
+      window.computeWishlistSignatureClient = computeWishlistSignatureClient;
+      window.hydrateWishlistFromStorageSyncClient = hydrateWishlistFromStorageSyncClient;
+      window.ensureWishlistDataCachedClient = ensureWishlistDataCachedClient;
 
       async function loadWishlist(folderFilter, forceRefresh = false) {
         const myViewReqSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
@@ -1849,7 +1944,7 @@
             hydratedFromStorage = true;
           }
         }
-        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < 120000;
+        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < WISHLIST_FRESH_TTL_MS;
         if (!forceRefresh && isFreshWishlistCache) {
           renderWishlistViewDomOnly();
           return;
@@ -2223,7 +2318,7 @@
         state.currentView = "settings";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         updateMediaModeIndicatorDom();
-        setBusyState(true, "⚙️ Lade Einstellungen...");
+        setBusyState(true, "Lade Einstellungen...");
         try {
           const r = await apiFetchJson(API_BASE + "/settings");
           if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
@@ -2232,7 +2327,7 @@
           const root = document.getElementById("appRoot");
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
             if (root) {
-              root.innerHTML = '<div class="section"><div class="panel-box" style="border-color:rgba(248,113,113,0.45)"><div class="section-title"><span>⚠️ Einstellungen konnten nicht geladen werden</span><button class="btn" onclick="goHome()">🏠 Katalog</button></div><p style="font-size:12.5px;color:#fca5a5">' + esc(r?.error || "Sitzung abgelaufen oder Server vorübergehend nicht erreichbar.") + '</p></div></div>';
+              root.innerHTML = '<div class="section"><div class="panel-box" style="border-color:rgba(248,113,113,0.45)"><div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico-sm") + '<span>Einstellungen konnten nicht geladen werden</span></span><button class="btn ui-inline" onclick="goHome()">' + uiIcoClient("home", "ui-ico-xs") + '<span>Katalog</span></button></div><p style="font-size:12.5px;color:#fca5a5">' + esc(r?.error || "Sitzung abgelaufen oder Server vorübergehend nicht erreichbar.") + '</p></div></div>';
             }
             return;
           }
@@ -2258,30 +2353,30 @@
 
           root.innerHTML = '<div class="section">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
-              '<button class="btn" onclick="goHome()" style="padding:7px 14px;font-size:12.5px">⬅️ Zurück zum Katalog (' + (state.type === 's' ? '📺 Serien' : '🎬 Filme') + ')</button>' +
+              '<button class="btn ui-inline" onclick="goHome()" style="padding:7px 14px;font-size:12.5px">' + uiIcoClient("arrow_left", "ui-ico-xs") + '<span>Zurück zum Katalog (' + (state.type === 's' ? 'Serien' : 'Filme') + ')</span></button>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (curTab === 'general' ? 'blue' : '') + '" data-settings-tab-btn="general" onclick="switchSettingsSectionTabClient(\\'general\\')">🎛️ Allgemein & Account</button>' +
-                '<button type="button" class="btn ' + (curTab === 'delivery' ? 'blue' : '') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">📤 Telegram-Versand</button>' +
-                '<button type="button" class="btn ' + (curTab === 'shortcuts' ? 'blue' : '') + '" data-settings-tab-btn="shortcuts" onclick="switchSettingsSectionTabClient(\\'shortcuts\\')">⚡ Bot-Befehle</button>' +
-                '<button type="button" class="btn ' + (curTab === 'all' ? 'blue' : '') + '" data-settings-tab-btn="all" onclick="switchSettingsSectionTabClient(\\'all\\')">📋 Alle zeigen</button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'general' ? 'blue' : '') + '" data-settings-tab-btn="general" onclick="switchSettingsSectionTabClient(\\'general\\')">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Allgemein & Account</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'delivery' ? 'blue' : '') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">' + uiIcoClient("send", "ui-ico-xs") + '<span>Telegram-Versand</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'shortcuts' ? 'blue' : '') + '" data-settings-tab-btn="shortcuts" onclick="switchSettingsSectionTabClient(\\'shortcuts\\')">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Bot-Befehle</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'all' ? 'blue' : '') + '" data-settings-tab-btn="all" onclick="switchSettingsSectionTabClient(\\'all\\')">' + uiIcoClient("list", "ui-ico-xs") + '<span>Alle zeigen</span></button>' +
               '</div>' +
             '</div>' +
 
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
             '<div class="panel-box">' +
               '<div class="section-title">' +
-                '<span>🔐 Account & Sicherheit (' + (isAuth ? ('Verbunden: ID ' + esc(u.telegramId)) : '👤 Gast-Modus') + ')</span>' +
+                '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>Account & Sicherheit (' + (isAuth ? ('Verbunden: ID ' + esc(u.telegramId)) : 'Gast-Modus') + ')</span></span>' +
                 '<div style="display:flex;gap:6px">' +
-                  (u.isAdmin ? '<button class="btn blue" onclick="loadAdminPanelView()">👑 Admin-Panel</button>' : '') +
-                  '<button class="btn purple" onclick="openAccountModal()">🔑 ' + (isAuth ? (u.hasPasswordAccount ? 'Zugangsdaten verwalten' : 'Passwort festlegen') : 'Jetzt einloggen') + '</button>' +
+                  (u.isAdmin ? '<button class="btn blue ui-inline" onclick="loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-xs") + '<span>Admin-Panel</span></button>' : '') +
+                  '<button class="btn purple ui-inline" onclick="openAccountModal()">' + uiIcoClient("key", "ui-ico-xs") + '<span>' + (isAuth ? (u.hasPasswordAccount ? 'Zugangsdaten verwalten' : 'Passwort festlegen') : 'Jetzt einloggen') + '</span></button>' +
                 '</div>' +
               '</div>' +
               '<p style="font-size:12px;color:var(--muted);line-height:1.5">' +
                 (isAuth
                   ? (u.hasPasswordAccount
-                      ? '✅ Dein Account ist als <b>' + esc(u.customUsername) + '</b> mit Passwort geschützt. Du kannst dich von jedem Gerät und Browser einloggen.'
-                      : '💡 Du bist über Telegram angemeldet. Lege optional einen <b>Benutzernamen & Passwort</b> fest, um dich auch im normalen Webbrowser einzuloggen.')
-                  : '⚠️ Im Gast-Modus wird keine persönliche Merkliste synchronisiert. Melde dich an, um deine Favoriten und Einstellungen dauerhaft zu speichern.') +
+                      ? 'Dein Account ist als <b>' + esc(u.customUsername) + '</b> mit Passwort geschützt. Du kannst dich von jedem Gerät und Browser einloggen.'
+                      : 'Du bist über Telegram angemeldet. Lege optional einen <b>Benutzernamen & Passwort</b> fest, um dich auch im normalen Webbrowser einzuloggen.')
+                  : 'Im Gast-Modus wird keine persönliche Merkliste synchronisiert. Melde dich an, um deine Favoriten und Einstellungen dauerhaft zu speichern.') +
               '</p>' +
             '</div>' +
             '</div>' +
@@ -2293,25 +2388,25 @@
               const customHookUrl = window.location.origin + "/api/telegram/custom-webhook" + (deliv.customBotToken ? ("?botToken=" + encodeURIComponent(deliv.customBotToken)) : "");
               return '<div class="panel-box">' +
                 '<div class="section-title">' +
-                  '<span>📤 Standard-Versandziel & Gruppen-Zustellung</span>' +
+                  '<span class="ui-inline">' + uiIcoClient("send", "ui-ico-sm") + '<span>Standard-Versandziel & Gruppen-Zustellung</span></span>' +
                   '<span style="font-size:11px;color:#0284c7;font-weight:700">Tipp: /id in Gruppe zeigt Chat-ID</span>' +
                 '</div>' +
                 '<p style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:10px">' +
-                  'Bestimme, wohin Filme & Serien standardmäßig gesendet werden: in deinen <b>💬 Bot-Privatchat</b>, in eine <b>👥 eigene Ziel-Gruppe</b> oder über deinen <b>🤖 eigenen Telegram-Bot</b>.' +
+                  'Bestimme, wohin Filme & Serien standardmäßig gesendet werden: in deinen <b>Bot-Privatchat</b>, in eine <b>eigene Ziel-Gruppe</b> oder über deinen <b>eigenen Telegram-Bot</b>.' +
                 '</p>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-                  '<button class="btn ' + (dMode === 'dm' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'dm\\'});loadSettingsView()">💬 Bot-Privatchat</button>' +
-                  '<button class="btn ' + (dMode === 'group' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'group\\'});loadSettingsView()">👥 Eigene Ziel-Gruppe</button>' +
-                  '<button class="btn ' + (dMode === 'custom_bot' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'custom_bot\\'});loadSettingsView()">🤖 Eigener Bot</button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'dm' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'dm\\'});loadSettingsView()">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Privatchat</span></button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'group' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'group\\'});loadSettingsView()">' + uiIcoClient("users", "ui-ico-xs") + '<span>Eigene Ziel-Gruppe</span></button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'custom_bot' ? 'blue' : '') + '" onclick="saveDeliveryPreferencesClient({targetMode:\\'custom_bot\\'});loadSettingsView()">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
                 '</div>' +
                 (isInTelegram ? (
                   '<div style="margin-bottom:12px;padding:9px 10px;border-radius:10px;background:rgba(14,165,233,0.06);border:1px solid rgba(56,189,248,0.18)">' +
-                    '<div style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:4px">📲 Verhalten direkt nach dem Senden (Telegram Mini-App)</div>' +
+                    '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Verhalten direkt nach dem Senden (Telegram Mini-App)</span></div>' +
                     '<div style="font-size:11px;color:var(--muted);margin-bottom:7px">Springt automatisch zur gesendeten Nachricht im Telegram-Chat, damit man sofort sieht, dass der Bot geliefert hat.</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                      '<button class="btn ' + ((deliv.afterSendAction || 'open_minimize') === 'open_minimize' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_minimize\\'});loadSettingsView()">💬 Nachricht öffnen &amp; Minimieren</button>' +
-                      '<button class="btn ' + (deliv.afterSendAction === 'open_close' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_close\\'});loadSettingsView()">✖️ Öffnen &amp; Mini-App schließen</button>' +
-                      '<button class="btn ' + (deliv.afterSendAction === 'stay' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'stay\\'});loadSettingsView()">📌 In Mini-App bleiben</button>' +
+                      '<button class="btn ui-inline ' + ((deliv.afterSendAction || 'open_minimize') === 'open_minimize' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_minimize\\'});loadSettingsView()">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nachricht öffnen &amp; Minimieren</span></button>' +
+                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'open_close' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_close\\'});loadSettingsView()">' + uiIcoClient("x", "ui-ico-xs") + '<span>Öffnen &amp; Mini-App schließen</span></button>' +
+                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'stay' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'stay\\'});loadSettingsView()">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In Mini-App bleiben</span></button>' +
                     '</div>' +
                   '</div>'
                 ) : '') +
@@ -2327,14 +2422,14 @@
                   });
                   return '<div style="margin-bottom:12px;padding:9px 10px;border-radius:10px;background:rgba(139,92,246,0.08);border:1px solid rgba(167,139,250,0.24)">' +
                     '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">' +
-                      '<div style="font-size:11.5px;font-weight:700;color:var(--text)">🗂️ Automatisches Themen-Routing (Bot API 9.3–10.5)</div>' +
-                      (allTopics.length > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetDeliveryTopicMapClient(true)">🔄 Zuordnung zurücksetzen (' + allTopics.length + ')</button>' : '') +
+                      '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:var(--text)">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Automatisches Themen-Routing (Bot API 9.3–10.5)</span></div>' +
+                      (allTopics.length > 0 ? '<button type="button" class="btn danger ui-inline" style="padding:3px 8px;font-size:10.5px" onclick="resetDeliveryTopicMapClient(true)">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Zuordnung zurücksetzen (' + allTopics.length + ')</span></button>' : '') +
                     '</div>' +
                     '<div style="font-size:11px;color:var(--muted);margin-bottom:7px">Sortiert gesendete Filme &amp; Serien automatisch in eigene Telegram-Themen (Privatchat-Topics oder Forum-Zielgruppe). Im Bot steuerbar über <code>/themen</code>.</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:' + (allTopics.length > 0 ? '8px' : '0') + '">' +
-                      '<button type="button" class="btn ' + (tMode === 'off' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'off\\',true)">⚪ Aus / Manuell</button>' +
-                      '<button type="button" class="btn ' + (tMode === 'by_type' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'by_type\\',true)">🎬 Filme &amp; 📺 Serien</button>' +
-                      '<button type="button" class="btn ' + (tMode === 'per_series' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'per_series\\',true)">📺 Pro Serie ein Thema</button>' +
+                      '<button type="button" class="btn ui-inline ' + (tMode === 'off' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'off\\',true)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus / Manuell</span></button>' +
+                      '<button type="button" class="btn ui-inline ' + (tMode === 'by_type' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'by_type\\',true)">' + uiIcoClient("film", "ui-ico-xs") + '<span>Filme &amp;</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Serien</span></button>' +
+                      '<button type="button" class="btn ui-inline ' + (tMode === 'per_series' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'per_series\\',true)">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie ein Thema</span></button>' +
                     '</div>' +
                     (allTopics.length > 0 ? (
                       '<div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08)">' +
@@ -2346,46 +2441,46 @@
                 })() +
                 '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:10px">' +
                   '<div>' +
-                    '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">👥 Ziel-Gruppen Chat-ID (z.B. -100...):</div>' +
+                    '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("users", "ui-ico-xs") + '<span>Ziel-Gruppen Chat-ID (z.B. -100...):</span></div>' +
                     '<input id="settingsTargetGroupIdInp" class="tma-input" value="' + esc(deliv.targetGroupChatId || '') + '" placeholder="-1001234567890" style="width:100%" />' +
                   '</div>' +
                   '<div>' +
-                    '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">🧵 Topic / Thread-ID in Ziel-Gruppe (optional):</div>' +
+                    '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Topic / Thread-ID in Ziel-Gruppe (optional):</span></div>' +
                     '<input id="settingsTargetTopicIdInp" class="tma-input" value="' + esc(deliv.targetTopicId || '') + '" placeholder="z.B. 42" style="width:100%" />' +
                   '</div>' +
                   '<div>' +
-                    '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">📦 Quellgruppen-ID (optional):</div>' +
+                    '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("box", "ui-ico-xs") + '<span>Quellgruppen-ID (optional):</span></div>' +
                     '<input id="settingsSourceBridgeIdInp" class="tma-input" value="' + esc(deliv.sourceBridgeChatId || '') + '" placeholder="Automatisch oder ID eintragen" style="width:100%" />' +
                   '</div>' +
                   '<div>' +
-                    '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">🤖 Eigenes Bot-Token (@BotFather, optional):</div>' +
+                    '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigenes Bot-Token (@BotFather, optional):</span></div>' +
                     '<div style="display:flex;gap:4px;align-items:center">' +
                       '<input id="settingsCustomBotTokenInp" class="tma-input" type="password" value="' + esc(deliv.customBotToken || '') + '" placeholder="123456789:ABCdef..." style="width:100%" />' +
-                      '<button type="button" class="btn" style="padding:7px 9px;font-size:12px" onclick="togglePasswordVisibilityClient(\\'settingsCustomBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">👁️</button>' +
+                      '<button type="button" class="btn ui-inline" style="padding:7px 9px;font-size:12px" onclick="togglePasswordVisibilityClient(\\'settingsCustomBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
                     '</div>' +
                   '</div>' +
                 '</div>' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-                  '<button class="btn green" onclick="verifyAndConnectCustomBotInSettingsClient()">💾 Einstellungen speichern & Bot verbinden</button>' +
+                  '<button class="btn green ui-inline" onclick="verifyAndConnectCustomBotInSettingsClient()">' + uiIcoClient("save", "ui-ico-xs") + '<span>Einstellungen speichern & Bot verbinden</span></button>' +
                   '<span style="font-size:11px;color:var(--muted)">Webhook: <code>' + esc(customHookUrl) + '</code></span>' +
                 '</div>' +
-                '<div id="customBotVerifyStatus" style="font-size:12px;color:#0284c7;margin-top:6px">' +
-                  (deliv.customBotUsername ? ('✅ Aktiver eigener Bot: @' + esc(deliv.customBotUsername)) : '') +
+                '<div id="customBotVerifyStatus" class="ui-inline" style="font-size:12px;color:#0284c7;margin-top:6px">' +
+                  (deliv.customBotUsername ? (uiIcoClient("check", "ui-ico-xs") + '<span>Aktiver eigener Bot: @' + esc(deliv.customBotUsername) + '</span>') : '') +
                 '</div>' +
                 '<div class="sidebar-sub-divider" style="margin-top:12px;padding-top:10px">' +
                   '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                     '<div>' +
-                      '<div style="font-size:12px;font-weight:700;color:var(--text)">🧹 Aufbewahrungsdauer für Zustell-Protokolle</div>' +
+                      '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--text)">' + uiIcoClient("clock", "ui-ico-xs") + '<span>Aufbewahrungsdauer für Zustell-Protokolle</span></div>' +
                       '<div style="font-size:11px;color:var(--muted)">Ältere Zustell-Einträge werden nach Ablauf automatisch bereinigt.</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
                       '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 7 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(7)">7 Tage</button>' +
                       '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 30 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(30)">30 Tage</button>' +
                       '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 90 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(90)">90 Tage</button>' +
-                      '<button type="button" class="btn danger" style="padding:4px 8px;font-size:11px" onclick="clearTmaActivityLogClient()" title="Zustellprotokoll sofort leeren">🗑️ Protokoll leeren</button>' +
+                      '<button type="button" class="btn danger ui-inline" style="padding:4px 8px;font-size:11px" onclick="clearTmaActivityLogClient()" title="Zustellprotokoll sofort leeren">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Protokoll leeren</span></button>' +
                     '</div>' +
                   '</div>' +
-                  '<div style="font-size:10.5px;color:#0284c7;margin-bottom:6px">⚡ Aktive KV-TTL: <code>' + (Number(deliv.retentionDays || 30) * 86400) + 's</code> (' + Number(deliv.retentionDays || 30) + ' Tage Auto-Prune in <code>env.MOVIE_SAVED</code>)</div>' +
+                  '<div class="ui-inline" style="font-size:10.5px;color:#0284c7;margin-bottom:6px">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Aktive KV-TTL: <code>' + (Number(deliv.retentionDays || 30) * 86400) + 's</code> (' + Number(deliv.retentionDays || 30) + ' Tage Auto-Prune in <code>env.MOVIE_SAVED</code>)</span></div>' +
                   '<div id="tmaActivityLogMount"><div style="font-size:11px;color:var(--muted)">Lade letzte Zustell-Aktivitäten...</div></div>' +
                 '</div>' +
               '</div>' +
@@ -2396,16 +2491,16 @@
             '<div data-settings-sec="shortcuts" style="display:' + showSec('shortcuts') + '">' +
             '<div class="panel-box">' +
               '<div class="section-title">' +
-                '<span>⚡ Telegram-Bot Schnellbefehls-Übersicht</span>' +
+                '<span class="ui-inline">' + uiIcoClient("bolt", "ui-ico-sm") + '<span>Telegram-Bot Schnellbefehls-Übersicht</span></span>' +
                 '<span style="font-size:11px;color:#0284c7;font-weight:700">f = Film • s = Serie</span>' +
               '</div>' +
               '<p style="font-size:12px;color:var(--muted);margin-bottom:6px">Nutze diese Kurzbefehle jederzeit direkt im Telegram-Bot-Chat (optional auch mit Genre dahinter, z. B. <code>/t f Action</code>):</p>' +
               '<div class="shortcut-cheat-grid">' +
-                '<div class="shortcut-cheat-card"><b>🔥 Trending (Filme & Serien)</b><code>/t f   • /trnd f   • /trend f   • /trending f</code><br><code>/t s   • /trnd s   • /trend s   • /trending s</code></div>' +
-                '<div class="shortcut-cheat-card"><b>🌟 Populär / Beliebt</b><code>/p f   • /pop f    • /popular f • /populär f</code><br><code>/p s   • /pop s    • /popular s • /populär s</code></div>' +
-                '<div class="shortcut-cheat-card"><b>💎 Geheimtipps (Secret Gems)</b><code>/sc f  • /sec f    • /secret f  • /geheim f</code><br><code>/sc s  • /sec s    • /secret s  • /geheim s</code></div>' +
-                '<div class="shortcut-cheat-card"><b>🎲 Zufalls-Tipp (mit Genre optional)</b><code>/r f   • /rand f   • /random f  • /r f Action</code><br><code>/r s   • /rand s   • /random s  • /r s Sci-Fi</code></div>' +
-                '<div class="shortcut-cheat-card"><b>🗂️ Themen &amp; Chat-IDs (Bot API 9.3–10.5)</b><code>/themen • /topics</code> (Auto-Themen steuern)<br><code>/id     • /chatid</code> (Chat- &amp; Topic-ID kopieren)</div>' +
+                '<div class="shortcut-cheat-card"><b class="ui-inline">' + uiIcoClient("flame", "ui-ico-xs") + '<span>Trending (Filme & Serien)</span></b><code>/t f   • /trnd f   • /trend f   • /trending f</code><br><code>/t s   • /trnd s   • /trend s   • /trending s</code></div>' +
+                '<div class="shortcut-cheat-card"><b class="ui-inline">' + uiIcoClient("star", "ui-ico-xs") + '<span>Populär / Beliebt</span></b><code>/p f   • /pop f    • /popular f • /populär f</code><br><code>/p s   • /pop s    • /popular s • /populär s</code></div>' +
+                '<div class="shortcut-cheat-card"><b class="ui-inline">' + uiIcoClient("gem", "ui-ico-xs") + '<span>Geheimtipps (Secret Gems)</span></b><code>/sc f  • /sec f    • /secret f  • /geheim f</code><br><code>/sc s  • /sec s    • /secret s  • /geheim s</code></div>' +
+                '<div class="shortcut-cheat-card"><b class="ui-inline">' + uiIcoClient("dice", "ui-ico-xs") + '<span>Zufalls-Tipp (mit Genre optional)</span></b><code>/r f   • /rand f   • /random f  • /r f Action</code><br><code>/r s   • /rand s   • /random s  • /r s Sci-Fi</code></div>' +
+                '<div class="shortcut-cheat-card"><b class="ui-inline">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Themen &amp; Chat-IDs (Bot API 9.3–10.5)</span></b><code>/themen • /topics</code> (Auto-Themen steuern)<br><code>/id     • /chatid</code> (Chat- &amp; Topic-ID kopieren)</div>' +
               '</div>' +
             '</div>' +
             '</div>' +
@@ -2413,7 +2508,7 @@
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
             '<div class="panel-box">' +
               '<div class="section-title">' +
-                '<span>🎬 Instant-Trailer Provider (Direktwiedergabe aus der Übersicht)</span>' +
+                '<span class="ui-inline">' + uiIcoClient("film", "ui-ico-sm") + '<span>Instant-Trailer Provider (Direktwiedergabe aus der Übersicht)</span></span>' +
                 '<span style="font-size:11.5px;color:var(--muted);font-weight:700">Aktiv: <b style="color:var(--text)">' + esc(getTrailerProviderLabel(trailerProvider)) + '</b></span>' +
               '</div>' +
               '<p style="font-size:12px;color:var(--muted);margin-bottom:8px">Wähle deinen bevorzugten Video-Anbieter, wenn du auf einer Film-/Serienkarte direkt auf <b>▶ Trailer</b> tippst:</p>' +
@@ -2427,19 +2522,19 @@
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
             (isAuth ? (
               '<div class="panel-box">' +
-                '<div class="section-title"><span>🌐 Optionale TMDB-Konto Synchronisierung</span>' +
-                  (sync.enabled ? '<span style="color:#34d399;font-size:12px">✅ Verbunden als ' + esc(sync.username || 'TMDB-User') + '</span>' : '<span style="color:#aaa;font-size:12px">Optional</span>') +
+                '<div class="section-title"><span class="ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>Optionale TMDB-Konto Synchronisierung</span></span>' +
+                  (sync.enabled ? '<span class="ui-inline" style="color:#34d399;font-size:12px">' + uiIcoClient("check", "ui-ico-xs") + '<span>Verbunden als ' + esc(sync.username || 'TMDB-User') + '</span></span>' : '<span style="color:#aaa;font-size:12px">Optional</span>') +
                 '</div>' +
                 '<p style="font-size:12px;color:#aaa;margin-bottom:10px">Verbinde optional dein persönliches TheMovieDB-Konto, um deine TMDB-Watchlist & Favoriten automatisch mit deiner Bot-Merkliste zu synchronisieren.</p>' +
                 (sync.enabled ? (
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                    '<button class="btn green" onclick="runTmdbSyncNow()">🔄 Jetzt Watchlist & Favoriten synchronisieren</button>' +
-                    '<button class="btn danger" onclick="disconnectTmdbSync()">🔌 TMDB-Verbindung trennen</button>' +
+                    '<button class="btn green ui-inline" onclick="runTmdbSyncNow()">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Jetzt Watchlist & Favoriten synchronisieren</span></button>' +
+                    '<button class="btn danger ui-inline" onclick="disconnectTmdbSync()">' + uiIcoClient("unlink", "ui-ico-xs") + '<span>TMDB-Verbindung trennen</span></button>' +
                   '</div>'
                 ) : (
                   '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                    '<button class="btn red" onclick="startTmdbAuth()">🔗 1. Mit TMDB verbinden (Login öffnen)</button>' +
-                    (state.pendingTmdbToken ? '<button class="btn green" onclick="completeTmdbAuth()">✅ 2. Nach Freigabe hier bestätigen</button>' : '') +
+                    '<button class="btn red ui-inline" onclick="startTmdbAuth()">' + uiIcoClient("link", "ui-ico-xs") + '<span>1. Mit TMDB verbinden (Login öffnen)</span></button>' +
+                    (state.pendingTmdbToken ? '<button class="btn green ui-inline" onclick="completeTmdbAuth()">' + uiIcoClient("check", "ui-ico-xs") + '<span>2. Nach Freigabe hier bestätigen</span></button>' : '') +
                   '</div>'
                 )) +
                 '<div id="tmdbSyncStatus" style="font-size:12px;color:#fbbf24;margin-top:8px"></div>' +
