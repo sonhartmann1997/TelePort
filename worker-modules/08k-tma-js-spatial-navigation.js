@@ -732,8 +732,19 @@
                       : (isRightSubPanelOpen || isRightElevatorActive)
                         ? elevEl
                         : document.body;
+        const isDetailCurtainClosedNow = Boolean(
+          scopeRoot === modalEl &&
+          typeof isDetailCurtainCollapsedClient === "function" &&
+          isDetailCurtainCollapsedClient()
+        );
+        const curFocusInHeaderNow = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          topUnifiedHeader &&
+          topUnifiedHeader.contains(currentSpatialEl)
+        );
         let nodes = Array.from(scopeRoot.querySelectorAll(FOCUSABLE_SELECTOR));
-        if (scopeRoot === modalEl && !state.sidebarOpen && topUnifiedHeader) {
+        if (scopeRoot === modalEl && !state.sidebarOpen && topUnifiedHeader && (!isDetailCurtainClosedNow || curFocusInHeaderNow)) {
           const headerNodes = Array.from(topUnifiedHeader.querySelectorAll(FOCUSABLE_SELECTOR));
           if (headerNodes.length > 0) {
             nodes = Array.from(new Set([...headerNodes, ...nodes]));
@@ -758,6 +769,8 @@
           }
           if (el.closest) {
             if (el.closest(".hero-curtain-shell.is-collapsed")) return false;
+            if (el.closest(".detail-curtain-shell.is-collapsed")) return false;
+            if (isModalScope && !isDetailCurtainClosedNow && el.closest("#detailContentBodyEl")) return false;
             // Fixierter Sticky-Mini-Header kollidiert beim Hoch/Runter-Scrollen im Detail-Modal mit Episoden/Cast -> für Tastatur/TV-Nav ausschließen (alle Aktionen liegen sauber auf der Hero-Stage)
             if (el.closest("#detailStickyMiniHeader, .detail-sticky-mini-header")) return false;
             // Player-Controls, Top-HUD, Pause- & Endcard-Overlays dürfen NUR fokussierbar sein, wenn der Trailer-Player im Vordergrund aktiv ist!
@@ -1051,9 +1064,10 @@
               const inHeroStageOrHeader = Boolean(
                 inHeroStage || (el.closest && el.closest("#topUnifiedBar"))
               );
-              // Sobald auf der Detailseite der Fokus auf der Bühnen-/Aktionsreihe (Trailer, Speichern, Infos) liegt,
-              // wandert die Ansicht komplett mit sanftem Hero-Slider-Übergang wieder ganz nach oben!
-              if (inHeroStage && modalBackdrop.scrollTop > 2) {
+              const inDetailBodyEl = Boolean(el.closest && el.closest("#detailContentBodyEl"));
+              const isCurtainClosed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
+              // Sobald der Fokus auf der Detail-Übersicht (Hero-Stage) liegt -> Vorhang sauber öffnen (Zone 0)
+              if (inHeroStage && (isCurtainClosed || modalBackdrop.scrollTop > 2)) {
                 if (typeof scrollDetailModalToHeroStageTopClient === "function") {
                   scrollDetailModalToHeroStageTopClient();
                 } else {
@@ -1062,17 +1076,15 @@
                 invalidateSpatialTickRectCache();
                 return false;
               }
-              if (inHeroStageOrHeader && navDir === "up" && modalBackdrop.scrollTop > 0) {
-                const rTopCheck = el.getBoundingClientRect();
-                if (rTopCheck.top < 110) {
-                  if (typeof scrollDetailModalToHeroStageTopClient === "function") {
-                    scrollDetailModalToHeroStageTopClient();
-                  } else {
-                    modalBackdrop.scrollTop = 0;
-                  }
-                  invalidateSpatialTickRectCache();
-                  return false;
-                }
+              // Sobald der Fokus in den unteren Inhaltsbereich (Streams/Cast) geht -> Vorhang sauber einklappen (Zone 1)
+              if (inDetailBodyEl && !isCurtainClosed && typeof setDetailCurtainZoneClient === "function") {
+                setDetailCurtainZoneClient(true);
+                invalidateSpatialTickRectCache();
+              }
+              if (inHeroStageOrHeader && !isCurtainClosed && navDir === "up" && modalBackdrop.scrollTop > 0) {
+                modalBackdrop.scrollTop = 0;
+                invalidateSpatialTickRectCache();
+                return false;
               }
               const r = el.getBoundingClientRect();
               const headerEl = document.getElementById("topUnifiedBar");
@@ -2424,9 +2436,17 @@
               setSpatialFocus(firstAc, !suppressScroll);
               return;
             }
-            // Wenn die Detailansicht (#modalRoot) offen ist, springt Runter aus der Kopfzeile sauber auf die primäre Aktionsreihe der Detail-Bühne!
+            // Wenn die Detailansicht (#modalRoot) offen ist, springt Runter aus der Kopfzeile sauber in die aktive Detail-Zone!
             const openModalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
             if (openModalBackdrop) {
+              const isDetailClosed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
+              if (isDetailClosed) {
+                const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
+                if (bodyTarget && (list.includes(bodyTarget) || bodyTarget.offsetParent !== null)) {
+                  setSpatialFocus(bodyTarget, !suppressScroll, "down");
+                  return;
+                }
+              }
               if (openModalBackdrop.scrollTop > 2 && typeof scrollDetailModalToHeroStageTopClient === "function") {
                 scrollDetailModalToHeroStageTopClient();
               }
@@ -2872,7 +2892,7 @@
           // B) Horizontale Reihen / Leisten im Detail-Modal (Links/Rechts innerhalb der Zeile)
           if (dir === "left" || dir === "right") {
             const modalRowContainer = currentSpatialEl.closest(
-              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
+              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
             );
             if (modalRowContainer) {
               const rowEls = getVisibleInModalContainer(modalRowContainer);
@@ -2887,7 +2907,7 @@
             }
           }
 
-          // C) Zonen-Übergänge Detail-Hero-Stage <-> Kopfzeile & Detail-Content-Body
+          // C) Einheitliche Zonen-Übergänge (1:1 wie Hero Slider): Kopfzeile <-> Detail-Vorhang (Zone 0) <-> Detail-Content-Body (Zone 1)
           const detailHeroStage = document.getElementById("detailHeroStageEl");
           const detailContentBody = document.getElementById("detailContentBodyEl");
           const inDetailStage = Boolean(detailHeroStage && detailHeroStage.contains(currentSpatialEl));
@@ -2924,30 +2944,77 @@
                 return;
               }
             } else if (dir === "down" && detailContentBody) {
+              // Vorhang sanft einklappen (Zone 0 -> Zone 1) & direkt auf das erste Element im Detail-Body fokussieren!
+              if (typeof setDetailCurtainZoneClient === "function") {
+                setDetailCurtainZoneClient(true);
+                invalidateSpatialTickRectCache();
+              }
               const bodyEls = getVisibleInModalContainer(detailContentBody);
               if (bodyEls.length > 0) {
-                setSpatialFocus(bodyEls[0], !suppressScroll, "down");
+                setSpatialFocus(bodyEls[0], false, "down");
                 return;
               }
             }
           }
 
-          if (inDetailBody && dir === "up" && detailHeroStage) {
+          if (inDetailBody && (dir === "up" || dir === "down") && detailHeroStage) {
             const bodyEls = getVisibleInModalContainer(detailContentBody);
             const curBodyBox = getSpatialLayoutBox(currentSpatialEl);
             const curBodyCy = curBodyBox.top + curBodyBox.height / 2;
-            const hasHigherInBody = bodyEls.some(cand => {
+            const curBodyCx = curBodyBox.left + curBodyBox.width / 2;
+            const curBodyTrack = currentSpatialEl.closest ? currentSpatialEl.closest(".detail-cast-track, .detail-similar-track") : null;
+            const bodyCandidates = bodyEls.filter(cand => {
               if (cand === currentSpatialEl) return false;
               const r = getSpatialLayoutBox(cand);
-              return (r.top + r.height / 2) < curBodyCy - 14;
+              const cCy = r.top + r.height / 2;
+              const matchesDir = dir === "up"
+                ? (cCy < curBodyCy - 14 && r.bottom <= curBodyBox.top + 12)
+                : (cCy > curBodyCy + 14 && r.top >= curBodyBox.bottom - 12);
+              if (!matchesDir) return false;
+              const candTrack = cand.closest ? cand.closest(".detail-cast-track, .detail-similar-track") : null;
+              if (candTrack && candTrack !== curBodyTrack) {
+                const trRect = candTrack.getBoundingClientRect();
+                const cRect = cand.getBoundingClientRect();
+                const isHorizVisible = (cRect.right > trRect.left + 24) && (cRect.left < trRect.right - 24);
+                if (!isHorizVisible) {
+                  const firstCard = candTrack.querySelector(".detail-cast-card, .detail-sim-card");
+                  if (cand !== firstCard) return false;
+                }
+              }
+              return true;
             });
-            if (!hasHigherInBody) {
+            if (bodyCandidates.length > 0) {
+              let bestBodyEl = bodyCandidates[0];
+              let bestBodyScore = Infinity;
+              for (let i = 0; i < bodyCandidates.length; i++) {
+                const r = getSpatialLayoutBox(bodyCandidates[i]);
+                const vDist = dir === "up" ? Math.max(0, curBodyBox.top - r.bottom) : Math.max(0, r.top - curBodyBox.bottom);
+                const nearestX = Math.max(r.left, Math.min(curBodyCx, r.right));
+                const s = vDist + Math.abs(nearestX - curBodyCx) * 1.4;
+                if (s < bestBodyScore) { bestBodyScore = s; bestBodyEl = bodyCandidates[i]; }
+              }
+              setSpatialFocus(bestBodyEl, !suppressScroll, dir);
+              return;
+            }
+            if (dir === "up") {
+              // Oberste Zeile im Detail-Body erreicht -> Vorhang wieder weich aufklappen (Zone 1 -> Zone 0) & zurück auf die Übersicht!
+              if (typeof setDetailCurtainZoneClient === "function") {
+                setDetailCurtainZoneClient(false);
+                invalidateSpatialTickRectCache();
+              } else if (typeof scrollDetailModalToHeroStageTopClient === "function") {
+                scrollDetailModalToHeroStageTopClient();
+              }
               const stageReturnTarget = detailHeroStage.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn, .detail-btn-play-white, .detail-btn-glass");
-              if (stageReturnTarget && (list.includes(stageReturnTarget) || stageReturnTarget.offsetParent !== null)) {
-                setSpatialFocus(stageReturnTarget, !suppressScroll, "up");
+              if (stageReturnTarget) {
+                setSpatialFocus(stageReturnTarget, false, "up");
                 return;
               }
             }
+            // Am unteren Ende des Detail-Bodys Fokus sauber halten (kein ungewollter Ausbruch)
+            if (!suppressScroll) {
+              useSpatialScrollIntoView(currentSpatialEl, dir);
+            }
+            return;
           }
         }
 
@@ -3145,7 +3212,8 @@
             cand.id === "smartPageIndicatorBtn" ||
             cand.id === "catalogBackToTopFab" ||
             (!inRightMenuSubPanel && cand.closest && cand.closest("#tvQuickJumpElevator")) ||
-            (inRightMenuSubPanel && !(cand.closest && cand.closest("#rightMenuSubPanel")))
+            (inRightMenuSubPanel && !(cand.closest && cand.closest("#rightMenuSubPanel"))) ||
+            (inOpenDetailModal && !inHeader && typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient() && cand.closest && cand.closest("#topUnifiedBar"))
           ) {
             continue;
           }
@@ -3702,18 +3770,23 @@
           cancelTopBarUpHold();
           const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
           if (modalBackdrop && document.getElementById("modalRoot")?.firstElementChild) {
-            const list = getVisibleFocusables();
             if (dir === "up") {
               if (typeof scrollDetailModalToHeroStageTopClient === "function") {
                 scrollDetailModalToHeroStageTopClient();
               } else {
                 modalBackdrop.scrollTo({ top: 0, behavior: getSpatialScrollBehaviorClient() });
               }
-              const topModalBtn = document.querySelector("#detailHeroStageEl .detail-btn-play-white, #detailHeroStageEl .detail-btn-glass") || list[0];
+              invalidateSpatialTickRectCache();
+              const topModalBtn = document.querySelector("#detailHeroStageEl #detailPrimaryPlayBtn, #detailHeroStageEl .detail-btn-play-white, #detailHeroStageEl .detail-btn-glass") || getVisibleFocusables()[0];
               if (topModalBtn) jumpSpatialFocus(topModalBtn, false, "up");
-              if (typeof showHudToast === "function") showHudToast("⬆️ Anfang der Detailansicht");
+              if (typeof showHudToast === "function") showHudToast("⬆️ Übersicht der Detailansicht");
             } else {
-              const modalItems = list.filter(el => modalBackdrop.contains(el));
+              if (typeof setDetailCurtainZoneClient === "function" && typeof isDetailCurtainCollapsedClient === "function" && !isDetailCurtainCollapsedClient()) {
+                setDetailCurtainZoneClient(true);
+                invalidateSpatialTickRectCache();
+              }
+              const listAfterOpen = getVisibleFocusables();
+              const modalItems = listAfterOpen.filter(el => modalBackdrop.contains(el));
               const lastModalEl = modalItems.length > 0 ? modalItems[modalItems.length - 1] : null;
               if (lastModalEl) jumpSpatialFocus(lastModalEl, true, "down");
               if (typeof showHudToast === "function") showHudToast("⏬ Ende der Detailansicht");
