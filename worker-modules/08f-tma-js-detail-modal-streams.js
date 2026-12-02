@@ -486,7 +486,7 @@
         }
 
         const isTvDetailTurbo = Boolean(isLitePerfNow);
-        const detailStageHtml = '<div class="modal-backdrop" onwheel="onModalWheelHorizontalClient(event)" onscroll="onDetailModalScrollClient(this)">' +
+        const detailStageHtml = '<div class="modal-backdrop" onscroll="onDetailModalScrollClient(this)">' +
           '<div class="modal' + (isTvDetailTurbo ? '' : ' detail-morph-enter') + '">' +
             /* STICKY MINI-HEADER BEIM RUNTERSCROLLEN */
             '<div id="detailStickyMiniHeader" class="detail-sticky-mini-header">' +
@@ -498,12 +498,13 @@
               '<div class="detail-sticky-mini-actions">' +
                 '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white" style="padding:6px 14px;font-size:12.5px" onclick="' + primaryClickJs + '">' + primaryPlayBtnHtml + '</button>' +
                 '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" style="padding:6px 12px;font-size:12px" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
-                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Bühne"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Oben</button>' +
+                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Übersicht</button>' +
                 '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
               '</div>' +
             '</div>' +
 
-            /* 1:1 FULLSCREEN KINO-HERO-STAGE EXAKT WIE IM HAUPT-SLIDER (ZERO JUMP) */
+            /* 1:1 FULLSCREEN KINO-HERO-STAGE IN VORHANG-HÜLLE (EXAKT WIE IM HAUPT-SLIDER) */
+            '<div id="detailCurtainShell" class="detail-curtain-shell"><div class="detail-curtain-inner">' +
             '<section id="detailHeroStageEl" class="detail-hero-stage' + (autoOpenTrailer ? ' is-trailer-foreground-mode is-cinema-starting' : '') + '" data-detail-key="' + esc(detailKey) + '" data-has-backdrop="' + (d.backdrop_path ? '1' : '') + '" style="' + bgVarsStyle + '" ontouchstart="onModalHeroTouchStart(event)" ontouchend="onModalHeroTouchEnd(event)" onmousedown="onModalHeroMouseDown(event)" onmouseup="onModalHeroMouseUp(event)">' +
               '<div class="detail-backdrop-layer"></div>' +
               '<div id="detailBgVideoLayer" class="detail-bg-video-layer"></div>' +
@@ -551,7 +552,7 @@
                   '</div>' +
                 '</div>' +
                 '<div class="hero-bottom-bar">' +
-                  '<button type="button" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToDetailBelowFoldClient(event)" title="Nach unten zu Streams, Cast & Empfehlungen scrollen" aria-label="Nach unten zu Streams, Cast & Empfehlungen scrollen">' +
+                  '<button type="button" id="detailScrollDownHintBtn" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToDetailBelowFoldClient(event)" title="Nach unten zu Streams, Cast & Empfehlungen wechseln" aria-label="Nach unten zu Streams, Cast & Empfehlungen wechseln">' +
                     '<span class="hero-scroll-down-label">' + (type === "s" ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Staffeln, Cast & Infos' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Streams, Cast & Infos') + '</span>' +
                     '<svg class="hero-scroll-down-chevron" viewBox="0 0 24 13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
                       '<path d="M2.5 2.25L12 10.75L21.5 2.25" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
@@ -567,9 +568,9 @@
                 hasVipStreams: hasVipStreams,
                 autoOpenTrailer: autoOpenTrailer
               }) +
-            '</section>' +
+            '</section></div></div>' +
 
-            /* 6. UNTERER CONTENT-BEREICH BEIM RUNTERSCROLLEN */
+            /* 6. UNTERER CONTENT-BEREICH BEIM VORHANG-WECHSEL (ZONE 1) */
             '<div id="detailContentBodyEl" class="detail-content-body">' +
               contentBodyInnerHtml +
             '</div>' +
@@ -577,6 +578,9 @@
           '</div>' +
         '</div>';
 
+        if (typeof resetDetailCurtainStateClient === "function") {
+          resetDetailCurtainStateClient(true);
+        }
         m.innerHTML = detailStageHtml;
         if (backdropW1280 || portraitBg) {
           applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
@@ -642,6 +646,7 @@
         const triggerBoth = () => {
           if (fired) return;
           fired = true;
+          window._triggerDetailBelowFoldNowClient = null;
           disconnectDetailBelowFoldObserverClient();
           if (!state.activeDetails || String(state.activeDetails.id) !== String(itemId)) return;
           if (collectionId) {
@@ -649,22 +654,26 @@
           }
           autoLoadSimilarInDetailClient(type, itemId);
         };
+        window._triggerDetailBelowFoldNowClient = triggerBoth;
         if (!modalBackdrop || !simWrap || typeof IntersectionObserver === "undefined") {
           triggerBoth();
           return;
         }
-        if (modalBackdrop.scrollTop > 80) {
+        if (modalBackdrop.scrollTop > 80 || (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient())) {
           triggerBoth();
           return;
         }
         const onModalScrollTrigger = () => {
-          if (modalBackdrop.scrollTop > 80) {
+          if (modalBackdrop.scrollTop > 80 || (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient())) {
             triggerBoth();
           }
         };
         modalBackdrop.addEventListener("scroll", onModalScrollTrigger, { passive: true });
         _detailBelowFoldScrollCleanup = () => {
           modalBackdrop.removeEventListener("scroll", onModalScrollTrigger);
+          if (window._triggerDetailBelowFoldNowClient === triggerBoth) {
+            window._triggerDetailBelowFoldNowClient = null;
+          }
         };
         try {
           _detailBelowFoldObserver = new IntersectionObserver((entries) => {

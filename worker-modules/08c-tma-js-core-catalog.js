@@ -3048,6 +3048,9 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
+        if (typeof resetDetailCurtainStateClient === "function") {
+          resetDetailCurtainStateClient(true);
+        }
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
@@ -5670,6 +5673,10 @@
       }
 
       function scrollDetailModalToHeroStageTopClient() {
+        if (typeof setDetailCurtainZoneClient === "function") {
+          setDetailCurtainZoneClient(false);
+          return;
+        }
         const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
         if (!modalBackdrop || modalBackdrop.scrollTop <= 1) return;
         animateContainerScrollTopSmoothClient(modalBackdrop, 0, 380);

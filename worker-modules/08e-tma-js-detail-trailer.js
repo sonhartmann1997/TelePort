@@ -40,6 +40,9 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
+        if (typeof resetDetailCurtainStateClient === "function") {
+          resetDetailCurtainStateClient(true);
+        }
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
@@ -3329,6 +3332,10 @@
 
       function scrollToDetailBelowFoldClient(ev, targetId = "detailContentBodyEl") {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (typeof setDetailCurtainZoneClient === "function") {
+          setDetailCurtainZoneClient(true, { scrollTargetId: targetId });
+          return;
+        }
         const targetEl = document.getElementById(targetId) || document.getElementById("detailContentBodyEl");
         const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
         const scrollBeh = typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth";
@@ -5017,52 +5024,235 @@
         }
       }
 
-      // Wow-Effekt #4: Cinematic Scroll-Parallax, Sticky-Mini-Header & Netflix Scroll-Auto-Pause beim Runterscrollen zum Cast (rAF-gedrosselt & GPU-optimiert ohne Blur-Lag)
+      // Einheitliche Detail-Vorhang-Engine (1:1 wie im Haupt-Hero-Slider): Zone 0 = Übersicht, Zone 1 = Streams/Episoden/Cast bei scrollTop = 0
+      let detailCurtainCollapsed = false;
+      let detailWheelDownAccum = 0;
+      let detailWheelUpAccum = 0;
+      let detailWheelDecayTimer = null;
+      let detailSnapAnimatingUntil = 0;
+      let detailMomentumDrainActive = false;
+      let detailMomentumDrainDir = 0;
+      let detailLastWheelEventAt = 0;
+      let detailBounceLockUntil = 0;
+      let detailBounceLockTimer = null;
+      const DETAIL_BOUNCE_LOCK_VELOCITY = 1.15;
+      const DETAIL_BOUNCE_LOCK_MIN_DIST = 34;
+      const DETAIL_BOUNCE_LOCK_COOLDOWN_MS = 400;
+
+      function isDetailCurtainCollapsedClient() {
+        return Boolean(detailCurtainCollapsed);
+      }
+
+      function setDetailStageRubberBandOffsetClient(px, dimRatio) {
+        const stageEl = document.getElementById("detailHeroStageEl");
+        if (stageEl) {
+          stageEl.style.setProperty("--hero-rubber-y", Math.round(px) + "px");
+          if (typeof dimRatio === "number") {
+            stageEl.style.setProperty("--detail-scroll-dim", dimRatio.toFixed(3));
+          }
+        }
+      }
+
+      function setDetailBodyRubberBandOffsetClient(px, isDragging) {
+        const bodyEl = document.getElementById("detailContentBodyEl");
+        if (bodyEl) {
+          bodyEl.classList.toggle("is-rubber-dragging", Boolean(isDragging && px !== 0));
+          bodyEl.style.setProperty("--detail-body-rubber-y", Math.round(px) + "px");
+        }
+      }
+
+      function resetDetailCurtainResistancePreviewClient() {
+        detailWheelDownAccum = 0;
+        detailWheelUpAccum = 0;
+        setDetailStageRubberBandOffsetClient(0, 0);
+        setDetailBodyRubberBandOffsetClient(0, false);
+        const hintBtn = document.getElementById("detailScrollDownHintBtn");
+        if (hintBtn) {
+          hintBtn.style.transform = "";
+        }
+      }
+
+      function resetDetailCurtainStateClient(clearBodyClass) {
+        detailCurtainCollapsed = false;
+        detailWheelDownAccum = 0;
+        detailWheelUpAccum = 0;
+        detailSnapAnimatingUntil = 0;
+        detailMomentumDrainActive = false;
+        detailMomentumDrainDir = 0;
+        detailBounceLockUntil = 0;
+        if (detailWheelDecayTimer) {
+          clearTimeout(detailWheelDecayTimer);
+          detailWheelDecayTimer = null;
+        }
+        if (detailBounceLockTimer) {
+          clearTimeout(detailBounceLockTimer);
+          detailBounceLockTimer = null;
+        }
+        setDetailStageRubberBandOffsetClient(0, 0);
+        setDetailBodyRubberBandOffsetClient(0, false);
+        const hintBtn = document.getElementById("detailScrollDownHintBtn");
+        if (hintBtn) hintBtn.style.transform = "";
+        const curtainEl = document.getElementById("detailCurtainShell");
+        if (curtainEl) curtainEl.classList.remove("is-collapsed", "is-bounce-locked");
+        const bodyEl = document.getElementById("detailContentBodyEl");
+        if (bodyEl) bodyEl.classList.remove("is-rubber-dragging", "is-bounce-locked");
+        const stickyHeader = document.getElementById("detailStickyMiniHeader");
+        if (stickyHeader) {
+          stickyHeader._lastVis = false;
+          stickyHeader.classList.remove("is-visible");
+        }
+        if (clearBodyClass && document.body) {
+          document.body.classList.remove("detail-scrolled");
+        }
+      }
+
+      function isDetailCurtainCouplingActiveClient() {
+        const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+        if (!modalBackdrop) return false;
+        if (!document.getElementById("detailCurtainShell")) return false;
+        if (typeof isAnySideMenuOpenClient === "function" && isAnySideMenuOpenClient()) return false;
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return false;
+        if (document.getElementById("subModalRoot")?.firstElementChild) return false;
+        if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
+        if (document.getElementById("customDialogRoot")?.firstElementChild) return false;
+        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return false;
+        if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return false;
+        const stageEl = document.getElementById("detailHeroStageEl");
+        if (stageEl && stageEl.classList.contains("is-trailer-foreground-mode")) return false;
+        return true;
+      }
+
+      function setDetailCurtainZoneClient(goToBody, opts) {
+        const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+        const curtainEl = document.getElementById("detailCurtainShell");
+        if (!modalBackdrop || !curtainEl) return false;
+
+        const isBounceLock = Boolean(opts && opts.bounceLock);
+        const scrollTargetId = (opts && opts.scrollTargetId) ? String(opts.scrollTargetId) : "";
+        detailWheelDownAccum = 0;
+        detailWheelUpAccum = 0;
+        if (detailWheelDecayTimer) {
+          clearTimeout(detailWheelDecayTimer);
+          detailWheelDecayTimer = null;
+        }
+        setDetailStageRubberBandOffsetClient(0, 0);
+        setDetailBodyRubberBandOffsetClient(0, false);
+        const hintBtn = document.getElementById("detailScrollDownHintBtn");
+        if (hintBtn) hintBtn.style.transform = "";
+
+        const goingToBody = Boolean(goToBody);
+        const zoneChanged = detailCurtainCollapsed !== goingToBody;
+        detailCurtainCollapsed = goingToBody;
+
+        if (zoneChanged && typeof triggerTmaHapticClient === "function") {
+          triggerTmaHapticClient(isBounceLock ? "heavy" : "medium");
+        }
+
+        const nowMs = Date.now();
+        detailMomentumDrainActive = true;
+        detailMomentumDrainDir = goingToBody ? 1 : -1;
+        detailLastWheelEventAt = nowMs;
+        detailSnapAnimatingUntil = nowMs + (isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420);
+
+        const bodyEl = document.getElementById("detailContentBodyEl");
+        if (isBounceLock) {
+          detailBounceLockUntil = performance.now() + DETAIL_BOUNCE_LOCK_COOLDOWN_MS;
+          if (detailBounceLockTimer) {
+            clearTimeout(detailBounceLockTimer);
+            detailBounceLockTimer = null;
+          }
+          curtainEl.classList.add("is-bounce-locked");
+          if (bodyEl) bodyEl.classList.add("is-bounce-locked");
+          detailBounceLockTimer = setTimeout(() => {
+            const liveCurtain = document.getElementById("detailCurtainShell");
+            const liveBody = document.getElementById("detailContentBodyEl");
+            if (liveCurtain) liveCurtain.classList.remove("is-bounce-locked");
+            if (liveBody) liveBody.classList.remove("is-bounce-locked");
+            detailBounceLockTimer = null;
+          }, DETAIL_BOUNCE_LOCK_COOLDOWN_MS);
+        }
+
+        const stickyHeader = document.getElementById("detailStickyMiniHeader");
+        if (goingToBody) {
+          if (detailBgTeaserActiveKey && !detailBgTeaserPaused && !detailBgTeaserEnded) {
+            concealAndPauseDetailTrailerClient({ pausedByScroll: true, exitForeground: true });
+          }
+          if (document.body) {
+            document.body.classList.add("detail-scrolled");
+          }
+          curtainEl.classList.add("is-collapsed");
+          if (stickyHeader) {
+            stickyHeader._lastVis = true;
+            stickyHeader.classList.add("is-visible");
+          }
+          if (modalBackdrop.scrollTop !== 0) {
+            modalBackdrop.scrollTop = 0;
+          }
+          if (typeof window._triggerDetailBelowFoldNowClient === "function") {
+            window._triggerDetailBelowFoldNowClient();
+          }
+          if (scrollTargetId && scrollTargetId !== "detailContentBodyEl") {
+            setTimeout(() => {
+              const liveBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+              const targetEl = document.getElementById(scrollTargetId);
+              if (!liveBackdrop || !targetEl || !detailCurtainCollapsed) return;
+              const topBarH = (document.getElementById("topUnifiedBar")?.offsetHeight) || 54;
+              const miniH = (document.getElementById("detailStickyMiniHeader")?.offsetHeight) || 48;
+              const backdropRect = liveBackdrop.getBoundingClientRect();
+              const targetRect = targetEl.getBoundingClientRect();
+              const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - (topBarH + miniH + 14));
+              if (typeof animateContainerScrollTopSmoothClient === "function") {
+                animateContainerScrollTopSmoothClient(liveBackdrop, offsetTop, 320);
+              } else {
+                liveBackdrop.scrollTop = offsetTop;
+              }
+            }, 60);
+          }
+        } else {
+          if (document.body) {
+            document.body.classList.remove("detail-scrolled");
+          }
+          curtainEl.classList.remove("is-collapsed");
+          if (stickyHeader) {
+            stickyHeader._lastVis = false;
+            stickyHeader.classList.remove("is-visible");
+          }
+          if (modalBackdrop.scrollTop !== 0) {
+            modalBackdrop.scrollTop = 0;
+          }
+          const modalRoot = document.getElementById("modalRoot");
+          if (modalRoot && typeof syncExpandableDescriptionsOverflowClient === "function") {
+            requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(modalRoot));
+          }
+          if (detailBgTeaserActiveKey && detailBgTeaserPausedByScroll && !detailBgTeaserStoppedByUser && !detailBgTeaserEnded) {
+            resumeDetailTrailerWithBackdropShieldClient({ restartIfEnded: false });
+          }
+        }
+        return true;
+      }
+
       let detailModalScrollRafPending = false;
       function onDetailModalScrollClient(scrollEl) {
         if (!scrollEl || detailModalScrollRafPending) return;
         detailModalScrollRafPending = true;
         requestAnimationFrame(() => {
           detailModalScrollRafPending = false;
-          const st = Number(scrollEl.scrollTop || 0);
-          if (document.body) {
-            const shouldDetailScrolled = st > 24;
-            if (document.body.classList.contains("detail-scrolled") !== shouldDetailScrolled) {
-              document.body.classList.toggle("detail-scrolled", shouldDetailScrolled);
+          if (!detailCurtainCollapsed) {
+            if (scrollEl.scrollTop > 0) {
+              scrollEl.scrollTop = 0;
             }
+            if (document.body && document.body.classList.contains("detail-scrolled")) {
+              document.body.classList.remove("detail-scrolled");
+            }
+            return;
           }
-          const isTvLite = Boolean(
-            document.body &&
-            (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")
-          );
-          if (!isTvLite) {
-            const stageEl = document.getElementById("detailHeroStageEl");
-            if (stageEl) {
-              const pY = Math.min(180, Math.round(st * 0.32));
-              const pDim = st > 16 ? Math.min(0.86, (st / 460)).toFixed(2) : "0";
-              if (stageEl._lastPy !== pY) {
-                stageEl._lastPy = pY;
-                stageEl.style.setProperty("--detail-parallax-y", pY + "px");
-              }
-              if (stageEl._lastPdim !== pDim) {
-                stageEl._lastPdim = pDim;
-                stageEl.style.setProperty("--detail-scroll-dim", pDim);
-              }
-            }
+          if (document.body && !document.body.classList.contains("detail-scrolled")) {
+            document.body.classList.add("detail-scrolled");
           }
           const stickyHeader = document.getElementById("detailStickyMiniHeader");
-          if (stickyHeader) {
-            const shouldShowSticky = st > 310;
-            if (stickyHeader._lastVis !== shouldShowSticky) {
-              stickyHeader._lastVis = shouldShowSticky;
-              stickyHeader.classList.toggle("is-visible", shouldShowSticky);
-            }
-          }
-          if (st > 250 && detailBgTeaserActiveKey) {
-            if (!detailBgTeaserPaused && !detailBgTeaserEnded) {
-              // Cover-First, Pause-Second beim Runterscrollen zum Cast
-              concealAndPauseDetailTrailerClient({ pausedByScroll: true, exitForeground: true });
-            }
+          if (stickyHeader && !stickyHeader._lastVis) {
+            stickyHeader._lastVis = true;
+            stickyHeader.classList.add("is-visible");
           }
         });
       }
@@ -5460,21 +5650,257 @@
 
       let lastModalHorizontalWheelAt = 0;
       function onModalWheelHorizontalClient(ev) {
-        if (!ev) return;
-        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".detail-cast-track, .detail-similar-track, .season-toolbar-row")) {
-          return;
+        if (!ev || !isDetailCurtainCouplingActiveClient()) return;
+        const targetEl = ev.target;
+        if (targetEl && typeof targetEl.closest === "function") {
+          const expDesc = targetEl.closest(".expandable-desc-box.is-expanded");
+          if (expDesc) {
+            const sc = expDesc.querySelector(".expandable-desc-scroll");
+            if (sc && sc.scrollHeight > sc.clientHeight + 2) {
+              return;
+            }
+          }
         }
+        const now = Date.now();
         const deltaMult = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? 360 : 1);
-        const dx = (Number(ev.deltaX) || 0) * deltaMult;
-        const dy = (Number(ev.deltaY) || 0) * deltaMult;
-        if (Math.abs(dx) > 28 && Math.abs(dx) > Math.abs(dy) * 1.35) {
-          const now = Date.now();
+        const rawDx = (Number(ev.deltaX) || 0) * deltaMult;
+        const rawDy = (Number(ev.deltaY) || 0) * deltaMult;
+        const dx = Math.abs(rawDx) > 0.5 ? rawDx : (ev.shiftKey ? rawDy : 0);
+        const dy = ev.shiftKey && Math.abs(rawDx) <= 0.5 ? 0 : rawDy;
+
+        const inHorizTrack = Boolean(targetEl && typeof targetEl.closest === "function" && targetEl.closest(".detail-cast-track, .detail-similar-track, .season-toolbar-row"));
+        if (!inHorizTrack && Math.abs(dx) > 28 && Math.abs(dx) > Math.abs(dy) * 1.35) {
           if (now - lastModalHorizontalWheelAt < 450) return;
           lastModalHorizontalWheelAt = now;
-          ev.preventDefault();
+          if (ev.cancelable) ev.preventDefault();
           navigateDetailModalAdjacent(dx > 0 ? 1 : -1);
+          return;
+        }
+
+        const gapMs = now - detailLastWheelEventAt;
+        detailLastWheelEventAt = now;
+
+        if (now < detailSnapAnimatingUntil) {
+          if (ev.cancelable) ev.preventDefault();
+          return;
+        }
+        if (detailMomentumDrainActive) {
+          const sameDir = (detailMomentumDrainDir > 0 && dy > 0) || (detailMomentumDrainDir < 0 && dy < 0);
+          if (sameDir && gapMs < 130) {
+            if (ev.cancelable) ev.preventDefault();
+            return;
+          }
+          detailMomentumDrainActive = false;
+          detailMomentumDrainDir = 0;
+        }
+
+        if (Math.abs(dy) < 1) return;
+
+        const DOWN_THRESHOLD = 105;
+        const UP_THRESHOLD = 105;
+
+        // Zone 0 (Übersicht offen): Nach unten scrollen baut Gummiband auf & klappt Vorhang zu (1:1 wie Hero Slider)
+        if (!detailCurtainCollapsed) {
+          if (dy > 0) {
+            if (ev.cancelable) ev.preventDefault();
+            detailWheelUpAccum = 0;
+            const velocityBoost = Math.abs(dy) > 55 ? 1.12 : 0.85;
+            const step = Math.min(78, Math.max(12, Math.abs(dy) * velocityBoost));
+            detailWheelDownAccum += step;
+
+            if (detailWheelDecayTimer) clearTimeout(detailWheelDecayTimer);
+            if (detailWheelDownAccum >= DOWN_THRESHOLD) {
+              setDetailCurtainZoneClient(true);
+              return;
+            }
+            const ratio = Math.min(1, detailWheelDownAccum / DOWN_THRESHOLD);
+            const rubberOffset = -Math.round(Math.pow(ratio, 0.85) * 34);
+            setDetailStageRubberBandOffsetClient(rubberOffset, ratio * 0.32);
+            const hintBtn = document.getElementById("detailScrollDownHintBtn");
+            if (hintBtn) {
+              hintBtn.style.transform = "translate3d(0, " + Math.round(ratio * 10) + "px, 0) scale(" + (1 + ratio * 0.14).toFixed(2) + ")";
+            }
+            detailWheelDecayTimer = setTimeout(resetDetailCurtainResistancePreviewClient, 240);
+          } else if (dy < 0 && ev.cancelable) {
+            ev.preventDefault();
+          }
+          return;
+        }
+
+        // Zone 1 (Details/Cast bei scrollTop <= 6): Hochscrollen baut Gummiband auf & öffnet Übersicht wieder!
+        const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+        const st = modalBackdrop ? (modalBackdrop.scrollTop || 0) : 0;
+        if (detailCurtainCollapsed && st <= 6 && dy < 0) {
+          if (ev.cancelable) ev.preventDefault();
+          detailWheelDownAccum = 0;
+          const velocityBoost = Math.abs(dy) > 55 ? 1.12 : 0.85;
+          const step = Math.min(78, Math.max(12, Math.abs(dy) * velocityBoost));
+          detailWheelUpAccum += step;
+
+          if (detailWheelDecayTimer) clearTimeout(detailWheelDecayTimer);
+          if (detailWheelUpAccum >= UP_THRESHOLD) {
+            setDetailCurtainZoneClient(false);
+            return;
+          }
+          const ratio = Math.min(1, detailWheelUpAccum / UP_THRESHOLD);
+          const bodyRubber = Math.round(Math.pow(ratio, 0.85) * 32);
+          setDetailBodyRubberBandOffsetClient(bodyRubber, true);
+          detailWheelDecayTimer = setTimeout(resetDetailCurtainResistancePreviewClient, 240);
         }
       }
+
+      let detailTouchActive = false;
+      let detailTouchDraggingZone = "";
+      let detailTouchStartX = 0;
+      let detailTouchStartY = 0;
+      let detailTouchLastY = 0;
+      let detailTouchStartTime = 0;
+      let detailTouchLastTime = 0;
+      let detailTouchInstantVy = 0;
+
+      window.addEventListener("wheel", (ev) => {
+        if (!document.querySelector("#modalRoot .modal-backdrop")) return;
+        if (typeof handleSideMenuWheelLockClient === "function" && handleSideMenuWheelLockClient(ev)) return;
+        onModalWheelHorizontalClient(ev);
+      }, { passive: false });
+
+      window.addEventListener("touchstart", (ev) => {
+        if (!isDetailCurtainCouplingActiveClient()) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          return;
+        }
+        if (performance.now() < detailBounceLockUntil) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          return;
+        }
+        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".expandable-desc-box.is-expanded")) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          return;
+        }
+        if (ev.touches && ev.touches[0]) {
+          detailTouchActive = true;
+          detailTouchDraggingZone = "";
+          detailTouchStartX = ev.touches[0].clientX;
+          detailTouchStartY = ev.touches[0].clientY;
+          detailTouchLastY = ev.touches[0].clientY;
+          detailTouchStartTime = performance.now();
+          detailTouchLastTime = detailTouchStartTime;
+          detailTouchInstantVy = 0;
+        }
+      }, { passive: true });
+
+      window.addEventListener("touchmove", (ev) => {
+        if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
+        const nowPerf = performance.now();
+        if (nowPerf < detailBounceLockUntil || !isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          resetDetailCurtainResistancePreviewClient();
+          return;
+        }
+        const curTouchY = ev.touches[0].clientY;
+        const dx = ev.touches[0].clientX - detailTouchStartX;
+        const dy = curTouchY - detailTouchStartY;
+        const stepDt = Math.max(8, nowPerf - detailTouchLastTime);
+        const totalDt = Math.max(12, nowPerf - detailTouchStartTime);
+        const instVy = (curTouchY - detailTouchLastY) / stepDt;
+        const avgVy = dy / totalDt;
+        detailTouchInstantVy = Math.abs(instVy) > Math.abs(avgVy) ? instVy : avgVy;
+        detailTouchLastY = curTouchY;
+        detailTouchLastTime = nowPerf;
+
+        // Zone 0 -> Zone 1 (Nach oben wischen auf der Übersicht)
+        if (!detailCurtainCollapsed) {
+          if ((dy < -4 || detailTouchDraggingZone === "down") && dy < 0 && Math.abs(dy) > Math.abs(dx) * 1.1) {
+            if (ev.cancelable) ev.preventDefault();
+            if (Math.abs(dy) >= DETAIL_BOUNCE_LOCK_MIN_DIST && Math.abs(detailTouchInstantVy) >= DETAIL_BOUNCE_LOCK_VELOCITY && Math.abs(dy) > Math.abs(dx) * 1.15) {
+              detailTouchActive = false;
+              detailTouchDraggingZone = "";
+              setDetailCurtainZoneClient(true, { bounceLock: true });
+              return;
+            }
+            detailTouchDraggingZone = "down";
+            const rubberPx = -Math.round(Math.min(38, Math.pow(Math.max(0, Math.abs(dy) - 4), 0.76) * 1.28));
+            const ratio = Math.min(1, Math.abs(dy) / 110);
+            setDetailStageRubberBandOffsetClient(rubberPx, ratio * 0.32);
+          } else if (detailTouchDraggingZone === "down" && dy >= 0) {
+            detailTouchDraggingZone = "";
+            setDetailStageRubberBandOffsetClient(0, 0);
+          }
+          return;
+        }
+
+        // Zone 1 -> Zone 0 (Am oberen Rand scrollTop <= 6 nach unten ziehen)
+        const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+        const curSt = modalBackdrop ? (modalBackdrop.scrollTop || 0) : 0;
+        if (detailCurtainCollapsed && (curSt <= 6 || detailTouchDraggingZone === "up") && dy > 4 && dy > Math.abs(dx) * 1.05) {
+          if (ev.cancelable) ev.preventDefault();
+          if (dy >= DETAIL_BOUNCE_LOCK_MIN_DIST && detailTouchInstantVy >= DETAIL_BOUNCE_LOCK_VELOCITY && dy > Math.abs(dx) * 1.15) {
+            detailTouchActive = false;
+            detailTouchDraggingZone = "";
+            setDetailBodyRubberBandOffsetClient(0, false);
+            setDetailCurtainZoneClient(false, { bounceLock: true });
+            return;
+          }
+          detailTouchDraggingZone = "up";
+          const rubberPx = Math.round(Math.min(38, Math.pow(Math.max(0, dy - 4), 0.76) * 1.28));
+          setDetailBodyRubberBandOffsetClient(rubberPx, true);
+        } else if (detailTouchDraggingZone === "up" && dy <= 0) {
+          detailTouchDraggingZone = "";
+          setDetailBodyRubberBandOffsetClient(0, false);
+        }
+      }, { passive: false });
+
+      window.addEventListener("touchend", (ev) => {
+        const wasDraggingZone = detailTouchDraggingZone;
+        const wasActive = detailTouchActive;
+        detailTouchActive = false;
+        detailTouchDraggingZone = "";
+        setDetailStageRubberBandOffsetClient(0, 0);
+        setDetailBodyRubberBandOffsetClient(0, false);
+
+        if (!wasActive || performance.now() < detailBounceLockUntil) return;
+        if (!isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) return;
+
+        const dyTouch = (ev.changedTouches && ev.changedTouches[0]) ? (ev.changedTouches[0].clientY - detailTouchStartY) : 0;
+        const dxTouch = (ev.changedTouches && ev.changedTouches[0]) ? (ev.changedTouches[0].clientX - detailTouchStartX) : 0;
+        const dtTouch = Math.max(16, performance.now() - (detailTouchStartTime || performance.now()));
+        const avgVyTouch = dyTouch / dtTouch;
+        const vyTouch = Math.abs(detailTouchInstantVy) > Math.abs(avgVyTouch) ? detailTouchInstantVy : avgVyTouch;
+
+        if (!detailCurtainCollapsed && (wasDraggingZone === "down" || dyTouch < -24)) {
+          if (Math.abs(dyTouch) >= DETAIL_BOUNCE_LOCK_MIN_DIST && Math.abs(vyTouch) >= DETAIL_BOUNCE_LOCK_VELOCITY && Math.abs(dyTouch) > Math.abs(dxTouch) * 1.15) {
+            setDetailCurtainZoneClient(true, { bounceLock: true });
+            return;
+          }
+          if ((dyTouch <= -52 || (dyTouch <= -34 && vyTouch <= -0.42)) && Math.abs(dyTouch) > Math.abs(dxTouch) * 1.12) {
+            setDetailCurtainZoneClient(true);
+          }
+          return;
+        }
+
+        const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
+        const curSt = modalBackdrop ? (modalBackdrop.scrollTop || 0) : 0;
+        if (detailCurtainCollapsed && (curSt <= 8 || wasDraggingZone === "up")) {
+          if (dyTouch >= DETAIL_BOUNCE_LOCK_MIN_DIST && vyTouch >= DETAIL_BOUNCE_LOCK_VELOCITY && dyTouch > Math.abs(dxTouch) * 1.15) {
+            setDetailCurtainZoneClient(false, { bounceLock: true });
+            return;
+          }
+          if ((dyTouch >= 56 || (dyTouch >= 36 && vyTouch >= 0.45)) && dyTouch > Math.abs(dxTouch) * 1.12) {
+            setDetailCurtainZoneClient(false);
+          }
+        }
+      }, { passive: true });
+
+      window.addEventListener("touchcancel", () => {
+        detailTouchActive = false;
+        detailTouchDraggingZone = "";
+        setDetailStageRubberBandOffsetClient(0, 0);
+        setDetailBodyRubberBandOffsetClient(0, false);
+      }, { passive: true });
 
       let modalTouchStartY = 0;
       let modalTouchStartTime = 0;

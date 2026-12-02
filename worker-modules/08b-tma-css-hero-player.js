@@ -2802,8 +2802,41 @@
         border-color: #0369a1;
         color: #ffffff;
       }
+      /* 1:1 Vorhang-Hülle wie beim Haupt-Hero-Slider (.hero-curtain-shell) */
+      .detail-curtain-shell {
+        display: grid;
+        grid-template-rows: 1fr;
+        opacity: 1;
+        margin: 0;
+        transition:
+          grid-template-rows 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+          opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .detail-curtain-shell.is-collapsed {
+        grid-template-rows: 0fr;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .detail-curtain-shell.is-bounce-locked {
+        transition:
+          grid-template-rows 0.12s cubic-bezier(0.16, 1, 0.3, 1),
+          opacity 0.1s cubic-bezier(0.16, 1, 0.3, 1) !important;
+      }
+      .detail-curtain-shell.is-bounce-locked .detail-hero-stage {
+        --hero-rubber-y: 0px !important;
+        --detail-scroll-dim: 0 !important;
+      }
+      .detail-curtain-shell.is-bounce-locked .detail-hero-stage .hero-inner {
+        transform: translate3d(0, 0, 0) !important;
+      }
+      .detail-curtain-inner {
+        overflow: hidden;
+        min-height: 0;
+      }
       /* 1:1 Identische Detail-Hero-Stage wie im Haupt-Slider (.hero) – Zero Jump */
       .detail-hero-stage {
+        --hero-rubber-y: 0px;
+        --detail-scroll-dim: 0;
         position: relative;
         z-index: 1;
         width: 100%;
@@ -4283,14 +4316,38 @@
         max-width: min(68ch, 100%);
         margin-bottom: 10px;
       }
-      /* Untere Sektionen im Fullscreen-App-View (Zusatz-Infos, Episoden/Teile, Cast-Glas-Karten, Filmreihe & Ähnliche Titel) */
+      /* Untere Sektionen im Fullscreen-App-View (Zusatz-Infos, Episoden/Teile, Cast-Glas-Karten, Filmreihe & Ähnliche Titel) – 1:1 Vorhang-Übergang wie im Katalog */
       .detail-content-body {
+        --detail-body-rubber-y: 0px;
         width: 100%;
-        padding: 18px 28px 64px;
+        min-height: 100svh;
+        box-sizing: border-box;
+        padding: calc(var(--sticky-header-height, 54px) + 62px) 28px 64px;
         display: flex;
         flex-direction: column;
         gap: calc(28px * var(--scale-all));
-        transition: opacity 0.22s ease, transform 0.22s ease;
+        transform: translate3d(0, var(--detail-body-rubber-y, 0px), 0);
+        transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .detail-content-body.is-rubber-dragging {
+        transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.05s linear;
+        will-change: transform;
+      }
+      .detail-content-body.is-bounce-locked {
+        --detail-body-rubber-y: 0px !important;
+        transform: translate3d(0, 0, 0) !important;
+        transition: opacity 0.12s cubic-bezier(0.16, 1, 0.3, 1), transform 0.1s cubic-bezier(0.16, 1, 0.3, 1) !important;
+      }
+      body.modal-open-pause-hero:not(.detail-scrolled) #modalRoot .detail-content-body {
+        opacity: 0;
+        transform: translate3d(0, 18px, 0);
+        pointer-events: none;
+        max-height: 0;
+        min-height: 0 !important;
+        overflow: hidden;
+        padding-top: 0 !important;
+        padding-bottom: 0 !important;
+        margin: 0 !important;
       }
       /* Ruhige, edle Kino-Metadaten-Zeile für Zusatz-Infos (Regie, Studio, Land, Streaming-Anbieter) ohne schwere Kapsel-Flut */
       .detail-credits-glass-strip {
@@ -5019,7 +5076,7 @@
           padding: calc(var(--sticky-header-height, 54px) + 12px) 16px 12px;
         }
         .detail-content-body {
-          padding: 16px 16px 56px;
+          padding: calc(var(--sticky-header-height, 54px) + 58px) 16px 56px;
         }
         #controllerHudBar {
           display: none !important;
