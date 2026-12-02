@@ -118,29 +118,65 @@
           '<span class="hero-meta-hd" title="Im Katalog in HD verfügbar">HD</span>'
         ].filter(Boolean).join('<span class="hero-meta-sep">·</span>') + heroStyleGenresHtml;
 
-        const creditsPillsArr = [
+        const creditsInfoPillsArr = [
           ...directorsArr.slice(0, 2).map(p => {
             const pPhoto = p.profile_path ? resolvePosterUrlClient(p.profile_path, "w185", "") : "";
-            return '<button type="button" class="detail-credit-pill" onclick="openPersonSpotlightOverlayClient(' + (p.id ? Number(p.id) : 'null') + ',\\'' + escJs(p.name) + '\\',\\'Regie\\',\\'' + escJs(pPhoto) + '\\')" title="Spotlight & Filmografie von ' + esc(p.name) + ' öffnen">🎬 <b>Regie:</b> ' + esc(p.name) + '</button>';
+            return '<button type="button" class="detail-credit-pill" onclick="openPersonSpotlightOverlayClient(' + (p.id ? Number(p.id) : 'null') + ',\\'' + escJs(p.name) + '\\',\\'Regie\\',\\'' + escJs(pPhoto) + '\\')" title="Spotlight & Filmografie von ' + esc(p.name) + ' öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><b>Regie:</b> ' + esc(p.name) + '</button>';
           }),
           ...studiosArr.slice(0, 3).map(sObj =>
-            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchStudioFromModal(\\'' + escJs(sObj.name) + '\\',\\'' + escJs(sObj.id || "") + '\\')" title="Alle Titel von ' + esc(sObj.name) + '">🏢 <b>Studio:</b> ' + esc(sObj.name) + '</button>'
+            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchStudioFromModal(\\'' + escJs(sObj.name) + '\\',\\'' + escJs(sObj.id || "") + '\\')" title="Alle Titel von ' + esc(sObj.name) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 20V6l6-2v16M12 10h6v10M9 9h.01M9 13h.01M15 13h.01M15 17h.01"/></svg><b>Studio:</b> ' + esc(sObj.name) + '</button>'
           ),
           (d.country && d.country !== "k.A." && d.country !== "Keine Angabe")
-            ? ('<button type="button" class="detail-credit-pill" onclick="saveLastClosedDetailItemClient();closeDetailModal();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '">🌍 <b>Land:</b> ' + esc(d.country) + '</button>')
+            ? ('<button type="button" class="detail-credit-pill" onclick="saveLastClosedDetailItemClient();closeDetailModal();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><b>Land:</b> ' + esc(d.country) + '</button>')
             : "",
           cleanStatusLabel
-            ? ('<span class="detail-credit-pill" style="cursor:default">📡 <b>Status:</b> ' + esc(cleanStatusLabel) + (d.numberOfEpisodes ? (' · ' + Number(d.numberOfEpisodes) + ' Folgen') : '') + '</span>')
+            ? ('<span class="detail-credit-static"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><b>Status:</b> ' + esc(cleanStatusLabel) + (d.numberOfEpisodes ? (' · ' + Number(d.numberOfEpisodes) + ' Folgen') : '') + '</span>')
             : "",
           ...dedupedProvidersList.slice(0, 3).map(pName =>
-            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchProviderFromModal(\\'' + escJs(pName) + '\\')" title="Nach Streaming-Anbieter filtern: ' + esc(pName) + '">📺 ' + esc(pName) + '</button>'
-          ),
-          ...((d.providerButtons && d.providerButtons.length > 0) ? d.providerButtons.map(pb =>
-            '<a class="detail-credit-pill" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="border-color:' + esc(pb.border || "#0284c7") + '">' + esc(pb.buttonText) + '</a>'
-          ) : [])
+            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchProviderFromModal(\\'' + escJs(pName) + '\\')" title="Nach Streaming-Anbieter filtern: ' + esc(pName) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>' + esc(pName) + '</button>'
+          )
         ].filter(Boolean);
-        const creditsGlassStripHtml = creditsPillsArr.length > 0
-          ? ('<div class="detail-credits-glass-strip">' + creditsPillsArr.join('<span class="detail-credit-sep">·</span>') + '</div>')
+
+        const providerLaunchPillsArr = (d.providerButtons && d.providerButtons.length > 0)
+          ? d.providerButtons.map(pb =>
+              '<a class="detail-credit-pill detail-provider-launch-btn" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="border-color:' + esc(pb.border || "#0284c7") + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg>' + esc(pb.buttonText) + '</a>'
+            )
+          : [];
+
+        const creditsSummaryParts = [
+          directorsArr[0] ? directorsArr[0].name : "",
+          studiosArr[0] ? studiosArr[0].name : "",
+          ...dedupedProvidersList.slice(0, 2)
+        ].filter(Boolean);
+        const creditsSummaryText = creditsSummaryParts.length > 0 ? creditsSummaryParts.join(" · ") : "";
+        const creditsBoxTitle = providerLaunchPillsArr.length > 0
+          ? (creditsInfoPillsArr.length > 0 ? "Infos, Studio & Anbieter" : "Streaming-Anbieter öffnen")
+          : "Infos, Regie & Studio";
+
+        const creditsGlassStripHtml = (creditsInfoPillsArr.length > 0 || providerLaunchPillsArr.length > 0)
+          ? (
+            '<div id="detailCreditsDrawerEl" class="detail-credits-drawer">' +
+              '<button type="button" id="detailCreditsDrawerToggleBtn" class="detail-credits-drawer-toggle" aria-expanded="false" aria-controls="detailCreditsDrawerPanelEl" onclick="toggleDetailCreditsDrawerClient(event)" title="Regie, Studio, Land und Streaming-Anbieter ein- oder ausblenden">' +
+                '<span class="detail-credits-drawer-toggle-main">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>' +
+                  '<span class="detail-credits-drawer-title">' + esc(creditsBoxTitle) + '</span>' +
+                  (creditsSummaryText ? ('<span class="detail-credits-drawer-summary">' + esc(creditsSummaryText) + '</span>') : '') +
+                '</span>' +
+                '<span class="detail-credits-drawer-right">' +
+                  '<span id="detailCreditsDrawerStateLabel">Öffnen</span>' +
+                  '<svg class="detail-credits-drawer-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>' +
+                '</span>' +
+              '</button>' +
+              '<div id="detailCreditsDrawerPanelEl" class="detail-credits-drawer-panel" hidden>' +
+                (creditsInfoPillsArr.length > 0
+                  ? ('<div class="detail-credits-row detail-credits-info-row">' + creditsInfoPillsArr.join('<span class="detail-credit-sep">·</span>') + '</div>')
+                  : '') +
+                (providerLaunchPillsArr.length > 0
+                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Direkt öffnen:</span>' + providerLaunchPillsArr.join("") + '</div>')
+                  : '') +
+              '</div>' +
+            '</div>'
+          )
           : "";
 
         const playableMovieFiles = type === "m" ? getPlayableMovieFilesForHeroClient(d) : [];
@@ -161,7 +197,7 @@
               const cLbl = String(f.codec || "x264").trim();
               const szLbl = formatFileSizeClient(f.file_size);
               const ptLbl = normalizeClientPartLabel(f.part, f.raw_filename || "");
-              const labelParts = ["🎞️ " + vLbl, qLbl, cLbl, szLbl, ptLbl ? ("(" + ptLbl + ")") : ""].filter(Boolean).join(" · ");
+              const labelParts = [vLbl, qLbl, cLbl, szLbl, ptLbl ? ("(" + ptLbl + ")") : ""].filter(Boolean).join(" · ");
               return '<option value="' + idx + '">' + esc(labelParts) + '</option>';
             }).join("");
             versionSelectHtml = '<div class="detail-version-select-wrap">' +
@@ -172,7 +208,7 @@
             '</div>';
           } else if (type === "s" && seriesVersionProfiles.length > 0) {
             const optionsHtml = seriesVersionProfiles.map(prof =>
-              '<option value="' + esc(prof.key) + '">🎞️ ' + esc(prof.key) + (prof.count > 1 ? (' (' + prof.count + ' Flg.)') : '') + '</option>'
+              '<option value="' + esc(prof.key) + '">' + esc(prof.key) + (prof.count > 1 ? (' (' + prof.count + ' Flg.)') : '') + '</option>'
             ).join("");
             versionSelectHtml = '<div class="detail-version-select-wrap">' +
               '<select id="detailHeroVersionSelect" class="detail-version-select" onchange="onDetailHeroVersionChangeClient(this)" title="Bevorzugte Serien-Fassung & Qualität wählen">' +
@@ -620,6 +656,30 @@
           : (m.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn") || document.getElementById("topBarBackBtn"));
         if (initialFocusEl && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(initialFocusEl, false);
+        }
+      }
+
+      function toggleDetailCreditsDrawerClient(ev, forceOpen) {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const drawerEl = document.getElementById("detailCreditsDrawerEl");
+        const panelEl = document.getElementById("detailCreditsDrawerPanelEl");
+        const toggleBtn = document.getElementById("detailCreditsDrawerToggleBtn");
+        const stateLbl = document.getElementById("detailCreditsDrawerStateLabel");
+        if (!drawerEl || !panelEl || !toggleBtn) return;
+        const willOpen = typeof forceOpen === "boolean" ? forceOpen : !drawerEl.classList.contains("is-open");
+        drawerEl.classList.toggle("is-open", willOpen);
+        panelEl.hidden = !willOpen;
+        toggleBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        if (stateLbl) stateLbl.textContent = willOpen ? "Schließen" : "Öffnen";
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+        if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
+        if (willOpen && typeof jumpSpatialFocus === "function" && (document.body?.classList.contains("kb-nav-active") || (typeof currentSpatialEl !== "undefined" && currentSpatialEl === toggleBtn))) {
+          const firstNested = panelEl.querySelector(".detail-credit-pill");
+          if (firstNested) {
+            jumpSpatialFocus(firstNested, true, "down");
+          }
+        } else if (!willOpen && typeof jumpSpatialFocus === "function" && typeof currentSpatialEl !== "undefined" && currentSpatialEl && panelEl.contains(currentSpatialEl)) {
+          jumpSpatialFocus(toggleBtn, false, "up");
         }
       }
 

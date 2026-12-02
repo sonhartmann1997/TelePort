@@ -4349,7 +4349,114 @@
         padding-bottom: 0 !important;
         margin: 0 !important;
       }
-      /* Ruhige, edle Kino-Metadaten-Zeile für Zusatz-Infos (Regie, Studio, Land, Streaming-Anbieter) ohne schwere Kapsel-Flut */
+      /* Verschachtelte, aufklappbare Kino-Info- & Anbieter-Box (1 Zeile im Standardzustand -> 1x Pfeil runter direkt zu Streams/Cast) */
+      .detail-credits-drawer {
+        display: flex;
+        flex-direction: column;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.42);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        overflow: hidden;
+      }
+      .detail-credits-drawer-toggle {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: calc(10px * var(--scale-all)) calc(14px * var(--scale-all));
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 11px;
+        color: #e2e8f0;
+        font-size: calc(12.5px * var(--scale-text));
+        font-weight: 700;
+        cursor: pointer;
+        text-align: left;
+        transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+      }
+      .detail-credits-drawer-toggle:hover,
+      .detail-credits-drawer-toggle.spatial-focus {
+        background: rgba(56, 189, 248, 0.12);
+        border-color: rgba(56, 189, 248, 0.52);
+        color: #f8fafc;
+        outline: none;
+      }
+      .detail-credits-drawer-toggle-main {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .detail-credits-drawer-title {
+        white-space: nowrap;
+        flex-shrink: 0;
+        color: #f1f5f9;
+      }
+      .detail-credits-drawer-summary {
+        color: #94a3b8;
+        font-weight: 500;
+        font-size: calc(12px * var(--scale-text));
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .detail-credits-drawer-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+        color: #94a3b8;
+        font-size: calc(11.5px * var(--scale-text));
+        font-weight: 600;
+      }
+      .detail-credits-drawer-chevron {
+        width: 16px;
+        height: 16px;
+        transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .detail-credits-drawer.is-open .detail-credits-drawer-chevron {
+        transform: rotate(180deg);
+      }
+      .detail-credits-drawer-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 10px calc(14px * var(--scale-all)) calc(12px * var(--scale-all));
+        border-top: 1px solid rgba(148, 163, 184, 0.12);
+      }
+      .detail-credits-drawer-panel[hidden] {
+        display: none !important;
+      }
+      .detail-credits-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 5px;
+      }
+      .detail-credits-launch-row {
+        padding-top: 8px;
+        border-top: 1px solid rgba(148, 163, 184, 0.12);
+        gap: 8px;
+      }
+      .detail-credits-launch-row:first-child {
+        padding-top: 0;
+        border-top: none;
+      }
+      .detail-credits-launch-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: calc(11.5px * var(--scale-text));
+        font-weight: 700;
+        color: #94a3b8;
+        margin-right: 4px;
+        user-select: none;
+      }
       .detail-credits-glass-strip {
         display: flex;
         align-items: center;
@@ -4368,7 +4475,8 @@
         padding: 0 4px;
         user-select: none;
       }
-      .detail-credit-pill {
+      .detail-credit-pill,
+      .detail-credit-static {
         display: inline-flex;
         align-items: center;
         gap: 5px;
@@ -4383,7 +4491,18 @@
         text-decoration: none;
         transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
       }
-      .detail-credit-pill b {
+      .detail-credit-static {
+        cursor: default;
+      }
+      .detail-credit-pill.detail-provider-launch-btn {
+        padding: 6px 11px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.62);
+        border: 1px solid rgba(56, 189, 248, 0.42);
+        color: #f8fafc;
+      }
+      .detail-credit-pill b,
+      .detail-credit-static b {
         color: #94a3b8;
         font-weight: 600;
       }
@@ -4392,15 +4511,47 @@
         border-color: rgba(56, 189, 248, 0.42);
         color: #38bdf8;
       }
+      .detail-credit-pill.detail-provider-launch-btn:hover,
+      .detail-credit-pill.detail-provider-launch-btn.spatial-focus {
+        background: rgba(56, 189, 248, 0.22);
+        border-color: #38bdf8 !important;
+        color: #ffffff;
+      }
+      body[data-theme="light"] .detail-credits-drawer,
       body[data-theme="light"] .detail-credits-glass-strip {
         background: #ffffff;
         border-color: #cbd5e1;
         box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
       }
+      body[data-theme="light"] .detail-credits-drawer-toggle {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .detail-credits-drawer-title {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .detail-credits-drawer-summary,
+      body[data-theme="light"] .detail-credits-drawer-right,
+      body[data-theme="light"] .detail-credits-launch-label {
+        color: #475569;
+      }
+      body[data-theme="light"] .detail-credits-drawer-toggle:hover,
+      body[data-theme="light"] .detail-credits-drawer-toggle.spatial-focus {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0369a1;
+      }
+      body[data-theme="light"] .detail-credits-drawer-panel,
+      body[data-theme="light"] .detail-credits-launch-row {
+        border-top-color: #e2e8f0;
+      }
       body[data-theme="light"] .detail-credit-sep {
         color: #94a3b8;
       }
       body[data-theme="light"] .detail-credit-pill {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn {
+        background: #f8fafc;
         color: #0f172a;
       }
       body[data-theme="light"] .detail-credit-pill b {

@@ -2,7 +2,7 @@
       // SPATIAL NAVIGATION: PFEILTASTEN, ANDROID-TV REMOTE, GAMEPAD, MAUS-HOVER & TYPE-TO-SEARCH
       // Inklusive Select-then-Jump Regel & Hero-Slider Rotations-Navigation!
       // =========================================================================
-      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .btn-stream-clean, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
+      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .btn-stream-clean, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
       const CARD_SUB_SELECTOR = ".card-quick-save, .card-hover-play-btn";
       let currentSpatialEl = null;
       let lastSelectJumpAt = 0;
@@ -770,6 +770,7 @@
           if (el.closest) {
             if (el.closest(".hero-curtain-shell.is-collapsed")) return false;
             if (el.closest(".detail-curtain-shell.is-collapsed")) return false;
+            if (el.closest(".detail-credits-drawer-panel[hidden]")) return false;
             if (isModalScope && !isDetailCurtainClosedNow && el.closest("#detailContentBodyEl")) return false;
             // Fixierter Sticky-Mini-Header kollidiert beim Hoch/Runter-Scrollen im Detail-Modal mit Episoden/Cast -> für Tastatur/TV-Nav ausschließen (alle Aktionen liegen sauber auf der Hero-Stage)
             if (el.closest("#detailStickyMiniHeader, .detail-sticky-mini-header")) return false;
@@ -794,6 +795,7 @@
             cl.contains("btn-cd-part") ||
             cl.contains("ep-ghost-btn") ||
             cl.contains("delivery-pill-btn") ||
+            cl.contains("detail-credits-drawer-toggle") ||
             cl.contains("detail-credit-pill")
           )) {
             if (el.offsetParent === null) return false;
@@ -2441,7 +2443,7 @@
             if (openModalBackdrop) {
               const isDetailClosed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
               if (isDetailClosed) {
-                const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
+                const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-credits-drawer-toggle, #detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
                 if (bodyTarget && (list.includes(bodyTarget) || bodyTarget.offsetParent !== null)) {
                   setSpatialFocus(bodyTarget, !suppressScroll, "down");
                   return;
@@ -2824,7 +2826,7 @@
             if (!container) return [];
             return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
               if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
-              if (el.closest && el.closest("#detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
+              if (el.closest && el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
               if (list.includes(el)) return true;
               if (el.offsetParent === null) return false;
               const r = getCachedSpatialRect(el);
@@ -2892,7 +2894,7 @@
           // B) Horizontale Reihen / Leisten im Detail-Modal (Links/Rechts innerhalb der Zeile)
           if (dir === "left" || dir === "right") {
             const modalRowContainer = currentSpatialEl.closest(
-              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
+              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-row, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
             );
             if (modalRowContainer) {
               const rowEls = getVisibleInModalContainer(modalRowContainer);

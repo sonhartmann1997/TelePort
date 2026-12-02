@@ -5174,6 +5174,10 @@
 
         const stickyHeader = document.getElementById("detailStickyMiniHeader");
         if (goingToBody) {
+          ["modalMoreActionsBox", "modalPosterPickerBox", "modalRemapMediaBox"].forEach(panelId => {
+            const pEl = document.getElementById(panelId);
+            if (pEl && pEl.style.display !== "none") pEl.style.display = "none";
+          });
           if (detailBgTeaserActiveKey && !detailBgTeaserPaused && !detailBgTeaserEnded) {
             concealAndPauseDetailTrailerClient({ pausedByScroll: true, exitForeground: true });
           }
