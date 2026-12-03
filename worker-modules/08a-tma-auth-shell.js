@@ -3533,6 +3533,11 @@
         text-overflow: ellipsis;
         font-variant-numeric: tabular-nums;
       }
+      .hero-meta-vip-added {
+        color: #7dd3fc;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+      }
       .catalog-back-to-top-fab {
         position: fixed;
         right: 16px;

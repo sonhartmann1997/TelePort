@@ -3001,10 +3001,18 @@
               ).join("") +
             '</span>'
           : '';
+        const isVipHeroMode = Boolean(state && state.settings && state.settings.onlyVipStreams && typeof isCurrentUserVip === "function" && isCurrentUserVip());
+        const heroVipMeta = (isVipHeroMode && typeof formatVipAddedMetaClient === "function")
+          ? formatVipAddedMetaClient(hero && hero.latest_stream_at, hero && hero.latest_episode_label)
+          : null;
+        const heroVipAddedHtml = heroVipMeta
+          ? ('<span class="hero-meta-sep">·</span><span class="hero-meta-vip-added" title="' + esc(heroVipMeta.fullTitle) + '">' + esc(heroVipMeta.shortLabel) + '</span>')
+          : '';
         return '<span><span class="hero-meta-star">★</span> ' + voteStr + '</span>' +
           (yearStr ? '<span class="hero-meta-sep">·</span><span class="hero-meta-year" onclick="runSearch(false,\\'(' + escJs(yearStr) + ')\\')" title="Alle Titel aus dem Jahr ' + esc(yearStr) + ' suchen">' + esc(yearStr) + '</span>' : '') +
           '<span class="hero-meta-sep">·</span><span>' + (isMovie ? 'Film' : 'Serie') + '</span>' +
           '<span class="hero-meta-sep">·</span><span class="hero-meta-hd" title="Im Katalog in HD verfügbar">HD</span>' +
+          heroVipAddedHtml +
           genresHtml;
       }
 

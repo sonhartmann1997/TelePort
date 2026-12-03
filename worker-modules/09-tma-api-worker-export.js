@@ -5527,15 +5527,22 @@
             ? [visibleItems[Math.floor(Math.random() * visibleItems.length)]]
             : visibleItems;
 
+          const heroHighlights = (page === 1 && mode !== "random" && Array.isArray(lookahead.heroHighlights))
+            ? lookahead.heroHighlights
+            : [];
+
           // Seite 1: Gecachte ClearLogos, Beschreibungen & Bot-Username parallel aus RAM + D1-Batch anreichern; max. 3 fehlende Overviews per TMDb
           let resolvedBotUsername = "";
           const needDiscoverBotUsername = !(skipMetaDiscover && (!edgeCache || !discoverCacheKey));
           if (page === 1 && Array.isArray(items) && items.length > 0) {
             const topCandidates = items.slice(0, 14);
+            const logoLookupList = heroHighlights.length > 0
+              ? [...topCandidates, ...heroHighlights.filter(h => h && h.id && !topCandidates.some(t => t && Number(t.id) === Number(h.id)))]
+              : topCandidates;
             const missingOvCandidates = topCandidates.filter(it => it && it.id && (!it.overview || !String(it.overview).trim()));
             const [d1LogosMap, d1MetaMap, botUserParallel] = await Promise.all([
               typeof getClearLogosBatchFromD1 === "function"
-                ? getClearLogosBatchFromD1(env, topCandidates, typeCode).catch(() => new Map())
+                ? getClearLogosBatchFromD1(env, logoLookupList, typeCode).catch(() => new Map())
                 : Promise.resolve(new Map()),
               (missingOvCandidates.length > 0 && typeof getMediaMetaBatchFromD1 === "function")
                 ? getMediaMetaBatchFromD1(env, missingOvCandidates, typeCode).catch(() => new Map())
@@ -5543,7 +5550,7 @@
               needDiscoverBotUsername ? tgApi(env).getBotUsername(env).catch(() => "") : Promise.resolve("")
             ]);
             resolvedBotUsername = botUserParallel || "";
-            for (const it of topCandidates) {
+            for (const it of logoLookupList) {
               if (!it || !it.id) continue;
               const isSer = it.media_type === "tv" || typeCode === "s";
               const k = `${isSer ? "s" : "m"}_${Number(it.id)}`;
@@ -5600,7 +5607,8 @@
             hasMore,
             rawCount: lookahead.rawCount || items.length,
             filteredOutCount: lookahead.filteredOutCount || 0,
-            items
+            items,
+            ...(heroHighlights.length >= 2 ? { heroHighlights } : {})
           };
 
           // Nur valide Katalog-Ergebnisse (nicht bei temporärem TMDb-Ausfall mit 0 Roh-Treffern) für 5 Min. im Edge Cache speichern

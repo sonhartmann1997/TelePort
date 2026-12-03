@@ -2921,7 +2921,7 @@
           raw_caption = CASE WHEN excluded.raw_caption != '' THEN excluded.raw_caption ELSE COALESCE(movie_files.raw_caption, '') END,
           message_link = CASE WHEN excluded.message_link != '' THEN excluded.message_link ELSE COALESCE(movie_files.message_link, '') END,
           subtitles_json = CASE WHEN excluded.subtitles_json != '[]' THEN excluded.subtitles_json ELSE COALESCE(movie_files.subtitles_json, '[]') END,
-          updated_at = excluded.updated_at`)
+          updated_at = COALESCE(NULLIF(movie_files.updated_at, 0), excluded.updated_at)`)
           .bind(
             entry.movie_id,
             entry.telegram_file_id,
@@ -3333,7 +3333,7 @@
           raw_caption = CASE WHEN excluded.raw_caption != '' THEN excluded.raw_caption ELSE COALESCE(episode_files.raw_caption, '') END,
           message_link = CASE WHEN excluded.message_link != '' THEN excluded.message_link ELSE COALESCE(episode_files.message_link, '') END,
           subtitles_json = CASE WHEN excluded.subtitles_json != '[]' THEN excluded.subtitles_json ELSE COALESCE(episode_files.subtitles_json, '[]') END,
-          updated_at = excluded.updated_at`)
+          updated_at = COALESCE(NULLIF(episode_files.updated_at, 0), excluded.updated_at)`)
           .bind(
             entry.series_id,
             entry.season_number,
@@ -3793,7 +3793,7 @@
               raw_filename = COALESCE(NULLIF(excluded.raw_filename, ''), episode_files.raw_filename),
               raw_caption = COALESCE(NULLIF(excluded.raw_caption, ''), episode_files.raw_caption),
               message_link = COALESCE(NULLIF(excluded.message_link, ''), episode_files.message_link),
-              updated_at = excluded.updated_at
+              updated_at = COALESCE(NULLIF(episode_files.updated_at, 0), excluded.updated_at)
           `).bind(
             Number(newSid),
             ep.season_number != null ? Number(ep.season_number) : 1,
@@ -3816,7 +3816,7 @@
             ep.raw_caption || null,
             ep.message_link || null,
             ep.subtitles_json || "[]",
-            now
+            Number(ep.updated_at) || now
           )
         );
         // Gebündelte D1-Migration (40er-Chunks statt 200 sequentieller Einzel-Writes) mit striktem Datenverlust-Schutz!

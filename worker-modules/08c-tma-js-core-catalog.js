@@ -4924,7 +4924,18 @@
       }
 
       function rebuildHeroSlides(itemsList) {
-        const withBackdrop = (itemsList || []).filter(i => i && (i.backdrop_path || i.poster_path));
+        const isVipDiscoverHero = Boolean(
+          !state.isSearchMode &&
+          state.currentView === "discover" &&
+          state.settings &&
+          state.settings.onlyVipStreams &&
+          typeof isCurrentUserVip === "function" &&
+          isCurrentUserVip()
+        );
+        const sourceList = (isVipDiscoverHero && Array.isArray(state.vipHeroHighlights) && state.vipHeroHighlights.length >= 2)
+          ? state.vipHeroHighlights
+          : (itemsList || []);
+        const withBackdrop = sourceList.filter(i => i && (i.backdrop_path || i.poster_path));
         if (state.isSearchMode) {
           // Bei Suchergebnissen exakte Relevanz-Reihenfolge der besten Treffer (ab 2 Treffern, bis zu 6 Slides)
           state.heroSlides = withBackdrop.length >= 2 ? withBackdrop.slice(0, 6) : [];
@@ -4935,7 +4946,7 @@
           if (prioritizedPool.length <= 6) {
             state.heroSlides = prioritizedPool.slice(0, 6);
           } else {
-            const pool = prioritizedPool.slice(0, 14);
+            const pool = prioritizedPool.slice(0, isVipDiscoverHero ? 10 : 14);
             const picked = [];
             while (picked.length < 6 && pool.length > 0) {
               const idx = Math.floor(Math.random() * pool.length);

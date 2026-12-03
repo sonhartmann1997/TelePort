@@ -3990,8 +3990,37 @@
       const startIdx = (reqPage - 1) * perPage;
       const pageItems = visible.slice(startIdx, startIdx + perPage);
 
+      // Auf Seite 1 die stärksten VIP-Stream-Highlights aus allen gefilterten VIP-Treffern für den Hero-Slider auswählen (0 extra D1/TMDB-Calls)
+      let heroHighlights = [];
+      if (reqPage === 1 && visible.length >= 2) {
+        const nowMs = Date.now();
+        const scored = visible
+          .filter(it => it && (it.backdrop_path || it.poster_path))
+          .map(it => {
+            const vote = Math.max(0, Math.min(10, Number(it.vote_average) || 0));
+            const pop = Math.max(0, Number(it.popularity) || 0);
+            const hasBackdrop = Boolean(it.backdrop_path);
+            const hasOverview = Boolean(it.overview && String(it.overview).trim().length >= 30);
+            const ageDays = it.latest_stream_at ? Math.max(0, (nowMs - Number(it.latest_stream_at)) / 86400000) : 999;
+            const freshBoost = ageDays <= 14 ? 1.4 : (ageDays <= 45 ? 0.7 : 0);
+            const yr = parseInt(String(it.release_date || it.first_air_date || "").slice(0, 4), 10) || 0;
+            const recentYrBoost = yr >= 2022 ? 0.9 : (yr >= 2018 ? 0.4 : 0);
+            const score =
+              (hasBackdrop ? 20 : 0) +
+              (hasOverview ? 8 : 0) +
+              (vote * 3.2) +
+              (Math.log10(pop + 1) * 6.5) +
+              freshBoost +
+              recentYrBoost;
+            return { it, score };
+          });
+        scored.sort((a, b) => b.score - a.score);
+        heroHighlights = scored.slice(0, 12).map(x => x.it);
+      }
+
       return {
         items: pageItems,
+        ...(heroHighlights.length >= 2 ? { heroHighlights } : {}),
         rawCount: candidates.length,
         filteredOutCount: Math.max(0, candidates.length - visible.length),
         total_pages: totalPages,

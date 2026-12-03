@@ -365,25 +365,19 @@
       async function onProviderFilterSelectChange(providerVal) {
         if (!providerVal || providerVal === "__multi__") return;
         const rawVal = String(providerVal || "all");
-        const isSpecialVal = rawVal === "all" || rawVal === "all_no_vip" || rawVal === "keep_no_vip" || rawVal === "vip_all" || rawVal === "vip_keep" || rawVal === "vip";
-        const val = isSpecialVal ? rawVal : normalizePlatformIdClient(rawVal);
+        const val = (rawVal === "all" || rawVal === "vip") ? rawVal : normalizePlatformIdClient(rawVal);
 
         const s = state.settings || (state.settings = {});
         s.filtersActive = true;
-        if (val === "all" || val === "all_no_vip") {
+        if (val === "all") {
           s.onlyVipStreams = false;
           s.includedPlatforms = [];
-        } else if (val === "keep_no_vip") {
-          s.onlyVipStreams = false;
-        } else if (val === "vip_all" || val === "vip") {
+        } else if (val === "vip") {
           s.onlyVipStreams = true;
           s.includedPlatforms = [];
-          state.sort = "default";
-        } else if (val === "vip_keep") {
-          s.onlyVipStreams = true;
           state.sort = "default";
         } else {
-          // Anbieter wählen – falls VIP-Streams bereits aktiv ist, bleibt VIP aktiv (echte UND-Kombination: VIP + Anbieter)!
+          s.onlyVipStreams = false;
           s.includedPlatforms = [val];
           s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
             .map(normalizePlatformIdClient)
@@ -1842,7 +1836,10 @@
             }
           }
           if (state.sidebarOpen) renderFilterSidebarContent(false);
-          if (pageNum === 1) rebuildHeroSlides(state.items);
+          if (pageNum === 1) {
+            state.vipHeroHighlights = Array.isArray(res.heroHighlights) ? res.heroHighlights : [];
+            rebuildHeroSlides(state.items);
+          }
           if (state.items.length === 0 && res.rawCount > 0 && !bypass) {
             root.innerHTML = '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>';
             syncSmartPageIndicatorDomClient();
@@ -2382,7 +2379,11 @@
           pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
 
-        if (incPlatforms.length > 1) {
+        const isVipCombinedWithProviders = Boolean(s.onlyVipStreams && isCurrentUserVip() && incPlatforms.length > 0);
+        if (isVipCombinedWithProviders) {
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')" title="Nur VIP-Streams aktiv – Antippen zum Entfernen">' + wrapUiSvgClient(PLATFORM_SVG_PATHS_CLIENT.vip, "ui-ico-xs") + '<span>VIP-Streams</span><span>✕</span></span>');
+        }
+        if (incPlatforms.length > 1 || isVipCombinedWithProviders) {
           incPlatforms.forEach(pid => {
             const label = getPlatformDisplayLabelClient(pid);
             pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
@@ -2517,29 +2518,26 @@
             )
           );
 
-        const activeProviderVal = incPlatforms.length === 1
-          ? incPlatforms[0]
-          : (incPlatforms.length > 1 ? '__multi__' : (isVipActive ? 'vip_all' : 'all'));
-        const isProviderFiltered = isVipActive || incPlatforms.length > 0;
         const vipCapable = isCurrentUserVip();
-        const singleProvLabel = incPlatforms.length === 1 ? getPlatformLabelClient(incPlatforms[0]) : (incPlatforms.length + ' Anbieter');
+        const isMultiProviderCombo = (isVipActive && incPlatforms.length > 0) || incPlatforms.length > 1;
+        const activeProviderVal = isMultiProviderCombo
+          ? '__multi__'
+          : (isVipActive ? 'vip' : (incPlatforms.length === 1 ? incPlatforms[0] : 'all'));
+        const isProviderFiltered = activeProviderVal !== 'all';
+        const multiComboLabel = isVipActive
+          ? (incPlatforms.length === 1 ? ('VIP + ' + getPlatformDisplayLabelClient(incPlatforms[0])) : ('VIP + ' + incPlatforms.length + ' Anbieter'))
+          : (incPlatforms.length + ' Anbieter aktiv');
 
-        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Streaming-Anbieter oder VIP-Streams wählen (VIP + Anbieter kombinierbar)">' +
-          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>' + (isVipActive ? 'Alle Anbieter (VIP aus)' : 'Alle Anbieter') + '</option>' +
-          (vipCapable && isVipActive && incPlatforms.length > 0
-            ? '<option value="keep_no_vip">Nur ' + esc(singleProvLabel) + ' (VIP aus)</option>'
-            : '') +
+        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Streaming-Anbieter oder VIP-Streams wählen (Kombinationen über Seitenleiste)">' +
+          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
           (vipCapable
-            ? '<option value="vip_all"' + (activeProviderVal === 'vip_all' ? ' selected' : '') + '>' + (isVipActive && incPlatforms.length > 0 ? 'VIP-Streams (Alle)' : 'VIP-Streams') + '</option>'
-            : '') +
-          (vipCapable && !isVipActive && incPlatforms.length > 0
-            ? '<option value="vip_keep">VIP + ' + esc(singleProvLabel) + '</option>'
+            ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>VIP-Streams</option>'
             : '') +
           (activeProviderVal === '__multi__'
-            ? '<option value="__multi__" selected disabled hidden>' + (isVipActive ? ('VIP + ' + incPlatforms.length + ' Anbieter') : (incPlatforms.length + ' Anbieter aktiv')) + '</option>'
+            ? '<option value="__multi__" selected disabled hidden>' + esc(multiComboLabel) + '</option>'
             : '') +
           PLATFORM_OPTIONS_CLIENT.map(pl =>
-            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + (isVipActive ? ('VIP + ' + esc(pl.label)) : esc(pl.label)) + '</option>'
+            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.label) + '</option>'
           ).join('') +
         '</select>';
 
