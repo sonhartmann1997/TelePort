@@ -7496,27 +7496,34 @@
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn:hover,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn:hover,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn:hover,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo:hover {
+        background: rgba(24, 27, 34, 0.86) !important;
+        border-color: rgba(255, 255, 255, 0.44) !important;
+        color: #ffffff !important;
+      }
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn.spatial-focus,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist.spatial-focus,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn.spatial-focus,
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo:hover,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn.spatial-focus,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist.spatial-focus,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn.spatial-focus,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo.spatial-focus {
-        background: rgba(24, 27, 34, 0.86) !important;
-        border-color: rgba(255, 255, 255, 0.44) !important;
+        background: rgba(14, 165, 233, 0.24) !important;
+        border-color: #38bdf8 !important;
         color: #ffffff !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.34), 0 4px 16px rgba(0, 0, 0, 0.45) !important;
       }
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline {

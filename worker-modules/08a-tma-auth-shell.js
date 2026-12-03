@@ -2532,15 +2532,22 @@
       body[data-theme="light"] header #sidebarToggleBtn:hover,
       body[data-theme="light"] header #topBarBackBtn:hover,
       body[data-theme="light"] header #navBtnWishlist:hover,
-      body[data-theme="light"] header .top-adj-nav-btn:hover,
-      body[data-theme="light"] header #sidebarToggleBtn.spatial-focus,
-      body[data-theme="light"] header #topBarBackBtn.spatial-focus,
-      body[data-theme="light"] header #navBtnWishlist.spatial-focus,
-      body[data-theme="light"] header .top-adj-nav-btn.spatial-focus {
+      body[data-theme="light"] header .top-adj-nav-btn:hover {
         color: #111418;
         background: #e6e9ef;
         border-color: #9ca3af;
         box-shadow: none;
+      }
+      body[data-theme="light"] header #sidebarToggleBtn.spatial-focus,
+      body[data-theme="light"] header #topBarBackBtn.spatial-focus,
+      body[data-theme="light"] header #navBtnWishlist.spatial-focus,
+      body[data-theme="light"] header .top-adj-nav-btn.spatial-focus {
+        color: #0f172a;
+        background: #e0f2fe;
+        border-color: #0284c7;
+        outline: 2.5px solid #0284c7;
+        outline-offset: 2px;
+        box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.28);
       }
       .brand-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
       .brand-logo {

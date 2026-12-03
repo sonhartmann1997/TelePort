@@ -1415,6 +1415,9 @@
         currentSpatialEl = el;
         currentSpatialEl.classList.add("spatial-focus");
         _activeSpatialFocusEls.add(currentSpatialEl);
+        if (el.closest && el.closest("#topUnifiedBar")) {
+          invalidateSpatialTickRectCache();
+        }
         if (el.id === "searchInput") {
           const sBarEl = el.closest ? el.closest(".search-bar") : document.querySelector("#topUnifiedBar .search-bar");
           if (sBarEl) sBarEl.classList.add("has-spatial-input-focus", "is-search-focused");
@@ -3105,15 +3108,24 @@
           const modalRootBackdrop = currentSpatialEl.closest("#modalRoot .modal-backdrop");
           const getVisibleInModalContainer = (container) => {
             if (!container) return [];
+            const isHeroStageContainer = container.id === "detailHeroStageEl";
             return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
-              if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
+              if (!el || el.disabled || el.hidden || el.style.display === "none" || el.style.visibility === "hidden") return false;
               const cl = el.classList;
+              if (cl && (
+                cl.contains("cinema-dock-btn") ||
+                cl.contains("cinema-dock-scrubber") ||
+                cl.contains("cinema-vol-step-btn") ||
+                cl.contains("cinema-top-hud-close") ||
+                cl.contains("cinema-pause-center-btn") ||
+                cl.contains("cinema-overlay-btn")
+              )) return false;
               if (cl && cl.contains("detail-info-focus-box")) {
                 if (el.getAttribute("data-focus-group-active") === "1") return false;
                 if (!el.querySelector(".detail-credit-pill")) return false;
               }
               if (el.closest) {
-                if (el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
+                if (el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .hero-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
                 const hostFocusBox = el.closest(".detail-info-focus-box");
                 if (hostFocusBox && hostFocusBox !== el && hostFocusBox.getAttribute("data-focus-group-active") !== "1") {
                   return false;
@@ -3121,7 +3133,14 @@
               }
               if (el.offsetParent === null) return false;
               const r = getCachedSpatialRect(el);
-              return r.width > 4 && r.height > 4;
+              if (r.width <= 4 || r.height <= 4) return false;
+              if (isHeroStageContainer) {
+                const cs = window.getComputedStyle(el);
+                if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0" || cs.pointerEvents === "none") {
+                  return false;
+                }
+              }
+              return true;
             });
           };
 
@@ -3284,9 +3303,27 @@
               return;
             }
             if (dir === "up") {
-              const backBtnTarget = document.getElementById("topBarBackBtn") || document.getElementById("sidebarToggleBtn");
-              if (backBtnTarget && (list.includes(backBtnTarget) || backBtnTarget.offsetParent !== null)) {
-                setSpatialFocus(backBtnTarget, false, "up");
+              const isHeaderElActuallyVisible = (hEl) => {
+                if (!hEl || hEl.disabled || hEl.hidden || hEl.style.display === "none") return false;
+                const hr = getCachedSpatialRect(hEl);
+                return hr.width > 4 && hr.height > 4;
+              };
+              const headerJumpCandidates = [
+                document.getElementById("topBarBackBtn"),
+                document.getElementById("headerBrandLogo"),
+                document.getElementById("searchInput"),
+                document.getElementById("sidebarToggleBtn")
+              ];
+              let topHeaderTarget = headerJumpCandidates.find(isHeaderElActuallyVisible) || null;
+              if (!topHeaderTarget) {
+                const topBarEl = document.getElementById("topUnifiedBar");
+                if (topBarEl) {
+                  topHeaderTarget = Array.from(topBarEl.querySelectorAll(FOCUSABLE_SELECTOR)).find(isHeaderElActuallyVisible) || null;
+                }
+              }
+              if (topHeaderTarget) {
+                invalidateSpatialTickRectCache();
+                setSpatialFocus(topHeaderTarget, false, "up");
                 return;
               }
             } else if (dir === "down" && detailContentBody) {
@@ -3887,6 +3924,7 @@
         verticalTurboExpressDone = false;
         verticalPhysicalKeyDownDir = "";
         verticalPhysicalLastKeyDownAt = 0;
+        window._tpSearchHoldUpWaitKeyUp = false;
         cancelTopBarUpHold();
       }
 
@@ -4095,16 +4133,39 @@
         }
 
         // Normaler Druck: Immer exakt 1 Zeile wechseln (nie mehr als eine!)
-        // Ursprungs-Cover VOR dem ersten Schritt nach oben merken, damit Pfeil-nach-unten aus der Suche exakt dorthin zurückkehrt!
+        // Ursprungs-Cover & Detail-Zone VOR dem ersten Schritt nach oben merken, damit:
+        // 1) Pfeil-nach-unten aus der Suche exakt zum Cover zurückkehrt
+        // 2) Pfeil-Oben-Halten auf der Detailseite zweistufig arbeitet:
+        //    - Aus Streams/Cast (Zone 1) -> erst zur Detail-Übersicht (Zone 0)
+        //    - Bereits oben in der Detail-Übersicht (Zone 0) -> direkt ins Suchfeld!
         const originCardBeforeUpStep = (dir === "up" && currentSpatialEl && currentSpatialEl.closest)
           ? currentSpatialEl.closest(".card")
           : null;
+        const modalBackdropBeforeStep = document.querySelector("#modalRoot .modal-backdrop");
+        const isModalOpenBeforeStep = Boolean(modalBackdropBeforeStep && document.getElementById("modalRoot")?.firstElementChild);
+        const isCurtainClosedBeforeStep = Boolean(
+          isModalOpenBeforeStep &&
+          typeof isDetailCurtainCollapsedClient === "function" &&
+          isDetailCurtainCollapsedClient()
+        );
+        const inDetailBodyBeforeStep = Boolean(
+          currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#detailContentBodyEl")
+        );
+        const startedDetailHoldInTopStage = Boolean(
+          dir === "up" &&
+          isModalOpenBeforeStep &&
+          !isCurtainClosedBeforeStep &&
+          !inDetailBodyBeforeStep &&
+          modalBackdropBeforeStep.scrollTop <= 10
+        );
         resetVerticalTurboStreakClient();
         verticalUpHoldOriginCardEl = originCardBeforeUpStep;
         verticalTurboDir = dir;
         verticalTurboStreak = 1;
         verticalTurboLastStepAt = Date.now();
         verticalTurboExpressDone = false;
+        verticalPhysicalKeyDownDir = dir;
+        verticalPhysicalLastKeyDownAt = verticalTurboLastStepAt;
         moveSpatialFocus(dir, false, false);
 
         const isModalOpenNow = Boolean(document.getElementById("modalRoot")?.firstElementChild);
@@ -4123,7 +4184,13 @@
           if (ind && txt && bar) {
             ind.classList.remove("left", "right");
             if (isModalOpenNow) {
-              txt.textContent = dir === "up" ? "⬆️ Halten: Anfang der Detailansicht" : "⏬ Halten: Ende der Detailansicht";
+              if (dir === "up") {
+                txt.textContent = startedDetailHoldInTopStage
+                  ? "🔍 Halten: Direkt zur Suche"
+                  : "⬆️ Halten: Anfang der Detailansicht";
+              } else {
+                txt.textContent = "⏬ Halten: Ende der Detailansicht";
+              }
             } else {
               txt.textContent = dir === "up" ? "🔍 Halten: Direkt zur Suche" : "📄 Halten: Direkt zur Seitenwahl";
             }
@@ -4142,11 +4209,25 @@
           verticalTurboExpressDone = true;
           if (dir === "up") {
             window._tpSearchHoldUpWaitKeyUp = true;
+            verticalPhysicalLastKeyDownAt = Date.now();
           }
           cancelTopBarUpHold();
           const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
           if (modalBackdrop && document.getElementById("modalRoot")?.firstElementChild) {
             if (dir === "up") {
+              if (startedDetailHoldInTopStage) {
+                invalidateSpatialTickRectCache();
+                if (typeof focusSearchWithoutScrollClient === "function") {
+                  focusSearchWithoutScrollClient();
+                } else {
+                  const sInpDirect = document.getElementById("searchInput");
+                  if (sInpDirect) {
+                    jumpSpatialFocus(sInpDirect, false, "up");
+                    try { sInpDirect.focus({ preventScroll: true }); } catch (_se) {}
+                  }
+                }
+                return;
+              }
               if (typeof scrollDetailModalToHeroStageTopClient === "function") {
                 scrollDetailModalToHeroStageTopClient();
               } else {
@@ -4337,11 +4418,9 @@
       window.addEventListener("keyup", (ev) => {
         if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
           cancelModalArrowHold();
-        } else if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19 || ev.key === "ArrowDown" || ev.key === "Down") {
+        } else if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19 || ev.key === "ArrowDown" || ev.key === "Down" || ev.keyCode === 40 || ev.keyCode === 20) {
           resetVerticalTurboStreakClient();
-          if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19) {
-            window._tpSearchHoldUpWaitKeyUp = false;
-          }
+          window._tpSearchHoldUpWaitKeyUp = false;
         } else if (isConfirmSelectKeyClient(ev)) {
           const targetCard = cardEnterHoldTarget;
           const didTriggerLong = cardEnterHoldTriggered;
@@ -4354,7 +4433,16 @@
       window.addEventListener("blur", () => {
         cancelModalArrowHold();
         resetVerticalTurboStreakClient();
+        window._tpSearchHoldUpWaitKeyUp = false;
         cancelCardEnterHold();
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          cancelModalArrowHold();
+          resetVerticalTurboStreakClient();
+          window._tpSearchHoldUpWaitKeyUp = false;
+          cancelCardEnterHold();
+        }
       });
 
       document.addEventListener("keydown", (ev) => {
@@ -4928,6 +5016,7 @@
         }
         if (ev.key === "ArrowDown" || ev.key === "Down" || ev.keyCode === 40 || ev.keyCode === 20) {
           cancelModalArrowHold();
+          window._tpSearchHoldUpWaitKeyUp = false;
           const nowDownTs = Date.now();
           const isEffectiveDownRepeat = Boolean(
             ev.repeat ||
@@ -4959,6 +5048,15 @@
         if (isArrowUpKeyEv) {
           cancelModalArrowHold();
           const nowUpTs = Date.now();
+          // Veraltete Halte-Sperre (z. B. verpasstes keyup im Laptop-/iFrame-Fokuswechsel) nach 650ms Pause automatisch freigeben
+          if (
+            window._tpSearchHoldUpWaitKeyUp &&
+            !ev.repeat &&
+            verticalPhysicalLastKeyDownAt > 0 &&
+            (nowUpTs - verticalPhysicalLastKeyDownAt) > 650
+          ) {
+            resetVerticalTurboStreakClient();
+          }
           const isEffectiveUpRepeat = Boolean(
             ev.repeat ||
             window._tpSearchHoldUpWaitKeyUp ||
