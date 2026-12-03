@@ -1362,6 +1362,21 @@
         ) {
           try { document.activeElement.blur(); } catch (e) {}
         }
+        const prevWasInSearchBar = Boolean(
+          currentSpatialEl && (
+            currentSpatialEl.id === "searchInput" ||
+            (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))
+          )
+        );
+        const nextIsInSearchBar = Boolean(
+          el.id === "searchInput" ||
+          (el.closest && el.closest("#topUnifiedBar .search-bar"))
+        );
+        if (!prevWasInSearchBar && nextIsInSearchBar && typeof window.markSearchBarFocusArrivalClient === "function") {
+          window.markSearchBarFocusArrivalClient(false);
+        } else if (prevWasInSearchBar && !nextIsInSearchBar && typeof resetSearchArrowUpArmClient === "function") {
+          resetSearchArrowUpArmClient();
+        }
         currentSpatialEl = el;
         currentSpatialEl.classList.add("spatial-focus");
         _activeSpatialFocusEls.add(currentSpatialEl);
@@ -2410,6 +2425,17 @@
             }
           }
           if (dir === "up") {
+            const onSearchBarEl = Boolean(
+              currentSpatialEl && (
+                currentSpatialEl.id === "searchInput" ||
+                (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))
+              )
+            );
+            const acOpenNow = Boolean(document.getElementById("searchAutocompleteBox")?.classList.contains("open"));
+            if (onSearchBarEl && !acOpenNow && typeof handleSearchArrowUpRandomClient === "function") {
+              handleSearchArrowUpRandomClient(document.getElementById("searchInput"));
+              return;
+            }
             const modalBackdropEl = document.querySelector("#modalRoot .modal-backdrop");
             if (modalBackdropEl && modalBackdropEl.scrollTop > 10) {
               modalBackdropEl.scrollTo({ top: 0, behavior: getSpatialScrollBehaviorClient() });
@@ -3653,6 +3679,9 @@
         const inp = document.getElementById("searchInput");
         if (inp) {
           setSpatialFocus(inp, false);
+          if (typeof window.markSearchBarFocusArrivalClient === "function") {
+            window.markSearchBarFocusArrivalClient(true);
+          }
           try { inp.focus({ preventScroll: true }); } catch (e) { try { inp.focus(); } catch (e2) {} }
           try {
             if (inp.value && typeof inp.setSelectionRange === "function") {
@@ -3943,8 +3972,11 @@
       window.addEventListener("keyup", (ev) => {
         if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
           cancelModalArrowHold();
-        } else if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+        } else if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19 || ev.key === "ArrowDown" || ev.key === "Down") {
           resetVerticalTurboStreakClient();
+          if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19) {
+            window._tpSearchHoldUpWaitKeyUp = false;
+          }
         } else if (isConfirmSelectKeyClient(ev)) {
           const targetCard = cardEnterHoldTarget;
           const didTriggerLong = cardEnterHoldTriggered;
@@ -4509,7 +4541,8 @@
           handleVerticalDirectionStepWithTurboClient("down", Boolean(ev.repeat));
           return;
         }
-        if (ev.key === "ArrowUp") {
+        const isArrowUpKeyEv = (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19);
+        if (isArrowUpKeyEv) {
           cancelModalArrowHold();
           if (ev.repeat && verticalTurboDir === "up" && (verticalHoldTimer || verticalTurboExpressDone)) {
             ev.preventDefault();
@@ -4524,9 +4557,12 @@
             isSearchInpFocused ||
             (currentSpatialEl && (currentSpatialEl.id === "searchInput" || (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))))
           );
-          if (isSpatialOnSearch && !acOpen && !ev.repeat && typeof handleSearchArrowUpRandomClient === "function") {
+          if (isSpatialOnSearch && !acOpen && typeof handleSearchArrowUpRandomClient === "function") {
             ev.preventDefault();
-            handleSearchArrowUpRandomClient(isSearchInpFocused ? activeEl : document.getElementById("searchInput"));
+            if (!ev.repeat && !ev._tpArrowUpHandled) {
+              ev._tpArrowUpHandled = true;
+              handleSearchArrowUpRandomClient(isSearchInpFocused ? activeEl : document.getElementById("searchInput"));
+            }
             return;
           }
           ev.preventDefault();

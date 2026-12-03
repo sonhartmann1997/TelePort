@@ -365,20 +365,25 @@
       async function onProviderFilterSelectChange(providerVal) {
         if (!providerVal || providerVal === "__multi__") return;
         const rawVal = String(providerVal || "all");
-        const val = (rawVal === "all" || rawVal === "vip") ? rawVal : normalizePlatformIdClient(rawVal);
+        const isSpecialVal = rawVal === "all" || rawVal === "all_no_vip" || rawVal === "keep_no_vip" || rawVal === "vip_all" || rawVal === "vip_keep" || rawVal === "vip";
+        const val = isSpecialVal ? rawVal : normalizePlatformIdClient(rawVal);
 
         const s = state.settings || (state.settings = {});
         s.filtersActive = true;
-        if (val === "all") {
+        if (val === "all" || val === "all_no_vip") {
           s.onlyVipStreams = false;
           s.includedPlatforms = [];
-        } else if (val === "vip") {
+        } else if (val === "keep_no_vip") {
+          s.onlyVipStreams = false;
+        } else if (val === "vip_all" || val === "vip") {
           s.onlyVipStreams = true;
           s.includedPlatforms = [];
-          // Bei VIP übernimmt "default" sauber den jeweiligen Modus-Standard (Hinzugefügt ▼ / Bewertung ▼ / Beliebt ▼)
-          if (state.sort === "dir_asc") state.sort = "default";
+          state.sort = "default";
+        } else if (val === "vip_keep") {
+          s.onlyVipStreams = true;
+          state.sort = "default";
         } else {
-          s.onlyVipStreams = false;
+          // Anbieter wählen – falls VIP-Streams bereits aktiv ist, bleibt VIP aktiv (echte UND-Kombination: VIP + Anbieter)!
           s.includedPlatforms = [val];
           s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
             .map(normalizePlatformIdClient)
@@ -704,7 +709,7 @@
           return 20 * 60 * 1000; // 20 Minuten persistent im Browser
         }
         if (p.endsWith("/discover") || p.endsWith("/search")) {
-          return 5 * 60 * 1000; // 5 Minuten im Session-/RAM-Cache
+          return 5 * 60 * 1000; // 5 Minuten im Session-/RAM-Cache (Worker-schonend)
         }
         if (p.endsWith("/wishlist") || p.endsWith("/reports") || p.endsWith("/admin/overview") || p.endsWith("/admin/import-logs")) {
           return 22 * 1000; // 22 Sekunden Kurzzeit-Puffer gegen Doppel-Klicks
@@ -1527,9 +1532,6 @@
           s.includedPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.map(normalizePlatformIdClient) : [];
           s.excludedPlatforms = Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms.map(normalizePlatformIdClient) : [];
           applyLocalDirect("includedPlatforms", "excludedPlatforms", effectiveVal, mode);
-          if (s.includedPlatforms.length > 0 && s.onlyVipStreams) {
-            s.onlyVipStreams = false;
-          }
         }
         else if (category === "era") applyLocalDirect("includedEras", "excludedEras", effectiveVal, mode);
         else if (category === "studio") applyLocalDirect("includedStudios", "excludedStudios", effectiveVal, mode);
@@ -1540,12 +1542,14 @@
           else s.showUnreleased = !Boolean(s.showUnreleased);
         }
         else if (category === "vip_streams") {
+          const prevVip = Boolean(s.onlyVipStreams);
           if (mode === "include" || mode === "force_include") s.onlyVipStreams = true;
           else if (mode === "exclude" || mode === "neutral") s.onlyVipStreams = false;
-          else s.onlyVipStreams = !Boolean(s.onlyVipStreams);
-          if (s.onlyVipStreams) {
-            s.includedPlatforms = [];
-            if (state.sort === "dir_asc") state.sort = "default";
+          else s.onlyVipStreams = !prevVip;
+          if (s.onlyVipStreams && !prevVip) {
+            state.sort = "default";
+          } else if (s.onlyVipStreams && state.sort === "dir_asc") {
+            state.sort = "default";
           }
         }
         else if (category === "reset_category") {
@@ -1713,6 +1717,11 @@
         try {
           if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
           const recentSetLocal = new Set(state.recentRandomKeys);
+          const curOpenId = state.activeDetails && state.activeDetails.id ? Number(state.activeDetails.id) : 0;
+          const curOpenType = state.activeDetails && (state.activeDetails.type === "s" || state.activeDetails.media_type === "tv") ? "s" : (state.activeDetails ? "m" : "");
+          if (curOpenId && curOpenType) {
+            recentSetLocal.add(curOpenType + "_" + curOpenId);
+          }
           if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
             const localCandidates = state.items.filter(it => {
               if (!it || !it.id) return false;
@@ -1733,8 +1742,7 @@
           setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
           const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
           if (r && r.items && r.items.length > 0) {
-            const recentSet = new Set(state.recentRandomKeys);
-            const pick = r.items.find(it => it && it.id && !recentSet.has(state.type + "_" + it.id)) || r.items[0];
+            const pick = r.items.find(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id)) || r.items[0];
             const pickKey = state.type + "_" + pick.id;
             state.recentRandomKeys.push(pickKey);
             if (state.recentRandomKeys.length > 16) {
@@ -2068,11 +2076,52 @@
         syncSmartPageIndicatorDomClient(true);
       }
 
+      function formatVipAddedMetaClient(rawTs, latestEpLabel) {
+        const n = Number(rawTs || 0);
+        if (!Number.isFinite(n) || n <= 0) {
+          return latestEpLabel ? { shortLabel: "Neu · " + String(latestEpLabel), fullTitle: "Zuletzt hinzugefügt: " + String(latestEpLabel) } : null;
+        }
+        const tsMs = n < 1e12 ? n * 1000 : n;
+        const nowMs = Date.now();
+        const diffMs = Math.max(0, nowMs - tsMs);
+        const dt = new Date(tsMs);
+        if (Number.isNaN(dt.getTime())) return null;
+        const pad2 = (v) => String(v).padStart(2, "0");
+        const fullTitle = "Neu in VIP: " + pad2(dt.getDate()) + "." + pad2(dt.getMonth() + 1) + "." + dt.getFullYear() + ", " + pad2(dt.getHours()) + ":" + pad2(dt.getMinutes()) + " Uhr" + (latestEpLabel ? (" (" + String(latestEpLabel) + ")") : "");
+
+        let rel = "";
+        if (diffMs < 45 * 60 * 1000) {
+          rel = "Gerade neu";
+        } else if (diffMs < 24 * 60 * 60 * 1000) {
+          const hrs = Math.max(1, Math.floor(diffMs / (60 * 60 * 1000)));
+          rel = "Vor " + hrs + " Std.";
+        } else {
+          const todayStart = new Date();
+          todayStart.setHours(0, 0, 0, 0);
+          const dayDiff = Math.floor((todayStart.getTime() - new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime()) / (24 * 60 * 60 * 1000));
+          if (dayDiff === 1) {
+            rel = "Gestern";
+          } else if (dayDiff > 1 && dayDiff < 7) {
+            rel = "Vor " + dayDiff + " T.";
+          } else if (dt.getFullYear() === todayStart.getFullYear()) {
+            rel = pad2(dt.getDate()) + "." + pad2(dt.getMonth() + 1) + ".";
+          } else {
+            rel = pad2(dt.getDate()) + "." + pad2(dt.getMonth() + 1) + "." + String(dt.getFullYear()).slice(-2);
+          }
+        }
+        const epTxt = latestEpLabel ? String(latestEpLabel).trim() : "";
+        return {
+          shortLabel: epTxt ? (epTxt + " · " + rel) : ("Neu · " + rel),
+          fullTitle
+        };
+      }
+
       // Einzelne Katalog-Karte als HTML: Freies Poster, ruhige Titel-/Info-Zeile darunter & Datenattribute für die Fokus-Info-Zeile
       function buildCatalogCardHtmlClient(it, idx, opts = {}) {
         const showTop10Ranks = Boolean(opts.showTop10Ranks);
         const isMixedMediaView = Boolean(opts.isMixedMediaView);
         const vipAllowed = opts.vipAllowed !== undefined ? Boolean(opts.vipAllowed) : isCurrentUserVip();
+        const isVipCatalogView = Boolean(vipAllowed && state && state.settings && state.settings.onlyVipStreams);
         const defaultPageNum = Math.max(1, Number(opts.pageNum || it._pageNum || state.page || 1));
         const itemPageNum = Math.max(1, Number(it._pageNum) || defaultPageNum);
         const tc = it.media_type === "tv" ? "s" : it.media_type === "movie" ? "m" : state.type;
@@ -2082,6 +2131,10 @@
         const vipQualityText = (vipAllowed && it.vipQuality) ? String(it.vipQuality) : "";
         const vipQualityHtml = vipQualityText
           ? ('<span class="card-vip-dot" title="VIP-Stream verfügbar: ' + esc(vipQualityText) + '"></span>')
+          : "";
+        const vipAddedMeta = isVipCatalogView ? formatVipAddedMetaClient(it.latest_stream_at, it.latest_episode_label) : null;
+        const vipAddedHtml = vipAddedMeta
+          ? ('<div class="card-vip-added-line" title="' + esc(vipAddedMeta.fullTitle) + '">' + esc(vipAddedMeta.shortLabel) + '</div>')
           : "";
         const itemTitleSafe = esc(it.title || it.name || "");
         const isTvGridPoster = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
@@ -2109,6 +2162,7 @@
             '<div class="card-sub">' +
               '<span class="card-sub-meta"><span class="card-sub-rating">★ ' + ratStr + '</span><span class="card-sub-dot">·</span><span>' + yrStr + '</span>' + mixedSuffixHtml + '</span>' +
             '</div>' +
+            vipAddedHtml +
           '</div>' +
         '</div>';
       }
@@ -2463,17 +2517,29 @@
             )
           );
 
-        const activeProviderVal = s.onlyVipStreams
-          ? 'vip'
-          : (incPlatforms.length === 1 ? incPlatforms[0] : (incPlatforms.length > 1 ? '__multi__' : 'all'));
-        const isProviderFiltered = activeProviderVal !== 'all';
+        const activeProviderVal = incPlatforms.length === 1
+          ? incPlatforms[0]
+          : (incPlatforms.length > 1 ? '__multi__' : (isVipActive ? 'vip_all' : 'all'));
+        const isProviderFiltered = isVipActive || incPlatforms.length > 0;
+        const vipCapable = isCurrentUserVip();
+        const singleProvLabel = incPlatforms.length === 1 ? getPlatformLabelClient(incPlatforms[0]) : (incPlatforms.length + ' Anbieter');
 
-        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Nach Streaming-Anbieter filtern">' +
-          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
-          (activeProviderVal === '__multi__' ? '<option value="__multi__" selected disabled hidden>' + incPlatforms.length + ' Anbieter aktiv</option>' : '') +
-          (isCurrentUserVip() ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>Nur VIP-Streams</option>' : '') +
+        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Streaming-Anbieter oder VIP-Streams wählen (VIP + Anbieter kombinierbar)">' +
+          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>' + (isVipActive ? 'Alle Anbieter (VIP aus)' : 'Alle Anbieter') + '</option>' +
+          (vipCapable && isVipActive && incPlatforms.length > 0
+            ? '<option value="keep_no_vip">Nur ' + esc(singleProvLabel) + ' (VIP aus)</option>'
+            : '') +
+          (vipCapable
+            ? '<option value="vip_all"' + (activeProviderVal === 'vip_all' ? ' selected' : '') + '>' + (isVipActive && incPlatforms.length > 0 ? 'VIP-Streams (Alle)' : 'VIP-Streams') + '</option>'
+            : '') +
+          (vipCapable && !isVipActive && incPlatforms.length > 0
+            ? '<option value="vip_keep">VIP + ' + esc(singleProvLabel) + '</option>'
+            : '') +
+          (activeProviderVal === '__multi__'
+            ? '<option value="__multi__" selected disabled hidden>' + (isVipActive ? ('VIP + ' + incPlatforms.length + ' Anbieter') : (incPlatforms.length + ' Anbieter aktiv')) + '</option>'
+            : '') +
           PLATFORM_OPTIONS_CLIENT.map(pl =>
-            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.label) + '</option>'
+            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + (isVipActive ? ('VIP + ' + esc(pl.label)) : esc(pl.label)) + '</option>'
           ).join('') +
         '</select>';
 
@@ -2830,11 +2896,16 @@
         const activeIncPlats = Array.isArray(state.settings?.includedPlatforms)
           ? Array.from(new Set(state.settings.includedPlatforms.map(normalizePlatformIdClient).filter(Boolean)))
           : [];
-        const providerTitleSuffix = state.settings?.onlyVipStreams
-          ? (' • ' + uiIcoClient("star", "ui-ico-sm") + 'VIP-Streams')
-          : activeIncPlats.length === 1
-            ? (' • ' + getPlatformIconSvgClient(activeIncPlats[0], "ui-ico-sm") + esc(getPlatformDisplayLabelClient(activeIncPlats[0])))
-            : "";
+        const providerTitleParts = [];
+        if (state.settings?.onlyVipStreams && isCurrentUserVip()) {
+          providerTitleParts.push(uiIcoClient("star", "ui-ico-sm") + 'VIP-Streams');
+        }
+        if (activeIncPlats.length === 1) {
+          providerTitleParts.push(getPlatformIconSvgClient(activeIncPlats[0], "ui-ico-sm") + esc(getPlatformDisplayLabelClient(activeIncPlats[0])));
+        } else if (activeIncPlats.length > 1) {
+          providerTitleParts.push(activeIncPlats.length + ' Anbieter');
+        }
+        const providerTitleSuffix = providerTitleParts.length > 0 ? (' • ' + providerTitleParts.join(' • ')) : "";
         const cleanCustomTitle = customTitle ? String(customTitle).replace(/^(?:🔍|🏢|🌟|🍿|🌌|🔥|🏆|💎|🆕|🎬|📺)+\\s*/, "").trim() : "";
         const headerTitle = customTitle
           ? ((state.isSearchMode ? uiIcoClient("search", "ui-ico") : (isColView ? getWorldIconSvgClient("collection", cleanCustomTitle, "ui-ico") : (isUniView ? getWorldIconSvgClient("universe", state.currentUniverseId || cleanCustomTitle, "ui-ico") : (isPerView ? uiIcoClient("user", "ui-ico") : "")))) + esc(cleanCustomTitle || customTitle))
@@ -5763,12 +5834,18 @@
       let detailTouchInstantVy = 0;
 
       window.addEventListener("wheel", (ev) => {
+        if (window.__tpRandomPullActive) return;
         if (!document.querySelector("#modalRoot .modal-backdrop")) return;
         if (typeof handleSideMenuWheelLockClient === "function" && handleSideMenuWheelLockClient(ev)) return;
         onModalWheelHorizontalClient(ev);
       }, { passive: false });
 
       window.addEventListener("touchstart", (ev) => {
+        if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar"))) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          return;
+        }
         if (!isDetailCurtainCouplingActiveClient()) {
           detailTouchActive = false;
           detailTouchDraggingZone = "";
@@ -5797,6 +5874,12 @@
       }, { passive: true });
 
       window.addEventListener("touchmove", (ev) => {
+        if (window.__tpRandomPullActive) {
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          resetDetailCurtainResistancePreviewClient();
+          return;
+        }
         if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
         const nowPerf = performance.now();
         if (nowPerf < detailBounceLockUntil || !isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) {
@@ -5866,6 +5949,7 @@
         setDetailStageRubberBandOffsetClient(0, 0);
         setDetailBodyRubberBandOffsetClient(0, false);
 
+        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) return;
         if (!wasActive || performance.now() < detailBounceLockUntil) return;
         if (!isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) return;
 
@@ -5948,6 +6032,12 @@
       }
 
       function onModalHeroTouchEnd(ev) {
+        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) {
+          modalTouchStartX = 0;
+          modalTouchStartY = 0;
+          modalTouchStartTime = 0;
+          return;
+        }
         if (!modalTouchStartX || !ev.changedTouches || !ev.changedTouches[0]) return;
         const dx = ev.changedTouches[0].clientX - modalTouchStartX;
         const dy = ev.changedTouches[0].clientY - (modalTouchStartY || ev.changedTouches[0].clientY);

@@ -3800,6 +3800,8 @@
                      json_extract(m.details_json, '$.studiosList') AS ext_studios_json,
                      json_extract(m.details_json, '$.studios') AS ext_studios_text,
                      json_extract(m.details_json, '$.providerIds') AS ext_providers_json,
+                     json_extract(m.details_json, '$.allProviders') AS ext_all_providers,
+                     json_extract(m.details_json, '$.providers') AS ext_providers_text,
                      MAX(mf.updated_at) AS latest_stream_at,
                      COUNT(mf.id) AS stream_count,
                      MAX(mf.quality) AS best_quality
@@ -3821,7 +3823,10 @@
                      json_extract(s.details_json, '$.studiosList') AS ext_studios_json,
                      json_extract(s.details_json, '$.studios') AS ext_studios_text,
                      json_extract(s.details_json, '$.providerIds') AS ext_providers_json,
+                     json_extract(s.details_json, '$.allProviders') AS ext_all_providers,
+                     json_extract(s.details_json, '$.providers') AS ext_providers_text,
                      MAX(ef.updated_at) AS latest_stream_at,
+                     MAX(printf('%015d|%d|%d', COALESCE(ef.updated_at, 0), COALESCE(ef.season_number, 0), COALESCE(ef.episode_number, 0))) AS latest_ep_meta,
                      COUNT(ef.id) AS stream_count,
                      MAX(ef.quality) AS best_quality
               FROM series s
@@ -3868,6 +3873,8 @@
               ext_studios_json: Array.isArray(v.studiosList) ? JSON.stringify(v.studiosList) : null,
               ext_studios_text: v.studios || "",
               ext_providers_json: Array.isArray(v.providerIds) ? JSON.stringify(v.providerIds) : null,
+              ext_all_providers: v.allProviders || "",
+              ext_providers_text: v.providers || "",
               item_updated_at: Date.now(),
               latest_stream_at: Date.now(),
               stream_count: 1,
@@ -3898,7 +3905,17 @@
         const companyIds = studiosList.map(s => Number(typeof s === "object" ? s?.id : s)).filter(Boolean);
         const providerIds = parseSmallJsonArr(r.ext_providers_json).map(Number).filter(Boolean);
         const rawRelDate = (r.release_date && r.release_date !== "Keine Angabe") ? r.release_date : "";
-        const streamTs = Number(r.latest_stream_at) || Number(r.item_updated_at) || Date.now();
+        const rawStreamTs = Number(r.latest_stream_at) || Number(r.item_updated_at) || 0;
+        const streamTs = rawStreamTs > 0 && rawStreamTs < 1e12 ? rawStreamTs * 1000 : rawStreamTs;
+        let latestEpLabel = "";
+        if (!isMovie && r.latest_ep_meta) {
+          const epParts = String(r.latest_ep_meta).split("|");
+          const sNum = Number(epParts[1] || 0);
+          const eNum = Number(epParts[2] || 0);
+          if (sNum > 0 && eNum > 0) {
+            latestEpLabel = `S${String(sNum).padStart(2, "0")}E${String(eNum).padStart(2, "0")}`;
+          }
+        }
         const bestQual = String(r.best_quality || memoryFallback.get(`d1_series_best_quality_${Number(r.tmdb_id)}`) || "1080p").trim();
         return {
           id: Number(r.tmdb_id),
@@ -3918,8 +3935,11 @@
           studiosList,
           studios: r.ext_studios_text || "",
           providerIds,
+          allProviders: r.ext_all_providers || "",
+          providers: r.ext_providers_text || "",
           media_type: isMovie ? "movie" : "tv",
           latest_stream_at: streamTs,
+          ...(latestEpLabel ? { latest_episode_label: latestEpLabel } : {}),
           hasLocalStream: true,
           vipQuality: bestQual,
           vipStreamCount: Math.max(1, Number(r.stream_count || 1))
@@ -3943,11 +3963,25 @@
         }
       }
 
+      // Echte UND-Kombination: VIP-Streams + gewählte Streaming-Anbieter (Netflix/Prime/Disney+ etc.) & Studios sauber aus D1-Metadaten filtern
+      const hasVipPlatformOrStudioFilters = Boolean(
+        effectiveVipSettings &&
+        effectiveVipSettings.filtersActive !== false && (
+          (Array.isArray(effectiveVipSettings.includedPlatforms) && effectiveVipSettings.includedPlatforms.length > 0) ||
+          (Array.isArray(effectiveVipSettings.excludedPlatforms) && effectiveVipSettings.excludedPlatforms.length > 0) ||
+          (Array.isArray(effectiveVipSettings.includedStudios) && effectiveVipSettings.includedStudios.length > 0) ||
+          (Array.isArray(effectiveVipSettings.excludedStudios) && effectiveVipSettings.excludedStudios.length > 0)
+        )
+      );
+      const platformAndStudioFiltered = hasVipPlatformOrStudioFilters
+        ? genreFiltered.filter(it => matchesStudioAndPlatformFilter(it, effectiveVipSettings))
+        : genreFiltered;
+
       // Bei „Nur VIP-Streams“ immer einheitliche Standard-Sortierung (Zuletzt hinzugefügt ▼) – keine konkurrierende Modus-Doppelsortierung!
       const effectiveD1Sort = (!sortBy || sortBy === "default")
         ? "added_desc"
         : (sortBy === "dir_asc" ? "added_asc" : sortBy);
-      const filterOut = await filterAndSortMediaList(env, genreFiltered, effectiveVipSettings, effectiveD1Sort, true);
+      const filterOut = await filterAndSortMediaList(env, platformAndStudioFiltered, effectiveVipSettings, effectiveD1Sort, true);
       let visible = filterOut.visibleItems || [];
 
       const perPage = Math.max(18, Number(targetPerPage) || 20);

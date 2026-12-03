@@ -6194,11 +6194,17 @@
       let heroTouchInstantVy = 0;
 
       window.addEventListener("wheel", (ev) => {
+        if (window.__tpRandomPullActive) return;
         if (handleSideMenuWheelLockClient(ev)) return;
         onHeroCatalogWheelClient(ev);
       }, { passive: false });
       window.addEventListener("touchstart", (ev) => {
         if (performance.now() < heroBounceLockUntil) {
+          heroPageTouchActive = false;
+          heroCatalogDraggingDown = false;
+          return;
+        }
+        if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar"))) {
           heroPageTouchActive = false;
           heroCatalogDraggingDown = false;
           return;
@@ -6224,6 +6230,12 @@
       // Aktiver TouchMove-Wächter (Seitenmenü-Lock + oberer Katalogrand scrollY <= 6):
       // Blockiert Browser-Pull-to-Refresh ("Seite aktualisieren") sofort, baut Gummiband-Widerstand auf und löst bei zu schnellem Wischen direkt den Bounce-Lock aus!
       window.addEventListener("touchmove", (ev) => {
+        if (window.__tpRandomPullActive) {
+          heroPageTouchActive = false;
+          heroCatalogDraggingDown = false;
+          setCatalogRubberBandOffsetClient(0, false);
+          return;
+        }
         if (handleSideMenuTouchMoveLockClient(ev)) return;
         if (!heroPageTouchActive || !ev.touches || !ev.touches[0]) return;
         const nowPerf = performance.now();
@@ -6277,6 +6289,7 @@
         heroCatalogDraggingDown = false;
         setCatalogRubberBandOffsetClient(0, false);
 
+        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) return;
         if (performance.now() < heroBounceLockUntil) return;
         if (!isHeroScrollCouplingActiveClient() || Date.now() < heroSnapAnimatingUntil) return;
         const curY = window.scrollY || window.pageYOffset || 0;

@@ -2947,6 +2947,7 @@
       await db.batch(stmts);
       memoryFallback.delete(`d1_vip_summary_m_${mid}`);
       memoryFallback.delete("d1_vip_discover_cache_m");
+      memoryFallback.delete("d1_vip_discover_rows_m");
       memoryFallback.delete("d1_admin_media_list_cache_m");
       return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     } catch (e) {
@@ -3370,6 +3371,7 @@
       memoryFallback.delete(`d1_vip_summary_s_${sid}`);
       memoryFallback.delete(`d1_all_ep_files_${sid}`);
       memoryFallback.delete("d1_vip_discover_cache_s");
+      memoryFallback.delete("d1_vip_discover_rows_s");
       memoryFallback.delete("d1_admin_media_list_cache_s");
       return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     } catch (e) {
@@ -5638,6 +5640,7 @@
       });
       memoryFallback.set(`d1_movie_saved_ts_${mid}`, Date.now());
       memoryFallback.delete("d1_vip_discover_cache_m");
+      memoryFallback.delete("d1_vip_discover_rows_m");
       memoryFallback.delete("d1_admin_media_list_cache_m");
       memoryFallback.delete("d1_db_stats_cache");
     } catch (e) {}
@@ -5882,6 +5885,7 @@
       });
       memoryFallback.set(`d1_series_saved_ts_${sid}`, Date.now());
       memoryFallback.delete("d1_vip_discover_cache_s");
+      memoryFallback.delete("d1_vip_discover_rows_s");
       memoryFallback.delete("d1_admin_media_list_cache_s");
       memoryFallback.delete("d1_db_stats_cache");
     } catch (e) {}

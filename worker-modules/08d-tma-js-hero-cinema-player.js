@@ -2636,6 +2636,12 @@
         }
       }
       function onHeroTouchMove(ev) {
+        if (window.__tpRandomPullActive) {
+          heroTouchStartX = 0;
+          heroTouchStartY = 0;
+          heroTouchDraggingUp = false;
+          return;
+        }
         const el = resolveHeroEventTargetElementClient(ev.target);
         if (el && el.closest(".expandable-desc-box.is-expanded")) {
           return;
@@ -2699,6 +2705,13 @@
         }
       }
       function onHeroTouchEnd(ev) {
+        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) {
+          heroTouchStartX = 0;
+          heroTouchStartY = 0;
+          heroTouchDraggingUp = false;
+          setHeroRubberBandOffsetClient(0);
+          return;
+        }
         if (performance.now() < heroBounceLockUntil) {
           heroTouchStartX = 0;
           heroTouchStartY = 0;
@@ -4275,74 +4288,334 @@
         return null;
       }
 
-      let _tpSearchUpArmedAt = 0;
-      let _tpSearchUpResetTimer = null;
-      let _tpSearchPullPillEl = null;
+      let _tpRandomPullStageEl = null;
+      let _tpRandomPullSpringTimer = null;
 
-      function ensureSearchRandomPullPillEl() {
-        if (_tpSearchPullPillEl && document.body && document.body.contains(_tpSearchPullPillEl)) {
-          return _tpSearchPullPillEl;
+      function buildRandomPullFilterSummaryClient() {
+        const parts = [];
+        const t = state && state.type;
+        if (t === "m") parts.push("Filme");
+        else if (t === "s") parts.push("Serien");
+        else parts.push("Filme & Serien");
+
+        const s = (state && state.settings) ? state.settings : {};
+        if (s.onlyVipStreams) parts.push("VIP");
+
+        const incPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
+        if (incPlatforms.length > 0) {
+          const pLabels = incPlatforms.slice(0, 2).map((pid) => {
+            if (typeof PLATFORM_OPTIONS_CLIENT !== "undefined" && Array.isArray(PLATFORM_OPTIONS_CLIENT)) {
+              const found = PLATFORM_OPTIONS_CLIENT.find((x) => x.id === pid);
+              if (found && found.label) return found.label;
+            }
+            return String(pid);
+          });
+          if (incPlatforms.length > 2) pLabels.push("+" + (incPlatforms.length - 2));
+          parts.push(pLabels.join(", "));
+        }
+
+        const incGenres = Array.isArray(s.includedGenres) ? s.includedGenres : [];
+        if (incGenres.length > 0) {
+          const gLabels = incGenres.slice(0, 2);
+          if (incGenres.length > 2) gLabels.push("+" + (incGenres.length - 2));
+          parts.push(gLabels.join(", "));
+        }
+
+        if (Number(s.minRating) > 0) {
+          parts.push("ab " + Number(s.minRating).toFixed(1) + "★");
+        }
+        return parts.join(" · ");
+      }
+
+      function ensureRandomPullStageElClient() {
+        if (_tpRandomPullStageEl && document.body && document.body.contains(_tpRandomPullStageEl)) {
+          return _tpRandomPullStageEl;
         }
         if (typeof document === "undefined" || !document.body) return null;
         const el = document.createElement("div");
-        el.id = "searchRandomPullPill";
-        el.className = "search-random-pull-pill";
+        el.id = "tpRandomPullStage";
+        el.className = "tp-random-pull-stage";
         el.setAttribute("aria-live", "polite");
+        const diceSvg = (typeof uiIcoClient === "function") ? uiIcoClient("dice", "ui-ico-sm") : "";
+        el.innerHTML =
+          '<div class="tp-random-pull-card">' +
+            '<div class="tp-random-pull-ring-wrap">' +
+              '<svg class="tp-random-pull-ring-svg" viewBox="0 0 42 42" aria-hidden="true">' +
+                '<circle class="tp-random-pull-ring-bg" cx="21" cy="21" r="17"></circle>' +
+                '<circle class="tp-random-pull-ring-fg" cx="21" cy="21" r="17"></circle>' +
+              '</svg>' +
+              '<span class="tp-random-pull-dice">' + diceSvg + '</span>' +
+            '</div>' +
+            '<div class="tp-random-pull-copy">' +
+              '<div class="tp-random-pull-title">Zufalls-Titel</div>' +
+              '<div class="tp-random-pull-sub">Weiterziehen</div>' +
+            '</div>' +
+            '<span class="tp-random-pull-badge">0%</span>' +
+          '</div>' +
+          '<div class="tp-random-pull-edge"></div>';
         document.body.appendChild(el);
-        _tpSearchPullPillEl = el;
+        _tpRandomPullStageEl = el;
         return el;
       }
 
-      function showSearchRandomPullPillClient(text, armed) {
-        const el = ensureSearchRandomPullPillEl();
+      function syncRandomPullStageVisualClient(opts) {
+        const el = ensureRandomPullStageElClient();
         if (!el) return;
-        const iconHtml = (typeof uiIcoClient === "function") ? uiIcoClient("dice", "ui-ico-xs") : "";
-        el.innerHTML = iconHtml + "<span>" + esc(text || "") + "</span>";
-        el.classList.toggle("is-armed", Boolean(armed));
+        if (_tpRandomPullSpringTimer) {
+          clearTimeout(_tpRandomPullSpringTimer);
+          _tpRandomPullSpringTimer = null;
+        }
+        const heightPx = Math.max(0, Math.min(138, Math.round(Number(opts && opts.heightPx) || 0)));
+        const ratio = Math.max(0, Math.min(1, Number(opts && opts.ratio) || 0));
+        const armed = Boolean(opts && opts.armed);
+        const title = String((opts && opts.title) || "Zufalls-Titel");
+        const sub = String((opts && opts.sub) || buildRandomPullFilterSummaryClient());
+        const badgeText = (opts && opts.badgeText !== undefined)
+          ? String(opts.badgeText)
+          : (armed ? "Bereit" : (Math.round(ratio * 100) + "%"));
+
+        const topBar = document.getElementById("topUnifiedBar");
+        if (topBar) {
+          const rect = topBar.getBoundingClientRect();
+          const topOffset = Math.max(40, Math.round(rect.bottom || 54));
+          el.style.setProperty("--pull-top-offset", topOffset + "px");
+        }
+
+        el.classList.remove("is-spring-back");
         el.classList.add("is-visible");
+        el.classList.toggle("is-armed", armed);
+        el.style.setProperty("--pull-stage-h", heightPx + "px");
+
+        const revealRatio = Math.max(0, Math.min(1, (heightPx - 12) / 56));
+        const cardScale = armed ? 1.02 : (0.92 + revealRatio * 0.08);
+        const cardY = Math.round((1 - revealRatio) * -12);
+        el.style.setProperty("--pull-card-opacity", revealRatio.toFixed(3));
+        el.style.setProperty("--pull-card-scale", cardScale.toFixed(3));
+        el.style.setProperty("--pull-card-y", cardY + "px");
+        el.style.setProperty("--pull-edge-scale", Math.min(1, ratio).toFixed(3));
+
+        const ringFg = el.querySelector(".tp-random-pull-ring-fg");
+        if (ringFg) {
+          const circ = 106.81;
+          ringFg.style.strokeDashoffset = (circ * (1 - ratio)).toFixed(2);
+        }
+        const diceEl = el.querySelector(".tp-random-pull-dice");
+        if (diceEl) {
+          const rotDeg = armed ? 360 : Math.round(ratio * 270);
+          const diceScale = armed ? 1.14 : (0.94 + ratio * 0.12);
+          diceEl.style.transform = "rotate(" + rotDeg + "deg) scale(" + diceScale.toFixed(2) + ")";
+        }
+        const titleEl = el.querySelector(".tp-random-pull-title");
+        if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
+        const subEl = el.querySelector(".tp-random-pull-sub");
+        if (subEl && subEl.textContent !== sub) subEl.textContent = sub;
+        const badgeEl = el.querySelector(".tp-random-pull-badge");
+        if (badgeEl && badgeEl.textContent !== badgeText) badgeEl.textContent = badgeText;
       }
 
-      function hideSearchRandomPullPillClient() {
-        if (_tpSearchPullPillEl) {
-          _tpSearchPullPillEl.classList.remove("is-visible", "is-armed");
+      let _tpAppRootSpringClearTimer = null;
+      let _tpLastElasticTargetEl = null;
+
+      function getOpenDetailModalBackdropClient() {
+        const bd = document.querySelector("#modalRoot .modal-backdrop");
+        if (!bd) return null;
+        return bd.querySelector("#detailHeroStageEl") ? bd : null;
+      }
+
+      function getElasticPullTargetElClient() {
+        const bd = getOpenDetailModalBackdropClient();
+        if (bd) {
+          return bd.querySelector(".modal") || bd;
+        }
+        return document.getElementById("appRoot");
+      }
+
+      function closeRandomPullStageVisualClient() {
+        window.__tpRandomPullActive = false;
+        const bar = document.querySelector("#topUnifiedBar .search-bar");
+        if (bar) {
+          bar.classList.remove("is-pulling-random", "is-armed");
+          bar.classList.add("is-spring-back");
+          bar.style.transform = "translate3d(0, 0, 0)";
+          setTimeout(() => {
+            if (!bar.classList.contains("is-pulling-random")) {
+              bar.classList.remove("is-spring-back");
+              bar.style.transform = "";
+            }
+          }, 440);
+        }
+        const targets = [];
+        const appRootEl = document.getElementById("appRoot");
+        if (appRootEl) targets.push(appRootEl);
+        const modalEl = document.querySelector("#modalRoot .modal");
+        if (modalEl && targets.indexOf(modalEl) === -1) targets.push(modalEl);
+        if (_tpLastElasticTargetEl && targets.indexOf(_tpLastElasticTargetEl) === -1) {
+          targets.push(_tpLastElasticTargetEl);
+        }
+        _tpLastElasticTargetEl = null;
+        if (_tpAppRootSpringClearTimer) {
+          clearTimeout(_tpAppRootSpringClearTimer);
+          _tpAppRootSpringClearTimer = null;
+        }
+        targets.forEach((el) => {
+          if (!el || !el.classList) return;
+          if (el.classList.contains("is-random-rubber-dragging") || el.style.transform) {
+            el.classList.remove("is-random-rubber-dragging");
+            el.classList.add("is-random-rubber-spring");
+            el.style.transform = "translate3d(0, 0, 0)";
+          }
+        });
+        _tpAppRootSpringClearTimer = setTimeout(() => {
+          targets.forEach((el) => {
+            if (!el || !el.classList) return;
+            if (!el.classList.contains("is-random-rubber-dragging")) {
+              el.classList.remove("is-random-rubber-spring");
+              el.style.transform = "";
+            }
+          });
+          _tpAppRootSpringClearTimer = null;
+        }, 460);
+        if (typeof setHeroRubberBandOffsetClient === "function") {
+          setHeroRubberBandOffsetClient(0);
+        }
+        if (typeof setCatalogRubberBandOffsetClient === "function") {
+          setCatalogRubberBandOffsetClient(0, false);
+        }
+        if (_tpRandomPullStageEl) {
+          _tpRandomPullStageEl.classList.add("is-spring-back");
+          _tpRandomPullStageEl.classList.remove("is-armed");
+          _tpRandomPullStageEl.style.setProperty("--pull-stage-h", "0px");
+          _tpRandomPullStageEl.style.setProperty("--pull-card-opacity", "0");
+          _tpRandomPullStageEl.style.setProperty("--pull-edge-scale", "0");
+          if (_tpRandomPullSpringTimer) clearTimeout(_tpRandomPullSpringTimer);
+          _tpRandomPullSpringTimer = setTimeout(() => {
+            if (_tpRandomPullStageEl && !window.__tpRandomPullActive) {
+              _tpRandomPullStageEl.classList.remove("is-visible", "is-spring-back");
+            }
+            _tpRandomPullSpringTimer = null;
+          }, 450);
         }
       }
 
+      function applyElasticRandomOffsetClient(stagePx, armed, pullBarToo) {
+        const clampedPx = Math.max(0, Math.min(134, Math.round(stagePx)));
+        const moveTarget = getElasticPullTargetElClient();
+        if (moveTarget) {
+          _tpLastElasticTargetEl = moveTarget;
+          if (_tpAppRootSpringClearTimer) {
+            clearTimeout(_tpAppRootSpringClearTimer);
+            _tpAppRootSpringClearTimer = null;
+          }
+          moveTarget.classList.remove("is-random-rubber-spring");
+          moveTarget.classList.add("is-random-rubber-dragging");
+          moveTarget.style.transform = "translate3d(0, " + clampedPx + "px, 0)";
+        }
+        const bar = document.querySelector("#topUnifiedBar .search-bar");
+        if (bar) {
+          bar.classList.remove("is-spring-back");
+          bar.classList.add("is-pulling-random");
+          bar.classList.toggle("is-armed", Boolean(armed));
+          const barY = pullBarToo ? Math.round(Math.min(7, clampedPx * 0.06)) : 0;
+          bar.style.transform = barY > 0 ? ("translate3d(0, " + barY + "px, 0)") : "";
+        }
+      }
+
+      let _tpSearchUpArmedAt = 0;
+      let _tpSearchUpLastHandledAt = 0;
+      let _tpSearchUpResetTimer = null;
+
+      function markSearchBarFocusArrivalClient(viaHoldUp) {
+        const now = Date.now();
+        const guardMs = viaHoldUp ? 1150 : 900;
+        window._tpSearchRandomGuardUntil = Math.max(Number(window._tpSearchRandomGuardUntil || 0), now + guardMs);
+        if (viaHoldUp) {
+          window._tpSearchHoldUpWaitKeyUp = true;
+          if (window._tpSearchHoldUpWaitFallbackTimer) {
+            clearTimeout(window._tpSearchHoldUpWaitFallbackTimer);
+          }
+          window._tpSearchHoldUpWaitFallbackTimer = setTimeout(() => {
+            window._tpSearchHoldUpWaitKeyUp = false;
+            window._tpSearchHoldUpWaitFallbackTimer = null;
+          }, 1450);
+        }
+        resetSearchArrowUpArmClient();
+      }
+      if (typeof window !== "undefined") {
+        window.markSearchBarFocusArrivalClient = markSearchBarFocusArrivalClient;
+      }
+
       function resetSearchArrowUpArmClient() {
+        const wasArmed = Boolean(_tpSearchUpArmedAt || _tpSearchUpResetTimer);
         _tpSearchUpArmedAt = 0;
         if (_tpSearchUpResetTimer) {
           clearTimeout(_tpSearchUpResetTimer);
           _tpSearchUpResetTimer = null;
         }
-        hideSearchRandomPullPillClient();
+        if (wasArmed) {
+          closeRandomPullStageVisualClient();
+        }
       }
 
       function handleSearchArrowUpRandomClient(inpEl) {
         const now = Date.now();
-        const searchBar = document.querySelector("#topUnifiedBar .search-bar");
-        if (_tpSearchUpArmedAt && (now - _tpSearchUpArmedAt) <= 1850) {
-          resetSearchArrowUpArmClient();
-          if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("medium");
+        // Schutz nach dem Ankommen in der Suche (z. B. per Pfeil-oben oder Halten -> Suche)
+        if (window._tpSearchHoldUpWaitKeyUp) return false;
+        if (window._tpSearchRandomGuardUntil && now < window._tpSearchRandomGuardUntil) return false;
+        // Doppel-Auslösung & TV-Fernbedienungs-Key-Bounce verhindern (min. 220ms zwischen 2 Drücken)
+        if (_tpSearchUpLastHandledAt && (now - _tpSearchUpLastHandledAt) < 220) return false;
+        // Nur auf Katalog, Suche oder Detailseite auslösen – nicht bei offenen Menüs/Overlays/Popups
+        const detailBd = getOpenDetailModalBackdropClient();
+        const inCatalogOrSearch = Boolean(detailBd || (state && (state.isSearchMode || !state.currentView || state.currentView === "discover")));
+        if (!inCatalogOrSearch) return false;
+        if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return false;
+        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return false;
+        if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return false;
+        if (document.querySelector(".detail-hero-stage.is-trailer-foreground-mode")) return false;
+        if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
+        if (document.getElementById("customDialogRoot")?.innerHTML.trim()) return false;
+        const modalRoot = document.getElementById("modalRoot");
+        if (modalRoot && modalRoot.innerHTML.trim() && !detailBd) return false;
+
+        _tpSearchUpLastHandledAt = now;
+        const filterSummary = buildRandomPullFilterSummaryClient();
+        if (_tpSearchUpArmedAt && (now - _tpSearchUpArmedAt) >= 220 && (now - _tpSearchUpArmedAt) <= 2600) {
+          _tpSearchUpArmedAt = 0;
+          if (_tpSearchUpResetTimer) {
+            clearTimeout(_tpSearchUpResetTimer);
+            _tpSearchUpResetTimer = null;
+          }
+          if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("heavy");
+          applyElasticRandomOffsetClient(112, true, false);
+          syncRandomPullStageVisualClient({
+            heightPx: 112,
+            ratio: 1,
+            armed: true,
+            title: "Zufalls-Titel wird gewürfelt…",
+            sub: "Filter: " + filterSummary,
+            badgeText: "2 / 2 ↑"
+          });
           if (inpEl && typeof inpEl.blur === "function") inpEl.blur();
-          if (typeof triggerRandom === "function") triggerRandom();
+          setTimeout(() => {
+            closeRandomPullStageVisualClient();
+            if (typeof triggerRandom === "function") triggerRandom();
+          }, 210);
           return true;
         }
         _tpSearchUpArmedAt = now;
         if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
-        if (searchBar) {
-          searchBar.classList.remove("is-spring-back");
-          searchBar.style.transform = "translate3d(0, -5px, 0)";
-          setTimeout(() => {
-            searchBar.classList.add("is-spring-back");
-            searchBar.style.transform = "";
-            setTimeout(() => searchBar.classList.remove("is-spring-back"), 280);
-          }, 110);
-        }
-        showSearchRandomPullPillClient("Nochmals ↑ drücken für Zufalls-Titel (aktive Filter)", true);
+        applyElasticRandomOffsetClient(86, false, false);
+        syncRandomPullStageVisualClient({
+          heightPx: 86,
+          ratio: 0.5,
+          armed: false,
+          title: "Nochmals ↑ drücken für Zufalls-Titel",
+          sub: "Filter: " + filterSummary,
+          badgeText: "1 / 2 ↑"
+        });
         if (_tpSearchUpResetTimer) clearTimeout(_tpSearchUpResetTimer);
         _tpSearchUpResetTimer = setTimeout(() => {
           resetSearchArrowUpArmClient();
-        }, 1850);
+        }, 2600);
         return true;
       }
 
@@ -4381,83 +4654,423 @@
         window.__tpOnNativeShake = triggerShakeRandomClient;
       }
 
-      // Elastischer Flex-Widerstand (Rubber-Band wie beim Hero-Slider) beim Hochziehen von der Suchleiste
+      // Elastische Zufalls-Bühne (Rubber-Band mit sichtbarem Auszugsfach oben & Schutz vor Fehlauslösung):
+      // 1) Touch-Zug kräftig nach unten an der Topbar oder ganz oben (mit Dead-Zone + Release-to-Trigger)
+      // 2) Maus-Zug kräftig nach unten an der Topbar (ohne Textmarkierung in der Suche zu stören)
+      // 3) Mausrad / Trackpad anhaltend hochscrollen ganz oben (mit Scroll-Auslauf- & Hero-Snap-Sperre)
       if (typeof document !== "undefined" && !window.__tpSearchPullRandomBound) {
         window.__tpSearchPullRandomBound = true;
         let pullStartX = 0;
         let pullStartY = 0;
         let pullActive = false;
         let pullArmed = false;
-        let pullBarEl = null;
+        let pullHalfTicked = false;
+        let pullMode = ""; // "bar" | "page_top"
+        let pullPointerIsMouse = false;
+        let lastNonTopScrollAt = 0;
 
+        let wheelDeadAccum = 0;
+        let wheelRandomUpAccum = 0;
+        let wheelHalfTicked = false;
+        let wheelRandomDecayTimer = null;
+        let wheelRandomCooldownUntil = 0;
+        let wheelRandomLaunching = false;
+        let suppressPullClickUntil = 0;
+
+        document.addEventListener("click", (ev) => {
+          if (Date.now() < suppressPullClickUntil) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+        }, true);
+
+        const getActivePullScrollTop = () => {
+          const detailBd = getOpenDetailModalBackdropClient();
+          if (detailBd) return detailBd.scrollTop || 0;
+          return window.scrollY || window.pageYOffset || 0;
+        };
+
+        // Sowohl Hauptseite als auch Detailseiten-Scroll erfassen (verhindert Fehlauslösung beim schnellen Hochscrollen)
+        document.addEventListener("scroll", (ev) => {
+          const detailBd = getOpenDetailModalBackdropClient();
+          const y = detailBd
+            ? (ev && ev.target === detailBd ? (detailBd.scrollTop || 0) : (detailBd.scrollTop || 0))
+            : (window.scrollY || window.pageYOffset || 0);
+          if (y > 4) {
+            lastNonTopScrollAt = Date.now();
+            if (wheelRandomUpAccum > 0 && !wheelRandomLaunching) {
+              wheelDeadAccum = 0;
+              wheelRandomUpAccum = 0;
+              wheelHalfTicked = false;
+              closeRandomPullStageVisualClient();
+            }
+          }
+        }, { passive: true, capture: true });
+
+        const isCatalogOrSearchView = () => {
+          if (getOpenDetailModalBackdropClient()) return true;
+          if (state && state.isSearchMode) return true;
+          const v = state && state.currentView;
+          return !v || v === "discover";
+        };
+
+        const isBlockedForRandomGesture = () => {
+          if (wheelRandomLaunching) return true;
+          if (!isCatalogOrSearchView()) return true;
+          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return true;
+          if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return true;
+          if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return true;
+          if (document.querySelector(".detail-hero-stage.is-trailer-foreground-mode")) return true;
+          if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
+          const modalRoot = document.getElementById("modalRoot");
+          // Detailseite erlauben, andere Popups (Login, Korrektur etc.) weiterhin blockieren
+          if (modalRoot && modalRoot.innerHTML.trim() && !getOpenDetailModalBackdropClient()) return true;
+          const customDialog = document.getElementById("customDialogRoot");
+          if (customDialog && customDialog.innerHTML.trim()) return true;
+          return false;
+        };
+
+        const isHeroTransitionSettling = () => {
+          const now = Date.now();
+          if (typeof heroSnapAnimatingUntil !== "undefined" && now < (heroSnapAnimatingUntil + 650)) return true;
+          if (typeof heroMomentumDrainActive !== "undefined" && heroMomentumDrainActive) return true;
+          if (typeof heroBounceLockUntil !== "undefined" && performance.now() < heroBounceLockUntil) return true;
+          if (typeof detailSnapAnimatingUntil !== "undefined" && now < (detailSnapAnimatingUntil + 650)) return true;
+          if (typeof detailMomentumDrainActive !== "undefined" && detailMomentumDrainActive) return true;
+          if (typeof detailBounceLockUntil !== "undefined" && performance.now() < detailBounceLockUntil) return true;
+          return false;
+        };
+
+        const canPageTopRandomPull = () => {
+          if (!isCatalogOrSearchView()) return false;
+          if (getActivePullScrollTop() > 2) return false;
+          if (isHeroTransitionSettling()) return false;
+          const detailBd = getOpenDetailModalBackdropClient();
+          if (detailBd) {
+            // In Detailseite Zone 1 (Streams/Episoden) geht normales Hochwischen zuerst zurück zur Detail-Bühne (Zone 0)
+            if (typeof detailCurtainCollapsed !== "undefined" && detailCurtainCollapsed) {
+              return false;
+            }
+            return true;
+          }
+          // Wenn der Hero-Slider manuell deaktiviert wurde (state.heroHidden),
+          // direkt am Katalog-Anfang Zufall erlauben – ohne den Slider zu öffnen oder die Einstellung zurückzusetzen!
+          if (state && state.heroHidden) {
+            return true;
+          }
+          // Wenn der Hero-Slider aktiviert, aber gerade eingeklappt (Zone 1 Katalog) ist,
+          // gehört normales Wischen/Scrollen am oberen Rand zuerst dem Hero-Slider!
+          const heroAvail = (typeof isHeroStageAvailableForCurrentViewClient === "function")
+            ? isHeroStageAvailableForCurrentViewClient()
+            : (Array.isArray(state.heroSlides) && state.heroSlides.length > 0);
+          if (heroAvail && typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog) {
+            return false;
+          }
+          return true;
+        };
+
+        const isTopBarPullHandle = (targetEl) => {
+          if (!targetEl || typeof targetEl.closest !== "function") return false;
+          const topBar = targetEl.closest("#topUnifiedBar");
+          if (!topBar) return false;
+          // Buttons/Links/Selects in der Topbar niemals beim Klicken abfangen
+          if (targetEl.closest("button, a, select")) return false;
+          return true;
+        };
+
+        // Elastische Gummiband-Kurve: anfangs spürbar nachgiebig, vor dem Auslösepunkt spürbar straffer (bis 132px)
+        const computeElasticStagePx = (effPx) => {
+          return Math.min(132, Math.round(136 * (1 - Math.exp(-Math.max(0, effPx) / 118))));
+        };
+
+        const launchRandomWithStageFeedback = () => {
+          wheelRandomLaunching = true;
+          window.__tpRandomPullActive = true;
+          wheelRandomCooldownUntil = Date.now() + 2600;
+          const filterSummary = buildRandomPullFilterSummaryClient();
+          applyElasticRandomOffsetClient(124, true, false);
+          syncRandomPullStageVisualClient({
+            heightPx: 124,
+            ratio: 1,
+            armed: true,
+            title: "Zufalls-Titel wird gewürfelt…",
+            sub: "Filter: " + filterSummary,
+            badgeText: "Los!"
+          });
+          const inp = document.getElementById("searchInput");
+          if (inp && typeof inp.blur === "function") inp.blur();
+          if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("success");
+          setTimeout(() => {
+            closeRandomPullStageVisualClient();
+            wheelRandomLaunching = false;
+            window.__tpRandomPullJustEndedAt = Date.now();
+            if (typeof triggerRandom === "function") triggerRandom();
+          }, 230);
+        };
+
+        // --- A. Touch-Zug kräftig nach unten (Suchleiste/Topbar oder ganz oben am Seitenrand) ---
         document.addEventListener("touchstart", (ev) => {
           if (!ev.touches || ev.touches.length !== 1) return;
-          const bar = ev.target && ev.target.closest ? ev.target.closest("#topUnifiedBar .search-bar") : null;
-          if (!bar) return;
-          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return;
-          if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return;
-          pullBarEl = bar;
+          if (isBlockedForRandomGesture()) return;
+          const t = ev.target;
+          if (t && typeof t.closest === "function" && t.closest(".expandable-desc-box.is-expanded")) return;
+          const inBarHandle = isTopBarPullHandle(t);
+          const settledAtTop = (Date.now() - lastNonTopScrollAt) > 450;
+          const canTopPull = !inBarHandle && settledAtTop && canPageTopRandomPull();
+          if (!inBarHandle && !canTopPull) return;
+          pullMode = inBarHandle ? "bar" : "page_top";
           pullStartX = ev.touches[0].clientX;
           pullStartY = ev.touches[0].clientY;
           pullActive = false;
           pullArmed = false;
-        }, { passive: true });
+          pullHalfTicked = false;
+          pullPointerIsMouse = false;
+        }, { passive: true, capture: true });
 
         document.addEventListener("touchmove", (ev) => {
-          if (!pullBarEl || !ev.touches || ev.touches.length !== 1) return;
+          if (!pullMode || !ev.touches || ev.touches.length !== 1) return;
           const dx = ev.touches[0].clientX - pullStartX;
           const dy = ev.touches[0].clientY - pullStartY;
+          const TOUCH_DEADZONE_PX = 26;
+
+          // Pull-to-Refresh ("Seite aktualisieren") auf iOS Safari & Android WebViews bereits ab 4px abfangen,
+          // während das visuelle Auszugsfach erst nach der 26px Dead-Zone öffnet!
+          if (!pullActive && dy > 4 && dy > Math.abs(dx) * 1.15 && (pullMode === "bar" || canPageTopRandomPull())) {
+            if (ev.cancelable) ev.preventDefault();
+          }
+
           if (!pullActive) {
-            if (dy < -10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+            if (dy > TOUCH_DEADZONE_PX && dy > Math.abs(dx) * 1.45 && (pullMode === "bar" || canPageTopRandomPull())) {
               pullActive = true;
-              pullBarEl.classList.remove("is-spring-back");
-              pullBarEl.classList.add("is-pulling-random");
-            } else if (Math.abs(dx) > 16 || dy > 14) {
-              pullBarEl = null;
+              window.__tpRandomPullActive = true;
+            } else if (Math.abs(dx) > 18 || dy < -10) {
+              pullMode = "";
               return;
             } else {
               return;
             }
           }
-          const pullPx = Math.max(0, -dy);
-          const elasticY = -Math.round(Math.min(26, Math.pow(pullPx, 0.72) * 1.15));
-          pullBarEl.style.transform = "translate3d(0, " + elasticY + "px, 0)";
-          const nowArmed = pullPx >= 52;
-          if (nowArmed !== pullArmed) {
-            pullArmed = nowArmed;
-            pullBarEl.classList.toggle("is-armed", pullArmed);
+          const effPx = Math.max(0, dy - TOUCH_DEADZONE_PX);
+          const TOUCH_ARM_EFF_PX = 142; // Gesamtweg ~168px für bewusstes Auslösen
+          const TOUCH_DISARM_EFF_PX = 114; // Hysterese zum sauberen Zurücknehmen
+          const ratio = Math.min(1, effPx / TOUCH_ARM_EFF_PX);
+          const stagePx = computeElasticStagePx(effPx);
+          const nextArmed = pullArmed ? (effPx >= TOUCH_DISARM_EFF_PX) : (effPx >= TOUCH_ARM_EFF_PX);
+
+          if (!pullHalfTicked && ratio >= 0.5 && !nextArmed) {
+            pullHalfTicked = true;
+            if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+          } else if (ratio < 0.4) {
+            pullHalfTicked = false;
+          }
+
+          if (nextArmed !== pullArmed) {
+            pullArmed = nextArmed;
             if (typeof triggerTmaHapticClient === "function") {
-              triggerTmaHapticClient(pullArmed ? "medium" : "selection");
+              triggerTmaHapticClient(pullArmed ? "heavy" : "selection");
             }
           }
-          showSearchRandomPullPillClient(
-            pullArmed ? "Loslassen für Zufalls-Titel (aktive Filter)" : "Weiter nach oben ziehen für Zufalls-Titel",
-            pullArmed
-          );
-          if (ev.cancelable) ev.preventDefault();
-        }, { passive: false });
 
-        const finishSearchPull = () => {
-          if (!pullBarEl) return;
-          const bar = pullBarEl;
-          const shouldTrigger = pullActive && pullArmed;
-          pullBarEl = null;
+          const filterSummary = buildRandomPullFilterSummaryClient();
+          const titleTxt = pullArmed
+            ? "Jetzt loslassen für Zufalls-Titel!"
+            : (ratio >= 0.6 ? "Fast bereit — noch weiterziehen" : "Zufalls-Titel ziehen");
+          const subTxt = (pullArmed ? "Filter: " : "Weiter nach unten ziehen · ") + filterSummary;
+
+          applyElasticRandomOffsetClient(stagePx, pullArmed, pullMode === "bar");
+          syncRandomPullStageVisualClient({
+            heightPx: stagePx,
+            ratio: ratio,
+            armed: pullArmed,
+            title: titleTxt,
+            sub: subTxt
+          });
+
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+        }, { passive: false, capture: true });
+
+        // --- B. Maus-Zug kräftig nach unten an der Suchleiste/Topbar (Desktop) ---
+        document.addEventListener("mousedown", (ev) => {
+          if (ev.button !== 0 || isBlockedForRandomGesture()) return;
+          if (!isTopBarPullHandle(ev.target)) return;
+          // Text-Markierung im bereits fokussierten Suchfeld mit Inhalt nicht stören
+          const inp = document.getElementById("searchInput");
+          if (inp && ev.target === inp && document.activeElement === inp && String(inp.value || "").trim().length > 0) {
+            return;
+          }
+          pullMode = "bar";
+          pullStartX = ev.clientX;
+          pullStartY = ev.clientY;
           pullActive = false;
           pullArmed = false;
-          bar.classList.remove("is-pulling-random", "is-armed");
-          bar.classList.add("is-spring-back");
-          bar.style.transform = "";
-          setTimeout(() => bar.classList.remove("is-spring-back"), 280);
-          hideSearchRandomPullPillClient();
+          pullHalfTicked = false;
+          pullPointerIsMouse = true;
+        }, { passive: true });
+
+        document.addEventListener("mousemove", (ev) => {
+          if (!pullPointerIsMouse || !pullMode) return;
+          if (ev.buttons !== undefined && ev.buttons === 0) {
+            pullMode = "";
+            pullPointerIsMouse = false;
+            if (pullActive) {
+              pullActive = false;
+              pullArmed = false;
+              closeRandomPullStageVisualClient();
+            }
+            return;
+          }
+          const dx = ev.clientX - pullStartX;
+          const dy = ev.clientY - pullStartY;
+          const MOUSE_DEADZONE_PX = 22;
+          if (!pullActive) {
+            if (dy > MOUSE_DEADZONE_PX && dy > Math.abs(dx) * 1.9) {
+              pullActive = true;
+              window.__tpRandomPullActive = true;
+              try { window.getSelection()?.removeAllRanges(); } catch (_e) {}
+            } else if (Math.abs(dx) > 16 || dy < -10) {
+              pullPointerIsMouse = false;
+              pullMode = "";
+              return;
+            } else {
+              return;
+            }
+          }
+          const effPx = Math.max(0, dy - MOUSE_DEADZONE_PX);
+          const MOUSE_ARM_EFF_PX = 138; // Gesamtweg ~160px
+          const MOUSE_DISARM_EFF_PX = 112;
+          const ratio = Math.min(1, effPx / MOUSE_ARM_EFF_PX);
+          const stagePx = computeElasticStagePx(effPx);
+          const nextArmed = pullArmed ? (effPx >= MOUSE_DISARM_EFF_PX) : (effPx >= MOUSE_ARM_EFF_PX);
+          if (nextArmed !== pullArmed) pullArmed = nextArmed;
+
+          const filterSummary = buildRandomPullFilterSummaryClient();
+          const titleTxt = pullArmed
+            ? "Jetzt loslassen für Zufalls-Titel!"
+            : (ratio >= 0.6 ? "Fast bereit — noch weiterziehen" : "Zufalls-Titel ziehen");
+          const subTxt = (pullArmed ? "Filter: " : "Maus weiter nach unten ziehen · ") + filterSummary;
+
+          applyElasticRandomOffsetClient(stagePx, pullArmed, true);
+          syncRandomPullStageVisualClient({
+            heightPx: stagePx,
+            ratio: ratio,
+            armed: pullArmed,
+            title: titleTxt,
+            sub: subTxt
+          });
+        }, { passive: true });
+
+        const finishSearchPull = (ev) => {
+          if (!pullMode) return;
+          const shouldTrigger = pullActive && pullArmed;
+          const hadActive = pullActive;
+          pullMode = "";
+          pullActive = false;
+          pullArmed = false;
+          pullHalfTicked = false;
+          pullPointerIsMouse = false;
+          if (hadActive) {
+            window.__tpRandomPullJustEndedAt = Date.now();
+            suppressPullClickUntil = Date.now() + 340;
+            if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          }
           if (shouldTrigger) {
-            const inp = document.getElementById("searchInput");
-            if (inp && typeof inp.blur === "function") inp.blur();
-            if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("success");
-            if (typeof triggerRandom === "function") triggerRandom();
+            launchRandomWithStageFeedback();
+          } else if (hadActive) {
+            closeRandomPullStageVisualClient();
           }
         };
-        document.addEventListener("touchend", finishSearchPull, { passive: true });
-        document.addEventListener("touchcancel", finishSearchPull, { passive: true });
+        document.addEventListener("touchend", finishSearchPull, { passive: true, capture: true });
+        document.addEventListener("touchcancel", finishSearchPull, { passive: true, capture: true });
+        document.addEventListener("mouseup", finishSearchPull, { passive: true });
+
+        // --- C. Mausrad / Trackpad anhaltend hochscrollen ganz oben (mit Momentum- & Hero-Snap-Schutz) ---
+        window.addEventListener("wheel", (ev) => {
+          if (isBlockedForRandomGesture()) return;
+          const now = Date.now();
+          if (now < wheelRandomCooldownUntil) return;
+          const mult = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? 360 : 1);
+          const dy = (Number(ev.deltaY) || 0) * mult;
+          if (dy >= -1) {
+            if ((wheelRandomUpAccum > 0 || wheelDeadAccum > 0) && dy > 2) {
+              wheelDeadAccum = 0;
+              wheelRandomUpAccum = 0;
+              wheelHalfTicked = false;
+              closeRandomPullStageVisualClient();
+            }
+            return;
+          }
+          // Niemals während oder kurz nach dem Hochscrollen aus Katalog/Detail-Body oder Hero/Detail-Übergang auslösen!
+          if (getActivePullScrollTop() > 2) return;
+          if ((now - lastNonTopScrollAt) < 550) return;
+          if (isHeroTransitionSettling()) return;
+
+          const targetEl = ev.target;
+          if (targetEl && typeof targetEl.closest === "function" && targetEl.closest(".expandable-desc-box.is-expanded")) return;
+          const overBarHandle = isTopBarPullHandle(targetEl);
+          const atTopTrigger = canPageTopRandomPull();
+          if (!overBarHandle && !atTopTrigger) return;
+
+          ev.preventDefault();
+          ev.stopPropagation();
+
+          const step = Math.min(44, Math.max(10, Math.abs(dy) * 0.40));
+          const WHEEL_DEADZONE = 75;
+          if (wheelDeadAccum < WHEEL_DEADZONE) {
+            wheelDeadAccum += step;
+            if (wheelRandomDecayTimer) clearTimeout(wheelRandomDecayTimer);
+            wheelRandomDecayTimer = setTimeout(() => {
+              wheelDeadAccum = 0;
+              wheelRandomUpAccum = 0;
+              wheelHalfTicked = false;
+            }, 340);
+            return;
+          }
+
+          window.__tpRandomPullActive = true;
+          const WHEEL_TRIGGER_THRESHOLD = 760;
+          wheelRandomUpAccum += step;
+          if (wheelRandomDecayTimer) clearTimeout(wheelRandomDecayTimer);
+
+          const ratio = Math.min(1, wheelRandomUpAccum / WHEEL_TRIGGER_THRESHOLD);
+          const stagePx = computeElasticStagePx(ratio * 150);
+          const nearArmed = ratio >= 0.85;
+
+          if (!wheelHalfTicked && ratio >= 0.5) {
+            wheelHalfTicked = true;
+            if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+          }
+
+          const filterSummary = buildRandomPullFilterSummaryClient();
+          const titleTxt = nearArmed
+            ? "Fast bereit — noch etwas hochscrollen!"
+            : "Zufalls-Titel (aktive Filter)";
+          const subTxt = "Weiter hochscrollen · " + filterSummary;
+
+          applyElasticRandomOffsetClient(stagePx, nearArmed, overBarHandle);
+          syncRandomPullStageVisualClient({
+            heightPx: stagePx,
+            ratio: ratio,
+            armed: nearArmed,
+            title: titleTxt,
+            sub: subTxt
+          });
+
+          if (wheelRandomUpAccum >= WHEEL_TRIGGER_THRESHOLD) {
+            wheelDeadAccum = 0;
+            wheelRandomUpAccum = 0;
+            wheelHalfTicked = false;
+            launchRandomWithStageFeedback();
+            return;
+          }
+
+          wheelRandomDecayTimer = setTimeout(() => {
+            wheelDeadAccum = 0;
+            wheelRandomUpAccum = 0;
+            wheelHalfTicked = false;
+            closeRandomPullStageVisualClient();
+          }, 480);
+        }, { passive: false, capture: true });
       }
 
       // Web-Fallback für Schütteln (nur aktiv, wenn nicht über native Android-Bridge verbunden)
@@ -4492,7 +5105,8 @@
         if (!event) return;
         const box = document.getElementById("searchAutocompleteBox");
         const isAcOpen = Boolean(box && box.classList.contains("open"));
-        if (event.key !== "ArrowUp") {
+        const isUpKey = event.key === "ArrowUp" || event.key === "Up" || event.keyCode === 38 || event.keyCode === 19;
+        if (!isUpKey) {
           resetSearchArrowUpArmClient();
         }
         if (event.key === "ArrowDown" && isAcOpen) {
@@ -4505,7 +5119,7 @@
             return;
           }
         }
-        if (event.key === "ArrowUp" && isAcOpen) {
+        if (isUpKey && isAcOpen) {
           const items = Array.from(box.querySelectorAll(".ac-item"));
           if (items.length > 0) {
             event.preventDefault();
@@ -4515,10 +5129,13 @@
             return;
           }
         }
-        if (event.key === "ArrowUp" && !isAcOpen && !event.repeat) {
+        if (isUpKey && !isAcOpen) {
           event.preventDefault();
           event.stopPropagation();
-          handleSearchArrowUpRandomClient(inpEl);
+          if (!event.repeat && !event._tpArrowUpHandled) {
+            event._tpArrowUpHandled = true;
+            handleSearchArrowUpRandomClient(inpEl);
+          }
           return;
         }
         if (event.key === "Escape" && isAcOpen) {
