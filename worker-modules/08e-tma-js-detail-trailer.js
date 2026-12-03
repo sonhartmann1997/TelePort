@@ -5243,10 +5243,16 @@
 
         const stickyHeader = document.getElementById("detailStickyMiniHeader");
         if (goingToBody) {
-          ["modalMoreActionsBox", "modalPosterPickerBox", "modalRemapMediaBox"].forEach(panelId => {
+          ["modalMoreActionsBox", "modalPosterPickerBox", "modalRemapMediaBox", "detailDeliveryPopoverEl"].forEach(panelId => {
             const pEl = document.getElementById(panelId);
             if (pEl && pEl.style.display !== "none") pEl.style.display = "none";
           });
+          if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
+            modalDeliveryConfigExpanded = false;
+            if (typeof refreshModalDeliveryTargetUiClient === "function") {
+              refreshModalDeliveryTargetUiClient();
+            }
+          }
           if (detailBgTeaserActiveKey && !detailBgTeaserPaused && !detailBgTeaserEnded) {
             concealAndPauseDetailTrailerClient({ pausedByScroll: true, exitForeground: true });
           }
@@ -5998,7 +6004,7 @@
         if (!target || typeof target.closest !== "function") return false;
         return Boolean(
           target.closest(
-            "button, a, select, input, .detail-foreground-stage-catcher, .detail-cinema-player-dock, .detail-kicker-link, .return-last-detail-chip, .expandable-desc-box, .hero-scroll-down-hint, .detail-cast-track, .detail-similar-track, #modalPosterPickerBox, #modalRemapMediaBox, #modalMoreActionsBox"
+            "button, a, select, input, .detail-foreground-stage-catcher, .detail-cinema-player-dock, .detail-kicker-link, .return-last-detail-chip, .expandable-desc-box, .hero-scroll-down-hint, .detail-cast-track, .detail-similar-track, #modalPosterPickerBox, #modalRemapMediaBox, #modalMoreActionsBox, #detailDeliveryPopoverEl, #modalDeliveryTargetMount"
           )
         );
       }
@@ -6462,6 +6468,12 @@
         if (!box) return;
         const isHidden = box.style.display === "none";
         box.style.display = isHidden ? "flex" : "none";
+        if (isHidden && typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
+          modalDeliveryConfigExpanded = false;
+          if (typeof refreshModalDeliveryTargetUiClient === "function") {
+            refreshModalDeliveryTargetUiClient();
+          }
+        }
         if (btn) {
           btn.innerHTML = isHidden
             ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>Weniger'

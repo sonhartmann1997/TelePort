@@ -83,16 +83,16 @@
           : "";
         const mutedActiveFiltersHtml = buildMutedActiveFiltersForDetailHtml();
         const kickerRowHtml = [
-          '<span class="hero-badge ' + (type === "s" ? "series" : "movie") + '">' + (type === "s" ? "📺 SERIE" : "🎬 FILM") + '</span>',
-          state.openedFromRandom ? '<span class="hero-badge" style="background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#ffffff;border:1px solid rgba(196,181,253,0.45)">🎲 ZUFALLS-TIPP</span>' : "",
+          '<span class="hero-badge ' + (type === "s" ? "series" : "movie") + '">' + (type === "s" ? uiIcoClient("tv", "ui-ico-xs") + '<span>SERIE</span>' : uiIcoClient("film", "ui-ico-xs") + '<span>FILM</span>') + '</span>',
+          state.openedFromRandom ? '<span class="hero-badge" style="background:rgba(56,189,248,0.18);color:#e0f2fe;border:1px solid rgba(56,189,248,0.45)">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>ZUFALLS-TIPP</span></span>' : "",
           d.collection ? (
             '<button type="button" class="detail-kicker-link" onclick="scrollToDetailBelowFoldClient(event,\\'detailCollectionSectionWrap\\')" title="Zur Filmreihe springen: ' + esc(d.collection.name) + '">' +
-              '<span>🍿</span><span>' + esc(d.collection.name) + '</span>' +
+              uiIcoClient("film", "ui-ico-xs") + '<span>' + esc(d.collection.name) + '</span>' +
             '</button>'
           ) : "",
           d.universe ? (
             '<button type="button" class="detail-kicker-link" onclick="saveLastClosedDetailItemClient();closeDetailModal();openUniverseView(\\'' + escJs(d.universe.id) + '\\')" title="Universum öffnen: ' + esc(d.universe.name) + '">' +
-              '<span>' + esc(d.universe.icon || "🌌") + '</span><span>' + esc(d.universe.name) + '</span>' +
+              uiIcoClient("globe", "ui-ico-xs") + '<span>' + esc(d.universe.name) + '</span>' +
             '</button>'
           ) : "",
           returnChipHtml
@@ -188,36 +188,7 @@
           )
         );
 
-        let versionSelectHtml = "";
-        if (hasVipStreams) {
-          if (type === "m" && playableMovieFiles.length > 0) {
-            const optionsHtml = playableMovieFiles.map((f, idx) => {
-              const vLbl = cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "") || String(d.primaryVersionLabel || "Originalfassung");
-              const qLbl = String(f.quality || "1080p").trim();
-              const cLbl = String(f.codec || "x264").trim();
-              const szLbl = formatFileSizeClient(f.file_size);
-              const ptLbl = normalizeClientPartLabel(f.part, f.raw_filename || "");
-              const labelParts = [vLbl, qLbl, cLbl, szLbl, ptLbl ? ("(" + ptLbl + ")") : ""].filter(Boolean).join(" · ");
-              return '<option value="' + idx + '">' + esc(labelParts) + '</option>';
-            }).join("");
-            versionSelectHtml = '<div class="detail-version-select-wrap">' +
-              '<select id="detailHeroVersionSelect" class="detail-version-select" onchange="onDetailHeroVersionChangeClient(this)" title="Gewünschte Schnittfassung & Qualität zum direkten Abspielen wählen">' +
-                optionsHtml +
-              '</select>' +
-              '<span class="detail-version-select-caret">▾</span>' +
-            '</div>';
-          } else if (type === "s" && seriesVersionProfiles.length > 0) {
-            const optionsHtml = seriesVersionProfiles.map(prof =>
-              '<option value="' + esc(prof.key) + '">' + esc(prof.key) + (prof.count > 1 ? (' (' + prof.count + ' Flg.)') : '') + '</option>'
-            ).join("");
-            versionSelectHtml = '<div class="detail-version-select-wrap">' +
-              '<select id="detailHeroVersionSelect" class="detail-version-select" onchange="onDetailHeroVersionChangeClient(this)" title="Bevorzugte Serien-Fassung & Qualität wählen">' +
-                optionsHtml +
-              '</select>' +
-              '<span class="detail-version-select-caret">▾</span>' +
-            '</div>';
-          }
-        }
+        // Kein doppeltes Versions-Dropdown mehr auf der Hero-Bühne: Auswahl & Dateinamen leben sauber in der einheitlichen Stream-Liste darunter.
 
         const savedProg = type === "s" ? getSeriesProgress(d.id) : null;
         const hasForcedSeason = forceSeasonNum !== undefined && forceSeasonNum !== null && !isNaN(Number(forceSeasonNum));
@@ -250,11 +221,10 @@
         const canReportMedia = Boolean(vipAllowed || state.authUser?.isAdmin);
         const isAdminUser = Boolean(state.authUser?.isAdmin);
 
-        const hasMultiPartOrArchivesForMovie = Boolean(
+        const hasAnyMovieStreamsOrArchives = Boolean(
           vipAllowed && type === "m" && (
-            playableMovieFiles.some(f => Boolean(normalizeClientPartLabel(f.part, f.raw_filename || ""))) ||
-            (Array.isArray(d.downloads) && d.downloads.length > 0) ||
-            playableMovieFiles.length > 1
+            playableMovieFiles.length > 0 ||
+            (Array.isArray(d.downloads) && d.downloads.length > 0)
           )
         );
 
@@ -319,8 +289,7 @@
           '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' +
             primaryPlayBtnHtml +
           '</button>' +
-          versionSelectHtml +
-          (hasVipStreams ? buildModalDeliveryTargetSelectorHtml() : '') +
+          (hasVipStreams ? buildModalDeliveryTargetChipHtml() : '') +
           (hasVipStreams ? (
             '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer') + '</button>'
           ) : '') +
@@ -390,19 +359,13 @@
                   '<div id="seriesArchiveDownloadsMount">' +
                     (vipAllowed && Array.isArray(d.downloads) && d.downloads.length > 0 ? buildArchiveDownloadsSectionHtml(d, isAdminUser) : '') +
                   '</div>' +
-                  ((vipAllowed || isAdminUser) && Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 0
-                    ? ('<div id="flixTabPanel_versions" style="margin-top:12px">' + buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia) + '</div>')
-                    : '') +
                 '</section>'
-              ) : (hasMultiPartOrArchivesForMovie ? (
+              ) : (hasAnyMovieStreamsOrArchives ? (
                 '<section id="detailStreamsSection" class="detail-section-block">' +
                   '<div class="detail-section-header">' +
-                    '<h3 class="detail-section-heading">Alle Teile & Versionen</h3>' +
+                    '<h3 class="detail-section-heading">Streams & Dateien</h3>' +
                   '</div>' +
                   buildMovieStreamsReleaseSectionHtml(d, isAdminUser, canReportMedia) +
-                  ((vipAllowed || isAdminUser) && Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 1
-                    ? ('<div id="flixTabPanel_versions" style="margin-top:12px">' + buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia) + '</div>')
-                    : '') +
                 '</section>'
               ) : '')) +
               castSectionHtml +
@@ -473,6 +436,10 @@
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
           if (moreBoxEl) {
             moreBoxEl.innerHTML = moreActionsInnerHtml;
+          }
+          const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
+          if (deliveryPopMount) {
+            deliveryPopMount.innerHTML = hasVipStreams ? buildModalDeliveryPopoverPanelHtml() : "";
           }
           const bodyEl = document.getElementById("detailContentBodyEl");
           if (bodyEl) {
@@ -580,9 +547,12 @@
                       '</div>' +
                     '</div>' +
 
-                    '<div id="modalPosterPickerBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(15,23,42,0.94);border:1px solid rgba(168,85,247,0.45)"></div>' +
-                    '<div id="modalRemapMediaBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(15,23,42,0.94);border:1px solid rgba(56,189,248,0.45)"></div>' +
-                    '<div id="modalMoreActionsBox" style="display:none;gap:6px;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.88);border:1px solid rgba(148,163,184,0.24)">' +
+                    '<div id="detailDeliveryPopoverMount">' +
+                      (hasVipStreams ? buildModalDeliveryPopoverPanelHtml() : '') +
+                    '</div>' +
+                    '<div id="modalPosterPickerBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(19,21,26,0.94);border:1px solid rgba(56,189,248,0.4)"></div>' +
+                    '<div id="modalRemapMediaBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(19,21,26,0.94);border:1px solid rgba(56,189,248,0.45)"></div>' +
+                    '<div id="modalMoreActionsBox" style="display:none;gap:6px;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:rgba(19,21,26,0.92);border:1px solid rgba(148,163,184,0.22)">' +
                       moreActionsInnerHtml +
                     '</div>' +
                   '</div>' +
@@ -1650,71 +1620,96 @@
         return "An Bot-Chat senden";
       }
 
-      function buildModalDeliveryTargetSelectorHtml() {
+      function buildModalDeliveryTargetChipHtml() {
         const prefs = getDeliveryPreferencesClient();
         const mode = prefs.targetMode || "dm";
-        const showConfigInputs = modalDeliveryConfigExpanded || (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
+        const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
+        const isOpen = Boolean(modalDeliveryConfigExpanded || needsConfig);
+        const shortLabel = mode === "group"
+          ? "Gruppe"
+          : (mode === "custom_bot" ? (prefs.customBotUsername ? ("@" + prefs.customBotUsername) : "Eigener Bot") : "Bot-Chat");
+        const modeIcon = mode === "group" ? "users" : (mode === "custom_bot" ? "bot" : "send");
         const activeModeSummary = mode === "group"
           ? ("Eigene Gruppe" + (prefs.targetGroupChatId ? (" (" + esc(prefs.targetGroupChatId) + ")") : " (ID fehlt)"))
           : mode === "custom_bot"
             ? ("Eigener Bot" + (prefs.customBotUsername ? (" (@" + esc(prefs.customBotUsername) + ")") : ""))
             : "Bot-Privatchat (DM)";
+        return '<button type="button" id="detailDeliveryChipBtn" class="detail-btn-glass detail-delivery-chip-btn' + (isOpen ? ' is-open' : '') + (needsConfig ? ' needs-config' : '') + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Versandziel ändern: ' + activeModeSummary + '">' +
+          uiIcoClient(modeIcon, "ui-ico-sm") +
+          '<span>Ziel: ' + esc(shortLabel) + '</span>' +
+          '<span class="detail-delivery-chip-caret" aria-hidden="true">' + (isOpen ? '▴' : '▾') + '</span>' +
+        '</button>';
+      }
+
+      function buildModalDeliveryPopoverPanelHtml() {
+        const prefs = getDeliveryPreferencesClient();
+        const mode = prefs.targetMode || "dm";
+        const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
+        const showPanel = Boolean(modalDeliveryConfigExpanded || needsConfig);
+        if (!showPanel) return '';
         const topicMode = prefs.topicRoutingMode || "off";
-        const topicBadgeHtml = topicMode === "per_series"
-          ? ('<span>·</span>' + uiIcoClient("folder", "ui-ico-xs") + '<span>Pro Serie</span>')
-          : (topicMode === "by_type" ? ('<span>·</span>' + uiIcoClient("folder", "ui-ico-xs") + '<span>Filme/Serien</span>') : "");
-        return '<div id="modalDeliveryTargetMount" class="delivery-inline-wrap">' +
-          '<div class="delivery-inline-pills" title="Aktives Versandziel: ' + activeModeSummary + '">' +
-            '<span class="delivery-inline-label ui-inline">' + uiIcoClient("send", "ui-ico-xs") + '<span>Senden an:</span></span>' +
+        return '<div id="detailDeliveryPopoverEl" class="detail-delivery-popover">' +
+          '<div class="detail-delivery-popover-head">' +
+            '<span class="ui-inline" style="font-size:11.5px;font-weight:800;color:#7dd3fc">' + uiIcoClient("send", "ui-ico-xs") + '<span>Versandziel &amp; Optionen</span></span>' +
+            '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:10.5px" onclick="toggleModalDeliveryConfigBoxClient()">' + uiIcoClient("check", "ui-ico-xs") + '<span>Fertig</span></button>' +
+          '</div>' +
+          '<div class="detail-delivery-popover-row">' +
+            '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700"><span>Senden an:</span></span>' +
             '<button type="button" class="delivery-pill-btn ' + (mode === 'dm' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'dm\\')" title="An privaten Bot-Chat senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Chat</span></button>' +
             '<button type="button" class="delivery-pill-btn ' + (mode === 'group' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'group\\')" title="In eigene Telegram-Gruppe senden">' + uiIcoClient("users", "ui-ico-xs") + '<span>Gruppe</span></button>' +
             '<button type="button" class="delivery-pill-btn ' + (mode === 'custom_bot' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'custom_bot\\')" title="Über eigenen Bot senden">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
-            '<button type="button" class="delivery-pill-btn ' + (showConfigInputs ? 'active' : '') + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Themen-Routing, Gruppen-ID & Bot-Token ein-/ausklappen">' + uiIcoClient("settings", "ui-ico-xs") + topicBadgeHtml + (showConfigInputs ? ' ▴' : '') + '</button>' +
           '</div>' +
-          (showConfigInputs ? (
-            '<div class="delivery-config-drawer">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">' +
-                '<span class="ui-inline" style="font-size:11px;font-weight:800;color:#7dd3fc">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Ziel- &amp; Themen-Konfiguration (wird automatisch gespeichert)</span></span>' +
-                '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:10.5px" onclick="toggleModalDeliveryConfigBoxClient()">' + uiIcoClient("check", "ui-ico-xs") + '<span>Einklappen</span></button>' +
+          '<div class="detail-delivery-popover-row">' +
+            '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Auto-Themen:</span></span>' +
+            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus</span></button>' +
+            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch Filme & Serien als Themen an">' + uiIcoClient("film", "ui-ico-xs") + '<span>/</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Typ</span></button>' +
+            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in Filme, jede Serie bekommt automatisch ihr eigenes Thema">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie</span></button>' +
+          '</div>' +
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">' +
+            '<div>' +
+              '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("users", "ui-ico-xs") + '<span>Ziel-Gruppen Chat-ID (<code>/id</code>):</span></div>' +
+              '<input id="modalDelivGroupIdInp" class="tma-input" value="' + esc(prefs.targetGroupChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="z.B. -1001987654321" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
+            '</div>' +
+            '<div>' +
+              '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Manuelle Topic-ID (Override):</span></div>' +
+              '<input id="modalDelivTopicIdInp" class="tma-input" value="' + esc(prefs.targetTopicId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Leer = Auto-Themen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
+            '</div>' +
+            '<div>' +
+              '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("box", "ui-ico-xs") + '<span>Quellgruppen-ID (optional):</span></div>' +
+              '<input id="modalDelivSourceGroupInp" class="tma-input" value="' + esc(prefs.sourceBridgeChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Auto (-100...) oder leer lassen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
+            '</div>' +
+            '<div>' +
+              '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigenes Bot-Token (optional):</span></div>' +
+              '<div style="display:flex;gap:4px;align-items:center">' +
+                '<input id="modalDelivBotTokenInp" class="tma-input" type="password" value="' + esc(prefs.customBotToken || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="123456:ABC-DEF..." style="width:100%;padding:5px 8px;font-size:11.5px" />' +
+                '<button type="button" class="btn ui-inline" style="padding:4px 7px;font-size:11px" onclick="togglePasswordVisibilityClient(\\'modalDelivBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
               '</div>' +
-              '<div style="margin-bottom:8px;padding-bottom:7px;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Auto-Themen:</span></span>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus</span></button>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch Filme & Serien als Themen an">' + uiIcoClient("film", "ui-ico-xs") + '<span>/</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Typ</span></button>' +
-                '<button type="button" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in Filme, jede Serie bekommt automatisch ihr eigenes Thema">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie</span></button>' +
-              '</div>' +
-              '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">' +
-                '<div>' +
-                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("users", "ui-ico-xs") + '<span>Ziel-Gruppen Chat-ID (<code>/id</code>):</span></div>' +
-                  '<input id="modalDelivGroupIdInp" class="tma-input" value="' + esc(prefs.targetGroupChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="z.B. -1001987654321" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
-                '</div>' +
-                '<div>' +
-                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Manuelle Topic-ID (Override):</span></div>' +
-                  '<input id="modalDelivTopicIdInp" class="tma-input" value="' + esc(prefs.targetTopicId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Leer = Auto-Themen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
-                '</div>' +
-                '<div>' +
-                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("box", "ui-ico-xs") + '<span>Quellgruppen-ID (optional):</span></div>' +
-                  '<input id="modalDelivSourceGroupInp" class="tma-input" value="' + esc(prefs.sourceBridgeChatId || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="Auto (-100...) oder leer lassen" style="width:100%;padding:5px 8px;font-size:11.5px" />' +
-                '</div>' +
-                '<div>' +
-                  '<div class="ui-inline" style="font-size:10.5px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigenes Bot-Token (optional):</span></div>' +
-                  '<div style="display:flex;gap:4px;align-items:center">' +
-                    '<input id="modalDelivBotTokenInp" class="tma-input" type="password" value="' + esc(prefs.customBotToken || '') + '" oninput="onModalDeliveryFieldInputClient()" placeholder="123456:ABC-DEF..." style="width:100%;padding:5px 8px;font-size:11.5px" />' +
-                    '<button type="button" class="btn ui-inline" style="padding:4px 7px;font-size:11px" onclick="togglePasswordVisibilityClient(\\'modalDelivBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
-                  '</div>' +
-                '</div>' +
-              '</div>' +
-              ((typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) ? (
-                '<div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                  '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Nach dem Senden:</span></span>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Öffnen &amp; Minimieren</span></button>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
-                  '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In App bleiben</span></button>' +
-                '</div>'
-              ) : '') +
+            '</div>' +
+          '</div>' +
+          ((typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) ? (
+            '<div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Nach dem Senden:</span></span>' +
+              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Öffnen &amp; Minimieren</span></button>' +
+              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
+              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In App bleiben</span></button>' +
             '</div>'
           ) : '') +
         '</div>';
+      }
+
+      function buildModalDeliveryTargetSelectorHtml() {
+        return buildModalDeliveryTargetChipHtml();
+      }
+
+      function refreshModalDeliveryTargetUiClient() {
+        const chipBtn = document.getElementById("detailDeliveryChipBtn");
+        if (chipBtn) {
+          chipBtn.outerHTML = buildModalDeliveryTargetChipHtml();
+        }
+        const popMount = document.getElementById("detailDeliveryPopoverMount");
+        if (popMount) {
+          popMount.innerHTML = buildModalDeliveryPopoverPanelHtml();
+        }
       }
 
       function syncDynamicDeliveryButtonLabelsClient() {
@@ -1729,18 +1724,24 @@
         const prefs = saveDeliveryPreferencesClient({ targetMode: nextMode || "dm" });
         if ((nextMode === "group" && !prefs.targetGroupChatId) || (nextMode === "custom_bot" && !prefs.customBotToken)) {
           modalDeliveryConfigExpanded = true;
-        } else if (nextMode === "dm") {
-          modalDeliveryConfigExpanded = false;
         }
-        const mount = document.getElementById("modalDeliveryTargetMount");
-        if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
+        refreshModalDeliveryTargetUiClient();
         syncDynamicDeliveryButtonLabelsClient();
       }
 
       function toggleModalDeliveryConfigBoxClient() {
         modalDeliveryConfigExpanded = !modalDeliveryConfigExpanded;
-        const mount = document.getElementById("modalDeliveryTargetMount");
-        if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
+        if (modalDeliveryConfigExpanded) {
+          const moreBox = document.getElementById("modalMoreActionsBox");
+          const moreBtn = document.getElementById("modalMoreActionsBtn");
+          if (moreBox && moreBox.style.display !== "none") {
+            moreBox.style.display = "none";
+            if (moreBtn) {
+              moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            }
+          }
+        }
+        refreshModalDeliveryTargetUiClient();
       }
 
       function switchAfterSendActionClient(nextAction) {
@@ -1748,8 +1749,7 @@
           ? nextAction
           : "open_minimize";
         saveDeliveryPreferencesClient({ afterSendAction: clean }, true);
-        const mount = document.getElementById("modalDeliveryTargetMount");
-        if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
+        refreshModalDeliveryTargetUiClient();
         const labelMap = {
           open_minimize: "Nach dem Senden: Nachricht öffnen & Mini-App minimieren",
           open_close: "Nach dem Senden: Nachricht öffnen & Mini-App schließen",
@@ -1761,8 +1761,7 @@
       function switchTopicRoutingModeClient(nextMode, reloadSettings = false) {
         const clean = (nextMode === "by_type" || nextMode === "per_series" || nextMode === "off") ? nextMode : "off";
         saveDeliveryPreferencesClient({ topicRoutingMode: clean }, true);
-        const mount = document.getElementById("modalDeliveryTargetMount");
-        if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
+        refreshModalDeliveryTargetUiClient();
         if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
         const labelMap = {
           off: "Auto-Themen aus (Hauptchat / manuelle Topic-ID)",
@@ -2514,16 +2513,14 @@
         if (!prefs || typeof prefs !== "object") return true;
         if (prefs.targetMode === "group" && !prefs.targetGroupChatId) {
           modalDeliveryConfigExpanded = true;
-          const mount = document.getElementById("modalDeliveryTargetMount");
-          if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
-          showHudToast("👥 Bitte gib oben deine Ziel-Gruppen Chat-ID ein (Tipp: /id in deiner Gruppe senden).");
+          refreshModalDeliveryTargetUiClient();
+          showHudToast("Bitte gib unter Ziel: Gruppe deine Ziel-Gruppen Chat-ID ein (/id in deiner Gruppe senden).");
           return false;
         }
         if (prefs.targetMode === "custom_bot" && !prefs.customBotToken) {
           modalDeliveryConfigExpanded = true;
-          const mount = document.getElementById("modalDeliveryTargetMount");
-          if (mount) mount.outerHTML = buildModalDeliveryTargetSelectorHtml();
-          showHudToast("🤖 Bitte trage oben dein eigenes Bot-Token ein (oder wechsle auf Bot-Chat).");
+          refreshModalDeliveryTargetUiClient();
+          showHudToast("Bitte trage unter Ziel: Eigener Bot dein Bot-Token ein (oder wechsle auf Bot-Chat).");
           return false;
         }
         return true;
@@ -2686,13 +2683,13 @@
         const totalBytes = rawDownloads.reduce((acc, dl) => acc + (Number(dl.file_size) || 0), 0);
         const totalSizeStr = formatFileSizeClient(totalBytes);
         const batchBtnHtml = rawDownloads.length >= 2
-          ? ('<button type="button" class="btn-action-glass" style="padding:4px 10px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a" onclick="sendAllArchiveDownloadsToTelegram()" title="Alle ' + rawDownloads.length + ' Archiv-Teile geordnet nacheinander an dein gewähltes Ziel senden">' +
-              '📦 Alle ' + rawDownloads.length + ' Archiv-Teile senden' +
+          ? ('<button type="button" class="btn-action-glass ui-inline" style="padding:4px 10px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a" onclick="sendAllArchiveDownloadsToTelegram()" title="Alle ' + rawDownloads.length + ' Archiv-Teile geordnet nacheinander an dein gewähltes Ziel senden">' +
+              uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + rawDownloads.length + ' Archiv-Teile senden</span>' +
             '</button>')
           : '';
         return '<div style="margin-top:12px;font-variant-numeric:tabular-nums">' +
           '<div class="season-toolbar-row" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-            '<div style="font-size:12.5px;font-weight:800;color:#fde68a">📦 Zusatz-Downloads & Archive (' + rawDownloads.length + (totalSizeStr ? ' · Gesamt ' + esc(totalSizeStr) : '') + ')</div>' +
+            '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#fde68a">' + uiIcoClient("box", "ui-ico-xs") + '<span>Zusatz-Downloads &amp; Archive (' + rawDownloads.length + (totalSizeStr ? ' · Gesamt ' + esc(totalSizeStr) : '') + ')</span></div>' +
             batchBtnHtml +
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:8px">' +
@@ -2706,18 +2703,21 @@
               const hasSeEp = Number.isFinite(Number(dl.season_number)) && Number.isFinite(Number(dl.episode_number)) && Number(dl.episode_number) > 0;
               const seEpCode = hasSeEp ? ('S' + String(dl.season_number).padStart(2, '0') + 'E' + String(dl.episode_number).padStart(2, '0')) : '';
               const btnCaption = (rawDownloads.length > 1 && partNum > 0)
-                ? ('📦 Teil ' + partNum + ' senden')
-                : (rawDownloads.length > 1 ? ('📦 Teil ' + (idx + 1) + ' senden') : '📦 Archiv-Download senden');
+                ? ('Teil ' + partNum + ' senden')
+                : (rawDownloads.length > 1 ? ('Teil ' + (idx + 1) + ' senden') : 'Archiv senden');
               const streamTitle = (d?.title || 'Download') + (seEpCode ? (' ' + seEpCode) : '') + (partLabel ? (' (' + partLabel + ')') : '');
               return '<div class="ep-row" style="margin-bottom:0;border-color:rgba(245,158,11,0.4);background:rgba(245,158,11,0.06)">' +
-                '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
-                  '<span class="ep-code-badge" style="background:rgba(245,158,11,0.2);color:#fde68a;border-color:rgba(245,158,11,0.45)">📦 ' + esc(codecLabel) + '</span>' +
-                  (seEpCode ? '<span class="ep-code-badge">' + esc(seEpCode) + '</span>' : '') +
-                  '<span class="ep-name-text">' + esc(fnLabel) + (partLabel ? ' · ' + esc(partLabel) : '') + '</span>' +
-                  (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
+                '<div class="stream-row-main-col">' +
+                  '<div class="stream-row-meta-badges">' +
+                    '<span class="ep-code-badge ui-inline" style="background:rgba(245,158,11,0.2);color:#fde68a;border-color:rgba(245,158,11,0.45)">' + uiIcoClient("box", "ui-ico-xs") + '<span>' + esc(codecLabel) + '</span></span>' +
+                    (seEpCode ? '<span class="ep-code-badge">' + esc(seEpCode) + '</span>' : '') +
+                    (partLabel ? '<span class="ep-name-text">' + esc(partLabel) + '</span>' : '') +
+                    (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
+                  '</div>' +
+                  '<div class="stream-raw-filename" title="' + esc(fnLabel) + '">' + esc(fnLabel) + '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                  '<button class="btn-stream-clean prerelease" data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="📦 Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + esc(btnCaption) + '</button>' +
+                  '<button class="btn-stream-clean prerelease ui-inline" data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + uiIcoClient("box", "ui-ico-xs") + '<span>' + esc(btnCaption) + '</span></button>' +
                 '</div>' +
               '</div>';
             }).join("") +
@@ -3030,16 +3030,18 @@
                       const pSize = formatFileSizeClient(p.file_size);
                       const pLabel = p._normPart || ("CD " + p._partNum);
                       const pSubs = Array.isArray(p.subtitles) ? p.subtitles : [];
+                      const pRawFn = String(p.raw_filename || "").trim();
                       return '<div class="cd-part-chip-wrap">' +
-                        '<button type="button" class="btn-cd-part" data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '')) + ' senden">' +
+                        '<button type="button" class="btn-cd-part" data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '') + (pRawFn ? (' · ' + pRawFn) : '')) + '">' +
                           '<span>▶ ' + esc(pLabel) + '</span>' +
                           (pSize ? '<span class="cd-size-sub">· ' + esc(pSize) + '</span>' : '') +
                           (pSubs.length > 0 ? '<span class="cd-size-sub">+ UT</span>' : '') +
                         '</button>' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn" style="width:24px;height:24px;font-size:11px" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(p.raw_filename || '') + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten / Details & Quellgruppe prüfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
+                        (isAdminUser ? '<button type="button" class="ep-ghost-btn" style="width:24px;height:24px;font-size:11px" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(pRawFn) + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten / Details & Quellgruppe prüfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
                       '</div>';
                     }).join("") +
                   '</div>' +
+                  (first.raw_filename ? ('<div class="stream-raw-filename" title="' + esc(first.raw_filename) + '">' + esc(first.raw_filename) + '</div>') : '') +
                 '</div>';
               }
 
@@ -3050,18 +3052,22 @@
               const isPrereleaseTag = tagsLabel.includes("Vorabversion") || /\\b(?:HDTS|TeleSync|HDCAM|MicDub|LineDub|Screener|DVDScr)\\b/i.test(tagsLabel);
               const partLabel = f._normPart;
               const subsList = Array.isArray(f.subtitles) ? f.subtitles : [];
+              const rawFn = String(f.raw_filename || "").trim();
               return '<div class="ep-row" style="margin-bottom:0;' + (isPrereleaseTag ? 'border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.06);' : '') + '">' +
-                '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
-                  '<span class="ep-code-badge">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>' +
-                  '<span class="ep-name-text">' + esc(f.codec || 'x264') + (partLabel ? ' · ' + esc(partLabel) : '') + '</span>' +
-                  (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
-                  (tagsLabel ? '<span class="stream-meta-pill tags" title="Sprache / Schnittfassung">' + (isRarFile ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
-                  (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399" title="Wird beim Video-Versand automatisch mitgesendet">' + uiIcoClient("chat", "ui-ico-xs") + '<span>' + subsList.length + ' UT</span></span>' : '') +
+                '<div class="stream-row-main-col">' +
+                  '<div class="stream-row-meta-badges">' +
+                    '<span class="ep-code-badge">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>' +
+                    '<span class="ep-name-text">' + esc(f.codec || 'x264') + (partLabel ? ' · ' + esc(partLabel) : '') + '</span>' +
+                    (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
+                    (tagsLabel ? '<span class="stream-meta-pill tags" title="Sprache / Schnittfassung">' + (isRarFile ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
+                    (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399" title="Wird beim Video-Versand automatisch mitgesendet">' + uiIcoClient("chat", "ui-ico-xs") + '<span>' + subsList.length + ' UT</span></span>' : '') +
+                  '</div>' +
+                  (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
                 '</div>' +
                 '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
                   '<button class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRarFile ? (uiIcoClient("box", "ui-ico-xs") + '<span>RAR senden</span>') : ('▶ ' + esc(getActiveDeliveryButtonLabelClient()) + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
                   (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title) + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur die verknüpfte(n) Untertitel-Datei(en) einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + subsList.length + ')</span></button>' : '') +
-                  (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern, Quellgruppe prüfen oder mit anderem TMDb-Titel verknüpfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
+                  (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(rawFn) + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern, Quellgruppe prüfen oder mit anderem TMDb-Titel verknüpfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
                   (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu dieser Datei melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                 '</div>' +
               '</div>';
@@ -3605,13 +3611,18 @@
                 filesBtns = rawVersions.map(f => {
                   const sz = formatFileSizeClient(f.file_size);
                   const fSubs = Array.isArray(f.subtitles) ? f.subtitles : [];
-                  const partPrefix = f._normPart ? (f._normPart + ' · ') : '';
-                  const btnMeta = [partPrefix + (f.quality || '1080p'), f.codec || '', sz ? ('· ' + sz) : ''].filter(Boolean).join(' ');
+                  const partPrefix = f._normPart ? f._normPart : (f.quality || '1080p');
+                  const btnMeta = [partPrefix, sz ? ('· ' + sz) : ''].filter(Boolean).join(' ');
                   return '<button type="button" class="btn-stream-clean" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (f._normPart ? ' (' + f._normPart + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(sz) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ ' + esc(btnMeta) + (fSubs.length > 0 ? ' + UT' : '') + '</button>';
                 }).join(" ");
               } else {
-                const activeBtnMeta = [activeVer.quality || '1080p', activeVer.codec || '', activeSizeStr ? ('· ' + activeSizeStr) : '', activeLabel ? ('· ' + activeLabel) : ''].filter(Boolean).join(' ');
-                const playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Stream · ' + esc(activeBtnMeta) + (activeSubs.length > 0 ? ' + UT' : '') + '</button>' +
+                const epMetaChips = [
+                  activeVer.codec ? ('<span>' + esc(activeVer.codec) + '</span>') : '',
+                  activeSizeStr ? ('<span class="stream-meta-pill size" title="Dateigröße">' + esc(activeSizeStr) + '</span>') : '',
+                  (activeLabel && activeLabel !== 'Originalfassung') ? ('<span class="stream-meta-pill tags">' + esc(activeLabel) + '</span>') : ''
+                ].filter(Boolean).join('');
+                const playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Abspielen' + (activeSubs.length > 0 ? ' + UT' : '') + '</button>' +
+                  (epMetaChips ? ('<span class="ep-stream-meta-inline">' + epMetaChips + '</span>') : '') +
                   (activeSubs.length > 0 ? ' <button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + activeSubs.length + ')</span></button>' : '');
 
                 const switcherTabsHtml = rawVersions.length > 1 ? (
@@ -3634,7 +3645,7 @@
           const activeFidStr = String(activeFileForActions?.telegram_file_id || activeFileForActions?.file_id || "");
           const activeVerLblStr = String(activeFileForActions?.versionLabel || activeFileForActions?.version_label || activeFileForActions?.tags || "Originalfassung");
           const activeQualStr = String(activeFileForActions?.quality || "1080p");
-          const activeRawFnStr = String(activeFileForActions?.raw_filename || "");
+          const activeRawFnStr = String(activeFileForActions?.raw_filename || "").trim();
           const activeMsgLinkStr = String(activeFileForActions?.message_link || "");
           const hasStreamFile = Boolean(Array.isArray(ep.files) && ep.files.length > 0);
 
@@ -3652,18 +3663,19 @@
             isEpAutoFilled ? "ep-autofilled" : ""
           ].filter(Boolean).join(" ");
 
-          return '<div class="' + rowCls + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number).toLowerCase()) + '">' +
+          return '<div class="' + rowCls + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number + ' ' + activeRawFnStr).toLowerCase()) + '">' +
             '<div class="ep-row-top">' +
               '<div class="ep-title" tabindex="0" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="' + esc(epCode + ' – ' + ep.name) + ' (Antippen für Beschreibung)">' +
                 '<span class="ep-code-badge">' + epCode + '</span>' +
                 '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
               '</div>' +
               '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;flex-shrink:0">' +
-                (filesBtns ? '' : topQualityBadgeHtml) +
+                topQualityBadgeHtml +
                 topAutoFillBadgeHtml +
                 progBadgeHtml +
               '</div>' +
             '</div>' +
+            (activeRawFnStr ? ('<div class="stream-raw-filename" title="' + esc(activeRawFnStr) + '">' + esc(activeRawFnStr) + '</div>') : '') +
             '<div class="ep-row-bottom">' +
               '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
                 (filesBtns || '<span style="font-size:11px;color:var(--muted)">Keine Stream-Datei verknüpft</span>') +

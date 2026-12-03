@@ -3053,6 +3053,9 @@
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
+        if (typeof modalDeliveryConfigExpanded !== "undefined") {
+          modalDeliveryConfigExpanded = false;
+        }
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
