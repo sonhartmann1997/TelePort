@@ -1072,11 +1072,13 @@
         }
         document.querySelectorAll('[data-ep-save-key="' + epKey + '"]').forEach((btn) => {
           btn.classList.toggle("saved", Boolean(isSaved));
-          btn.textContent = isSaved ? "✓ Gemerkt" : "🔖";
+          btn.innerHTML = isSaved
+            ? (uiIcoClient("check", "ui-ico-xs") + "<span>Gemerkt</span>")
+            : (uiIcoClient("bookmark", "ui-ico-xs") + "<span>Merken</span>");
           btn.setAttribute("title", isSaved ? "Folge aus Merkliste entfernen" : "Folge auf Merkliste speichern");
         });
         document.querySelectorAll('[data-ep-story-save-key="' + epKey + '"]').forEach((btn) => {
-          btn.textContent = isSaved ? "✓ Gemerkt" : "🔖 Folge merken";
+          btn.textContent = isSaved ? "✓ Gemerkt" : "Folge merken";
         });
         if (isSaved && typeof syncCardWishlistBadgeInDom === "function") {
           syncCardWishlistBadgeInDom("s", seriesId, true, false);

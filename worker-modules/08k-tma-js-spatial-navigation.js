@@ -2,7 +2,7 @@
       // SPATIAL NAVIGATION: PFEILTASTEN, ANDROID-TV REMOTE, GAMEPAD, MAUS-HOVER & TYPE-TO-SEARCH
       // Inklusive Select-then-Jump Regel & Hero-Slider Rotations-Navigation!
       // =========================================================================
-      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .btn-stream-clean, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
+      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
       const CARD_SUB_SELECTOR = ".card-quick-save, .card-hover-play-btn";
       let currentSpatialEl = null;
       let lastSelectJumpAt = 0;
@@ -2494,7 +2494,7 @@
             const isScrolledPastHero = Boolean(
               (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog) ||
               (document.body && document.body.classList.contains("hero-scrolled-past")) ||
-              state.heroHidden
+              (typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden))
             );
             if (!isScrolledPastHero) {
               const heroTr = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
@@ -2887,6 +2887,8 @@
                   let preferred = null;
                   if (cl && cl.contains("btn-stream-clean")) {
                     preferred = rowEl.querySelector(".btn-stream-clean");
+                  } else if (cl && cl.contains("stream-more-btn")) {
+                    preferred = rowEl.querySelector(".stream-more-btn") || rowEl.querySelector(".btn-stream-clean");
                   } else if (cl && cl.contains("ep-title")) {
                     preferred = rowEl.querySelector(".ep-title");
                   } else if (cl && cl.contains("btn-tool-quiet")) {
@@ -2899,7 +2901,7 @@
                     }
                     if (!preferred) {
                       const ghosts = getVisibleInModalContainer(rowEl).filter(x => x.classList && x.classList.contains("ep-ghost-btn"));
-                      preferred = ghosts[ghosts.length - 1] || null;
+                      preferred = ghosts[ghosts.length - 1] || rowEl.querySelector(".stream-more-btn") || null;
                     }
                   } else if (cl && cl.contains("delivery-pill-btn")) {
                     preferred = rowEl.querySelector(".delivery-pill-btn.active, .delivery-pill-btn") || rowEl.querySelector(".btn-stream-clean");

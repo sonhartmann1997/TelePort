@@ -2282,7 +2282,8 @@
       function startHeroRotationTimer() {
         stopHeroRotationTimer();
         if (typeof document !== "undefined" && document.hidden) return;
-        if (state.heroHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
+        const isEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        if (isEffHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
         const isTvHeroCalm = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
         const intervalMs = isTvHeroCalm ? 15000 : 7000;
@@ -2305,7 +2306,8 @@
             (document.body && document.body.classList.contains("hero-scrolled-past")) ||
             (window.scrollY || window.pageYOffset || 0) > 20
           );
-          if (state.heroHidden || isScrolledPast || isAnySideMenuOpenClient()) {
+          const isHiddenNow = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+          if (isHiddenNow || isScrolledPast || isAnySideMenuOpenClient()) {
             return;
           }
           if (state.searchFocused || heroPointerHovered) return;
@@ -2346,7 +2348,39 @@
         }
       }
 
+      function onTopBarHeroToggleClickClient() {
+        const curtainEl = document.getElementById("heroCurtainShell");
+        const isEffHidden = typeof isHeroEffectivelyHiddenClient === "function"
+          ? isHeroEffectivelyHiddenClient()
+          : Boolean(state.heroHidden);
+        const isVisuallyClosed = Boolean(
+          isEffHidden ||
+          heroCurtainScrolledToCatalog ||
+          (document.body && document.body.classList.contains("hero-scrolled-past")) ||
+          (curtainEl && curtainEl.classList.contains("is-collapsed"))
+        );
+        if (isVisuallyClosed) {
+          if (!Array.isArray(state.heroSlides) || !state.heroSlides.length) return;
+          if (state.isSearchMode && (!Array.isArray(state.items) || state.items.length < 2)) return;
+          if (state.heroHidden && typeof heroManualPeekOpen !== "undefined") {
+            heroManualPeekOpen = true;
+          }
+          syncHeroExpandedBodyClass();
+          animateHeroCatalogSnapScrollClient(0);
+          updateHeroBannerDomOnly(!curtainEl);
+          return;
+        }
+        if (state.heroHidden && typeof heroManualPeekOpen !== "undefined" && heroManualPeekOpen) {
+          animateHeroCatalogSnapScrollClient(getHeroCatalogSnapScrollYClient());
+          syncHeroExpandedBodyClass();
+          syncHeroSearchPlaceholderAndToggleBtnClient();
+          return;
+        }
+        toggleHeroSliderHidden(true);
+      }
+
       function toggleHeroSliderHidden(forceHide) {
+        if (typeof heroManualPeekOpen !== "undefined") heroManualPeekOpen = false;
         state.heroHidden = typeof forceHide === "boolean" ? forceHide : !state.heroHidden;
         state.heroActionsEngaged = false;
         if (state.heroHidden) {
@@ -2419,7 +2453,7 @@
         if (direction === "up") {
           triggerHeroSwipeUpCollapseClient(opts);
         } else if (direction === "down") {
-          if (state.heroHidden) return;
+          if (typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden)) return;
           if (heroCurtainScrolledToCatalog || (window.scrollY || window.pageYOffset || 0) > 10) {
             animateHeroCatalogSnapScrollClient(0, opts);
           }
@@ -3394,7 +3428,8 @@
         const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
         const posterFallbackClass = hasRealBackdrop ? "" : " is-poster-fallback";
         const brightClass = (!isTvDeviceHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
-        const collapsedClass = (state.heroHidden || heroCurtainScrolledToCatalog) ? ' is-collapsed' : '';
+        const isHeroEffHiddenBuild = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        const collapsedClass = (isHeroEffHiddenBuild || heroCurtainScrolledToCatalog) ? ' is-collapsed' : '';
         const layerAStyle = (backdropUrl ? ('--hero-bg-landscape:url(' + esc(backdropUrl) + ');') : '--hero-bg-landscape:none;') +
           (posterUrl ? ('--hero-bg-portrait:url(' + esc(posterUrl) + ');') : '--hero-bg-portrait:none;');
 
@@ -3493,7 +3528,8 @@
 
         const curtainEl = document.getElementById("heroCurtainShell");
         if (curtainEl) {
-          curtainEl.classList.toggle("is-collapsed", Boolean(state.heroHidden || heroCurtainScrolledToCatalog));
+          const isHeroEffHiddenDom = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+          curtainEl.classList.toggle("is-collapsed", Boolean(isHeroEffHiddenDom || heroCurtainScrolledToCatalog));
         }
         const existingStage = container.querySelector(".hero");
         const layerA = document.getElementById("heroBackdropLayerA");

@@ -3056,6 +3056,9 @@
         if (typeof modalDeliveryConfigExpanded !== "undefined") {
           modalDeliveryConfigExpanded = false;
         }
+        if (typeof resetDetailStreamDrawersStateClient === "function") {
+          resetDetailStreamDrawersStateClient();
+        }
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
@@ -3072,7 +3075,8 @@
         if (typeof scheduleHeroBackgroundVideoTeaserClient === "function") {
           scheduleHeroBackgroundVideoTeaserClient(false);
         }
-        if (lastModalHeroReturnId && !heroCurtainScrolledToCatalog && !state.heroHidden) {
+        const isHeroEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        if (lastModalHeroReturnId && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroReturnBtn = document.getElementById(lastModalHeroReturnId) || document.getElementById("heroBtnDetails");
           lastModalHeroReturnId = "";
           if (heroReturnBtn && typeof jumpSpatialFocus === "function") {
@@ -3080,7 +3084,7 @@
             return;
           }
         }
-        if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && lastModalTriggerEl.closest && lastModalTriggerEl.closest(".hero") && !heroCurtainScrolledToCatalog && !state.heroHidden) {
+        if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && lastModalTriggerEl.closest && lastModalTriggerEl.closest(".hero") && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroDetailsBtn = document.getElementById("heroBtnDetails") || lastModalTriggerEl;
           if (typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(heroDetailsBtn, false);
@@ -4927,6 +4931,7 @@
       }
 
       function rebuildHeroSlides(itemsList) {
+        if (typeof heroManualPeekOpen !== "undefined") heroManualPeekOpen = false;
         const isVipDiscoverHero = Boolean(
           !state.isSearchMode &&
           state.currentView === "discover" &&
@@ -5659,8 +5664,14 @@
         return !(hdr && hdr.classList.contains("mobile-search-expanded"));
       }
 
+      let heroManualPeekOpen = false;
+
+      function isHeroEffectivelyHiddenClient() {
+        return Boolean(state && state.heroHidden && !heroManualPeekOpen);
+      }
+
       function isHeroStageAvailableForCurrentViewClient() {
-        if (!document.body || state.heroHidden) return false;
+        if (!document.body || isHeroEffectivelyHiddenClient()) return false;
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length === 0) return false;
         if (state.isSearchMode) {
           return Array.isArray(state.items) && state.items.length >= 2;
@@ -5734,9 +5745,13 @@
           document.body.classList.toggle("in-hero-slider", isUserInHeroSliderFront());
         }
         const hideBtn = document.getElementById("heroHideBtn");
-        const isCollapsed = Boolean(state.heroHidden);
-        const isScrolledPast = Boolean(document.body && document.body.classList.contains("hero-scrolled-past"));
-        const showCompactSpotlightHint = isCollapsed || isScrolledPast;
+        const isEffectivelyHidden = isHeroEffectivelyHiddenClient();
+        const isScrolledPast = Boolean(
+          heroCurtainScrolledToCatalog ||
+          (document.body && document.body.classList.contains("hero-scrolled-past"))
+        );
+        const isCollapsed = Boolean(isEffectivelyHidden || isScrolledPast);
+        const showCompactSpotlightHint = isCollapsed;
         if (hideBtn && hideBtn._lastCollapsed !== isCollapsed) {
           hideBtn._lastCollapsed = isCollapsed;
           hideBtn.classList.toggle("is-collapsed-state", isCollapsed);
@@ -5744,8 +5759,8 @@
           hideBtn.setAttribute(
             "title",
             isCollapsed
-              ? "Hero-Slider dauerhaft einblenden"
-              : "Hero-Slider dauerhaft ausblenden"
+              ? "Hero-Slider direkt einblenden"
+              : (state.heroHidden ? "Hero-Slider wieder schließen" : "Hero-Slider dauerhaft ausblenden")
           );
           hideBtn.innerHTML = isCollapsed
             ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Ausklappen</span>'
@@ -6036,6 +6051,7 @@
         }
 
         if (goingToCatalog) {
+          heroManualPeekOpen = false;
           if (typeof stopHeroRotationTimer === "function") {
             stopHeroRotationTimer();
           }
@@ -6071,7 +6087,7 @@
               document.body.classList.add("in-hero-slider");
             }
           }
-          if (curtainEl && !state.heroHidden) {
+          if (curtainEl && !isHeroEffectivelyHiddenClient()) {
             curtainEl.classList.remove("is-collapsed");
           }
           if ((window.scrollY || window.pageYOffset || 0) !== 0) {
@@ -6114,7 +6130,7 @@
         const dy = ev.shiftKey && Math.abs(rawDx) <= 0.5 ? 0 : rawDy;
 
         // Horizontal Wheel / Trackpad Scroll Left & Right im geöffneten Slider: Blättert direkt durch die Slides!
-        if (!heroCurtainScrolledToCatalog && !state.heroHidden && Array.isArray(state.heroSlides) && state.heroSlides.length > 1) {
+        if (!heroCurtainScrolledToCatalog && !isHeroEffectivelyHiddenClient() && Array.isArray(state.heroSlides) && state.heroSlides.length > 1) {
           if (Math.abs(dx) >= 14 && Math.abs(dx) > Math.abs(dy) * 1.15) {
             ev.preventDefault();
             if (now - heroLastHorizWheelAt >= 260) {

@@ -1716,7 +1716,14 @@
         const lbl = getActiveDeliveryButtonLabelClient();
         document.querySelectorAll('[data-dynamic-delivery-btn="1"]').forEach(btn => {
           const hasUt = btn.getAttribute("data-has-ut") === "1";
-          btn.textContent = "▶ " + lbl + (hasUt ? " + UT" : "");
+          const isCompact = btn.getAttribute("data-compact-play") === "1";
+          const fullTxt = lbl + (hasUt ? " + UT" : "");
+          btn.setAttribute("title", fullTxt);
+          if (isCompact) {
+            btn.textContent = "▶ Senden";
+          } else {
+            btn.textContent = "▶ " + fullTxt;
+          }
         });
       }
 
@@ -2687,12 +2694,12 @@
               uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + rawDownloads.length + ' Archiv-Teile senden</span>' +
             '</button>')
           : '';
-        return '<div style="margin-top:12px;font-variant-numeric:tabular-nums">' +
-          '<div class="season-toolbar-row" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-            '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#fde68a">' + uiIcoClient("box", "ui-ico-xs") + '<span>Zusatz-Downloads &amp; Archive (' + rawDownloads.length + (totalSizeStr ? ' · Gesamt ' + esc(totalSizeStr) : '') + ')</span></div>' +
+        return '<div style="margin-top:10px;font-variant-numeric:tabular-nums">' +
+          '<div class="season-toolbar-row" style="margin-bottom:4px">' +
+            '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--muted)">' + uiIcoClient("box", "ui-ico-xs") + '<span>Archive &amp; Zusatz-Dateien (' + rawDownloads.length + (totalSizeStr ? ' · ' + esc(totalSizeStr) : '') + ')</span></div>' +
             batchBtnHtml +
           '</div>' +
-          '<div style="display:flex;flex-direction:column;gap:8px">' +
+          '<div class="stream-flat-list">' +
             rawDownloads.map((dl, idx) => {
               const fid = dl.telegram_file_id || dl.file_id || "";
               const sizeLabel = formatFileSizeClient(dl.file_size);
@@ -2703,21 +2710,24 @@
               const hasSeEp = Number.isFinite(Number(dl.season_number)) && Number.isFinite(Number(dl.episode_number)) && Number(dl.episode_number) > 0;
               const seEpCode = hasSeEp ? ('S' + String(dl.season_number).padStart(2, '0') + 'E' + String(dl.episode_number).padStart(2, '0')) : '';
               const btnCaption = (rawDownloads.length > 1 && partNum > 0)
-                ? ('Teil ' + partNum + ' senden')
-                : (rawDownloads.length > 1 ? ('Teil ' + (idx + 1) + ' senden') : 'Archiv senden');
+                ? ('▶ Teil ' + partNum)
+                : (rawDownloads.length > 1 ? ('▶ Teil ' + (idx + 1)) : '▶ Archiv');
               const streamTitle = (d?.title || 'Download') + (seEpCode ? (' ' + seEpCode) : '') + (partLabel ? (' (' + partLabel + ')') : '');
-              return '<div class="ep-row" style="margin-bottom:0;border-color:rgba(245,158,11,0.4);background:rgba(245,158,11,0.06)">' +
-                '<div class="stream-row-main-col">' +
-                  '<div class="stream-row-meta-badges">' +
-                    '<span class="ep-code-badge ui-inline" style="background:rgba(245,158,11,0.2);color:#fde68a;border-color:rgba(245,158,11,0.45)">' + uiIcoClient("box", "ui-ico-xs") + '<span>' + esc(codecLabel) + '</span></span>' +
-                    (seEpCode ? '<span class="ep-code-badge">' + esc(seEpCode) + '</span>' : '') +
-                    (partLabel ? '<span class="ep-name-text">' + esc(partLabel) + '</span>' : '') +
-                    (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
+              const metaItems = [
+                '<span class="stream-flat-lead">' + esc(codecLabel) + '</span>',
+                seEpCode ? ('<span>' + esc(seEpCode) + '</span>') : '',
+                partLabel ? ('<span>' + esc(partLabel) + '</span>') : '',
+                sizeLabel ? ('<span>' + esc(sizeLabel) + '</span>') : ''
+              ].filter(Boolean).join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
+              return '<div class="ep-row stream-flat-row">' +
+                '<div class="ep-row-top">' +
+                  '<div class="stream-row-main-col">' +
+                    '<div class="stream-flat-meta-line">' + metaItems + '</div>' +
+                    '<div class="stream-raw-filename" title="' + esc(fnLabel) + '">' + esc(fnLabel) + '</div>' +
                   '</div>' +
-                  '<div class="stream-raw-filename" title="' + esc(fnLabel) + '">' + esc(fnLabel) + '</div>' +
-                '</div>' +
-                '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                  '<button class="btn-stream-clean prerelease ui-inline" data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + uiIcoClient("box", "ui-ico-xs") + '<span>' + esc(btnCaption) + '</span></button>' +
+                  '<div class="stream-row-actions">' +
+                    '<button type="button" class="btn-stream-clean prerelease ui-inline" data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + esc(btnCaption) + '</button>' +
+                  '</div>' +
                 '</div>' +
               '</div>';
             }).join("") +
@@ -2994,54 +3004,73 @@
           '</div>';
         }
 
+        const isSingleCleanRelease = totalReleaseCount === 1 && finalBlocks[0].type === "single" && combinedDownloads.length === 0;
+        const headerBarHtml = isSingleCleanRelease
+          ? ''
+          : ('<div class="season-toolbar-row" style="margin-bottom:4px">' +
+               '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--muted)">' + uiIcoClient("film", "ui-ico-xs") + '<span>' + totalReleaseCount + ' ' + (totalReleaseCount === 1 ? 'Release' : 'Releases') + (rawFiles.length > totalReleaseCount ? (' · ' + rawFiles.length + ' Dateien') : '') + '</span></div>' +
+             '</div>');
+
         return '<div>' +
-          '<div class="season-toolbar-row">' +
-            '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:var(--text)">' + uiIcoClient("film", "ui-ico-sm") + '<span>Verfügbare Releases (' + totalReleaseCount + (rawFiles.length > totalReleaseCount ? ' · ' + rawFiles.length + ' Dateien' : '') + ')</span></div>' +
-          '</div>' +
-          '<div style="display:flex;flex-direction:column;gap:8px">' +
-            finalBlocks.map(blk => {
+          headerBarHtml +
+          '<div class="stream-flat-list' + (isSingleCleanRelease ? ' is-single' : '') + '">' +
+            finalBlocks.map((blk, blkIdx) => {
+              const rowKey = "m_" + Number(d.id || 0) + "_" + blkIdx;
+              const isDrawerOpen = typeof expandedStreamRowKey !== "undefined" && expandedStreamRowKey === rowKey;
               if (blk.type === "multipart") {
                 const parts = blk.files;
                 const first = parts[0];
                 const isRar = first._isRar;
                 const qual = isRar ? "RAR" : (first.quality || "1080p");
                 const codec = first.codec || "x264";
-                const tagsLabel = first._cleanTags || "DE";
+                const tagsLabel = first._cleanTags || "";
                 const totalBytes = parts.reduce((acc, item) => acc + (Number(item.file_size) || 0), 0);
                 const totalSizeStr = formatFileSizeClient(totalBytes);
                 const partWord = isRar ? "RAR-Teile" : "CDs";
-                return '<div class="release-box-card">' +
-                  '<div class="release-box-header">' +
-                    '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
-                      '<span class="ep-code-badge">' + esc(qual) + '</span>' +
-                      '<span class="ep-name-text">' + esc(codec) + '</span>' +
-                      (tagsLabel ? '<span class="stream-meta-pill tags">' + (isRar ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
-                      '<span class="stream-meta-pill size">' + parts.length + ' ' + partWord + (totalSizeStr ? (' · Gesamt ' + esc(totalSizeStr)) : '') + '</span>' +
+                const rawFn = String(first.raw_filename || "").trim();
+                const metaParts = [
+                  '<span class="stream-flat-lead">' + esc(qual) + '</span>',
+                  codec ? ('<span>' + esc(codec) + '</span>') : '',
+                  '<span>' + parts.length + ' ' + partWord + '</span>',
+                  totalSizeStr ? ('<span>' + esc(totalSizeStr) + '</span>') : '',
+                  tagsLabel ? ('<span>' + esc(tagsLabel) + '</span>') : ''
+                ].filter(Boolean).join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
+
+                return '<div class="ep-row stream-flat-row' + (isDrawerOpen ? ' is-drawer-open' : '') + '" data-stream-row-key="' + esc(rowKey) + '">' +
+                  '<div class="ep-row-top">' +
+                    '<div class="stream-row-main-col">' +
+                      '<div class="stream-flat-meta-line">' + metaParts + '</div>' +
+                      (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
                     '</div>' +
-                    '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                      '<button type="button" class="btn-action-glass ui-inline" style="padding:4px 10px;font-size:11.5px;border-color:rgba(245,158,11,0.45);color:#fde68a" onclick="sendAllMoviePartsToTelegram(\\'' + escJs(blk.key) + '\\')" title="Alle ' + parts.length + ' ' + partWord + ' geordnet von 1 bis ' + parts.length + ' an dein gewähltes Ziel senden">' +
-                        uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + parts.length + ' ' + partWord + ' senden</span>' +
-                      '</button>' +
-                      (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(first.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu diesem Mehrteiler-Release melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
+                    '<div class="stream-row-actions">' +
+                      '<button type="button" class="btn-stream-clean ui-inline' + (isRar ? ' prerelease' : '') + '" onclick="sendAllMoviePartsToTelegram(\\'' + escJs(blk.key) + '\\')" title="Alle ' + parts.length + ' ' + partWord + ' geordnet von 1 bis ' + parts.length + ' senden">▶ Alle ' + parts.length + '</button>' +
+                      '<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(rowKey) + '\\',this)" title="Einzelteile &amp; Datei-Optionen anzeigen" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">⋯ ' + parts.length + '</button>' +
                     '</div>' +
                   '</div>' +
-                  '<div class="release-cd-grid">' +
-                    parts.map(p => {
-                      const pSize = formatFileSizeClient(p.file_size);
-                      const pLabel = p._normPart || ("CD " + p._partNum);
-                      const pSubs = Array.isArray(p.subtitles) ? p.subtitles : [];
-                      const pRawFn = String(p.raw_filename || "").trim();
-                      return '<div class="cd-part-chip-wrap">' +
-                        '<button type="button" class="btn-cd-part" data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '') + (pRawFn ? (' · ' + pRawFn) : '')) + '">' +
-                          '<span>▶ ' + esc(pLabel) + '</span>' +
-                          (pSize ? '<span class="cd-size-sub">· ' + esc(pSize) + '</span>' : '') +
-                          (pSubs.length > 0 ? '<span class="cd-size-sub">+ UT</span>' : '') +
-                        '</button>' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn" style="width:24px;height:24px;font-size:11px" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(pRawFn) + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten / Details & Quellgruppe prüfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
-                      '</div>';
-                    }).join("") +
+                  '<div class="stream-row-drawer">' +
+                    (rawFn ? ('<div class="stream-raw-filename-full">' + esc(rawFn) + '</div>') : '') +
+                    '<div class="release-cd-grid">' +
+                      parts.map(p => {
+                        const pSize = formatFileSizeClient(p.file_size);
+                        const pLabel = p._normPart || ("CD " + p._partNum);
+                        const pSubs = Array.isArray(p.subtitles) ? p.subtitles : [];
+                        const pRawFn = String(p.raw_filename || "").trim();
+                        return '<div class="cd-part-chip-wrap">' +
+                          '<button type="button" class="btn-cd-part" data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '') + (pRawFn ? (' · ' + pRawFn) : '')) + '">' +
+                            '<span>▶ ' + esc(pLabel) + '</span>' +
+                            (pSize ? '<span class="cd-size-sub">· ' + esc(pSize) + '</span>' : '') +
+                            (pSubs.length > 0 ? '<span class="cd-size-sub">+UT</span>' : '') +
+                          '</button>' +
+                          (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-epname="' + esc(pLabel) + '" data-fid="' + esc(p.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(p.quality || '1080p') + '" data-raw="' + esc(pRawFn) + '" data-msg="' + esc(p.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc(pLabel) + ' bearbeiten">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
+                        '</div>';
+                      }).join("") +
+                    '</div>' +
+                    (canReportMedia ? (
+                      '<div class="stream-drawer-actions-row">' +
+                        '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(first.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu diesem Release melden">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Problem melden</span></button>' +
+                      '</div>'
+                    ) : '') +
                   '</div>' +
-                  (first.raw_filename ? ('<div class="stream-raw-filename" title="' + esc(first.raw_filename) + '">' + esc(first.raw_filename) + '</div>') : '') +
                 '</div>';
               }
 
@@ -3053,23 +3082,37 @@
               const partLabel = f._normPart;
               const subsList = Array.isArray(f.subtitles) ? f.subtitles : [];
               const rawFn = String(f.raw_filename || "").trim();
-              return '<div class="ep-row" style="margin-bottom:0;' + (isPrereleaseTag ? 'border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.06);' : '') + '">' +
-                '<div class="stream-row-main-col">' +
-                  '<div class="stream-row-meta-badges">' +
-                    '<span class="ep-code-badge">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>' +
-                    '<span class="ep-name-text">' + esc(f.codec || 'x264') + (partLabel ? ' · ' + esc(partLabel) : '') + '</span>' +
-                    (sizeLabel ? '<span class="stream-meta-pill size" title="Dateigröße">' + esc(sizeLabel) + '</span>' : '') +
-                    (tagsLabel ? '<span class="stream-meta-pill tags" title="Sprache / Schnittfassung">' + (isRarFile ? uiIcoClient("box", "ui-ico-xs") : '') + '<span>' + esc(tagsLabel) + '</span></span>' : '') +
-                    (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#34d399" title="Wird beim Video-Versand automatisch mitgesendet">' + uiIcoClient("chat", "ui-ico-xs") + '<span>' + subsList.length + ' UT</span></span>' : '') +
+              const deliveryTitle = getActiveDeliveryButtonLabelClient() + (subsList.length > 0 ? " + UT" : "");
+              const metaItems = [
+                '<span class="stream-flat-lead">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>',
+                f.codec ? ('<span>' + esc(f.codec) + (partLabel ? (' · ' + esc(partLabel)) : '') + '</span>') : '',
+                sizeLabel ? ('<span>' + esc(sizeLabel) + '</span>') : '',
+                tagsLabel ? ('<span>' + esc(tagsLabel) + '</span>') : '',
+                subsList.length > 0 ? ('<span>+' + subsList.length + ' UT</span>') : ''
+              ].filter(Boolean).join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
+
+              const hasSecondaryTools = Boolean(rawFn || subsList.length > 0 || isAdminUser || canReportMedia);
+              return '<div class="ep-row stream-flat-row' + (isDrawerOpen ? ' is-drawer-open' : '') + '" data-stream-row-key="' + esc(rowKey) + '">' +
+                '<div class="ep-row-top">' +
+                  '<div class="stream-row-main-col">' +
+                    '<div class="stream-flat-meta-line">' + metaItems + '</div>' +
+                    (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
                   '</div>' +
-                  (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
+                  '<div class="stream-row-actions">' +
+                    '<button type="button" class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-compact-play="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(deliveryTitle) + '">' + (isRarFile ? '▶ RAR' : '▶ Senden') + '</button>' +
+                    (hasSecondaryTools ? ('<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(rowKey) + '\\',this)" title="Datei-Details &amp; weitere Aktionen" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">⋯</button>') : '') +
+                  '</div>' +
                 '</div>' +
-                '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                  '<button class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRarFile ? (uiIcoClient("box", "ui-ico-xs") + '<span>RAR senden</span>') : ('▶ ' + esc(getActiveDeliveryButtonLabelClient()) + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
-                  (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title) + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur die verknüpfte(n) Untertitel-Datei(en) einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + subsList.length + ')</span></button>' : '') +
-                  (isAdminUser ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(rawFn) + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern, Quellgruppe prüfen oder mit anderem TMDb-Titel verknüpfen">' + uiIcoClient("edit", "ui-ico-xs") + '</button>' : '') +
-                  (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu dieser Datei melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
-                '</div>' +
+                (hasSecondaryTools ? (
+                  '<div class="stream-row-drawer">' +
+                    (rawFn ? ('<div class="stream-raw-filename-full">' + esc(rawFn) + '</div>') : '') +
+                    '<div class="stream-drawer-actions-row">' +
+                      (subsList.length > 0 ? '<button type="button" class="ep-ghost-btn" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title) + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur die verknüpfte(n) Untertitel-Datei(en) einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nur Untertitel (' + subsList.length + ')</span></button>' : '') +
+                      (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(rawFn) + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Datei-Version ändern oder neu zuordnen">' + uiIcoClient("edit", "ui-ico-xs") + '<span>Datei zuordnen</span></button>' : '') +
+                      (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="m" data-tmdb-id="' + Number(d.id) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(tagsLabel || 'Originalfassung') + '" onclick="openMediaReportFromBtn(this)" title="Fehler zu dieser Datei melden">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Problem melden</span></button>' : '') +
+                    '</div>' +
+                  '</div>'
+                ) : '') +
               '</div>';
             }).join("") +
           '</div>' +
@@ -3216,16 +3259,58 @@
       let activeSeasonCacheEpisodes = [];
       const selectedEpisodeVersionMap = {};
       const selectedSeasonPreferredProfileMap = {}; // pro seriesId_seasonNum: 'auto' oder spezifisches Profil
+      const seasonOptionsOpenMap = {};
+      let expandedStreamRowKey = "";
+
+      function resetDetailStreamDrawersStateClient() {
+        expandedStreamRowKey = "";
+      }
+
+      function toggleStreamRowDrawerClient(rowKey, btnEl) {
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+        const cleanKey = String(rowKey || "").trim();
+        if (!cleanKey) return;
+        const nextOpen = expandedStreamRowKey !== cleanKey;
+        expandedStreamRowKey = nextOpen ? cleanKey : "";
+        document.querySelectorAll(".ep-row[data-stream-row-key]").forEach(row => {
+          const isMatch = nextOpen && row.getAttribute("data-stream-row-key") === cleanKey;
+          row.classList.toggle("is-drawer-open", isMatch);
+          const mBtn = row.querySelector(".stream-more-btn");
+          if (mBtn) {
+            mBtn.classList.toggle("is-open", isMatch);
+            mBtn.setAttribute("aria-expanded", isMatch ? "true" : "false");
+          }
+        });
+        if (!nextOpen && btnEl && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(btnEl, false);
+        }
+      }
+
+      function toggleSeasonOptionsDrawerClient(seriesId, seasonNum) {
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+        const sKey = seriesId + "_" + seasonNum;
+        const nextOpen = !seasonOptionsOpenMap[sKey];
+        seasonOptionsOpenMap[sKey] = nextOpen;
+        const drawerEl = document.getElementById("seasonOptionsDrawerEl");
+        const btnEl = document.getElementById("seasonOptionsToggleBtn");
+        if (drawerEl) drawerEl.classList.toggle("is-open", nextOpen);
+        if (btnEl) {
+          btnEl.classList.toggle("is-open", nextOpen);
+          btnEl.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        }
+      }
 
       function selectEpisodeVersion(seriesId, seasonNum, epNumber, versionIdx) {
         const key = seriesId + "_" + seasonNum + "_" + epNumber;
         selectedEpisodeVersionMap[key] = Number(versionIdx) || 0;
+        expandedStreamRowKey = "s_" + key;
         loadSeason(seriesId, seasonNum, false, false);
       }
 
       function selectSeasonPreferredProfileClient(seriesId, seasonNum, profileKey) {
         const sKey = seriesId + "_" + seasonNum;
         selectedSeasonPreferredProfileMap[sKey] = String(profileKey || "auto");
+        seasonOptionsOpenMap[sKey] = true;
         Object.keys(selectedEpisodeVersionMap).forEach(k => {
           if (k.startsWith(sKey + "_")) delete selectedEpisodeVersionMap[k];
         });
@@ -3512,15 +3597,6 @@
           return '<button type="button" class="season-tab-btn ' + (n === seasonNum ? 'active' : '') + '" data-season-num="' + n + '" onclick="loadSeason(' + seriesId + ',' + n + ',true)"><span>' + esc(sLabel) + vipBadgeTxt + '</span>' + (isProgSeason ? uiIcoClient("eye", "ui-ico-xs") : '') + '</button>';
         }).join("");
 
-        const progressBannerHtml = prog ? (
-          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;margin-bottom:8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.3);font-size:11.5px">' +
-            '<span class="ui-inline">' + uiIcoClient("eye", "ui-ico-xs") + '<span><b>Fortschritt:</b> Zuletzt bei <b>S' + String(prog.season).padStart(2,'0') + 'E' + String(prog.episode).padStart(2,'0') + '</b>' + (prog.epName ? ' (' + esc(prog.epName) + ')' : '') + '</span></span>' +
-            (Number(prog.season) !== Number(seasonNum)
-              ? '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="loadSeason(' + seriesId + ',' + Number(prog.season) + ',true)">' + uiIcoClient("play", "ui-ico-xs") + '<span>Zu ' + (Number(prog.season) === 0 ? 'Specials' : ('Staffel ' + Number(prog.season))) + '</span></button>'
-              : '<button type="button" class="season-tab-btn" style="padding:3px 9px;font-size:11px" onclick="scrollToActiveProgressEpisodeClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Zur Folge springen ▾</span></button>') +
-          '</div>'
-        ) : '';
-
         let autoFilledSeasonCount = 0;
         const episodeCardsHtml = episodes.map(ep => {
           const epCode = 'S'+String(seasonNum).padStart(2,'0')+'E'+String(ep.episode_number).padStart(2,'0');
@@ -3531,22 +3607,25 @@
           const isLastWatched = Boolean(prog && Number(prog.season) === Number(seasonNum) && Number(prog.episode) === Number(ep.episode_number));
           const isAlreadyWatched = Boolean(prog && (Number(seasonNum) < Number(prog.season) || (Number(seasonNum) === Number(prog.season) && Number(ep.episode_number) <= Number(prog.episode))));
           const isNextEpisode = Boolean(prog && Number(prog.season) === Number(seasonNum) && Number(ep.episode_number) === Number(prog.episode) + 1);
-          const progBadgeHtml = isLastWatched
-            ? '<span class="ep-progress-badge">✓ Zuletzt gesehen</span>'
-            : isNextEpisode
-              ? '<span class="ep-progress-badge next">▶ Nächste Folge</span>'
+          const statusMetaHtml = isNextEpisode
+            ? '<span class="stream-flat-status next">▶ Nächste</span>'
+            : isLastWatched
+              ? '<span class="stream-flat-status">✓ Zuletzt</span>'
               : isAlreadyWatched
-                ? '<span class="ep-progress-badge">✓ Gesehen</span>'
+                ? '<span class="stream-flat-status">✓</span>'
                 : '';
 
-          let filesBtns = "";
           let activeFileForActions = (Array.isArray(ep.files) && ep.files[0]) ? ep.files[0] : null;
           let isEpAutoFilled = false;
-          let topQualityBadgeHtml = "";
-          let topAutoFillBadgeHtml = "";
+          let rawVersions = [];
+          let activeIdx = 0;
+          let playBtnHtml = "";
+          let drawerVersionsHtml = "";
+          let drawerSubtitlesBtnHtml = "";
+          let epMetaLineHtml = "";
 
           if (vipAllowed) {
-            const rawVersions = Array.isArray(ep.files) && ep.files.length > 0
+            rawVersions = Array.isArray(ep.files) && ep.files.length > 0
               ? ep.files.map(f => ({
                   ...f,
                   versionLabel: String(f.versionLabel || f.version_label || f.tags || "Originalfassung").trim() || "Originalfassung",
@@ -3574,7 +3653,6 @@
             if (rawVersions.length > 0) {
               const vKey = seriesId + "_" + seasonNum + "_" + ep.episode_number;
               const hasManualEpChoice = Object.prototype.hasOwnProperty.call(selectedEpisodeVersionMap, vKey);
-              let activeIdx = 0;
 
               if (hasManualEpChoice) {
                 activeIdx = Math.min(Number(selectedEpisodeVersionMap[vKey] || 0), rawVersions.length - 1);
@@ -3583,7 +3661,7 @@
                 if (matchIdx >= 0) {
                   activeIdx = matchIdx;
                 } else {
-                  activeIdx = 0; // Smart Auto-Fill: Nächstbeste vorhandene Version dieser Folge wählen!
+                  activeIdx = 0;
                   if (sortedSeasonProfiles.length > 1) {
                     isEpAutoFilled = true;
                     autoFilledSeasonCount++;
@@ -3597,47 +3675,54 @@
 
               const activeFid = activeVer.file_id || activeVer.telegram_file_id;
               const activeSizeStr = formatFileSizeClient(activeVer.file_size);
-              const activeLabel = cleanUserVisibleStreamTagsClient(activeVer.versionLabel || activeVer.tags || "Originalfassung") || "Originalfassung";
+              const activeLabel = cleanUserVisibleStreamTagsClient(activeVer.versionLabel || activeVer.tags || "Originalfassung") || "";
               const activeSubs = Array.isArray(activeVer.subtitles) ? activeVer.subtitles : [];
               const isPrereleaseEp = activeLabel.includes("Vorabversion") || /\\b(?:HDTS|TeleSync|HDCAM|MicDub|LineDub|Screener|DVDScr)\\b/i.test(activeLabel);
+              const hasMultiplePartsInEp = rawVersions.length > 1 && rawVersions.every(v => v._partNum > 0);
 
-              topQualityBadgeHtml = formatQualityBadgeHtmlClient(activeVer.quality || "1080p", activeVer.codec);
-              if (isEpAutoFilled) {
-                topAutoFillBadgeHtml = '<span class="ep-autofill-badge" title="Fehlte in ' + esc(targetPrimaryProfile) + ' – automatisch aufgefüllt mit ' + esc(activeVer.quality + ' (' + activeLabel + ')') + '">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Ergänzt · ' + esc(activeVer.quality) + '</span></span>';
+              const metaParts = [
+                '<span class="stream-flat-lead">' + esc(activeVer.quality || "1080p") + '</span>',
+                activeVer.codec ? ('<span>' + esc(activeVer.codec) + '</span>') : '',
+                activeSizeStr ? ('<span>' + esc(activeSizeStr) + '</span>') : '',
+                activeLabel ? ('<span>' + esc(activeLabel) + '</span>') : '',
+                activeSubs.length > 0 ? ('<span>+UT</span>') : '',
+                isEpAutoFilled ? ('<span class="stream-flat-status autofill" title="Automatisch ergänzt">Ergänzt</span>') : '',
+                statusMetaHtml
+              ].filter(Boolean);
+              epMetaLineHtml = metaParts.join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
+
+              playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (hasMultiplePartsInEp && activeVer._normPart ? (' (' + activeVer._normPart + ')') : '')) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel || 'Originalfassung') + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(getActiveDeliveryButtonLabelClient() + (activeSubs.length > 0 ? ' + UT' : '')) + '">▶</button>';
+
+              if (activeSubs.length > 0) {
+                drawerSubtitlesBtnHtml = '<button type="button" class="ep-ghost-btn" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nur Untertitel (' + activeSubs.length + ')</span></button>';
               }
 
-              const hasMultiplePartsInEp = rawVersions.length > 1 && rawVersions.every(v => v._partNum > 0);
               if (hasMultiplePartsInEp) {
-                filesBtns = rawVersions.map(f => {
-                  const sz = formatFileSizeClient(f.file_size);
-                  const fSubs = Array.isArray(f.subtitles) ? f.subtitles : [];
-                  const partPrefix = f._normPart ? f._normPart : (f.quality || '1080p');
-                  const btnMeta = [partPrefix, sz ? ('· ' + sz) : ''].filter(Boolean).join(' ');
-                  return '<button type="button" class="btn-stream-clean" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (f._normPart ? ' (' + f._normPart + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(sz) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ ' + esc(btnMeta) + (fSubs.length > 0 ? ' + UT' : '') + '</button>';
-                }).join(" ");
-              } else {
-                const epMetaChips = [
-                  activeVer.codec ? ('<span>' + esc(activeVer.codec) + '</span>') : '',
-                  activeSizeStr ? ('<span class="stream-meta-pill size" title="Dateigröße">' + esc(activeSizeStr) + '</span>') : '',
-                  (activeLabel && activeLabel !== 'Originalfassung') ? ('<span class="stream-meta-pill tags">' + esc(activeLabel) + '</span>') : ''
-                ].filter(Boolean).join('');
-                const playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Abspielen' + (activeSubs.length > 0 ? ' + UT' : '') + '</button>' +
-                  (epMetaChips ? ('<span class="ep-stream-meta-inline">' + epMetaChips + '</span>') : '') +
-                  (activeSubs.length > 0 ? ' <button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>UT (' + activeSubs.length + ')</span></button>' : '');
-
-                const switcherTabsHtml = rawVersions.length > 1 ? (
-                  '<div class="version-switcher ep-version-switcher-box">' +
-                    rawVersions.map((v, vIdx) => {
-                      const isSel = vIdx === activeIdx;
-                      const pillTxt = (v.quality || "1080p") + " · " + (v.versionLabel || "Originalfassung");
-                      return '<button type="button" class="delivery-pill-btn ' + (isSel ? 'active' : '') + '" style="padding:2px 7px;font-size:10.5px" onclick="selectEpisodeVersion(' + seriesId + ',' + seasonNum + ',' + ep.episode_number + ',' + vIdx + ')">' + esc(pillTxt) + '</button>';
-                    }).join('') +
-                  '</div>'
-                ) : '';
-
-                filesBtns = playBtnHtml + (switcherTabsHtml ? (" " + switcherTabsHtml) : "");
+                drawerVersionsHtml = '<div class="release-cd-grid">' +
+                  rawVersions.map(f => {
+                    const sz = formatFileSizeClient(f.file_size);
+                    const fSubs = Array.isArray(f.subtitles) ? f.subtitles : [];
+                    const partPrefix = f._normPart ? f._normPart : (f.quality || '1080p');
+                    const btnMeta = [partPrefix, sz ? ('· ' + sz) : ''].filter(Boolean).join(' ');
+                    return '<button type="button" class="btn-cd-part" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (f._normPart ? ' (' + f._normPart + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(sz) + '" data-tags="' + esc(activeLabel || 'Originalfassung') + '" onclick="requestTelegramStreamFromBtn(this)">▶ ' + esc(btnMeta) + (fSubs.length > 0 ? ' +UT' : '') + '</button>';
+                  }).join("") +
+                '</div>';
+              } else if (rawVersions.length > 1) {
+                drawerVersionsHtml = '<div class="stream-drawer-actions-row">' +
+                  '<span style="font-size:11px;font-weight:700;color:var(--muted)">Version:</span>' +
+                  rawVersions.map((v, vIdx) => {
+                    const isSel = vIdx === activeIdx;
+                    const vSz = formatFileSizeClient(v.file_size);
+                    const pillTxt = (v.quality || "1080p") + " · " + (v.versionLabel || "Originalfassung") + (vSz ? (" (" + vSz + ")") : "");
+                    return '<button type="button" class="delivery-pill-btn ' + (isSel ? 'active' : '') + '" style="padding:3px 8px;font-size:11px" onclick="selectEpisodeVersion(' + seriesId + ',' + seasonNum + ',' + ep.episode_number + ',' + vIdx + ')">' + esc(pillTxt) + '</button>';
+                  }).join("") +
+                '</div>';
               }
             }
+          }
+
+          if (!epMetaLineHtml && statusMetaHtml) {
+            epMetaLineHtml = statusMetaHtml;
           }
 
           const isAdminUser = Boolean(state.authUser?.isAdmin);
@@ -3653,68 +3738,98 @@
             ? ('<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" data-qual="' + esc(activeQualStr) + '" data-raw="' + esc(activeRawFnStr) + '" data-msg="' + esc(activeMsgLinkStr) + '" onclick="openEpisodeCorrectionFromBtn(this)" title="Folge ' + esc(epCode) + ' (' + esc(ep.name) + ') neu zuordnen oder Schnittfassung ändern">' + uiIcoClient("edit", "ui-ico-xs") + '<span>' + esc(epCode) + ' zuordnen</span></button>')
             : '';
 
-          const reportBtnHtml = canReportMedia
-            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + epCode + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>')
+          const reportBtnHtml = (canReportMedia && hasStreamFile)
+            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + epCode + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Melden</span></button>')
             : '';
+
+          const epRowKey = "s_" + seriesId + "_" + seasonNum + "_" + ep.episode_number;
+          const isDrawerOpen = typeof expandedStreamRowKey !== "undefined" && expandedStreamRowKey === epRowKey;
+          const extraVersionsCount = Math.max(0, rawVersions.length - 1);
+          const moreBtnLabel = extraVersionsCount > 0 ? ("⋯ +" + extraVersionsCount) : "⋯";
 
           const rowCls = [
             "ep-row",
+            "stream-flat-row",
             isLastWatched ? "ep-watched" : (isNextEpisode ? "ep-next-up" : ""),
-            isEpAutoFilled ? "ep-autofilled" : ""
+            isEpAutoFilled ? "ep-autofilled" : "",
+            isDrawerOpen ? "is-drawer-open" : ""
           ].filter(Boolean).join(" ");
 
-          return '<div class="' + rowCls + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number + ' ' + activeRawFnStr).toLowerCase()) + '">' +
+          return '<div class="' + rowCls + '" data-stream-row-key="' + esc(epRowKey) + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number + ' ' + activeRawFnStr).toLowerCase()) + '">' +
             '<div class="ep-row-top">' +
-              '<div class="ep-title" tabindex="0" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="' + esc(epCode + ' – ' + ep.name) + ' (Antippen für Beschreibung)">' +
-                '<span class="ep-code-badge">' + epCode + '</span>' +
-                '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
+              '<div class="stream-row-main-col">' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0">' +
+                  '<div class="ep-title" tabindex="0" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="' + esc(epCode + ' – ' + ep.name) + ' (Antippen für Beschreibung)">' +
+                    '<span class="ep-code-badge">' + epCode + '</span>' +
+                    '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
+                  '</div>' +
+                  (epMetaLineHtml ? ('<div class="stream-flat-meta-line">' + epMetaLineHtml + '</div>') : '') +
+                '</div>' +
+                (activeRawFnStr ? ('<div class="stream-raw-filename" title="' + esc(activeRawFnStr) + '">' + esc(activeRawFnStr) + '</div>') : '') +
               '</div>' +
-              '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;flex-shrink:0">' +
-                topQualityBadgeHtml +
-                topAutoFillBadgeHtml +
-                progBadgeHtml +
+              '<div class="stream-row-actions">' +
+                (playBtnHtml || '<span style="font-size:11px;color:var(--muted)">Kein Stream</span>') +
+                '<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(epRowKey) + '\\',this)" title="Optionen, Versionen &amp; Details für ' + esc(epCode) + '" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">' + moreBtnLabel + '</button>' +
               '</div>' +
             '</div>' +
-            (activeRawFnStr ? ('<div class="stream-raw-filename" title="' + esc(activeRawFnStr) + '">' + esc(activeRawFnStr) + '</div>') : '') +
-            '<div class="ep-row-bottom">' +
-              '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                (filesBtns || '<span style="font-size:11px;color:var(--muted)">Keine Stream-Datei verknüpft</span>') +
-              '</div>' +
-              '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                adminEditBtnHtml +
+            '<div class="stream-row-drawer">' +
+              (activeRawFnStr ? ('<div class="stream-raw-filename-full">' + esc(activeRawFnStr) + '</div>') : '') +
+              drawerVersionsHtml +
+              '<div class="stream-drawer-actions-row">' +
+                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?(uiIcoClient("check","ui-ico-xs")+'<span>Gemerkt</span>'):(uiIcoClient("bookmark","ui-ico-xs")+'<span>Merken</span>'))+'</button>' +
+                '<button type="button" class="ep-ghost-btn" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="Episoden-Beschreibung öffnen">' + uiIcoClient("info", "ui-ico-xs") + '<span>Beschreibung</span></button>' +
+                drawerSubtitlesBtnHtml +
                 reportBtnHtml +
-                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?(uiIcoClient("check","ui-ico-xs")+'<span>Gemerkt</span>'):uiIcoClient("bookmark","ui-ico-xs"))+'</button>' +
+                adminEditBtnHtml +
               '</div>' +
             '</div>' +
           '</div>';
         }).join("");
 
-        const seasonVersionFilterBarHtml = (vipAllowed && sortedSeasonProfiles.length > 1) ? (
-          '<div class="season-version-filter-bar">' +
+        const seasonVersionFilterRowHtml = (vipAllowed && sortedSeasonProfiles.length > 1) ? (
+          '<div class="season-options-row">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-              '<span class="ui-inline" style="font-weight:800;color:var(--accent-primary)">' + uiIcoClient("film", "ui-ico-xs") + '<span>Staffel-Version (Smart Auto-Fill):</span></span>' +
-              '<button type="button" class="delivery-pill-btn ' + (userPrefProfile === 'auto' ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectSeasonPreferredProfileClient(' + seriesId + ',' + seasonNum + ',\\'auto\\')">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Komplett · Auto (' + esc(sortedSeasonProfiles[0].key) + ')</span></button>' +
+              '<span class="ui-inline" style="font-size:11.5px;font-weight:700;color:var(--muted)">' + uiIcoClient("film", "ui-ico-xs") + '<span>Staffel-Qualität:</span></span>' +
+              '<button type="button" class="delivery-pill-btn ' + (userPrefProfile === 'auto' ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectSeasonPreferredProfileClient(' + seriesId + ',' + seasonNum + ',\\'auto\\')">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Auto (' + esc(sortedSeasonProfiles[0].key) + ')</span></button>' +
               sortedSeasonProfiles.map(prof => {
                 const isAct = userPrefProfile === prof.key;
                 const missingCnt = Math.max(0, seasonStreamableCount - prof.count);
                 return '<button type="button" class="delivery-pill-btn ' + (isAct ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectSeasonPreferredProfileClient(' + seriesId + ',' + seasonNum + ',\\'' + escJs(prof.key) + '\\')">' +
-                  esc(prof.key) + ' (' + prof.count + '/' + seasonStreamableCount + (missingCnt > 0 ? (' + ' + missingCnt + ' ergänzt') : '') + ')' +
+                  esc(prof.key) + ' (' + prof.count + '/' + seasonStreamableCount + (missingCnt > 0 ? (' +' + missingCnt) : '') + ')' +
                 '</button>';
               }).join("") +
             '</div>' +
             (autoFilledSeasonCount > 0
-              ? '<span class="ep-autofill-badge">' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + autoFilledSeasonCount + ' fehlende Folge' + (autoFilledSeasonCount === 1 ? '' : 'n') + ' automatisch ergänzt</span></span>'
-              : '<span class="ep-progress-badge">✓ Komplett in ' + esc(targetPrimaryProfile) + '</span>') +
+              ? '<span class="stream-flat-status autofill" style="font-size:11px">' + autoFilledSeasonCount + ' fehlende Folge' + (autoFilledSeasonCount === 1 ? '' : 'n') + ' ergänzt</span>'
+              : '') +
           '</div>'
         ) : '';
 
         const episodeQuickFilterHtml = episodes.length >= 6 ? (
           '<div class="ep-quick-search-wrap">' +
             '<span class="ui-inline" style="opacity:0.75">' + uiIcoClient("search", "ui-ico-xs") + '</span>' +
-            '<input id="seasonEpQuickSearchInp" type="text" placeholder="Folge / Titel (' + episodes.length + ')..." oninput="filterSeasonEpisodesInlineClient(this.value)" style="background:transparent;border:none;outline:none;color:var(--text);font-size:11.5px;width:130px;padding:3px 2px" />' +
+            '<input id="seasonEpQuickSearchInp" type="text" placeholder="Folge / Titel (' + episodes.length + ')..." oninput="filterSeasonEpisodesInlineClient(this.value)" style="background:transparent;border:none;outline:none;color:var(--text);font-size:11.5px;width:145px;padding:3px 2px" />' +
             '<button type="button" id="seasonEpQuickSearchClearBtn" style="display:none;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:11px;padding:0 3px" onclick="const inp=document.getElementById(\\'seasonEpQuickSearchInp\\');if(inp){inp.value=\\'\\';filterSeasonEpisodesInlineClient(\\'\\');inp.focus();}" title="Episoden-Filter zurücksetzen">✕</button>' +
           '</div>'
         ) : '';
+
+        const progressJumpItemHtml = prog ? (
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">' +
+            '<span class="ui-inline">' + uiIcoClient("eye", "ui-ico-xs") + '<span>Zuletzt: <b style="color:var(--text)">S' + String(prog.season).padStart(2,'0') + 'E' + String(prog.episode).padStart(2,'0') + '</b></span></span>' +
+            (Number(prog.season) !== Number(seasonNum)
+              ? '<button type="button" class="ep-ghost-btn" onclick="loadSeason(' + seriesId + ',' + Number(prog.season) + ',true)">' + uiIcoClient("play", "ui-ico-xs") + '<span>Zu ' + (Number(prog.season) === 0 ? 'Specials' : ('Staffel ' + Number(prog.season))) + '</span></button>'
+              : '<button type="button" class="ep-ghost-btn" onclick="scrollToActiveProgressEpisodeClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Zur Folge springen</span></button>') +
+          '</div>'
+        ) : '';
+
+        const hasSeasonTools = Boolean(
+          (vipAllowed && seasonStreamableCount > 0) ||
+          seasonVersionFilterRowHtml ||
+          episodeQuickFilterHtml ||
+          progressJumpItemHtml
+        );
+        const isSeasonOptsOpen = Boolean(seasonOptionsOpenMap[sProfKey]);
+        const hasCustomProfileActive = Boolean(userPrefProfile && userPrefProfile !== "auto");
 
         const prevFocusedInSeasonBox = Boolean(
           typeof currentSpatialEl !== "undefined" &&
@@ -3730,18 +3845,31 @@
         box.innerHTML =
           '<div class="season-toolbar-row">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + sBtns + '</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-              episodeQuickFilterHtml +
-              ((vipAllowed && seasonStreamableCount > 0) ? (
-                '<button type="button" class="btn-action-glass ep-season-send-btn ui-inline" onclick="sendWholeSeasonToTelegram(' + seriesId + ',' + seasonNum + ')" title="Alle ' + seasonStreamableCount + ' verfügbaren Folgen von ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' (inkl. automatisch ergänzter Folgen) nacheinander senden">' +
-                  uiIcoClient("box", "ui-ico-xs") + '<span>' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' komplett senden (' + seasonStreamableCount + ')</span>' +
-                '</button>'
-              ) : '') +
-            '</div>' +
+            (hasSeasonTools ? (
+              '<button type="button" id="seasonOptionsToggleBtn" class="season-options-toggle-btn' + (isSeasonOptsOpen ? ' is-open' : '') + (hasCustomProfileActive ? ' has-active-state' : '') + '" onclick="toggleSeasonOptionsDrawerClient(' + seriesId + ',' + seasonNum + ')" aria-expanded="' + (isSeasonOptsOpen ? 'true' : 'false') + '" title="Staffel komplett senden, Qualitäts-Profil &amp; Episoden-Suche">' +
+                uiIcoClient("sliders", "ui-ico-xs") +
+                '<span>Optionen' + (hasCustomProfileActive ? (' · ' + esc(userPrefProfile.split(" · ")[0])) : '') + '</span>' +
+                '<span style="font-size:10px;opacity:0.75">' + (isSeasonOptsOpen ? '▴' : '▾') + '</span>' +
+              '</button>'
+            ) : '') +
           '</div>' +
-          seasonVersionFilterBarHtml +
-          progressBannerHtml +
-          '<div id="seasonEpisodesListWrap">' + episodeCardsHtml + '</div>';
+          (hasSeasonTools ? (
+            '<div id="seasonOptionsDrawerEl" class="season-options-drawer' + (isSeasonOptsOpen ? ' is-open' : '') + '">' +
+              '<div class="season-options-row">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+                  ((vipAllowed && seasonStreamableCount > 0) ? (
+                    '<button type="button" class="btn-stream-clean ui-inline" onclick="sendWholeSeasonToTelegram(' + seriesId + ',' + seasonNum + ')" title="Alle ' + seasonStreamableCount + ' verfügbaren Folgen von ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' nacheinander senden">' +
+                      uiIcoClient("box", "ui-ico-xs") + '<span>' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' komplett senden (' + seasonStreamableCount + ')</span>' +
+                    '</button>'
+                  ) : '') +
+                  episodeQuickFilterHtml +
+                '</div>' +
+                progressJumpItemHtml +
+              '</div>' +
+              seasonVersionFilterRowHtml +
+            '</div>'
+          ) : '') +
+          '<div id="seasonEpisodesListWrap" class="stream-flat-list">' + episodeCardsHtml + '</div>';
 
         const seriesArchMount = document.getElementById("seriesArchiveDownloadsMount");
         if (seriesArchMount && vipAllowed) {
