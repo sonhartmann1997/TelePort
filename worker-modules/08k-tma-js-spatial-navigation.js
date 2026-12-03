@@ -2,7 +2,7 @@
       // SPATIAL NAVIGATION: PFEILTASTEN, ANDROID-TV REMOTE, GAMEPAD, MAUS-HOVER & TYPE-TO-SEARCH
       // Inklusive Select-then-Jump Regel & Hero-Slider Rotations-Navigation!
       // =========================================================================
-      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
+      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-info-focus-box, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
       const CARD_SUB_SELECTOR = ".card-quick-save, .card-hover-play-btn";
       let currentSpatialEl = null;
       let lastSelectJumpAt = 0;
@@ -767,10 +767,18 @@
             }
             return el.offsetParent !== null;
           }
+          if (cl && cl.contains("detail-info-focus-box")) {
+            if (el.getAttribute("data-focus-group-active") === "1") return false;
+            if (!el.querySelector(".detail-credit-pill")) return false;
+          }
           if (el.closest) {
             if (el.closest(".hero-curtain-shell.is-collapsed")) return false;
             if (el.closest(".detail-curtain-shell.is-collapsed")) return false;
             if (el.closest(".detail-credits-drawer-panel[hidden]")) return false;
+            const hostFocusBox = el.closest(".detail-info-focus-box");
+            if (hostFocusBox && hostFocusBox !== el && hostFocusBox.getAttribute("data-focus-group-active") !== "1") {
+              return false;
+            }
             if (isModalScope && !isDetailCurtainClosedNow && el.closest("#detailContentBodyEl")) return false;
             // Fixierter Sticky-Mini-Header kollidiert beim Hoch/Runter-Scrollen im Detail-Modal mit Episoden/Cast -> für Tastatur/TV-Nav ausschließen (alle Aktionen liegen sauber auf der Hero-Stage)
             if (el.closest("#detailStickyMiniHeader, .detail-sticky-mini-header")) return false;
@@ -789,12 +797,15 @@
             cl.contains("detail-sim-card") ||
             cl.contains("ep-title") ||
             cl.contains("season-tab-btn") ||
+            cl.contains("season-options-toggle-btn") ||
             cl.contains("btn-stream-clean") ||
+            cl.contains("stream-more-btn") ||
             cl.contains("btn-action-glass") ||
             cl.contains("btn-tool-quiet") ||
             cl.contains("btn-cd-part") ||
             cl.contains("ep-ghost-btn") ||
             cl.contains("delivery-pill-btn") ||
+            cl.contains("detail-info-focus-box") ||
             cl.contains("detail-credits-drawer-toggle") ||
             cl.contains("detail-credit-pill")
           )) {
@@ -1380,6 +1391,13 @@
         currentSpatialEl = el;
         currentSpatialEl.classList.add("spatial-focus");
         _activeSpatialFocusEls.add(currentSpatialEl);
+        const detailFocusBoxEl = document.getElementById("detailCreditsDrawerEl");
+        if (detailFocusBoxEl && detailFocusBoxEl.getAttribute("data-focus-group-active") === "1" && !detailFocusBoxEl.contains(el)) {
+          detailFocusBoxEl.removeAttribute("data-focus-group-active");
+          detailFocusBoxEl.classList.remove("is-focus-group-active");
+          const hintEl = document.getElementById("detailCreditsFocusHintEl");
+          if (hintEl) hintEl.textContent = "OK · Auswählen";
+        }
         if (typeof syncCinemaVolPopoverFocusStateClient === "function") {
           syncCinemaVolPopoverFocusStateClient(currentSpatialEl);
         }
@@ -2469,7 +2487,7 @@
             if (openModalBackdrop) {
               const isDetailClosed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
               if (isDetailClosed) {
-                const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-credits-drawer-toggle, #detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
+                const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-info-focus-box, #detailContentBodyEl .detail-credits-drawer-toggle, #detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
                 if (bodyTarget && (list.includes(bodyTarget) || bodyTarget.offsetParent !== null)) {
                   setSpatialFocus(bodyTarget, !suppressScroll, "down");
                   return;
@@ -2852,13 +2870,75 @@
             if (!container) return [];
             return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
               if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
-              if (el.closest && el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
+              const cl = el.classList;
+              if (cl && cl.contains("detail-info-focus-box")) {
+                if (el.getAttribute("data-focus-group-active") === "1") return false;
+                if (!el.querySelector(".detail-credit-pill")) return false;
+              }
+              if (el.closest) {
+                if (el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .cinema-end-overlay")) return false;
+                const hostFocusBox = el.closest(".detail-info-focus-box");
+                if (hostFocusBox && hostFocusBox !== el && hostFocusBox.getAttribute("data-focus-group-active") !== "1") {
+                  return false;
+                }
+              }
               if (list.includes(el)) return true;
               if (el.offsetParent === null) return false;
               const r = getCachedSpatialRect(el);
               return r.width > 4 && r.height > 4;
             });
           };
+
+          // A0) Innerhalb der aktiven Info- & Anbieter-Fokus-Box (.detail-info-focus-box[data-focus-group-active="1"]):
+          // Links/Rechts läuft durch alle Pills der Box; Hoch/Runter wechselt zwischen Zeile 1 & Zeile 2 oder verlässt am Rand automatisch die Box
+          const activeFocusBox = currentSpatialEl.closest ? currentSpatialEl.closest('.detail-info-focus-box[data-focus-group-active="1"]') : null;
+          if (activeFocusBox && currentSpatialEl !== activeFocusBox) {
+            const boxPills = Array.from(activeFocusBox.querySelectorAll(".detail-credit-pill")).filter(pEl => {
+              if (!pEl || pEl.disabled || pEl.hidden || pEl.offsetParent === null) return false;
+              const r = getCachedSpatialRect(pEl);
+              return r.width > 4 && r.height > 4;
+            });
+            if (dir === "left" || dir === "right") {
+              const pIdx = boxPills.indexOf(currentSpatialEl);
+              if (pIdx !== -1) {
+                const nextPIdx = dir === "right" ? pIdx + 1 : pIdx - 1;
+                if (nextPIdx >= 0 && nextPIdx < boxPills.length) {
+                  setSpatialFocus(boxPills[nextPIdx], !suppressScroll, dir);
+                }
+                return;
+              }
+            } else if (dir === "up" || dir === "down") {
+              const curPillBox = getSpatialLayoutBox(currentSpatialEl);
+              const curPillCy = curPillBox.top + curPillBox.height / 2;
+              const curPillCx = curPillBox.left + curPillBox.width / 2;
+              const rowCandidates = boxPills.filter(cand => {
+                if (cand === currentSpatialEl) return false;
+                const r = getSpatialLayoutBox(cand);
+                const cCy = r.top + r.height / 2;
+                return dir === "up"
+                  ? (cCy < curPillCy - 10 && r.bottom <= curPillBox.top + 8)
+                  : (cCy > curPillCy + 10 && r.top >= curPillBox.bottom - 8);
+              });
+              if (rowCandidates.length > 0) {
+                let bestPill = rowCandidates[0];
+                let bestScore = Infinity;
+                for (let i = 0; i < rowCandidates.length; i++) {
+                  const r = getSpatialLayoutBox(rowCandidates[i]);
+                  const vDist = dir === "up" ? Math.max(0, curPillBox.top - r.bottom) : Math.max(0, r.top - curPillBox.bottom);
+                  const nearestX = Math.max(r.left, Math.min(curPillCx, r.right));
+                  const s = vDist + Math.abs(nearestX - curPillCx) * 1.4;
+                  if (s < bestScore) { bestScore = s; bestPill = rowCandidates[i]; }
+                }
+                setSpatialFocus(bestPill, !suppressScroll, dir);
+                return;
+              }
+              // Am oberen/unteren Rand der Fokus-Box: Fokus-Gruppe verlassen und direkt in die nächste Sektion / Bühne weitergehen
+              activeFocusBox.removeAttribute("data-focus-group-active");
+              activeFocusBox.classList.remove("is-focus-group-active");
+              const hintEl = document.getElementById("detailCreditsFocusHintEl");
+              if (hintEl) hintEl.textContent = "OK · Auswählen";
+            }
+          }
 
           // A) Episoden-Zeilen (.ep-row)
           const curEpRow = currentSpatialEl.closest(".ep-row");
@@ -4135,8 +4215,32 @@
             ev.preventDefault();
             return;
           }
+          const activeDetailFocusBox = currentSpatialEl && currentSpatialEl.closest
+            ? currentSpatialEl.closest('.detail-info-focus-box[data-focus-group-active="1"]')
+            : null;
+          if (activeDetailFocusBox && typeof window.setDetailInfoFocusGroupActiveClient === "function") {
+            window.setDetailInfoFocusGroupActiveClient(false, true);
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
           if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) {
             if (typeof closeSearchGenreDropdownOverlay === "function") closeSearchGenreDropdownOverlay();
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
+          if (isSearchInpFocused) {
+            if (typeof clearSearchInput === "function") {
+              clearSearchInput();
+            } else {
+              if (activeEl) activeEl.value = "";
+              if (typeof closeAutocomplete === "function") closeAutocomplete();
+            }
+            if (typeof collapseMobileSearchBarClient === "function") {
+              collapseMobileSearchBarClient(true);
+            }
+            if (activeEl && typeof activeEl.blur === "function") activeEl.blur();
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -4621,12 +4725,23 @@
           return;
         }
 
+        // ?-Steuerungs- & Navigations-Übersicht (NUR außerhalb der Suche und außerhalb von Textfeldern!)
+        if (!isTypingInInput && !isSearchInpFocused && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === "?") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) {
+            toggleKeyboardNavigationHelpOverlayClient();
+          }
+          return;
+        }
+
         // Type-to-Search: Sobald auf der Tastatur ein Buchstabe/Zahl getippt wird, startet automatisch die Suche!
         if (!isTypingInInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1 && /[a-zA-Z0-9äöüÄÖÜß]/.test(ev.key)) {
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
           const dialogOpen = Boolean(document.getElementById("customDialogRoot")?.firstElementChild);
+          const subModalOpen = Boolean(document.getElementById("subModalOverlayRoot")?.firstElementChild);
           const rmOpen = Boolean(document.getElementById("tvQuickJumpElevator")?.classList.contains("has-subpanel"));
-          if (!modalOpen && !dialogOpen && !rmOpen) {
+          if (!modalOpen && !dialogOpen && !subModalOpen && !rmOpen) {
             const sInp = document.getElementById("searchInput");
             if (sInp) {
               setSpatialFocus(sInp, false);
@@ -4636,6 +4751,64 @@
           }
         }
       });
+
+      function toggleKeyboardNavigationHelpOverlayClient() {
+        const existingHelp = document.getElementById("tpKeyboardHelpModal");
+        if (existingHelp) {
+          if (typeof closeSubModalOverlayClient === "function") {
+            closeSubModalOverlayClient();
+          } else {
+            const subRoot = document.getElementById("subModalOverlayRoot");
+            if (subRoot) subRoot.innerHTML = "";
+          }
+          return;
+        }
+        const root = typeof getOrCreateSubModalRoot === "function"
+          ? getOrCreateSubModalRoot()
+          : document.getElementById("subModalOverlayRoot");
+        if (!root) return;
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+        root.innerHTML =
+          '<div id="tpKeyboardHelpModal" class="tp-kb-help-backdrop" onclick="if(event.target===this){closeSubModalOverlayClient();}">' +
+            '<div class="tp-kb-help-card" role="dialog" aria-modal="true" aria-labelledby="tpKbHelpTitle">' +
+              '<div class="tp-kb-help-header">' +
+                '<div class="tp-kb-help-title-wrap">' +
+                  '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6"/></svg>' +
+                  '<h3 id="tpKbHelpTitle" class="tp-kb-help-title">Steuerung & Navigation</h3>' +
+                '</div>' +
+                '<button type="button" id="tpKeyboardHelpCloseBtn" class="btn tp-kb-help-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc / ?)">✕</button>' +
+              '</div>' +
+              '<div class="tp-kb-help-grid">' +
+                '<div class="tp-kb-help-section">' +
+                  '<div class="tp-kb-help-sec-title">Tastatur & Schnellsuche</div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>A–Z</kbd> <kbd>0–9</kbd></span><span class="tp-kb-desc">Einfach losschreiben → direkt in die Suche & Vorschläge öffnen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Esc</kbd></span><span class="tp-kb-desc">In der Suche: Suchfeld sofort leeren & schließen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>2× ↑</kbd></span><span class="tp-kb-desc">Im Suchfeld: Gefilterten Zufalls-Titel im oberen Geheimfach ziehen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>↑↓←→</kbd> <kbd>Enter</kbd></span><span class="tp-kb-desc">Frei durch Katalog, Filter, Slider & Episoden navigieren</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Leertaste</kbd></span><span class="tp-kb-desc">Auf Cover: Direkt Trailer starten</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Enter halten</kbd></span><span class="tp-kb-desc">Auf Cover: Zur Merkliste hinzufügen / entfernen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>+</kbd> / <kbd>-</kbd></span><span class="tp-kb-desc">Katalog- & Cover-Größe stufenlos anpassen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>?</kbd></span><span class="tp-kb-desc">Außerhalb der Suche: Diese Übersicht öffnen / schließen</span></div>' +
+                '</div>' +
+                '<div class="tp-kb-help-section">' +
+                  '<div class="tp-kb-help-sec-title">Smart-TV Remote & Gamepad</div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Steuerkreuz</kbd></span><span class="tp-kb-desc">Am linken/rechten Rand: Filter-Sidebar & Schnellmenü öffnen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>OK</kbd> / <kbd>A</kbd> / <kbd>✕</kbd></span><span class="tp-kb-desc">Titel öffnen · Gedrückt halten auf Cover: Merkliste</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>⏯</kbd> / <kbd>X</kbd> / <kbd>□</kbd></span><span class="tp-kb-desc">Direkt Trailer abspielen bzw. Merkliste umschalten</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Zurück</kbd> / <kbd>B</kbd> / <kbd>○</kbd></span><span class="tp-kb-desc">Schritt zurück / Detailansicht oder Player schließen</span></div>' +
+                  '<div class="tp-kb-help-sec-title" style="margin-top:8px">Touch & Smartphone</div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Nach unten ziehen</kbd></span><span class="tp-kb-desc">Am oberen Seitenrand: Geheimfach für Zufalls-Titel öffnen</span></div>' +
+                  '<div class="tp-kb-help-row"><span class="tp-kb-keys"><kbd>Schütteln</kbd></span><span class="tp-kb-desc">Gefilterten Zufalls-Titel ziehen (im Menü schaltbar)</span></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        const closeBtn = document.getElementById("tpKeyboardHelpCloseBtn");
+        if (closeBtn && typeof jumpSpatialFocus === "function") {
+          setTimeout(() => jumpSpatialFocus(closeBtn, false), 15);
+        }
+      }
+      window.toggleKeyboardNavigationHelpOverlayClient = toggleKeyboardNavigationHelpOverlayClient;
 
       // Gamepad / Controller Polling (Auto-Erkennung PlayStation DualSense/DualShock vs. Xbox / Android TV Gamepad)
       // Inkl. L2/R2 Seiten-/Block-Sprung (umschaltbar auf Zoom), Turbo-D-Pad, R3 100%-Zoom-Reset, Rechtem Stick 60fps Scrollen, X/□ Speichern, Y/△ Suche!

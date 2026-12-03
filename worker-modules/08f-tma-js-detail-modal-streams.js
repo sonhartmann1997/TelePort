@@ -50,8 +50,11 @@
 
         const hasValidYear = Boolean(d.year && d.year !== "K.A.");
         const fskClean = String(d.fsk || "").trim();
-        const fskFilterTarget = FSK_OPTIONS_CLIENT.find(fo => fskClean.includes(fo)) || "";
-        const hasValidFsk = Boolean(fskFilterTarget && !/keine angabe|unbekannt/i.test(fskClean));
+        const fskFilterTarget = FSK_OPTIONS_CLIENT.find(fo => fskClean.includes(fo)) || "FSK Keine Angabe";
+        const fskDisplayLabel = typeof formatFskDisplayLabelClient === "function"
+          ? formatFskDisplayLabelClient(fskFilterTarget)
+          : (fskFilterTarget === "FSK Keine Angabe" ? "FSK ?" : fskFilterTarget);
+        const hasValidFsk = Boolean(fskFilterTarget);
         const prevAdj = getAdjacentDetailItem(-1);
         const nextAdj = getAdjacentDetailItem(1);
         const backBtnLabel = getDetailBackButtonLabelClient(type);
@@ -114,7 +117,7 @@
           hasValidYear ? ('<span class="hero-meta-year" tabindex="0" onclick="searchByYearFromModal(\\'' + escJs(d.year) + '\\')" title="Alle Titel aus dem Jahr ' + esc(d.year) + '">' + esc(d.year) + '</span>') : "",
           (d.runtime && d.runtime !== "Keine Angabe") ? ('<span>' + esc(d.runtime) + '</span>') : "",
           (type === "s" && d.numberOfSeasons) ? ('<span>' + Number(d.numberOfSeasons) + (Number(d.numberOfSeasons) === 1 ? " Staffel" : " Staffeln") + '</span>') : "",
-          hasValidFsk ? ('<span class="detail-meta-link" tabindex="0" onclick="filterByCategoryFromModal(\\'fsk\\',\\'' + escJs(fskFilterTarget) + '\\')" title="Nach ' + esc(fskFilterTarget) + ' filtern">' + esc(fskFilterTarget) + '</span>') : "",
+          hasValidFsk ? ('<span class="detail-meta-link" tabindex="0" onclick="filterByCategoryFromModal(\\'fsk\\',\\'' + escJs(fskFilterTarget) + '\\')" title="Nach ' + esc(fskDisplayLabel) + ' filtern">' + esc(fskDisplayLabel) + '</span>') : "",
           '<span class="hero-meta-hd" title="Im Katalog in HD verfügbar">HD</span>'
         ].filter(Boolean).join('<span class="hero-meta-sep">·</span>') + heroStyleGenresHtml;
 
@@ -138,41 +141,29 @@
         ].filter(Boolean);
 
         const providerLaunchPillsArr = (d.providerButtons && d.providerButtons.length > 0)
-          ? d.providerButtons.map(pb =>
-              '<a class="detail-credit-pill detail-provider-launch-btn" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="border-color:' + esc(pb.border || "#0284c7") + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg>' + esc(pb.buttonText) + '</a>'
-            )
+          ? d.providerButtons.map(pb => {
+              const cleanProviderName = String(pb.shortLabel || pb.label || pb.buttonText || "")
+                .replace(/^[^A-Za-z0-9ÄÖÜäöüß]*In\\s+/i, "")
+                .replace(/\\s+öffnen$/i, "")
+                .trim() || "Anbieter";
+              return '<a class="detail-credit-pill detail-provider-launch-btn" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="border-color:' + esc(pb.border || "#0284c7") + '" title="In ' + esc(cleanProviderName) + ' öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg>' + esc(cleanProviderName) + '</a>';
+            })
           : [];
 
-        const creditsSummaryParts = [
-          directorsArr[0] ? directorsArr[0].name : "",
-          studiosArr[0] ? studiosArr[0].name : "",
-          ...dedupedProvidersList.slice(0, 2)
-        ].filter(Boolean);
-        const creditsSummaryText = creditsSummaryParts.length > 0 ? creditsSummaryParts.join(" · ") : "";
         const creditsBoxTitle = providerLaunchPillsArr.length > 0
           ? (creditsInfoPillsArr.length > 0 ? "Infos, Studio & Anbieter" : "Streaming-Anbieter öffnen")
           : "Infos, Regie & Studio";
 
         const creditsGlassStripHtml = (creditsInfoPillsArr.length > 0 || providerLaunchPillsArr.length > 0)
           ? (
-            '<div id="detailCreditsDrawerEl" class="detail-credits-drawer">' +
-              '<button type="button" id="detailCreditsDrawerToggleBtn" class="detail-credits-drawer-toggle" aria-expanded="false" aria-controls="detailCreditsDrawerPanelEl" onclick="toggleDetailCreditsDrawerClient(event)" title="Regie, Studio, Land und Streaming-Anbieter ein- oder ausblenden">' +
-                '<span class="detail-credits-drawer-toggle-main">' +
-                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>' +
-                  '<span class="detail-credits-drawer-title">' + esc(creditsBoxTitle) + '</span>' +
-                  (creditsSummaryText ? ('<span class="detail-credits-drawer-summary">' + esc(creditsSummaryText) + '</span>') : '') +
-                '</span>' +
-                '<span class="detail-credits-drawer-right">' +
-                  '<span id="detailCreditsDrawerStateLabel">Öffnen</span>' +
-                  '<svg class="detail-credits-drawer-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>' +
-                '</span>' +
-              '</button>' +
-              '<div id="detailCreditsDrawerPanelEl" class="detail-credits-drawer-panel" hidden>' +
+            '<div id="detailCreditsDrawerEl" class="detail-credits-drawer is-open is-always-open detail-info-focus-box" tabindex="0" role="group" aria-label="' + esc(creditsBoxTitle) + '" onclick="onDetailInfoFocusBoxClickClient(event)">' +
+              '<span id="detailCreditsFocusHintEl" class="detail-focus-box-hint">OK · Auswählen</span>' +
+              '<div id="detailCreditsDrawerPanelEl" class="detail-credits-drawer-panel">' +
                 (creditsInfoPillsArr.length > 0
                   ? ('<div class="detail-credits-row detail-credits-info-row">' + creditsInfoPillsArr.join('<span class="detail-credit-sep">·</span>') + '</div>')
                   : '') +
                 (providerLaunchPillsArr.length > 0
-                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Direkt öffnen:</span>' + providerLaunchPillsArr.join("") + '</div>')
+                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Öffnen in:</span>' + providerLaunchPillsArr.join("") + '</div>')
                   : '') +
               '</div>' +
             '</div>'
@@ -629,28 +620,58 @@
         }
       }
 
+      function setDetailInfoFocusGroupActiveClient(active, restoreBoxFocus = false) {
+        const drawerEl = document.getElementById("detailCreditsDrawerEl");
+        const hintEl = document.getElementById("detailCreditsFocusHintEl");
+        if (!drawerEl) return false;
+        const nextActive = Boolean(active);
+        if (nextActive) {
+          drawerEl.setAttribute("data-focus-group-active", "1");
+          drawerEl.classList.add("is-focus-group-active");
+          if (hintEl) hintEl.textContent = "Esc · Zurück";
+        } else {
+          drawerEl.removeAttribute("data-focus-group-active");
+          drawerEl.classList.remove("is-focus-group-active");
+          if (hintEl) hintEl.textContent = "OK · Auswählen";
+        }
+        if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
+        if (nextActive) {
+          const firstNested = drawerEl.querySelector(".detail-credit-pill");
+          if (firstNested && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(firstNested, false, "down");
+            return true;
+          }
+        } else if (restoreBoxFocus && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(drawerEl, false, "up");
+          return true;
+        }
+        return nextActive;
+      }
+      window.setDetailInfoFocusGroupActiveClient = setDetailInfoFocusGroupActiveClient;
+
+      function onDetailInfoFocusBoxClickClient(ev) {
+        if (ev && ev.target && ev.target.closest && ev.target.closest(".detail-credit-pill")) {
+          return;
+        }
+        const drawerEl = document.getElementById("detailCreditsDrawerEl");
+        if (!drawerEl) return;
+        const isActive = drawerEl.getAttribute("data-focus-group-active") === "1";
+        if (!isActive) {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+          setDetailInfoFocusGroupActiveClient(true, false);
+        }
+      }
+      window.onDetailInfoFocusBoxClickClient = onDetailInfoFocusBoxClickClient;
+
       function toggleDetailCreditsDrawerClient(ev, forceOpen) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const drawerEl = document.getElementById("detailCreditsDrawerEl");
-        const panelEl = document.getElementById("detailCreditsDrawerPanelEl");
-        const toggleBtn = document.getElementById("detailCreditsDrawerToggleBtn");
-        const stateLbl = document.getElementById("detailCreditsDrawerStateLabel");
-        if (!drawerEl || !panelEl || !toggleBtn) return;
-        const willOpen = typeof forceOpen === "boolean" ? forceOpen : !drawerEl.classList.contains("is-open");
-        drawerEl.classList.toggle("is-open", willOpen);
-        panelEl.hidden = !willOpen;
-        toggleBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-        if (stateLbl) stateLbl.textContent = willOpen ? "Schließen" : "Öffnen";
+        if (!drawerEl) return;
+        const isActive = drawerEl.getAttribute("data-focus-group-active") === "1";
+        const willActivate = typeof forceOpen === "boolean" ? forceOpen : !isActive;
         if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
-        if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
-        if (willOpen && typeof jumpSpatialFocus === "function" && (document.body?.classList.contains("kb-nav-active") || (typeof currentSpatialEl !== "undefined" && currentSpatialEl === toggleBtn))) {
-          const firstNested = panelEl.querySelector(".detail-credit-pill");
-          if (firstNested) {
-            jumpSpatialFocus(firstNested, true, "down");
-          }
-        } else if (!willOpen && typeof jumpSpatialFocus === "function" && typeof currentSpatialEl !== "undefined" && currentSpatialEl && panelEl.contains(currentSpatialEl)) {
-          jumpSpatialFocus(toggleBtn, false, "up");
-        }
+        setDetailInfoFocusGroupActiveClient(willActivate, !willActivate);
       }
 
       let _detailBelowFoldObserver = null;

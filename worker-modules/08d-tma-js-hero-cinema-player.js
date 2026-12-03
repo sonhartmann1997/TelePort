@@ -5182,10 +5182,21 @@
           }
           return;
         }
-        if (event.key === "Escape" && isAcOpen) {
+        if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          closeAutocomplete();
+          if (typeof clearSearchInput === "function") {
+            clearSearchInput();
+          } else {
+            if (inpEl) inpEl.value = "";
+            closeAutocomplete();
+          }
+          if (typeof collapseMobileSearchBarClient === "function") {
+            collapseMobileSearchBarClient(true);
+          }
+          if (inpEl && typeof inpEl.blur === "function") {
+            inpEl.blur();
+          }
           return;
         }
         if (event.key === "Enter") {

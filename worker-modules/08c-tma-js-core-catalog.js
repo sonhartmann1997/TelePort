@@ -549,6 +549,15 @@
         return wrapUiSvgClient(inner, extraCls);
       }
 
+      function formatFskDisplayLabelClient(fskLabel) {
+        const raw = String(fskLabel || "").trim();
+        if (!raw || /keine angabe|unbekannt|ungeprüft|k\\.\\s*a\\.|\\?/i.test(raw)) {
+          return "FSK ?";
+        }
+        return raw;
+      }
+      window.formatFskDisplayLabelClient = formatFskDisplayLabelClient;
+
       function getFskIconSvgClient(fskLabel, extraCls) {
         const raw = String(fskLabel || "").trim();
         if (raw.toLowerCase() === "unreleased") {
@@ -1810,7 +1819,8 @@
                 FSK_OPTIONS_CLIENT.map(f => {
                   const isInc = (s.includedFsk || []).includes(f);
                   const isExc = (s.excludedFsk || []).includes(f);
-                  return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(f) + '</span>', isInc, isExc);
+                  const dispFsk = formatFskDisplayLabelClient(f);
+                  return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span>', isInc, isExc);
                 }).join("") +
                 renderDirectFilterOptionCard("unreleased", "unreleased", getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span>', Boolean(s.showUnreleased), false) +
               '</div>';
@@ -3364,8 +3374,12 @@
         }
 
         if (state.rmFsk && state.rmFsk !== "ALL") {
-          const wantedFsk = String(state.rmFsk).replace(/[^0-9]/g, "");
-          list = list.filter(x => x.fskCode === wantedFsk);
+          if (state.rmFsk === "?") {
+            list = list.filter(x => x.fskCode === null);
+          } else {
+            const wantedFsk = String(state.rmFsk).replace(/[^0-9]/g, "");
+            list = list.filter(x => x.fskCode === wantedFsk);
+          }
         }
 
         const activeLetter = String(state.rmLetter || "ALL").toUpperCase();
@@ -3962,6 +3976,7 @@
                 '<option value="12"' + (state.rmFsk === "12" ? " selected" : "") + '>FSK 12</option>' +
                 '<option value="16"' + (state.rmFsk === "16" ? " selected" : "") + '>FSK 16</option>' +
                 '<option value="18"' + (state.rmFsk === "18" ? " selected" : "") + '>FSK 18</option>' +
+                '<option value="?"' + (state.rmFsk === "?" ? " selected" : "") + '>FSK ?</option>' +
               '</select>' +
             '</div>' +
             '<div class="rm-filter-row">' +

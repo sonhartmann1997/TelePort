@@ -6409,9 +6409,9 @@
   }
 
   function formatFskCompact(fskStr) {
-    if (!fskStr) return "FSK k.A.";
+    if (!fskStr) return "FSK ?";
     const cleaned = String(fskStr).replace(/^FSK\s*/i, "").trim();
-    if (!cleaned || cleaned.toLowerCase() === "keine angabe" || cleaned.toLowerCase() === "k. a.") return "FSK k.A.";
+    if (!cleaned || cleaned === "?" || cleaned.toLowerCase() === "keine angabe" || cleaned.toLowerCase() === "k. a." || cleaned.toLowerCase() === "k.a.") return "FSK ?";
     return `Ab ${cleaned}`;
   }
 

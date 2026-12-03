@@ -2415,10 +2415,12 @@
         });
 
         (s.includedFsk || []).forEach(f => {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getFskIconSvgClient(f) + '<span>' + esc(f) + '</span><span>✕</span></span>');
+          const dispFsk = typeof formatFskDisplayLabelClient === "function" ? formatFskDisplayLabelClient(f) : f;
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
         });
         (s.excludedFsk || []).forEach(f => {
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getFskIconSvgClient(f) + '<span>' + esc(f) + '</span><span>✕</span></span>');
+          const dispFsk = typeof formatFskDisplayLabelClient === "function" ? formatFskDisplayLabelClient(f) : f;
+          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
         });
 
         if (s.showUnreleased) {
@@ -6344,7 +6346,8 @@
           chips.push('<span class="detail-active-filter-chip muted">' + getStudioIconSvgClient(sid, "ui-ico-xs") + esc(st ? st.label : sid) + '</span>');
         });
         (s.includedFsk || []).slice(0, 1).forEach(f => {
-          chips.push('<span class="detail-active-filter-chip muted">' + getFskIconSvgClient(f, "ui-ico-xs") + esc(f) + '</span>');
+          const dispFsk = typeof formatFskDisplayLabelClient === "function" ? formatFskDisplayLabelClient(f) : f;
+          chips.push('<span class="detail-active-filter-chip muted">' + getFskIconSvgClient(f, "ui-ico-xs") + esc(dispFsk) + '</span>');
         });
         if (s.onlyVipStreams && isCurrentUserVip()) {
           chips.push('<span class="detail-active-filter-chip muted">' + uiIcoClient("star", "ui-ico-xs") + 'Nur Streams</span>');
