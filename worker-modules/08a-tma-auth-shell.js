@@ -3355,15 +3355,19 @@
         box-shadow: none !important;
         transform: none !important;
       }
-      #searchInput.spatial-focus {
-        outline: none !important;
-        box-shadow: none !important;
-        background: transparent !important;
+      #searchInput.spatial-focus,
+      .search-input-wrap.has-spatial-input-focus {
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+        box-shadow: inset 0 0 0 2px #38bdf8 !important;
+        background: rgba(14, 165, 233, 0.16) !important;
+        border-radius: 7px !important;
         transform: none !important;
       }
+      .search-bar.has-spatial-input-focus,
       .search-bar:has(#searchInput.spatial-focus) {
         border-color: #38bdf8 !important;
-        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.34), 0 4px 16px rgba(0, 0, 0, 0.48) !important;
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 4px 16px rgba(0, 0, 0, 0.48) !important;
       }
       .search-scope-select.spatial-focus,
       .search-genre-trigger-btn.spatial-focus,

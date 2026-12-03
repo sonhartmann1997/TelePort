@@ -1267,20 +1267,24 @@
         color: var(--text-muted, #9ca3af);
         text-align: right;
       }
-      html[data-theme="light"] .tp-kb-help-backdrop {
+      .tp-kb-help-close-btn.spatial-focus {
+        outline: 2px solid #38bdf8;
+        outline-offset: 2px;
+      }
+      body[data-theme="light"] .tp-kb-help-backdrop {
         background: rgba(15, 23, 42, 0.45);
       }
-      html[data-theme="light"] .tp-kb-help-card {
+      body[data-theme="light"] .tp-kb-help-card {
         background: #ffffff;
         border-color: rgba(15, 23, 42, 0.12);
         color: #0f172a;
         box-shadow: 0 20px 48px rgba(15, 23, 42, 0.22);
       }
-      html[data-theme="light"] .tp-kb-help-section {
+      body[data-theme="light"] .tp-kb-help-section {
         background: #f8fafc;
         border-color: rgba(15, 23, 42, 0.08);
       }
-      html[data-theme="light"] .tp-kb-keys {
+      body[data-theme="light"] .tp-kb-keys {
         background: #e2e8f0;
         border-color: rgba(15, 23, 42, 0.14);
         color: #0f172a;
@@ -3065,11 +3069,19 @@
       body.modal-open-pause-hero .hero-dot.active .hero-thumb-progress-fill {
         animation-play-state: paused !important;
       }
+      /* Verhindert jegliches Durchscheinen der Hauptseiten-Cover beim Scrollen/Vorhang-Wechsel auf der Detailseite & spart massiv GPU/RAM */
+      body.modal-open-pause-hero #appRoot,
+      body.modal-open-pause-hero #smartPageIndicatorBtn,
+      body.modal-open-pause-hero #catalogBackToTopFab {
+        visibility: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
       .modal-backdrop {
         position: fixed;
         inset: 0;
         z-index: 100;
-        background: var(--bg);
+        background: var(--bg, #0b0c0f);
         overflow-y: auto;
         overflow-x: hidden;
         -webkit-overflow-scrolling: touch;
@@ -3085,7 +3097,7 @@
         to { opacity: 1; }
       }
       .modal {
-        background: var(--bg);
+        background: var(--bg, #0b0c0f);
         border-radius: 0;
         max-width: 100%;
         width: 100%;
@@ -4777,12 +4789,13 @@
         width: 100%;
         min-height: 100svh;
         box-sizing: border-box;
+        background: var(--bg, #0b0c0f);
         padding: calc(var(--sticky-header-height, 54px) + 56px) 28px 64px;
         display: flex;
         flex-direction: column;
         gap: calc(24px * var(--scale-all));
         transform: translate3d(0, var(--detail-body-rubber-y, 0px), 0);
-        transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
       }
       .detail-content-body.is-rubber-dragging {
         transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.05s linear;
@@ -6782,11 +6795,13 @@
       body[data-device="tv"]:not([data-theme="light"]) .sidebar-right-subpanel,
       body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar,
       body[data-device="tv"]:not([data-theme="light"]) .catalog-focus-info-bar,
-      body[data-device="tv"]:not([data-theme="light"]) .modal-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .lightbox-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator,
       body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock {
         background-color: rgba(19, 21, 26, 0.97);
+      }
+      body[data-device="tv"] .modal-backdrop {
+        background-color: var(--bg, #0b0c0f) !important;
       }
       body[data-device="tv"][data-theme="light"] header,
       body[data-device="tv"][data-theme="light"] .sidebar-drawer,
@@ -6975,7 +6990,6 @@
         background: rgba(10, 16, 30, 0.97);
       }
       body[data-device="tv"]:not([data-theme="light"]) .sidebar-backdrop,
-      body[data-device="tv"]:not([data-theme="light"]) .modal-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .submodal-backdrop {
         background: rgba(2, 6, 18, 0.84);
       }
@@ -7005,22 +7019,32 @@
       body[data-device="tv"] header .search-bar {
         border-radius: 10px !important;
       }
+      body[data-device="tv"] header .search-bar.has-spatial-input-focus,
       body[data-device="tv"] header .search-bar:has(#searchInput.spatial-focus),
       body[data-device="tv"] header .search-bar:has(#searchInput:focus) {
         border-color: #38bdf8 !important;
-        box-shadow: inset 0 0 0 2px #38bdf8 !important;
-        background: rgba(19, 21, 26, 0.96) !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: 1px !important;
+        background: rgba(19, 21, 26, 0.98) !important;
       }
+      body[data-device="tv"][data-theme="light"] header .search-bar.has-spatial-input-focus,
       body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput.spatial-focus),
       body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput:focus) {
         border-color: #0284c7 !important;
-        box-shadow: inset 0 0 0 2px #0284c7 !important;
+        outline: 2.5px solid #0284c7 !important;
+        outline-offset: 1px !important;
         background: #ffffff !important;
       }
       body[data-device="tv"] header #searchInput.spatial-focus,
+      body[data-device="tv"] header .search-input-wrap.has-spatial-input-focus {
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+        box-shadow: inset 0 0 0 2px #38bdf8 !important;
+        background: rgba(14, 165, 233, 0.22) !important;
+        border-radius: 7px !important;
+      }
       body[data-device="tv"] header #searchInput:focus {
         outline: none !important;
-        box-shadow: none !important;
       }
       body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
       body[data-device="tv"] header .search-submit-btn.spatial-focus {
@@ -7041,6 +7065,7 @@
       body[data-device="tv"] header .media-mode-tab.spatial-focus,
       body[data-device="tv"] header .brand-logo.spatial-focus,
       body[data-device="tv"] header .hero-hide-btn.spatial-focus,
+      body[data-device="tv"] .return-last-detail-chip.spatial-focus,
       body[data-device="tv"] .ff-tab-btn.spatial-focus,
       body[data-device="tv"] .f-pill.spatial-focus,
       body[data-device="tv"] .sort-chip.spatial-focus,
@@ -7056,13 +7081,17 @@
       body[data-device="tv"] .detail-btn-play-white.spatial-focus,
       body[data-device="tv"] .detail-btn-glass.spatial-focus,
       body[data-device="tv"] .detail-version-select.spatial-focus,
+      body[data-device="tv"] .detail-info-focus-box.spatial-focus,
+      body[data-device="tv"] .detail-credits-drawer-toggle.spatial-focus,
       body[data-device="tv"] .detail-credit-pill.spatial-focus,
       body[data-device="tv"] .detail-kicker-link.spatial-focus,
       body[data-device="tv"] .detail-meta-link.spatial-focus,
       body[data-device="tv"] .detail-meta-studio.spatial-focus,
       body[data-device="tv"] .expandable-desc-box.spatial-focus,
       body[data-device="tv"] .season-tab-btn.spatial-focus,
+      body[data-device="tv"] .season-options-toggle-btn.spatial-focus,
       body[data-device="tv"] .btn-stream-clean.spatial-focus,
+      body[data-device="tv"] .stream-more-btn.spatial-focus,
       body[data-device="tv"] .btn-action-glass.spatial-focus,
       body[data-device="tv"] .btn-tool-quiet.spatial-focus,
       body[data-device="tv"] .btn-cd-part.spatial-focus,
@@ -7075,6 +7104,24 @@
       body[data-device="tv"] #seasonEpQuickSearchClearBtn.spatial-focus,
       body[data-device="tv"] .person-spotlight-bio.spatial-focus {
         box-shadow: none !important;
+        outline: 3px solid #38bdf8 !important;
+        outline-offset: 2px !important;
+      }
+      /* Hoher Kontrast für primäre Abspielen-/Senden-Buttons auf TV & Desktop, damit man den Fokus sofort erkennt */
+      .detail-btn-play-white.spatial-focus,
+      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
+      body[data-device="tv"] .hero-btn-play.spatial-focus {
+        background: #38bdf8 !important;
+        color: #090d16 !important;
+        border-color: #ffffff !important;
+        outline: 3px solid #ffffff !important;
+        outline-offset: 2px !important;
+      }
+      .btn-stream-clean.spatial-focus,
+      body[data-device="tv"] .btn-stream-clean.spatial-focus {
+        background: #0ea5e9 !important;
+        color: #ffffff !important;
+        border-color: #ffffff !important;
         outline: 3px solid #38bdf8 !important;
         outline-offset: 2px !important;
       }

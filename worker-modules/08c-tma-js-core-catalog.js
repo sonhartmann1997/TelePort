@@ -2731,11 +2731,11 @@
       // Clientseitiger Instant-Cache (5 Min TTL für Staffeln/Ähnliche, 15 Min + localStorage für die letzten 12 Titel-Details)
       const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
       const CLIENT_DETAILS_TTL_MS = 15 * 60 * 1000;
-      const CLIENT_DETAILS_CACHE_MAX = 60;
-      const CLIENT_SEASON_CACHE_MAX = 40;
+      const CLIENT_DETAILS_CACHE_MAX = 24;
+      const CLIENT_SEASON_CACHE_MAX = 18;
       const PERSISTENT_DETAILS_CACHE_KEY = "tma_details_cache_v1";
-      const PERSISTENT_DETAILS_MAX = 12;
-      const PERSISTENT_DETAILS_MAX_BYTES = 180000;
+      const PERSISTENT_DETAILS_MAX = 10;
+      const PERSISTENT_DETAILS_MAX_BYTES = 140000;
       const clientDetailsCache = new Map();
       const clientSeasonCache = new Map();
       const inFlightDetailsFetchMap = new Map();
@@ -2802,7 +2802,7 @@
         }
       }
 
-      const CLIENT_SIMILAR_CACHE_MAX = 40;
+      const CLIENT_SIMILAR_CACHE_MAX = 18;
       const clientSimilarCache = new Map();
       const inFlightSimilarFetchMap = new Map();
 
@@ -3073,6 +3073,10 @@
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
         if (m) m.innerHTML = "";
+        if (state) state.activeDetails = null;
+        if (typeof activeSeasonCacheEpisodes !== "undefined") activeSeasonCacheEpisodes = [];
+        if (typeof activePersonSpotlightItemsCache !== "undefined") activePersonSpotlightItemsCache = [];
+        window._activeModalArchiveDownloads = [];
         if (typeof window.syncNativeKeepScreenOnClient === "function") {
           window.syncNativeKeepScreenOnClient();
         }
@@ -5062,13 +5066,18 @@
 
       let _tvCoverPruneTimer = null;
       function scheduleTvOffscreenCoverPruneClient(centerPageNum) {
-        if (!(document.body && document.body.getAttribute("data-device") === "tv")) return;
+        const isTvOrLite = Boolean(
+          document.body && (
+            document.body.getAttribute("data-device") === "tv" ||
+            document.body.classList.contains("perf-lite-mode")
+          )
+        );
+        const keepPageRadius = isTvOrLite ? 2 : 3;
         const loadedSpan = (Number(state.page) || 1) - (Number(state.startPage) || 1);
-        if (loadedSpan < 3) return;
+        if (loadedSpan < keepPageRadius + 1) return;
         if (_tvCoverPruneTimer) clearTimeout(_tvCoverPruneTimer);
         _tvCoverPruneTimer = setTimeout(() => {
           _tvCoverPruneTimer = null;
-          if (!(document.body && document.body.getAttribute("data-device") === "tv")) return;
           const grid = document.getElementById("resultsGridContainer");
           if (!grid) return;
           const anchorPage = Math.max(1, Number(centerPageNum || state.visibleCatalogPage || state.page || 1));
@@ -5077,7 +5086,7 @@
           for (let i = 0; i < imgs.length; i++) {
             const img = imgs[i];
             const pNum = Number(img.getAttribute("data-page-num") || 0);
-            if (!pNum || Math.abs(pNum - anchorPage) <= 2) continue;
+            if (!pNum || Math.abs(pNum - anchorPage) <= keepPageRadius) continue;
             const origSrc = img._origLazyCoverSrc;
             if (!origSrc || img.hasAttribute("data-lazy-src")) continue;
             const parentCard = img.closest ? img.closest(".card") : null;
@@ -5095,7 +5104,7 @@
               } catch (_e) {}
             }
           }
-        }, 280);
+        }, 260);
       }
       window.scheduleTvOffscreenCoverPruneClient = scheduleTvOffscreenCoverPruneClient;
 
@@ -5142,7 +5151,7 @@
           },
           {
             root: null,
-            rootMargin: (document.body && document.body.getAttribute("data-device") === "tv") ? "45% 0px 45% 0px" : "120% 0px 120% 0px",
+            rootMargin: (document.body && document.body.getAttribute("data-device") === "tv") ? "40% 0px 40% 0px" : "65% 0px 65% 0px",
             threshold: 0.01
           }
         );
@@ -5201,6 +5210,10 @@
           const finish = () => {
             if (settled) return;
             settled = true;
+            if (preloadedHeroSlideUrlsSet.size >= 24) {
+              const oldestUrl = preloadedHeroSlideUrlsSet.values().next().value;
+              if (oldestUrl !== undefined) preloadedHeroSlideUrlsSet.delete(oldestUrl);
+            }
             preloadedHeroSlideUrlsSet.add(url);
             resolve(true);
           };
