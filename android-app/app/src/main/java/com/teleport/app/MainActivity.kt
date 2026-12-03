@@ -4,24 +4,34 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.text.InputType
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import kotlin.math.sqrt
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
@@ -83,6 +93,139 @@ class MainActivity : Activity() {
     private var lastErrorAllowAutoRetry: Boolean = false
     private var autoRetryRunnable: Runnable? = null
     private val autoRetryDelaysMs = longArrayOf(2500L, 5000L)
+    private var sensorManager: SensorManager? = null
+    private var accelerometerSensor: Sensor? = null
+    private var shakeSensorRegistered: Boolean = false
+    private var lastShakePeakAt: Long = 0L
+    private var shakePeakCount: Int = 0
+    private var lastShakeDispatchedAt: Long = 0L
+
+    private val shakeSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+            if (customVideoView != null || !::webView.isInitialized) return
+            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            val gx = event.values[0] / SensorManager.GRAVITY_EARTH
+            val gy = event.values[1] / SensorManager.GRAVITY_EARTH
+            val gz = event.values[2] / SensorManager.GRAVITY_EARTH
+            val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble())
+            if (gForce < 2.35) return
+            val now = System.currentTimeMillis()
+            if (now - lastShakeDispatchedAt < 2200L) return
+            if (now - lastShakePeakAt > 550L) {
+                shakePeakCount = 0
+            }
+            if (now - lastShakePeakAt < 90L) return
+            lastShakePeakAt = now
+            shakePeakCount++
+            if (shakePeakCount >= 2) {
+                shakePeakCount = 0
+                lastShakeDispatchedAt = now
+                mainHandler.post {
+                    if (isFinishing || isDestroyed || customVideoView != null || !::webView.isInitialized) return@post
+                    try {
+                        webView.evaluateJavascript(
+                            "if(typeof window.__tpOnNativeShake==='function'){window.__tpOnNativeShake();}",
+                            null
+                        )
+                    } catch (_e: Exception) {}
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun isTvPlatform(): Boolean {
+        return platformName.equals("AndroidTV", ignoreCase = true) ||
+            platformName.equals("FireTV", ignoreCase = true)
+    }
+
+    private fun registerShakeDetectorIfMobile() {
+        if (shakeSensorRegistered || isTvPlatform()) return
+        try {
+            val sm = sensorManager ?: (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.also { sensorManager = it }
+            val accel = accelerometerSensor ?: sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.also { accelerometerSensor = it }
+            if (sm != null && accel != null) {
+                sm.registerListener(shakeSensorListener, accel, SensorManager.SENSOR_DELAY_UI)
+                shakeSensorRegistered = true
+            }
+        } catch (_e: Exception) {}
+    }
+
+    private fun unregisterShakeDetector() {
+        if (!shakeSensorRegistered) return
+        try {
+            sensorManager?.unregisterListener(shakeSensorListener)
+        } catch (_e: Exception) {}
+        shakeSensorRegistered = false
+        shakePeakCount = 0
+    }
+
+    @Suppress("DEPRECATION")
+    private fun triggerNativeHaptic(rawStyle: String?) {
+        if (isFinishing || isDestroyed || isTvPlatform()) return
+        val style = (rawStyle ?: "light").trim().lowercase()
+        try {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val effectId = when (style) {
+                        "selection" -> VibrationEffect.EFFECT_TICK
+                        "heavy" -> VibrationEffect.EFFECT_HEAVY_CLICK
+                        "success" -> VibrationEffect.EFFECT_DOUBLE_CLICK
+                        else -> VibrationEffect.EFFECT_CLICK
+                    }
+                    vibrator.vibrate(VibrationEffect.createPredefined(effectId))
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (style == "success") {
+                        vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 14L, 42L, 22L), -1))
+                    } else {
+                        val durMs = when (style) {
+                            "selection" -> 8L
+                            "heavy" -> 26L
+                            "medium" -> 18L
+                            else -> 12L
+                        }
+                        val amp = when (style) {
+                            "selection" -> 70
+                            "heavy" -> 210
+                            "medium" -> 150
+                            else -> 110
+                        }
+                        vibrator.vibrate(VibrationEffect.createOneShot(durMs, amp))
+                    }
+                    return
+                }
+                val durMs = when (style) {
+                    "selection" -> 8L
+                    "heavy" -> 26L
+                    "medium" -> 18L
+                    "success" -> 24L
+                    else -> 12L
+                }
+                vibrator.vibrate(durMs)
+                return
+            }
+        } catch (_e: Exception) {}
+        try {
+            if (::webView.isInitialized) {
+                val fbConst = when (style) {
+                    "selection" -> HapticFeedbackConstants.CLOCK_TICK
+                    "heavy" -> HapticFeedbackConstants.LONG_PRESS
+                    else -> HapticFeedbackConstants.VIRTUAL_KEY
+                }
+                webView.performHapticFeedback(fbConst, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+            }
+        } catch (_e: Exception) {}
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1146,6 +1289,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        unregisterShakeDetector()
         cancelScheduledAutoRetry()
         webView.onPause()
         webView.pauseTimers()
@@ -1153,6 +1297,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        registerShakeDetectorIfMobile()
         webView.resumeTimers()
         webView.onResume()
         if (setupOverlay.visibility == View.VISIBLE && lanQrSetupServer == null) {
@@ -1190,6 +1335,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        unregisterShakeDetector()
         cancelScheduledAutoRetry()
         mainHandler.removeCallbacksAndMessages(null)
         setupQrHostRef = null
@@ -1235,6 +1381,12 @@ class MainActivity : Activity() {
                 jsKeepScreenOnRequested = enabled
                 updateKeepScreenOnFlag()
             }
+        }
+
+        @JavascriptInterface
+        fun triggerHaptic(style: String?) {
+            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            mainHandler.post { triggerNativeHaptic(style) }
         }
 
         @JavascriptInterface

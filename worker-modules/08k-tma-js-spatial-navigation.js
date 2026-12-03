@@ -3545,14 +3545,15 @@
 
         if (targetZone === "top") {
           const isHeroCollapsedOrScrolled = Boolean(
-            (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog) ||
-            (document.body && document.body.classList.contains("hero-scrolled-past")) ||
-            state.heroHidden ||
-            (window.scrollY || window.pageYOffset || 0) > 40
+            !state.heroHidden && (
+              (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog) ||
+              (document.body && document.body.classList.contains("hero-scrolled-past")) ||
+              (window.scrollY || window.pageYOffset || 0) > 40
+            )
           );
           if (!isWrapAround && !isWishlist && isHeroCollapsedOrScrolled && typeof expandHeroSliderAndFocusClient === "function" && expandHeroSliderAndFocusClient("hero")) {
             if (typeof showHudToast === "function") {
-              showHudToast("🎬 Hero-Slider eingeblendet");
+              showHudToast("Hero-Slider eingeblendet");
             }
             return;
           }
@@ -4517,6 +4518,15 @@
           const acOpen = Boolean(document.getElementById("searchAutocompleteBox")?.classList.contains("open"));
           if (isSearchInpFocused && acOpen && typeof onSearchInputKeyDownClient === "function") {
             onSearchInputKeyDownClient(ev, activeEl);
+            return;
+          }
+          const isSpatialOnSearch = Boolean(
+            isSearchInpFocused ||
+            (currentSpatialEl && (currentSpatialEl.id === "searchInput" || (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))))
+          );
+          if (isSpatialOnSearch && !acOpen && !ev.repeat && typeof handleSearchArrowUpRandomClient === "function") {
+            ev.preventDefault();
+            handleSearchArrowUpRandomClient(isSearchInpFocused ? activeEl : document.getElementById("searchInput"));
             return;
           }
           ev.preventDefault();

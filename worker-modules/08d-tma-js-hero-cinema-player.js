@@ -2218,7 +2218,10 @@
         animateHeroCatalogSnapScrollClient(getHeroCatalogSnapScrollYClient(), opts);
       }
 
-      function expandHeroSliderAndFocusClient(focusMode = "hero") {
+      function expandHeroSliderAndFocusClient(focusMode = "hero", allowUnhide = false) {
+        if (state.heroHidden && !allowUnhide) {
+          return false;
+        }
         const hasSearchHero = state.isSearchMode && Array.isArray(state.items) && state.items.length >= 2;
         const hasDiscoverHero = !state.isSearchMode && (!state.currentView || state.currentView === "discover");
         if ((!hasSearchHero && !hasDiscoverHero) || !state.heroSlides || !state.heroSlides.length) {
@@ -2344,15 +2347,12 @@
       }
 
       function toggleHeroSliderHidden(forceHide) {
-        const isScrolledPast = Boolean(heroCurtainScrolledToCatalog || (document.body && document.body.classList.contains("hero-scrolled-past")));
-        if (typeof forceHide !== "boolean" && !state.heroHidden && isScrolledPast) {
-          animateHeroCatalogSnapScrollClient(0);
-          return;
-        }
         state.heroHidden = typeof forceHide === "boolean" ? forceHide : !state.heroHidden;
         state.heroActionsEngaged = false;
         if (state.heroHidden) {
           stopHeroBackgroundVideoTeaserClient();
+          heroCurtainScrolledToCatalog = true;
+          heroCurrentZone = 1;
         }
         if (!state.heroHidden) {
           heroCurtainScrolledToCatalog = false;
@@ -2387,14 +2387,14 @@
           const stHeroBtn = document.getElementById("settingsHeroToggleBtn");
           if (stHeroBtn) {
             stHeroBtn.className = "btn " + (!state.heroHidden ? "blue" : "");
-            stHeroBtn.innerHTML = '<span>🎬 Empfehlungs-Slider auf der Startseite</span><b>' + (state.heroHidden ? 'AUSGEBLENDET' : 'SICHTBAR') + '</b>';
+            stHeroBtn.innerHTML = '<span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Empfehlungs-Slider auf der Startseite</span><b>' + (state.heroHidden ? 'AUSGEBLENDET' : 'SICHTBAR') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
           }
         }
         if (state.heroHidden) {
-          showHudToast("🎬 Spotlight sanft eingeklappt • Highlights rotieren als Vorschlag im Suchfeld");
+          showHudToast("Hero-Slider dauerhaft eingeklappt");
         } else {
-          showHudToast("🎬 Kino-Spotlight ausgeklappt");
+          showHudToast("Hero-Slider dauerhaft ausgeklappt");
         }
         if (!state.sidebarOpen && state.currentView !== "settings") {
           const hideBtn = document.getElementById("heroHideBtn");
@@ -2419,10 +2419,8 @@
         if (direction === "up") {
           triggerHeroSwipeUpCollapseClient(opts);
         } else if (direction === "down") {
-          const canRevealHiddenHero = state.heroHidden && Array.isArray(state.heroSlides) && state.heroSlides.length > 0;
-          if (canRevealHiddenHero) {
-            toggleHeroSliderHidden(false);
-          } else if (heroCurtainScrolledToCatalog || (window.scrollY || window.pageYOffset || 0) > 10) {
+          if (state.heroHidden) return;
+          if (heroCurtainScrolledToCatalog || (window.scrollY || window.pageYOffset || 0) > 10) {
             animateHeroCatalogSnapScrollClient(0, opts);
           }
         } else if (direction === "left") {
@@ -4277,10 +4275,226 @@
         return null;
       }
 
+      let _tpSearchUpArmedAt = 0;
+      let _tpSearchUpResetTimer = null;
+      let _tpSearchPullPillEl = null;
+
+      function ensureSearchRandomPullPillEl() {
+        if (_tpSearchPullPillEl && document.body && document.body.contains(_tpSearchPullPillEl)) {
+          return _tpSearchPullPillEl;
+        }
+        if (typeof document === "undefined" || !document.body) return null;
+        const el = document.createElement("div");
+        el.id = "searchRandomPullPill";
+        el.className = "search-random-pull-pill";
+        el.setAttribute("aria-live", "polite");
+        document.body.appendChild(el);
+        _tpSearchPullPillEl = el;
+        return el;
+      }
+
+      function showSearchRandomPullPillClient(text, armed) {
+        const el = ensureSearchRandomPullPillEl();
+        if (!el) return;
+        const iconHtml = (typeof uiIcoClient === "function") ? uiIcoClient("dice", "ui-ico-xs") : "";
+        el.innerHTML = iconHtml + "<span>" + esc(text || "") + "</span>";
+        el.classList.toggle("is-armed", Boolean(armed));
+        el.classList.add("is-visible");
+      }
+
+      function hideSearchRandomPullPillClient() {
+        if (_tpSearchPullPillEl) {
+          _tpSearchPullPillEl.classList.remove("is-visible", "is-armed");
+        }
+      }
+
+      function resetSearchArrowUpArmClient() {
+        _tpSearchUpArmedAt = 0;
+        if (_tpSearchUpResetTimer) {
+          clearTimeout(_tpSearchUpResetTimer);
+          _tpSearchUpResetTimer = null;
+        }
+        hideSearchRandomPullPillClient();
+      }
+
+      function handleSearchArrowUpRandomClient(inpEl) {
+        const now = Date.now();
+        const searchBar = document.querySelector("#topUnifiedBar .search-bar");
+        if (_tpSearchUpArmedAt && (now - _tpSearchUpArmedAt) <= 1850) {
+          resetSearchArrowUpArmClient();
+          if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("medium");
+          if (inpEl && typeof inpEl.blur === "function") inpEl.blur();
+          if (typeof triggerRandom === "function") triggerRandom();
+          return true;
+        }
+        _tpSearchUpArmedAt = now;
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+        if (searchBar) {
+          searchBar.classList.remove("is-spring-back");
+          searchBar.style.transform = "translate3d(0, -5px, 0)";
+          setTimeout(() => {
+            searchBar.classList.add("is-spring-back");
+            searchBar.style.transform = "";
+            setTimeout(() => searchBar.classList.remove("is-spring-back"), 280);
+          }, 110);
+        }
+        showSearchRandomPullPillClient("Nochmals ↑ drücken für Zufalls-Titel (aktive Filter)", true);
+        if (_tpSearchUpResetTimer) clearTimeout(_tpSearchUpResetTimer);
+        _tpSearchUpResetTimer = setTimeout(() => {
+          resetSearchArrowUpArmClient();
+        }, 1850);
+        return true;
+      }
+
+      function isShakeRandomEnabledClient() {
+        try {
+          return localStorage.getItem("tp_shake_random_enabled") !== "0";
+        } catch (_e) {
+          return true;
+        }
+      }
+
+      function toggleShakeRandomEnabledClient() {
+        const next = !isShakeRandomEnabledClient();
+        try { localStorage.setItem("tp_shake_random_enabled", next ? "1" : "0"); } catch (_e) {}
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("selection");
+        showHudToast(next ? "Schütteln für Zufalls-Titel aktiviert" : "Schütteln für Zufalls-Titel deaktiviert");
+        return next;
+      }
+
+      let _tpLastShakeTriggerAt = 0;
+      function triggerShakeRandomClient() {
+        if (!isShakeRandomEnabledClient()) return;
+        if (typeof isTeleportTvDeviceClient === "function" && isTeleportTvDeviceClient()) return;
+        const now = Date.now();
+        if (now - _tpLastShakeTriggerAt < 2200) return;
+        const ae = document.activeElement;
+        const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || (ae && ae.isContentEditable)) return;
+        if (document.querySelector(".detail-hero-stage.is-trailer-foreground-mode")) return;
+        if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return;
+        _tpLastShakeTriggerAt = now;
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("heavy");
+        if (typeof triggerRandom === "function") triggerRandom();
+      }
+      if (typeof window !== "undefined") {
+        window.__tpOnNativeShake = triggerShakeRandomClient;
+      }
+
+      // Elastischer Flex-Widerstand (Rubber-Band wie beim Hero-Slider) beim Hochziehen von der Suchleiste
+      if (typeof document !== "undefined" && !window.__tpSearchPullRandomBound) {
+        window.__tpSearchPullRandomBound = true;
+        let pullStartX = 0;
+        let pullStartY = 0;
+        let pullActive = false;
+        let pullArmed = false;
+        let pullBarEl = null;
+
+        document.addEventListener("touchstart", (ev) => {
+          if (!ev.touches || ev.touches.length !== 1) return;
+          const bar = ev.target && ev.target.closest ? ev.target.closest("#topUnifiedBar .search-bar") : null;
+          if (!bar) return;
+          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return;
+          if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return;
+          pullBarEl = bar;
+          pullStartX = ev.touches[0].clientX;
+          pullStartY = ev.touches[0].clientY;
+          pullActive = false;
+          pullArmed = false;
+        }, { passive: true });
+
+        document.addEventListener("touchmove", (ev) => {
+          if (!pullBarEl || !ev.touches || ev.touches.length !== 1) return;
+          const dx = ev.touches[0].clientX - pullStartX;
+          const dy = ev.touches[0].clientY - pullStartY;
+          if (!pullActive) {
+            if (dy < -10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+              pullActive = true;
+              pullBarEl.classList.remove("is-spring-back");
+              pullBarEl.classList.add("is-pulling-random");
+            } else if (Math.abs(dx) > 16 || dy > 14) {
+              pullBarEl = null;
+              return;
+            } else {
+              return;
+            }
+          }
+          const pullPx = Math.max(0, -dy);
+          const elasticY = -Math.round(Math.min(26, Math.pow(pullPx, 0.72) * 1.15));
+          pullBarEl.style.transform = "translate3d(0, " + elasticY + "px, 0)";
+          const nowArmed = pullPx >= 52;
+          if (nowArmed !== pullArmed) {
+            pullArmed = nowArmed;
+            pullBarEl.classList.toggle("is-armed", pullArmed);
+            if (typeof triggerTmaHapticClient === "function") {
+              triggerTmaHapticClient(pullArmed ? "medium" : "selection");
+            }
+          }
+          showSearchRandomPullPillClient(
+            pullArmed ? "Loslassen für Zufalls-Titel (aktive Filter)" : "Weiter nach oben ziehen für Zufalls-Titel",
+            pullArmed
+          );
+          if (ev.cancelable) ev.preventDefault();
+        }, { passive: false });
+
+        const finishSearchPull = () => {
+          if (!pullBarEl) return;
+          const bar = pullBarEl;
+          const shouldTrigger = pullActive && pullArmed;
+          pullBarEl = null;
+          pullActive = false;
+          pullArmed = false;
+          bar.classList.remove("is-pulling-random", "is-armed");
+          bar.classList.add("is-spring-back");
+          bar.style.transform = "";
+          setTimeout(() => bar.classList.remove("is-spring-back"), 280);
+          hideSearchRandomPullPillClient();
+          if (shouldTrigger) {
+            const inp = document.getElementById("searchInput");
+            if (inp && typeof inp.blur === "function") inp.blur();
+            if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("success");
+            if (typeof triggerRandom === "function") triggerRandom();
+          }
+        };
+        document.addEventListener("touchend", finishSearchPull, { passive: true });
+        document.addEventListener("touchcancel", finishSearchPull, { passive: true });
+      }
+
+      // Web-Fallback für Schütteln (nur aktiv, wenn nicht über native Android-Bridge verbunden)
+      if (typeof window !== "undefined" && !window.__tpWebShakeBound && typeof window.DeviceMotionEvent !== "undefined") {
+        window.__tpWebShakeBound = true;
+        let webLastPeakAt = 0;
+        let webPeakCount = 0;
+        window.addEventListener("devicemotion", (ev) => {
+          if (window.TelePortNative && typeof window.TelePortNative.triggerHaptic === "function") return;
+          if (!isShakeRandomEnabledClient()) return;
+          if (typeof isTeleportTvDeviceClient === "function" && isTeleportTvDeviceClient()) return;
+          const acc = ev.accelerationIncludingGravity || ev.acceleration;
+          if (!acc) return;
+          const x = Number(acc.x || 0);
+          const y = Number(acc.y || 0);
+          const z = Number(acc.z || 0);
+          const g = Math.sqrt(x * x + y * y + z * z) / 9.81;
+          if (g < 2.45) return;
+          const now = Date.now();
+          if (now - webLastPeakAt > 550) webPeakCount = 0;
+          if (now - webLastPeakAt < 90) return;
+          webLastPeakAt = now;
+          webPeakCount++;
+          if (webPeakCount >= 2) {
+            webPeakCount = 0;
+            triggerShakeRandomClient();
+          }
+        }, { passive: true });
+      }
+
       function onSearchInputKeyDownClient(event, inpEl) {
         if (!event) return;
         const box = document.getElementById("searchAutocompleteBox");
         const isAcOpen = Boolean(box && box.classList.contains("open"));
+        if (event.key !== "ArrowUp") {
+          resetSearchArrowUpArmClient();
+        }
         if (event.key === "ArrowDown" && isAcOpen) {
           const items = Array.from(box.querySelectorAll(".ac-item"));
           if (items.length > 0) {
@@ -4300,6 +4514,12 @@
             setAutocompleteHighlightIndexClient(prevIdx);
             return;
           }
+        }
+        if (event.key === "ArrowUp" && !isAcOpen && !event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleSearchArrowUpRandomClient(inpEl);
+          return;
         }
         if (event.key === "Escape" && isAcOpen) {
           event.preventDefault();

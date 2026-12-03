@@ -1139,13 +1139,9 @@
         // Sofortiges optimistisches In-Place-Update ohne komplettes Staffel-Neuladen (behält TV-Fokus & Scrollposition!)
         syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, nextSaved);
         showHudToast(nextSaved ? "✓ Folge gemerkt" : "🗑️ Folge aus Merkliste entfernt");
-        try {
-          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === "function") {
-            tg.HapticFeedback.impactOccurred("light");
-          } else if (navigator.vibrate) {
-            navigator.vibrate(20);
-          }
-        } catch (_he) {}
+        if (typeof triggerTmaHapticClient === "function") {
+          triggerTmaHapticClient("light");
+        }
 
         try {
           const payload = { chatId, action: "toggle_episode", seriesId, season: sNum, episode: eNum };
@@ -1207,13 +1203,9 @@
         // Sofortiges optimistisches UI-Update (Detail-Button, Sticky-Button, Cover-Badge & Haptik)
         syncCardWishlistBadgeInDom(normType, id, nextSaved, true);
         showHudToast(nextSaved ? "✓ Gespeichert" : "🗑️ Aus Merkliste entfernt");
-        try {
-          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === "function") {
-            tg.HapticFeedback.impactOccurred("medium");
-          } else if (navigator.vibrate) {
-            navigator.vibrate(25);
-          }
-        } catch (_he) {}
+        if (typeof triggerTmaHapticClient === "function") {
+          triggerTmaHapticClient("medium");
+        }
 
         try {
           const payload = { chatId, action: "toggle_item", type: normType, id };
@@ -2518,6 +2510,17 @@
                 ).join("") +
               '</div>' +
             '</div>' +
+            ((typeof isTeleportTvDeviceClient !== "function" || !isTeleportTvDeviceClient()) ? (
+              '<div class="panel-box">' +
+                '<div class="section-title">' +
+                  '<span class="ui-inline">' + uiIcoClient("dice", "ui-ico-sm") + '<span>Schütteln für Zufalls-Titel (Smartphone)</span></span>' +
+                  '<button type="button" class="btn ' + ((typeof isShakeRandomEnabledClient === "function" && isShakeRandomEnabledClient()) ? 'blue' : '') + '" onclick="toggleShakeRandomEnabledClient();loadSettingsView()">' +
+                    ((typeof isShakeRandomEnabledClient === "function" && isShakeRandomEnabledClient()) ? 'Aktiv' : 'Aus') +
+                  '</button>' +
+                '</div>' +
+                '<p style="font-size:12px;color:var(--muted);margin:0">Wenn aktiv, lädt ein deutliches Schütteln des Smartphones sofort einen zufälligen Film oder eine Serie passend zu deinen aktiven Filtern. Alternativ klappt auch Hochziehen oder 2× Pfeil hoch aus der Suche.</p>' +
+              '</div>'
+            ) : '') +
             '</div>' +
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
             (isAuth ? (

@@ -1854,11 +1854,9 @@
         const prefs = getDeliveryPreferencesClient();
         const afterSendAction = prefs.afterSendAction || "open_minimize";
         const isInsideTg = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
-        try {
-          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.notificationOccurred === "function") {
-            tg.HapticFeedback.notificationOccurred("success");
-          }
-        } catch (_e) {}
+        if (typeof triggerTmaHapticClient === "function") {
+          triggerTmaHapticClient("success");
+        }
 
         const resolvedBotUser = String(streamRes?.botUsername || (prefs.targetMode === "custom_bot" ? prefs.customBotUsername : "") || "").replace(/^@/, "").trim();
         let openUrl = String(streamRes?.openMessageUrl || "").trim();

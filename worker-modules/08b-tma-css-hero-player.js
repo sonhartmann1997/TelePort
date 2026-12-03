@@ -5988,97 +5988,91 @@
       }
       .hud-toast-action-btn:hover { background: #0369a1; }
       @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
-      /* Ruhiger Kino-Neutral Boot-Splashscreen */
+      /* Minimalistischer, textfreier Kino-Portal Boot-Splashscreen in exakten Hauptseiten-Farben */
       #tmaBootSplashscreen {
         position: fixed;
         inset: 0;
         z-index: 9999;
-        background: #0b0c0f;
-        background-color: #0b0c0f;
+        background: var(--bg, #0b0c0f);
         display: flex;
-        flex-direction: column;
         align-items: center;
         justify-content: center;
         padding: 24px;
-        transition: opacity 0.38s cubic-bezier(0.16, 1, 0.3, 1), transform 0.38s cubic-bezier(0.16, 1, 0.3, 1);
+        transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
         user-select: none;
+        overflow: hidden;
       }
       #tmaBootSplashscreen.splash-hidden {
         opacity: 0;
-        transform: scale(1.03);
+        transform: scale(1.035);
         pointer-events: none;
       }
-      .neon-splash-card {
+      .tp-portal-stage {
         position: relative;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        max-width: 360px;
-        width: 100%;
-      }
-      .neon-splash-avatar-wrap {
-        position: relative;
-        width: 116px;
-        height: 116px;
-        border-radius: 50%;
-        padding: 2px;
-        background: #13151a;
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-        margin-bottom: 18px;
+        width: 112px;
+        height: 112px;
         display: flex;
         align-items: center;
         justify-content: center;
       }
-      .neon-splash-avatar-img {
-        width: 100%;
-        height: 100%;
+      .tp-portal-glow {
+        position: absolute;
+        inset: -26px;
         border-radius: 50%;
-        object-fit: cover;
-        background: #0b0c0f;
-        display: block;
+        background: radial-gradient(circle, rgba(14, 165, 233, 0.22) 0%, rgba(56, 189, 248, 0.07) 44%, rgba(11, 12, 15, 0) 72%);
+        animation: tpPortalGlowPulse 1.8s ease-in-out infinite alternate;
+        pointer-events: none;
       }
-      .neon-splash-title {
-        font-size: 24px;
-        font-weight: 900;
-        letter-spacing: -0.02em;
-        color: #f3f4f6;
-        margin-bottom: 4px;
+      body[data-theme="light"] .tp-portal-glow {
+        background: radial-gradient(circle, rgba(2, 132, 199, 0.18) 0%, rgba(14, 165, 233, 0.06) 44%, rgba(246, 247, 249, 0) 72%);
       }
-      .neon-splash-title span {
-        color: #38bdf8;
-      }
-      .neon-splash-sub {
-        font-size: 12.5px;
-        color: #9ca3af;
-        margin-bottom: 18px;
-        letter-spacing: 0.01em;
-      }
-      .neon-splash-bar-track {
-        width: 180px;
-        height: 4px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.10);
-        overflow: hidden;
+      .tp-portal-svg {
         position: relative;
+        width: 84px;
+        height: 84px;
+        display: block;
+        overflow: visible;
       }
-      .neon-splash-bar-fill {
-        height: 100%;
-        width: 60%;
-        border-radius: 999px;
-        background: #f3f4f6;
-        transform-origin: left center;
-        will-change: transform;
-        animation: neonSplashPulse 1.1s ease-in-out infinite alternate;
+      .tp-portal-ring-outer {
+        transform-origin: 42px 42px;
+        animation: tpPortalOrbit 2.4s linear infinite;
       }
-      @keyframes neonSplashPulse {
-        0% { transform: translateX(-35%) scaleX(0.75); }
-        100% { transform: translateX(85%) scaleX(1.08); }
+      .tp-portal-ring-inner {
+        transform-origin: 42px 42px;
+        animation: tpPortalCounterOrbit 3.6s ease-in-out infinite alternate;
+      }
+      .tp-portal-core {
+        transform-origin: 42px 42px;
+        animation: tpPortalCoreBreathe 1.6s ease-in-out infinite alternate;
+      }
+      @keyframes tpPortalOrbit {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      @keyframes tpPortalCounterOrbit {
+        from { transform: rotate(0deg) scale(0.95); opacity: 0.55; }
+        to { transform: rotate(-75deg) scale(1.03); opacity: 0.95; }
+      }
+      @keyframes tpPortalCoreBreathe {
+        from { transform: scale(0.96); opacity: 0.88; }
+        to { transform: scale(1.05); opacity: 1; }
+      }
+      @keyframes tpPortalGlowPulse {
+        from { transform: scale(0.92); opacity: 0.65; }
+        to { transform: scale(1.08); opacity: 1; }
+      }
+      body[data-perf="lite"] .tp-portal-ring-outer,
+      body[data-perf="lite"] .tp-portal-ring-inner,
+      body[data-perf="lite"] .tp-portal-core,
+      body[data-perf="lite"] .tp-portal-glow {
+        animation: none !important;
       }
       @media (prefers-reduced-motion: reduce) {
-        #tmaBootSplashscreen { transition: opacity 0.15s linear; transform: none !important; }
-        .neon-splash-bar-fill,
+        #tmaBootSplashscreen { transition: opacity 0.16s linear; transform: none !important; }
+        .tp-portal-ring-outer,
+        .tp-portal-ring-inner,
+        .tp-portal-core,
+        .tp-portal-glow,
         .cinema-start-center-shield::after,
         .detail-seek-ripple-badge.is-loading-pulse,
         .card-quick-save.quick-save-pop,
@@ -6087,7 +6081,6 @@
           animation: none !important;
           will-change: auto !important;
         }
-        .neon-splash-bar-fill { width: 100%; }
       }
       /* Tastatur-/Controller-Modus aktiv: Am Ende des Stylesheets alle Kind-Elemente (inkl. pointer-events: auto !important) zuverlässig vom Maus-Hover entkoppeln */
       body.kb-nav-active #appRoot,
@@ -6409,7 +6402,7 @@
       body[data-device="tv"]:not([data-theme="light"]) .lightbox-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator,
       body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock {
-        background-color: rgba(8, 13, 26, 0.96);
+        background-color: rgba(19, 21, 26, 0.97);
       }
       body[data-device="tv"][data-theme="light"] header,
       body[data-device="tv"][data-theme="light"] .sidebar-drawer,
@@ -6418,7 +6411,7 @@
       body[data-device="tv"][data-theme="light"] .catalog-focus-info-bar,
       body[data-device="tv"][data-theme="light"] .tv-quick-jump-elevator,
       body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock {
-        background-color: rgba(248, 250, 252, 0.97);
+        background-color: rgba(255, 255, 255, 0.97);
       }
       body[data-device="tv"] .tv-quick-jump-elevator,
       body[data-device="tv"] .elevator-backdrop {
@@ -6452,7 +6445,7 @@
         z-index: auto !important;
       }
       body[data-device="tv"] .card-poster-wrap {
-        background: #0f172a !important;
+        background: var(--card, #1a1d24) !important;
         box-shadow: none !important;
         transition: none !important;
         transform: none !important;
@@ -6604,7 +6597,7 @@
       }
       body[data-device="tv"] .hero-btn-info,
       body[data-device="tv"] .hero-btn-wishlist {
-        background: rgba(15, 23, 42, 0.88) !important;
+        background: rgba(19, 21, 26, 0.90) !important;
       }
       body[data-device="tv"] .hero-dot.active .hero-thumb-progress-fill {
         animation-duration: 15s;
@@ -6624,14 +6617,45 @@
         outline: 2.5px solid #38bdf8 !important;
         outline-offset: 2px !important;
       }
+      /* Sauber abgerundeter TV-Fokusrahmen für Suchleiste, Genre-Trigger & Suchen-Button (keine eckigen Boxen!) */
+      body[data-device="tv"] header .search-bar {
+        border-radius: 10px !important;
+      }
+      body[data-device="tv"] header .search-bar:has(#searchInput.spatial-focus),
+      body[data-device="tv"] header .search-bar:has(#searchInput:focus) {
+        border-color: #38bdf8 !important;
+        box-shadow: inset 0 0 0 2px #38bdf8 !important;
+        background: rgba(19, 21, 26, 0.96) !important;
+      }
+      body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput.spatial-focus),
+      body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput:focus) {
+        border-color: #0284c7 !important;
+        box-shadow: inset 0 0 0 2px #0284c7 !important;
+        background: #ffffff !important;
+      }
+      body[data-device="tv"] header #searchInput.spatial-focus,
+      body[data-device="tv"] header #searchInput:focus {
+        outline: none !important;
+        box-shadow: none !important;
+      }
+      body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
+      body[data-device="tv"] header .search-submit-btn.spatial-focus {
+        outline: none !important;
+        border-radius: 7px !important;
+        box-shadow: inset 0 0 0 2px #38bdf8 !important;
+        background: rgba(14, 165, 233, 0.24) !important;
+        color: #ffffff !important;
+      }
+      body[data-device="tv"][data-theme="light"] header .search-genre-trigger-btn.spatial-focus,
+      body[data-device="tv"][data-theme="light"] header .search-submit-btn.spatial-focus {
+        box-shadow: inset 0 0 0 2px #0284c7 !important;
+        background: #e0f2fe !important;
+        color: #075985 !important;
+      }
       /* Klarer 10-Foot-Fokusrahmen auf dem TV (aus 3–4 m Entfernung sofort erkennbar, 0ms GPU-Kosten ohne Blur-Shadow) */
       body[data-device="tv"] header .btn.spatial-focus,
       body[data-device="tv"] header .media-mode-tab.spatial-focus,
       body[data-device="tv"] header .brand-logo.spatial-focus,
-      body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
-      body[data-device="tv"] header #searchInput.spatial-focus,
-      body[data-device="tv"] header #searchInput:focus,
-      body[data-device="tv"] header .search-submit-btn.spatial-focus,
       body[data-device="tv"] header .hero-hide-btn.spatial-focus,
       body[data-device="tv"] .ff-tab-btn.spatial-focus,
       body[data-device="tv"] .f-pill.spatial-focus,
@@ -7144,20 +7168,15 @@
     <!-- @TMA_STATIC_CSS_END -->
   </head>
   <body>
-    <div id="tmaBootSplashscreen" onclick="dismissBootSplashscreen()" title="Antippen zum Überspringen">
-      <div class="neon-splash-card">
-        <div class="neon-splash-avatar-wrap">
-          <div style="display:flex;width:100%;height:100%;border-radius:50%;background:#13151a;align-items:center;justify-content:center">
-            <svg width="68" height="68" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="TelePort Cinema Logo">
-              <circle cx="14" cy="14" r="11.5" stroke="#0ea5e9" stroke-width="2.2" stroke-dasharray="18 5"/>
-              <circle cx="14" cy="14" r="7.5" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.7"/>
-              <path d="M11.8 9.8L18.5 14L11.8 18.2V9.8Z" fill="#0ea5e9"/>
-            </svg>
-          </div>
-        </div>
-        <div class="neon-splash-title">Tele<span>Port</span> Cinema</div>
-        <div class="neon-splash-sub">Synchronisiere Mediathek & Streams…</div>
-        <div class="neon-splash-bar-track"><div class="neon-splash-bar-fill"></div></div>
+    <div id="tmaBootSplashscreen" onclick="dismissBootSplashscreen()" aria-label="TelePort startet">
+      <div class="tp-portal-stage">
+        <div class="tp-portal-glow" aria-hidden="true"></div>
+        <svg class="tp-portal-svg" viewBox="0 0 84 84" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <circle cx="42" cy="42" r="35" stroke="rgba(255,255,255,0.08)" stroke-width="2.2"/>
+          <circle class="tp-portal-ring-outer" cx="42" cy="42" r="35" stroke="#0ea5e9" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="62 28 18 24"/>
+          <circle class="tp-portal-ring-inner" cx="42" cy="42" r="23" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-dasharray="36 20" stroke-opacity="0.78"/>
+          <path class="tp-portal-core" d="M35.5 29.8L54.8 42L35.5 54.2V29.8Z" fill="#38bdf8"/>
+        </svg>
       </div>
     </div>
     <header id="topUnifiedBar" class="search-bar-outer">
@@ -7256,21 +7275,21 @@
 
     <div id="busyOverlayBar">
       <div class="spinner"></div>
-      <span id="busyOverlayText">⏳ Filter wird angewendet – lade passende Ergebnisse nach...</span>
+      <span id="busyOverlayText">Lade passende Titel…</span>
     </div>
 
     <div id="hudToast"></div>
-    <div id="liveZoomBadgeEl" aria-live="polite">🔍 Zoom: 100%</div>
+    <div id="liveZoomBadgeEl" aria-live="polite">Zoom: 100%</div>
     <div id="controllerHudBar" aria-hidden="true"></div>
     <div id="catalogFocusInfoBar" class="catalog-focus-info-bar" aria-live="polite"></div>
     <div id="antiSpamHudMount" style="position:fixed;bottom:14px;right:14px;left:14px;max-width:480px;margin-left:auto;z-index:1550;pointer-events:none;display:none"></div>
     <div id="modalHoldNavIndicator" class="modal-hold-nav-indicator">
-      <span id="modalHoldNavText">⏩ Halten zum Weiterblättern...</span>
+      <span id="modalHoldNavText">Halten zum Weiterblättern…</span>
       <div class="modal-hold-nav-track"><div id="modalHoldNavBar" class="modal-hold-nav-bar"></div></div>
     </div>
     <div id="customDialogRoot"></div>
 
-    <div id="appRoot"><div class="section">⏳ Lade synchronisierte Inhalte...</div></div>
+    <div id="appRoot"><div class="section" data-initial-skeleton="1" aria-busy="true"><div class="grid"><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div></div></div></div>
     <div id="modalRoot"></div>
     <div id="lightboxRoot"></div>
 
@@ -7279,17 +7298,17 @@
       window.__renderTeleportDiagError = function(title, detail) {
         var root = document.getElementById("appRoot");
         if (!root) return;
-        if (window.__TELEPORT_BOOTED__ && root.innerHTML.indexOf("⏳ Lade synchronisierte Inhalte...") === -1) return;
+        if (window.__TELEPORT_BOOTED__ && !root.querySelector('[data-initial-skeleton="1"]')) return;
         var safeMsg = String(detail || "Unbekannter Script-/Ladefehler").replace(/[<>&]/g, function(c) {
           return c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&amp;";
         });
         root.innerHTML =
-          '<div class="section" style="max-width:680px;margin:28px auto;background:#16161d;border:1px solid rgba(229,9,20,0.55);border-radius:12px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,0.6)">' +
-            '<div style="display:flex;align-items:center;gap:10px;font-size:16px;font-weight:900;color:#f87171;margin-bottom:8px">⚠️ ' + title + '</div>' +
-            '<div style="font-size:12.5px;color:#cbd5e1;line-height:1.5;margin-bottom:10px">Beim Initialisieren der Mini-App ist ein Fehler aufgetreten:</div>' +
-            '<pre style="background:#0b0b10;border:1px solid rgba(255,255,255,0.12);padding:10px;border-radius:8px;font-size:11.5px;color:#fbbf24;overflow-x:auto;white-space:pre-wrap;margin-bottom:12px">' + safeMsg + '</pre>' +
+          '<div class="section" style="max-width:680px;margin:28px auto;background:var(--surface,#13151a);border:1px solid rgba(225,29,72,0.48);border-radius:12px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,0.55)">' +
+            '<div style="display:flex;align-items:center;gap:10px;font-size:16px;font-weight:800;color:#fda4af;margin-bottom:8px">' + title + '</div>' +
+            '<div style="font-size:12.5px;color:var(--muted,#9ca3af);line-height:1.5;margin-bottom:10px">Beim Initialisieren der Mini-App ist ein Fehler aufgetreten:</div>' +
+            '<pre style="background:var(--bg,#0b0c0f);border:1px solid var(--border-subtle,rgba(255,255,255,0.09));padding:10px;border-radius:8px;font-size:11.5px;color:#fbbf24;overflow-x:auto;white-space:pre-wrap;margin-bottom:12px">' + safeMsg + '</pre>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-              '<button class="btn red" onclick="location.reload()">🔄 Mini-App neu laden</button>' +
+              '<button class="btn blue" onclick="location.reload()">Mini-App neu laden</button>' +
             '</div>' +
           '</div>';
       };

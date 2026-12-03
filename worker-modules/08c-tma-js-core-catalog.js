@@ -955,7 +955,7 @@
         el.classList.add("splash-hidden");
         setTimeout(() => {
           try { if (el && el.classList.contains("splash-hidden")) el.style.display = "none"; } catch (e) {}
-        }, 420);
+        }, 300);
       }
 
       function previewBootSplashscreenClient() {
@@ -967,9 +967,9 @@
         });
         setTimeout(() => {
           dismissBootSplashscreen();
-        }, 1800);
+        }, 1400);
       }
-      setTimeout(dismissBootSplashscreen, 1500);
+      setTimeout(dismissBootSplashscreen, 1100);
 
       function applyTvOverscanToDom() {
         const lvl = (tvOverscanLevel === "2.5" || tvOverscanLevel === "5") ? tvOverscanLevel : "0";
@@ -1909,7 +1909,9 @@
         const bar = document.getElementById("busyOverlayBar");
         const txt = document.getElementById("busyOverlayText");
         const grid = document.getElementById("resultsGridContainer");
-        if (txt && messageText) txt.textContent = messageText;
+        if (txt && messageText) {
+          txt.textContent = String(messageText).replace(/^[⏳🔄🎲📤✨🚀⚡\\s]+/u, "").trim() || "Lade…";
+        }
         if (bar) bar.classList.toggle("visible", Boolean(isBusy));
         if (grid) grid.classList.toggle("results-busy", Boolean(isBusy));
       }
@@ -4227,14 +4229,8 @@
         syncCardWishlistBadgeInDom(typeCode, id, nextSaved, true);
         showHudToast((nextSaved ? "💾 Gespeichert: " : "🗑️ Entfernt: ") + (resolvedTitle || "Titel"));
 
-        // 2. Sofortiges Haptik-Feedback
-        try {
-          if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === "function") {
-            tg.HapticFeedback.impactOccurred("medium");
-          } else if (navigator.vibrate) {
-            navigator.vibrate(30);
-          }
-        } catch (e) {}
+        // 2. Sofortiges Haptik-Feedback (Android-APK, Telegram & Browser vereinheitlicht)
+        triggerTmaHapticClient("medium");
 
         // 3. Im Hintergrund synchronisieren mit automatischem Rollback im Fehlerfall
         try {
@@ -4781,12 +4777,32 @@
         } catch (_e) {}
       }
 
+      let _tpLastHapticAt = 0;
       function triggerTmaHapticClient(style) {
         try {
-          const s = style || "light";
-          if (tg && tg.HapticFeedback) {
+          const s = String(style || "light").toLowerCase();
+          const now = Date.now();
+          if (s === "selection" && (now - _tpLastHapticAt) < 42) return;
+          _tpLastHapticAt = now;
+          if (typeof isTeleportTvDeviceClient === "function" && isTeleportTvDeviceClient()) return;
+
+          // 1. Native TelePort Android APK Bridge (echte System-Vibration via VibrationEffect)
+          if (typeof window !== "undefined" && window.TelePortNative && typeof window.TelePortNative.triggerHaptic === "function") {
+            window.TelePortNative.triggerHaptic(s);
+            return;
+          }
+
+          // 2. Echte Telegram Mini App (nicht das leere Stub-Skript im Browser/APK!)
+          const isRealTg = (typeof isRealTelegramMiniAppClient === "function")
+            ? isRealTelegramMiniAppClient()
+            : Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+          if (isRealTg && tg && tg.HapticFeedback) {
             if (s === "selection" && typeof tg.HapticFeedback.selectionChanged === "function") {
               tg.HapticFeedback.selectionChanged();
+              return;
+            }
+            if ((s === "success" || s === "warning" || s === "error") && typeof tg.HapticFeedback.notificationOccurred === "function") {
+              tg.HapticFeedback.notificationOccurred(s);
               return;
             }
             if (typeof tg.HapticFeedback.impactOccurred === "function") {
@@ -4794,10 +4810,27 @@
               return;
             }
           }
+
+          // 3. Browser / PWA Fallback
           if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-            navigator.vibrate(s === "heavy" ? 20 : s === "medium" ? 14 : 9);
+            if (s === "success") navigator.vibrate([12, 36, 18]);
+            else navigator.vibrate(s === "heavy" ? 24 : s === "medium" ? 16 : s === "selection" ? 7 : 11);
           }
         } catch (_e) {}
+      }
+
+      if (typeof document !== "undefined" && !window.__tpTouchHapticTapBound) {
+        window.__tpTouchHapticTapBound = true;
+        document.addEventListener("pointerdown", (ev) => {
+          if (!ev || ev.pointerType !== "touch") return;
+          if (typeof isTeleportTvDeviceClient === "function" && isTeleportTvDeviceClient()) return;
+          const target = ev.target && ev.target.closest
+            ? ev.target.closest("button, .media-mode-tab, .f-pill, .ff-tab-btn, .sidebar-menu-row, .season-tab-btn, .delivery-pill-btn, .detail-btn-play-white, .hero-btn-play")
+            : null;
+          if (!target || target.disabled) return;
+          const isPrimary = target.classList.contains("hero-btn-play") || target.classList.contains("detail-btn-play-white") || target.classList.contains("btn-stream-clean");
+          triggerTmaHapticClient(isPrimary ? "light" : "selection");
+        }, { passive: true, capture: true });
       }
 
       async function translateOverviewTextClient(ev, itemKey, boxId, textElId, btnId) {
@@ -5690,18 +5723,18 @@
         const isCollapsed = Boolean(state.heroHidden);
         const isScrolledPast = Boolean(document.body && document.body.classList.contains("hero-scrolled-past"));
         const showCompactSpotlightHint = isCollapsed || isScrolledPast;
-        if (hideBtn && hideBtn._lastCollapsed !== showCompactSpotlightHint) {
-          hideBtn._lastCollapsed = showCompactSpotlightHint;
-          hideBtn.classList.toggle("is-collapsed-state", showCompactSpotlightHint);
-          hideBtn.setAttribute("aria-expanded", showCompactSpotlightHint ? "false" : "true");
+        if (hideBtn && hideBtn._lastCollapsed !== isCollapsed) {
+          hideBtn._lastCollapsed = isCollapsed;
+          hideBtn.classList.toggle("is-collapsed-state", isCollapsed);
+          hideBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
           hideBtn.setAttribute(
             "title",
-            showCompactSpotlightHint
-              ? "Kino-Spotlight oben anzeigen"
-              : "Kino-Spotlight sanft nach oben einklappen"
+            isCollapsed
+              ? "Hero-Slider dauerhaft einblenden"
+              : "Hero-Slider dauerhaft ausblenden"
           );
-          hideBtn.innerHTML = showCompactSpotlightHint
-            ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Spotlight</span>'
+          hideBtn.innerHTML = isCollapsed
+            ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Ausklappen</span>'
             : '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></span><span class="top-btn-label">Einklappen</span>';
         }
         const inp = document.getElementById("searchInput");
@@ -6344,17 +6377,17 @@
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         triggerTmaHapticClient("selection");
         if (state.heroHidden) {
-          toggleHeroSliderHidden(false);
-        } else {
-          animateHeroCatalogSnapScrollClient(0);
+          window.scrollTo({ top: 0, behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
+          return;
         }
+        animateHeroCatalogSnapScrollClient(0);
       }
 
       function scrollCatalogBackToTopOrSpotlightClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         triggerTmaHapticClient("light");
         const y = window.scrollY || window.pageYOffset || 0;
-        if (y > 60) {
+        if (y > 60 || state.heroHidden) {
           window.scrollTo({ top: 0, behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
         } else {
           returnToHeroSpotlightFromCatalogClient(ev);

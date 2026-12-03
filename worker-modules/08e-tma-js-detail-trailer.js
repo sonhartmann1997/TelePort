@@ -1730,8 +1730,8 @@
             }
           }
           showBusy = true;
-          setBusyState(true, "🎲 Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit deinen aktiven Filtern...");
-          const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&bypass=1&skipSaved=1&skipSettings=1&skipMeta=1");
+          setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
+          const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
           if (r && r.items && r.items.length > 0) {
             const recentSet = new Set(state.recentRandomKeys);
             const pick = r.items.find(it => it && it.id && !recentSet.has(state.type + "_" + it.id)) || r.items[0];
