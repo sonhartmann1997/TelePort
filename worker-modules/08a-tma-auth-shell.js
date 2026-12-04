@@ -31,7 +31,8 @@
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings",
       "Vary": "Origin",
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "private, no-store"
+      "Cache-Control": "private, no-store",
+      "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
     };
     if (reqOrigin && allowedOrigins.has(reqOrigin)) {
       headers["Access-Control-Allow-Origin"] = reqOrigin;
@@ -792,6 +793,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
+    <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
     <link rel="manifest" href="/manifest.json" />
     <meta name="theme-color" content="#080c14" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -1572,10 +1575,41 @@
         border-color: #0284c7;
         color: #075985;
       }
+      body[data-theme="light"] .tv-elev-arrow {
+        color: #0369a1;
+      }
+      body[data-theme="light"] .tv-elevator-btn.active-tab .tv-elev-arrow {
+        color: #075985;
+      }
       body[data-theme="light"] .tv-elev-count-badge {
         background: #e0f2fe;
         border-color: #7dd3fc;
         color: #0369a1;
+      }
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus {
+        background: #0284c7;
+        border-color: #0369a1;
+        color: #ffffff;
+      }
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-arrow,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-arrow,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-arrow,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-arrow,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
+        color: #ffffff;
+      }
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
+      body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
+        background: rgba(255, 255, 255, 0.22);
+        border-color: rgba(255, 255, 255, 0.42);
       }
       body[data-theme="light"] .elevator-backdrop,
       body[data-theme="light"] .sidebar-backdrop {
@@ -2824,6 +2858,17 @@
         color: #7dd3fc;
         font-weight: 800;
       }
+      .sb-dir-arrow {
+        width: calc(9px * var(--scale-text));
+        height: calc(11px * var(--scale-text));
+        min-width: 9px;
+        min-height: 11px;
+        display: inline-block;
+        vertical-align: middle;
+        flex-shrink: 0;
+        fill: currentColor;
+        stroke: none;
+      }
       .sidebar-subpanel-top {
         display: flex;
         align-items: center;
@@ -3888,9 +3933,20 @@
         font-size: 10px;
         font-weight: 800;
       }
+      .tv-elev-arrow {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: #7dd3fc;
+        flex-shrink: 0;
+        margin-right: -1px;
+      }
       .tv-elevator-btn.active-tab {
         background: #f3f4f6;
         border-color: #f3f4f6;
+        color: #0b0c0f;
+      }
+      .tv-elevator-btn.active-tab .tv-elev-arrow {
         color: #0b0c0f;
       }
       .tv-elevator-btn.active-tab .tv-elev-count-badge {
@@ -3937,10 +3993,10 @@
       body:has(#customDialogRoot .page-jump-modal-backdrop) .elevator-backdrop,
       body:has(#customDialogRoot .page-jump-modal-backdrop) .catalog-edge-trigger-left,
       body:has(#customDialogRoot .page-jump-modal-backdrop) .catalog-edge-trigger-right,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-overlay) .tv-quick-jump-elevator,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-overlay) .elevator-backdrop,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-overlay) .catalog-edge-trigger-left,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-overlay) .catalog-edge-trigger-right {
+      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .tv-quick-jump-elevator,
+      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .elevator-backdrop,
+      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .catalog-edge-trigger-left,
+      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .catalog-edge-trigger-right {
         display: none !important;
         opacity: 0 !important;
         pointer-events: none !important;
@@ -3983,12 +4039,28 @@
         transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
       }
       .tv-quick-jump-elevator .tv-elevator-btn:hover,
-      .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus {
+      .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus {
         background: #0284c7;
         border-color: #38bdf8;
         color: #ffffff;
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
         transform: translate3d(-2px, 0, 0);
+      }
+      .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-arrow,
+      .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-arrow,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-arrow,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-arrow {
+        color: #ffffff;
+      }
+      .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-count-badge,
+      .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
+      .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
+        background: rgba(255, 255, 255, 0.22);
+        border-color: rgba(255, 255, 255, 0.42);
+        color: #ffffff;
       }
       .catalog-back-to-top-fab {
         display: none !important;
@@ -3999,7 +4071,8 @@
         }
       }
       @media (max-width: 720px) {
-        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elev-label {
+        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elev-label,
+        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elev-arrow {
           display: none;
         }
         .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elevator-btn {

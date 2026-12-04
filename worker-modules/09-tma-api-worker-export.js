@@ -40,6 +40,75 @@
   const translateIpRateMap = new Map();
   const episodeStoryIpRateMap = new Map();
   const collectionSearchIpRateMap = new Map();
+  const authInitIpRateMap = new Map();
+  const authWidgetIpRateMap = new Map();
+  const setAccountRateMap = new Map();
+  const shareInBotRateMap = new Map();
+  const prepareShareRateMap = new Map();
+  const mediaReportRateMap = new Map();
+  const mediaReportDedupMap = new Map();
+  const customBotVerifyRateMap = new Map();
+  const tmdbSyncRateMap = new Map();
+  const tmdbSyncNowCooldownMap = new Map();
+  const wishlistWriteRateMap = new Map();
+  const settingsWriteRateMap = new Map();
+  const searchMissIpRateMap = new Map();
+  const logoMissIpRateMap = new Map();
+  const publicCatalogIpRateMap = new Map();
+  const webhookUserFloodMap = new Map();
+  const BLOCKED_CRAWLER_UA_RE = /(?:googlebot|google-extended|adsbot-google|mediapartners-google|bingbot|msnbot|slurp|duckduckbot|baiduspider|yandexbot|yandeximages|sogou|exabot|facebot|facebookexternalhit|meta-externalagent|meta-externalfetcher|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|bytespider|ccbot|cohere-ai|diffbot|omgili|amazonbot|applebot-extended|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|dataforseobot|blexbot|barkrowler|seznambot|rogerbot|screaming\s*frog|scrapy|headlesschrome|puppeteer|playwright|phantomjs|selenium|httrack|webcopier|offline\s*explorer|curl\/|wget\/|python-requests|python-urllib|aiohttp|httpx|go-http-client|libwww-perl|lwp-trivial|java\/|apache-httpclient|node-fetch|undici|axios\/|masscan|zgrab|nikto|sqlmap|wpscan|nmap|censys|shodan|nuclei|dirbuster|gobuster)/i;
+  const SCANNER_PROBE_PATH_RE = /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|wp-login\.php$|wp-admin(?:\/|$)|wp-includes(?:\/|$)|xmlrpc\.php$|phpmyadmin(?:\/|$)|pma(?:\/|$)|admin\.php$|config\.php$|actuator(?:\/|$)|cgi-bin(?:\/|$)|vendor\/phpunit|boaform(?:\/|$))/i;
+
+  function checkEdgeCrawlerAndScannerBlock(request, url) {
+    const pathname = String(url?.pathname || "/");
+    const method = String(request?.method || "GET").toUpperCase();
+    if (pathname === "/robots.txt" || method === "OPTIONS") return null;
+
+    // Scanner-Probes (.env, .git, wp-login.php, xmlrpc.php, phpmyadmin etc.) sofort mit 0 IO abweisen
+    if (SCANNER_PROBE_PATH_RE.test(pathname)) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Robots-Tag": "noindex, nofollow, noarchive"
+        }
+      });
+    }
+
+    // Telegram-Webhooks, Import-API & Webhook-Setup niemals über User-Agent blockieren
+    if (
+      (method === "POST" && (pathname === "/" || pathname === "/webhook" || pathname === "/webhook/" || pathname === "/api/telegram/custom-webhook" || pathname === "/api/import-json")) ||
+      pathname === "/setwebhook"
+    ) {
+      return null;
+    }
+
+    const ua = String(request?.headers?.get("User-Agent") || "").trim();
+    // Native Android APK & Telegram-Clients immer zulassen
+    if (/TelePortAPK\//i.test(ua)) return null;
+
+    // Leerer User-Agent auf API- oder HTML-Routen (typisch für Skript-Scraper)
+    if (!ua && (pathname.startsWith("/api/tma/") || pathname === "/" || pathname === "/app" || pathname === "/miniapp" || pathname.startsWith("/studio"))) {
+      return new Response("Forbidden", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Robots-Tag": "noindex, nofollow, noarchive"
+        }
+      });
+    }
+
+    if (ua && BLOCKED_CRAWLER_UA_RE.test(ua)) {
+      return new Response("Forbidden", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Robots-Tag": "noindex, nofollow, noarchive"
+        }
+      });
+    }
+    return null;
+  }
   const translateMemCache = new Map();
   const MAX_TRANSLATE_MEM_ENTRIES = 200;
   let cachedFeaturedCollectionsJson = null;
@@ -57,9 +126,13 @@
     }
   }
 
-  function checkInMemoryIpRateLimit(rateMap, request, maxCount = 20, windowMs = 60000) {
+  function extractClientIpKey(request) {
+    return String(request?.headers?.get("CF-Connecting-IP") || request?.headers?.get("X-Forwarded-For") || "local").split(",")[0].trim().slice(0, 64) || "local";
+  }
+
+  function checkScopedRateLimit(rateMap, scopeKey, maxCount = 20, windowMs = 60000) {
     const now = Date.now();
-    const clientIp = String(request?.headers?.get("CF-Connecting-IP") || request?.headers?.get("X-Forwarded-For") || "local").split(",")[0].trim().slice(0, 64) || "local";
+    const key = String(scopeKey || "local").slice(0, 96) || "local";
     if (rateMap.size > 128) {
       for (const [k, v] of rateMap.entries()) {
         if (!v || v.resetAt <= now) rateMap.delete(k);
@@ -73,17 +146,34 @@
         }
       }
     }
-    const entry = rateMap.get(clientIp);
+    const entry = rateMap.get(key);
     if (entry && entry.resetAt > now) {
       if (entry.count >= maxCount) {
-        const waitSec = Math.max(5, Math.ceil((entry.resetAt - now) / 1000));
+        const waitSec = Math.max(2, Math.ceil((entry.resetAt - now) / 1000));
         return { blocked: true, waitSec };
       }
       entry.count += 1;
       return { blocked: false, waitSec: 0 };
     }
-    rateMap.set(clientIp, { count: 1, resetAt: now + windowMs });
+    rateMap.set(key, { count: 1, resetAt: now + windowMs });
     return { blocked: false, waitSec: 0 };
+  }
+
+  function checkInMemoryIpRateLimit(rateMap, request, maxCount = 20, windowMs = 60000) {
+    return checkScopedRateLimit(rateMap, `ip:${extractClientIpKey(request)}`, maxCount, windowMs);
+  }
+
+  function buildRateLimit429Response(corsHeaders, waitSec, message = "Zu viele Anfragen. Bitte kurz warten.") {
+    const safeWait = Math.max(2, Math.ceil(Number(waitSec || 5)));
+    return new Response(JSON.stringify({
+      ok: false,
+      code: "RATE_LIMITED",
+      retryAfterSec: safeWait,
+      error: `${message} (${safeWait}s)`
+    }), {
+      status: 429,
+      headers: { ...corsHeaders, "Retry-After": String(safeWait) }
+    });
   }
 
   function isSafeExternalHttpsUrl(rawUrl) {
@@ -661,6 +751,7 @@
                   ...(hitEtag ? { "ETag": hitEtag } : {}),
                   "Vary": "User-Agent",
                   "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+                  "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet",
                   "X-App-Shell-Cache": "EDGE-HIT"
                 }
               });
@@ -688,7 +779,8 @@
             headers: {
               "Content-Type": "text/html; charset=utf-8",
               "ETag": cachedEntry.etag,
-              "Cache-Control": "public, max-age=300"
+              "Cache-Control": "public, max-age=300",
+              "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
             }
           });
           scheduleEdgeCachePut(edgeCacheApp, appEdgeKey, edgeEntry);
@@ -700,7 +792,8 @@
           headers: {
             "ETag": cachedEntry.etag,
             "Vary": "User-Agent",
-            "Cache-Control": "public, max-age=60, stale-while-revalidate=300"
+            "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+            "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
           }
         });
       }
@@ -710,7 +803,8 @@
           "Content-Type": "text/html; charset=utf-8",
           "ETag": cachedEntry.etag,
           "Vary": "User-Agent",
-          "Cache-Control": "public, max-age=60, stale-while-revalidate=300"
+          "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+          "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
         }
       });
     }
@@ -739,6 +833,10 @@
             cancelResponseBody(hit);
           }
         } catch (_e) {}
+      }
+      const logoRate = checkInMemoryIpRateLimit(logoMissIpRateMap, request, 60, 60000);
+      if (logoRate.blocked) {
+        return buildRateLimit429Response(corsHeaders, logoRate.waitSec, "Zu viele Logo-Anfragen. Bitte kurz warten.");
       }
       const logoPath = await resolveMediaClearLogoPath(env, typeCode, id, "");
       const isTransientEmptyLogo = !logoPath && (
@@ -793,6 +891,10 @@
             cancelResponseBody(hit);
           }
         } catch (_e) {}
+      }
+      const logosRate = checkInMemoryIpRateLimit(logoMissIpRateMap, request, 60, 60000);
+      if (logosRate.blocked) {
+        return buildRateLimit429Response(corsHeaders, logosRate.waitSec, "Zu viele Logo-Batch-Anfragen. Bitte kurz warten.");
       }
       const logosOut = {};
       const batchMap = typeof getClearLogosBatchFromD1 === "function"
@@ -1295,6 +1397,10 @@
 
       // 1. Telegram initData & signierter Chat-Button Launch-Token (24h) Erst-Authentifizierung
       if (path === "/api/tma/auth/init" && request.method === "POST") {
+        const initRate = checkInMemoryIpRateLimit(authInitIpRateMap, request, 30, 60000);
+        if (initRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, initRate.waitSec, "Zu viele Anmelde-Anfragen. Bitte kurz warten.");
+        }
         const body = await request.json().catch(() => ({}));
         const rawInit = String(body.initData || request.headers.get("X-Telegram-Init-Data") || "").trim();
         const rawLaunch = String(body.tgLaunch || request.headers.get("X-Telegram-Launch-Token") || url.searchParams.get("tgLaunch") || "").trim();
@@ -1390,6 +1496,10 @@
 
       // 2b. Offizielles Telegram Login Widget (HMAC-SHA256 mit SHA256(BOT_TOKEN))
       if (path === "/api/tma/auth/telegram-widget" && request.method === "POST") {
+        const widgetRate = checkInMemoryIpRateLimit(authWidgetIpRateMap, request, 15, 60000);
+        if (widgetRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, widgetRate.waitSec, "Zu viele Widget-Anmeldungen. Bitte kurz warten.");
+        }
         const body = await request.json().catch(() => ({}));
         const widgetData = (body && typeof body.user === "object" && body.user !== null) ? body.user : body;
         const verified = await verifyTelegramLoginWidgetHmac(widgetData, env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN, env);
@@ -1714,6 +1824,10 @@
             ok: false,
             error: "Erstmaliges Erstellen eines Accounts erfordert eine verifizierte Telegram- oder TV-Anmeldung."
           }), { status: 403, headers: corsHeaders });
+        }
+        const setAccRate = checkScopedRateLimit(setAccountRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 6, 60000);
+        if (setAccRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, setAccRate.waitSec, "Zu viele Konto-Änderungen in kurzer Zeit. Bitte kurz warten.");
         }
         const body = await request.json().catch(() => ({}));
         const customUsername = String(body.customUsername || "").trim();
@@ -5444,6 +5558,25 @@
         }
       }
 
+      // Anti-Scraper Burst-Schutz für anonyme (nicht angemeldete) Katalog- & Detail-Abrufe
+      if (
+        request.method === "GET" &&
+        !auth.isAuthenticated &&
+        (
+          path === "/api/tma/discover" ||
+          path === "/api/tma/details" ||
+          path === "/api/tma/season" ||
+          path === "/api/tma/similar" ||
+          (path === "/api/tma/collections" && url.searchParams.has("id")) ||
+          (path === "/api/tma/universes" && url.searchParams.has("id"))
+        )
+      ) {
+        const anonCatalogRate = checkInMemoryIpRateLimit(publicCatalogIpRateMap, request, 100, 60000);
+        if (anonCatalogRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, anonCatalogRate.waitSec, "Zu viele Katalog-Abrufe in kurzer Zeit. Bitte kurz warten.");
+        }
+      }
+
       if (path === "/api/tma/discover" && request.method === "GET") {
         const typeCode = url.searchParams.get("type") === "s" ? "s" : "m";
         const genreId = url.searchParams.get("genreId") || "all";
@@ -5757,7 +5890,8 @@
 
       if (path === "/api/tma/universes" && request.method === "GET") {
         const uniId = url.searchParams.get("id");
-        const sortBy = url.searchParams.get("sort") || "year_asc";
+        const uniCfg = uniId ? CINEMATIC_UNIVERSES.find(u => u.id === uniId) : null;
+        const sortBy = url.searchParams.get("sort") || (uniCfg && uniCfg.defaultSort) || "year_asc";
         const forceRefresh = url.searchParams.get("refresh") === "1";
         const edgeCacheUni = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
 
@@ -5765,7 +5899,7 @@
           const uniFilterHash = buildCatalogEdgeFilterHash(settings, hasVipStreamAccess);
           const uniCacheKey = edgeCacheUni
             ? new Request(
-                `${url.origin}/__edge_cache/api/tma/universes/id/v1?id=${encodeURIComponent(uniId)}&sort=${encodeURIComponent(sortBy)}&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(uniFilterHash)}`,
+                `${url.origin}/__edge_cache/api/tma/universes/id/v3?id=${encodeURIComponent(uniId)}&sort=${encodeURIComponent(sortBy)}&vip=${hasVipStreamAccess ? 1 : 0}&fh=${encodeURIComponent(uniFilterHash)}`,
                 { method: "GET" }
               )
             : null;
@@ -5797,6 +5931,8 @@
           const uniBodyStr = JSON.stringify({
             ok: true,
             id: uni.id,
+            category: uni.category || (uniCfg && uniCfg.category) || "universe",
+            defaultSort: uni.defaultSort || (uniCfg && uniCfg.defaultSort) || "year_asc",
             name: uni.name,
             icon: uni.icon,
             description: uni.desc,
@@ -5864,6 +6000,10 @@
                 cancelResponseBody(cachedPersonRes);
               }
             } catch (_e) {}
+          }
+          const personSearchRate = checkInMemoryIpRateLimit(searchMissIpRateMap, request, 45, 60000);
+          if (personSearchRate.blocked) {
+            return buildRateLimit429Response(corsHeaders, personSearchRate.waitSec, "Zu viele Suchanfragen. Bitte kurz warten.");
           }
           const pData = await fetchPersonDetails(env, personIdParam);
           const rawCredits = pData?.credits || [];
@@ -5953,15 +6093,20 @@
             }
           } catch (_e) {}
         }
+        const searchMissRate = checkInMemoryIpRateLimit(searchMissIpRateMap, request, 45, 60000);
+        if (searchMissRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, searchMissRate.waitSec, "Zu viele Suchanfragen. Bitte kurz warten.");
+        }
         const strippedQueryForEntities = q.replace(/\(\s*(?:19\d{2}|20[0-3]\d)\s*\)/g, "").trim() || q;
         const qEntityLow = strippedQueryForEntities.toLowerCase();
 
-        // 1. Passende Filmuniversen lokal erkennen
+        // 1. Passende Filmuniversen & Themenwelten (inkl. Weihnachtsfilme & Aliases) lokal erkennen
         const matchedUniverses = CINEMATIC_UNIVERSES.filter(u =>
           u.name.toLowerCase().includes(qEntityLow) ||
           u.id.toLowerCase().includes(qEntityLow) ||
-          (String(u.description || u.desc || "").toLowerCase().includes(qEntityLow))
-        ).slice(0, 5);
+          (String(u.description || u.desc || "").toLowerCase().includes(qEntityLow)) ||
+          (Array.isArray(u.aliases) && u.aliases.some(a => String(a).toLowerCase().includes(qEntityLow) || qEntityLow.includes(String(a).toLowerCase())))
+        ).slice(0, 6);
 
         // 2. Passende Filmreihen, Personen & Filmstudios nur für den angeforderten Scope abrufen (spart bis zu 3 TMDb-Subrequests!)
         const needMainTmdbSearch = scope === "all" || scope === "movie" || scope === "series" || page > 1;
@@ -6699,6 +6844,10 @@
         if (!auth.isAuthenticated) {
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Bitte zuerst über Telegram öffnen oder einloggen, um den Post im Bot-Chat zu erhalten." }), { status: 401, headers: corsHeaders });
         }
+        const shareRate = checkScopedRateLimit(shareInBotRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 10, 60000);
+        if (shareRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, shareRate.waitSec, "Zu viele Teilen-Anfragen in Folge. Bitte kurz warten.");
+        }
         const body = await request.json().catch(() => ({}));
         const typeCode = (body.type || body.typeCode) === "s" ? "s" : "m";
         const id = String(body.id || "").trim();
@@ -6716,6 +6865,10 @@
             code: "AUTH_REQUIRED",
             error: "Bitte zuerst über Telegram öffnen oder einloggen, um Empfehlungen direkt zu teilen."
           }), { status: 401, headers: corsHeaders });
+        }
+        const prepShareRate = checkScopedRateLimit(prepareShareRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 15, 60000);
+        if (prepShareRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, prepShareRate.waitSec, "Zu viele Teilen-Vorbereitungen. Bitte kurz warten.");
         }
         const body = await request.json().catch(() => ({}));
         const typeCode = (body.type || body.typeCode) === "s" ? "s" : "m";
@@ -6818,6 +6971,11 @@
             error: "Nur freigeschaltete VIP-Mitglieder und Administratoren können Fehlermeldungen einreichen."
           }), { status: 403, headers: corsHeaders });
         }
+        const reportScopeKey = `u:${auth.chatId || auth.user?.telegramId || extractClientIpKey(request)}`;
+        const reportRate = checkScopedRateLimit(mediaReportRateMap, reportScopeKey, 5, 600000);
+        if (reportRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, reportRate.waitSec, "Du hast in den letzten Minuten bereits mehrere Fehlermeldungen gesendet. Bitte kurz warten.");
+        }
         const body = await request.json().catch(() => ({}));
         const tmdbId = Number(body.tmdbId || 0);
         if (!tmdbId) {
@@ -6831,6 +6989,12 @@
           other: "💬 Sonstiges"
         };
         const reasonCode = String(body.reasonCode || "other").trim();
+        const dedupTypeCode = body.typeCode === "s" ? "s" : "m";
+        const dedupKey = `${reportScopeKey}:${dedupTypeCode}:${tmdbId}:${reasonCode}`;
+        const dupCheck = checkScopedRateLimit(mediaReportDedupMap, dedupKey, 1, 120000);
+        if (dupCheck.blocked) {
+          return buildRateLimit429Response(corsHeaders, dupCheck.waitSec, "Diese Fehlermeldung wurde gerade erst übermittelt.");
+        }
         const reasonLabel = REASON_MAP[reasonCode] || String(body.reasonLabel || "💬 Sonstiges").trim();
         const savedReport = await createMediaReportInD1(env, {
           reporterTelegramId: auth.chatId || auth.user?.telegramId || "vip_user",
@@ -8008,6 +8172,10 @@
         if (!auth.user?.isAdmin && !hasVipStreamAccess) {
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Zugriff verweigert: Nur für angemeldete VIP-Nutzer oder Administratoren." }), { status: 403, headers: corsHeaders });
         }
+        const customVerifyRate = checkScopedRateLimit(customBotVerifyRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 8, 60000);
+        if (customVerifyRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, customVerifyRate.waitSec, "Zu viele Bot-Prüfungen in kurzer Zeit. Bitte kurz warten.");
+        }
         const reqStartMs = Date.now();
         const body = await request.json().catch(() => ({}));
         const botToken = String(body.botToken || "").trim();
@@ -8318,6 +8486,10 @@
           return new Response(JSON.stringify({ ok: true, items, folders }), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
+          const wlRate = checkScopedRateLimit(wishlistWriteRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 45, 60000);
+          if (wlRate.blocked) {
+            return buildRateLimit429Response(corsHeaders, wlRate.waitSec, "Zu viele Merklisten-Änderungen in kurzer Zeit. Bitte kurz warten.");
+          }
           const body = await request.json().catch(() => ({}));
           const targetChatId = auth.chatId;
           if (body.action === "create_folder") {
@@ -8535,6 +8707,11 @@
           }), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
+          const stScope = auth.isAuthenticated ? `u:${auth.chatId}` : `ip:${extractClientIpKey(request)}`;
+          const stRate = checkScopedRateLimit(settingsWriteRateMap, stScope, 45, 60000);
+          if (stRate.blocked) {
+            return buildRateLimit429Response(corsHeaders, stRate.waitSec, "Zu viele Einstellungs-Änderungen in kurzer Zeit. Bitte kurz warten.");
+          }
           const body = await request.json().catch(() => ({}));
           const targetChatId = auth.isAuthenticated ? auth.chatId : "guest";
           const serverCur = auth.isAuthenticated
@@ -8877,7 +9054,17 @@
         if (!auth.isAuthenticated) {
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Im Gast-Modus nicht verfügbar. Bitte zuerst einloggen oder über Telegram öffnen." }), { status: 401, headers: corsHeaders });
         }
+        const tmdbSyncRate = checkScopedRateLimit(tmdbSyncRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 8, 60000);
+        if (tmdbSyncRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, tmdbSyncRate.waitSec, "Zu viele TMDB-Sync-Anfragen. Bitte kurz warten.");
+        }
         const body = await request.json().catch(() => ({}));
+        if (body.action === "sync_now") {
+          const syncNowCool = checkScopedRateLimit(tmdbSyncNowCooldownMap, `u:${auth.chatId || extractClientIpKey(request)}`, 1, 20000);
+          if (syncNowCool.blocked) {
+            return buildRateLimit429Response(corsHeaders, syncNowCool.waitSec, "Synchronisierung läuft gerade bzw. wurde erst ausgeführt. Bitte kurz warten.");
+          }
+        }
         const targetChatId = auth.chatId;
         const cur = await getUserSettings(env, targetChatId);
         const headers = {
@@ -9038,6 +9225,20 @@
           globalThis._activeWorkerOrigin = url.origin;
         }
 
+        // 0-IO Crawler- & Scanner-Schutz + verbindliche robots.txt (Disallow: /)
+        if (url.pathname === "/robots.txt" && (request.method === "GET" || request.method === "HEAD")) {
+          return new Response("User-agent: *\nDisallow: /\n", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "public, max-age=86400",
+              "X-Robots-Tag": "noindex, nofollow, noarchive"
+            }
+          });
+        }
+        const crawlerBlockRes = checkEdgeCrawlerAndScannerBlock(request, url);
+        if (crawlerBlockRes) return crawlerBlockRes;
+
         // Statische Assets & Worker Studio UI (/studio, /assets/*, /favicon.svg, /worker.js) über Cloudflare Workers Assets Binding
         if (request.method === "GET" && env && env.ASSETS && typeof env.ASSETS.fetch === "function") {
           if (url.pathname.startsWith("/assets/")) {
@@ -9045,6 +9246,7 @@
             if (url.pathname.startsWith("/assets/tma-") && assetRes && assetRes.status === 200) {
               const immutableHeaders = new Headers(assetRes.headers);
               immutableHeaders.set("Cache-Control", "public, max-age=31536000, immutable");
+              immutableHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive");
               return new Response(assetRes.body, {
                 status: assetRes.status,
                 statusText: assetRes.statusText,
@@ -9062,7 +9264,13 @@
             const staticRes = await env.ASSETS.fetch(request);
             const staticCt = String(staticRes?.headers?.get("Content-Type") || "").toLowerCase();
             if (staticRes && staticRes.ok && !staticCt.includes("text/html")) {
-              return staticRes;
+              const staticHeaders = new Headers(staticRes.headers);
+              staticHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+              return new Response(staticRes.body, {
+                status: staticRes.status,
+                statusText: staticRes.statusText,
+                headers: staticHeaders
+              });
             }
             cancelResponseBody(staticRes);
           }
@@ -9071,7 +9279,14 @@
             url.pathname.startsWith("/studio/") ||
             url.searchParams.get("studio") === "1"
           ) {
-            return await env.ASSETS.fetch(new Request(new URL("/index.html", request.url), request));
+            const studioRes = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url), request));
+            const studioHeaders = new Headers(studioRes.headers);
+            studioHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet");
+            return new Response(studioRes.body, {
+              status: studioRes.status,
+              statusText: studioRes.statusText,
+              headers: studioHeaders
+            });
           }
         }
 
@@ -9393,6 +9608,36 @@
               });
             }
             return new Response("OK", { status: 200 });
+          }
+
+          // Anti-Spam Flood-Guard für eingehende Bot-Interaktionen (Nachrichten, Callbacks, Inline-Queries)
+          // Blockiert niemals Kanal-Ingests (channel_post/edited_channel_post) oder Administratoren.
+          const interactiveSenderId = String(
+            update.message?.from?.id ||
+            update.callback_query?.from?.id ||
+            update.inline_query?.from?.id ||
+            ""
+          ).trim();
+          const isInteractiveUserUpdate = Boolean(interactiveSenderId && !update.channel_post && !update.edited_channel_post);
+          if (isInteractiveUserUpdate) {
+            const isAdminSender = typeof isAuthorizedAdminId === "function" && isAuthorizedAdminId(env, interactiveSenderId);
+            if (!isAdminSender) {
+              const whFlood = checkScopedRateLimit(webhookUserFloodMap, `tg:${interactiveSenderId}`, 18, 15000);
+              if (whFlood.blocked) {
+                if (typeof recordWebhookDiagEvent === "function") {
+                  recordWebhookDiagEvent(env, {
+                    status: 200,
+                    fastPath: "anti_spam_drop",
+                    updateId: updSummary.updateId,
+                    updateType: updSummary.updateType,
+                    command: updSummary.command,
+                    configSource: secCheck.configSource || "",
+                    durationMs: Date.now() - webhookStartMs
+                  });
+                }
+                return new Response("OK", { status: 200 });
+              }
+            }
           }
 
           deferKvFlushForThisRequest = true;

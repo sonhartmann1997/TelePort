@@ -157,7 +157,6 @@
         const creditsGlassStripHtml = (creditsInfoPillsArr.length > 0 || providerLaunchPillsArr.length > 0)
           ? (
             '<div id="detailCreditsDrawerEl" class="detail-credits-drawer is-open is-always-open detail-info-focus-box" tabindex="0" role="group" aria-label="' + esc(creditsBoxTitle) + '" onclick="onDetailInfoFocusBoxClickClient(event)">' +
-              '<span id="detailCreditsFocusHintEl" class="detail-focus-box-hint">OK · Auswählen</span>' +
               '<div id="detailCreditsDrawerPanelEl" class="detail-credits-drawer-panel">' +
                 (creditsInfoPillsArr.length > 0
                   ? ('<div class="detail-credits-row detail-credits-info-row">' + creditsInfoPillsArr.join('<span class="detail-credit-sep">·</span>') + '</div>')
@@ -203,7 +202,7 @@
                   ? ("Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
                   : "Abspielen")
               : "Abspielen")
-          : (hasVerifiedDetailTrailer ? "Trailer" : "Trailer auf YouTube");
+          : (hasVerifiedDetailTrailer ? "Trailer" : "Trailer suchen");
         const primaryPlayBtnHtml = (!hasVipStreams && !hasVerifiedDetailTrailer)
           ? ('<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' + esc(primaryPlayBtnLabel))
           : ('<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel));
@@ -423,6 +422,9 @@
           if (stickyPlayBtn) {
             stickyPlayBtn.innerHTML = primaryPlayBtnHtml;
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
+            const stickyTrailerMissing = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
+            stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
+            stickyPlayBtn.setAttribute("title", stickyTrailerMissing ? "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen" : "");
           }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
           if (moreBoxEl) {
@@ -490,10 +492,10 @@
                 ((d.vote && d.vote !== "0.0") ? ('<span class="hero-meta-star" style="font-size:13px">★ ' + esc(d.vote) + '</span>') : '') +
               '</div>' +
               '<div class="detail-sticky-mini-actions">' +
-                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white" style="padding:6px 14px;font-size:12.5px" onclick="' + primaryClickJs + '">' + primaryPlayBtnHtml + '</button>' +
-                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" style="padding:6px 12px;font-size:12px" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
-                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Übersicht</button>' +
-                '<button type="button" class="detail-btn-glass" style="padding:6px 11px;font-size:12px" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' + primaryPlayBtnHtml + '</button>' +
+                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
+                '<button type="button" class="detail-btn-glass" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht" aria-label="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="sticky-btn-label">Übersicht</span></button>' +
+                '<button type="button" class="detail-btn-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
               '</div>' +
             '</div>' +
 
@@ -622,17 +624,14 @@
 
       function setDetailInfoFocusGroupActiveClient(active, restoreBoxFocus = false) {
         const drawerEl = document.getElementById("detailCreditsDrawerEl");
-        const hintEl = document.getElementById("detailCreditsFocusHintEl");
         if (!drawerEl) return false;
         const nextActive = Boolean(active);
         if (nextActive) {
           drawerEl.setAttribute("data-focus-group-active", "1");
           drawerEl.classList.add("is-focus-group-active");
-          if (hintEl) hintEl.textContent = "Esc · Zurück";
         } else {
           drawerEl.removeAttribute("data-focus-group-active");
           drawerEl.classList.remove("is-focus-group-active");
-          if (hintEl) hintEl.textContent = "OK · Auswählen";
         }
         if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
         if (nextActive) {

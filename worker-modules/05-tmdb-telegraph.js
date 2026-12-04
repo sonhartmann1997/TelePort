@@ -3536,7 +3536,7 @@
     const uni = CINEMATIC_UNIVERSES.find(u => u.id === universeId);
     if (!uni) return null;
 
-    const cacheKey = `uni_${universeId}`;
+    const cacheKey = `uni_v3_${universeId}`;
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
@@ -3571,42 +3571,78 @@
         cols.push(...batchRes);
       }
 
-      // 4. Einzelfilme aus dem bereits geladenen D1-Batch auflösen, dann nur fehlende von TMDb nachladen
+      // 4. Optionale TMDb-Discover-Seiten VOR Einzelfilmen laden (spart 50–70% Subrequests, da viele Klassiker schon per Discover geliefert werden!)
+      const discoverItems = [];
+      if (uni.discoverParams && env && env.TMDB_BEARER_TOKEN) {
+        const maxPages = Math.max(1, Math.min(4, Number(uni.discoverPages || 2)));
+        for (let p = 1; p <= maxPages; p++) {
+          if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(34)) break;
+          const dUrl = `https://api.themoviedb.org/3/discover/movie?language=de-DE&include_adult=false&${uni.discoverParams}&page=${p}`;
+          const dData = await cachedExternalFetchJson(
+            dUrl,
+            { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+            3600
+          ).catch(() => null);
+          if (dData && Array.isArray(dData.results)) {
+            discoverItems.push(...dData.results);
+            if (dData.results.length < 20) break;
+          } else {
+            break;
+          }
+        }
+      }
+
+      const alreadyCoveredIds = new Set();
+      for (const col of cols) {
+        if (!col || !Array.isArray(col.parts)) continue;
+        for (const p of col.parts) {
+          if (p && p.id) alreadyCoveredIds.add(Number(p.id));
+        }
+      }
+      for (const d of discoverItems) {
+        if (d && d.id) alreadyCoveredIds.add(Number(d.id));
+      }
+
+      // 5. Einzelfilme aus dem D1-Batch auflösen, dann nur wirklich fehlende & noch nicht abgedeckte von TMDb nachladen
       const d1MovBatch = await d1MovBatchPromise;
       const movs = [];
       const missingMovIds = [];
       for (const mid of movIds) {
-        const cachedMov = d1MovBatch.get(`m_${Number(mid)}`);
+        const numId = Number(mid);
+        if (alreadyCoveredIds.has(numId)) continue;
+        const cachedMov = d1MovBatch.get(`m_${numId}`);
         if (cachedMov && cachedMov.id) {
           movs.push(cachedMov);
         } else {
-          missingMovIds.push(mid);
+          missingMovIds.push(numId);
         }
       }
       for (let i = 0; i < missingMovIds.length; i += 4) {
-        if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(36)) break;
+        if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(38)) break;
         const batch = missingMovIds.slice(i, i + 4);
         const batchRes = await Promise.all(batch.map(mid => fetchMovieDetails(env, mid).catch(() => null)));
         movs.push(...batchRes);
       }
 
-      const seenIds = new Set();
+      const seenIds = new Set(Array.isArray(uni.excludeMovieIds) ? uni.excludeMovieIds.map(Number).filter(Boolean) : []);
       const parts = [];
 
       for (const col of cols) {
         if (!col || !Array.isArray(col.parts)) continue;
         for (const p of col.parts) {
-          if (!p || !p.id || seenIds.has(p.id)) continue;
-          seenIds.add(p.id);
-          parts.push({ ...p, media_type: "movie" });
+          const pid = Number(p && p.id);
+          if (!pid || seenIds.has(pid)) continue;
+          seenIds.add(pid);
+          parts.push({ ...p, id: pid, media_type: "movie" });
         }
       }
 
       for (const m of movs) {
-        if (!m || !m.id || seenIds.has(m.id)) continue;
-        seenIds.add(m.id);
+        const mid = Number(m && m.id);
+        if (!mid || seenIds.has(mid)) continue;
+        seenIds.add(mid);
         parts.push({
-          id: m.id,
+          id: mid,
           title: m.title,
           release_date: m.releaseDate && m.releaseDate !== "Keine Angabe" ? m.releaseDate : "",
           vote_average: m.vote_average || 0,
@@ -3621,15 +3657,42 @@
         });
       }
 
-      parts.sort((a, b) => {
-        const da = a.release_date || "9999-99-99";
-        const db = b.release_date || "9999-99-99";
-        return da.localeCompare(db);
-      });
+      for (const d of discoverItems) {
+        const did = Number(d && d.id);
+        if (!did || seenIds.has(did)) continue;
+        seenIds.add(did);
+        parts.push({
+          id: did,
+          title: d.title || d.original_title || "",
+          release_date: d.release_date || "",
+          vote_average: d.vote_average || 0,
+          vote_count: d.vote_count || 0,
+          popularity: d.popularity || 0,
+          poster_path: d.poster_path || null,
+          backdrop_path: d.backdrop_path || null,
+          overview: String(d.overview || "").trim().slice(0, 280),
+          genre_ids: Array.isArray(d.genre_ids) ? d.genre_ids : [],
+          media_type: "movie"
+        });
+      }
+
+      if (uni.defaultSort === "pop_desc") {
+        parts.sort((a, b) => (Number(b.popularity || 0) - Number(a.popularity || 0)) || (Number(b.vote_average || 0) - Number(a.vote_average || 0)));
+      } else if (uni.defaultSort === "rating_desc") {
+        parts.sort((a, b) => (Number(b.vote_average || 0) - Number(a.vote_average || 0)) || (Number(b.popularity || 0) - Number(a.popularity || 0)));
+      } else {
+        parts.sort((a, b) => {
+          const da = a.release_date || "9999-99-99";
+          const db = b.release_date || "9999-99-99";
+          return da.localeCompare(db);
+        });
+      }
 
       memoryFallback.set(`uni_name_${uni.id}`, uni.name);
       const result = {
         id: uni.id,
+        category: uni.category || "universe",
+        defaultSort: uni.defaultSort || "year_asc",
         name: uni.name,
         icon: uni.icon || "🌌",
         desc: uni.description || uni.desc || "",

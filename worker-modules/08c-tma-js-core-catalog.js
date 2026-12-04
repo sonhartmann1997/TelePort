@@ -213,62 +213,150 @@
         }, { passive: true });
       }
 
+      let _tgBackBtnLastVisible = null;
+      let _tgBackBtnBound = false;
+      let _tpBrowserBackGuardArmed = false;
+
+      function hasAnyTelePortBackTargetClient() {
+        try {
+          const detailStage = document.getElementById("detailHeroStageEl");
+          const heroStage = document.getElementById("heroStageEl");
+          if (
+            (detailStage && detailStage.classList.contains("is-trailer-foreground-mode")) ||
+            (heroStage && heroStage.classList.contains("is-trailer-foreground-mode"))
+          ) return true;
+          const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
+          if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none") return true;
+          const lightboxRoot = document.getElementById("lightboxRoot");
+          if (lightboxRoot && lightboxRoot.firstElementChild) return true;
+          const customDialogRoot = document.getElementById("customDialogRoot");
+          if (customDialogRoot && customDialogRoot.firstElementChild) return true;
+          const spotlightRoot = document.getElementById("personSpotlightOverlayRoot");
+          if (spotlightRoot && spotlightRoot.firstElementChild) return true;
+          const subModalRoot = document.getElementById("subModalOverlayRoot");
+          if (subModalRoot && subModalRoot.firstElementChild) return true;
+          if (document.querySelector(".expandable-desc-box.is-expanded")) return true;
+          const sidebarDrawer = document.getElementById("filterSidebarDrawer");
+          if ((typeof state !== "undefined" && state && state.sidebarOpen) || (sidebarDrawer && sidebarDrawer.classList.contains("open"))) return true;
+          const genreDd = document.getElementById("searchGenreDropdownOverlay");
+          if (genreDd && genreDd.classList.contains("open")) return true;
+          const acBox = document.getElementById("searchAutocompleteBox");
+          if (acBox && acBox.classList.contains("open")) return true;
+          const topBar = document.getElementById("topUnifiedBar");
+          if (topBar && topBar.classList.contains("mobile-search-expanded")) return true;
+          const modalRoot = document.getElementById("modalRoot");
+          if (modalRoot && modalRoot.firstElementChild) return true;
+          const elev = document.getElementById("tvQuickJumpElevator");
+          if (
+            elev &&
+            !elev.classList.contains("is-dismissed") && (
+              elev.classList.contains("has-subpanel") ||
+              elev.classList.contains("is-visible") ||
+              elev.classList.contains("is-hover-expanded")
+            )
+          ) return true;
+          if (
+            typeof state !== "undefined" && state && (
+              (state.currentView && state.currentView !== "discover") ||
+              state.isSearchMode ||
+              (Array.isArray(state.history) && state.history.length > 0) ||
+              (state.genreId && state.genreId !== "all")
+            )
+          ) return true;
+        } catch (_e) {}
+        return false;
+      }
+
+      function syncBrowserBackGuardClient(shouldShowBack) {
+        try {
+          if (typeof window === "undefined" || !window.history || typeof window.history.pushState !== "function") return;
+          if (isRealTelegramMiniAppClient()) return;
+          if (typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient()) return;
+          if (shouldShowBack && !_tpBrowserBackGuardArmed) {
+            if (!(window.history.state && window.history.state.__tpBackGuard)) {
+              window.history.pushState({ __tpBackGuard: true }, "");
+            }
+            _tpBrowserBackGuardArmed = true;
+          } else if (!shouldShowBack) {
+            _tpBrowserBackGuardArmed = false;
+          }
+        } catch (_e) {}
+      }
+
+      if (typeof window !== "undefined" && !window._tpPopstateBackBound) {
+        window._tpPopstateBackBound = true;
+        window.addEventListener("popstate", function() {
+          try {
+            if (isRealTelegramMiniAppClient()) return;
+            if (typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient()) return;
+            _tpBrowserBackGuardArmed = false;
+            if (hasAnyTelePortBackTargetClient() && typeof window.handleTelePortNativeBack === "function") {
+              const handled = window.handleTelePortNativeBack(true);
+              if (handled) {
+                const stillHasTarget = hasAnyTelePortBackTargetClient();
+                if (stillHasTarget) {
+                  syncBrowserBackGuardClient(true);
+                }
+                syncTelegramBackButtonClient();
+              }
+            }
+          } catch (_e) {}
+        });
+      }
+
       function syncTelegramBackButtonClient() {
         try {
           const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
           const isRealTma = isRealTelegramMiniAppClient();
-          const lightboxRoot = document.getElementById("lightboxRoot");
-          const hasLightbox = Boolean(lightboxRoot && lightboxRoot.firstElementChild);
-          const modalRoot = document.getElementById("modalRoot");
-          const hasModal = Boolean(modalRoot && modalRoot.firstElementChild);
-          const spotlightRoot = document.getElementById("personSpotlightOverlayRoot");
-          const hasSpotlight = Boolean(spotlightRoot && spotlightRoot.firstElementChild);
-          const customDialogRoot = document.getElementById("customDialogRoot");
-          const hasCustomDialog = Boolean(customDialogRoot && customDialogRoot.firstElementChild);
-          const subModalRoot = document.getElementById("subModalOverlayRoot");
-          const hasSubModal = Boolean(subModalRoot && subModalRoot.firstElementChild);
-          const detailStage = document.getElementById("detailHeroStageEl");
-          const heroStage = document.getElementById("heroStageEl");
-          const hasForegroundTrailer = Boolean(
-            (detailStage && detailStage.classList.contains("is-trailer-foreground-mode")) ||
-            (heroStage && heroStage.classList.contains("is-trailer-foreground-mode"))
-          );
-          const isSidebarOpen = Boolean(typeof state !== "undefined" && state.sidebarOpen);
-          const isNonDiscoverView = Boolean(
-            typeof state !== "undefined" && (
-              (state.currentView && state.currentView !== "discover") ||
-              state.isSearchMode ||
-              (Array.isArray(state.history) && state.history.length > 0)
-            )
-          );
-          const shouldShowBack = Boolean(hasLightbox || hasModal || hasSubModal || hasSpotlight || hasCustomDialog || hasForegroundTrailer || isSidebarOpen || isNonDiscoverView);
+          const shouldShowBack = hasAnyTelePortBackTargetClient();
 
           if (!isRealTma || !liveTg || !liveTg.BackButton) {
             if (document.body) document.body.classList.remove("tg-native-back-active");
+            syncBrowserBackGuardClient(shouldShowBack);
             return;
           }
 
           if (shouldShowBack) {
-            liveTg.BackButton.show();
-            if (typeof liveTg.BackButton.offClick === "function") {
-              liveTg.BackButton.offClick(handleTelegramBackButtonClickClient);
+            if (!_tgBackBtnBound) {
+              if (typeof liveTg.BackButton.offClick === "function") {
+                liveTg.BackButton.offClick(handleTelegramBackButtonClickClient);
+              }
+              liveTg.BackButton.onClick(handleTelegramBackButtonClickClient);
+              _tgBackBtnBound = true;
             }
-            liveTg.BackButton.onClick(handleTelegramBackButtonClickClient);
+            if (_tgBackBtnLastVisible !== true || !liveTg.BackButton.isVisible) {
+              liveTg.BackButton.show();
+              _tgBackBtnLastVisible = true;
+            }
             if (document.body) document.body.classList.add("tg-native-back-active");
           } else {
-            liveTg.BackButton.hide();
-            if (typeof liveTg.BackButton.offClick === "function") {
+            if (_tgBackBtnLastVisible !== false || liveTg.BackButton.isVisible) {
+              liveTg.BackButton.hide();
+              _tgBackBtnLastVisible = false;
+            }
+            if (_tgBackBtnBound && typeof liveTg.BackButton.offClick === "function") {
               liveTg.BackButton.offClick(handleTelegramBackButtonClickClient);
+              _tgBackBtnBound = false;
             }
             if (document.body) document.body.classList.remove("tg-native-back-active");
           }
         } catch (e) {}
       }
 
+      let _tgBackSyncMicrotaskScheduled = false;
+      function scheduleSyncTelegramBackButtonClient() {
+        if (_tgBackSyncMicrotaskScheduled) return;
+        _tgBackSyncMicrotaskScheduled = true;
+        Promise.resolve().then(() => {
+          _tgBackSyncMicrotaskScheduled = false;
+          syncTelegramBackButtonClient();
+        });
+      }
+
       function handleTelegramBackButtonClickClient() {
         try {
           if (typeof window.handleTelePortNativeBack === "function") {
-            const handled = window.handleTelePortNativeBack();
+            const handled = window.handleTelePortNativeBack(true);
             if (handled) {
               syncTelegramBackButtonClient();
               return;
@@ -574,18 +662,41 @@
 
       function getWorldIconSvgClient(kind, idOrName, extraCls) {
         const s = String(idOrName || "").toLowerCase();
-        if (kind === "collection") {
-          return wrapUiSvgClient('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/>', extraCls || 'ui-ico');
+        const cls = extraCls || 'ui-ico';
+        if (s.includes("weihnacht") || s.includes("christmas") || s.includes("santa") || s.includes("kevin")) {
+          return wrapUiSvgClient('<path d="M12 2v20M4.93 6.93l14.14 10.14M19.07 6.93 4.93 17.07M12 2l2 3M12 2l-2 3M12 22l2-3M12 22l-2-3"/>', cls);
         }
-        if (s.includes("mcu") || s.includes("marvel")) return getStudioIconSvgClient("marvel", extraCls || 'ui-ico');
-        if (s.includes("dc")) return getStudioIconSvgClient("dc", extraCls || 'ui-ico');
-        if (s.includes("star") || s.includes("trek")) return getStudioIconSvgClient("lucasfilm", extraCls || 'ui-ico');
-        if (s.includes("ghibli")) return getStudioIconSvgClient("ghibli", extraCls || 'ui-ico');
-        if (s.includes("pixar")) return getStudioIconSvgClient("pixar", extraCls || 'ui-ico');
-        if (s.includes("disney")) return getStudioIconSvgClient("disney", extraCls || 'ui-ico');
-        if (s.includes("lotr") || s.includes("ring") || s.includes("harry") || s.includes("wizarding")) return getGenreIconSvgClient("fantasy", extraCls || 'ui-ico');
-        if (s.includes("conjuring") || s.includes("horror") || s.includes("monster")) return getGenreIconSvgClient("horror", extraCls || 'ui-ico');
-        return wrapUiSvgClient('<path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/>', extraCls || 'ui-ico');
+        if (s.includes("parodi") || s.includes("spoof") || s.includes("scary movie") || s.includes("austin powers") || s.includes("johnny english")) {
+          return wrapUiSvgClient('<circle cx="12" cy="12" r="9"/><path d="M8.5 9.5h.01M15.5 9.5h.01M8 14c1.1 1.7 2.5 2.5 4 2.5s2.9-.8 4-2.5"/>', cls);
+        }
+        if (s.includes("halloween") || s.includes("grusel") || s.includes("conjuring") || s.includes("horror") || s.includes("monster")) {
+          return getGenreIconSvgClient("horror", cls);
+        }
+        if (kind === "collection") {
+          return wrapUiSvgClient('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/>', cls);
+        }
+        if (s.includes("mcu") || s.includes("marvel") || s.includes("spider")) return getStudioIconSvgClient("marvel", cls);
+        if (s.includes("dc")) return getStudioIconSvgClient("dc", cls);
+        if (s.includes("star") || s.includes("trek")) return getStudioIconSvgClient("lucasfilm", cls);
+        if (s.includes("ghibli")) return getStudioIconSvgClient("ghibli", cls);
+        if (s.includes("pixar")) return getStudioIconSvgClient("pixar", cls);
+        if (s.includes("disney") || s.includes("minions") || s.includes("shrek")) return getStudioIconSvgClient("disney", cls);
+        if (s.includes("timetravel") || s.includes("zeitreise")) return wrapUiSvgClient('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2M3 12h2M19 12h2"/>', cls);
+        if (s.includes("space") || s.includes("weltraum")) return wrapUiSvgClient('<circle cx="12" cy="12" r="5"/><path d="M2 12c2.5-4.5 17.5-4.5 20 0M12 2v2M12 20v2"/>', cls);
+        if (s.includes("mindbend") || s.includes("mindfuck")) return wrapUiSvgClient('<circle cx="12" cy="12" r="9"/><path d="M12 8a4 4 0 1 1-4 4 2 2 0 1 1 2-2"/>', cls);
+        if (s.includes("heist") || s.includes("raub")) return wrapUiSvgClient('<rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M7 12h.01M17 12h.01"/>', cls);
+        if (s.includes("dystop") || s.includes("postapok")) return wrapUiSvgClient('<path d="M3 20h18M5 20V9l4-3v14M11 20V5l5 2v13M18 20v-7l2-1v8"/>', cls);
+        if (s.includes("zombie") || s.includes("untot")) return wrapUiSvgClient('<circle cx="12" cy="10" r="6"/><path d="M9 16v3a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-3M9.5 10h.01M14.5 10h.01"/>', cls);
+        if (s.includes("anime")) return wrapUiSvgClient('<path d="m12 3 2.2 5.4L20 9.2l-4.4 3.8 1.4 5.7L12 15.6 7 18.7l1.4-5.7L4 9.2l5.8-.8L12 3z"/>', cls);
+        if (s.includes("mystery") || s.includes("whodunit") || s.includes("detektiv") || s.includes("knives")) return wrapUiSvgClient('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', cls);
+        if (s.includes("truestory") || s.includes("biopic") || s.includes("wahre")) return wrapUiSvgClient('<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>', cls);
+        if (s.includes("disaster") || s.includes("katastroph")) return wrapUiSvgClient('<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>', cls);
+        if (s.includes("deutsch")) return wrapUiSvgClient('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M3 14h18"/>', cls);
+        if (s.includes("bond") || s.includes("007")) return wrapUiSvgClient('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>', cls);
+        if (s.includes("toystory") || s.includes("madagascar")) return getStudioIconSvgClient("pixar", cls);
+        if (s.includes("quietplace") || s.includes("unbreakable")) return getGenreIconSvgClient("thriller", cls);
+        if (s.includes("lotr") || s.includes("ring") || s.includes("harry") || s.includes("wizarding") || s.includes("middleearth")) return getGenreIconSvgClient("fantasy", cls);
+        return wrapUiSvgClient('<path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/>', cls);
       }
 
       function normalizeCompareString(str) {
@@ -810,11 +921,11 @@
             const vipTag = u.isVip ? (' ' + uiIcoClient("star", "ui-ico-xs") + 'VIP') : "";
             const admTag = u.isAdmin ? (' ' + uiIcoClient("crown", "ui-ico-xs")) : "";
             b.className = "btn sidebar-account-btn is-auth";
-            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("dot", "ui-ico-xs") + esc(label) + vipTag + admTag + '</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen ▸</span>';
+            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("dot", "ui-ico-xs") + esc(label) + vipTag + admTag + '</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
             if (admBtn) admBtn.style.display = u.isAdmin ? "inline-flex" : "none";
           } else {
             b.className = "btn sidebar-account-btn is-guest";
-            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + 'Gast • Login</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen ▸</span>';
+            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + 'Gast • Login</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
             if (admBtn) admBtn.style.display = "none";
           }
         }
@@ -1406,13 +1517,47 @@
         schedulePersistUiScaleRemoteClient();
       }
 
-      function focusFirstSidebarFilterOption() {
+      let _lastSidebarSubPanelTab = null;
+      const _lastSidebarSubFocusByTab = {};
+
+      function focusFirstSidebarFilterOption(ignoreSaved = false) {
         const subPanel = document.getElementById("sidebarRightSubPanel");
+        const isPickableSubEl = (el) => Boolean(
+          el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null
+        );
         if (subPanel && state.sidebarTab) {
-          const firstSubBtn = subPanel.querySelector(".direct-filter-grid .df-btn.inc, .direct-filter-grid .df-btn, .scale-opts .btn, #sidebarThemeBtn_dark, .btn");
-          if (firstSubBtn && typeof jumpSpatialFocus === "function") {
-            jumpSpatialFocus(firstSubBtn, true);
-            return;
+          const saved = !ignoreSaved ? _lastSidebarSubFocusByTab[state.sidebarTab] : null;
+          if (saved) {
+            let restored = null;
+            if (saved.dfId && typeof CSS !== "undefined" && CSS.escape) {
+              restored = subPanel.querySelector('[data-df-id="' + CSS.escape(saved.dfId) + '"]');
+            }
+            if (!restored && saved.id && saved.id !== "sidebarSubBackBtn" && saved.id !== "sidebarSubResetBtn") {
+              const byId = document.getElementById(saved.id);
+              if (byId && subPanel.contains(byId)) restored = byId;
+            }
+            if (isPickableSubEl(restored) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(restored, true);
+              return;
+            }
+          }
+          // Sequenzielle Priorität (NICHT Komma-Selektor!), damit NIEMALS versehentlich "#sidebarSubBackBtn" (Übersicht) statt des echten Inhalts (z. B. Netflix, Action, 2020+) getroffen wird!
+          const prioritySelectors = [
+            ".direct-filter-grid .df-btn",
+            "#sidebarDesignBody .btn.blue",
+            "#sidebarDesignBody .btn",
+            "#sidebarScaleBody .scale-opts .btn.blue",
+            "#sidebarScaleBody .scale-opts .btn",
+            ".tv-sync-panel-box .btn",
+            ".btn:not(#sidebarSubBackBtn):not(#sidebarSubResetBtn)",
+            "#sidebarSubBackBtn"
+          ];
+          for (let i = 0; i < prioritySelectors.length; i++) {
+            const hit = subPanel.querySelector(prioritySelectors[i]);
+            if (isPickableSubEl(hit) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(hit, true);
+              return;
+            }
           }
         }
         const body = document.getElementById("sidebarDrawerBody");
@@ -1423,18 +1568,26 @@
         }
       }
 
+      function shouldUseAutoSpatialFocusClient() {
+        return Boolean(
+          (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive) ||
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient())
+        );
+      }
+
       function closeSidebarSubPanelToMain() {
         const prevTab = state.sidebarTab;
         state.sidebarTab = null;
         state.sidebarDesignOpen = false;
         state.sidebarScaleOpen = false;
         renderFilterSidebarContent(false);
-        if (prevTab) {
+        if (prevTab && shouldUseAutoSpatialFocusClient()) {
           const rowBtn = document.getElementById("sidebarCatTab_" + prevTab) || document.getElementById("sidebarSecBtn_" + prevTab);
           if (rowBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(rowBtn, true);
           }
         }
+        syncTelegramBackButtonClient();
       }
 
       function toggleFilterSidebar(initialTab) {
@@ -1451,15 +1604,16 @@
         const backdrop = document.getElementById("sidebarBackdrop");
         if (drawer) drawer.classList.toggle("open", Boolean(state.sidebarOpen));
         if (backdrop) backdrop.classList.toggle("open", Boolean(state.sidebarOpen));
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
         if (state.sidebarOpen) {
           if (typeof closeRightMenuOverlayClient === "function") {
             closeRightMenuOverlayClient(null, false);
           }
-          renderFilterSidebarContent(Boolean(state.sidebarTab));
+          renderFilterSidebarContent(Boolean(state.sidebarTab) && allowAutoSpatial);
           if (typeof window.refreshTvSyncDevicesLazyClient === "function") {
             window.refreshTvSyncDevicesLazyClient(false);
           }
-          if (!state.sidebarTab) {
+          if (!state.sidebarTab && allowAutoSpatial) {
             const firstCatTab = document.getElementById("sidebarCatTab_genres") || document.querySelector("#sidebarDrawerBody .sidebar-menu-row");
             if (firstCatTab && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(firstCatTab, false);
@@ -1468,16 +1622,25 @@
         } else {
           state.sidebarTab = null;
           if (drawer) drawer.classList.remove("has-subpanel");
-          if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
-            jumpSpatialFocus(lastElevatorReturnEl, false);
-            lastElevatorReturnEl = null;
-          } else if (typeof focusFirstResultCard === "function") {
-            focusFirstResultCard(false);
+          if (allowAutoSpatial) {
+            if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(lastElevatorReturnEl, false);
+              lastElevatorReturnEl = null;
+            } else if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
+          } else {
+            if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && drawer && drawer.contains(currentSpatialEl)) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
           }
           if (typeof triggerSideEdgeHintsAutoFadeClient === "function") {
             triggerSideEdgeHintsAutoFadeClient(2500, "close");
           }
         }
+        syncTelegramBackButtonClient();
       }
 
       function closeFilterSidebar(suppressEdgeHint = false) {
@@ -1492,24 +1655,40 @@
           drawer.classList.remove("open", "has-subpanel");
         }
         if (backdrop) backdrop.classList.remove("open");
-        if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
-          jumpSpatialFocus(lastElevatorReturnEl, false);
-          lastElevatorReturnEl = null;
-        } else if (typeof focusFirstResultCard === "function") {
-          focusFirstResultCard(false);
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
+        if (allowAutoSpatial) {
+          if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(lastElevatorReturnEl, false);
+            lastElevatorReturnEl = null;
+          } else if (typeof focusFirstResultCard === "function") {
+            focusFirstResultCard(false);
+          }
+        } else {
+          if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && drawer && drawer.contains(currentSpatialEl)) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
         }
         if (wasOpen && !suppressEdgeHint && typeof triggerSideEdgeHintsAutoFadeClient === "function") {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
         }
+        syncTelegramBackButtonClient();
       }
 
       function switchSidebarCategoryTab(tabName, jumpIntoRightPanel = true) {
-        if (state.sidebarTab === tabName && !jumpIntoRightPanel) {
+        const isToggleReq = jumpIntoRightPanel === "toggle";
+        const autoSpatial = shouldUseAutoSpatialFocusClient();
+        if (state.sidebarTab === tabName && (!jumpIntoRightPanel || (isToggleReq && !autoSpatial))) {
           closeSidebarSubPanelToMain();
           return;
         }
         state.sidebarTab = tabName;
-        renderFilterSidebarContent(Boolean(jumpIntoRightPanel));
+        const shouldJump = jumpIntoRightPanel === "force"
+          ? true
+          : (Boolean(jumpIntoRightPanel) && autoSpatial);
+        renderFilterSidebarContent(shouldJump);
+        syncTelegramBackButtonClient();
       }
 
       function toggleSidebarExtraSection(secName) {
@@ -1577,9 +1756,9 @@
 
         const gCount = (s.includedGenres || []).length + (s.excludedGenres || []).length;
         const pCount = (s.includedPlatforms || []).length + (s.excludedPlatforms || []).length;
-        const eCount = (s.includedEras || []).length + (s.excludedEras || []).length;
+        const eCount = (s.includedEras || []).length + (s.excludedEras || []).length + (s.showUnreleased ? 1 : 0);
         const stCount = (s.includedStudios || []).length + (s.excludedStudios || []).length;
-        const fCount = (s.includedFsk || []).length + (s.excludedFsk || []).length + (s.showUnreleased ? 1 : 0);
+        const fCount = (s.includedFsk || []).length + (s.excludedFsk || []).length;
 
         const buildScaleRow = (label, key, presets) => {
           const cur = Number(uiScale[key] || 100);
@@ -1604,12 +1783,21 @@
           ? '<span style="display:inline-block;width:7px;height:7px;border-radius:999px;background:#34d399;flex-shrink:0"></span>'
           : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>';
 
+        const prevBodyScroll = body.scrollTop || 0;
+        const prevSubScroll = (subPanel && _lastSidebarSubPanelTab === curTab) ? (subPanel.scrollTop || 0) : 0;
         const prevFocusDfId = (!jumpToOptions && typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.getAttribute)
           ? currentSpatialEl.getAttribute("data-df-id")
           : null;
         const prevFocusElId = (!jumpToOptions && typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id)
           ? currentSpatialEl.id
           : null;
+        if (subPanel && _lastSidebarSubPanelTab && typeof currentSpatialEl !== "undefined" && currentSpatialEl && subPanel.contains(currentSpatialEl)) {
+          const curDf = currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-df-id") : null;
+          const curId = currentSpatialEl.id || null;
+          if (curDf || (curId && curId !== "sidebarSubResetBtn" && curId !== "sidebarSubBackBtn")) {
+            _lastSidebarSubFocusByTab[_lastSidebarSubPanelTab] = { dfId: curDf || null, id: curId || null };
+          }
+        }
 
         const totalCatFilters = gCount + pCount + eCount + stCount + fCount + (s.onlyVipStreams ? 1 : 0);
         const hdrResetBtn = document.getElementById("sidebarHeaderResetBtn");
@@ -1628,7 +1816,7 @@
           '<div class="sidebar-section">' +
             '<div class="sidebar-nav-grid">' +
               '<button id="syncBadge" class="btn sidebar-account-btn ' + (isAuth ? 'is-auth' : 'is-guest') + '" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openAccountModal()">' +
-                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto ▸</span>' +
+                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto</span>' +
               '</button>' +
               (u.isAdmin ? (
                 '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Dashboard & VIP-Verwaltung</button>'
@@ -1637,7 +1825,7 @@
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>' +
                 (state.type === 's' ? 'Zufalls-Serie' : 'Zufalls-Film') +
               '</button>' +
-              '<button class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
+              '<button id="sidebarFranchisesBtn" class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen' +
               '</button>' +
             '</div>' +
@@ -1647,28 +1835,27 @@
           '<div class="sidebar-section">' +
             '<div class="sidebar-section-title">' +
               '<span>Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
-              '<span style="font-size:10px;color:var(--muted)">Optionen ▸</span>' +
             '</div>' +
             '<div class="sidebar-menu-stack">' +
-              '<button type="button" id="sidebarCatTab_genres" data-sb-cat="genres" class="sidebar-menu-row ' + (curTab === 'genres' ? 'active' : '') + (gCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'genres\\',true)">' +
+              '<button type="button" id="sidebarCatTab_genres" data-sb-cat="genres" class="sidebar-menu-row ' + (curTab === 'genres' ? 'active' : '') + (gCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'genres\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genres</span>' +
-                '<span class="sidebar-menu-row-right">' + (gCount ? (gCount + ' aktiv ') : '') + '▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (gCount ? (gCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarCatTab_platforms" data-sb-cat="platforms" class="sidebar-menu-row ' + (curTab === 'platforms' ? 'active' : '') + (pCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'platforms\\',true)">' +
+              '<button type="button" id="sidebarCatTab_platforms" data-sb-cat="platforms" class="sidebar-menu-row ' + (curTab === 'platforms' ? 'active' : '') + (pCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'platforms\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Streaming-Anbieter</span>' +
-                '<span class="sidebar-menu-row-right">' + (pCount ? (pCount + ' aktiv ') : '') + '▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (pCount ? (pCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarCatTab_eras" data-sb-cat="eras" class="sidebar-menu-row ' + (curTab === 'eras' ? 'active' : '') + (eCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'eras\\',true)">' +
+              '<button type="button" id="sidebarCatTab_eras" data-sb-cat="eras" class="sidebar-menu-row ' + (curTab === 'eras' ? 'active' : '') + (eCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'eras\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>Epochen & Jahrzehnte</span>' +
-                '<span class="sidebar-menu-row-right">' + (eCount ? (eCount + ' aktiv ') : '') + '▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (eCount ? (eCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarCatTab_studios" data-sb-cat="studios" class="sidebar-menu-row ' + (curTab === 'studios' ? 'active' : '') + (stCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'studios\\',true)">' +
+              '<button type="button" id="sidebarCatTab_studios" data-sb-cat="studios" class="sidebar-menu-row ' + (curTab === 'studios' ? 'active' : '') + (stCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'studios\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Studios & Produktion</span>' +
-                '<span class="sidebar-menu-row-right">' + (stCount ? (stCount + ' aktiv ') : '') + '▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (stCount ? (stCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + (fCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',true)">' +
+              '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + (fCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Altersfreigabe (FSK)</span>' +
-                '<span class="sidebar-menu-row-right">' + (fCount ? (fCount + ' aktiv ') : '') + '▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (fCount ? (fCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
               (isCurrentUserVip() ? (
                 '<button type="button" id="sidebarVipStreamsOnlyBtn" class="sidebar-menu-row ' + (s.onlyVipStreams ? 'active has-inc' : '') + '" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'toggle\\')">' +
@@ -1685,21 +1872,21 @@
               '<span>Ansicht & Komfort</span>' +
             '</div>' +
             '<div class="sidebar-menu-stack">' +
-              '<button type="button" id="sidebarSecBtn_design" data-sb-cat="design" class="sidebar-menu-row ' + (curTab === 'design' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'design\\',true)">' +
+              '<button type="button" id="sidebarSecBtn_design" data-sb-cat="design" class="sidebar-menu-row ' + (curTab === 'design' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'design\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Darstellung & Komfort</span>' +
-                '<span class="sidebar-menu-row-right">' + themeBadge + ' ▸</span>' +
+                '<span class="sidebar-menu-row-right">' + themeBadge + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarSecBtn_scale" data-sb-cat="scale" class="sidebar-menu-row ' + (curTab === 'scale' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'scale\\',true)">' +
+              '<button type="button" id="sidebarSecBtn_scale" data-sb-cat="scale" class="sidebar-menu-row ' + (curTab === 'scale' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'scale\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>Skalierung & Textgröße</span>' +
-                '<span class="sidebar-menu-row-right">' + scaleBadge + ' ▸</span>' +
+                '<span class="sidebar-menu-row-right">' + scaleBadge + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
               '<button type="button" id="sidebarTrailerPreviewQuickBtn" class="sidebar-menu-row ' + (trailerPreviewEnabled ? 'active has-inc' : '') + '" onclick="toggleTrailerPreviewSettingClient()" title="Automatische Trailer-Vorschau auf der Detailbühne ein- oder ausschalten">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>Trailer-Vorschau</span>' +
                 '<span class="sidebar-menu-row-right">' + (trailerPreviewEnabled ? 'EIN ✓' : 'AUS') + '</span>' +
               '</button>' +
-              '<button type="button" id="sidebarSecBtn_tvsync" data-sb-cat="tvsync" class="sidebar-menu-row ' + (curTab === 'tvsync' ? 'active' : '') + ((typeof window.isPhoneControllingTvClient === 'function' && window.isPhoneControllingTvClient()) ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'tvsync\\',true)">' +
+              '<button type="button" id="sidebarSecBtn_tvsync" data-sb-cat="tvsync" class="sidebar-menu-row ' + (curTab === 'tvsync' ? 'active' : '') + ((typeof window.isPhoneControllingTvClient === 'function' && window.isPhoneControllingTvClient()) ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'tvsync\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>TV-Fernsteuerung</span>' +
-                '<span class="sidebar-menu-row-right">' + (typeof window.getTvSyncSidebarBadgeTextClient === 'function' ? esc(window.getTvSyncSidebarBadgeTextClient()) : 'TV') + ' ▸</span>' +
+                '<span class="sidebar-menu-row-right">' + (typeof window.getTvSyncSidebarBadgeTextClient === 'function' ? esc(window.getTvSyncSidebarBadgeTextClient()) : 'TV') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
             '</div>' +
           '</div>' +
@@ -1710,7 +1897,7 @@
               '<span>App & Werkzeuge</span>' +
             '</div>' +
             '<div class="sidebar-nav-grid">' +
-              '<button class="btn" onclick="closeFilterSidebar();loadSettingsView()" title="Alle Einstellungen öffnen">' +
+              '<button id="sidebarSettingsBtn" class="btn" onclick="closeFilterSidebar();loadSettingsView()" title="Alle Einstellungen öffnen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Einstellungen' +
               '</button>' +
               (!isTvDev ? (
@@ -1719,27 +1906,27 @@
                 '</button>'
               ) : '') +
               (isInTelegram ? (
-                '<button class="btn" onclick="closeFilterSidebar();toggleTmaFullscreenClient()" title="Bot API 8.0 Vollbild-Modus ein-/ausschalten">' +
+                '<button id="sidebarFullscreenBtn" class="btn" onclick="closeFilterSidebar();toggleTmaFullscreenClient()" title="Bot API 8.0 Vollbild-Modus ein-/ausschalten">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>' +
                   ((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.isFullscreen) ? 'Vollbild aus' : 'Vollbild') +
                 '</button>'
               ) : '') +
               (isNativeApk ? (
-                '<button class="btn blue" onclick="closeFilterSidebar();openNativeApkServerSettingsClient()" title="Cloudflare-Server-URL ändern, Cache leeren oder App-Infos anzeigen">' +
+                '<button id="sidebarApkServerBtn" class="btn blue" onclick="closeFilterSidebar();openNativeApkServerSettingsClient()" title="Cloudflare-Server-URL ändern, Cache leeren oder App-Infos anzeigen">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Server-URL & App' +
                 '</button>' +
                 (window._teleportApkUpdateInfo && window._teleportApkUpdateInfo.hasUpdate ? (
-                  '<button class="btn green" onclick="closeFilterSidebar();openApkUpdateDownloadClient()" title="Neue TelePort APK-Version verfügbar">' +
+                  '<button id="sidebarApkUpdateBtn" class="btn green" onclick="closeFilterSidebar();openApkUpdateDownloadClient()" title="Neue TelePort APK-Version verfügbar">' +
                     '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Update v' + esc(window._teleportApkUpdateInfo.latestVersion) +
                   '</button>'
                 ) : '')
               ) : (
-                '<a class="btn" href="/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();tg.openLink(window.location.origin+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
+                '<a id="sidebarApkDownloadBtn" class="btn" href="/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();tg.openLink(window.location.origin+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>Android / TV APK' +
                 '</a>'
               )) +
               ((isInTelegram && window._tmaHomeScreenStatus !== "added" && window._tmaHomeScreenStatus !== "unsupported") ? (
-                '<button class="btn" onclick="closeFilterSidebar();addTmaToHomeScreenClient()" title="Bot API 8.0 Mini-App Icon auf dem Smartphone-Startbildschirm ablegen">' +
+                '<button id="sidebarHomeScreenBtn" class="btn" onclick="closeFilterSidebar();addTmaToHomeScreenClient()" title="Bot API 8.0 Mini-App Icon auf dem Smartphone-Startbildschirm ablegen">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Home-Icon' +
                 '</button>'
               ) : '') +
@@ -1748,7 +1935,7 @@
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Zurück' +
                 '</button>'
               ) : '') +
-              '<button class="btn" onclick="closeFilterSidebar();restartApp()" title="Alle aktiven Filter zurücksetzen & neu starten">' +
+              '<button id="sidebarRestartBtn" class="btn" onclick="closeFilterSidebar();restartApp()" title="Alle aktiven Filter zurücksetzen & neu starten">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu starten' +
               '</button>' +
             '</div>' +
@@ -1801,6 +1988,7 @@
                   const isExc = (s.excludedEras || []).includes(er.id);
                   return renderDirectFilterOptionCard("era", er.id, getEraIconSvgClient(er.id) + '<span>' + esc(er.label) + '</span>', isInc, isExc);
                 }).join("") +
+                renderDirectFilterOptionCard("unreleased", "unreleased", getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span>', Boolean(s.showUnreleased), false) +
               '</div>';
             } else if (curTab === "studios") {
               subTitle = "Studios & Produktion";
@@ -1822,7 +2010,6 @@
                   const dispFsk = formatFskDisplayLabelClient(f);
                   return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span>', isInc, isExc);
                 }).join("") +
-                renderDirectFilterOptionCard("unreleased", "unreleased", getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span>', Boolean(s.showUnreleased), false) +
               '</div>';
             } else if (curTab === "design") {
               subTitle = "Darstellung & Komfort";
@@ -1856,8 +2043,7 @@
               subTitle = "Skalierung & Textgröße";
               subContentHtml =
                 '<div id="sidebarScaleBody" style="display:flex;flex-direction:column;gap:6px">' +
-                  '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:4px">' +
-                    '<span style="font-size:calc(10.5px * var(--scale-text));color:var(--muted)">Tastatur: <b>+</b> / <b>-</b> · Controller: <b>L2</b> / <b>R2</b> (<b>R3</b> = 100%)</span>' +
+                  '<div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-bottom:4px">' +
                     '<button id="sidebarScaleResetBtn" class="btn blue" style="padding:4px 10px" onclick="resetUiScale()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>100% Standard</button>' +
                   '</div>' +
                   buildScaleRow("Gesamt", "all", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
@@ -1885,29 +2071,42 @@
                 '<div class="sidebar-subpanel-title">' + subTitle + '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
                   (isFilterCat && catActiveCount > 0
-                    ? ('<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetSidebarCategoryFiltersQuickClient(\\'' + curTab + '\\')" title="Filter dieser Kategorie zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset (' + catActiveCount + ')</button>')
+                    ? ('<button type="button" id="sidebarSubResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetSidebarCategoryFiltersQuickClient(\\'' + curTab + '\\')" title="Filter dieser Kategorie zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset (' + catActiveCount + ')</button>')
                     : '') +
                   '<button type="button" id="sidebarSubBackBtn" class="btn" onclick="closeSidebarSubPanelToMain()" title="Zurück in die linke Menü-Übersicht (Pfeil links)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Übersicht</button>' +
                 '</div>' +
               '</div>' +
-              '<div style="font-size:calc(10.5px * var(--scale-text));color:var(--muted);margin-bottom:4px">' +
-                (isFilterCat
-                  ? 'Grün = Einschließen · Rot = Ausschließen · Pfeil links = Übersicht'
-                  : 'Pfeil nach links führt direkt zurück in die Menü-Übersicht') +
-              '</div>' +
+              (isFilterCat
+                ? '<div style="font-size:calc(10.5px * var(--scale-text));color:var(--muted);margin-bottom:4px">✓ Einschließen · ✕ Ausschließen</div>'
+                : '') +
               subContentHtml;
           }
         }
 
+        body.scrollTop = prevBodyScroll;
+        if (subPanel) {
+          subPanel.scrollTop = (_lastSidebarSubPanelTab === curTab) ? prevSubScroll : 0;
+        }
+        _lastSidebarSubPanelTab = curTab;
+
         const searchRoot = drawer || body;
-        if (jumpToOptions) {
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
+        if (jumpToOptions && allowAutoSpatial) {
           focusFirstSidebarFilterOption();
-        } else if (prevFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
+        } else if (allowAutoSpatial && prevFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
           const restoredEl = searchRoot.querySelector('[data-df-id="' + CSS.escape(prevFocusDfId) + '"]');
-          if (restoredEl) setSpatialFocus(restoredEl, false);
-        } else if (prevFocusElId) {
+          if (restoredEl && typeof setSpatialFocus === "function") setSpatialFocus(restoredEl, false);
+        } else if (allowAutoSpatial && prevFocusElId) {
           const restoredById = document.getElementById(prevFocusElId);
-          if (restoredById && searchRoot.contains(restoredById)) setSpatialFocus(restoredById, false);
+          if (restoredById && searchRoot.contains(restoredById) && restoredById.style.display !== "none" && restoredById.offsetParent !== null) {
+            if (typeof setSpatialFocus === "function") setSpatialFocus(restoredById, false);
+          } else if (prevFocusElId === "sidebarSubResetBtn" && subPanel) {
+            if (curTab && _lastSidebarSubFocusByTab[curTab]) delete _lastSidebarSubFocusByTab[curTab];
+            focusFirstSidebarFilterOption(true);
+          } else if (prevFocusElId === "sidebarHeaderResetBtn") {
+            const fb = document.getElementById("sidebarCatTab_genres") || document.getElementById("sidebarHeaderCloseBtn") || document.getElementById("sidebarBrandLogo");
+            if (fb && typeof setSpatialFocus === "function") setSpatialFocus(fb, false);
+          }
         }
       }
 
@@ -2698,7 +2897,6 @@
             '</div>' +
           '</div>' +
           '<img id="lbImg" class="lightbox-img" decoding="async" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
-          '<div style="position:relative;z-index:5;font-size:11px;color:#94a3b8;margin-top:10px;background:rgba(7,12,26,0.75);padding:4px 12px;border-radius:999px">💡 Auf das Bild tippen zum Vergrößern / Verkleinern · ESC zum Schließen</div>' +
         '</div>';
         setTimeout(() => {
           const closeBtn = document.getElementById("lbCloseBtn");
@@ -3436,7 +3634,8 @@
         }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
-        renderRightMenuSubPanelContentClient(jumpFocusIntoPanel);
+        renderRightMenuSubPanelContentClient(jumpFocusIntoPanel && shouldUseAutoSpatialFocusClient());
+        syncTelegramBackButtonClient();
 
         if (tabName === "wishlist" && state.isAuthenticated) {
           const curCid = String(chatId || "");
@@ -3506,13 +3705,17 @@
         }
         clearRightMenuSubPanelDomClient();
         syncRightMenuBadgesClient();
-        if (returnFocusToTabBtn && prevTab) {
+        if (returnFocusToTabBtn && prevTab && shouldUseAutoSpatialFocusClient()) {
           const btnId = prevTab === "wishlist" ? "tvElevBtnWishlist" : "tvElevBtnRecent";
           const btn = document.getElementById(btnId);
           if (btn && typeof setSpatialFocus === "function") {
             setSpatialFocus(btn, false, "right");
           }
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel")) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
+        syncTelegramBackButtonClient();
       }
 
       const SIDE_MENU_HOVER_OPEN_DELAY_MS = 280;
@@ -3629,6 +3832,7 @@
         if (typeof syncRightMenuBadgesClient === "function") {
           syncRightMenuBadgesClient();
         }
+        syncTelegramBackButtonClient();
       }
 
       function closeRightMenuOverlayClient(ev = null, suppressHoverUntilLeave = true) {
@@ -3669,7 +3873,247 @@
         if (wasOpen && suppressHoverUntilLeave) {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
         }
+        syncTelegramBackButtonClient();
       }
+
+      // Touch-Wischgesten für linke & rechte Sidebar mit strengem Fehlauslösungs-Schutz:
+      // - Öffnen nur direkt am schmalen Bildschirmrand (<= 30px), nur bei streng waagerechtem, bewusstem Wisch (Winkel-Lock, Mindestweg, max. 650ms)
+      // - Schließen nur bei klar waagerechtem Wisch zur jeweiligen Randseite (2-stufig: erst Untermenü, dann Sidebar)
+      // - Blockiert automatisch bei Modals, Hero-Slider, Suchfeld, vertikalem Scrollen, Multi-Touch & horizontal scrollbaren Leisten
+      (function initSidebarTouchSwipeGesturesClient() {
+        if (typeof window === "undefined" || window.__tpSidebarTouchSwipeBound) return;
+        window.__tpSidebarTouchSwipeBound = true;
+
+        const EDGE_ZONE_PX = 30;
+        const TOP_SAFE_Y = 64;
+        const BOTTOM_SAFE_MARGIN = 40;
+        const ANGLE_LOCK_MIN_MOVE = 12;
+        const MIN_HORIZ_RATIO = 1.85;
+        const MAX_VERTICAL_DRIFT = 42;
+        const OPEN_MIN_DX = 68;
+        const OPEN_FLICK_DX = 48;
+        const OPEN_FLICK_VEL = 0.42;
+        const CLOSE_MIN_DX = 72;
+        const CLOSE_FLICK_DX = 52;
+        const CLOSE_FLICK_VEL = 0.45;
+        const MAX_GESTURE_MS = 650;
+
+        let swipe = null;
+
+        const hasBlockingOverlayForEdgeOpen = () => {
+          if (window.__tpRandomPullActive) return true;
+          if (document.body && document.body.classList.contains("in-hero-slider")) return true;
+          if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode")) return true;
+          if (document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode")) return true;
+          if (document.getElementById("modalRoot")?.firstElementChild) return true;
+          if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
+          if (document.getElementById("customDialogRoot")?.firstElementChild) return true;
+          if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return true;
+          if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return true;
+          const manual900m = document.getElementById("manualNoTmdbConfirmModalOverlay");
+          if (manual900m && manual900m.style.display && manual900m.style.display !== "none") return true;
+          if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return true;
+          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return true;
+          if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")) return true;
+          return false;
+        };
+
+        const isInteractiveOrHorizScrollTarget = (targetEl, stopAtEl) => {
+          let node = targetEl;
+          while (node && node !== document.body && node !== stopAtEl) {
+            if (node.nodeType === 1) {
+              const tag = (node.tagName || "").toUpperCase();
+              if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+              if (node.scrollWidth > node.clientWidth + 8) {
+                const ovX = window.getComputedStyle(node).overflowX;
+                if (ovX === "auto" || ovX === "scroll") return true;
+              }
+            }
+            node = node.parentElement;
+          }
+          return false;
+        };
+
+        document.addEventListener("touchstart", (ev) => {
+          swipe = null;
+          if (!ev.touches || ev.touches.length !== 1) return;
+          const t = ev.touches[0];
+          const x = t.clientX;
+          const y = t.clientY;
+          const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+          if (vw <= 0 || vh <= 0) return;
+
+          const sbDrawer = document.getElementById("filterSidebarDrawer");
+          const isLeftOpen = Boolean((state && state.sidebarOpen) || (sbDrawer && sbDrawer.classList.contains("open")));
+          const elev = document.getElementById("tvQuickJumpElevator");
+          const isRightOpen = Boolean(
+            elev &&
+            !elev.classList.contains("is-dismissed") &&
+            (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))
+          );
+
+          // Fall 1: Linke Sidebar ist offen -> Wisch nach LINKS schließt (erst Subpanel, dann Sidebar)
+          if (isLeftOpen) {
+            const target = ev.target;
+            const inDrawer = Boolean(target && target.closest && target.closest("#filterSidebarDrawer"));
+            const inBackdrop = Boolean(target && target.closest && target.closest("#sidebarBackdrop"));
+            if (!inDrawer && !inBackdrop) return;
+            if (inDrawer && isInteractiveOrHorizScrollTarget(target, sbDrawer)) return;
+            const startedInSub = Boolean(target && target.closest && target.closest("#sidebarRightSubPanel"));
+            swipe = {
+              mode: "close-left",
+              startedInSub,
+              startX: x,
+              startY: y,
+              startTime: performance.now(),
+              lockedHorizontal: false,
+              aborted: false
+            };
+            return;
+          }
+
+          // Fall 2: Rechte Sidebar ist offen -> Wisch nach RECHTS schließt (gespiegelt: erst Subpanel, dann Sidebar)
+          if (isRightOpen) {
+            const target = ev.target;
+            const inElev = Boolean(target && target.closest && target.closest("#tvQuickJumpElevator"));
+            const inBackdrop = Boolean(target && target.closest && target.closest("#elevatorBackdrop"));
+            if (!inElev && !inBackdrop) return;
+            if (inElev && isInteractiveOrHorizScrollTarget(target, elev)) return;
+            const startedInSub = Boolean(target && target.closest && target.closest("#rightMenuSubPanel"));
+            swipe = {
+              mode: "close-right",
+              startedInSub,
+              startX: x,
+              startY: y,
+              startTime: performance.now(),
+              lockedHorizontal: false,
+              aborted: false
+            };
+            return;
+          }
+
+          // Fall 3: Keine Sidebar offen -> Öffnen nur aus der schmalen Randzone (<= 30px) & im sicheren Vertikalbereich
+          if (y < TOP_SAFE_Y || y > vh - BOTTOM_SAFE_MARGIN) return;
+          if (hasBlockingOverlayForEdgeOpen()) return;
+          const target = ev.target;
+          if (target && target.closest && target.closest("#heroStageEl, .hero, #topUnifiedBar")) return;
+          if (isInteractiveOrHorizScrollTarget(target, document.body)) return;
+
+          if (x <= EDGE_ZONE_PX) {
+            swipe = {
+              mode: "open-left",
+              startX: x,
+              startY: y,
+              startTime: performance.now(),
+              lockedHorizontal: false,
+              aborted: false
+            };
+          } else if (x >= vw - EDGE_ZONE_PX) {
+            swipe = {
+              mode: "open-right",
+              startX: x,
+              startY: y,
+              startTime: performance.now(),
+              lockedHorizontal: false,
+              aborted: false
+            };
+          }
+        }, { passive: true });
+
+        document.addEventListener("touchmove", (ev) => {
+          if (!swipe || swipe.aborted) return;
+          if (!ev.touches || ev.touches.length !== 1) {
+            swipe.aborted = true;
+            return;
+          }
+          const t = ev.touches[0];
+          const dx = t.clientX - swipe.startX;
+          const dy = t.clientY - swipe.startY;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+
+          // Vertikales Scrollen oder zu große vertikale Abweichung bricht die Geste sofort ab
+          if (absDy > MAX_VERTICAL_DRIFT) {
+            swipe.aborted = true;
+            return;
+          }
+
+          if (!swipe.lockedHorizontal) {
+            if (absDx < ANGLE_LOCK_MIN_MOVE && absDy < ANGLE_LOCK_MIN_MOVE) return;
+            const wantsRight = swipe.mode === "open-left" || swipe.mode === "close-right";
+            const rightDir = wantsRight ? (dx > 0) : (dx < 0);
+            if (!rightDir || absDx < absDy * MIN_HORIZ_RATIO) {
+              swipe.aborted = true;
+              return;
+            }
+            swipe.lockedHorizontal = true;
+          } else {
+            // Auch nach dem Lock muss die Richtung klar horizontal bleiben
+            if (absDx < absDy * 1.45) {
+              swipe.aborted = true;
+            }
+          }
+        }, { passive: true });
+
+        document.addEventListener("touchend", (ev) => {
+          const cur = swipe;
+          swipe = null;
+          if (!cur || cur.aborted || !cur.lockedHorizontal) return;
+          if (!ev.changedTouches || !ev.changedTouches[0]) return;
+
+          const t = ev.changedTouches[0];
+          const dx = t.clientX - cur.startX;
+          const dy = t.clientY - cur.startY;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          const dt = Math.max(16, performance.now() - cur.startTime);
+          if (dt > MAX_GESTURE_MS || absDy > MAX_VERTICAL_DRIFT || absDx < absDy * MIN_HORIZ_RATIO) return;
+          const velocity = absDx / dt;
+
+          if (cur.mode === "open-left") {
+            if (dx > 0 && (absDx >= OPEN_MIN_DX || (absDx >= OPEN_FLICK_DX && velocity >= OPEN_FLICK_VEL))) {
+              if (!state.sidebarOpen && !hasBlockingOverlayForEdgeOpen() && typeof toggleFilterSidebar === "function") {
+                if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+                toggleFilterSidebar();
+              }
+            }
+          } else if (cur.mode === "open-right") {
+            if (dx < 0 && (absDx >= OPEN_MIN_DX || (absDx >= OPEN_FLICK_DX && velocity >= OPEN_FLICK_VEL))) {
+              if (!hasBlockingOverlayForEdgeOpen() && typeof openRightMenuOverlayClient === "function") {
+                if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+                openRightMenuOverlayClient(true);
+              }
+            }
+          } else if (cur.mode === "close-left") {
+            if (dx < 0 && (absDx >= CLOSE_MIN_DX || (absDx >= CLOSE_FLICK_DX && velocity >= CLOSE_FLICK_VEL))) {
+              const sbDrawer = document.getElementById("filterSidebarDrawer");
+              const hasSub = Boolean(state.sidebarTab || (sbDrawer && sbDrawer.classList.contains("has-subpanel")));
+              if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+              if (cur.startedInSub && hasSub && typeof closeSidebarSubPanelToMain === "function") {
+                closeSidebarSubPanelToMain();
+              } else if (typeof closeFilterSidebar === "function") {
+                closeFilterSidebar();
+              }
+            }
+          } else if (cur.mode === "close-right") {
+            if (dx > 0 && (absDx >= CLOSE_MIN_DX || (absDx >= CLOSE_FLICK_DX && velocity >= CLOSE_FLICK_VEL))) {
+              const elev = document.getElementById("tvQuickJumpElevator");
+              const hasSub = Boolean(state.rightMenuTab || (elev && elev.classList.contains("has-subpanel")));
+              if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+              if (cur.startedInSub && hasSub && typeof closeRightMenuSubPanelClient === "function") {
+                closeRightMenuSubPanelClient(false);
+              } else if (typeof closeRightMenuOverlayClient === "function") {
+                closeRightMenuOverlayClient(null, true);
+              }
+            }
+          }
+        }, { passive: true });
+
+        document.addEventListener("touchcancel", () => {
+          swipe = null;
+        }, { passive: true });
+      })();
 
       function hasActiveRightMenuFiltersClient() {
         return Boolean(
@@ -3945,7 +4389,7 @@
         subPanel.innerHTML =
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.22);flex-shrink:0">' +
             '<div style="display:flex;align-items:center;gap:7px">' +
-              '<span class="ui-inline" style="font-size:14px;font-weight:900;color:#f8fafc">' + uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
+              '<span class="ui-inline" style="font-size:14px;font-weight:900;color:var(--text)">' + uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
               '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">' +
@@ -3953,7 +4397,7 @@
                 ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
                 : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
               '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:11px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" class="btn close-slate" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht →</button>' +
+              '<button type="button" class="btn close-slate" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
@@ -4016,7 +4460,11 @@
         bindRightMenuEntriesScrollAutoLoadClient();
 
         if (jumpToFirstEntry && typeof setSpatialFocus === "function") {
-          const firstTarget = subPanel.querySelector(".rm-entry-card, .rm-ctrl-select, .rm-az-chip");
+          const firstTarget =
+            subPanel.querySelector(".rm-entry-card") ||
+            subPanel.querySelector(".rm-ctrl-select") ||
+            subPanel.querySelector(".rm-ctrl-input") ||
+            subPanel.querySelector(".rm-az-chip");
           if (firstTarget) setSpatialFocus(firstTarget, false, "left");
         }
       }
@@ -4163,9 +4611,10 @@
           const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyModalBtn) {
             stickyModalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
+            stickyModalBtn.setAttribute("aria-label", isSaved ? "Gespeichert" : "Speichern");
             stickyModalBtn.innerHTML = isSaved
-              ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
-              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
+              ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
+              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>';
           }
         }
         for (const [cKey, cVal] of clientDetailsCache.entries()) {
@@ -5484,7 +5933,7 @@
         const inHero = Boolean(document.body && document.body.classList.contains("in-hero-slider"));
         const returnBtn = inHero
           ? (document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails"))
-          : (document.querySelector("#resultsGridContainer .card.spatial-focus, #resultsGridContainer .card") || document.getElementById("smartPageIndicatorBtn") || document.getElementById("sectionPageCounterPill"));
+          : (document.querySelector("#resultsGridContainer .card.spatial-focus") || document.querySelector("#resultsGridContainer .card") || document.getElementById("smartPageIndicatorBtn") || document.getElementById("sectionPageCounterPill"));
         if (returnBtn && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(returnBtn, false);
         }
@@ -5553,13 +6002,13 @@
             '<div class="page-jump-modal-box" role="dialog" aria-modal="true" aria-label="Seiten-Schnellwahl">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid rgba(148,163,184,0.18);padding-bottom:10px">' +
                 '<div>' +
-                  '<div style="font-size:14px;font-weight:900;color:#f8fafc">🎯 Seiten-Schnellwahl</div>' +
-                  '<div style="font-size:11px;color:#94a3b8;margin-top:2px">' + loadedRangeText + ' • ' + totPages + ' Seiten gesamt</div>' +
+                  '<div style="font-size:14px;font-weight:900;color:var(--text)">🎯 Seiten-Schnellwahl</div>' +
+                  '<div style="font-size:11px;color:var(--muted);margin-top:2px">' + loadedRangeText + ' • ' + totPages + ' Seiten gesamt</div>' +
                 '</div>' +
                 '<button type="button" class="btn" style="padding:4px 10px" onclick="closePageJumpModalClient()" title="Schließen">✕</button>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px">' +
-                '<div style="font-size:11px;color:#94a3b8;font-weight:800;letter-spacing:0.3px">⚡ DIREKT-SPRUNG (1 KLICK)</div>' +
+                '<div style="font-size:11px;color:var(--muted);font-weight:800;letter-spacing:0.3px">DIREKT-SPRUNG</div>' +
                 '<div class="page-jump-row" style="justify-content:flex-start">' + quickButtonsHtml + '</div>' +
               '</div>' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:rgba(15,23,42,0.75);padding:10px 12px;border-radius:12px;border:1px solid rgba(56,189,248,0.28)">' +

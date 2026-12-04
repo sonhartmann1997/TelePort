@@ -766,6 +766,8 @@
           if (el.disabled || el.hidden || el.style.display === "none" || el.style.visibility === "hidden") return false;
           if (!state.sidebarOpen && sidebarEl && sidebarEl.contains(el)) return false;
           const cl = el.classList;
+          // Bereits aktiver Modus-Tab (Filme oder Serien) wird in der Topbar-Navigation übersprungen -> spart 1 Klick zur Seite!
+          if (cl && cl.contains("media-mode-tab") && (cl.contains("active-movie") || cl.contains("active-series"))) return false;
           if (cl && (cl.contains("cinema-dock-btn") || cl.contains("cinema-dock-scrubber") || cl.contains("cinema-vol-step-btn") || cl.contains("cinema-top-hud-close") || cl.contains("cinema-pause-center-btn") || cl.contains("cinema-overlay-btn"))) return false;
           if (isRightMenuScope) {
             if (cl && (cl.contains("rm-entry-card") || cl.contains("rm-load-more-btn") || cl.contains("rm-az-chip"))) {
@@ -1103,17 +1105,30 @@
                 invalidateSpatialTickRectCache();
                 return false;
               }
-              // Sobald der Fokus in den unteren Inhaltsbereich (Streams/Cast) geht -> Vorhang sauber einklappen (Zone 1)
+              // Sobald der Fokus in den unteren Inhaltsbereich (Streams/Cast) geht -> Vorhang sauber einklappen (Zone 1) und oben bei scrollTop=0 starten
               if (inDetailBodyEl && !isCurtainClosed && typeof setDetailCurtainZoneClient === "function") {
                 setDetailCurtainZoneClient(true);
+                if (modalBackdrop.scrollTop !== 0) {
+                  modalBackdrop.scrollTop = 0;
+                }
                 invalidateSpatialTickRectCache();
+                return false;
               }
               if (inHeroStageOrHeader && !isCurtainClosed && navDir === "up" && modalBackdrop.scrollTop > 0) {
                 modalBackdrop.scrollTop = 0;
                 invalidateSpatialTickRectCache();
                 return false;
               }
-              const r = el.getBoundingClientRect();
+              const detailCurtainForScroll = document.getElementById("detailCurtainShell");
+              const pendingDetailCurtainH = (
+                inDetailBodyEl &&
+                detailCurtainForScroll &&
+                detailCurtainForScroll.classList.contains("is-collapsed") &&
+                detailCurtainForScroll.offsetHeight > 2
+              ) ? Math.max(0, detailCurtainForScroll.offsetHeight) : 0;
+              const rawR = el.getBoundingClientRect();
+              const effTop = rawR.top - pendingDetailCurtainH;
+              const effBottom = rawR.bottom - pendingDetailCurtainH;
               const headerEl = document.getElementById("topUnifiedBar");
               const stickyMiniEl = document.getElementById("detailStickyMiniHeader");
               const baseHeaderBottom = headerEl ? Math.max(54, headerEl.getBoundingClientRect().bottom) : 54;
@@ -1121,16 +1136,16 @@
               const stickyOffset = baseHeaderBottom + miniHeaderExtra + 20;
               const botPad = window.innerHeight - 36;
               const availModalH = Math.max(40, botPad - stickyOffset);
-              const elModalH = Math.max(0, r.bottom - r.top);
+              const elModalH = Math.max(0, effBottom - effTop);
               const prevTop = modalBackdrop.scrollTop;
               if (elModalH > availModalH) {
-                if (Math.abs(r.top - stickyOffset) > 4) {
-                  modalBackdrop.scrollTop += (r.top - stickyOffset);
+                if (Math.abs(effTop - stickyOffset) > 4) {
+                  modalBackdrop.scrollTop = Math.max(0, modalBackdrop.scrollTop + (effTop - stickyOffset));
                 }
-              } else if (r.top < stickyOffset) {
-                modalBackdrop.scrollTop += (r.top - stickyOffset);
-              } else if (r.bottom > botPad) {
-                modalBackdrop.scrollTop += (r.bottom - botPad);
+              } else if (effTop < stickyOffset) {
+                modalBackdrop.scrollTop = Math.max(0, modalBackdrop.scrollTop + (effTop - stickyOffset));
+              } else if (effBottom > botPad) {
+                modalBackdrop.scrollTop = Math.max(0, modalBackdrop.scrollTop + (effBottom - botPad));
               }
               if (Math.abs(modalBackdrop.scrollTop - prevTop) > 1) {
                 invalidateSpatialTickRectCache();
@@ -1428,8 +1443,6 @@
         if (detailFocusBoxEl && detailFocusBoxEl.getAttribute("data-focus-group-active") === "1" && !detailFocusBoxEl.contains(el)) {
           detailFocusBoxEl.removeAttribute("data-focus-group-active");
           detailFocusBoxEl.classList.remove("is-focus-group-active");
-          const hintEl = document.getElementById("detailCreditsFocusHintEl");
-          if (hintEl) hintEl.textContent = "OK · Auswählen";
         }
         if (typeof syncCinemaVolPopoverFocusStateClient === "function") {
           syncCinemaVolPopoverFocusStateClient(currentSpatialEl);
@@ -1609,6 +1622,25 @@
         const dx = (typeof ev.clientX === "number" ? ev.clientX : tapInfo.startX) - tapInfo.startX;
         const dy = (typeof ev.clientY === "number" ? ev.clientY : tapInfo.startY) - tapInfo.startY;
         if (Math.hypot(dx, dy) > 10) return;
+        const isInsideSearchUiTap = Boolean(
+          ev.target && typeof ev.target.closest === "function" && (
+            ev.target.closest("#topUnifiedBar .search-bar") ||
+            ev.target.closest("#searchAutocompleteBox") ||
+            ev.target.closest("#searchGenreDropdownOverlay") ||
+            ev.target.closest("#tvElevBtnSearch")
+          )
+        );
+        if (!isInsideSearchUiTap && typeof clearSearchBarFocusStateClient === "function") {
+          const sBar = document.querySelector("#topUnifiedBar .search-bar");
+          const sInp = document.getElementById("searchInput");
+          if (
+            (sBar && (sBar.classList.contains("is-search-focused") || sBar.classList.contains("has-spatial-input-focus"))) ||
+            (sInp && (document.activeElement === sInp || sInp.classList.contains("spatial-focus"))) ||
+            (currentSpatialEl && (currentSpatialEl.id === "searchInput" || (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))))
+          ) {
+            clearSearchBarFocusStateClient(true, false);
+          }
+        }
         const targetCard = tapInfo.cardEl || (ev.target && typeof ev.target.closest === "function" ? ev.target.closest(CARD_SINGLE_TRUTH_SELECTOR) : null);
         if (targetCard && document.body && document.body.contains(targetCard)) {
           setSpatialFocus(targetCard, false);
@@ -1653,6 +1685,25 @@
         disengageTouchNavMode();
         const wasKbActive = isKeyboardNavActive;
         disengageKeyboardNavMode(ev);
+        const isInsideSearchUiDown = Boolean(
+          ev.target && typeof ev.target.closest === "function" && (
+            ev.target.closest("#topUnifiedBar .search-bar") ||
+            ev.target.closest("#searchAutocompleteBox") ||
+            ev.target.closest("#searchGenreDropdownOverlay") ||
+            ev.target.closest("#tvElevBtnSearch")
+          )
+        );
+        if (!isInsideSearchUiDown && typeof clearSearchBarFocusStateClient === "function") {
+          const sBar = document.querySelector("#topUnifiedBar .search-bar");
+          const sInp = document.getElementById("searchInput");
+          if (
+            (sBar && (sBar.classList.contains("is-search-focused") || sBar.classList.contains("has-spatial-input-focus"))) ||
+            (sInp && (document.activeElement === sInp || sInp.classList.contains("spatial-focus"))) ||
+            (currentSpatialEl && (currentSpatialEl.id === "searchInput" || (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar"))))
+          ) {
+            clearSearchBarFocusStateClient(true, false);
+          }
+        }
         pendingKbClickRescueEl = null;
         if (wasKbActive && ev.button === 0 && (ev.target === document.documentElement || ev.target === document.body) && typeof ev.clientX === "number" && typeof ev.clientY === "number") {
           try {
@@ -1734,6 +1785,7 @@
         }
         const target = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(FOCUSABLE_SELECTOR) : null;
         if (target && !target.disabled && !target.classList.contains("is-current-mode")) {
+          if (target.id === "searchInput") return;
           const activeCinemaForHover = getActiveForegroundCinemaContextClient();
           if (activeCinemaForHover) {
             const allowedCinemaEls = getCinemaFocusableElementsClient(activeCinemaForHover);
@@ -2054,36 +2106,7 @@
           return;
         }
 
-        // O(1) Fast-Path für linke Filter-Sidebar (#sidebarDrawerBody .sidebar-menu-row) ohne Voll-DOM-Scan
-        if (
-          state.sidebarOpen &&
-          currentSpatialEl &&
-          currentSpatialEl.classList &&
-          currentSpatialEl.classList.contains("sidebar-menu-row") &&
-          currentSpatialEl.closest &&
-          currentSpatialEl.closest("#sidebarDrawerBody")
-        ) {
-          if (dir === "right") {
-            if (typeof closeFilterSidebar === "function") closeFilterSidebar();
-            return;
-          }
-          if (dir === "left") return;
-          if (dir === "down" || dir === "up") {
-            let sib = dir === "down" ? currentSpatialEl.nextElementSibling : currentSpatialEl.previousElementSibling;
-            while (sib) {
-              if (sib.classList && sib.classList.contains("sidebar-menu-row") && !sib.disabled && !sib.hidden && sib.style.display !== "none") {
-                setSpatialFocus(sib, true, dir);
-                return;
-              }
-              sib = dir === "down" ? sib.nextElementSibling : sib.previousElementSibling;
-            }
-            if (dir === "up") {
-              const sbHeaderBtn = document.querySelector("#filterSidebarDrawer .sidebar-header .sidebar-collapse-btn, #filterSidebarDrawer .sidebar-header .brand-logo");
-              if (sbHeaderBtn) setSpatialFocus(sbHeaderBtn, true, "up");
-            }
-            return;
-          }
-        }
+        // Linke Filter-Sidebar wird komplett im deterministischen 2D-Sidebar-Engine-Block weiter unten behandelt.
 
         // O(1) Fast-Path für Episoden-Zeilen (.ep-row) & horizontale Detail-Leisten ohne Voll-Modal-Scan
         if (currentSpatialEl && currentSpatialEl.closest && !state.sidebarOpen) {
@@ -2128,7 +2151,7 @@
                     preferred = targetRow.querySelector(".ep-ghost-btn.admin-remap-btn");
                   }
                 } else if (cl && cl.contains("delivery-pill-btn")) {
-                  preferred = targetRow.querySelector(".delivery-pill-btn.active, .delivery-pill-btn") || targetRow.querySelector(".btn-stream-clean");
+                  preferred = targetRow.querySelector(".delivery-pill-btn.active") || targetRow.querySelector(".delivery-pill-btn") || targetRow.querySelector(".btn-stream-clean");
                 }
                 const targetCtrls = getFastEpRowControls(targetRow);
                 const chosen = (preferred && targetCtrls.includes(preferred)) ? preferred : (targetCtrls[0] || null);
@@ -2272,72 +2295,302 @@
           }
         }
 
-        // Smarte 2-Spalten-Navigation im Ambilight-Glas-Menü (#filterSidebarDrawer):
-        // - Links in der Menü-Übersicht (#sidebarDrawerBody): Hoch/Runter läuft sauber einzeilig durch alle Menü-Zeilen; Enter öffnet die ausgewählte Kategorie.
-        //   Pfeil Rechts (entgegengesetzte Richtung zum Öffnen nach Links) schließt das linke Menü sofort wieder!
-        // - Rechts im Optionen-Panel (#sidebarRightSubPanel): Pfeil Links vom linken Rand führt zurück in die Menü-Übersicht; Pfeil Rechts vom rechten Rand schließt das Menü.
-        if (state.sidebarOpen) {
-          const inLeftMenuCol = Boolean(currentSpatialEl.closest && currentSpatialEl.closest("#sidebarDrawerBody"));
-          const inRightSubCol = Boolean(currentSpatialEl.closest && currentSpatialEl.closest("#sidebarRightSubPanel"));
-          if (inLeftMenuCol) {
-            if (dir === "right") {
-              if (typeof closeFilterSidebar === "function") {
+        // Innovative, gespiegelte 2-Spalten-Navigation im linken Ambilight-Glas-Menü (#filterSidebarDrawer):
+        // - Links (←) am linken Rand schließt die linke Sidebar (natürlich zur linken Bildschirmkante hin)
+        // - Rechts (→) auf einer Kategorie-Zeile öffnet direkt deren Optionen-Panel (#sidebarRightSubPanel) & springt hinein
+        // - Innerhalb von 2-Spalten-Grids (Zufall | Welten, Einstellungen | Im Bot | ...) wechselt ←/→ sauber zwischen Spalten
+        // - Im Optionen-Panel führt ← am linken Rand zurück zur Übersicht (Split-View bleibt auf Desktop/TV erhalten, auf Mobile <= 720px klappt das Subpanel zu); → klemmt sauber am rechten Rand
+        // - Hoch/Runter navigiert lückenlos durch alle 4 Bereiche & den Header inkl. Live-Split-Preview auf großen Bildschirmen
+        const isSidebarTopLayer = Boolean(
+          state.sidebarOpen &&
+          document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
+          !document.getElementById("customDialogRoot")?.firstElementChild &&
+          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
+          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
+          !document.getElementById("lightboxRoot")?.firstElementChild &&
+          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+        );
+        if (isSidebarTopLayer) {
+          const sbDrawer = document.getElementById("filterSidebarDrawer");
+          const sbHeader = sbDrawer ? sbDrawer.querySelector(".sidebar-header") : null;
+          const sbBody = document.getElementById("sidebarDrawerBody");
+          const sbSub = document.getElementById("sidebarRightSubPanel");
+          const listSet = new Set(list);
+
+          const isSidebarItemVisible = (el) => {
+            if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
+            if (!listSet.has(el)) return false;
+            if (el.offsetParent === null) return false;
+            const r = getSpatialLayoutBox(el);
+            return r.width > 4 && r.height > 4;
+          };
+          const groupSidebarItemsIntoRows = (container) => {
+            if (!container || container.offsetParent === null) return [];
+            const cRect = container.getBoundingClientRect();
+            if (cRect.width <= 16 || cRect.height <= 16) return [];
+            const items = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isSidebarItemVisible);
+            if (!items.length) return [];
+            const meta = items.map(el => {
+              const r = getSpatialLayoutBox(el);
+              return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+            }).sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
+            const rows = [];
+            for (let i = 0; i < meta.length; i++) {
+              const it = meta[i];
+              let placed = false;
+              for (let j = rows.length - 1; j >= Math.max(0, rows.length - 2); j--) {
+                const ref = rows[j][0];
+                const vOv = Math.min(ref.r.bottom, it.r.bottom) - Math.max(ref.r.top, it.r.top);
+                if (vOv > 4 || Math.abs(it.cy - ref.cy) <= Math.max(ref.r.height, it.r.height) * 0.55) {
+                  rows[j].push(it);
+                  placed = true;
+                  break;
+                }
+              }
+              if (!placed) rows.push([it]);
+            }
+            rows.forEach(row => row.sort((a, b) => a.r.left - b.r.left));
+            return rows;
+          };
+          const pickClosestByX = (row, targetX) => {
+            if (!row || !row.length) return null;
+            let best = row[0];
+            let bestDist = Infinity;
+            for (let i = 0; i < row.length; i++) {
+              const d = Math.abs(row[i].cx - targetX);
+              if (d < bestDist) { bestDist = d; best = row[i]; }
+            }
+            return best.el;
+          };
+          const pickClosestByY = (rows, targetY) => {
+            if (!rows || !rows.length) return null;
+            let best = rows[0][0];
+            let bestDist = Infinity;
+            for (let i = 0; i < rows.length; i++) {
+              const item = rows[i][0];
+              const d = Math.abs(item.cy - targetY);
+              if (d < bestDist) { bestDist = d; best = item; }
+            }
+            return best ? best.el : null;
+          };
+          const rememberSubFocus = (el) => {
+            if (!el || !state.sidebarTab || typeof _lastSidebarSubFocusByTab === "undefined") return;
+            const dfId = el.getAttribute ? el.getAttribute("data-df-id") : null;
+            const elId = el.id || null;
+            if (dfId || (elId && elId !== "sidebarSubResetBtn" && elId !== "sidebarSubBackBtn")) {
+              _lastSidebarSubFocusByTab[state.sidebarTab] = { dfId: dfId || null, id: elId || null };
+            }
+          };
+
+          const headerItems = sbHeader
+            ? Array.from(sbHeader.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isSidebarItemVisible).map(el => {
+                const r = getSpatialLayoutBox(el);
+                return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+              }).sort((a, b) => a.r.left - b.r.left)
+            : [];
+          const leftRows = groupSidebarItemsIntoRows(sbBody);
+          const rightRows = (sbDrawer && sbDrawer.classList.contains("has-subpanel")) ? groupSidebarItemsIntoRows(sbSub) : [];
+          const inSbHeader = Boolean(sbHeader && sbHeader.contains(currentSpatialEl));
+          const inSbBody = Boolean(sbBody && sbBody.contains(currentSpatialEl));
+          const inSbSub = Boolean(sbSub && sbSub.contains(currentSpatialEl));
+
+          if (inSbHeader) {
+            const hIdx = headerItems.findIndex(it => it.el === currentSpatialEl);
+            if (dir === "left") {
+              window._sbPrefXLeftCol = null;
+              window._sbPrefXRightCol = null;
+              if (hIdx > 0) {
+                setSpatialFocus(headerItems[hIdx - 1].el, !suppressScroll, "left");
+              } else if (typeof closeFilterSidebar === "function") {
                 closeFilterSidebar();
               }
               return;
             }
-            if (dir === "left") {
+            if (dir === "right") {
+              window._sbPrefXLeftCol = null;
+              window._sbPrefXRightCol = null;
+              if (hIdx !== -1 && hIdx + 1 < headerItems.length) {
+                setSpatialFocus(headerItems[hIdx + 1].el, !suppressScroll, "right");
+              } else if (rightRows.length > 0) {
+                if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
+                else setSpatialFocus(rightRows[0][0].el, true, "right");
+              }
               return;
             }
-            const leftRows = Array.from(document.querySelectorAll("#sidebarDrawerBody .sidebar-menu-row")).filter(el => list.includes(el));
-            const rowIdx = leftRows.indexOf(currentSpatialEl);
-            if (rowIdx !== -1) {
-              if (dir === "down") {
-                if (rowIdx + 1 < leftRows.length) {
-                  setSpatialFocus(leftRows[rowIdx + 1], true, "down");
+            if (dir === "down") {
+              const curCx = hIdx !== -1 ? headerItems[hIdx].cx : 0;
+              if (!leftRows.length && rightRows.length > 0) {
+                if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
+                else {
+                  const target = pickClosestByX(rightRows[0], curCx) || rightRows[0][0].el;
+                  setSpatialFocus(target, true, "down");
+                  rememberSubFocus(target);
                 }
-                return;
-              }
-              if (dir === "up") {
-                if (rowIdx > 0) {
-                  setSpatialFocus(leftRows[rowIdx - 1], true, "up");
-                } else {
-                  const sbHeaderBtn = document.querySelector("#filterSidebarDrawer .sidebar-header .sidebar-collapse-btn, #filterSidebarDrawer .sidebar-header .brand-logo");
-                  if (sbHeaderBtn && list.includes(sbHeaderBtn)) setSpatialFocus(sbHeaderBtn, true, "up");
+              } else if (rightRows.length > 0 && currentSpatialEl.id === "sidebarHeaderCloseBtn") {
+                if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
+                else {
+                  const target = pickClosestByX(rightRows[0], curCx) || rightRows[0][0].el;
+                  setSpatialFocus(target, true, "down");
+                  rememberSubFocus(target);
                 }
-                return;
+              } else if (leftRows.length > 0) {
+                const target = pickClosestByX(leftRows[0], curCx) || leftRows[0][0].el;
+                setSpatialFocus(target, true, "down");
+              } else if (rightRows.length > 0) {
+                if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
+                else {
+                  const target = rightRows[0][0].el;
+                  setSpatialFocus(target, true, "down");
+                  rememberSubFocus(target);
+                }
               }
+              return;
             }
-          } else if (inRightSubCol && (dir === "left" || dir === "right")) {
-            const curSubBox = getSpatialLayoutBox(currentSpatialEl);
-            const rightPanelItems = Array.from(document.querySelectorAll("#sidebarRightSubPanel " + FOCUSABLE_SELECTOR)).filter(el => list.includes(el));
-            if (dir === "left") {
-              const hasLeftNeighborInSubPanel = rightPanelItems.some(cand => {
-                if (cand === currentSpatialEl) return false;
-                const r = getSpatialLayoutBox(cand);
-                const vOverlap = Math.min(curSubBox.bottom, r.bottom) - Math.max(curSubBox.top, r.top);
-                const isSameRow = vOverlap > 4 || Math.abs((r.top + r.height / 2) - (curSubBox.top + curSubBox.height / 2)) < Math.max(curSubBox.height, r.height) * 0.65;
-                return isSameRow && (r.left + r.width / 2) < (curSubBox.left + curSubBox.width / 2) - 6;
-              });
-              if (!hasLeftNeighborInSubPanel) {
-                if (typeof closeSidebarSubPanelToMain === "function") {
-                  closeSidebarSubPanelToMain();
+            if (dir === "up") return;
+          }
+
+          if (inSbBody && leftRows.length > 0) {
+            let rIdx = -1;
+            let cIdx = -1;
+            for (let r = 0; r < leftRows.length; r++) {
+              const c = leftRows[r].findIndex(it => it.el === currentSpatialEl);
+              if (c !== -1) { rIdx = r; cIdx = c; break; }
+            }
+            if (rIdx !== -1) {
+              const curItem = leftRows[rIdx][cIdx];
+              if (dir === "up" || dir === "down") {
+                const prefX = (typeof window._sbPrefXLeftCol === "number") ? window._sbPrefXLeftCol : curItem.cx;
+                window._sbPrefXLeftCol = prefX;
+                if (dir === "up") {
+                  if (rIdx > 0) {
+                    const target = pickClosestByX(leftRows[rIdx - 1], prefX);
+                    if (target) {
+                      setSpatialFocus(target, true, "up");
+                    }
+                  } else if (headerItems.length > 0) {
+                    const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[0].el;
+                    setSpatialFocus(hdrTarget, true, "up");
+                  }
+                  return;
+                }
+                if (dir === "down") {
+                  if (rIdx + 1 < leftRows.length) {
+                    const target = pickClosestByX(leftRows[rIdx + 1], prefX);
+                    if (target) {
+                      setSpatialFocus(target, true, "down");
+                    }
+                  }
                   return;
                 }
               }
-            } else if (dir === "right") {
-              const hasRightNeighborInSubPanel = rightPanelItems.some(cand => {
-                if (cand === currentSpatialEl) return false;
-                const r = getSpatialLayoutBox(cand);
-                const vOverlap = Math.min(curSubBox.bottom, r.bottom) - Math.max(curSubBox.top, r.top);
-                const isSameRow = vOverlap > 4 || Math.abs((r.top + r.height / 2) - (curSubBox.top + curSubBox.height / 2)) < Math.max(curSubBox.height, r.height) * 0.65;
-                return isSameRow && (r.left + r.width / 2) > (curSubBox.left + curSubBox.width / 2) + 6;
-              });
-              if (!hasRightNeighborInSubPanel && typeof closeFilterSidebar === "function") {
-                closeFilterSidebar();
+              if (dir === "left") {
+                window._sbPrefXLeftCol = null;
+                if (cIdx > 0) {
+                  setSpatialFocus(leftRows[rIdx][cIdx - 1].el, true, "left");
+                } else if (typeof closeFilterSidebar === "function") {
+                  closeFilterSidebar();
+                }
+                return;
+              }
+              if (dir === "right") {
+                window._sbPrefXLeftCol = null;
+                window._sbPrefXRightCol = null;
+                if (cIdx + 1 < leftRows[rIdx].length) {
+                  setSpatialFocus(leftRows[rIdx][cIdx + 1].el, true, "right");
+                  return;
+                }
+                const sbCat = currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-sb-cat") : null;
+                if (sbCat && typeof switchSidebarCategoryTab === "function") {
+                  isKeyboardNavActive = true;
+                  switchSidebarCategoryTab(sbCat, "force");
+                  return;
+                }
+                if (rightRows.length > 0) {
+                  if (typeof focusFirstSidebarFilterOption === "function") {
+                    focusFirstSidebarFilterOption();
+                  } else {
+                    const subTarget = pickClosestByY(rightRows, curItem.cy) || rightRows[0][0].el;
+                    if (subTarget) {
+                      setSpatialFocus(subTarget, true, "right");
+                      rememberSubFocus(subTarget);
+                    }
+                  }
+                }
                 return;
               }
             }
+          }
+
+          if (inSbSub && rightRows.length > 0) {
+            let rIdx = -1;
+            let cIdx = -1;
+            for (let r = 0; r < rightRows.length; r++) {
+              const c = rightRows[r].findIndex(it => it.el === currentSpatialEl);
+              if (c !== -1) { rIdx = r; cIdx = c; break; }
+            }
+            if (rIdx !== -1) {
+              const curItem = rightRows[rIdx][cIdx];
+              if (dir === "up" || dir === "down") {
+                const prefX = (typeof window._sbPrefXRightCol === "number") ? window._sbPrefXRightCol : curItem.cx;
+                window._sbPrefXRightCol = prefX;
+                if (dir === "up") {
+                  if (rIdx > 0) {
+                    const target = pickClosestByX(rightRows[rIdx - 1], prefX);
+                    if (target) {
+                      setSpatialFocus(target, true, "up");
+                      rememberSubFocus(target);
+                    }
+                  } else if (headerItems.length > 0) {
+                    const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[headerItems.length - 1].el;
+                    setSpatialFocus(hdrTarget, true, "up");
+                  }
+                  return;
+                }
+                if (dir === "down") {
+                  if (rIdx + 1 < rightRows.length) {
+                    const target = pickClosestByX(rightRows[rIdx + 1], prefX);
+                    if (target) {
+                      setSpatialFocus(target, true, "down");
+                      rememberSubFocus(target);
+                    }
+                  }
+                  return;
+                }
+              }
+              if (dir === "left") {
+                window._sbPrefXRightCol = null;
+                window._sbPrefXLeftCol = null;
+                if (cIdx > 0) {
+                  const target = rightRows[rIdx][cIdx - 1].el;
+                  setSpatialFocus(target, true, "left");
+                  rememberSubFocus(target);
+                  return;
+                }
+                rememberSubFocus(currentSpatialEl);
+                if (typeof closeSidebarSubPanelToMain === "function") {
+                  closeSidebarSubPanelToMain();
+                }
+                return;
+              }
+              if (dir === "right") {
+                window._sbPrefXRightCol = null;
+                if (cIdx + 1 < rightRows[rIdx].length) {
+                  const target = rightRows[rIdx][cIdx + 1].el;
+                  setSpatialFocus(target, true, "right");
+                  rememberSubFocus(target);
+                }
+                return;
+              }
+            }
+          }
+
+          // Fallback innerhalb der offenen linken Sidebar (falls Fokus noch nicht in einer Spalte lag)
+          const fallbackSb = (rightRows.length > 0 && !leftRows.length)
+            ? rightRows[0][0].el
+            : (document.getElementById("sidebarCatTab_genres") || (leftRows[0] && leftRows[0][0].el) || (headerItems[0] && headerItems[0].el));
+          if (fallbackSb) {
+            setSpatialFocus(fallbackSb, true, dir);
+            return;
           }
         }
 
@@ -2353,9 +2606,9 @@
             setSpatialFocus(sInp, true);
             return true;
           }
-          const activeTab = document.querySelector(".media-mode-tab.active-movie, .media-mode-tab.active-series, .media-mode-tab");
-          if (activeTab && list.includes(activeTab)) {
-            setSpatialFocus(activeTab, true);
+          const switchableTab = document.querySelector(".media-mode-tab:not(.active-movie):not(.active-series)");
+          if (switchableTab && list.includes(switchableTab)) {
+            setSpatialFocus(switchableTab, true);
             return true;
           }
           const menuBtn = document.getElementById("sidebarToggleBtn");
@@ -2598,7 +2851,10 @@
               setSpatialFocus(acItems[acIdx + 1], true, "down");
               return;
             }
-            const firstBelowCard = document.querySelector("#resultsGridContainer .card, .floating-filter-bar .f-pill, #appRoot .card");
+            const firstBelowCard =
+              document.querySelector("#resultsGridContainer .card") ||
+              document.querySelector("#appRoot .card") ||
+              document.querySelector(".floating-filter-bar .f-pill");
             if (firstBelowCard && list.includes(firstBelowCard)) {
               closeAutocomplete();
               setSpatialFocus(firstBelowCard, true, "down");
@@ -2712,7 +2968,9 @@
             return;
           }
           if (dir === "down") {
-            const firstGenreChip = document.querySelector("#searchGenreDropdownOverlay.open .genre-overlay-chip.active, #searchGenreDropdownOverlay.open .genre-overlay-chip");
+            const firstGenreChip =
+              document.querySelector("#searchGenreDropdownOverlay.open .genre-overlay-chip.active") ||
+              document.querySelector("#searchGenreDropdownOverlay.open .genre-overlay-chip");
             if (firstGenreChip && list.includes(firstGenreChip)) {
               setSpatialFocus(firstGenreChip, !suppressScroll);
               return;
@@ -2722,23 +2980,35 @@
               setSpatialFocus(firstAc, !suppressScroll);
               return;
             }
-            // Wenn die Detailansicht (#modalRoot) offen ist, springt Runter aus der Kopfzeile sauber in die aktive Detail-Zone!
+            // Wenn die Detailansicht (#modalRoot) offen ist, springt Runter aus der Kopfzeile (z. B. Zurück-Button) direkt auf den Trailer-Button!
             const openModalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
             if (openModalBackdrop) {
               const isDetailClosed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
               if (isDetailClosed) {
                 const bodyTarget = openModalBackdrop.querySelector("#detailContentBodyEl .detail-info-focus-box, #detailContentBodyEl .detail-credits-drawer-toggle, #detailContentBodyEl .detail-credit-pill, #detailContentBodyEl .btn-stream-clean, #detailContentBodyEl .season-tab-btn, #detailContentBodyEl .ep-title, #detailContentBodyEl .detail-cast-card, #detailContentBodyEl .detail-sim-card");
                 if (bodyTarget && (list.includes(bodyTarget) || bodyTarget.offsetParent !== null)) {
-                  setSpatialFocus(bodyTarget, true, "down");
+                  setSpatialFocus(bodyTarget, openModalBackdrop.scrollTop > 4, "down");
                   return;
                 }
               }
               if (openModalBackdrop.scrollTop > 2 && typeof scrollDetailModalToHeroStageTopClient === "function") {
                 scrollDetailModalToHeroStageTopClient();
               }
-              const modalStageTarget = openModalBackdrop.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn, .detail-btn-play-white, .detail-btn-glass, .detail-kicker-link, .detail-meta-link");
-              if (modalStageTarget && (list.includes(modalStageTarget) || modalStageTarget.offsetParent !== null)) {
-                setSpatialFocus(modalStageTarget, true, "down");
+              const isStageBtnVisible = (el) => Boolean(
+                el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null && getCachedSpatialRect(el).width > 4
+              );
+              const stageDownPriority = [
+                openModalBackdrop.querySelector("#detailTrailerBtn"),
+                openModalBackdrop.querySelector("#detailPrimaryPlayBtn"),
+                openModalBackdrop.querySelector("#modalWishlistBtn"),
+                openModalBackdrop.querySelector(".detail-btn-play-white"),
+                openModalBackdrop.querySelector(".detail-btn-glass"),
+                openModalBackdrop.querySelector(".detail-kicker-link"),
+                openModalBackdrop.querySelector(".detail-meta-link")
+              ];
+              const modalStageTarget = stageDownPriority.find(isStageBtnVisible) || null;
+              if (modalStageTarget) {
+                setSpatialFocus(modalStageTarget, false, "down");
                 return;
               }
             }
@@ -2802,6 +3072,10 @@
             }
           };
           const focusActiveElevatorTabBtn = () => {
+            if (typeof closeRightMenuSubPanelClient === "function") {
+              closeRightMenuSubPanelClient(true);
+              return true;
+            }
             const activeTabBtn = document.getElementById(state.rightMenuTab === "recent" ? "tvElevBtnRecent" : "tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch");
             if (activeTabBtn) {
               setSpatialFocus(activeTabBtn, false, "right");
@@ -2822,19 +3096,29 @@
               }
               return;
             }
+            // Gespiegelt zur linken Sidebar:
+            // - Links (←) öffnet das ausgewählte Untermenü (#rightMenuSubPanel) bzw. springt hinein
+            // - Rechts (→) schließt das rechte Menü sauber zur rechten Bildschirmkante hin!
             if (dir === "left") {
+              const rmTab = currentSpatialEl && currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-rm-tab") : null;
+              if (rmTab && typeof toggleRightMenuSubPanelClient === "function") {
+                toggleRightMenuSubPanelClient(rmTab, true);
+                return;
+              }
               if (elevContainer && elevContainer.classList.contains("has-subpanel")) {
                 const subPanelEl = document.getElementById("rightMenuSubPanel");
-                const firstSubTarget = subPanelEl ? subPanelEl.querySelector(".rm-entry-card, .rm-ctrl-select, .btn") : null;
+                const firstSubTarget = subPanelEl
+                  ? (subPanelEl.querySelector(".rm-entry-card") || subPanelEl.querySelector(".rm-ctrl-select") || subPanelEl.querySelector(".rm-ctrl-input") || subPanelEl.querySelector(".btn"))
+                  : null;
                 if (firstSubTarget) {
                   setSpatialFocus(firstSubTarget, false, "left");
                   return;
                 }
               }
-              returnFocusToCatalogFromRightMenu();
               return;
             }
             if (dir === "right") {
+              returnFocusToCatalogFromRightMenu();
               return;
             }
           } else {
@@ -2927,9 +3211,7 @@
                   } else {
                     setSpatialFocus(hostCard, false, "left");
                   }
-                  return;
                 }
-                returnFocusToCatalogFromRightMenu();
                 return;
               }
             } else {
@@ -2954,8 +3236,6 @@
                 }
                 if (dir === "right") {
                   focusActiveElevatorTabBtn();
-                } else {
-                  returnFocusToCatalogFromRightMenu();
                 }
                 return;
               }
@@ -2996,22 +3276,7 @@
           }
         }
 
-        // Deterministische Links/Rechts-Steuerung im Sidebar-Header (.sidebar-header) inkl. Sidebar-Logo (#sidebarBrandLogo)
-        const inSidebarHeader = Boolean(currentSpatialEl.closest && currentSpatialEl.closest(".sidebar-header"));
-        if (inSidebarHeader && (dir === "left" || dir === "right")) {
-          const sbHeaderEl = currentSpatialEl.closest(".sidebar-header");
-          const sbHeaderItems = Array.from(sbHeaderEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => list.includes(el));
-          const shIdx = sbHeaderItems.indexOf(currentSpatialEl);
-          if (shIdx !== -1) {
-            const nextShIdx = dir === "right" ? shIdx + 1 : shIdx - 1;
-            if (nextShIdx >= 0 && nextShIdx < sbHeaderItems.length) {
-              setSpatialFocus(sbHeaderItems[nextShIdx], !suppressScroll, dir);
-            } else if (dir === "right" && typeof closeFilterSidebar === "function") {
-              closeFilterSidebar();
-            }
-            return;
-          }
-        }
+        // Sidebar-Header wird bereits im zentralen 2D-Sidebar-Engine-Block behandelt.
 
         // Deterministische 2D-Navigation innerhalb der Filter-/Sortierleiste (.floating-filter-bar):
         // Links/Rechts läuft lückenlos Element für Element über Modus, Anbieter, Sortierung, Reset, Zufall, Welten & aktive Pills;
@@ -3190,8 +3455,6 @@
               // Am oberen/unteren Rand der Fokus-Box: Fokus-Gruppe verlassen und direkt in die nächste Sektion / Bühne weitergehen
               activeFocusBox.removeAttribute("data-focus-group-active");
               activeFocusBox.classList.remove("is-focus-group-active");
-              const hintEl = document.getElementById("detailCreditsFocusHintEl");
-              if (hintEl) hintEl.textContent = "OK · Auswählen";
             }
           }
 
@@ -3239,7 +3502,7 @@
                       preferred = ghosts[ghosts.length - 1] || rowEl.querySelector(".stream-more-btn") || null;
                     }
                   } else if (cl && cl.contains("delivery-pill-btn")) {
-                    preferred = rowEl.querySelector(".delivery-pill-btn.active, .delivery-pill-btn") || rowEl.querySelector(".btn-stream-clean");
+                    preferred = rowEl.querySelector(".delivery-pill-btn.active") || rowEl.querySelector(".delivery-pill-btn") || rowEl.querySelector(".btn-stream-clean");
                   }
                   const rowControls = getVisibleInModalContainer(rowEl);
                   if (preferred && rowControls.includes(preferred)) return preferred;
@@ -3279,30 +3542,15 @@
           const inDetailBody = Boolean(detailContentBody && detailContentBody.contains(currentSpatialEl));
 
           if (inDetailStage && (dir === "up" || dir === "down")) {
-            const stageEls = getVisibleInModalContainer(detailHeroStage);
-            const curStageBox = getSpatialLayoutBox(currentSpatialEl);
-            const curStageCy = curStageBox.top + curStageBox.height / 2;
-            const curStageCx = curStageBox.left + curStageBox.width / 2;
-            const stageCandidates = stageEls.filter(cand => {
-              if (cand === currentSpatialEl) return false;
-              const r = getSpatialLayoutBox(cand);
-              const cCy = r.top + r.height / 2;
-              return dir === "up" ? (cCy < curStageCy - 12 && r.bottom <= curStageBox.top + 10) : (cCy > curStageCy + 12 && r.top >= curStageBox.bottom - 10);
-            });
-            if (stageCandidates.length > 0) {
-              let bestStageEl = stageCandidates[0];
-              let bestStageScore = Infinity;
-              for (let i = 0; i < stageCandidates.length; i++) {
-                const r = getSpatialLayoutBox(stageCandidates[i]);
-                const vDist = dir === "up" ? Math.max(0, curStageBox.top - r.bottom) : Math.max(0, r.top - curStageBox.bottom);
-                const nearestX = Math.max(r.left, Math.min(curStageCx, r.right));
-                const s = vDist + Math.abs(nearestX - curStageCx) * 1.4;
-                if (s < bestStageScore) { bestStageScore = s; bestStageEl = stageCandidates[i]; }
-              }
-              setSpatialFocus(bestStageEl, !suppressScroll, dir);
-              return;
-            }
-            if (dir === "up") {
+            const isStageCtrlVisible = (el) => {
+              if (!el || el.disabled || el.hidden || el.style.display === "none" || el.style.visibility === "hidden") return false;
+              if (el.offsetParent === null) return false;
+              const r = getCachedSpatialRect(el);
+              if (r.width <= 4 || r.height <= 4) return false;
+              const cs = window.getComputedStyle(el);
+              return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0" && cs.pointerEvents !== "none";
+            };
+            const resolveDetailTopHeaderTarget = () => {
               const isHeaderElActuallyVisible = (hEl) => {
                 if (!hEl || hEl.disabled || hEl.hidden || hEl.style.display === "none") return false;
                 const hr = getCachedSpatialRect(hEl);
@@ -3321,21 +3569,154 @@
                   topHeaderTarget = Array.from(topBarEl.querySelectorAll(FOCUSABLE_SELECTOR)).find(isHeaderElActuallyVisible) || null;
                 }
               }
-              if (topHeaderTarget) {
-                invalidateSpatialTickRectCache();
-                setSpatialFocus(topHeaderTarget, false, "up");
-                return;
-              }
-            } else if (dir === "down" && detailContentBody) {
-              // Vorhang sanft einklappen (Zone 0 -> Zone 1) & direkt auf das erste Element im Detail-Body fokussieren!
+              return topHeaderTarget;
+            };
+            const collapseStageToDetailBodyTop = () => {
+              if (!detailContentBody) return false;
               if (typeof setDetailCurtainZoneClient === "function") {
                 setDetailCurtainZoneClient(true);
-                invalidateSpatialTickRectCache();
               }
+              if (modalRootBackdrop && modalRootBackdrop.scrollTop !== 0) {
+                modalRootBackdrop.scrollTop = 0;
+              }
+              invalidateSpatialTickRectCache();
               const bodyEls = getVisibleInModalContainer(detailContentBody);
               if (bodyEls.length > 0) {
-                setSpatialFocus(bodyEls[0], true, "down");
-                return;
+                // Kein scrollIntoView während der Vorhang noch von 100dvh auf 0 kollabiert – sonst springt scrollTop viel zu weit nach unten!
+                setSpatialFocus(bodyEls[0], false, "down");
+                requestAnimationFrame(() => {
+                  if (modalRootBackdrop && modalRootBackdrop.scrollTop !== 0 && currentSpatialEl === bodyEls[0]) {
+                    modalRootBackdrop.scrollTop = 0;
+                  }
+                });
+                return true;
+              }
+              return false;
+            };
+
+            const descBoxEl = document.getElementById("modalHeaderOverviewEl");
+            if (descBoxEl && typeof syncExpandableDescriptionsOverflowClient === "function") {
+              syncExpandableDescriptionsOverflowClient(descBoxEl);
+            }
+            const descTranslateBtnEl = document.getElementById("modalHeaderTranslateBtn");
+            const descStageTarget = (descBoxEl && (descBoxEl.classList.contains("is-long-desc") || descBoxEl.classList.contains("is-expanded")) && isStageCtrlVisible(descBoxEl))
+              ? descBoxEl
+              : (isStageCtrlVisible(descTranslateBtnEl) ? descTranslateBtnEl : null);
+            const firstGenreTarget = Array.from(detailHeroStage.querySelectorAll("#detailMetaCleanEl .hero-meta-genre")).find(isStageCtrlVisible) || null;
+            const yearStageTarget = [detailHeroStage.querySelector("#detailMetaCleanEl .hero-meta-year")].find(isStageCtrlVisible) || null;
+            const trailerStageTarget = [
+              detailHeroStage.querySelector("#detailTrailerBtn"),
+              detailHeroStage.querySelector("#detailPrimaryPlayBtn"),
+              detailHeroStage.querySelector("#modalWishlistBtn"),
+              detailHeroStage.querySelector(".detail-btn-play-white"),
+              detailHeroStage.querySelector(".detail-btn-glass")
+            ].find(isStageCtrlVisible) || null;
+            const subPanelEl = currentSpatialEl.closest ? currentSpatialEl.closest("#detailDeliveryPopoverMount, #modalMoreActionsBox, #modalPosterPickerBox, #modalRemapMediaBox") : null;
+            const openSubPanelControls = Array.from(
+              detailHeroStage.querySelectorAll("#detailDeliveryPopoverMount, #modalMoreActionsBox, #modalPosterPickerBox, #modalRemapMediaBox")
+            ).flatMap(p => getVisibleInModalContainer(p));
+
+            const inActionGroup = Boolean(currentSpatialEl.closest && currentSpatialEl.closest("#detailActionPrimaryGroupEl"));
+            const inDescArea = Boolean(currentSpatialEl.id === "modalHeaderOverviewEl" || (currentSpatialEl.closest && currentSpatialEl.closest("#modalHeaderOverviewEl")));
+            const isOnGenreOrFsk = Boolean(
+              currentSpatialEl.closest && currentSpatialEl.closest("#detailMetaCleanEl") &&
+              currentSpatialEl.classList && (currentSpatialEl.classList.contains("hero-meta-genre") || currentSpatialEl.classList.contains("detail-meta-link"))
+            );
+            const isOnYear = Boolean(
+              currentSpatialEl.closest && currentSpatialEl.closest("#detailMetaCleanEl") &&
+              currentSpatialEl.classList && currentSpatialEl.classList.contains("hero-meta-year")
+            );
+            const inKickerArea = Boolean(currentSpatialEl.closest && currentSpatialEl.closest("#detailKickerEl"));
+
+            if (dir === "up") {
+              if (subPanelEl) {
+                const curSubBox = getSpatialLayoutBox(currentSpatialEl);
+                const subUps = getVisibleInModalContainer(subPanelEl).filter(c => c !== currentSpatialEl && getSpatialLayoutBox(c).bottom <= curSubBox.top + 8);
+                if (subUps.length > 0) {
+                  setSpatialFocus(subUps[subUps.length - 1], false, "up");
+                  return;
+                }
+                if (trailerStageTarget) {
+                  setSpatialFocus(trailerStageTarget, false, "up");
+                  return;
+                }
+              }
+              if (inActionGroup) {
+                const upTarget = descStageTarget || firstGenreTarget || yearStageTarget || resolveDetailTopHeaderTarget();
+                if (upTarget) {
+                  invalidateSpatialTickRectCache();
+                  setSpatialFocus(upTarget, false, "up");
+                  return;
+                }
+              } else if (inDescArea) {
+                const upTarget = firstGenreTarget || yearStageTarget || resolveDetailTopHeaderTarget();
+                if (upTarget) {
+                  invalidateSpatialTickRectCache();
+                  setSpatialFocus(upTarget, false, "up");
+                  return;
+                }
+              } else if (isOnGenreOrFsk) {
+                const upTarget = yearStageTarget || resolveDetailTopHeaderTarget();
+                if (upTarget) {
+                  invalidateSpatialTickRectCache();
+                  setSpatialFocus(upTarget, false, "up");
+                  return;
+                }
+              } else if (isOnYear || inKickerArea) {
+                const topHeaderTarget = resolveDetailTopHeaderTarget();
+                if (topHeaderTarget) {
+                  invalidateSpatialTickRectCache();
+                  setSpatialFocus(topHeaderTarget, false, "up");
+                  return;
+                }
+              } else {
+                const fallbackUp = resolveDetailTopHeaderTarget();
+                if (fallbackUp) {
+                  invalidateSpatialTickRectCache();
+                  setSpatialFocus(fallbackUp, false, "up");
+                  return;
+                }
+              }
+            } else if (dir === "down") {
+              if (inKickerArea) {
+                const downTarget = yearStageTarget || firstGenreTarget || descStageTarget || trailerStageTarget;
+                if (downTarget) {
+                  setSpatialFocus(downTarget, false, "down");
+                  return;
+                }
+              } else if (isOnYear) {
+                const downTarget = firstGenreTarget || descStageTarget || trailerStageTarget;
+                if (downTarget) {
+                  setSpatialFocus(downTarget, false, "down");
+                  return;
+                }
+              } else if (isOnGenreOrFsk) {
+                const downTarget = descStageTarget || trailerStageTarget;
+                if (downTarget) {
+                  setSpatialFocus(downTarget, false, "down");
+                  return;
+                }
+              } else if (inDescArea) {
+                if (trailerStageTarget) {
+                  setSpatialFocus(trailerStageTarget, false, "down");
+                  return;
+                }
+              } else if (inActionGroup) {
+                if (openSubPanelControls.length > 0) {
+                  setSpatialFocus(openSubPanelControls[0], false, "down");
+                  return;
+                }
+                if (collapseStageToDetailBodyTop()) return;
+              } else if (subPanelEl) {
+                const curSubBox = getSpatialLayoutBox(currentSpatialEl);
+                const subDowns = getVisibleInModalContainer(subPanelEl).filter(c => c !== currentSpatialEl && getSpatialLayoutBox(c).top >= curSubBox.bottom - 8);
+                if (subDowns.length > 0) {
+                  setSpatialFocus(subDowns[0], false, "down");
+                  return;
+                }
+                if (collapseStageToDetailBodyTop()) return;
+              } else {
+                if (collapseStageToDetailBodyTop()) return;
               }
             }
           }
@@ -3406,7 +3787,12 @@
               } else if (typeof scrollDetailModalToHeroStageTopClient === "function") {
                 scrollDetailModalToHeroStageTopClient();
               }
-              const stageReturnTarget = detailHeroStage.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn, .detail-btn-play-white, .detail-btn-glass");
+              const stageReturnTarget =
+                detailHeroStage.querySelector("#detailPrimaryPlayBtn") ||
+                detailHeroStage.querySelector("#detailTrailerBtn") ||
+                detailHeroStage.querySelector("#modalWishlistBtn") ||
+                detailHeroStage.querySelector(".detail-btn-play-white") ||
+                detailHeroStage.querySelector(".detail-btn-glass");
               if (stageReturnTarget) {
                 setSpatialFocus(stageReturnTarget, false, "up");
                 return;
@@ -4234,7 +4620,12 @@
                 modalBackdrop.scrollTo({ top: 0, behavior: getSpatialScrollBehaviorClient() });
               }
               invalidateSpatialTickRectCache();
-              const topModalBtn = document.querySelector("#detailHeroStageEl #detailPrimaryPlayBtn, #detailHeroStageEl .detail-btn-play-white, #detailHeroStageEl .detail-btn-glass") || getVisibleFocusables()[0];
+              const topModalBtn =
+                document.querySelector("#detailHeroStageEl #detailPrimaryPlayBtn") ||
+                document.querySelector("#detailHeroStageEl #detailTrailerBtn") ||
+                document.querySelector("#detailHeroStageEl .detail-btn-play-white") ||
+                document.querySelector("#detailHeroStageEl .detail-btn-glass") ||
+                getVisibleFocusables()[0];
               if (topModalBtn) jumpSpatialFocus(topModalBtn, false, "up");
               if (typeof showHudToast === "function") showHudToast("⬆️ Übersicht der Detailansicht");
             } else {
@@ -4481,6 +4872,7 @@
           }
           const markJsBackHandled = () => {
             window._tpLastJsBackHandledAt = Date.now();
+            if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
           };
           cancelModalArrowHold();
           resetVerticalTurboStreakClient();
@@ -4498,8 +4890,15 @@
             ev.stopPropagation();
             return;
           }
-          if (state.sidebarOpen && state.sidebarSubPanelOpen && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#sidebarRightSubPanel")) {
-            if (typeof closeSidebarSubPanelToMain === "function") closeSidebarSubPanelToMain();
+          if (isManualNoTmdbModalOpenClient() && typeof closeManualNoTmdbConfirmModalClient === "function") {
+            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+            closeManualNoTmdbConfirmModalClient();
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
+          if (document.getElementById("lightboxRoot")?.firstElementChild) {
+            if (typeof closeLightbox === "function") closeLightbox();
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -4517,9 +4916,9 @@
             ev.preventDefault();
             return;
           }
-          if (isManualNoTmdbModalOpenClient() && typeof closeManualNoTmdbConfirmModalClient === "function") {
-            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
-            closeManualNoTmdbConfirmModalClient();
+          const spotlightRoot = document.getElementById("personSpotlightOverlayRoot");
+          if (spotlightRoot && spotlightRoot.firstElementChild && typeof closePersonSpotlightOverlayClient === "function") {
+            closePersonSpotlightOverlayClient(ev);
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -4527,60 +4926,6 @@
           if (document.getElementById("subModalOverlayRoot")?.firstElementChild && typeof closeSubModalOverlayClient === "function") {
             if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
             closeSubModalOverlayClient();
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          if (currentSpatialEl && (currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer")) {
-            state.heroActionsEngaged = false;
-            const box = document.getElementById("heroActionsBox");
-            if (box) box.classList.remove("engaged");
-            const actCard = document.querySelector('.hero-thumb-card[data-hero-card="' + state.heroIndex + '"]') || document.querySelector(".hero-thumb-card.active");
-            if (actCard) setSpatialFocus(actCard, false);
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          if (currentSpatialEl && isCardSubElement(currentSpatialEl)) {
-            const parentCard = currentSpatialEl.closest(".card");
-            clearCardSubnavState(null);
-            if (parentCard) setSpatialFocus(parentCard, false);
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          const elevForEsc = document.getElementById("tvQuickJumpElevator");
-          const isElevOpenForEsc = Boolean(
-            elevForEsc && (
-              elevForEsc.classList.contains("has-subpanel") ||
-              elevForEsc.classList.contains("is-visible") ||
-              elevForEsc.classList.contains("is-hover-expanded") ||
-              (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))
-            )
-          );
-          if (isElevOpenForEsc) {
-            if ((elevForEsc.classList.contains("has-subpanel") || (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel"))) && typeof closeRightMenuSubPanelClient === "function") {
-              closeRightMenuSubPanelClient(true);
-              markJsBackHandled();
-              ev.preventDefault();
-              return;
-            }
-            if (typeof closeRightMenuOverlayClient === "function") {
-              closeRightMenuOverlayClient(null, true);
-            } else {
-              if (elevForEsc) elevForEsc.classList.remove("is-visible", "is-hover-expanded", "has-subpanel");
-              if (typeof closeRightMenuSubPanelClient === "function") closeRightMenuSubPanelClient(false);
-            }
-            if (lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl)) {
-              setSpatialFocus(lastElevatorReturnEl, true, "left");
-            }
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          const spotlightRoot = document.getElementById("personSpotlightOverlayRoot");
-          if (spotlightRoot && spotlightRoot.firstElementChild && typeof closePersonSpotlightOverlayClient === "function") {
-            closePersonSpotlightOverlayClient(ev);
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -4601,6 +4946,18 @@
             ev.preventDefault();
             return;
           }
+          const sidebarDrawerForEsc = document.getElementById("filterSidebarDrawer");
+          if (state.sidebarOpen || (sidebarDrawerForEsc && sidebarDrawerForEsc.classList.contains("open"))) {
+            const hasSubPanelForEsc = Boolean(state.sidebarTab || (sidebarDrawerForEsc && sidebarDrawerForEsc.classList.contains("has-subpanel")));
+            if (hasSubPanelForEsc && typeof closeSidebarSubPanelToMain === "function") {
+              closeSidebarSubPanelToMain();
+            } else if (typeof closeFilterSidebar === "function") {
+              closeFilterSidebar(false);
+            }
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
           if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) {
             if (typeof closeSearchGenreDropdownOverlay === "function") closeSearchGenreDropdownOverlay();
             markJsBackHandled();
@@ -4614,8 +4971,10 @@
               if (activeEl) activeEl.value = "";
               if (typeof closeAutocomplete === "function") closeAutocomplete();
             }
-            if (typeof collapseMobileSearchBarClient === "function") {
-              collapseMobileSearchBarClient(true);
+            if (typeof clearSearchBarFocusStateClient === "function") {
+              clearSearchBarFocusStateClient(true, true);
+            } else if (typeof collapseMobileSearchBarClient === "function") {
+              collapseMobileSearchBarClient(null);
             }
             if (activeEl && typeof activeEl.blur === "function") activeEl.blur();
             markJsBackHandled();
@@ -4629,7 +4988,8 @@
             return;
           }
           if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded") && !String(document.getElementById("searchInput")?.value || "").trim()) {
-            if (typeof collapseMobileSearchBarClient === "function") collapseMobileSearchBarClient(true);
+            if (typeof clearSearchBarFocusStateClient === "function") clearSearchBarFocusStateClient(true, true);
+            else if (typeof collapseMobileSearchBarClient === "function") collapseMobileSearchBarClient(null);
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -4641,10 +5001,67 @@
             return;
           }
           if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+          if (document.getElementById("modalRoot")?.firstElementChild) {
+            if (typeof closeOpenDetailSubPanelClient === "function" && closeOpenDetailSubPanelClient()) {
+              markJsBackHandled();
+              ev.preventDefault();
+              return;
+            }
+            if (typeof closeDetailModal === "function") closeDetailModal();
+            else goBack();
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
+          const elevForEsc = document.getElementById("tvQuickJumpElevator");
+          const isElevOpenForEsc = Boolean(
+            elevForEsc &&
+            !elevForEsc.classList.contains("is-dismissed") && (
+              elevForEsc.classList.contains("has-subpanel") ||
+              elevForEsc.classList.contains("is-visible") ||
+              elevForEsc.classList.contains("is-hover-expanded") ||
+              (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))
+            )
+          );
+          if (isElevOpenForEsc) {
+            if ((elevForEsc.classList.contains("has-subpanel") || state.rightMenuTab || (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel"))) && typeof closeRightMenuSubPanelClient === "function") {
+              closeRightMenuSubPanelClient(true);
+              markJsBackHandled();
+              ev.preventDefault();
+              return;
+            }
+            if (typeof closeRightMenuOverlayClient === "function") {
+              closeRightMenuOverlayClient(null, true);
+            } else {
+              if (elevForEsc) elevForEsc.classList.remove("is-visible", "is-hover-expanded", "has-subpanel");
+              if (typeof closeRightMenuSubPanelClient === "function") closeRightMenuSubPanelClient(false);
+            }
+            if (lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && (isKeyboardNavActive || (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()))) {
+              setSpatialFocus(lastElevatorReturnEl, true, "left");
+            }
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
+          if (currentSpatialEl && (currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer" || currentSpatialEl.id === "heroBtnWishlist")) {
+            state.heroActionsEngaged = false;
+            const box = document.getElementById("heroActionsBox");
+            if (box) box.classList.remove("engaged");
+            const actDot = document.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]') || document.querySelector(".hero-dot.active");
+            if (actDot) setSpatialFocus(actDot, false);
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
+          if (currentSpatialEl && isCardSubElement(currentSpatialEl)) {
+            const parentCard = currentSpatialEl.closest(".card");
+            clearCardSubnavState(null);
+            if (parentCard) setSpatialFocus(parentCard, false);
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
           if (
-            document.getElementById("modalRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            state.sidebarOpen ||
             (Array.isArray(state.history) && state.history.length > 0) ||
             state.isSearchMode ||
             (state.currentView && state.currentView !== "discover") ||
@@ -4659,8 +5076,8 @@
           if (scrolledPastHero) {
             if (typeof animateHeroCatalogSnapScrollClient === "function" && typeof isHeroStageAvailableForCurrentViewClient === "function" && isHeroStageAvailableForCurrentViewClient() && !state.heroHidden) {
               animateHeroCatalogSnapScrollClient(0);
-              const actHeroCard = document.querySelector('.hero-thumb-card[data-hero-card="' + state.heroIndex + '"]') || document.querySelector(".hero-thumb-card.active") || document.querySelector(".hero-thumb-card");
-              if (actHeroCard) setSpatialFocus(actHeroCard, false);
+              const actHeroDot = document.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]') || document.querySelector(".hero-dot.active") || document.querySelector(".hero-dot");
+              if (actHeroDot) setSpatialFocus(actHeroDot, false);
             } else {
               window.scrollTo({ top: 0, behavior: "auto" });
               if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
@@ -4815,6 +5232,115 @@
           }
         }
 
+        // Innovative Tastatur-Power-Funktionen bei geöffneter linker Sidebar (#filterSidebarDrawer):
+        // Tab-Fokusfalle, Home/End, PageUp/PageDown, Leertaste = 3-Zustands-Filter (○ → ✓ → ✕ → ○), A–Z = direkter Buchstabensprung!
+        const isLeftSidebarTopForKeys = Boolean(
+          !isTypingInInput &&
+          state.sidebarOpen &&
+          document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
+          !document.getElementById("customDialogRoot")?.firstElementChild &&
+          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
+          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
+          !document.getElementById("lightboxRoot")?.firstElementChild &&
+          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+        );
+        if (isLeftSidebarTopForKeys) {
+          const sbDrawer = document.getElementById("filterSidebarDrawer");
+          const sbSub = document.getElementById("sidebarRightSubPanel");
+          const sbBody = document.getElementById("sidebarDrawerBody");
+          const sbVisibleAll = getVisibleFocusables().filter(el => sbDrawer && sbDrawer.contains(el));
+
+          if (ev.key === "Tab" && sbVisibleAll.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const curIdx = sbVisibleAll.indexOf(currentSpatialEl);
+            const nextIdx = ev.shiftKey
+              ? (curIdx <= 0 ? sbVisibleAll.length - 1 : curIdx - 1)
+              : (curIdx === -1 || curIdx >= sbVisibleAll.length - 1 ? 0 : curIdx + 1);
+            setSpatialFocus(sbVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
+            return;
+          }
+
+          const inSbSubKey = Boolean(sbSub && currentSpatialEl && sbSub.contains(currentSpatialEl));
+          const activeColEl = inSbSubKey ? sbSub : ((sbBody && sbBody.offsetParent !== null) ? sbBody : sbSub);
+          const colItems = activeColEl ? sbVisibleAll.filter(el => activeColEl.contains(el)) : sbVisibleAll;
+
+          if (ev.key === "Home" && colItems.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setSpatialFocus(colItems[0], true, "up");
+            return;
+          }
+          if (ev.key === "End" && colItems.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setSpatialFocus(colItems[colItems.length - 1], true, "down");
+            return;
+          }
+          if (ev.key === "PageDown" || ev.key === "ChannelDown") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            for (let s = 0; s < 6; s++) moveSpatialFocus("down", false, true);
+            return;
+          }
+          if (ev.key === "PageUp" || ev.key === "ChannelUp") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            for (let s = 0; s < 6; s++) moveSpatialFocus("up", false, true);
+            return;
+          }
+          const isSbSpaceKey = (ev.code === "Space" || ev.key === " ") && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+          if (isSbSpaceKey && currentSpatialEl && sbDrawer.contains(currentSpatialEl)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              const dfCard = currentSpatialEl.closest ? currentSpatialEl.closest(".direct-filter-card") : null;
+              if (dfCard) {
+                const incBtn = dfCard.querySelector(".df-btn.inc");
+                const excBtn = dfCard.querySelector(".df-btn.exc");
+                if (dfCard.classList.contains("state-inc") && excBtn) {
+                  excBtn.click();
+                } else if (dfCard.classList.contains("state-exc") && excBtn) {
+                  excBtn.click();
+                } else if (incBtn) {
+                  incBtn.click();
+                }
+              } else {
+                handleSpatialConfirmAction();
+              }
+            }
+            return;
+          }
+          if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key && ev.key.length === 1 && /[a-zA-ZäöüÄÖÜß]/.test(ev.key)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const ch = ev.key.toLowerCase();
+            if (inSbSubKey && sbSub) {
+              const cards = Array.from(sbSub.querySelectorAll(".direct-filter-card"));
+              const matches = cards.filter(c => {
+                const lbl = (c.querySelector(".df-label")?.textContent || "").trim().toLowerCase();
+                return lbl.startsWith(ch);
+              });
+              if (matches.length > 0) {
+                const curCard = currentSpatialEl.closest ? currentSpatialEl.closest(".direct-filter-card") : null;
+                const curMatchIdx = curCard ? matches.indexOf(curCard) : -1;
+                const nextCard = matches[(curMatchIdx + 1) % matches.length];
+                const targetBtn = nextCard.querySelector(".df-btn.inc") || nextCard.querySelector(".df-btn");
+                if (targetBtn) setSpatialFocus(targetBtn, true, "down");
+              }
+            } else if (sbBody) {
+              const bodyBtns = sbVisibleAll.filter(el => sbBody.contains(el));
+              const matches = bodyBtns.filter(el => (el.textContent || "").trim().toLowerCase().startsWith(ch));
+              if (matches.length > 0) {
+                const curMatchIdx = matches.indexOf(currentSpatialEl);
+                const nextBtn = matches[(curMatchIdx + 1) % matches.length];
+                if (nextBtn) setSpatialFocus(nextBtn, true, "down");
+              }
+            }
+            return;
+          }
+        }
+
         // Fire TV / Smart-TV Fernbedienung & Tastatur Schnell-Tasten: Rewind/FastForward, Play/Pause, Menü, PageUp/PageDown, Home/End & Leertaste auf Cover (KEINE Buchstaben-Shortcuts!)
         if (!isTypingInInput) {
           if (ev.key === "PageDown" || ev.key === "ChannelDown" || isMediaFastForwardKeyClient(ev)) {
@@ -4946,7 +5472,7 @@
             return;
           }
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
-          if (modalOpen && ev.shiftKey && !isTypingInInput) {
+          if (modalOpen && !state.sidebarOpen && ev.shiftKey && !isTypingInInput) {
             cancelModalArrowHold();
             const nextBtn = document.getElementById("modalAdjNextBtn");
             if (nextBtn) { ev.preventDefault(); nextBtn.click(); return; }
@@ -4984,7 +5510,7 @@
             return;
           }
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
-          if (modalOpen && ev.shiftKey && !isTypingInInput) {
+          if (modalOpen && !state.sidebarOpen && ev.shiftKey && !isTypingInInput) {
             cancelModalArrowHold();
             const prevBtn = document.getElementById("modalAdjPrevBtn");
             if (prevBtn) { ev.preventDefault(); prevBtn.click(); return; }
@@ -5149,7 +5675,7 @@
           const dialogOpen = Boolean(document.getElementById("customDialogRoot")?.firstElementChild);
           const subModalOpen = Boolean(document.getElementById("subModalOverlayRoot")?.firstElementChild);
           const rmOpen = Boolean(document.getElementById("tvQuickJumpElevator")?.classList.contains("has-subpanel"));
-          if (!modalOpen && !dialogOpen && !subModalOpen && !rmOpen) {
+          if (!modalOpen && !dialogOpen && !subModalOpen && !rmOpen && !state.sidebarOpen) {
             const sInp = document.getElementById("searchInput");
             if (sInp) {
               setSpatialFocus(sInp, false);
@@ -5453,7 +5979,8 @@
               userScrolledRecently = true;
               const dy = Math.abs(rightStickY) > 0.18 ? (rightStickY * 18) : 0;
               const dx = Math.abs(rightStickX) > 0.22 ? (rightStickX * 16) : 0;
-              const subBody = state.sidebarOpen && state.sidebarSubPanelOpen ? document.querySelector("#sidebarRightSubPanel .sidebar-sub-body") : null;
+              const hasSbSub = Boolean(state.sidebarOpen && (state.sidebarTab || document.getElementById("filterSidebarDrawer")?.classList.contains("has-subpanel")));
+              const subBody = hasSbSub ? (document.querySelector("#sidebarRightSubPanel .sidebar-sub-body") || document.getElementById("sidebarRightSubPanel")) : null;
               const sbBody = state.sidebarOpen ? document.getElementById("sidebarDrawerBody") : null;
               const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
               if (subBody && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#sidebarRightSubPanel")) {
@@ -5571,14 +6098,10 @@
               }
               else if (btnB) {
                 resetVerticalTurboStreakClient();
-                if (state.sidebarOpen && state.sidebarSubPanelOpen && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#sidebarRightSubPanel")) {
-                  if (typeof closeSidebarSubPanelToMain === "function") closeSidebarSubPanelToMain();
-                } else if (currentSpatialEl && isCardSubElement(currentSpatialEl)) {
-                  const parentCard = currentSpatialEl.closest(".card");
-                  clearCardSubnavState(null);
-                  if (parentCard) setSpatialFocus(parentCard, false);
-                } else if (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator") && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl)) {
-                  setSpatialFocus(lastElevatorReturnEl, true, "left");
+                if (typeof window.handleTelePortNativeBack === "function") {
+                  if (!window.handleTelePortNativeBack(true)) {
+                    goBack();
+                  }
                 } else {
                   goBack();
                 }
@@ -7388,7 +7911,7 @@
             return '<div class="tv-sync-panel-box">' +
               '<div style="font-size:12.5px;font-weight:700;color:#e2e8f0">🔐 Konto-Anmeldung erforderlich</div>' +
               '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Melde Handy und Fernseher im selben TelePort-Konto an — danach verbinden sich beide Geräte automatisch ohne Codes.</div>' +
-              '<button type="button" class="btn blue" onclick="closeFilterSidebar();openAccountModal()">' + (isCurrentDeviceTvModeClient() ? '🔐 Konto / 1-Klick TV-Login öffnen' : '🔐 Jetzt anmelden') + '</button>' +
+              '<button type="button" id="sbTvSyncLoginBtn" class="btn blue" onclick="closeFilterSidebar();openAccountModal()">' + (isCurrentDeviceTvModeClient() ? '🔐 Konto / 1-Klick TV-Login öffnen' : '🔐 Jetzt anmelden') + '</button>' +
             '</div>';
           }
           const tvs = getCachedOnlineTvDevicesClient();
@@ -7400,24 +7923,24 @@
             html += '<div class="tv-sync-panel-box">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
                 '<span style="font-size:12.5px;font-weight:800;color:#38bdf8">📱 Fernseher in deinem Konto</span>' +
-                '<button type="button" class="btn" style="padding:4px 9px;font-size:11px" onclick="refreshTvSyncDevicesLazyClient(true)">🔄 Aktualisieren</button>' +
+                '<button type="button" id="sbTvSyncRefreshBtn" class="btn" style="padding:4px 9px;font-size:11px" onclick="refreshTvSyncDevicesLazyClient(true)">🔄 Aktualisieren</button>' +
               '</div>';
             if (phoneControllingTvId) {
               const modeLabel = phoneTransportMode === "p2p" ? "⚡ Direkt im WLAN (0 Worker-Last)" : (phoneTransportMode === "relay" ? "☁️ Relay-Sync aktiv" : "⏳ Verbinde...");
               html += '<div class="tv-sync-device-item is-selected">' +
                 '<div style="min-width:0"><div style="font-size:12.5px;font-weight:800;color:#f8fafc">📺 ' + esc(phoneControllingTvLabel) + '</div><div style="font-size:11px;color:#34d399">' + modeLabel + '</div></div>' +
-                '<button type="button" class="btn danger" style="padding:6px 10px;font-size:11.5px" onclick="stopPhoneTvControlClient(false)">⏹ Trennen</button>' +
+                '<button type="button" id="sbTvSyncDisconnectBtn" class="btn danger" style="padding:6px 10px;font-size:11.5px" onclick="stopPhoneTvControlClient(false)">⏹ Trennen</button>' +
               '</div>';
             } else if (tvs.length === 0) {
               html += '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Aktuell ist kein Fernseher online. Öffne TelePort auf deinem Fire TV / Android TV im selben Konto (oder aktiviere unten den TV-Empfang auf einem zweiten Bildschirm).</div>';
             } else {
-              html += tvs.map((tv) =>
+              html += tvs.map((tv, idx) =>
                 '<div class="tv-sync-device-item">' +
                   '<div style="display:flex;align-items:center;gap:7px;min-width:0">' +
                     '<span class="tv-sync-dot"></span>' +
                     '<div style="font-size:12.5px;font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(tv.deviceLabel || "Fernseher") + '</div>' +
                   '</div>' +
-                  '<button type="button" class="btn blue" style="padding:6px 11px;font-size:11.5px" onclick="startPhoneTvControlClient(\\'' + escJs(tv.deviceId) + '\\',\\'' + escJs(tv.deviceLabel || "Fernseher") + '\\')">📺 Live steuern</button>' +
+                  '<button type="button" id="sbTvSyncConnect_' + idx + '" class="btn blue" style="padding:6px 11px;font-size:11.5px" onclick="startPhoneTvControlClient(\\'' + escJs(tv.deviceId) + '\\',\\'' + escJs(tv.deviceLabel || "Fernseher") + '\\')">📺 Live steuern</button>' +
                 '</div>'
               ).join("");
             }
@@ -7428,7 +7951,7 @@
           html += '<div class="tv-sync-panel-box">' +
             '<div style="font-size:12.5px;font-weight:800;color:#cbd5e1">📺 Diesen Bildschirm steuern lassen</div>' +
             '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Erlaubt deinem Smartphone im selben Konto, Cover-Scroll, Suche, Filter und Detailansichten auf diesem Bildschirm live zu steuern.</div>' +
-            '<button type="button" class="btn ' + (receiverOn ? 'blue' : '') + '" style="justify-content:space-between" onclick="setTvReceiverEnabledByPrefClient(' + (receiverOn ? 'false' : 'true') + ')">' +
+            '<button type="button" id="sbTvSyncReceiverToggleBtn" class="btn ' + (receiverOn ? 'blue' : '') + '" style="justify-content:space-between" onclick="setTvReceiverEnabledByPrefClient(' + (receiverOn ? 'false' : 'true') + ')">' +
               '<span>📺 TV-Fernsteuerung zulassen</span>' +
               '<b>' + (receiverOn ? 'EIN ✓' : 'AUS') + '</b>' +
             '</button>' +
@@ -7500,14 +8023,15 @@
         });
 
         // Hardware-Zurück-Taste aus der nativen Android/Fire-TV-APK sauber durch alle Overlays, Untermenüs und Scroll-Zustände führen
-        function handleTelePortNativeBack() {
+        function handleTelePortNativeBack(fromInternalCall = false) {
           try {
             // Schutz gegen Doppel-Feuern auf Android TV (z. B. Xiaomi Mi Box: WebView keydown auf ACTION_DOWN + Activity onBackPressed auf ACTION_UP)
-            if (Date.now() - (window._tpLastJsBackHandledAt || 0) < 380) {
+            if (!fromInternalCall && Date.now() - (window._tpLastJsBackHandledAt || 0) < 380) {
               return true;
             }
             const markHandled = () => {
               window._tpLastNativeBackHandledAt = Date.now();
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
               return true;
             };
             if (typeof cancelModalArrowHold === "function") cancelModalArrowHold();
@@ -7519,7 +8043,12 @@
             const activeInputType = activeTag === "INPUT" ? String(activeEl.type || "text").toLowerCase() : "";
             const isRangeOrNonTextInput = activeTag === "INPUT" && (activeInputType === "range" || activeInputType === "button" || activeInputType === "checkbox" || activeInputType === "radio" || activeInputType === "submit" || activeInputType === "reset");
             const isTypingInInput = (activeTag === "INPUT" && !isRangeOrNonTextInput) || activeTag === "TEXTAREA" || Boolean(activeEl && activeEl.isContentEditable);
+            const allowAutoSpatial = Boolean(
+              (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive) ||
+              (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+            );
 
+            // 1. Vordergrund-Kino-Trailer (höchste visuelle Ebene)
             const cinemaCtx = typeof getActiveForegroundCinemaContextClient === "function" ? getActiveForegroundCinemaContextClient() : null;
             if (cinemaCtx) {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -7543,6 +8072,19 @@
               return markHandled();
             }
 
+            // 2. Höchste Modal-Overlays nach Z-Index (12000 -> 1700 -> 1600 -> 260 -> 240)
+            const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
+            if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") {
+              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+              closeManualNoTmdbConfirmModalClient();
+              return markHandled();
+            }
+            const lbRoot = document.getElementById("lightboxRoot");
+            if (lbRoot && lbRoot.firstElementChild) {
+              if (typeof closeLightbox === "function") closeLightbox();
+              else lbRoot.innerHTML = "";
+              return markHandled();
+            }
             const dialogRoot = document.getElementById("customDialogRoot");
             if (dialogRoot && dialogRoot.firstElementChild) {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -7555,10 +8097,10 @@
               }
               return markHandled();
             }
-            const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
-            if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") {
-              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
-              closeManualNoTmdbConfirmModalClient();
+            const spotlight = document.getElementById("personSpotlightOverlayRoot");
+            if (spotlight && spotlight.firstElementChild) {
+              if (typeof closePersonSpotlightOverlayClient === "function") closePersonSpotlightOverlayClient();
+              else spotlight.innerHTML = "";
               return markHandled();
             }
             const subModalRoot = document.getElementById("subModalOverlayRoot");
@@ -7568,23 +8110,34 @@
               else subModalRoot.innerHTML = "";
               return markHandled();
             }
-            const spotlight = document.getElementById("personSpotlightOverlayRoot");
-            if (spotlight && spotlight.firstElementChild) {
-              if (typeof closePersonSpotlightOverlayClient === "function") closePersonSpotlightOverlayClient();
-              else spotlight.innerHTML = "";
-              return markHandled();
-            }
-            const lbRoot = document.getElementById("lightboxRoot");
-            if (lbRoot && lbRoot.firstElementChild) {
-              if (typeof closeLightbox === "function") closeLightbox();
-              else lbRoot.innerHTML = "";
-              return markHandled();
-            }
             const openDescBox = document.querySelector(".expandable-desc-box.is-expanded");
             if (openDescBox && openDescBox.id && typeof toggleExpandableDescriptionClient === "function") {
               toggleExpandableDescriptionClient(null, openDescBox.id);
               return markHandled();
             }
+
+            // 3. Linke Sidebar (z-index: 145 -> liegt visuell ÜBER Detail-Modal z-index: 100!)
+            const sidebarDrawer = document.getElementById("filterSidebarDrawer");
+            const isLeftSidebarOpen = Boolean(
+              (typeof state !== "undefined" && state && state.sidebarOpen) ||
+              (sidebarDrawer && sidebarDrawer.classList.contains("open"))
+            );
+            if (isLeftSidebarOpen) {
+              const hasLeftSubPanel = Boolean(
+                (typeof state !== "undefined" && state && state.sidebarTab) ||
+                (sidebarDrawer && sidebarDrawer.classList.contains("has-subpanel"))
+              );
+              if (hasLeftSubPanel && typeof closeSidebarSubPanelToMain === "function") {
+                closeSidebarSubPanelToMain();
+                return markHandled();
+              }
+              if (typeof closeFilterSidebar === "function") {
+                closeFilterSidebar(false);
+                return markHandled();
+              }
+            }
+
+            // 4. Such-Dropdowns, mobile Suche & aktive Eingabefelder
             const genreDd = document.getElementById("searchGenreDropdownOverlay");
             if (genreDd && genreDd.classList.contains("open")) {
               if (typeof closeSearchGenreDropdownOverlay === "function") closeSearchGenreDropdownOverlay();
@@ -7598,8 +8151,9 @@
               return markHandled();
             }
             const topBar = document.getElementById("topUnifiedBar");
-            if (topBar && topBar.classList.contains("mobile-search-expanded") && typeof collapseMobileSearchBarClient === "function") {
-              collapseMobileSearchBarClient(true);
+            if (topBar && topBar.classList.contains("mobile-search-expanded")) {
+              if (typeof clearSearchBarFocusStateClient === "function") clearSearchBarFocusStateClient(true, true);
+              else if (typeof collapseMobileSearchBarClient === "function") collapseMobileSearchBarClient(null);
               return markHandled();
             }
             if (isTypingInInput && activeEl && typeof activeEl.blur === "function") {
@@ -7607,32 +8161,24 @@
               return markHandled();
             }
 
+            // 5. Detailansicht / Modal (z-index: 100) – erst offene Untermenüs ("Mehr", Versandziel, Poster/Remap), dann Modal schließen
             const mRoot = document.getElementById("modalRoot");
             if (mRoot && mRoot.firstElementChild) {
+              if (typeof closeOpenDetailSubPanelClient === "function" && closeOpenDetailSubPanelClient()) {
+                return markHandled();
+              }
               if (typeof stopBotCodePollClient === "function") stopBotCodePollClient();
               stopTvPairPollClient();
               if (typeof closeDetailModal === "function") closeDetailModal();
               else mRoot.innerHTML = "";
               return markHandled();
             }
-            if (typeof state !== "undefined" && state && state.sidebarOpen) {
-              if (
-                state.sidebarSubPanelOpen &&
-                typeof currentSpatialEl !== "undefined" &&
-                currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#sidebarRightSubPanel") &&
-                typeof closeSidebarSubPanelToMain === "function"
-              ) {
-                closeSidebarSubPanelToMain();
-                return markHandled();
-              }
-              if (typeof closeFilterSidebar === "function") {
-                closeFilterSidebar(false);
-                return markHandled();
-              }
-            }
+
+            // 6. Rechte Sidebar / Schnellmenü (z-index: 76 -> erst Sub-Panel, dann Hauptleiste)
             const elev = document.getElementById("tvQuickJumpElevator");
             const isElevOpen = Boolean(
-              elev && (
+              elev &&
+              !elev.classList.contains("is-dismissed") && (
                 elev.classList.contains("has-subpanel") ||
                 elev.classList.contains("is-visible") ||
                 elev.classList.contains("is-hover-expanded") ||
@@ -7640,35 +8186,41 @@
               )
             );
             if (isElevOpen) {
-              if (
-                (elev.classList.contains("has-subpanel") || (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel"))) &&
-                typeof closeRightMenuSubPanelClient === "function"
-              ) {
-                closeRightMenuSubPanelClient(true);
+              const hasRightSubPanel = Boolean(
+                elev.classList.contains("has-subpanel") ||
+                (typeof state !== "undefined" && state && state.rightMenuTab) ||
+                (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel"))
+              );
+              if (hasRightSubPanel && typeof closeRightMenuSubPanelClient === "function") {
+                closeRightMenuSubPanelClient(allowAutoSpatial);
                 return markHandled();
               }
               if (typeof closeRightMenuOverlayClient === "function") closeRightMenuOverlayClient(null, true);
               else if (typeof closeRightMenuSubPanelClient === "function") closeRightMenuSubPanelClient(false);
               else elev.classList.remove("has-subpanel", "is-visible", "is-hover-expanded");
-              if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof setSpatialFocus === "function") {
+              if (allowAutoSpatial && typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof setSpatialFocus === "function") {
                 setSpatialFocus(lastElevatorReturnEl, true, "left");
               }
               return markHandled();
             }
-            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && (currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer")) {
+
+            // 7. Fokus aus Hero-Buttons / Karten-Unterelementen lösen
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && (currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer" || currentSpatialEl.id === "heroBtnWishlist")) {
               if (typeof state !== "undefined" && state) state.heroActionsEngaged = false;
               const box = document.getElementById("heroActionsBox");
               if (box) box.classList.remove("engaged");
-              const actCard = document.querySelector('.hero-thumb-card[data-hero-card="' + (state && state.heroIndex) + '"]') || document.querySelector(".hero-thumb-card.active");
-              if (actCard && typeof setSpatialFocus === "function") setSpatialFocus(actCard, false);
+              const actDot = document.querySelector('.hero-dot[data-hero-card="' + (state && state.heroIndex) + '"]') || document.querySelector(".hero-dot.active");
+              if (allowAutoSpatial && actDot && typeof setSpatialFocus === "function") setSpatialFocus(actDot, false);
               return markHandled();
             }
             if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && typeof isCardSubElement === "function" && isCardSubElement(currentSpatialEl)) {
               const parentCard = currentSpatialEl.closest(".card");
               if (typeof clearCardSubnavState === "function") clearCardSubnavState(null);
-              if (parentCard && typeof setSpatialFocus === "function") setSpatialFocus(parentCard, false);
+              if (allowAutoSpatial && parentCard && typeof setSpatialFocus === "function") setSpatialFocus(parentCard, false);
               return markHandled();
             }
+
+            // 8. Ansichts-Verlauf / Suche / Filter-Genre zurücksetzen
             if (
               typeof state !== "undefined" && state && (
                 (Array.isArray(state.history) && state.history.length > 0) ||
@@ -7681,15 +8233,19 @@
               goBack();
               return markHandled();
             }
+
+            // 9. Nach oben scrollen (nur wenn auf der Startseite heruntergescrollt)
             const scrolledDown = (window.scrollY || window.pageYOffset || 0) > 40 || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog);
             if (scrolledDown) {
               if (typeof animateHeroCatalogSnapScrollClient === "function" && typeof isHeroStageAvailableForCurrentViewClient === "function" && isHeroStageAvailableForCurrentViewClient() && !(typeof state !== "undefined" && state && state.heroHidden)) {
                 animateHeroCatalogSnapScrollClient(0);
-                const actHeroCard = document.querySelector('.hero-thumb-card[data-hero-card="' + (state && state.heroIndex) + '"]') || document.querySelector(".hero-thumb-card.active") || document.querySelector(".hero-thumb-card");
-                if (actHeroCard && typeof setSpatialFocus === "function") setSpatialFocus(actHeroCard, false);
+                if (allowAutoSpatial) {
+                  const actHeroDot = document.querySelector('.hero-dot[data-hero-card="' + (state && state.heroIndex) + '"]') || document.querySelector(".hero-dot.active") || document.querySelector(".hero-dot");
+                  if (actHeroDot && typeof setSpatialFocus === "function") setSpatialFocus(actHeroDot, false);
+                }
               } else {
                 window.scrollTo({ top: 0, behavior: "auto" });
-                if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+                if (allowAutoSpatial && typeof focusFirstResultCard === "function") focusFirstResultCard(false);
               }
               return markHandled();
             }
@@ -7730,13 +8286,28 @@
 
       window.__TELEPORT_BOOTED__ = true;
       try {
-        const mRoot = document.getElementById("modalRoot");
-        if (mRoot && typeof MutationObserver !== "undefined") {
-          const backBtnObs = new MutationObserver(() => {
-            if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-            if (typeof syncCatalogFocusInfoBarClient === "function") syncCatalogFocusInfoBarClient();
+        if (typeof MutationObserver !== "undefined") {
+          const triggerBackSync = () => {
+            if (typeof scheduleSyncTelegramBackButtonClient === "function") scheduleSyncTelegramBackButtonClient();
+            else if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+          };
+          const backBtnChildObs = new MutationObserver((mutations) => {
+            triggerBackSync();
+            if (mutations.some((m) => m.target && m.target.id === "modalRoot") && typeof syncCatalogFocusInfoBarClient === "function") {
+              syncCatalogFocusInfoBarClient();
+            }
           });
-          backBtnObs.observe(mRoot, { childList: true, subtree: false });
+          ["modalRoot", "customDialogRoot", "subModalOverlayRoot", "personSpotlightOverlayRoot", "lightboxRoot"].forEach((rootId) => {
+            const el = document.getElementById(rootId);
+            if (el) backBtnChildObs.observe(el, { childList: true, subtree: false });
+          });
+          const backBtnAttrObs = new MutationObserver(() => {
+            triggerBackSync();
+          });
+          ["filterSidebarDrawer", "tvQuickJumpElevator", "topUnifiedBar", "searchGenreDropdownOverlay", "searchAutocompleteBox"].forEach((elId) => {
+            const el = document.getElementById(elId);
+            if (el) backBtnAttrObs.observe(el, { attributes: true, attributeFilter: ["class", "style"] });
+          });
         }
       } catch (_e) {}
       initAuthSession();

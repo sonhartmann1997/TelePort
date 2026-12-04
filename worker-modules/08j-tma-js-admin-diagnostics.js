@@ -7441,11 +7441,8 @@
           try { await bgAuthMePromise; } catch (_e) {}
         }
 
-        // Standard-Auswahl beim Öffnen der App liegt direkt auf dem Suchfeld (#searchInput)
-        if (!deepLinkOpened) {
-          const defaultSearchInp = document.getElementById("searchInput");
-          if (defaultSearchInp && typeof setSpatialFocus === "function") {
-            setSpatialFocus(defaultSearchInp, false);
-          }
+        // Beim Öffnen der App das Suchfeld bewusst NICHT vorfokussieren, damit die Suchleiste auf Mobile, TV & PC nicht prominent leuchtet
+        if (!deepLinkOpened && typeof clearSearchBarFocusStateClient === "function") {
+          clearSearchBarFocusStateClient(true, false);
         }
       }

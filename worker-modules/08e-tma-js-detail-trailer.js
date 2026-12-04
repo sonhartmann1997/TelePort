@@ -1555,11 +1555,11 @@
             s.includedPlatforms = []; s.excludedPlatforms = [];
           } else if (effectiveVal === "eras") {
             s.includedEras = []; s.excludedEras = [];
+            s.showUnreleased = false;
           } else if (effectiveVal === "studios") {
             s.includedStudios = []; s.excludedStudios = [];
           } else if (effectiveVal === "fsk") {
             s.includedFsk = []; s.excludedFsk = [];
-            s.showUnreleased = false;
           }
         }
         else if (category === "reset_all") {
@@ -2424,7 +2424,7 @@
         });
 
         if (s.showUnreleased) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unreleased</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span><span>✕</span></span>');
         }
 
         const isColView = state.currentView === "collection" && state.currentCollectionId;
@@ -2604,7 +2604,7 @@
       }
 
       function switchWorldsTrayTab(tab) {
-        state.worldsTrayTab = tab === "collections" ? "collections" : "universes";
+        state.worldsTrayTab = (tab === "collections" || tab === "themes") ? tab : "universes";
         const fm = document.getElementById("floatingFilterMount");
         if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
       }
@@ -2704,58 +2704,77 @@
 
       function buildWorldsPortalCardsOnlyHtml() {
         const q = String(state.worldsTrayQuery || "").trim().toLowerCase();
-        const isColsTab = state.worldsTrayTab === "collections";
+        const curTab = state.worldsTrayTab || "universes";
+        const allWorlds = CINEMATIC_UNIVERSES_CLIENT || [];
+        const onlyUnis = allWorlds.filter(u => u && u.category !== "theme");
+        const onlyThemes = allWorlds.filter(u => u && u.category === "theme");
 
-        if (!isColsTab && !q) {
-          return (CINEMATIC_UNIVERSES_CLIENT || []).map(u =>
+        if (curTab === "universes" && !q) {
+          return onlyUnis.map(u =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
-                '<div class="world-portal-sub">' + esc(u.desc || 'Filmuniversum') + '</div>' +
+                '<div class="world-portal-sub">' + esc(u.description || u.desc || 'Filmuniversum') + '</div>' +
               '</div>' +
             '</button>'
           ).join("");
         }
 
-        if (isColsTab && !q) {
+        if (curTab === "themes" && !q) {
+          return onlyThemes.map(u =>
+            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+              '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
+              '<div class="world-portal-info">' +
+                '<div class="world-portal-name">' + esc(u.name) + '</div>' +
+                '<div class="world-portal-sub">' + esc(u.description || u.desc || 'Themenwelt') + '</div>' +
+              '</div>' +
+            '</button>'
+          ).join("");
+        }
+
+        if (curTab === "collections" && !q) {
           return (FEATURED_COLLECTIONS_CLIENT || []).map(c =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
-                '<div class="world-portal-sub">Filmreihe öffnen</div>' +
+                '<div class="world-portal-sub">' + esc(c.genre || 'Filmreihe öffnen') + '</div>' +
               '</div>' +
             '</button>'
           ).join("");
         }
 
-        // Bei eingegebenem Suchbegriff: Universen + lokale Filmreihen + Live-TMDb-Reihen kombiniert zeigen!
-        const matchedUnis = (CINEMATIC_UNIVERSES_CLIENT || []).filter(u =>
-          u.name.toLowerCase().includes(q) || (u.desc && u.desc.toLowerCase().includes(q)) || u.id.toLowerCase().includes(q)
-        );
+        // Bei eingegebenem Suchbegriff: Themenwelten + Universen + lokale Filmreihen + Live-TMDb-Reihen kombiniert zeigen!
+        const matchedUnis = allWorlds.filter(u => {
+          const desc = String(u.description || u.desc || "").toLowerCase();
+          const aliasHit = Array.isArray(u.aliases) && u.aliases.some(a => String(a || "").toLowerCase().includes(q));
+          return u.name.toLowerCase().includes(q) || desc.includes(q) || u.id.toLowerCase().includes(q) || aliasHit;
+        });
         const matchedLocalCols = (FEATURED_COLLECTIONS_CLIENT || []).filter(c =>
-          c.name.toLowerCase().includes(q)
+          c.name.toLowerCase().includes(q) || (c.genre && c.genre.toLowerCase().includes(q))
         );
         const seenColIds = new Set(matchedLocalCols.map(c => Number(c.id)));
         const extraRemoteCols = (state.worldsTrayRemoteCols || []).filter(c => c && c.id && !seenColIds.has(Number(c.id)));
 
         const cards = [
-          ...matchedUnis.map(u =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+          ...matchedUnis.map(u => {
+            const prefix = u.category === "theme" ? "Themenwelt" : "Universum";
+            const descText = u.description || u.desc || "";
+            return '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
-                '<div class="world-portal-sub">Universum · ' + esc(u.desc || '') + '</div>' +
+                '<div class="world-portal-sub">' + prefix + (descText ? ' · ' + esc(descText) : '') + '</div>' +
               '</div>' +
-            '</button>'
-          ),
+            '</button>';
+          }),
           ...matchedLocalCols.map(c =>
             '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
-                '<div class="world-portal-sub">Beliebte Filmreihe</div>' +
+                '<div class="world-portal-sub">' + esc(c.genre ? ('Filmreihe · ' + c.genre) : 'Beliebte Filmreihe') + '</div>' +
               '</div>' +
             '</button>'
           ),
@@ -2772,24 +2791,31 @@
 
         return cards.length > 0
           ? cards.join("")
-          : '<div style="grid-column:1 / -1;font-size:12px;color:var(--text-muted);padding:6px">Keine passende Reihe oder Welt zu „' + esc(state.worldsTrayQuery) + '“ gefunden.</div>';
+          : '<div style="grid-column:1 / -1;font-size:12px;color:var(--text-muted);padding:6px">Keine passende Reihe, Themenwelt oder Welt zu „' + esc(state.worldsTrayQuery) + '“ gefunden.</div>';
       }
 
       function buildWorldsPortalTrayHtml() {
-        const isColsTab = state.worldsTrayTab === "collections";
+        const curTab = state.worldsTrayTab || "universes";
+        const isColsTab = curTab === "collections";
+        const isThemesTab = curTab === "themes";
+        const isUnisTab = !isColsTab && !isThemesTab;
+        const allWorlds = CINEMATIC_UNIVERSES_CLIENT || [];
+        const uniCount = allWorlds.filter(u => u && u.category !== "theme").length;
+        const themeCount = allWorlds.filter(u => u && u.category === "theme").length;
         const hasQuery = String(state.worldsTrayQuery || "").trim().length > 0;
         return '<div class="worlds-portal-tray">' +
           '<div class="worlds-portal-header">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-              '<button type="button" class="btn ' + (!isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Universen (' + (CINEMATIC_UNIVERSES_CLIENT ? CINEMATIC_UNIVERSES_CLIENT.length : 0) + ')</button>' +
+              '<button type="button" class="btn ' + (isUnisTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Universen (' + uniCount + ')</button>' +
+              '<button type="button" class="btn ' + (isThemesTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + themeCount + ')</button>' +
               '<button type="button" class="btn ' + (isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filmreihen (' + (FEATURED_COLLECTIONS_CLIENT ? FEATURED_COLLECTIONS_CLIENT.length : 0) + '+)</button>' +
             '</div>' +
             '<div style="position:relative;flex:1 1 180px;min-width:150px;display:flex;align-items:center">' +
-              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" placeholder="Welt oder Filmreihe suchen (z.B. Marvel, Star Wars, Dune)..." />' +
-              '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:#f8fafc;font-size:11px;cursor:pointer">✕</button>' +
+              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" placeholder="Welt, Thema oder Reihe suchen (z.B. Weihnachten, Parodie, Marvel)..." />' +
+              '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:var(--text);font-size:11px;cursor:pointer">✕</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;align-items:center">' +
-              '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : 'universes') + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
+              '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : (isThemesTab ? 'themes' : 'universes')) + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
               '<button type="button" class="btn" onclick="toggleWorldsTray(false)" title="Welten-Leiste einklappen" aria-label="Welten-Leiste einklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
             '</div>' +
           '</div>' +
@@ -2828,7 +2854,7 @@
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                 '<button class="btn green" onclick="saveWholeCollectionOrUniverseTma(\\'' + (isColView ? 'col' : 'uni') + '\\',\\'' + escJs(isColView ? state.currentCollectionId : state.currentUniverseId) + '\\')">' + uiIcoClient("bookmark", "ui-ico-sm") + 'Alle ' + state.items.length + ' speichern</button>' +
                 (!isTvModeFranchise ? '<button class="btn purple" data-kind="' + (isColView ? 'col' : 'uni') + '" data-id="' + esc(isColView ? state.currentCollectionId : state.currentUniverseId) + '" data-title="' + esc(isColView ? state.currentCollectionName : state.currentUniverseName) + '" onclick="shareCollectionOrUniverseFromBtn(this)">' + uiIcoClient("share", "ui-ico-sm") + 'Teilen</button>' : '') +
-                '<button class="btn" onclick="loadFranchisesHub(\\'' + (isColView ? 'collections' : 'universes') + '\\')">' + uiIcoClient("layers", "ui-ico-sm") + 'Alle ' + (isColView ? 'Reihen' : 'Welten') + '</button>' +
+                '<button class="btn" onclick="loadFranchisesHub(\\'' + (isColView ? 'collections' : (state.currentUniverseCategory === 'theme' ? 'themes' : 'universes')) + '\\')">' + uiIcoClient("layers", "ui-ico-sm") + 'Alle ' + (isColView ? 'Reihen' : (state.currentUniverseCategory === 'theme' ? 'Themenwelten' : 'Welten')) + '</button>' +
                 '<button class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Katalog</button>' +
               '</div>' +
             '</div>' +
@@ -2867,7 +2893,7 @@
                 '<button class="btn" style="background:rgba(245,158,11,0.2);border-color:#f59e0b" data-cid="' + esc(st.companyIds || st.id) + '" data-cname="' + esc(st.name) + '" onclick="openStudioView(this.dataset.cid,this.dataset.cname)">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + 'Studio: ' + esc(st.name) + '</button>'
               ).join("") +
               (state.searchMatchedUniverses || []).map(u =>
-                '<button class="btn" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + 'Universum: ' + esc(u.name) + '</button>'
+                '<button class="btn" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + (u.category === "theme" ? 'Themenwelt: ' : 'Universum: ') + esc(u.name) + '</button>'
               ).join("") +
               (state.searchMatchedCollections || []).map(c =>
                 '<button class="btn" style="background:rgba(91,70,245,0.22);border-color:#7c69ff" onclick="openCollectionView(' + Number(c.id) + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + 'Filmreihe: ' + esc(c.name) + '</button>'
@@ -2984,16 +3010,60 @@
 
       let clientFranchisesHubCache = null;
 
+      function buildFranchiseColCardsHtmlClient(cols, genreFilter, localQuery) {
+        const gf = String(genreFilter || "all");
+        const q = String(localQuery || "").trim().toLowerCase();
+        const filtered = (cols || []).filter(c => {
+          if (!c) return false;
+          if (gf !== "all" && String(c.genre || "") !== gf) return false;
+          if (q && !String(c.name || "").toLowerCase().includes(q) && !String(c.genre || "").toLowerCase().includes(q)) return false;
+          return true;
+        });
+        if (!filtered.length) {
+          return '<div class="panel-box" style="grid-column:1 / -1;font-size:12.5px;color:var(--text-muted)">Keine kuratierte Filmreihe gefunden – klicke auf <b>Suchen</b>, um live bei TMDb nach allen Filmreihen zu suchen.</div>';
+        }
+        return filtered.map(c =>
+          '<button class="btn" style="padding:10px 12px;font-size:12.5px;justify-content:flex-start;text-align:left;align-items:center;gap:8px" onclick="openCollectionView(' + Number(c.id) + ')">' +
+            getWorldIconSvgClient("collection", c.name, "ui-ico-sm") +
+            '<span style="display:flex;flex-direction:column;min-width:0;line-height:1.25">' +
+              '<span style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(c.name) + '</span>' +
+              (c.genre ? '<span style="font-size:10.5px;color:var(--text-muted);font-weight:500">' + esc(c.genre) + '</span>' : '') +
+            '</span>' +
+          '</button>'
+        ).join("");
+      }
+
+      function setFranchiseColGenreFilterClient(genre) {
+        state.franchiseColGenre = String(genre || "all");
+        const inp = document.getElementById("colSearchInput");
+        const q = inp ? inp.value : "";
+        const cols = (clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols)) ? clientFranchisesHubCache.cols : (FEATURED_COLLECTIONS_CLIENT || []);
+        const grid = document.getElementById("colHubGrid");
+        if (grid) grid.innerHTML = buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre, q);
+        document.querySelectorAll("#colGenreFilterRow .btn").forEach(b => {
+          const isMatch = String(b.dataset.genre || "all") === state.franchiseColGenre;
+          b.classList.toggle("active", isMatch);
+          b.classList.toggle("blue", isMatch);
+        });
+      }
+
+      function onColHubSearchInputClient(val) {
+        const cols = (clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols)) ? clientFranchisesHubCache.cols : (FEATURED_COLLECTIONS_CLIENT || []);
+        const grid = document.getElementById("colHubGrid");
+        if (grid) grid.innerHTML = buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre || "all", val);
+      }
+
       async function loadFranchisesHub(tab) {
         const myReqSeq = ++catalogViewReqSeq;
         abortStaleCatalogViewRequestClient(false);
         if (tab) state.franchiseTab = tab;
+        if (!state.franchiseColGenre) state.franchiseColGenre = "all";
         state.currentView = "franchises";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         const root = document.getElementById("appRoot");
         const hasCachedHub = Boolean(clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols) && Array.isArray(clientFranchisesHubCache.unis));
         if (!hasCachedHub) {
-          setBusyState(true, "⏳ Lade Filmreihen & Filmuniversen...");
+          setBusyState(true, "⏳ Lade Welten, Themenwelten & Filmreihen...");
         }
         try {
           let cols;
@@ -3013,28 +3083,56 @@
             }
           }
           if (myReqSeq !== catalogViewReqSeq) return;
-          const isUni = state.franchiseTab === "universes";
+          const onlyUnis = unis.filter(u => u && u.category !== "theme");
+          const onlyThemes = unis.filter(u => u && u.category === "theme");
+          const curTab = (state.franchiseTab === "universes" || state.franchiseTab === "themes" || state.franchiseTab === "collections")
+            ? state.franchiseTab
+            : "universes";
+          const isCols = curTab === "collections";
+          const isThemes = curTab === "themes";
+          const isUni = curTab === "universes";
+          const colGenres = ["all", ...Array.from(new Set(cols.map(c => c && c.genre).filter(Boolean)))];
+
+          const renderWorldCard = (u, badgeText) =>
+            '<div class="panel-box f-pill neutral" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+              '<div style="font-size:14px;font-weight:800;margin-bottom:4px;display:flex;align-items:center;justify-content:space-between;gap:7px">' +
+                '<span style="display:inline-flex;align-items:center;gap:7px">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico") + '<span>' + esc(u.name) + '</span></span>' +
+                '<span style="font-size:10px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(56,189,248,0.14);color:#7dd3fc;flex-shrink:0">' + esc(badgeText) + '</span>' +
+              '</div>' +
+              '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">' + esc(u.description || '') + '</div>' +
+            '</div>';
 
           root.innerHTML = '<div class="section">' +
             '<div class="section-title" style="margin-top:4px">' +
-              '<span style="display:inline-flex;align-items:center;gap:7px"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Filmreihen entdecken</span>' +
+              '<span style="display:inline-flex;align-items:center;gap:7px"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten, Themen & Filmreihen entdecken</span>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn ' + (!isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Filmreihen (' + cols.length + ')</button>' +
-                '<button class="btn ' + (isUni ? 'active' : '') + '" onclick="loadFranchisesHub(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Filmuniversen (' + unis.length + ')</button>' +
+                '<button class="btn ' + (isUni ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Filmuniversen (' + onlyUnis.length + ')</button>' +
+                '<button class="btn ' + (isThemes ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + onlyThemes.length + ')</button>' +
+                '<button class="btn ' + (isCols ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Filmreihen (' + cols.length + ')</button>' +
                 '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Katalog</button>' +
               '</div>' +
             '</div>' +
-            (!isUni ? (
-              '<div class="floating-filter-bar" style="display:flex;gap:8px;margin-bottom:12px;padding:8px 12px;align-items:center">' +
-                '<input id="colSearchInput" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="Beliebige Filmreihe suchen (z.B. Saw, Matrix, John Wick, Fast & Furious)..." onkeydown="if(event.key===\\'Enter\\')searchCollectionsInHub()" />' +
-                '<button class="btn blue" onclick="searchCollectionsInHub()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Suchen</button>' +
+            (isCols ? (
+              '<div class="floating-filter-bar" style="display:flex;gap:8px;margin-bottom:8px;padding:8px 12px;align-items:center">' +
+                '<input id="colSearchInput" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="Filmreihe filtern oder live bei TMDb suchen (z.B. Scary Movie, Saw, Matrix, John Wick)..." oninput="onColHubSearchInputClient(this.value)" onkeydown="if(event.key===\\'Enter\\')searchCollectionsInHub()" />' +
+                '<button class="btn blue" onclick="searchCollectionsInHub()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>TMDb-Suche</button>' +
               '</div>' +
-              '<div id="colHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;padding:4px">' +
-                cols.map(c => '<button class="btn" style="padding:10px 12px;font-size:12.5px;justify-content:flex-start;text-align:left" onclick="openCollectionView(' + c.id + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '<span>' + esc(c.name) + '</span></button>').join("") +
+              '<div id="colGenreFilterRow" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding:0 4px">' +
+                colGenres.map(g => {
+                  const isAct = (state.franchiseColGenre || "all") === g;
+                  return '<button type="button" class="btn ' + (isAct ? 'active blue' : '') + '" data-genre="' + esc(g) + '" style="font-size:11.5px;padding:5px 10px" onclick="setFranchiseColGenreFilterClient(\\'' + escJs(g) + '\\')">' + esc(g === "all" ? ("Alle (" + cols.length + ")") : g) + '</button>';
+                }).join("") +
+              '</div>' +
+              '<div id="colHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;padding:4px">' +
+                buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre || "all", "") +
+              '</div>'
+            ) : isThemes ? (
+              '<div id="uniHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:10px;padding:4px">' +
+                onlyThemes.map(u => renderWorldCard(u, "Themenwelt")).join("") +
               '</div>'
             ) : (
-              '<div id="uniHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;padding:4px">' +
-                unis.map(u => '<div class="panel-box f-pill neutral" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\''+escJs(u.id)+'\\')"><div style="font-size:14px;font-weight:800;margin-bottom:4px;display:flex;align-items:center;gap:7px">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico") + '<span>' + esc(u.name) + '</span></div><div style="font-size:11.5px;color:var(--muted);line-height:1.4">' + esc(u.description || '') + '</div></div>').join("") +
+              '<div id="uniHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:10px;padding:4px">' +
+                onlyUnis.map(u => renderWorldCard(u, "Universum")).join("") +
               '</div>'
             )) +
           '</div>';
@@ -3119,15 +3217,21 @@
         return r;
       }
 
+      function getUniverseConfigClient(uniId) {
+        return (CINEMATIC_UNIVERSES_CLIENT || []).find(u => u && String(u.id) === String(uniId || "")) || null;
+      }
+
       function getCanonicalUniverseCacheInfoClient(uniId) {
-        const uniUrl = API_BASE + "/universes?id=" + encodeURIComponent(uniId) + "&sort=year_asc";
+        const uniCfg = getUniverseConfigClient(uniId);
+        const uniDefaultSort = (uniCfg && uniCfg.defaultSort) ? uniCfg.defaultSort : "year_asc";
+        const uniUrl = API_BASE + "/universes?id=" + encodeURIComponent(uniId) + "&sort=" + encodeURIComponent(uniDefaultSort);
         const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip" : "std";
         const uniCacheKey = (typeof buildBrowserApiCacheKeyClient === "function")
           ? buildBrowserApiCacheKeyClient(uniUrl)
-          : (String(uniId) + "_" + vipTag + "_" + (state.settings?.onlyVipStreams ? "ov1" : "ov0"));
+          : (String(uniId) + "_" + uniDefaultSort + "_" + vipTag + "_" + (state.settings?.onlyVipStreams ? "ov1" : "ov0"));
         const cached = clientUniverseDetailCache.get(uniCacheKey);
         const isFresh = Boolean(cached && (Date.now() - cached.ts) < 600000);
-        return { url: uniUrl, key: uniCacheKey, cached: isFresh ? cached.data : null, isFresh };
+        return { url: uniUrl, key: uniCacheKey, defaultSort: uniDefaultSort, cached: isFresh ? cached.data : null, isFresh };
       }
 
       async function fetchUniverseDetailCanonicalClient(uniId) {
@@ -3205,6 +3309,8 @@
         const myReqSeq = ++catalogViewReqSeq;
         abortStaleCatalogViewRequestClient(false);
         closeDetailModalForViewNavigationClient();
+        const uniCfg = getUniverseConfigClient(uniId);
+        const uniDefaultSort = (uniCfg && uniCfg.defaultSort) ? uniCfg.defaultSort : "year_asc";
         const isSameUniView = state.currentView === "universe" && String(state.currentUniverseId || "") === String(uniId || "");
         if (sortOverride) {
           state.sort = sortOverride;
@@ -3217,7 +3323,7 @@
           Array.isArray(state.items) &&
           state.items.length > 0
         ) {
-          state.items = sortMediaItemsLocallyClient(state.items, effSort, "year_asc");
+          state.items = sortMediaItemsLocallyClient(state.items, effSort, state.currentUniverseDefaultSort || uniDefaultSort);
           rebuildHeroSlides(state.items);
           renderDiscover((state.currentUniverseIcon || "🌌") + " " + (state.currentUniverseName || "Filmuniversum"));
           if (typeof window.notifyTvSyncViewChangedClient === "function") {
@@ -3228,19 +3334,22 @@
         }
         const uniInfo = getCanonicalUniverseCacheInfoClient(uniId);
         const isInstantUni = uniInfo.isFresh || (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(uniInfo.url));
-        if (!isInstantUni) setBusyState(true, "🌌 Lade Filmuniversum...");
+        if (!isInstantUni) setBusyState(true, (uniCfg && uniCfg.category === "theme") ? "✨ Lade Themenwelt..." : "🌌 Lade Filmuniversum...");
         try {
           const r = await fetchUniverseDetailCanonicalClient(uniId);
           if (myReqSeq !== catalogViewReqSeq) return;
           if (!r || !r.ok) return;
+          const resolvedDefaultSort = r.defaultSort || uniDefaultSort;
           state.isSearchMode = false;
           state.currentView = "universe";
           if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
           state.currentUniverseId = r.id || uniId;
           state.currentUniverseName = r.name || "Filmuniversum";
           state.currentUniverseIcon = r.icon || "🌌";
+          state.currentUniverseCategory = r.category || (uniCfg && uniCfg.category) || "universe";
+          state.currentUniverseDefaultSort = resolvedDefaultSort;
           state.currentCollectionId = null;
-          state.items = sortMediaItemsLocallyClient(r.items || [], effSort, "year_asc");
+          state.items = sortMediaItemsLocallyClient(r.items || [], effSort, resolvedDefaultSort);
           rebuildHeroSlides(state.items);
           renderDiscover((r.icon || "🌌") + " " + (r.name || "Filmuniversum"));
           if (typeof window.notifyTvSyncViewChangedClient === "function") {
@@ -3930,6 +4039,7 @@
       function syncDetailTrailerAvailabilityUiClient(hasTrailer, isSeedOnly = false, count = 0) {
         const trBtn = document.getElementById("detailTrailerBtn");
         const primaryBtn = document.getElementById("detailPrimaryPlayBtn");
+        const stickyPrimaryBtn = document.getElementById("detailStickyPrimaryPlayBtn");
         const isPrimaryTrailerBtn = Boolean(primaryBtn && String(primaryBtn.getAttribute("onclick") || "").includes("enterDetailForegroundTrailerModeClient"));
         const filmIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>';
         const playIco = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>';
@@ -3942,6 +4052,10 @@
           if (isPrimaryTrailerBtn && primaryBtn) {
             primaryBtn.classList.remove("is-trailer-unavailable");
             primaryBtn.innerHTML = playIco + "Trailer";
+          }
+          if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
+            stickyPrimaryBtn.classList.remove("is-trailer-unavailable");
+            stickyPrimaryBtn.innerHTML = playIco + "Trailer";
           }
           return;
         }
@@ -3957,8 +4071,18 @@
         }
         if (isPrimaryTrailerBtn && primaryBtn) {
           primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          primaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer auf YouTube");
+          primaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen");
           primaryBtn.setAttribute(
+            "title",
+            hasTrailer
+              ? "Trailer direkt im Vordergrund abspielen"
+              : "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen"
+          );
+        }
+        if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
+          stickyPrimaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
+          stickyPrimaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen");
+          stickyPrimaryBtn.setAttribute(
             "title",
             hasTrailer
               ? "Trailer direkt im Vordergrund abspielen"
@@ -6489,10 +6613,58 @@
           if (isHidden) {
             const firstMoreBtn = box.querySelector(".btn, .detail-btn-glass, button");
             if (firstMoreBtn) setSpatialFocus(firstMoreBtn, true, "down");
-          } else if (btn && typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl)) {
+          } else if (btn) {
             setSpatialFocus(btn, false, "up");
           }
         }
+      }
+
+      function closeOpenDetailSubPanelClient() {
+        const mRoot = document.getElementById("modalRoot");
+        if (!mRoot || !mRoot.firstElementChild) return false;
+        const allowFocus = Boolean(
+          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
+          (document.body && (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv"))
+        );
+        const posterBox = document.getElementById("modalPosterPickerBox");
+        if (posterBox && posterBox.style.display && posterBox.style.display !== "none") {
+          posterBox.style.display = "none";
+          if (allowFocus && typeof setSpatialFocus === "function") {
+            const moreBox = document.getElementById("modalMoreActionsBox");
+            const fallbackBtn = (moreBox && moreBox.style.display !== "none" && moreBox.querySelector("button, .btn, .detail-btn-glass"))
+              || document.getElementById("modalMoreActionsBtn");
+            if (fallbackBtn) setSpatialFocus(fallbackBtn, false, "up");
+          }
+          return true;
+        }
+        const remapBox = document.getElementById("modalRemapMediaBox");
+        if (remapBox && remapBox.style.display && remapBox.style.display !== "none") {
+          remapBox.style.display = "none";
+          if (allowFocus && typeof setSpatialFocus === "function") {
+            const moreBox = document.getElementById("modalMoreActionsBox");
+            const fallbackBtn = (moreBox && moreBox.style.display !== "none" && moreBox.querySelector("button, .btn, .detail-btn-glass"))
+              || document.getElementById("modalMoreActionsBtn");
+            if (fallbackBtn) setSpatialFocus(fallbackBtn, false, "up");
+          }
+          return true;
+        }
+        const moreBox = document.getElementById("modalMoreActionsBox");
+        if (moreBox && moreBox.style.display && moreBox.style.display !== "none") {
+          toggleModalMoreActions();
+          return true;
+        }
+        if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
+          modalDeliveryConfigExpanded = false;
+          if (typeof refreshModalDeliveryTargetUiClient === "function") {
+            refreshModalDeliveryTargetUiClient();
+          }
+          if (allowFocus && typeof setSpatialFocus === "function") {
+            const chipBtn = document.getElementById("detailDeliveryChipBtn");
+            if (chipBtn) setSpatialFocus(chipBtn, false, "up");
+          }
+          return true;
+        }
+        return false;
       }
 
       function findPreloadedSeedItemClient(typeCode, id, preTitle = "", prePoster = "") {
@@ -6656,5 +6828,3 @@
           }
         }, { passive: true });
       }
-
-

@@ -1746,6 +1746,7 @@
         stageEl.classList.add("is-trailer-foreground-mode", "is-cinema-starting");
         setHeroTrailerLoadingBadgeClient(false);
         syncHeroCinemaDockUiClient();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
 
         const candidates = (heroBgTeaserCandidates.length > 0 && heroBgTeaserCandidatesSlideKey === slideKey)
           ? heroBgTeaserCandidates
@@ -1764,6 +1765,7 @@
           }
           stageEl.classList.remove("is-trailer-foreground-mode");
           syncHeroCinemaDockUiClient();
+          if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
           startHeroRotationTimer();
           const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
           const ytQ = encodeURIComponent((hero.title || hero.name || "") + " " + yearStr + " Trailer Deutsch");
@@ -1864,8 +1866,9 @@
           syncHeroCinemaDockUiClient();
         }
         startHeroRotationTimer();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const trBtn = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
-        if (trBtn && typeof jumpSpatialFocus === "function") {
+        if (trBtn && typeof jumpSpatialFocus === "function" && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
           jumpSpatialFocus(trBtn, false);
         }
       }
@@ -3959,33 +3962,88 @@
         }
       }
 
+      function clearSearchBarFocusStateClient(collapseMobile = true, forceCollapse = false) {
+        closeSearchGenreDropdownOverlay();
+        closeAutocomplete();
+        const inp = document.getElementById("searchInput");
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          typeof activeEl.blur === "function" &&
+          (activeEl === inp || (activeEl.closest && activeEl.closest("#topUnifiedBar .search-bar")))
+        ) {
+          try { activeEl.blur(); } catch (e) {}
+        }
+        state.searchFocused = false;
+        const bar = document.querySelector("#topUnifiedBar .search-bar");
+        if (bar) {
+          bar.classList.remove("is-search-focused", "has-spatial-input-focus", "search-focus-pulse");
+        }
+        const wrap = document.querySelector("#topUnifiedBar .search-input-wrap");
+        if (wrap) {
+          wrap.classList.remove("has-spatial-input-focus");
+        }
+        if (
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          (currentSpatialEl.id === "searchInput" || (currentSpatialEl.closest && currentSpatialEl.closest("#topUnifiedBar .search-bar")))
+        ) {
+          if (typeof clearAllSpatialFocusClasses === "function") {
+            clearAllSpatialFocusClasses(null);
+          } else {
+            currentSpatialEl.classList.remove("spatial-focus");
+          }
+          currentSpatialEl = null;
+        } else if (inp && inp.classList) {
+          inp.classList.remove("spatial-focus");
+        }
+        if (collapseMobile) {
+          const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
+          const hasText = Boolean(inp && inp.value && inp.value.trim().length > 0);
+          if (hdr && (forceCollapse || !hasText)) {
+            hdr.classList.remove("mobile-search-expanded");
+            syncHeroSearchPlaceholderAndToggleBtnClient();
+          }
+        }
+      }
+
       function collapseMobileSearchBarClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         triggerTmaHapticClient("selection");
-        closeSearchGenreDropdownOverlay();
-        closeAutocomplete();
-        const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
-        if (hdr) {
-          hdr.classList.remove("mobile-search-expanded");
-        }
-        const inp = document.getElementById("searchInput");
-        if (inp && document.activeElement === inp) {
-          try { inp.blur(); } catch (e) {}
-        }
-        syncHeroSearchPlaceholderAndToggleBtnClient();
+        clearSearchBarFocusStateClient(true, true);
       }
 
       document.addEventListener("click", (ev) => {
         const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
         if (!hdr) return;
         const t = ev.target;
-        if (t && typeof t.closest === "function" && !t.closest("#topUnifiedBar") && !t.closest("#tvElevBtnSearch")) {
-          closeSearchGenreDropdownOverlay();
+        const isInsideSearchUi = Boolean(
+          t && typeof t.closest === "function" && (
+            t.closest("#topUnifiedBar .search-bar") ||
+            t.closest("#searchAutocompleteBox") ||
+            t.closest("#searchGenreDropdownOverlay") ||
+            t.closest("#tvElevBtnSearch")
+          )
+        );
+        if (!isInsideSearchUi) {
+          const bar = hdr.querySelector(".search-bar");
           const inp = document.getElementById("searchInput");
-          const hasText = Boolean(inp && inp.value && inp.value.trim().length > 0);
-          if (!hasText) {
-            hdr.classList.remove("mobile-search-expanded");
-            syncHeroSearchPlaceholderAndToggleBtnClient();
+          const activeInSearchBar = Boolean(
+            document.activeElement &&
+            document.activeElement.closest &&
+            document.activeElement.closest("#topUnifiedBar .search-bar")
+          );
+          const isSearchActiveNow = Boolean(
+            state.searchFocused ||
+            activeInSearchBar ||
+            hdr.classList.contains("mobile-search-expanded") ||
+            (bar && (bar.classList.contains("is-search-focused") || bar.classList.contains("has-spatial-input-focus"))) ||
+            (inp && (document.activeElement === inp || inp.classList.contains("spatial-focus"))) ||
+            document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open") ||
+            document.getElementById("searchAutocompleteBox")?.classList.contains("open")
+          );
+          if (isSearchActiveNow) {
+            clearSearchBarFocusStateClient(true, false);
           }
         }
       });
@@ -4036,14 +4094,38 @@
         if (mTab) {
           mTab.className = "media-mode-tab " + (isMovie ? "active-movie" : "");
           mTab.disabled = false;
-          mTab.removeAttribute("tabindex");
-          mTab.title = isMovie ? "Zur Filme-Hauptseite" : "Zu Filme wechseln";
+          if (isMovie) {
+            mTab.setAttribute("tabindex", "-1");
+            mTab.setAttribute("aria-current", "page");
+            mTab.setAttribute("aria-disabled", "true");
+            mTab.title = "Filme (aktiv)";
+          } else {
+            mTab.removeAttribute("tabindex");
+            mTab.removeAttribute("aria-current");
+            mTab.removeAttribute("aria-disabled");
+            mTab.title = "Zu Filme wechseln";
+          }
         }
         if (sTab) {
           sTab.className = "media-mode-tab " + (!isMovie ? "active-series" : "");
           sTab.disabled = false;
-          sTab.removeAttribute("tabindex");
-          sTab.title = !isMovie ? "Zur Serien-Hauptseite" : "Zu Serien wechseln";
+          if (!isMovie) {
+            sTab.setAttribute("tabindex", "-1");
+            sTab.setAttribute("aria-current", "page");
+            sTab.setAttribute("aria-disabled", "true");
+            sTab.title = "Serien (aktiv)";
+          } else {
+            sTab.removeAttribute("tabindex");
+            sTab.removeAttribute("aria-current");
+            sTab.removeAttribute("aria-disabled");
+            sTab.title = "Zu Serien wechseln";
+          }
+        }
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && ((isMovie && currentSpatialEl === mTab) || (!isMovie && currentSpatialEl === sTab))) {
+          const otherTab = isMovie ? sTab : mTab;
+          if (otherTab && typeof setSpatialFocus === "function") {
+            setSpatialFocus(otherTab, false);
+          }
         }
         if (randBtn) {
           randBtn.innerHTML = '🎲 <span class="rand-short-txt">' + (isMovie ? 'Zufalls-Film' : 'Zufalls-Serie') + '</span><span class="rand-long-txt"> (mit Filtern)</span>';
@@ -4053,18 +4135,46 @@
 
       function pushHistory(fn) { state.history.push(fn); }
       function goBack() {
-        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) { closeSearchGenreDropdownOverlay(); return; }
-        if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")) { collapseMobileSearchBarClient(); return; }
-        if (document.getElementById("customDialogRoot")?.innerHTML) { closeCustomDialog(null); return; }
         const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
-        if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") { closeManualNoTmdbConfirmModalClient(); return; }
-        if (document.getElementById("subModalOverlayRoot")?.innerHTML && typeof closeSubModalOverlayClient === "function") { closeSubModalOverlayClient(); return; }
-        if (document.getElementById("personSpotlightOverlayRoot")?.innerHTML && typeof closePersonSpotlightOverlayClient === "function") { closePersonSpotlightOverlayClient(); return; }
-        if (state.sidebarOpen) { closeFilterSidebar(); return; }
-        if (document.getElementById("lightboxRoot").innerHTML) { closeLightbox(); return; }
-        if (document.getElementById("modalRoot").innerHTML) { closeDetailModal(); return; }
+        if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") { closeManualNoTmdbConfirmModalClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("lightboxRoot")?.firstElementChild) { closeLightbox(); return; }
+        if (document.getElementById("customDialogRoot")?.firstElementChild) { closeCustomDialog(null); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild && typeof closePersonSpotlightOverlayClient === "function") { closePersonSpotlightOverlayClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("subModalOverlayRoot")?.firstElementChild && typeof closeSubModalOverlayClient === "function") { closeSubModalOverlayClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        const sidebarDrawer = document.getElementById("filterSidebarDrawer");
+        if (state.sidebarOpen || sidebarDrawer?.classList.contains("open")) {
+          if ((state.sidebarTab || sidebarDrawer?.classList.contains("has-subpanel")) && typeof closeSidebarSubPanelToMain === "function") {
+            closeSidebarSubPanelToMain();
+            return;
+          }
+          closeFilterSidebar();
+          return;
+        }
+        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) { closeSearchGenreDropdownOverlay(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) { closeAutocomplete(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")) { collapseMobileSearchBarClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("modalRoot")?.firstElementChild) {
+          if (typeof closeOpenDetailSubPanelClient === "function" && closeOpenDetailSubPanelClient()) {
+            if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+            return;
+          }
+          closeDetailModal();
+          return;
+        }
+        const elev = document.getElementById("tvQuickJumpElevator");
+        if (elev && !elev.classList.contains("is-dismissed") && (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))) {
+          if ((elev.classList.contains("has-subpanel") || state.rightMenuTab) && typeof closeRightMenuSubPanelClient === "function") {
+            closeRightMenuSubPanelClient(true);
+            return;
+          }
+          if (typeof closeRightMenuOverlayClient === "function") {
+            closeRightMenuOverlayClient(null, true);
+            return;
+          }
+        }
         const prev = state.history.pop();
         if (prev) prev(); else goHome();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
       }
 
       // Klick auf das TelePort Logo -> Führt direkt zur Hauptseite
@@ -4269,7 +4379,18 @@
           );
           if (activeEl !== inp) {
             const bar = document.querySelector("#topUnifiedBar .search-bar");
-            if (bar) bar.classList.remove("is-search-focused", "search-focus-pulse");
+            const wrap = document.querySelector("#topUnifiedBar .search-input-wrap");
+            const keepSpatial = Boolean(typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive && typeof currentSpatialEl !== "undefined" && currentSpatialEl === inp);
+            if (bar) {
+              bar.classList.remove("is-search-focused", "search-focus-pulse");
+              if (!keepSpatial) bar.classList.remove("has-spatial-input-focus");
+            }
+            if (wrap && !keepSpatial) {
+              wrap.classList.remove("has-spatial-input-focus");
+            }
+            if (inp && !keepSpatial) {
+              inp.classList.remove("spatial-focus");
+            }
           }
           const val = (inp ? inp.value : "").trim();
           updateSearchClearBtnVisibility();

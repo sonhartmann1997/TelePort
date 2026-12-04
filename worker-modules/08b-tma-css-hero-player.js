@@ -561,68 +561,82 @@
         flex-wrap: wrap;
       }
       .hero-btn-play {
-        background: #ffffff !important;
-        color: #090d16 !important;
-        border: 1px solid #ffffff !important;
-        border-radius: 8px !important;
-        padding: var(--cinema-btn-pad) !important;
-        font-size: var(--cinema-btn-font) !important;
-        font-weight: 800 !important;
+        background: #ffffff;
+        color: #090d16;
+        border: 1px solid #ffffff;
+        border-radius: 8px;
+        padding: var(--cinema-btn-pad);
+        font-size: var(--cinema-btn-font);
+        font-weight: 800;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 8px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
-        transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+        transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
       }
-      .hero-btn-play:hover,
-      .hero-btn-play.spatial-focus {
-        background: #f1f5f9 !important;
+      .hero-btn-play:not(.is-trailer-unavailable):hover,
+      .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
+      .hero-btn-play:not(.is-trailer-unavailable):focus-visible {
+        background: #38bdf8;
+        color: #090d16;
+        border-color: #7dd3fc;
         transform: translateY(-1px) scale(1.03);
-        box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.55), 0 8px 22px rgba(0, 0, 0, 0.78) !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
       }
       .hero-btn-play.is-trailer-unavailable {
-        background: rgba(30, 41, 59, 0.72) !important;
-        color: rgba(226, 232, 240, 0.88) !important;
-        border: 1px solid rgba(148, 163, 184, 0.34) !important;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+        background: rgba(19, 21, 26, 0.68) !important;
+        color: rgba(209, 213, 219, 0.9) !important;
+        border: 1px solid rgba(255, 255, 255, 0.18) !important;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
       }
       .hero-btn-play.is-trailer-unavailable:hover,
-      .hero-btn-play.is-trailer-unavailable.spatial-focus {
-        background: rgba(51, 65, 85, 0.9) !important;
+      .hero-btn-play.is-trailer-unavailable.spatial-focus,
+      .hero-btn-play.is-trailer-unavailable:focus-visible {
+        background: rgba(34, 38, 47, 0.92) !important;
         color: #ffffff !important;
-        border-color: rgba(148, 163, 184, 0.65) !important;
+        border-color: rgba(255, 255, 255, 0.48) !important;
+        transform: translateY(-1px) scale(1.03);
       }
       .hero-btn-info,
       .hero-btn-wishlist {
-        background: rgba(30, 41, 59, 0.68) !important;
+        background: rgba(19, 21, 26, 0.72);
         backdrop-filter: blur(12px);
         -webkit-backdrop-filter: blur(12px);
-        color: #ffffff !important;
-        border: 1px solid rgba(255, 255, 255, 0.24) !important;
-        border-radius: 8px !important;
-        padding: var(--cinema-btn-pad) !important;
-        font-size: var(--cinema-btn-font) !important;
-        font-weight: 700 !important;
+        color: #ffffff;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 8px;
+        padding: var(--cinema-btn-pad);
+        font-size: var(--cinema-btn-font);
+        font-weight: 700;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 7px;
-        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
-        transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
+        transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
       }
       .hero-btn-info:hover,
       .hero-btn-info.spatial-focus,
       .hero-btn-wishlist:hover,
       .hero-btn-wishlist.spatial-focus {
-        background: rgba(51, 65, 85, 0.85) !important;
-        border-color: rgba(255, 255, 255, 0.55) !important;
+        background: rgba(34, 38, 47, 0.92);
+        border-color: rgba(255, 255, 255, 0.52);
+        color: #ffffff;
         transform: translateY(-1px) scale(1.03);
       }
       .hero-btn-wishlist.saved {
-        background: rgba(16, 185, 129, 0.24) !important;
-        border-color: rgba(52, 211, 153, 0.72) !important;
-        color: #ecfdf5 !important;
+        background: rgba(16, 185, 129, 0.24);
+        border-color: rgba(52, 211, 153, 0.72);
+        color: #ecfdf5;
+      }
+      .hero-btn-wishlist.saved:hover,
+      .hero-btn-wishlist.saved.spatial-focus {
+        background: rgba(16, 185, 129, 0.38);
+        border-color: rgba(52, 211, 153, 0.92);
+        color: #ffffff;
       }
       /* Minimalistische TelePort-Punktleiste unten mittig + animierter "∨" Scroll-Hinweis-Pfeil (identische Basishöhe in Slider & Detailbühne) */
       .hero-bottom-bar {
@@ -1077,16 +1091,7 @@
         .hero-desc { font-size: 12.5px; margin-bottom: 8px; }
         .hero-desc:not(.is-expanded) .expandable-desc-scroll { -webkit-line-clamp: 2; }
         .hero-desc.is-expanded .expandable-desc-scroll { max-height: 112px; }
-        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-btn-play-white, .detail-btn-glass { min-height: 42px; padding: 9px 14px !important; font-size: 12.5px !important; }
-      }
-      @media (max-width: 640px) {
-        .detail-sticky-mini-header {
-          padding: 6px 12px;
-        }
-        .detail-content-body {
-          padding: calc(var(--sticky-header-height, 54px) + 20px) 14px 48px;
-          gap: 18px;
-        }
+        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-action-primary-group .detail-btn-play-white, .detail-action-primary-group .detail-btn-glass { min-height: 42px; padding: 9px 14px; font-size: 12.5px; }
       }
       @media (max-width: 370px) {
         header {
@@ -1110,14 +1115,6 @@
         .ff-controls-grid > .btn {
           min-height: 36px !important;
           height: 36px !important;
-        }
-        .detail-sticky-mini-header {
-          min-height: 40px;
-          padding: 4px 14px;
-        }
-        .detail-content-body {
-          padding: calc(var(--sticky-header-height, 44px) + 16px) 16px 40px;
-          gap: 16px;
         }
         .search-genre-dropdown-overlay,
         .search-autocomplete-box {
@@ -1144,7 +1141,7 @@
         .hero-desc:not(.is-expanded) .expandable-desc-scroll {
           -webkit-line-clamp: 1 !important;
         }
-        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-btn-play-white, .detail-btn-glass {
+        .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-action-primary-group .detail-btn-play-white, .detail-action-primary-group .detail-btn-glass {
           min-height: 36px !important;
           padding: 6px 12px !important;
           font-size: 12px !important;
@@ -1868,7 +1865,7 @@
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.5), 0 4px 12px rgba(0,0,0,0.75);
       }
       .card-quick-save.saved {
-        background: #10b981;
+        background: #059669;
         border-color: #6ee7b7;
         color: #ffffff;
         font-weight: 900;
@@ -3177,9 +3174,11 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 10px;
         min-height: 46px;
         padding: 6px 24px;
+        box-sizing: border-box;
+        overflow: hidden;
         background: rgba(19, 21, 26, 0.95);
         backdrop-filter: blur(18px);
         -webkit-backdrop-filter: blur(18px);
@@ -3198,8 +3197,14 @@
       .detail-sticky-mini-left {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
+        flex: 1 1 auto;
         min-width: 0;
+        overflow: hidden;
+      }
+      .detail-sticky-mini-left .hero-badge,
+      .detail-sticky-mini-left .hero-meta-star {
+        flex-shrink: 0;
       }
       .detail-sticky-mini-title {
         font-size: calc(13.5px * var(--scale-text));
@@ -3209,13 +3214,88 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: min(460px, 52vw);
+        min-width: 0;
+        flex: 1 1 auto;
       }
       .detail-sticky-mini-actions {
         display: flex;
         align-items: center;
-        gap: 7px;
+        gap: 6px;
         flex-shrink: 0;
+        max-width: 100%;
+      }
+      .detail-sticky-mini-actions .detail-btn-play-white {
+        padding: 6px 14px;
+        min-height: 32px;
+        font-size: 12.5px;
+        gap: 6px;
+        white-space: nowrap;
+      }
+      .detail-sticky-mini-actions .detail-btn-glass {
+        padding: 6px 11px;
+        min-height: 32px;
+        font-size: 12px;
+        gap: 5px;
+        white-space: nowrap;
+      }
+      @media (max-width: 760px) {
+        .detail-sticky-mini-header {
+          padding: 6px 12px;
+          gap: 8px;
+        }
+        .detail-sticky-mini-actions {
+          gap: 5px;
+        }
+        .detail-sticky-mini-actions .detail-btn-play-white {
+          padding: 5px 11px;
+          min-height: 32px;
+          font-size: 12px;
+        }
+        .detail-sticky-mini-actions .detail-btn-glass {
+          padding: 5px 9px;
+          min-height: 32px;
+          font-size: 11.5px;
+        }
+      }
+      @media (max-width: 640px), (orientation: portrait) and (max-width: 760px) {
+        .detail-sticky-mini-header {
+          padding: 5px 10px;
+          gap: 6px;
+        }
+        .detail-sticky-mini-left {
+          gap: 6px;
+        }
+        .detail-sticky-mini-left .hero-meta-star {
+          display: none;
+        }
+        .detail-sticky-mini-title {
+          font-size: 12.5px;
+        }
+        .detail-sticky-mini-actions {
+          gap: 4px;
+        }
+        .detail-sticky-mini-actions .detail-btn-play-white {
+          padding: 5px 10px;
+          min-height: 32px;
+          font-size: 11.5px;
+          gap: 4px;
+        }
+        .detail-sticky-mini-actions .detail-btn-glass {
+          min-width: 32px;
+          min-height: 32px;
+          padding: 5px 8px;
+          font-size: 11.5px;
+          gap: 0;
+        }
+        .detail-sticky-mini-actions .sticky-btn-label {
+          display: none !important;
+        }
+      }
+      @media (max-height: 500px) {
+        .detail-sticky-mini-header {
+          min-height: 40px;
+          padding: 4px 14px;
+        }
       }
       body[data-theme="light"] .detail-sticky-mini-header {
         background: rgba(255, 255, 255, 0.96);
@@ -3248,17 +3328,18 @@
         border-color: #059669;
         color: #064e3b;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white {
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable) {
         background: #0284c7;
         border-color: #0284c7;
         color: #ffffff;
         box-shadow: 0 2px 8px rgba(2, 132, 199, 0.25);
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:hover,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white.spatial-focus {
-        background: #0369a1;
-        border-color: #0369a1;
-        color: #ffffff;
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):hover,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
+        background: #0369a1 !important;
+        border-color: #0369a1 !important;
+        color: #ffffff !important;
       }
       /* 1:1 Vorhang-Hülle wie beim Haupt-Hero-Slider (.hero-curtain-shell) */
       .detail-curtain-shell {
@@ -3312,6 +3393,20 @@
         touch-action: pan-x pan-y;
         cursor: pointer;
         transition: opacity 0.18s ease;
+      }
+      @media (max-width: 760px), (max-width: 960px) and (max-height: 500px) {
+        .detail-hero-stage {
+          min-height: 100vh;
+          min-height: 100dvh;
+          height: 100dvh;
+          padding: calc(var(--sticky-header-height, 54px) + 10px) 14px 10px;
+          border-radius: 0;
+        }
+      }
+      @media (max-height: 500px) {
+        .detail-hero-stage {
+          padding: calc(var(--sticky-header-height, 44px) + 6px) 16px 8px !important;
+        }
       }
       body[data-theme="light"] .detail-hero-stage {
         background: #0b0c0f;
@@ -3933,6 +4028,12 @@
         pointer-events: auto;
         transform: translate3d(-50%, -50%, 0) scale(1) !important;
       }
+      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
+      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:focus-visible,
+      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn.spatial-focus,
+      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
+      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:focus-visible,
+      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn.spatial-focus,
       .cinema-pause-center-btn:hover,
       .cinema-pause-center-btn:focus-visible,
       .cinema-pause-center-btn.spatial-focus {
@@ -4685,12 +4786,16 @@
         font-weight: 800;
         cursor: pointer;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
-        transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+        transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
       }
-      .detail-btn-play-white:hover, .detail-btn-play-white.spatial-focus {
-        background: #f1f5f9;
+      .detail-btn-play-white:not(.is-trailer-unavailable):hover,
+      .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
+      .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
+        background: #38bdf8;
+        color: #090d16;
+        border-color: #7dd3fc;
         transform: translateY(-1px) scale(1.03);
-        box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.55), 0 8px 22px rgba(0, 0, 0, 0.78);
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
       }
       .detail-version-select-wrap {
         position: relative;
@@ -4758,6 +4863,12 @@
         border-color: rgba(52, 211, 153, 0.72);
         color: #ecfdf5;
       }
+      .detail-btn-glass.saved:hover,
+      .detail-btn-glass.saved.spatial-focus {
+        background: rgba(16, 185, 129, 0.38);
+        border-color: rgba(52, 211, 153, 0.92);
+        color: #ffffff;
+      }
       .detail-btn-glass.teaser-active {
         border-color: rgba(56, 189, 248, 0.68);
         color: #e0f2fe;
@@ -4771,11 +4882,14 @@
       }
       .detail-btn-glass.is-trailer-unavailable:hover,
       .detail-btn-glass.is-trailer-unavailable.spatial-focus,
+      .detail-btn-glass.is-trailer-unavailable:focus-visible,
       .detail-btn-play-white.is-trailer-unavailable:hover,
-      .detail-btn-play-white.is-trailer-unavailable.spatial-focus {
+      .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
+      .detail-btn-play-white.is-trailer-unavailable:focus-visible {
         background: rgba(34, 38, 47, 0.92) !important;
         color: #ffffff !important;
-        border-color: rgba(255, 255, 255, 0.45) !important;
+        border-color: rgba(255, 255, 255, 0.48) !important;
+        transform: translateY(-1px) scale(1.03);
       }
       .detail-overview-wrap {
         max-width: min(68ch, 100%);
@@ -4796,6 +4910,12 @@
         gap: calc(24px * var(--scale-all));
         transform: translate3d(0, var(--detail-body-rubber-y, 0px), 0);
         transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      @media (max-height: 500px) {
+        .detail-content-body {
+          padding: calc(var(--sticky-header-height, 44px) + 16px) 16px 40px;
+          gap: 16px;
+        }
       }
       .detail-content-body.is-rubber-dragging {
         transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.05s linear;
@@ -5980,7 +6100,7 @@
       }
       .btn-stream-clean:hover,
       .btn-stream-clean.spatial-focus {
-        background: #0ea5e9;
+        background: #0284c7;
         border-color: #38bdf8;
         color: #ffffff;
       }
@@ -6010,6 +6130,12 @@
         background: #fef3c7;
         border-color: #f59e0b;
         color: #92400e;
+      }
+      body[data-theme="light"] .btn-stream-clean.prerelease:hover,
+      body[data-theme="light"] .btn-stream-clean.prerelease.spatial-focus {
+        background: #d97706;
+        border-color: #b45309;
+        color: #ffffff;
       }
       .ep-ghost-btn {
         background: rgba(255, 255, 255, 0.05);
@@ -6168,28 +6294,6 @@
         background: #e0f2fe;
         border-color: #7dd3fc;
         color: #0369a1;
-      }
-      body[data-theme="light"] .btn-stream-clean {
-        background: #f2f4f7;
-        border-color: #d4d8e0;
-        color: #111418;
-      }
-      body[data-theme="light"] .btn-stream-clean:hover,
-      body[data-theme="light"] .btn-stream-clean.spatial-focus {
-        background: #0284c7;
-        border-color: #0284c7;
-        color: #ffffff;
-      }
-      body[data-theme="light"] .btn-stream-clean.prerelease {
-        background: #fef3c7;
-        border-color: #f59e0b;
-        color: #92400e;
-      }
-      body[data-theme="light"] .btn-stream-clean.prerelease:hover,
-      body[data-theme="light"] .btn-stream-clean.prerelease.spatial-focus {
-        background: #d97706;
-        border-color: #b45309;
-        color: #ffffff;
       }
       /* Vorher -> Nachher Vergleichsbox im Admin Folgen-Korrektur-Modal */
       .ep-remap-compare-grid {
@@ -6509,22 +6613,17 @@
         pointer-events: none !important;
       }
       /* Harmonischer Dual-Kontrast Fokusrahmen (Cinema Sky #38bdf8 mit dunklem Kontrast-Abstand, Light Mode #0284c7 mit weißem Abstand) */
-      body .hero-btn-play.spatial-focus,
-      body .hero-btn-play:focus-visible,
       body .hero-btn-play.is-trailer-unavailable.spatial-focus,
-      body #heroBtnTrailer.spatial-focus,
-      body #heroBtnTrailer:focus-visible,
+      body .hero-btn-play.is-trailer-unavailable:focus-visible,
+      body .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
+      body .detail-btn-play-white.is-trailer-unavailable:focus-visible,
       body #heroCinemaPlayBtn.spatial-focus,
       body #heroCinemaPlayBtn:focus-visible,
       body #detailCinemaPlayBtn.spatial-focus,
       body #detailCinemaPlayBtn:focus-visible,
       body .cinema-pause-center-btn.spatial-focus,
-      body .detail-btn-play-white.spatial-focus,
-      body .detail-btn-play-white:focus-visible,
       body #detailTrailerBtn.spatial-focus,
       body #detailTrailerBtn:focus-visible,
-      body #detailPrimaryPlayBtn.spatial-focus,
-      body #detailPrimaryPlayBtn:focus-visible,
       body .cinema-overlay-btn.is-primary.spatial-focus,
       body .cinema-dock-btn.is-primary.spatial-focus,
       body .btn.blue.spatial-focus,
@@ -6551,12 +6650,14 @@
         outline-offset: -1px !important;
         box-shadow: inset 0 0 0 1px rgba(224, 242, 254, 0.85), 0 0 0 2px #38bdf8 !important;
       }
-      body[data-theme="light"] .hero-btn-play.spatial-focus,
-      body[data-theme="light"] .hero-btn-play:focus-visible,
-      body[data-theme="light"] #heroBtnTrailer.spatial-focus,
-      body[data-theme="light"] #heroBtnTrailer:focus-visible,
-      body[data-theme="light"] .detail-btn-play-white.spatial-focus,
-      body[data-theme="light"] #detailPrimaryPlayBtn.spatial-focus,
+      body[data-theme="light"] .hero-btn-play.is-trailer-unavailable.spatial-focus,
+      body[data-theme="light"] .hero-btn-play.is-trailer-unavailable:focus-visible,
+      body[data-theme="light"] .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
+      body[data-theme="light"] .detail-btn-play-white.is-trailer-unavailable:focus-visible,
+      body[data-theme="light"] #detailTrailerBtn.spatial-focus,
+      body[data-theme="light"] #detailTrailerBtn:focus-visible,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white.spatial-focus,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:focus-visible,
       body[data-theme="light"] .btn.blue.spatial-focus,
       body[data-theme="light"] .btn.red.spatial-focus,
       body[data-theme="light"] .btn.primary.spatial-focus,
@@ -6565,7 +6666,8 @@
       body[data-theme="light"] .page-jump-btn.active.spatial-focus,
       body[data-theme="light"] .media-mode-tab.active-movie.spatial-focus,
       body[data-theme="light"] .media-mode-tab.active-series.spatial-focus {
-        outline-color: #0284c7 !important;
+        outline: 3px solid #0284c7 !important;
+        outline-offset: 2px !important;
         border-color: #0284c7 !important;
         box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
       }
@@ -6577,6 +6679,17 @@
       }
       .detail-btn-tv-cast:hover {
         background: rgba(14, 165, 233, 0.28) !important;
+      }
+      body[data-theme="light"] .detail-btn-tv-cast {
+        border-color: #0284c7 !important;
+        background: #e0f2fe !important;
+        color: #075985 !important;
+      }
+      body[data-theme="light"] .detail-btn-tv-cast:hover,
+      body[data-theme="light"] .detail-btn-tv-cast.spatial-focus {
+        background: #0284c7 !important;
+        border-color: #0369a1 !important;
+        color: #ffffff !important;
       }
       .tv-sync-panel-box {
         background: rgba(10, 15, 26, 0.72);
@@ -6964,6 +7077,12 @@
         transition: none !important;
         box-shadow: none !important;
       }
+      body[data-device="tv"] .hero-btn-play:hover,
+      body[data-device="tv"] .hero-btn-play.spatial-focus,
+      body[data-device="tv"] .hero-btn-info:hover,
+      body[data-device="tv"] .hero-btn-info.spatial-focus,
+      body[data-device="tv"] .hero-btn-wishlist:hover,
+      body[data-device="tv"] .hero-btn-wishlist.spatial-focus,
       body[data-device="tv"] .detail-btn-play-white:hover,
       body[data-device="tv"] .detail-btn-play-white.spatial-focus,
       body[data-device="tv"] .detail-btn-glass:hover,
@@ -6994,7 +7113,7 @@
         background: rgba(2, 6, 18, 0.84);
       }
       body[data-device="tv"] .hero-btn-info,
-      body[data-device="tv"] .hero-btn-wishlist {
+      body[data-device="tv"] .hero-btn-wishlist:not(.saved) {
         background: rgba(19, 21, 26, 0.90) !important;
       }
       body[data-device="tv"] .hero-dot.active .hero-thumb-progress-fill {
@@ -7087,6 +7206,8 @@
       body[data-device="tv"] .detail-kicker-link.spatial-focus,
       body[data-device="tv"] .detail-meta-link.spatial-focus,
       body[data-device="tv"] .detail-meta-studio.spatial-focus,
+      body[data-device="tv"] .hero-meta-year.spatial-focus,
+      body[data-device="tv"] .hero-meta-genre.spatial-focus,
       body[data-device="tv"] .expandable-desc-box.spatial-focus,
       body[data-device="tv"] .season-tab-btn.spatial-focus,
       body[data-device="tv"] .season-options-toggle-btn.spatial-focus,
@@ -7107,19 +7228,50 @@
         outline: 3px solid #38bdf8 !important;
         outline-offset: 2px !important;
       }
-      /* Hoher Kontrast für primäre Abspielen-/Senden-Buttons auf TV & Desktop, damit man den Fokus sofort erkennt */
-      .detail-btn-play-white.spatial-focus,
-      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
-      body[data-device="tv"] .hero-btn-play.spatial-focus {
+      #detailMetaCleanEl .hero-meta-year.spatial-focus,
+      #detailMetaCleanEl .hero-meta-genre.spatial-focus,
+      #detailMetaCleanEl .detail-meta-link.spatial-focus {
+        color: #ffffff !important;
+        background: rgba(14, 165, 233, 0.28) !important;
+        border-radius: 6px !important;
+        padding: 1px 6px !important;
+        margin: -1px -6px !important;
+        outline: 2px solid #38bdf8 !important;
+        outline-offset: 2px !important;
+      }
+      /* 1:1 Cyan-Fill Fokus & Hover für primäre Abspielen-/Trailer-Buttons in Hero-Slider & Detailansicht (Desktop, Mobile & TV) */
+      body .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
+      body .hero-btn-play:not(.is-trailer-unavailable):focus-visible,
+      body .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
+      body .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible,
+      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable):hover,
+      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
+      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable):hover,
+      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus {
         background: #38bdf8 !important;
         color: #090d16 !important;
         border-color: #ffffff !important;
         outline: 3px solid #ffffff !important;
         outline-offset: 2px !important;
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65) !important;
+        z-index: 30;
+      }
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
+        background: #0369a1 !important;
+        color: #ffffff !important;
+        border-color: #0369a1 !important;
+        outline: 3px solid #0284c7 !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
+      }
+      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
+      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus {
+        box-shadow: none !important;
       }
       .btn-stream-clean.spatial-focus,
       body[data-device="tv"] .btn-stream-clean.spatial-focus {
-        background: #0ea5e9 !important;
+        background: #0284c7 !important;
         color: #ffffff !important;
         border-color: #ffffff !important;
         outline: 3px solid #38bdf8 !important;
@@ -7190,7 +7342,8 @@
       body:not([data-device="tv"]) .hero-btn-play:active,
       body:not([data-device="tv"]) .hero-btn-info:active,
       body:not([data-device="tv"]) .hero-btn-wishlist:active,
-      body:not([data-device="tv"]) .detail-btn-play-white:active {
+      body:not([data-device="tv"]) .detail-btn-play-white:active,
+      body:not([data-device="tv"]) .detail-btn-glass:active {
         transform: scale(0.97);
         transition-duration: 90ms;
       }
@@ -7314,8 +7467,8 @@
         background: rgba(17, 19, 24, 0.96);
       }
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-info,
-      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-wishlist,
-      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-btn-glass {
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-wishlist:not(.saved),
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-btn-glass:not(.saved):not(.is-trailer-unavailable) {
         background: rgba(24, 27, 34, 0.92);
       }
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
@@ -7401,6 +7554,7 @@
         .hero-btn-info,
         .hero-btn-wishlist,
         .detail-btn-play-white,
+        .detail-btn-glass,
         .detail-meta-link,
         .detail-meta-studio,
         .hero-meta-year,
@@ -7416,7 +7570,8 @@
         body:not([data-device="tv"]) .hero-btn-play:active,
         body:not([data-device="tv"]) .hero-btn-info:active,
         body:not([data-device="tv"]) .hero-btn-wishlist:active,
-        body:not([data-device="tv"]) .detail-btn-play-white:active {
+        body:not([data-device="tv"]) .detail-btn-play-white:active,
+        body:not([data-device="tv"]) .detail-btn-glass:active {
           transform: none !important;
         }
         body:not([data-device="tv"]) .card-poster-wrap::after {
@@ -7473,57 +7628,22 @@
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(11, 12, 15, 0.56) !important;
         border-color: rgba(255, 255, 255, 0.20) !important;
         color: #f3f4f6 !important;
         box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
-      }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo:hover {
-        background: rgba(24, 27, 34, 0.86) !important;
-        border-color: rgba(255, 255, 255, 0.44) !important;
-        color: #ffffff !important;
-      }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn.spatial-focus,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist.spatial-focus,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn.spatial-focus,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn.spatial-focus,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo.spatial-focus {
-        background: rgba(14, 165, 233, 0.24) !important;
-        border-color: #38bdf8 !important;
-        color: #ffffff !important;
-        outline: 2.5px solid #38bdf8 !important;
-        outline-offset: 2px !important;
-        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.34), 0 4px 16px rgba(0, 0, 0, 0.45) !important;
       }
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline {
@@ -7539,14 +7659,9 @@
         color: #0b0c0f !important;
         border-color: #ffffff !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series),
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series) {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible) {
         color: rgba(243, 244, 246, 0.90) !important;
-      }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover {
-        background: rgba(255, 255, 255, 0.14) !important;
-        color: #ffffff !important;
       }
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar {
@@ -7561,23 +7676,21 @@
         background: rgba(17, 19, 24, 0.92) !important;
         border-color: #38bdf8 !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .mobile-search-collapse-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .mobile-search-collapse-btn {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.08) !important;
         color: #f3f4f6 !important;
         border-right-color: rgba(255, 255, 255, 0.18) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:hover,
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.is-open,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:hover,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.is-open {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.16) !important;
         color: #ffffff !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(14, 165, 233, 0.28) !important;
         color: #f3f4f6 !important;
       }
@@ -7589,18 +7702,196 @@
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-input-wrap input::placeholder {
         color: rgba(229, 231, 235, 0.78) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-submit-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-submit-btn {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         color: #f3f4f6 !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-clear-btn,
-      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-clear-btn {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.16) !important;
         border-color: rgba(255, 255, 255, 0.24) !important;
         color: #ffffff !important;
       }
       body[data-device="tv"] header#topUnifiedBar {
         transition: none !important;
+      }
+      /* Kontrastreicher 1:1 Cyan-Fill Fokus- & Hover-Effekt (wie Trailer-/Abspielen-Button) in der gesamten Topbar */
+      body header#topUnifiedBar .media-mode-tab.active-movie,
+      body header#topUnifiedBar .media-mode-tab.active-series {
+        cursor: default !important;
+      }
+      body header#topUnifiedBar #sidebarToggleBtn:hover,
+      body header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
+      body header#topUnifiedBar #sidebarToggleBtn:focus-visible,
+      body header#topUnifiedBar #topBarBackBtn:hover,
+      body header#topUnifiedBar #topBarBackBtn.spatial-focus,
+      body header#topUnifiedBar #topBarBackBtn:focus-visible,
+      body header#topUnifiedBar .brand-logo:hover,
+      body header#topUnifiedBar .brand-logo.spatial-focus,
+      body header#topUnifiedBar .brand-logo:focus-visible,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible,
+      body header#topUnifiedBar .search-genre-trigger-btn:hover,
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body header#topUnifiedBar .mobile-search-collapse-btn:hover,
+      body header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body header#topUnifiedBar .search-clear-btn:hover,
+      body header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body header#topUnifiedBar .search-clear-btn:focus-visible,
+      body header#topUnifiedBar .search-submit-btn:hover,
+      body header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body header#topUnifiedBar .search-submit-btn:focus-visible,
+      body header#topUnifiedBar #navBtnWishlist:hover,
+      body header#topUnifiedBar #navBtnWishlist.spatial-focus,
+      body header#topUnifiedBar #navBtnWishlist:focus-visible,
+      body header#topUnifiedBar .top-adj-nav-btn:hover,
+      body header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
+      body header#topUnifiedBar .top-adj-nav-btn:focus-visible,
+      body header#topUnifiedBar .hero-hide-btn:hover,
+      body header#topUnifiedBar .hero-hide-btn.spatial-focus,
+      body header#topUnifiedBar .hero-hide-btn:focus-visible,
+      body header#topUnifiedBar .return-last-detail-chip:hover,
+      body header#topUnifiedBar .return-last-detail-chip.spatial-focus,
+      body header#topUnifiedBar .return-last-detail-chip:focus-visible,
+      body header#topUnifiedBar > .btn:hover,
+      body header#topUnifiedBar > .btn.spatial-focus,
+      body header#topUnifiedBar > .btn:focus-visible {
+        background: #38bdf8 !important;
+        color: #090d16 !important;
+        border-color: #ffffff !important;
+        outline: 3px solid #ffffff !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55) !important;
+        z-index: 30;
+      }
+      body header#topUnifiedBar .brand-logo:hover .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo.spatial-focus .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo:focus-visible .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo:hover .teleport-accent,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-accent,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-accent,
+      body header#topUnifiedBar .search-genre-trigger-btn:hover *,
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus *,
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible *,
+      body header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
+      body header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
+      body header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover *,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus *,
+      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible * {
+        color: #090d16 !important;
+      }
+      body header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg circle,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg circle {
+        stroke: #090d16 !important;
+      }
+      body header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg path,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
+        fill: #090d16 !important;
+      }
+      body header#topUnifiedBar #searchInput.spatial-focus,
+      body header#topUnifiedBar #searchInput:focus-visible {
+        background: rgba(56, 189, 248, 0.22) !important;
+        color: #ffffff !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+        border-radius: 6px !important;
+      }
+      body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput:focus-visible,
+      body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput:focus-visible,
+      body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput:focus-visible,
+      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput:focus-visible {
+        background: #e0f2fe !important;
+        color: #0f172a !important;
+        outline: 2.5px solid #0284c7 !important;
+      }
+      body header#topUnifiedBar .search-bar:has(#searchInput.spatial-focus) {
+        border-color: #38bdf8 !important;
+        outline: 3px solid #ffffff !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 8px 22px rgba(0, 0, 0, 0.55) !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:hover,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn:hover,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:hover,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip:hover,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar > .btn:hover,
+      body[data-theme="light"] header#topUnifiedBar > .btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar > .btn:focus-visible {
+        background: #0369a1 !important;
+        color: #ffffff !important;
+        border-color: #0369a1 !important;
+        outline: 3px solid #0284c7 !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover *,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible *,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover *,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible * {
+        color: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg circle,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg circle {
+        stroke: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg path,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
+        fill: #ffffff !important;
+      }
+      body[data-device="tv"] header#topUnifiedBar .spatial-focus {
+        box-shadow: none !important;
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->
@@ -7629,7 +7920,7 @@
         <span class="brand-text-wrap">Tele<span class="teleport-accent">Port</span></span>
       </span>
       <div class="media-mode-switch-inline" id="mediaModeBanner">
-        <button id="tabBtnMovies" class="media-mode-tab active-movie" onclick="switchType('m')" title="Zu Filme wechseln">
+        <button id="tabBtnMovies" class="media-mode-tab active-movie" tabindex="-1" aria-current="page" aria-disabled="true" onclick="switchType('m')" title="Filme (aktiv)">
           <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg></span><span class="top-btn-label">Filme</span>
         </button>
         <button id="tabBtnSeries" class="media-mode-tab" onclick="switchType('s')" title="Zu Serien wechseln">
@@ -7642,7 +7933,6 @@
           <span id="searchGenreTriggerIcon" class="search-genre-trigger-icon"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></span>
           <span id="searchGenreTriggerLabel" class="search-genre-trigger-label">Alle Genres</span>
           <span id="searchGenreQuickResetBtn" class="search-genre-quick-reset" onclick="resetTopGenreFilterQuickClient(event)" title="Genre-Filter mit 1 Klick zurücksetzen (Alle Genres)" style="display:none">✕</span>
-          <span class="search-genre-caret">▾</span>
         </button>
         <select id="searchGenreSelect" class="search-scope-select" style="display:none !important" aria-hidden="true" onchange="onSearchGenreSelectChange(this.value)" title="Nach Genre filtern">
           <option value="all">Alle Genres</option>
@@ -7682,8 +7972,8 @@
         <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></button>
         <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></button>
         <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></button>
-        <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
-        <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+        <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
+        <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
       </div>
     </nav>
     <div id="elevatorBackdrop" class="elevator-backdrop" onclick="closeRightMenuOverlayClient(event, true)" aria-hidden="true"></div>
@@ -7702,7 +7992,7 @@
         </span>
         <div style="display:flex;gap:6px">
           <button id="sidebarHeaderResetBtn" class="btn danger" style="padding:4px 9px;font-size:11px;display:none" onclick="setDirectFilter('reset_all','','neutral')" title="Alle aktiven Filter zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>
-          <button class="btn close-slate" onclick="closeFilterSidebar()" title="Sidebar schließen" aria-label="Sidebar schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          <button id="sidebarHeaderCloseBtn" class="btn close-slate" onclick="closeFilterSidebar()" title="Sidebar schließen" aria-label="Sidebar schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
       </div>
       <div class="sidebar-columns-wrap">

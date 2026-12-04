@@ -257,137 +257,559 @@ import { AsyncLocalStorage } from "node:async_hooks";
   const SEP = "━━━━━━━━━━━━━━";
 
   // @ANCHOR: COLLECTIONS_UNIVERSES
-  // Beliebte Filmreihen (TMDB Collection IDs) zum direkten Stöbern im Hauptmenü
+  // Beliebte Filmreihen (TMDB Collection IDs) kategorisiert zum direkten Stöbern im Hauptmenü
   const FEATURED_COLLECTIONS = [
-    { id: 119, name: "Der Herr der Ringe", icon: "💍" },
-    { id: 1241, name: "Harry Potter", icon: "⚡" },
-    { id: 10, name: "Star Wars", icon: "⚔️" },
-    { id: 86311, name: "The Avengers (Marvel)", icon: "🛡️" },
-    { id: 263, name: "The Dark Knight (Batman)", icon: "🦇" },
-    { id: 645, name: "James Bond 007", icon: "🍸" },
-    { id: 9485, name: "Fast & Furious", icon: "🏎️" },
-    { id: 404609, name: "John Wick", icon: "✏️" },
-    { id: 2344, name: "Matrix", icon: "🕶️" },
-    { id: 295, name: "Fluch der Karibik", icon: "🏴‍☠️" },
-    { id: 87359, name: "Mission: Impossible", icon: "💣" },
-    { id: 328, name: "Jurassic Park / World", icon: "🦖" },
-    { id: 726871, name: "Dune", icon: "🏜️" },
-    { id: 121938, name: "Der Hobbit", icon: "🐉" },
-    { id: 131635, name: "Die Tribute von Panem", icon: "🏹" },
-    { id: 264, name: "Zurück in die Zukunft", icon: "⚡" },
-    { id: 84, name: "Indiana Jones", icon: "🤠" },
-    { id: 531241, name: "Spider-Man (MCU)", icon: "🕷️" },
-    { id: 748, name: "X-Men", icon: "🧬" },
-    { id: 8650, name: "Transformers", icon: "🤖" },
-    { id: 1575, name: "Rocky", icon: "🥊" },
-    { id: 8091, name: "Alien", icon: "👽" },
-    { id: 528, name: "Terminator", icon: "🦾" },
-    { id: 173710, name: "Planet der Affen", icon: "🦍" },
-    { id: 10194, name: "Toy Story", icon: "🤠" },
-    { id: 2150, name: "Shrek", icon: "🟢" },
-    { id: 8354, name: "Ice Age", icon: "🦣" },
-    { id: 656, name: "Saw", icon: "🪚" },
-    { id: 2602, name: "Scream", icon: "👻" },
-    { id: 304, name: "Ocean's", icon: "🎰" }
+    // Sci-Fi & Fantasy
+    { id: 119, name: "Der Herr der Ringe", icon: "💍", genre: "Sci-Fi & Fantasy" },
+    { id: 121938, name: "Der Hobbit", icon: "🐉", genre: "Sci-Fi & Fantasy" },
+    { id: 1241, name: "Harry Potter", icon: "⚡", genre: "Sci-Fi & Fantasy" },
+    { id: 435259, name: "Phantastische Tierwesen", icon: "🪄", genre: "Sci-Fi & Fantasy" },
+    { id: 10, name: "Star Wars", icon: "⚔️", genre: "Sci-Fi & Fantasy" },
+    { id: 87096, name: "Avatar", icon: "🌿", genre: "Sci-Fi & Fantasy" },
+    { id: 726871, name: "Dune", icon: "🏜️", genre: "Sci-Fi & Fantasy" },
+    { id: 2344, name: "Matrix", icon: "🕶️", genre: "Sci-Fi & Fantasy" },
+    { id: 328, name: "Jurassic Park / World", icon: "🦖", genre: "Sci-Fi & Fantasy" },
+    { id: 264, name: "Zurück in die Zukunft", icon: "⚡", genre: "Sci-Fi & Fantasy" },
+    { id: 131635, name: "Die Tribute von Panem", icon: "🏹", genre: "Sci-Fi & Fantasy" },
+    { id: 86311, name: "The Avengers (Marvel)", icon: "🛡️", genre: "Sci-Fi & Fantasy" },
+    { id: 131292, name: "Iron Man", icon: "🤖", genre: "Sci-Fi & Fantasy" },
+    { id: 284433, name: "Guardians of the Galaxy", icon: "🚀", genre: "Sci-Fi & Fantasy" },
+    { id: 531241, name: "Spider-Man (MCU)", icon: "🕷️", genre: "Sci-Fi & Fantasy" },
+    { id: 748, name: "X-Men", icon: "🧬", genre: "Sci-Fi & Fantasy" },
+    { id: 263, name: "The Dark Knight (Batman)", icon: "🦇", genre: "Sci-Fi & Fantasy" },
+    { id: 8650, name: "Transformers", icon: "🤖", genre: "Sci-Fi & Fantasy" },
+    { id: 173710, name: "Planet der Affen", icon: "🦍", genre: "Sci-Fi & Fantasy" },
+    { id: 151, name: "Star Trek (Original)", icon: "🖖", genre: "Sci-Fi & Fantasy" },
+    { id: 115575, name: "Star Trek (Kelvin)", icon: "🚀", genre: "Sci-Fi & Fantasy" },
+    { id: 420, name: "Die Chroniken von Narnia", icon: "🦁", genre: "Sci-Fi & Fantasy" },
+    { id: 86055, name: "Men in Black", icon: "🕶️", genre: "Sci-Fi & Fantasy" },
+    { id: 295, name: "Fluch der Karibik", icon: "🏴‍☠️", genre: "Sci-Fi & Fantasy" },
+    { id: 84, name: "Indiana Jones", icon: "🤠", genre: "Sci-Fi & Fantasy" },
+    { id: 495527, name: "Jumanji", icon: "🎲", genre: "Sci-Fi & Fantasy" },
+    { id: 85943, name: "Nachts im Museum", icon: "🏛️", genre: "Sci-Fi & Fantasy" },
+
+    // Action & Thriller
+    { id: 645, name: "James Bond 007", icon: "🍸", genre: "Action & Thriller" },
+    { id: 87359, name: "Mission: Impossible", icon: "💣", genre: "Action & Thriller" },
+    { id: 404609, name: "John Wick", icon: "✏️", genre: "Action & Thriller" },
+    { id: 9485, name: "Fast & Furious", icon: "🏎️", genre: "Action & Thriller" },
+    { id: 8945, name: "Mad Max", icon: "🔥", genre: "Action & Thriller" },
+    { id: 1570, name: "Stirb langsam (Die Hard)", icon: "💥", genre: "Action & Thriller" },
+    { id: 31562, name: "Jason Bourne", icon: "🎯", genre: "Action & Thriller" },
+    { id: 528, name: "Terminator", icon: "🦾", genre: "Action & Thriller" },
+    { id: 448150, name: "Deadpool", icon: "⚔️", genre: "Action & Thriller" },
+    { id: 1575, name: "Rocky", icon: "🥊", genre: "Action & Thriller" },
+    { id: 553717, name: "Creed", icon: "🥊", genre: "Action & Thriller" },
+    { id: 230, name: "Der Pate", icon: "🌹", genre: "Action & Thriller" },
+    { id: 304, name: "Ocean's", icon: "🎰", genre: "Action & Thriller" },
+    { id: 945, name: "Lethal Weapon", icon: "🔫", genre: "Action & Thriller" },
+    { id: 5039, name: "Rambo", icon: "🏹", genre: "Action & Thriller" },
+    { id: 14890, name: "Bad Boys", icon: "🚓", genre: "Action & Thriller" },
+    { id: 102322, name: "Sherlock Holmes", icon: "🔎", genre: "Action & Thriller" },
+    { id: 722971, name: "Knives Out (Benoit Blanc)", icon: "🔍", genre: "Action & Thriller" },
+    { id: 391860, name: "Kingsman", icon: "☂️", genre: "Action & Thriller" },
+    { id: 531330, name: "Top Gun", icon: "✈️", genre: "Action & Thriller" },
+    { id: 523855, name: "The Equalizer", icon: "⏱️", genre: "Action & Thriller" },
+    { id: 135483, name: "96 Hours (Taken)", icon: "📞", genre: "Action & Thriller" },
+    { id: 399, name: "Predator", icon: "👽", genre: "Action & Thriller" },
+
+    // Animation & Familie
+    { id: 10194, name: "Toy Story", icon: "🤠", genre: "Animation & Familie" },
+    { id: 573436, name: "Spider-Man: Spider-Verse", icon: "🕷️", genre: "Animation & Familie" },
+    { id: 2150, name: "Shrek", icon: "🟢", genre: "Animation & Familie" },
+    { id: 8354, name: "Ice Age", icon: "🦣", genre: "Animation & Familie" },
+    { id: 86066, name: "Ich – Einfach unverbesserlich", icon: "💛", genre: "Animation & Familie" },
+    { id: 77816, name: "Kung Fu Panda", icon: "🐼", genre: "Animation & Familie" },
+    { id: 89137, name: "Drachenzähmen leicht gemacht", icon: "🐉", genre: "Animation & Familie" },
+    { id: 87118, name: "Cars", icon: "🏁", genre: "Animation & Familie" },
+    { id: 137697, name: "Findet Nemo & Dorie", icon: "🐠", genre: "Animation & Familie" },
+    { id: 14740, name: "Madagascar", icon: "🦁", genre: "Animation & Familie" },
+    { id: 468222, name: "Die Unglaublichen", icon: "🦸", genre: "Animation & Familie" },
+    { id: 1022790, name: "Alles steht Kopf (Inside Out)", icon: "🧠", genre: "Animation & Familie" },
+    { id: 185103, name: "Hotel Transsilvanien", icon: "🧛", genre: "Animation & Familie" },
+    { id: 488924, name: "Paddington", icon: "🐻", genre: "Animation & Familie" },
+    { id: 720879, name: "Sonic the Hedgehog", icon: "💨", genre: "Animation & Familie" },
+
+    // Horror
+    { id: 8091, name: "Alien", icon: "👽", genre: "Horror" },
+    { id: 656, name: "Saw", icon: "🪚", genre: "Horror" },
+    { id: 2602, name: "Scream", icon: "👻", genre: "Horror" },
+    { id: 91361, name: "Halloween", icon: "🎃", genre: "Horror" },
+    { id: 313086, name: "The Conjuring", icon: "🕯️", genre: "Horror" },
+    { id: 228446, name: "Insidious", icon: "👁️", genre: "Horror" },
+    { id: 521226, name: "A Quiet Place", icon: "🤫", genre: "Horror" },
+    { id: 8864, name: "Final Destination", icon: "💀", genre: "Horror" },
+    { id: 256322, name: "The Purge", icon: "🚨", genre: "Horror" },
+    { id: 1960, name: "Tanz der Teufel (Evil Dead)", icon: "📖", genre: "Horror" },
+
+    // Komödie & Kult
+    { id: 9888, name: "Kevin – Allein zu Haus", icon: "🎄", genre: "Komödie & Kult" },
+    { id: 53159, name: "Santa Clause", icon: "🎅", genre: "Komödie & Kult" },
+    { id: 743824, name: "The Christmas Chronicles", icon: "🛷", genre: "Komödie & Kult" },
+    { id: 4246, name: "Scary Movie", icon: "🎭", genre: "Komödie & Kult" },
+    { id: 1006, name: "Austin Powers", icon: "🕶️", genre: "Komödie & Kult" },
+    { id: 86117, name: "Johnny English", icon: "🕵️", genre: "Komödie & Kult" },
+    { id: 537982, name: "Zombieland", icon: "🧟", genre: "Komödie & Kult" },
+    { id: 2980, name: "Ghostbusters", icon: "👻", genre: "Komödie & Kult" },
+    { id: 86119, name: "Hangover", icon: "🎉", genre: "Komödie & Kult" },
+    { id: 2806, name: "American Pie", icon: "🥧", genre: "Komödie & Kult" },
+    { id: 9338, name: "Police Academy", icon: "🚓", genre: "Komödie & Kult" },
+    { id: 344555, name: "Fack ju Göhte", icon: "🏫", genre: "Komödie & Kult" }
   ];
 
-  // Filmuniversen (kombinieren mehrere Filmreihen & Spin-Offs zu einem kompletten Universum!)
+  // Filmuniversen & Themenwelten (kombinieren Filmreihen, Klassiker & kuratierte TMDb-Themenwelten – 7 Tage D1-gecacht!)
   const CINEMATIC_UNIVERSES = [
+    // --- THEMENWELTEN (category: "theme") ---
+    {
+      id: "weihnachten",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Weihnachtsfilme",
+      icon: "🎄",
+      description: "Alle großen Weihnachtsfilme & Klassiker – Kevin – Allein zu Haus, Der kleine Lord, Drei Haselnüsse für Aschenbrödel, Weiße Weihnachten, Der Grinch, Polarexpress, Tatsächlich… Liebe, Klaus, Schöne Bescherung, Christmas Chronicles, Stirb langsam, Last Christmas, Violent Night & Red One",
+      aliases: ["weihnachten", "weihnachtsfilm", "weihnachtsfilme", "christmas", "xmas", "santa", "nikolaus", "advent", "heiligabend", "winter", "grinch", "kevin", "aschenbrödel", "kleine lord", "festtage"],
+      collectionIds: [9888, 53159, 743824],
+      movieIds: [1585, 38602, 8703, 13368, 11881, 10510, 508, 5825, 8871, 360920, 5255, 10719, 508965, 9479, 562, 1581, 9279, 9647, 17979, 10437, 51052, 927, 850, 899112, 549053, 845781],
+      excludeMovieIds: [1573],
+      discoverParams: "with_keywords=207317&sort_by=popularity.desc&vote_count.gte=40",
+      discoverPages: 4
+    },
+    {
+      id: "parodien",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Filmparodien & Spoofs",
+      icon: "🎭",
+      description: "Kult-Parodien & Spoof-Klassiker – Scary Movie, Die nackte Kanone 1–3, Hot Shots! 1 & 2, Spaceballs, Airplane! 1 & 2, Austin Powers, Johnny English, Der Schuh des Manitu, Der WiXXer 1 & 2, Monty Python, Mel Brooks, Cornetto-Trilogie, Zombieland, Tropic Thunder & Loaded Weapon 1",
+      aliases: ["parodie", "parodien", "filmparodie", "filmparodien", "parody", "spoof", "spoofs", "verarsche", "satire", "slapstick", "scary movie", "nackte kanone", "hot shots", "spaceballs", "austin powers", "monty python", "bully", "schuh des manitu", "wixxer", "mel brooks"],
+      collectionIds: [4246, 1006, 86117, 537982],
+      movieIds: [957, 813, 2665, 37136, 37137, 36593, 9595, 9255, 8366, 9805, 7281, 1269, 747, 4638, 107985, 7446, 762, 583, 8005, 3034, 11072, 12110, 10156, 8764, 9644, 926, 46838, 11397, 246741, 22970, 9398, 3989, 928344, 9470, 11918],
+      discoverParams: "with_keywords=9755|11931&sort_by=popularity.desc&vote_count.gte=50",
+      discoverPages: 4
+    },
+    {
+      id: "halloween_theme",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Halloween & Grusel-Klassiker",
+      icon: "🎃",
+      description: "Kult-Grusel, Slasher, Geisterhäuser & Oktober-Klassiker für perfekte Halloween-Abende",
+      aliases: ["halloween", "grusel", "oktober", "spooky", "kürbis", "geister", "herbst"],
+      collectionIds: [91361, 2602],
+      movieIds: [],
+      discoverParams: "with_keywords=3335&sort_by=popularity.desc&vote_count.gte=60",
+      discoverPages: 2
+    },
+    {
+      id: "ghibli_world",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Studio Ghibli Meisterwerke",
+      icon: "🌱",
+      description: "Chihiros Reise, Mein Nachbar Totoro, Prinzessin Mononoke, Das wandelnde Schloss & alle Ghibli-Klassiker",
+      aliases: ["ghibli", "miyazaki", "chihiro", "totoro", "mononoke", "anime", "japan"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_companies=10342&sort_by=popularity.desc",
+      discoverPages: 2
+    },
+    {
+      id: "pixar_world",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Pixar Meisterwerke",
+      icon: "💡",
+      description: "Toy Story, Findet Nemo, Alles steht Kopf, Coco, WALL·E, Oben, Ratatouille & die besten Pixar-Filme",
+      aliases: ["pixar", "disney pixar", "toy story", "nemo", "coco", "ratatouille", "wall-e", "animation"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_companies=3&sort_by=popularity.desc",
+      discoverPages: 2
+    },
+    {
+      id: "timetravel_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Zeitreise & Multiversum",
+      icon: "⏳",
+      description: "Zurück in die Zukunft, Interstellar, Tenet, Looper, 12 Monkeys, Edge of Tomorrow & Zeitparadoxa",
+      aliases: ["zeitreise", "zeitreisen", "time travel", "multiversum", "paradox", "zukunft", "zeitschleife"],
+      collectionIds: [264],
+      movieIds: [],
+      discoverParams: "with_keywords=4379&sort_by=popularity.desc&vote_count.gte=250",
+      discoverPages: 2
+    },
+    {
+      id: "space_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Weltraum & Sci-Fi Epen",
+      icon: "🚀",
+      description: "Interstellar, Der Marsianer, Gravity, Arrival, Dune, 2001 & epische Expeditionen ins All",
+      aliases: ["weltraum", "space", "astronaut", "galaxie", "mars", "all", "kosmos", "sci-fi"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_keywords=9882&with_genres=878&sort_by=popularity.desc&vote_count.gte=250",
+      discoverPages: 2
+    },
+    {
+      id: "mindbend_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Mindfuck & Plot-Twists",
+      icon: "🌀",
+      description: "Inception, Shutter Island, Memento, Fight Club, Prestige, The Sixth Sense, Oldboy & Filme mit genialen Wendungen",
+      aliases: ["mindfuck", "twist", "plot twist", "psychothriller", "inception", "memento", "wendung"],
+      collectionIds: [],
+      movieIds: [27205, 11324, 77, 550, 1124, 745, 807, 629, 670, 141, 206487, 220289, 1018, 496243, 210577],
+      discoverParams: "with_keywords=12565&sort_by=vote_average.desc&vote_count.gte=500",
+      discoverPages: 2
+    },
+    {
+      id: "heist_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Heist & Meisterdiebe",
+      icon: "💰",
+      description: "Ocean's Eleven, Heat, Catch Me If You Can, The Italian Job & clevere Raubzug-Thriller",
+      aliases: ["heist", "raub", "bankraub", "diebe", "oceans", "krimi", "ganoven", "coups"],
+      collectionIds: [304],
+      movieIds: [],
+      discoverParams: "with_keywords=10051&sort_by=popularity.desc&vote_count.gte=250",
+      discoverPages: 2
+    },
+    {
+      id: "dystopie_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Dystopie & Postapokalypse",
+      icon: "🌆",
+      description: "Mad Max, Blade Runner, Die Tribute von Panem, Matrix, Children of Men, Snowpiercer & düstere Zukunftswelten",
+      aliases: ["dystopie", "dystopia", "postapokalypse", "endzeit", "zukunft", "apokalypse", "cyberpunk"],
+      collectionIds: [2344, 8945, 131635],
+      movieIds: [],
+      discoverParams: "with_keywords=4565&sort_by=popularity.desc&vote_count.gte=250",
+      discoverPages: 2
+    },
+    {
+      id: "zombie_theme",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Zombie-Apokalypse & Untote",
+      icon: "🧟",
+      description: "Zombieland, Shaun of the Dead, Train to Busan, World War Z, 28 Days Later & Überlebenskampf gegen Untote",
+      aliases: ["zombie", "zombies", "untote", "apokalypse", "survival", "infektion"],
+      collectionIds: [537982],
+      movieIds: [747],
+      discoverParams: "with_keywords=12377|186565&sort_by=popularity.desc&vote_count.gte=150",
+      discoverPages: 2
+    },
+    {
+      id: "anime_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Anime-Meisterwerke",
+      icon: "🌸",
+      description: "Your Name, Chihiros Reise, Prinzessin Mononoke, Akira, Suzume, Weathering With You & top-bewertete Anime-Filme",
+      aliases: ["anime", "manga", "japan", "zeichentrick", "your name", "akira", "shinkai"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_genres=16&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=400",
+      discoverPages: 3
+    },
+    {
+      id: "mystery_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Whodunit & Meisterdetektive",
+      icon: "🔎",
+      description: "Knives Out, Glass Onion, Sherlock Holmes, Sieben, Zodiac, Prisoners & raffinierte Mordrätsel",
+      aliases: ["whodunit", "detektiv", "ermittler", "knives out", "sherlock", "mord", "rätsel", "krimi"],
+      collectionIds: [722971, 102322],
+      movieIds: [],
+      discoverParams: "with_genres=9648,80&sort_by=vote_average.desc&vote_count.gte=400",
+      discoverPages: 2
+    },
+    {
+      id: "truestory_theme",
+      category: "theme",
+      defaultSort: "rating_desc",
+      name: "Wahre Begebenheiten & Biopics",
+      icon: "📜",
+      description: "Oppenheimer, Schindlers Liste, The Wolf of Wall Street, Catch Me If You Can, Bohemian Rhapsody & echte Geschichten",
+      aliases: ["wahre geschichte", "wahre begebenheit", "biopic", "true story", "biografie", "real"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_keywords=9672&sort_by=popularity.desc&vote_count.gte=300",
+      discoverPages: 2
+    },
+    {
+      id: "disaster_theme",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Katastrophen & Survival",
+      icon: "🌋",
+      description: "Titanic, The Day After Tomorrow, 2012, Greenland, Twister, San Andreas & gewaltige Naturkatastrophen",
+      aliases: ["katastrophe", "katastrophenfilm", "disaster", "survival", "weltuntergang", "erdbeben", "tsunami"],
+      collectionIds: [],
+      movieIds: [],
+      discoverParams: "with_keywords=10617&sort_by=popularity.desc&vote_count.gte=250",
+      discoverPages: 2
+    },
+    {
+      id: "deutsch_kult",
+      category: "theme",
+      defaultSort: "pop_desc",
+      name: "Deutsche Kultfilme & Komödien",
+      icon: "🎬",
+      description: "Der Schuh des Manitu, (T)Raumschiff Surprise, Der WiXXer, Fack ju Göhte, Das Boot, Good Bye Lenin! & deutsche Kino-Highlights",
+      aliases: ["deutsch", "deutsche filme", "german", "kult", "bully", "fack ju göhte", "komödie"],
+      collectionIds: [344555],
+      movieIds: [8366, 9805, 7281, 1269],
+      discoverParams: "with_original_language=de&sort_by=popularity.desc&vote_count.gte=120",
+      discoverPages: 3
+    },
+
+    // --- FILMUNIVERSEN (category: "universe") ---
     {
       id: "mcu",
+      category: "universe",
       name: "Marvel Cinematic Universe (MCU)",
       icon: "🌌",
-      description: "Avengers, Iron Man, Captain America, Thor, Guardians, Spider-Man, Doctor Strange, Black Panther & Deadpool",
+      description: "Avengers, Iron Man, Captain America, Thor, Guardians, Spider-Man, Ant-Man, Doctor Strange, Black Panther, Captain Marvel, Deadpool & Thunderbolts*",
+      aliases: ["marvel", "avengers", "iron man", "thor", "captain america", "spider-man", "superhelden", "thunderbolts"],
       collectionIds: [86311, 131292, 131295, 131296, 284433, 531241, 422834, 618529, 529892, 448150],
-      movieIds: [1724, 497698, 566525, 524434]
+      movieIds: [1724, 299537, 497698, 566525, 524434, 609681, 986056]
     },
     {
       id: "dcu",
+      category: "universe",
       name: "DC Universe (DCEU & Dark Knight)",
       icon: "🦇",
       description: "The Dark Knight, Man of Steel, Justice League, Wonder Woman, Aquaman, Suicide Squad, Shazam, The Batman & Joker",
+      aliases: ["dc", "batman", "superman", "joker", "justice league", "wonder woman", "aquaman"],
       collectionIds: [263, 209131, 468552, 531242, 573693, 724848],
       movieIds: [414906, 475557, 791373, 436270, 298618]
     },
     {
       id: "starwars",
+      category: "universe",
       name: "Star Wars Universum (Komplett)",
       icon: "🪐",
       description: "Skywalker-Saga (Episoden I–IX) sowie Rogue One, Solo & The Clone Wars",
+      aliases: ["star wars", "jedi", "sith", "skywalker", "darth vader", "krieg der sterne"],
       collectionIds: [10],
       movieIds: [330459, 348350, 12180]
     },
     {
+      id: "startrek",
+      category: "universe",
+      name: "Star Trek Universum (Komplett)",
+      icon: "🖖",
+      description: "Alle Kinofilme der Original-Crew, Next Generation (Picard) sowie die Kelvin-Timeline",
+      aliases: ["star trek", "enterprise", "kirk", "spock", "picard", "raumschiff"],
+      collectionIds: [151, 115570, 115575],
+      movieIds: []
+    },
+    {
       id: "middleearth",
+      category: "universe",
       name: "Mittelerde (Herr der Ringe & Hobbit)",
       icon: "💍",
       description: "Alle Teile von Der Herr der Ringe & Der Hobbit in Mittelerde",
+      aliases: ["herr der ringe", "lotr", "hobbit", "mittelerde", "tolkien", "frodo", "gandalf"],
       collectionIds: [119, 121938],
       movieIds: [839033]
     },
     {
       id: "wizarding",
+      category: "universe",
       name: "Wizarding World (Harry Potter & Tierwesen)",
       icon: "⚡",
       description: "Alle 8 Harry-Potter-Filme sowie die Phantastische-Tierwesen-Reihe",
+      aliases: ["harry potter", "hogwarts", "zauberer", "tierwesen", "magie", "wizarding"],
       collectionIds: [1241, 435259],
       movieIds: []
     },
     {
+      id: "spiderverse",
+      category: "universe",
+      name: "Spider-Man Multiverse & Venom",
+      icon: "🕷️",
+      description: "Raimi-Trilogie, Amazing Spider-Man, MCU Spider-Man, animiertes Spider-Verse & Venom",
+      aliases: ["spider-man", "spiderman", "spiderverse", "venom", "peter parker", "miles morales"],
+      collectionIds: [556, 125574, 531241, 573436, 558216],
+      movieIds: []
+    },
+    {
       id: "conjuring",
+      category: "universe",
       name: "The Conjuring Universum",
       icon: "👻",
       description: "The Conjuring, Annabelle & The Nun im gemeinsamen Horror-Universum",
+      aliases: ["conjuring", "annabelle", "the nun", "warren", "horror", "dämonen"],
       collectionIds: [313086, 402074, 968052],
       movieIds: [480414]
     },
     {
       id: "monsterverse",
+      category: "universe",
       name: "MonsterVerse (Godzilla & Kong)",
       icon: "🦖",
       description: "Godzilla, Kong: Skull Island, King of the Monsters, Godzilla vs. Kong & The New Empire",
+      aliases: ["godzilla", "king kong", "kong", "kaiju", "monster"],
       collectionIds: [535313],
       movieIds: [293167]
     },
     {
+      id: "jurassic",
+      category: "universe",
+      name: "Jurassic Park & World Saga",
+      icon: "🦕",
+      description: "Alle Dinosaurier-Blockbuster von Jurassic Park bis Jurassic World",
+      aliases: ["jurassic", "dinosaurier", "dino", "spielberg"],
+      collectionIds: [328],
+      movieIds: []
+    },
+    {
       id: "fastfurious",
+      category: "universe",
       name: "Fast & Furious Universum",
       icon: "🏎️",
       description: "Die komplette Fast-&-Furious-Hauptreihe inklusive dem Spin-Off Hobbs & Shaw",
+      aliases: ["fast and furious", "toretto", "hobbs", "rennen", "autos"],
       collectionIds: [9485],
       movieIds: [384018]
     },
     {
       id: "alienpredator",
+      category: "universe",
       name: "Alien & Predator Universum",
       icon: "👽",
-      description: "Alle Alien-Filme, Predator-Filme sowie die Alien-vs.-Predator-Crossover",
+      description: "Alle Alien-Filme inkl. Prometheus, Covenant & Romulus, alle Predator-Filme inkl. Prey sowie die AvP-Crossover",
+      aliases: ["alien", "predator", "xenomorph", "ripley", "prometheus", "romulus", "prey"],
       collectionIds: [8091, 399, 115762],
-      movieIds: []
+      movieIds: [70981, 126889, 945961, 766507]
     },
     {
       id: "xmen",
+      category: "universe",
       name: "X-Men, Wolverine & Deadpool Universum",
       icon: "🧬",
       description: "Alle X-Men-Kinofilme, die Wolverine/Logan-Trilogie sowie die Deadpool-Reihe",
+      aliases: ["x-men", "wolverine", "logan", "deadpool", "mutanten"],
       collectionIds: [748, 453993, 448150],
       movieIds: [340102]
     },
     {
+      id: "bond",
+      category: "universe",
+      name: "James Bond 007 (Komplett)",
+      icon: "🍸",
+      description: "Alle 25 offiziellen 007-Abenteuer von Sean Connery über Pierce Brosnan bis Daniel Craig",
+      aliases: ["james bond", "007", "agent", "skyfall", "casino royale", "mi6"],
+      collectionIds: [645],
+      movieIds: []
+    },
+    {
+      id: "transformers",
+      category: "universe",
+      name: "Transformers Saga & Transformers One",
+      icon: "🤖",
+      description: "Alle Live-Action-Transformers-Blockbuster inklusive Bumblebee, Aufstieg der Bestien & Transformers One",
+      aliases: ["transformers", "optimus prime", "bumblebee", "autobots", "decepticons"],
+      collectionIds: [8650],
+      movieIds: [698687]
+    },
+    {
+      id: "apes",
+      category: "universe",
+      name: "Planet der Affen Saga (Komplett)",
+      icon: "🦍",
+      description: "Die legendären Klassiker von 1968 kombiniert mit der modernen Caesar- & Kingdom-Saga",
+      aliases: ["planet der affen", "caesar", "affen", "apes"],
+      collectionIds: [1709, 173710],
+      movieIds: []
+    },
+    {
       id: "rockycreed",
+      category: "universe",
       name: "Rocky & Creed Universum",
       icon: "🥊",
       description: "Alle Rocky-Klassiker kombiniert mit der modernen Creed-Reihe",
+      aliases: ["rocky", "creed", "boxen", "stallone", "balboa"],
       collectionIds: [1575, 553717],
       movieIds: []
     },
     {
       id: "johnwick",
+      category: "universe",
       name: "John Wick Universum",
       icon: "✏️",
       description: "Alle John-Wick-Kapitel und Spin-Offs aus der Welt des Continental",
+      aliases: ["john wick", "keanu reeves", "continental", "ballerina"],
       collectionIds: [404609],
       movieIds: [541671]
+    },
+    {
+      id: "quietplace",
+      category: "universe",
+      name: "A Quiet Place Universum",
+      icon: "🤫",
+      description: "A Quiet Place 1 & 2 sowie das Prequel A Quiet Place: Tag Eins in einer Welt absoluter Stille",
+      aliases: ["quiet place", "stille", "horror", "aliens", "emily blunt"],
+      collectionIds: [521226],
+      movieIds: []
+    },
+    {
+      id: "unbreakable",
+      category: "universe",
+      name: "Eastrail 177 (Unbreakable, Split & Glass)",
+      icon: "💥",
+      description: "M. Night Shyamalans geerdete Superhelden-Thriller-Trilogie: Unbreakable, Split & Glass",
+      aliases: ["unbreakable", "split", "glass", "shyamalan", "eastrail"],
+      collectionIds: [],
+      movieIds: [9741, 381288, 450465]
+    },
+    {
+      id: "toystory",
+      category: "universe",
+      name: "Toy Story & Lightyear Welt",
+      icon: "🤠",
+      description: "Alle Toy-Story-Abenteuer rund um Woody & Buzz zusammen mit dem Sci-Fi-Spin-Off Lightyear",
+      aliases: ["toy story", "woody", "buzz", "lightyear", "pixar"],
+      collectionIds: [10194],
+      movieIds: [718789]
+    },
+    {
+      id: "madagascar",
+      category: "universe",
+      name: "Madagascar & Die Pinguine",
+      icon: "🦁",
+      description: "Alle Madagascar-Kinofilme zusammen mit dem Spin-Off Die Pinguine aus Madagascar",
+      aliases: ["madagascar", "pinguine", "alex", "dreamworks", "animation"],
+      collectionIds: [14740],
+      movieIds: [270946]
+    },
+    {
+      id: "minions",
+      category: "universe",
+      name: "Ich – Einfach unverbesserlich & Minions",
+      icon: "💛",
+      description: "Alle Gru-Abenteuer und die Minions-Spin-Offs in einer Familienwelt",
+      aliases: ["minions", "gru", "ich einfach unverbesserlich", "despicable me"],
+      collectionIds: [86066, 544669],
+      movieIds: []
+    },
+    {
+      id: "shrekworld",
+      category: "universe",
+      name: "Shrek & Der gestiefelte Kater",
+      icon: "🟢",
+      description: "Alle Shrek-Märchenabenteuer zusammen mit den Filmen rund um den gestiefelten Kater",
+      aliases: ["shrek", "gestiefelte kater", "puss in boots", "dreamworks"],
+      collectionIds: [2150, 94602],
+      movieIds: []
     }
   ];
 
@@ -884,10 +1306,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
       const minYr = Math.max(1900, Math.min(...activeEras.map(e => e.min)));
       const maxYr = Math.max(...activeEras.map(e => e.max));
       const minDate = `${minYr}-01-01`;
-      const maxDate = (maxYr >= 9000 || (!showUnreleased && `${maxYr}-12-31` > todayStr)) ? todayStr : `${maxYr}-12-31`;
-      params += isMovie
-        ? `&primary_release_date.gte=${minDate}&primary_release_date.lte=${maxDate}`
-        : `&first_air_date.gte=${minDate}&first_air_date.lte=${maxDate}`;
+      if (maxYr >= 9000 && showUnreleased) {
+        params += isMovie
+          ? `&primary_release_date.gte=${minDate}`
+          : `&first_air_date.gte=${minDate}`;
+      } else {
+        const maxDate = (maxYr >= 9000 || (!showUnreleased && `${maxYr}-12-31` > todayStr)) ? todayStr : `${maxYr}-12-31`;
+        params += isMovie
+          ? `&primary_release_date.gte=${minDate}&primary_release_date.lte=${maxDate}`
+          : `&first_air_date.gte=${minDate}&first_air_date.lte=${maxDate}`;
+      }
     } else if (!showUnreleased) {
       params += isMovie ? `&primary_release_date.lte=${todayStr}` : `&first_air_date.lte=${todayStr}`;
     }
