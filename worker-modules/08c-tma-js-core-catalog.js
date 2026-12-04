@@ -1180,11 +1180,11 @@
           const stBtn = document.getElementById("settingsModalHoldNavBtn");
           if (stBtn) {
             stBtn.className = "btn " + (modalHoldNavEnabled ? "blue" : "");
-            stBtn.innerHTML = '<span>⏩ Detailansicht: Pfeiltaste ⬅️/➡️ gedrückt halten (~450ms) für nächsten/vorherigen Titel</span><b>' + (modalHoldNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
+            stBtn.innerHTML = '<span>⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln</span><b>' + (modalHoldNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
-        showHudToast(modalHoldNavEnabled ? "⏩ Pfeiltaste gedrückt halten (450ms) im Detail-Modal: AKTIV" : "⏩ Pfeiltaste gedrückt halten im Detail-Modal: AUS");
+        showHudToast(modalHoldNavEnabled ? "⏩ Langer Pfeildruck (Titel wechseln): AKTIV" : "⏩ Langer Pfeildruck (Titel wechseln): AUS");
       }
 
       function toggleTrailerPreviewSettingClient() {
@@ -2031,7 +2031,7 @@
                     '</button>'
                   ) : '') +
                   '<button id="sidebarModalHoldNavBtn" class="btn ' + (modalHoldNavEnabled ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleModalHoldNav()">' +
-                    '<span>Pfeil halten (450ms) = Nächster</span>' +
+                    '<span>Langer Pfeildruck: Titel wechseln</span>' +
                     '<b>' + (modalHoldNavEnabled ? 'EIN' : 'AUS') + '</b>' +
                   '</button>' +
                   '<button id="sidebarHeroToggleBtn" class="btn ' + (!state.heroHidden ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleHeroSliderHidden()">' +
@@ -2454,14 +2454,14 @@
           bodyHtml += '<div class="panel-box" style="border-color:rgba(16,185,129,0.35)">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
               '<div class="ui-inline" style="font-size:14px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + 'Angemeldet ' + (u.tgUsername ? ('als @' + esc(u.tgUsername)) : ('(ID: ' + esc(u.telegramId) + ')')) + '</div>' +
-              '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.isVip ? 'rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)' : 'rgba(148,163,184,0.15);color:#cbd5e1') + '">' +
+              '<span class="ui-inline' + (u.isVip ? '' : ' account-tier-pill-std') + '" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;' + (u.isVip ? 'background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)' : '') + '">' +
                 (u.isVip ? (uiIcoClient("star", "ui-ico-xs") + 'VIP Aktiv') : 'Standard-Konto') +
               '</span>' +
             '</div>' +
-            '<div style="font-size:12px;color:#cbd5e1;line-height:1.65;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:6px;background:rgba(15,23,42,0.55);padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06)">' +
+            '<div class="account-info-grid">' +
               '<div class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + '<b>Telegram-ID:</b> ' + esc(u.telegramId) + '</div>' +
               '<div class="ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + '<b>Web-Login:</b> ' + (u.hasPasswordAccount ? ('<span style="color:#34d399"><b>' + esc(u.customUsername) + '</b></span>') : '<span style="color:#fbbf24">Noch kein Passwort</span>') + '</div>' +
-              '<div class="ui-inline">' + uiIcoClient("shield", "ui-ico-xs") + '<b>2FA-Schutz:</b> ' + (u.totpEnabled ? '<span class="ui-inline" style="color:#34d399;font-weight:800">' + uiIcoClient("dot", "ui-ico-xs") + 'Aktiv</span>' : '<span style="color:#94a3b8">Optional</span>') + '</div>' +
+              '<div class="ui-inline">' + uiIcoClient("shield", "ui-ico-xs") + '<b>2FA-Schutz:</b> ' + (u.totpEnabled ? '<span class="ui-inline" style="color:#34d399;font-weight:800">' + uiIcoClient("dot", "ui-ico-xs") + 'Aktiv</span>' : '<span style="color:var(--muted)">Optional</span>') + '</div>' +
               (u.isAdmin ? '<div class="ui-inline">' + uiIcoClient("crown", "ui-ico-xs") + '<b>Rolle:</b> <span style="color:#f87171;font-weight:800">Administrator</span></div>' : '') +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">' +
@@ -2487,7 +2487,7 @@
           const tvPairBoxHtml =
             '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.38);border-radius:10px;padding:11px">' +
               '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + '1-Klick TV-Anmeldung über deine TelePort-Handy-App (Empfohlen)</div>' +
-              '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.45;margin-bottom:8px">' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
                 'Erzeugt einen 6-stelligen Code für diesen Fernseher. Gib ihn auf deinem eingeloggten Smartphone unter <b>Konto &rarr; TV freigeben</b> ein:' +
               '</div>' +
               '<button type="button" class="btn green" onclick="startTvPairLoginClient()">' + uiIcoClient("tv", "ui-ico-sm") + '6-stelligen TV-Anmeldecode erzeugen</button>' +
@@ -2496,7 +2496,7 @@
           const botCodeBoxHtml =
             '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:11px">' +
               '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-sm") + (isTvDev ? 'Alternative: Direkt über den Telegram-Bot anmelden' : 'Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
-              '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.45;margin-bottom:8px">' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
                 (isTvDev
                   ? 'Falls du am Handy noch nicht in TelePort eingeloggt bist, sende diesen Code direkt an deinen Telegram-Bot:'
                   : 'Funktioniert sofort auf Smartphone, PC &amp; in der Android-APK ohne Drittanbieter-Cookies:') +
@@ -2505,13 +2505,13 @@
               '<div id="botCodeChallengeBox"></div>' +
             '</div>';
           const tgWidgetBoxHtml = (!isTvDev && !isNativeApk) ? (
-            '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(139,92,246,0.28);border-radius:10px;padding:10px">' +
-              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#c4b5fd;margin-bottom:4px">' + uiIcoClient("globe", "ui-ico-sm") + 'Alternativ: Browser-Login über Telegram Widget</div>' +
+            '<div style="background:rgba(139,92,246,0.06);border:1px solid rgba(139,92,246,0.28);border-radius:10px;padding:10px">' +
+              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#8b5cf6;margin-bottom:4px">' + uiIcoClient("globe", "ui-ico-sm") + 'Alternativ: Browser-Login über Telegram Widget</div>' +
               '<div id="tgLoginWidgetContainer" style="min-height:34px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>' +
             '</div>'
           ) : '';
 
-          bodyHtml += '<div class="panel-box" style="border-color:rgba(56,189,248,0.4);background:linear-gradient(145deg,rgba(11,16,33,0.95),rgba(16,16,24,0.96))">' +
+          bodyHtml += '<div class="panel-box account-login-shell">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
               '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:#38bdf8">' + uiIcoClient(isTvDev ? "tv" : "lock", "ui-ico-sm") + (isTvDev ? 'Fernseher anmelden' : 'Anmeldung für Smartphone, Browser &amp; PC') + '</div>' +
               '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
@@ -2526,7 +2526,7 @@
               '</div>'
             ) : (
               '<div style="display:flex;flex-direction:column;gap:8px">' +
-                '<p style="font-size:12px;color:#cbd5e1;line-height:1.45;margin:0 0 4px 0">' +
+                '<p class="account-sub-note" style="font-size:12px;line-height:1.45;margin:0 0 4px 0">' +
                   'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
                 '</p>' +
                 '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value)p.focus();else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
@@ -6011,19 +6011,19 @@
                 '<div style="font-size:11px;color:var(--muted);font-weight:800;letter-spacing:0.3px">DIREKT-SPRUNG</div>' +
                 '<div class="page-jump-row" style="justify-content:flex-start">' + quickButtonsHtml + '</div>' +
               '</div>' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:rgba(15,23,42,0.75);padding:10px 12px;border-radius:12px;border:1px solid rgba(56,189,248,0.28)">' +
+              '<div class="page-jump-target-card">' +
                 '<div>' +
-                  '<div style="font-size:11px;color:#94a3b8;font-weight:700">ZIELSEITE WÄHLEN</div>' +
+                  '<div style="font-size:11px;color:var(--muted);font-weight:700">ZIELSEITE WÄHLEN</div>' +
                   '<div id="pageJumpLiveTargetLabel" style="font-size:17px;font-weight:900;color:#38bdf8;margin-top:2px">Seite ' + curPage + ' von ' + totPages + '</div>' +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px">' +
-                  '<span style="font-size:11.5px;color:#cbd5e1;font-weight:700">Nr.:</span>' +
+                  '<span style="font-size:11.5px;color:var(--text);font-weight:700">Nr.:</span>' +
                   '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();confirmPageJumpModalClient(this.value);}" />' +
                 '</div>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px">' +
                 '<input id="pageJumpRangeSlider" type="range" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-slider" oninput="updatePageJumpModalDomValueClient(this.value)" />' +
-                '<div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;font-weight:700">' +
+                '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);font-weight:700">' +
                   '<span>Seite 1</span>' +
                   '<span>Mitte (' + Math.max(1, Math.round(totPages / 2)) + ')</span>' +
                   '<span>Seite ' + totPages + '</span>' +

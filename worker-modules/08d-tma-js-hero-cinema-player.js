@@ -5492,12 +5492,12 @@
         }
         activeAutocompleteIndex = -1;
         let html = '<div class="ac-header-row">' +
-          '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Direktwahl: Klick / Tipp oder Pfeiltasten ⇅ + Enter</span>' +
+          '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Vorschläge</span>' +
           '<button type="button" class="ac-close-mini-btn ui-inline" onmousedown="event.preventDefault()" onclick="closeAutocomplete()">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
         '</div>';
 
         if (media.length) {
-          html += '<div class="ac-group-title">' + uiIcoClient("film", "ui-ico-xs") + 'Filme &amp; Serien (Direkt öffnen)</div>';
+          html += '<div class="ac-group-title">' + uiIcoClient("film", "ui-ico-xs") + 'Filme &amp; Serien</div>';
           media.forEach(m => {
             const tc = m.media_type === "tv" ? "s" : "m";
             const yr = (m.release_date || m.first_air_date || "").slice(0, 4);
@@ -5511,7 +5511,7 @@
                 thumbHtml +
                 '<div class="ac-item-text">' +
                   '<b>' + esc(m.title || m.name) + '</b>' +
-                  '<div class="ui-inline" style="font-size:11px;color:#94a3b8;margin-top:1px">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + typeBadge + (yr ? " • " + esc(yr) : "") + '</div>' +
+                  '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-top:1px">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + typeBadge + (yr ? " • " + esc(yr) : "") + '</div>' +
                 '</div>' +
               '</div>' +
               '<span class="ac-item-action ui-inline" style="color:#fbbf24;border-color:rgba(251,191,36,0.35)">' + uiIcoClient("star", "ui-ico-xs") + (m.vote_average ? m.vote_average.toFixed(1) : '–') + ' ➔</span>' +
@@ -5544,7 +5544,7 @@
           html += '<div class="ac-group-title">' + uiIcoClient("user", "ui-ico-xs") + 'Personen (Schauspieler &amp; Regie)</div>';
           pers.forEach(p => {
             html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="closeAutocomplete();openPersonView(Number(this.dataset.pid),this.dataset.pname)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("user", "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:#94a3b8;font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("user", "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:var(--muted);font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
               '<span class="ac-item-action" style="color:#38bdf8;border-color:rgba(56,189,248,0.35)">Person ➔</span>' +
             '</div>';
           });

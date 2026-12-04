@@ -599,13 +599,13 @@
                         (itemReasonMeta ? '<span style="font-family:monospace;font-size:10px;font-weight:900;padding:2px 7px;border-radius:5px;' + itemReasonMeta.badgeStyle + '">' + itemReasonMeta.icon + ' ' + esc(itemReasonMeta.code) + '</span>' : '') +
                         (item.msgId ? '<span style="font-family:monospace;font-size:11px;background:#0f172a;color:#38bdf8;padding:2px 6px;border-radius:5px;border:1px solid rgba(56,189,248,0.3)">Msg #' + esc(item.msgId) + '</span>' : '') +
                         '<span style="font-size:11px;color:#94a3b8">[' + esc(item.detectedType || 'auto') + ']</span>' +
-                        '<b style="font-size:12.5px;color:#fff">' + esc(item.fileName || item.parsedTitle || 'Eintrag') + '</b>' +
-                        (item.parsedTitle ? ' <span style="font-size:11px;color:#a78bfa">🔍 Suchtitel: „' + esc(item.parsedTitle) + '“</span>' : '') +
-                        (item.matchedTitle ? ' <span style="font-size:11px;color:#34d399">🎯 Match: „' + esc(item.matchedTitle) + '“</span>' : '') +
+                        '<b style="font-size:12.5px;color:var(--text)">' + esc(item.fileName || item.parsedTitle || 'Eintrag') + '</b>' +
+                        (item.parsedTitle ? ' <span style="font-size:11px;color:#8b5cf6">🔍 Suchtitel: „' + esc(item.parsedTitle) + '“</span>' : '') +
+                        (item.matchedTitle ? ' <span style="font-size:11px;color:#10b981">🎯 Match: „' + esc(item.matchedTitle) + '“</span>' : '') +
                         seLabel +
-                        (item.tmdbId ? ' <span style="font-size:11px;color:' + (isSynthetic900m ? '#e9d5ff' : '#34d399') + '">(' + (isSynthetic900m ? '900M #' : 'TMDb #') + esc(item.tmdbId) + ')</span>' : '') +
+                        (item.tmdbId ? ' <span style="font-size:11px;color:' + (isSynthetic900m ? '#8b5cf6' : '#10b981') + '">(' + (isSynthetic900m ? '900M #' : 'TMDb #') + esc(item.tmdbId) + ')</span>' : '') +
                       '</div>' +
-                      '<div style="font-size:11.5px;color:#cbd5e1;margin-top:3px">💬 <b>Grund:</b> ' + esc(item.reason || '–') + '</div>' +
+                      '<div style="font-size:11.5px;color:var(--muted);margin-top:3px">💬 <b>Grund:</b> ' + esc(item.reason || '–') + '</div>' +
                       (item.rawText ? '<div style="font-size:10.5px;color:#64748b;margin-top:2px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">📄 Roh-Text: ' + esc(item.rawText) + '</div>' : '') +
                     '</div>' +
                     (isSynthetic900m && origIdx >= 0 ? (
@@ -4732,8 +4732,8 @@
             '<div style="height:8px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-bottom:8px">' +
               '<div style="height:100%;width:' + pct + '%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.25s ease"></div>' +
             '</div>' +
-            '<div style="font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px">' + esc(tb.statusText || "Bereit") + '</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
+            '<div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px">' + esc(tb.statusText || "Bereit") + '</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted)">' +
               '<span>⏳ Offen: <b>' + Number(tb.remainingPending || 0) + '</b></span>' +
               '<span>👍 Neu: <b style="color:#34d399">' + Number(tb.added || 0) + '</b></span>' +
               '<span>🔥 Upgrade: <b style="color:#fbbf24">' + Number(tb.upgraded || 0) + '</b></span>' +
@@ -5730,22 +5730,22 @@
             '<div style="height:8px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-bottom:8px">' +
               '<div style="height:100%;width:' + turboPct + '%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.25s ease"></div>' +
             '</div>' +
-            '<div style="font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:6px">' +
+            '<div style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px">' +
               esc(tb.statusText || "Bereit") +
               (tb.countdownSec > 0 ? (' <span style="color:#fbbf24">(' + Number(tb.countdownSec) + 's)</span>') : '') +
             '</div>' +
-            '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted)">' +
               '<span>🔍 Schritte: <b>' + Number(tb.stepsRun || 0) + '</b></span>' +
               '<span>🎞 Gefunden: <b style="color:#38bdf8">' + Number(tb.mediaFound || 0) + '</b></span>' +
               '<span>⏭️ Vorab-Skip: <b>' + Number(tb.skippedExisting || 0) + '</b></span>' +
               '<span>🧠 Importiert: <b style="color:#34d399">' + Number(tb.videosImported || 0) + '</b> (👍' + Number(tb.added || 0) + ' 🔥' + Number(tb.upgraded || 0) + ' 👌' + Number(tb.duplicates || 0) + ' 👀' + Number(tb.review || 0) + ')</span>' +
               (tb.archivedPosted > 0 ? ('<span>🗂️ Archiviert: <b style="color:#a78bfa">' + Number(tb.archivedPosted) + '</b></span>') : '') +
               '<span>📦 Batch: <b>' + Number(tb.batchSize || 6) + '</b></span>' +
-              (tb.wakeLockActive ? '<span style="color:#6ee7b7">🔋 Display wach</span>' : '') +
-              (tb.bgThrottled ? '<span style="color:#fbbf24">🌙 Tab im Hintergrund</span>' : '') +
+              (tb.wakeLockActive ? '<span style="color:#10b981">🔋 Display wach</span>' : '') +
+              (tb.bgThrottled ? '<span style="color:#f59e0b">🌙 Tab im Hintergrund</span>' : '') +
             '</div>' +
             (tb.runArchiveStep ? (
-              '<label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:11px;color:#cbd5e1;cursor:pointer">' +
+              '<label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:11px;color:var(--text);cursor:pointer">' +
                 '<input type="checkbox" ' + (tb.autoDrainArchiveAfterScan !== false ? 'checked' : '') + ' onchange="window._historyTurboState.autoDrainArchiveAfterScan=Boolean(this.checked)">' +
                 '<span>🗂️ Nach Scan-Ende automatisch Archiv-Turbo für offene Archiv-Posts starten</span>' +
               '</label>'
@@ -5846,7 +5846,7 @@
               (d.validationResult?.archiveResult ? renderCheckSummary(d.validationResult.archiveResult) : '') +
             '</div>' +
             '<div class="admin-sub-box" style="padding:8px 10px;border-color:rgba(56,189,248,0.28);margin-bottom:10px">' +
-              '<label style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:#e2e8f0;cursor:pointer">' +
+              '<label style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--text);cursor:pointer">' +
                 '<input id="histArchiveNotifyDm" type="checkbox"' + (d.cfgArchive.notifyAdminDm !== false ? ' checked' : '') + '>' +
                 '<span>🔔 <b>Lautlose Admin-Hinweise im Privat-Chat</b> (Meilensteine 25/50/75 % ab 1.000 IDs, Scan-Ende &amp; harte Fehler — nur an Job-Starter / Haupt-Admin)</span>' +
               '</label>' +
@@ -5966,7 +5966,7 @@
                 '<div style="height:6px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden">' +
                   '<div style="height:100%;width:' + pct + '%;background:' + (job.status === "completed" ? '#10b981' : 'linear-gradient(90deg,#0284c7,#34d399)') + ';transition:width 0.25s ease"></div>' +
                 '</div>' +
-                '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
+                '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted)">' +
                   '<span>📊 Fortschritt: <b>' + pct + '%</b></span>' +
                   '<span>🎞 Medien: <b style="color:#38bdf8">' + Number(job.mediaFoundCount || 0) + '</b></span>' +
                   '<span>🖼️ Kontext: <b>' + Number(job.contextFoundCount || 0) + '</b></span>' +
@@ -6000,25 +6000,25 @@
             '<div style="height:7px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;margin-bottom:7px">' +
               '<div style="height:100%;width:' + archiveTurboPct + '%;background:linear-gradient(90deg,#8b5cf6,#10b981);transition:width 0.25s ease"></div>' +
             '</div>' +
-            '<div style="font-size:11.5px;font-weight:700;color:#e2e8f0;margin-bottom:5px">' +
+            '<div style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:5px">' +
               esc(atb.statusText || "Bereit") +
-              (atb.countdownSec > 0 ? (' <span style="color:#fbbf24">(' + Number(atb.countdownSec) + 's)</span>') : '') +
+              (atb.countdownSec > 0 ? (' <span style="color:#f59e0b">(' + Number(atb.countdownSec) + 's)</span>') : '') +
             '</div>' +
-            '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
-              '<span>✅ Gesendet: <b style="color:#34d399">' + Number(atb.postedCount || 0) + '</b></span>' +
-              '<span>⏳ Offen: <b style="color:#fbbf24">' + Number(aStats.pending || 0) + '</b></span>' +
-              (Number(atb.newTopicsCreated || 0) > 0 ? ('<span>🗂️ Neue Themen: <b style="color:#c4b5fd">' + Number(atb.newTopicsCreated) + '</b></span>') : '') +
-              (Number(atb.failedCount || 0) > 0 ? ('<span>⚠️ Fehler: <b style="color:#f87171">' + Number(atb.failedCount) + '</b></span>') : '') +
-              (Number(atb.ratePerMin || 0) > 0 ? ('<span>⚡ Tempo: <b style="color:#38bdf8">' + Number(atb.ratePerMin).toFixed(1) + ' Posts/Min</b></span>') : '') +
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted)">' +
+              '<span>✅ Gesendet: <b style="color:#10b981">' + Number(atb.postedCount || 0) + '</b></span>' +
+              '<span>⏳ Offen: <b style="color:#f59e0b">' + Number(aStats.pending || 0) + '</b></span>' +
+              (Number(atb.newTopicsCreated || 0) > 0 ? ('<span>🗂️ Neue Themen: <b style="color:#8b5cf6">' + Number(atb.newTopicsCreated) + '</b></span>') : '') +
+              (Number(atb.failedCount || 0) > 0 ? ('<span>⚠️ Fehler: <b style="color:#ef4444">' + Number(atb.failedCount) + '</b></span>') : '') +
+              (Number(atb.ratePerMin || 0) > 0 ? ('<span>⚡ Tempo: <b style="color:#0ea5e9">' + Number(atb.ratePerMin).toFixed(1) + ' Posts/Min</b></span>') : '') +
               (atb.etaText && Number(aStats.pending || 0) > 0 ? ('<span>⏱️ Restzeit: <b>' + esc(atb.etaText) + '</b></span>') : '') +
-              (atb.wakeLockActive ? '<span style="color:#6ee7b7">🔋 Display wach</span>' : '') +
-              (atb.bgThrottled ? '<span style="color:#fbbf24">🌙 Tab im Hintergrund (Timer evtl. gedrosselt)</span>' : '') +
+              (atb.wakeLockActive ? '<span style="color:#10b981">🔋 Display wach</span>' : '') +
+              (atb.bgThrottled ? '<span style="color:#f59e0b">🌙 Tab im Hintergrund (Timer evtl. gedrosselt)</span>' : '') +
             '</div>' +
             ((atb.running || atb.paused) ? (
-              '<div style="margin-top:6px;font-size:10.5px;color:#94a3b8">ℹ️ Du kannst jederzeit stoppen oder das Fenster schließen – der 2-Min-Cron übernimmt automatisch nahtlos den Rest.</div>'
+              '<div style="margin-top:6px;font-size:10.5px;color:var(--muted)">ℹ️ Du kannst jederzeit stoppen oder das Fenster schließen – der 2-Min-Cron übernimmt automatisch nahtlos den Rest.</div>'
             ) : '') +
             (atb.lastError ? (
-              '<div style="margin-top:7px;padding:7px 9px;border-radius:7px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.45);font-size:11.5px;color:#fecaca">' +
+              '<div style="margin-top:7px;padding:7px 9px;border-radius:7px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.45);font-size:11.5px;color:#ef4444">' +
                 '⛔ ' + esc(atb.lastError) +
               '</div>'
             ) : '') +
@@ -6049,19 +6049,19 @@
               '<div class="admin-sub-box" style="text-align:center"><div style="font-size:10.5px;color:var(--muted)">📦 Bis Scan-Ende</div><div style="font-size:18px;font-weight:900;color:#38bdf8">' + Number(aStats.held || 0) + '</div></div>' +
               '<div class="admin-sub-box" style="text-align:center"><div style="font-size:10.5px;color:var(--muted)">✅ Archiviert</div><div style="font-size:18px;font-weight:900;color:#34d399">' + Number(aStats.posted || 0) + '</div></div>' +
               '<div class="admin-sub-box" style="text-align:center"><div style="font-size:10.5px;color:var(--muted)">⚠️ Fehler</div><div style="font-size:18px;font-weight:900;color:#f87171">' + Number(aStats.failed || 0) + '</div></div>' +
-              '<div class="admin-sub-box" style="text-align:center"><div style="font-size:10.5px;color:var(--muted)">🗂️ Themen</div><div style="font-size:18px;font-weight:900;color:#c4b5fd">' + Number(aStats.topicCount || 0) + '</div></div>' +
+              '<div class="admin-sub-box" style="text-align:center"><div style="font-size:10.5px;color:var(--muted)">🗂️ Themen</div><div style="font-size:18px;font-weight:900;color:#8b5cf6">' + Number(aStats.topicCount || 0) + '</div></div>' +
             '</div>' +
             (aTopics.length > 0 ? (
               '<div style="margin-bottom:10px">' +
-                '<div style="font-size:11.5px;font-weight:700;color:#cbd5e1;margin-bottom:5px">Angelegte Forum-Themen (' + aTopics.length + '):</div>' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:5px">Angelegte Forum-Themen (' + aTopics.length + '):</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                  aTopics.slice(0, 24).map(t => '<span style="font-size:11px;padding:3px 8px;border-radius:6px;background:rgba(167,139,250,0.14);border:1px solid rgba(167,139,250,0.3);color:#e9d5ff">' + esc(t.topicName || t.topicKey) + ' <span style="opacity:0.65">#' + Number(t.messageThreadId) + '</span></span>').join("") +
+                  aTopics.slice(0, 24).map(t => '<span style="font-size:11px;padding:3px 8px;border-radius:6px;background:rgba(139,92,246,0.14);border:1px solid rgba(139,92,246,0.35);color:var(--text)">' + esc(t.topicName || t.topicKey) + ' <span style="opacity:0.65">#' + Number(t.messageThreadId) + '</span></span>').join("") +
                 '</div>' +
               '</div>'
             ) : '') +
             (aRecent.length > 0 ? (
               '<div>' +
-                '<div style="font-size:11.5px;font-weight:700;color:#cbd5e1;margin-bottom:5px">Letzte Archiv-Aktionen:</div>' +
+                '<div style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:5px">Letzte Archiv-Aktionen:</div>' +
                 '<div style="display:grid;gap:5px">' +
                   aRecent.slice(0, 10).map(it => {
                     const safeLink = /^https:\\/\\/t\\.me\\/c\\/\\d+\\/\\d+(?:\\/\\d+)?$/.test(String(it.telegramLink || "")) ? it.telegramLink : "";

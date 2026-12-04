@@ -32,7 +32,10 @@
       "Vary": "Origin",
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
-      "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
+      "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     };
     if (reqOrigin && allowedOrigins.has(reqOrigin)) {
       headers["Access-Control-Allow-Origin"] = reqOrigin;
@@ -1614,6 +1617,64 @@
       body[data-theme="light"] .elevator-backdrop,
       body[data-theme="light"] .sidebar-backdrop {
         background: rgba(15, 23, 42, 0.36);
+      }
+      .account-info-grid {
+        font-size: 12px;
+        color: #cbd5e1;
+        line-height: 1.65;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.55);
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      .account-sub-note {
+        font-size: 11.5px;
+        color: #cbd5e1;
+        line-height: 1.45;
+        margin-bottom: 8px;
+      }
+      .account-login-shell {
+        border-color: rgba(56, 189, 248, 0.4);
+        background: linear-gradient(145deg, rgba(11, 16, 33, 0.95), rgba(16, 16, 24, 0.96));
+      }
+      .account-tier-pill-std {
+        background: rgba(148, 163, 184, 0.15);
+        color: #cbd5e1;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+      }
+      .page-jump-target-card {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        background: rgba(15, 23, 42, 0.75);
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(56, 189, 248, 0.28);
+      }
+      body[data-theme="light"] .account-info-grid {
+        color: #1e293b;
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .account-sub-note {
+        color: #334155;
+      }
+      body[data-theme="light"] .account-login-shell {
+        border-color: #7dd3fc;
+        background: #f8fafc;
+      }
+      body[data-theme="light"] .account-tier-pill-std {
+        background: #e2e8f0;
+        color: #1e293b;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .page-jump-target-card {
+        background: #f1f5f9;
+        border-color: #7dd3fc;
       }
       body[data-theme="light"] .sidebar-account-btn.is-auth {
         background: #ecfdf5 !important;

@@ -55,7 +55,20 @@
   const searchMissIpRateMap = new Map();
   const logoMissIpRateMap = new Map();
   const publicCatalogIpRateMap = new Map();
+  const botCodePollIpRateMap = new Map();
+  const tvPairPollIpRateMap = new Map();
+  const tvSyncUserRateMap = new Map();
+  const customWebhookAuthFailIpRateMap = new Map();
   const webhookUserFloodMap = new Map();
+  const streamUserRateMap = new Map();
+  const streamBatchUserRateMap = new Map();
+  const antiSpamPollUserRateMap = new Map();
+  const EDGE_HTML_SECURITY_HEADERS = {
+    "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+  };
   const BLOCKED_CRAWLER_UA_RE = /(?:googlebot|google-extended|adsbot-google|mediapartners-google|bingbot|msnbot|slurp|duckduckbot|baiduspider|yandexbot|yandeximages|sogou|exabot|facebot|facebookexternalhit|meta-externalagent|meta-externalfetcher|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|bytespider|ccbot|cohere-ai|diffbot|omgili|amazonbot|applebot-extended|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|dataforseobot|blexbot|barkrowler|seznambot|rogerbot|screaming\s*frog|scrapy|headlesschrome|puppeteer|playwright|phantomjs|selenium|httrack|webcopier|offline\s*explorer|curl\/|wget\/|python-requests|python-urllib|aiohttp|httpx|go-http-client|libwww-perl|lwp-trivial|java\/|apache-httpclient|node-fetch|undici|axios\/|masscan|zgrab|nikto|sqlmap|wpscan|nmap|censys|shodan|nuclei|dirbuster|gobuster)/i;
   const SCANNER_PROBE_PATH_RE = /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|wp-login\.php$|wp-admin(?:\/|$)|wp-includes(?:\/|$)|xmlrpc\.php$|phpmyadmin(?:\/|$)|pma(?:\/|$)|admin\.php$|config\.php$|actuator(?:\/|$)|cgi-bin(?:\/|$)|vendor\/phpunit|boaform(?:\/|$))/i;
 
@@ -87,8 +100,11 @@
     // Native Android APK & Telegram-Clients immer zulassen
     if (/TelePortAPK\//i.test(ua)) return null;
 
-    // Leerer User-Agent auf API- oder HTML-Routen (typisch für Skript-Scraper)
-    if (!ua && (pathname.startsWith("/api/tma/") || pathname === "/" || pathname === "/app" || pathname === "/miniapp" || pathname.startsWith("/studio"))) {
+    // In der Browser-Vorschau (Worker-Sandbox) entfernt die Browser-Fetch-Spec den User-Agent-Header aus new Request().
+    // Leerer User-Agent wird daher NUR am echten Cloudflare-Edge (CF-Connecting-IP / request.cf) geblockt.
+    const isBrowserSandbox = typeof window !== "undefined" && typeof document !== "undefined";
+    const isCloudflareEdgeReq = !isBrowserSandbox && Boolean(request?.cf || request?.headers?.get("CF-Connecting-IP"));
+    if (!ua && isCloudflareEdgeReq && (pathname.startsWith("/api/tma/") || pathname === "/" || pathname === "/app" || pathname === "/miniapp" || pathname.startsWith("/studio"))) {
       return new Response("Forbidden", {
         status: 403,
         headers: {
@@ -594,6 +610,24 @@
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
+    // Payload-Größenlimit für reguläre TMA-API-POSTs (verhindert riesige DoS-JSON-Bodies; Bulk-Imports bleiben ausgenommen)
+    if (
+      request.method === "POST" &&
+      path.startsWith("/api/tma/") &&
+      path !== "/api/tma/admin/import-batch" &&
+      path !== "/api/tma/admin/import-queue" &&
+      path !== "/api/tma/admin/playlists"
+    ) {
+      const contentLen = Number(request.headers.get("Content-Length") || 0);
+      if (Number.isFinite(contentLen) && contentLen > 131072) {
+        return new Response(JSON.stringify({
+          ok: false,
+          code: "PAYLOAD_TOO_LARGE",
+          error: "Anfrage zu groß (max. 128 KB)."
+        }), { status: 413, headers: corsHeaders });
+      }
+    }
+
     if (path === "/botfather-splash.svg" || path === "/api/tma/botfather-splash.svg") {
       const svgContent = typeof BOTFATHER_SINGLE_PATH_SVG_512 === "string"
         ? BOTFATHER_SINGLE_PATH_SVG_512
@@ -751,7 +785,7 @@
                   ...(hitEtag ? { "ETag": hitEtag } : {}),
                   "Vary": "User-Agent",
                   "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
-                  "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet",
+                  ...EDGE_HTML_SECURITY_HEADERS,
                   "X-App-Shell-Cache": "EDGE-HIT"
                 }
               });
@@ -780,7 +814,7 @@
               "Content-Type": "text/html; charset=utf-8",
               "ETag": cachedEntry.etag,
               "Cache-Control": "public, max-age=300",
-              "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
+              ...EDGE_HTML_SECURITY_HEADERS
             }
           });
           scheduleEdgeCachePut(edgeCacheApp, appEdgeKey, edgeEntry);
@@ -793,7 +827,7 @@
             "ETag": cachedEntry.etag,
             "Vary": "User-Agent",
             "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
-            "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
+            ...EDGE_HTML_SECURITY_HEADERS
           }
         });
       }
@@ -804,7 +838,7 @@
           "ETag": cachedEntry.etag,
           "Vary": "User-Agent",
           "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
-          "X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"
+          ...EDGE_HTML_SECURITY_HEADERS
         }
       });
     }
@@ -1646,6 +1680,10 @@
         }
 
         if (action === "poll") {
+          const pollRate = checkInMemoryIpRateLimit(botCodePollIpRateMap, request, 45, 60000);
+          if (pollRate.blocked) {
+            return buildRateLimit429Response(corsHeaders, pollRate.waitSec, "Zu viele Status-Abfragen. Bitte kurz warten.");
+          }
           const challengeId = String(body.challengeId || "").trim();
           if (!challengeId || !/^wac_[a-f0-9]{16,48}$/i.test(challengeId)) {
             return new Response(JSON.stringify({ ok: false, error: "challengeId fehlt oder ungültig" }), { status: 400, headers: corsHeaders });
@@ -2129,6 +2167,10 @@
       }
 
       if (path === "/api/tma/auth/tv-pair/poll" && request.method === "POST") {
+        const tvPollRate = checkInMemoryIpRateLimit(tvPairPollIpRateMap, request, 45, 60000);
+        if (tvPollRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, tvPollRate.waitSec, "Zu viele TV-Abfragen. Bitte kurz warten.");
+        }
         await ensureTvSyncD1Tables(env);
         const body = await request.json().catch(() => ({}));
         const claimToken = String(body.claimToken || "").trim();
@@ -2204,6 +2246,10 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Bitte einloggen, um Geräte im selben Konto zu verbinden." }), { status: 401, headers: corsHeaders });
         }
         const ownerId = String(auth.user?.telegramId || auth.chatId).trim();
+        const tvSyncRate = checkScopedRateLimit(tvSyncUserRateMap, `u:${ownerId}`, 150, 60000);
+        if (tvSyncRate.blocked) {
+          return buildRateLimit429Response(corsHeaders, tvSyncRate.waitSec, "Zu viele TV-Sync-Signale in kurzer Zeit. Bitte kurz warten.");
+        }
         const now = Date.now();
         if (path === "/api/tma/tv-sync/presence" && request.method === "GET") {
           const cachedPresenceEntry = tvSyncPresenceListCache.get(ownerId);
@@ -7325,6 +7371,15 @@
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
         }
+        if (!auth.user?.isAdmin) {
+          const streamRl = checkInMemoryKeyRateLimit(streamUserRateMap, `stream:${auth.chatId}`, 30, 60000);
+          if (streamRl.blocked) {
+            return new Response(JSON.stringify({ ok: false, error: `Zu viele Stream-Anfragen. Bitte warte ${streamRl.waitSec} Sekunden.` }), {
+              status: 429,
+              headers: { ...corsHeaders, "Retry-After": String(streamRl.waitSec) }
+            });
+          }
+        }
         const body = await request.json().catch(() => ({}));
         const savedDeliv = (settings && settings.deliveryConfig && typeof settings.deliveryConfig === "object")
           ? settings.deliveryConfig
@@ -7789,6 +7844,15 @@
         }
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
+        }
+        if (!auth.user?.isAdmin) {
+          const batchRl = checkInMemoryKeyRateLimit(streamBatchUserRateMap, `stream-batch:${auth.chatId}`, 10, 60000);
+          if (batchRl.blocked) {
+            return new Response(JSON.stringify({ ok: false, error: `Zu viele Batch-Anfragen. Bitte warte ${batchRl.waitSec} Sekunden.` }), {
+              status: 429,
+              headers: { ...corsHeaders, "Retry-After": String(batchRl.waitSec) }
+            });
+          }
         }
         const body = await request.json().catch(() => ({}));
         const rawItems = Array.isArray(body.items) ? body.items.slice(0, 100) : [];
@@ -8285,12 +8349,15 @@
         }
         if (request.method === "GET") {
           const result = await recordAndPruneWorkerActivityLog(env, null, null);
+          const scopedEntries = auth.user?.isAdmin
+            ? result.entries
+            : (Array.isArray(result.entries) ? result.entries.filter(it => String(it?.targetChatId || "") === String(auth.chatId)) : []);
           return new Response(JSON.stringify({
             ok: true,
             retentionDays: result.retentionDays,
             ttlSeconds: result.ttlSeconds,
             prunedCount: result.prunedCount,
-            entries: result.entries
+            entries: scopedEntries
           }), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
@@ -8345,28 +8412,51 @@
             error: "Zugriff verweigert: VIP- oder Admin-Status erforderlich."
           }), { status: 403, headers: corsHeaders });
         }
+        const isAdminAntiSpamCaller = Boolean(auth.user?.isAdmin);
+        if (!isAdminAntiSpamCaller) {
+          const asRl = checkInMemoryKeyRateLimit(antiSpamPollUserRateMap, `antispam:${auth.chatId}`, 60, 60000);
+          if (asRl.blocked) {
+            return new Response(JSON.stringify({ ok: false, error: `Zu viele Status-Abfragen. Bitte warte ${asRl.waitSec} Sekunden.` }), {
+              status: 429,
+              headers: { ...corsHeaders, "Retry-After": String(asRl.waitSec) }
+            });
+          }
+        }
         if (!antiSpamState.hydratedFromStorage) {
           await hydrateAntiSpamStateFromStorage(env);
         }
-        const focusChat = auth.user?.isAdmin
+        const focusChat = isAdminAntiSpamCaller
           ? String(url.searchParams.get("chatId") || auth.chatId || "").trim()
           : String(auth.chatId || "").trim();
+        const scopeAntiSpamSnapshot = (snap) => {
+          if (isAdminAntiSpamCaller || !snap || typeof snap !== "object") return snap;
+          const ownId = String(auth.chatId || "");
+          const ownQueue = Array.isArray(snap.queue) ? snap.queue.filter(it => String(it?.chatId || "") === ownId) : [];
+          const ownRecent = Array.isArray(snap.recentDrained) ? snap.recentDrained.filter(it => String(it?.chatId || "") === ownId) : [];
+          return {
+            ...snap,
+            queueLength: ownQueue.length,
+            queue: ownQueue,
+            recentDrained: ownRecent
+          };
+        };
         if (request.method === "GET") {
-          const shouldDrain = url.searchParams.get("drain") !== "0" && antiSpamState.queue.length > 0;
+          const hasOwnQueuedItems = isAdminAntiSpamCaller || antiSpamState.queue.some(it => String(it?.chatId || "") === String(auth.chatId || ""));
+          const shouldDrain = url.searchParams.get("drain") !== "0" && antiSpamState.queue.length > 0 && hasOwnQueuedItems;
           if (shouldDrain) {
             const drained = await drainAntiSpamQueue(env, 4, false);
             return new Response(JSON.stringify({
               ok: true,
               drainedCount: drained.drainedCount,
-              snapshot: getAntiSpamSnapshot(env, focusChat),
-              _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+              snapshot: scopeAntiSpamSnapshot(getAntiSpamSnapshot(env, focusChat)),
+              ...(isAdminAntiSpamCaller && typeof buildWorkerHealthSnapshot === "function" ? { _workerHealth: buildWorkerHealthSnapshot({ route: path }) } : {})
             }), { status: 200, headers: corsHeaders });
           }
           return new Response(JSON.stringify({
             ok: true,
             drainedCount: 0,
-            snapshot: getAntiSpamSnapshot(env, focusChat),
-            _workerHealth: typeof buildWorkerHealthSnapshot === "function" ? buildWorkerHealthSnapshot({ route: path }) : null
+            snapshot: scopeAntiSpamSnapshot(getAntiSpamSnapshot(env, focusChat)),
+            ...(isAdminAntiSpamCaller && typeof buildWorkerHealthSnapshot === "function" ? { _workerHealth: buildWorkerHealthSnapshot({ route: path }) } : {})
           }), { status: 200, headers: corsHeaders });
         }
         if (request.method === "POST") {
@@ -9194,14 +9284,15 @@
     } catch (err) {
       const errMsg = String(err?.message || err || "Unbekannter Fehler");
       const isTransientOverload = /D1_ERROR|database is locked|overloaded|busy|too many subrequests|rate.?limit|429|503|timed?\s*out/i.test(errMsg);
+      console.error("[TMA API Error]:", errMsg);
       if (isTransientOverload) {
         return new Response(JSON.stringify({
           ok: false,
-          error: errMsg,
+          error: "Dienst kurzzeitig überlastet. Bitte kurz warten.",
           retryAfterSec: 4
         }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
       }
-      return new Response(JSON.stringify({ ok: false, error: errMsg }), { status: 500, headers: corsHeaders });
+      return new Response(JSON.stringify({ ok: false, error: "Interner Serverfehler." }), { status: 500, headers: corsHeaders });
     }
   }
 
@@ -9258,14 +9349,14 @@
           if (
             url.pathname === "/favicon.svg" ||
             url.pathname === "/manifest.json" ||
-            url.pathname === "/sw.js" ||
-            url.pathname === "/worker.js"
+            url.pathname === "/sw.js"
           ) {
             const staticRes = await env.ASSETS.fetch(request);
             const staticCt = String(staticRes?.headers?.get("Content-Type") || "").toLowerCase();
             if (staticRes && staticRes.ok && !staticCt.includes("text/html")) {
               const staticHeaders = new Headers(staticRes.headers);
               staticHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+              staticHeaders.set("X-Content-Type-Options", "nosniff");
               return new Response(staticRes.body, {
                 status: staticRes.status,
                 statusText: staticRes.statusText,
@@ -9274,6 +9365,31 @@
             }
             cancelResponseBody(staticRes);
           }
+          if (url.pathname === "/worker.js") {
+            // Worker-Quellcode im Produktivbetrieb niemals öffentlich ausliefern (nur für angemeldete Admins)
+            const workerJsAuth = typeof resolveTmaAuth === "function"
+              ? await resolveTmaAuth(request, env).catch(() => ({ isAuthenticated: false, user: null }))
+              : { isAuthenticated: false, user: null };
+            if (!workerJsAuth.isAuthenticated || !workerJsAuth.user?.isAdmin) {
+              return new Response("Forbidden", {
+                status: 403,
+                headers: { "Content-Type": "text/plain; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
+              });
+            }
+            const workerAssetRes = await env.ASSETS.fetch(request);
+            if (workerAssetRes && workerAssetRes.ok) {
+              const wHeaders = new Headers(workerAssetRes.headers);
+              wHeaders.set("Cache-Control", "private, no-store");
+              wHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+              wHeaders.set("X-Content-Type-Options", "nosniff");
+              return new Response(workerAssetRes.body, {
+                status: workerAssetRes.status,
+                statusText: workerAssetRes.statusText,
+                headers: wHeaders
+              });
+            }
+            cancelResponseBody(workerAssetRes);
+          }
           if (
             url.pathname === "/studio" ||
             url.pathname.startsWith("/studio/") ||
@@ -9281,7 +9397,9 @@
           ) {
             const studioRes = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url), request));
             const studioHeaders = new Headers(studioRes.headers);
-            studioHeaders.set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet");
+            for (const [hk, hv] of Object.entries(EDGE_HTML_SECURITY_HEADERS)) {
+              studioHeaders.set(hk, hv);
+            }
             return new Response(studioRes.body, {
               status: studioRes.status,
               statusText: studioRes.statusText,
@@ -9294,22 +9412,21 @@
         if (url.pathname === "/api/telegram/custom-webhook") {
           const customToken = String(url.searchParams.get("botToken") || url.searchParams.get("token") || "").trim();
           if (request.method === "GET") {
-            return new Response(JSON.stringify({
-              ok: true,
-              endpoint: "/api/telegram/custom-webhook",
-              hasBotTokenParam: Boolean(customToken),
-              info: "Telegram Bot API kompatibler Webhook-Endpunkt für eigene Bot-Tokens (unterstützt /start, /id, copyMessage aus Quellgruppen & Direktversand)."
-            }, null, 2), {
+            return new Response(JSON.stringify({ ok: true }), {
               status: 200,
-              headers: { "Content-Type": "application/json; charset=utf-8" }
+              headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
             });
           }
           if (request.method === "POST") {
             // Niemals ungeprüft auf den Haupt-Bot (env) zurückfallen – verhindert Webhook-Secret-Bypass!
             if (!customToken || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken)) {
-              return new Response(JSON.stringify({ ok: false, error: "Fehlendes oder ungültiges botToken-Parameter für /api/telegram/custom-webhook." }), {
+              const failRate = checkInMemoryIpRateLimit(customWebhookAuthFailIpRateMap, request, 15, 300000);
+              if (failRate.blocked) {
+                return buildRateLimit429Response({ "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }, failRate.waitSec, "Zu viele ungültige Webhook-Versuche.");
+              }
+              return new Response(JSON.stringify({ ok: false, error: "Ungültiger Webhook-Parameter." }), {
                 status: 400,
-                headers: { "Content-Type": "application/json; charset=utf-8" }
+                headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
               });
             }
             const mainBotToken = getBotToken(env);
@@ -9322,7 +9439,7 @@
             if (matchesMainBot) {
               return new Response(JSON.stringify({ ok: false, error: "Bitte nutze /webhook mit Secret-Header für den Haupt-Bot." }), {
                 status: 403,
-                headers: { "Content-Type": "application/json; charset=utf-8" }
+                headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
               });
             }
             const incomingCustomSecret = String(request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "").trim();
@@ -9337,9 +9454,13 @@
                 : incomingCustomSecret === expectedCustomSecret)
             );
             if (!secretOk) {
-              return new Response(JSON.stringify({ ok: false, error: "Ungültiger oder fehlender X-Telegram-Bot-Api-Secret-Token für Custom-Bot-Webhook. Bitte Custom-Bot in den Einstellungen neu verbinden." }), {
+              const failRate = checkInMemoryIpRateLimit(customWebhookAuthFailIpRateMap, request, 15, 300000);
+              if (failRate.blocked) {
+                return buildRateLimit429Response({ "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }, failRate.waitSec, "Zu viele ungültige Webhook-Secret-Versuche.");
+              }
+              return new Response(JSON.stringify({ ok: false, error: "Ungültiger oder fehlender X-Telegram-Bot-Api-Secret-Token für Custom-Bot-Webhook." }), {
                 status: 403,
-                headers: { "Content-Type": "application/json; charset=utf-8" }
+                headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
               });
             }
             if (typeof getEntityFromD1 === "function") {
@@ -9347,7 +9468,7 @@
               if (!regRec || !regRec.ownerChatId) {
                 return new Response(JSON.stringify({ ok: false, error: "Dieser Custom-Bot-Webhook ist nicht registriert." }), {
                   status: 403,
-                  headers: { "Content-Type": "application/json; charset=utf-8" }
+                  headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
                 });
               }
             }
@@ -9355,8 +9476,23 @@
             if (!update || typeof update !== "object") {
               return new Response(JSON.stringify({ ok: false, error: "Ungültiges oder leeres JSON im Request-Body." }), {
                 status: 400,
-                headers: { "Content-Type": "application/json; charset=utf-8" }
+                headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
               });
+            }
+            const customSenderId = String(
+              update.message?.from?.id ||
+              update.callback_query?.from?.id ||
+              update.inline_query?.from?.id ||
+              ""
+            ).trim();
+            if (customSenderId && !update.channel_post && !update.edited_channel_post) {
+              const isCustomAdmin = typeof isAuthorizedAdminId === "function" && isAuthorizedAdminId(env, customSenderId);
+              if (!isCustomAdmin) {
+                const cFlood = checkScopedRateLimit(webhookUserFloodMap, `ctg:${customSenderId}`, 18, 15000);
+                if (cFlood.blocked) {
+                  return new Response("OK", { status: 200 });
+                }
+              }
             }
             const scopedEnv = { ...env, TELEGRAM_BOT_TOKEN: customToken, _isCustomBotWebhook: true };
             deferKvFlushForThisRequest = true;
@@ -9531,6 +9667,19 @@
             });
           }
 
+          const statusAuth = typeof resolveTmaAuth === "function"
+            ? await resolveTmaAuth(request, env).catch(() => ({ isAuthenticated: false, user: null }))
+            : { isAuthenticated: false, user: null };
+          if (!statusAuth.isAuthenticated || !statusAuth.user?.isAdmin) {
+            return new Response(JSON.stringify({
+              ok: true,
+              status: "online"
+            }), {
+              status: 200,
+              headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS }
+            });
+          }
+
           return new Response(JSON.stringify({
             status: "online",
             service: "TelePort Movie & Series Bot + Mini-App (Cloudflare Worker v3.7.0)",
@@ -9550,7 +9699,7 @@
             help: "Sende Telegram Webhook Updates per POST an /webhook (oder /), konfiguriere das Webhook-Passwort im Admin-Tab 'Bot & Einstellungen' oder öffne /app für die Mini-App."
           }, null, 2), {
             status: 200,
-            headers: { "Content-Type": "application/json; charset=utf-8" },
+            headers: { "Content-Type": "application/json; charset=utf-8", ...EDGE_HTML_SECURITY_HEADERS },
           });
         }
 
@@ -9691,12 +9840,13 @@
           const isTransientOverload = /D1_ERROR|database is locked|overloaded|busy|too many subrequests|rate.?limit|429|503|timed?\s*out/i.test(errMsg);
           return new Response(JSON.stringify({
             ok: false,
-            error: isTransientOverload ? errMsg : "Interner Serverfehler im Worker.",
+            error: isTransientOverload ? "Dienst kurzzeitig überlastet. Bitte kurz warten." : "Interner Serverfehler im Worker.",
             ...(isTransientOverload ? { retryAfterSec: 4 } : {})
           }), {
             status: isTransientOverload ? 503 : 500,
             headers: {
               "Content-Type": "application/json; charset=utf-8",
+              ...EDGE_HTML_SECURITY_HEADERS,
               ...(isTransientOverload ? { "Retry-After": "4" } : {})
             }
           });

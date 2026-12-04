@@ -7909,8 +7909,8 @@
         function buildTvSyncSidebarSubPanelHtmlClient() {
           if (!state || !state.isAuthenticated) {
             return '<div class="tv-sync-panel-box">' +
-              '<div style="font-size:12.5px;font-weight:700;color:#e2e8f0">🔐 Konto-Anmeldung erforderlich</div>' +
-              '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Melde Handy und Fernseher im selben TelePort-Konto an — danach verbinden sich beide Geräte automatisch ohne Codes.</div>' +
+              '<div style="font-size:12.5px;font-weight:700;color:var(--text)">🔐 Konto-Anmeldung erforderlich</div>' +
+              '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">Melde Handy und Fernseher im selben TelePort-Konto an — danach verbinden sich beide Geräte automatisch ohne Codes.</div>' +
               '<button type="button" id="sbTvSyncLoginBtn" class="btn blue" onclick="closeFilterSidebar();openAccountModal()">' + (isCurrentDeviceTvModeClient() ? '🔐 Konto / 1-Klick TV-Login öffnen' : '🔐 Jetzt anmelden') + '</button>' +
             '</div>';
           }
@@ -7922,23 +7922,23 @@
           if (!isCurrentDeviceTvModeClient()) {
             html += '<div class="tv-sync-panel-box">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
-                '<span style="font-size:12.5px;font-weight:800;color:#38bdf8">📱 Fernseher in deinem Konto</span>' +
+                '<span style="font-size:12.5px;font-weight:800;color:#0284c7">📱 Fernseher in deinem Konto</span>' +
                 '<button type="button" id="sbTvSyncRefreshBtn" class="btn" style="padding:4px 9px;font-size:11px" onclick="refreshTvSyncDevicesLazyClient(true)">🔄 Aktualisieren</button>' +
               '</div>';
             if (phoneControllingTvId) {
               const modeLabel = phoneTransportMode === "p2p" ? "⚡ Direkt im WLAN (0 Worker-Last)" : (phoneTransportMode === "relay" ? "☁️ Relay-Sync aktiv" : "⏳ Verbinde...");
               html += '<div class="tv-sync-device-item is-selected">' +
-                '<div style="min-width:0"><div style="font-size:12.5px;font-weight:800;color:#f8fafc">📺 ' + esc(phoneControllingTvLabel) + '</div><div style="font-size:11px;color:#34d399">' + modeLabel + '</div></div>' +
+                '<div style="min-width:0"><div style="font-size:12.5px;font-weight:800;color:var(--text)">📺 ' + esc(phoneControllingTvLabel) + '</div><div style="font-size:11px;color:#10b981;font-weight:700">' + modeLabel + '</div></div>' +
                 '<button type="button" id="sbTvSyncDisconnectBtn" class="btn danger" style="padding:6px 10px;font-size:11.5px" onclick="stopPhoneTvControlClient(false)">⏹ Trennen</button>' +
               '</div>';
             } else if (tvs.length === 0) {
-              html += '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Aktuell ist kein Fernseher online. Öffne TelePort auf deinem Fire TV / Android TV im selben Konto (oder aktiviere unten den TV-Empfang auf einem zweiten Bildschirm).</div>';
+              html += '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">Aktuell ist kein Fernseher online. Öffne TelePort auf deinem Fire TV / Android TV im selben Konto (oder aktiviere unten den TV-Empfang auf einem zweiten Bildschirm).</div>';
             } else {
               html += tvs.map((tv, idx) =>
                 '<div class="tv-sync-device-item">' +
                   '<div style="display:flex;align-items:center;gap:7px;min-width:0">' +
                     '<span class="tv-sync-dot"></span>' +
-                    '<div style="font-size:12.5px;font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(tv.deviceLabel || "Fernseher") + '</div>' +
+                    '<div style="font-size:12.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(tv.deviceLabel || "Fernseher") + '</div>' +
                   '</div>' +
                   '<button type="button" id="sbTvSyncConnect_' + idx + '" class="btn blue" style="padding:6px 11px;font-size:11.5px" onclick="startPhoneTvControlClient(\\'' + escJs(tv.deviceId) + '\\',\\'' + escJs(tv.deviceLabel || "Fernseher") + '\\')">📺 Live steuern</button>' +
                 '</div>'
@@ -7949,8 +7949,8 @@
 
           // Abschnitt 2: Diesen Bildschirm als TV-Empfänger freigeben
           html += '<div class="tv-sync-panel-box">' +
-            '<div style="font-size:12.5px;font-weight:800;color:#cbd5e1">📺 Diesen Bildschirm steuern lassen</div>' +
-            '<div style="font-size:11.5px;color:#94a3b8;line-height:1.45">Erlaubt deinem Smartphone im selben Konto, Cover-Scroll, Suche, Filter und Detailansichten auf diesem Bildschirm live zu steuern.</div>' +
+            '<div style="font-size:12.5px;font-weight:800;color:var(--text)">📺 Diesen Bildschirm steuern lassen</div>' +
+            '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">Erlaubt deinem Smartphone im selben Konto, Cover-Scroll, Suche, Filter und Detailansichten auf diesem Bildschirm live zu steuern.</div>' +
             '<button type="button" id="sbTvSyncReceiverToggleBtn" class="btn ' + (receiverOn ? 'blue' : '') + '" style="justify-content:space-between" onclick="setTvReceiverEnabledByPrefClient(' + (receiverOn ? 'false' : 'true') + ')">' +
               '<span>📺 TV-Fernsteuerung zulassen</span>' +
               '<b>' + (receiverOn ? 'EIN ✓' : 'AUS') + '</b>' +
