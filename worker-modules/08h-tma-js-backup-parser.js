@@ -405,13 +405,18 @@
 
       function applyClientHardYearCutoff(rawString) {
         if (!rawString) return { titleBeforeYear: "", year: null, hadYearCutoff: false };
-        const s = String(rawString).replace(/\\b\\d{1,2}\\.\\d{1,2}\\.(?:19\\d{2}|20\\d{2}|\\d{2})\\b/g, " ");
-        const parenMatch = s.match(/^(.*?)\\s*[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(19[2-9]\\d|20[0-2]\\d)(?:\\s*[-–—/bis]+\\s*(?:19[2-9]\\d|20[0-2]\\d|heute|present)?)?\\s*[\\)\\]](.*)$/i);
+        const s = String(rawString).replace(/\\b(?:0[1-9]|[12]\\d|3[01])\\.(?:0[1-9]|1[0-2])\\.(?:19\\d{2}|20[0-3]\\d)\\b/g, " ");
+        const parenMatch = s.match(/^(.*?)\\s*[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(19[2-9]\\d|20[0-3]\\d)(?:\\s*[-–—/bis]+\\s*(?:19[2-9]\\d|20[0-3]\\d|heute|present)?)?\\s*[\\)\\]](.*)$/i);
         if (parenMatch && parenMatch[1] && parenMatch[1].trim().length >= 2) {
           return { titleBeforeYear: parenMatch[1].trim(), year: parseInt(parenMatch[2], 10), hadYearCutoff: true };
         }
-        const yearCutMatch = s.match(/^(.*?)(?:[\\s._\\-(\\[\\]]+)(19[2-9]\\d|20[0-2]\\d)(?=[\\s._\\-\\)\\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|DTS|x264|x265|264|265|XviD|DivX|mp4|mkv|avi|$))/i);
+        const yearCutMatch = s.match(/^(.*?)(?:[\\s._\\-(\\[\\]]+)(19[2-9]\\d|20[0-3]\\d)(?=[\\s._\\-\\)\\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|DTS|x264|x265|264|265|XviD|DivX|mp4|mkv|avi|$))/i);
         if (yearCutMatch && yearCutMatch[1] && yearCutMatch[1].trim().length >= 2) {
+          const afterFirstYear = s.slice(yearCutMatch[0].length);
+          const nextAdj = afterFirstYear.match(/^[\\s._\\-(\\[\\]]+(19[2-9]\\d|20[0-3]\\d)(?=[\\s._\\-\\)\\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|DTS|x264|x265|264|265|XviD|DivX|mp4|mkv|avi|$))/i);
+          if (nextAdj) {
+            return { titleBeforeYear: yearCutMatch[0].trim(), year: parseInt(nextAdj[1], 10), hadYearCutoff: true };
+          }
           return { titleBeforeYear: yearCutMatch[1].trim(), year: parseInt(yearCutMatch[2], 10), hadYearCutoff: true };
         }
         return { titleBeforeYear: s, year: null, hadYearCutoff: false };
@@ -434,16 +439,19 @@
         } else if (/^(?:the\\s+)?twilight[\\s._-]*saga[\\s._-]*0*[1-3]\\b/i.test(t)) {
           t = t.replace(/^(?:the\\s+)?twilight[\\s._-]*saga[\\s._-]*0*[1-3][\\s._\\-:]*/i, "");
         }
-        t = t.replace(/\\(\\s*\\d{1,2}\\.\\d{1,2}\\.(?:19\\d{2}|20\\d{2}|\\d{2})\\s*\\)/g, " ");
-        t = t.replace(/\\b\\d{1,2}\\.\\d{1,2}\\.(?:19\\d{2}|20\\d{2}|\\d{2})\\b/g, " ");
-        t = t.replace(/\\b0[1-4](?=\\s*[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-2]\\d)\\s*[\\)\\]])/gi, " ");
-        const cutoffRes = applyClientHardYearCutoff(t);
-        const hadYearCutoff = Boolean(opts.hadYearCutoff || cutoffRes.hadYearCutoff);
-        if (cutoffRes.hadYearCutoff && cutoffRes.titleBeforeYear) {
-          t = cutoffRes.titleBeforeYear;
+        t = t.replace(/\\(\\s*(?:0?[1-9]|[12]\\d|3[01])\\.(?:0?[1-9]|1[0-2])\\.(?:19\\d{2}|20[0-3]\\d|\\d{2})\\s*\\)/g, " ");
+        t = t.replace(/\\b(?:0[1-9]|[12]\\d|3[01])\\.(?:0[1-9]|1[0-2])\\.(?:19\\d{2}|20[0-3]\\d)\\b/g, " ");
+        t = t.replace(/\\b0[1-4](?=\\s*[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-3]\\d)\\s*[\\)\\]])/gi, " ");
+        let hadYearCutoff = Boolean(opts.hadYearCutoff);
+        if (!hadYearCutoff) {
+          const cutoffRes = applyClientHardYearCutoff(t);
+          if (cutoffRes.hadYearCutoff && cutoffRes.titleBeforeYear) {
+            hadYearCutoff = true;
+            t = cutoffRes.titleBeforeYear;
+          }
         }
-        t = t.replace(/[\\(\\[]?\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-2]\\d)\\s*[-–—/bis]+\\s*(?:19[2-9]\\d|20[0-2]\\d|heute|present)\\s*[\\)\\]]?/gi, " ");
-        t = t.replace(/[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-2]\\d)\\s*[-–—]?\\s*[\\)\\]]/gi, " ");
+        t = t.replace(/[\\(\\[]?\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-3]\\d)\\s*[-–—/bis]+\\s*(?:19[2-9]\\d|20[0-3]\\d|heute|present)\\s*[\\)\\]]?/gi, " ");
+        t = t.replace(/[\\(\\[]\\s*(?:\\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\b\\s+)?(?:19[2-9]\\d|20[0-3]\\d)\\s*[-–—]?\\s*[\\)\\]]/gi, " ");
         t = t.replace(/\\b(?:AC3D?|EAC3|AAC|DTS|DDP?)[\\s._-]*(?:5\\.1|7\\.1|2\\.0)\\b/gi, " ");
         t = t.replace(/\\b(?:XViD|DivX|x264|x265|H\\.?264|H\\.?265|HEVC|BDRiP|BRRiP|DVDRiP|WEBRiP|WEB-DL)-[A-Za-z0-9]{2,12}\\b/gi, " ");
         if (((t.match(/\\./g) || []).length >= 2 || /[A-Za-zÄÖÜäöüß]{2,}\\.[A-Za-zÄÖÜäöüß0-9]{2,}/.test(t)) && !/^(?:e\\.t\\.?|a\\.d\\.?|o\\.c\\.?|l\\.a\\.?|k\\.o\\.?|s\\.h\\.i\\.e\\.l\\.d\\.?)$/i.test(t.trim())) {
@@ -548,34 +556,38 @@
           : null;
         const seMatch = withoutExt.match(/\\bS(\\d{1,2})[\\s._-]*E(\\d{1,3})(?:[-–]E?(\\d{1,3}))?\\b/i);
 
+        const parseSafeSeasonNum = (rawVal, fallback = 1) => {
+          const n = parseInt(rawVal, 10);
+          return Number.isFinite(n) && n >= 0 ? n : fallback;
+        };
         let cutIdx = withoutExt.length;
         if (hashStaffelFull) {
           isSeries = true;
-          season = parseInt(hashStaffelFull[2], 10) || 1;
+          season = parseSafeSeasonNum(hashStaffelFull[2], 1);
           episode = parseInt(hashStaffelFull[3], 10) || 1;
           episodeTitle = cleanClientMediaTitle(hashStaffelFull[1]);
           explicitTitle = hashStaffelFull[4];
         } else if (archeMatch) {
           isSeries = true;
-          season = parseInt(archeMatch[1], 10) || 1;
+          season = parseSafeSeasonNum(archeMatch[1], 1);
           episode = parseInt(archeMatch[2], 10) || 1;
           explicitTitle = archeMatch[3];
         } else if (hashStaffelMatch) {
           isSeries = true;
-          season = parseInt(hashStaffelMatch[1], 10) || 1;
+          season = parseSafeSeasonNum(hashStaffelMatch[1], 1);
           episode = parseInt(hashStaffelMatch[2], 10) || 1;
           explicitTitle = hashStaffelMatch[3];
         } else if (epStaffelVonMatch) {
           isSeries = true;
           episode = parseInt(epStaffelVonMatch[1], 10) || 1;
-          season = epStaffelVonMatch[2] ? parseInt(epStaffelVonMatch[2], 10) : 1;
+          season = epStaffelVonMatch[2] ? parseSafeSeasonNum(epStaffelVonMatch[2], 1) : 1;
           explicitTitle = epStaffelVonMatch[3].replace(/_/g, " ").trim();
           if (msgObj && typeof msgObj === "object" && msgObj.pre_context) {
             msgObj.pre_context.seriesHeader = cleanClientMediaTitle(explicitTitle) || explicitTitle;
           }
         } else if (seMatch) {
           isSeries = true;
-          season = parseInt(seMatch[1], 10) || 1;
+          season = parseSafeSeasonNum(seMatch[1], 1);
           episode = parseInt(seMatch[2], 10) || 1;
           const afterRaw = withoutExt.slice(seMatch.index + seMatch[0].length).replace(/^[\\s._\\-–:·‧|⎪=]+/, "");
           if (seMatch.index === 0) {
@@ -605,7 +617,8 @@
             const leadEpVal = leadEpNumMatch ? parseInt(leadEpNumMatch[1], 10) : 0;
             if (leadEpNumMatch && leadEpVal >= 1 && leadEpVal <= 399 && !numberedMovieGuardRe.test(withoutExt) && !/\\b(?:19[2-9]\\d|20[0-2]\\d)\\b/.test(withoutExt)) {
               isSeries = true;
-              season = Number(msgObj?.pre_context?.season || 1);
+              const ctxSeasonNum = (msgObj?.pre_context?.season !== undefined && msgObj?.pre_context?.season !== null) ? Number(msgObj.pre_context.season) : NaN;
+              season = Number.isFinite(ctxSeasonNum) && ctxSeasonNum >= 0 ? ctxSeasonNum : 1;
               episode = leadEpVal;
               episodeTitle = cleanClientMediaTitle(leadEpNumMatch[2]);
               explicitTitle = (msgObj?.pre_context?.seriesHeader || msgObj?.pre_context?.title || episodeTitle);
@@ -649,9 +662,9 @@
         // Dateiname hat Vorrang vor Caption-Tippfehlern (z.B. "Queen of the South S01E13.mp4" vs Caption "S01E3")
         if (fileExplicitSeMatch) {
           const isEpStaffelOrder = /^(?:Episode|Folge)/i.test(fileExplicitSeMatch[0]);
-          const fSeason = parseInt(isEpStaffelOrder ? fileExplicitSeMatch[2] : fileExplicitSeMatch[1], 10) || 1;
+          const fSeason = parseSafeSeasonNum(isEpStaffelOrder ? fileExplicitSeMatch[2] : fileExplicitSeMatch[1], 1);
           const fEpisode = parseInt(isEpStaffelOrder ? fileExplicitSeMatch[1] : fileExplicitSeMatch[2], 10) || 1;
-          if (!isSeries || episode !== fEpisode || !season) {
+          if (!isSeries || episode !== fEpisode || season === null || season === undefined) {
             isSeries = true;
             season = fSeason;
             episode = fEpisode;
@@ -885,9 +898,10 @@
                 ? String(item.cleanTitle).trim()
                 : (cleanClientMediaTitle(String(item.cleanTitle)) || String(item.cleanTitle));
             }
-            if (item.type === "series" || item.type === "tv" || item.isSeries || item.season || item.episode) {
+            if (item.type === "series" || item.type === "tv" || item.isSeries || (item.season !== undefined && item.season !== null) || item.episode) {
               parsed.isSeries = true;
-              parsed.season = Number(item.season || parsed.season || 1);
+              const rawItemSeason = item.season ?? parsed.season ?? 1;
+              parsed.season = Number.isFinite(Number(rawItemSeason)) ? Number(rawItemSeason) : 1;
               parsed.episode = Number(item.episode || parsed.episode || 1);
             }
             if (item.episodeTitle) parsed.episodeTitle = String(item.episodeTitle);
@@ -932,7 +946,7 @@
             : rawStr.trim().toLowerCase();
           const partSuffix = parsed.isSeries ? "" : String(parsed.part || "").toUpperCase();
 
-          const workKey = normTitle + "|" + (parsed.year || "") + "|" + (parsed.isSeries ? ("s_" + (parsed.season || 1) + "_" + (parsed.episode || 1)) : "m");
+          const workKey = normTitle + "|" + (parsed.year || "") + "|" + (parsed.isSeries ? ("s_" + (parsed.season ?? 1) + "_" + (parsed.episode || 1)) : "m");
           const exactKey = workKey + "|part:" + partSuffix + "|fp:" + fileFingerprint + "|fn:" + rawFileNameKey;
 
           if (seenExactKeys.has(exactKey)) {
@@ -1090,7 +1104,8 @@
 
         const seasonHeaderMatch = txt.match(/\\bStaffel[\\s._-]*0*(\\d{1,2})\\b/i);
         if (seasonHeaderMatch) {
-          ctx.season = parseInt(seasonHeaderMatch[1], 10) || 1;
+          const hdrSeason = parseInt(seasonHeaderMatch[1], 10);
+          ctx.season = Number.isFinite(hdrSeason) && hdrSeason >= 0 ? hdrSeason : 1;
           ctx.isSeriesHeader = true;
         }
 
@@ -1441,12 +1456,12 @@
             const yearInText = (" " + safeTextForYear + " ").match(/(?:[(\\[\\-\\s_.·‧])(?:(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\\s+)?(?<!\\d{1,2}[./-]\\d{1,2}[./-])(19[2-9]\\d|20[0-2]\\d)(?![./-]\\d|\\d)(?:[)\\]\\s._\\-·‧]|$)/i)?.[1] || effectivePre.year || null;
             const seInFileRaw = normFileName ? normFileName.match(/\\bS(\\d{1,2})[\\s._-]*E(\\d{1,3})(?:[-–]E?(\\d{1,3}))?\\b/i) : null;
             const seInFile = seInFileRaw
-              ? ("S" + String(parseInt(seInFileRaw[1], 10) || 1).padStart(2, "0") + "E" + String(parseInt(seInFileRaw[2], 10) || 1).padStart(2, "0"))
+              ? ("S" + String(Number.isFinite(parseInt(seInFileRaw[1], 10)) ? parseInt(seInFileRaw[1], 10) : 1).padStart(2, "0") + "E" + String(parseInt(seInFileRaw[2], 10) || 1).padStart(2, "0"))
               : null;
             let seInText = seInFile || flatText.match(/\\b(S\\d{1,2}[\\s._-]*E\\d{1,3}(?:[-–]E?\\d{1,3})?|(?:Folge|Episode)\\s*0*\\d{1,3})\\b/i)?.[1] || null;
             if (!seInFile && seInText && /^(?:Folge|Episode)/i.test(seInText)) {
               const epDigits = seInText.match(/(\\d{1,3})/)?.[1] || "1";
-              const ctxSeason = effectivePre.season || 1;
+              const ctxSeason = effectivePre.season ?? 1;
               seInText = "S" + String(ctxSeason).padStart(2, "0") + "E" + String(epDigits).padStart(2, "0");
             }
             const detectedQual = detectClientVideoQuality(msg, flatText, rawFileName);
@@ -1499,7 +1514,7 @@
                 let rawCode = mLine[1];
                 if (/^(?:Folge|Episode)/i.test(rawCode)) {
                   const epD = rawCode.match(/(\\d{1,3})/)?.[1] || "1";
-                  rawCode = "S" + String(effectivePre.season || 1).padStart(2, "0") + "E" + String(epD).padStart(2, "0");
+                  rawCode = "S" + String(effectivePre.season ?? 1).padStart(2, "0") + "E" + String(epD).padStart(2, "0");
                 }
                 multiLineSeLine = rawCode;
                 const afterInLine = cleanClientMediaTitle(contentLines[li].slice(mLine.index + mLine[0].length));
@@ -1516,7 +1531,8 @@
             let vonSeriesTitle = "";
             if (vonMatch) {
               const epFromVon = parseInt(vonMatch[1], 10) || 1;
-              const seFromVon = parseInt(vonMatch[2], 10) || 1;
+              const rawSeFromVon = parseInt(vonMatch[2], 10);
+              const seFromVon = Number.isFinite(rawSeFromVon) ? rawSeFromVon : 1;
               vonSeriesTitle = cleanClientMediaTitle(vonMatch[3].replace(/_/g, " ").trim()) || vonMatch[3].replace(/_/g, " ").trim();
               seInText = "S" + String(seFromVon).padStart(2, "0") + "E" + String(epFromVon).padStart(2, "0");
               if (vonSeriesTitle) {
@@ -1541,7 +1557,7 @@
               const epVal = parseInt(leadEpMatch[1], 10);
               if (epVal >= 1 && epVal <= 399) {
                 isLeadingNumberEpisode = true;
-                const ctxSeason = effectivePre.season || rollingPreContext.season || 1;
+                const ctxSeason = effectivePre.season ?? rollingPreContext.season ?? 1;
                 seInText = "S" + String(ctxSeason).padStart(2, "0") + "E" + String(epVal).padStart(2, "0");
                 multiLineEpTitle = cleanClientMediaTitle(leadEpMatch[2]);
                 if (rollingPreContext.seriesHeader) {

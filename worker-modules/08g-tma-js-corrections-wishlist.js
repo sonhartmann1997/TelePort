@@ -113,13 +113,13 @@
           const hasChanged = nextS !== st.season || nextE !== st.episode;
           return '<div style="font-size:10px;font-weight:800;color:#38bdf8;text-transform:uppercase;letter-spacing:0.4px">🎯 Neues Ziel (Nachher)</div>' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-              '<span class="ep-code-badge" style="' + (hasChanged ? 'background:rgba(16,185,129,0.22);border-color:#34d399;color:#6ee7b7' : '') + '">' + esc(nextCode) + '</span>' +
+              '<span class="ep-code-badge" style="' + (hasChanged ? 'background:rgba(16,185,129,0.2);border-color:#10b981;color:#10b981' : '') + '">' + esc(nextCode) + '</span>' +
               '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(resolvedTargetEpTitle) + '</span></div>' +
             '</div>' +
             '<div style="font-size:11px;color:var(--muted)">Serie: <b>' + esc(st.title) + '</b> • Fassung bleibt: <b>' + esc(st.versionLabel) + '</b></div>' +
             (hasChanged
-              ? '<div style="font-size:11px;color:#34d399;font-weight:700">✓ Verschiebt S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0') + ' ➔ ' + esc(nextCode) + '</div>'
-              : '<div style="font-size:11px;color:#94a3b8">Wähle unten die gewünschte Ziel-Staffel & Ziel-Folge.</div>');
+              ? '<div style="font-size:11px;color:#10b981;font-weight:700">✓ Verschiebt S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0') + ' ➔ ' + esc(nextCode) + '</div>'
+              : '<div style="font-size:11px;color:var(--muted)">Wähle unten die gewünschte Ziel-Staffel & Ziel-Folge.</div>');
         }
         if (st.mode === "change_version") {
           const hasChanged = nextVer !== st.versionLabel;
@@ -130,8 +130,8 @@
             '</div>' +
             '<div style="font-size:11px;color:var(--muted)">Folge: <b>' + esc(st.episodeTitle || nextCode) + '</b> (' + esc(st.quality) + ')</div>' +
             (hasChanged
-              ? '<div style="font-size:11px;color:#34d399;font-weight:700">✓ Neue Schnittfassung: ' + esc(nextVer) + '</div>'
-              : '<div style="font-size:11px;color:#94a3b8">Wähle unten eine Vorlage oder gib einen eigenen Versionsnamen ein.</div>');
+              ? '<div style="font-size:11px;color:#10b981;font-weight:700">✓ Neue Schnittfassung: ' + esc(nextVer) + '</div>'
+              : '<div style="font-size:11px;color:var(--muted)">Wähle unten eine Vorlage oder gib einen eigenen Versionsnamen ein.</div>');
         }
         const scopeTxt = st.relinkScope === "entire_series"
           ? "📦 Ganze Serie / Alle Folgen umziehen"
@@ -141,7 +141,7 @@
           : "🎬 Spielfilm";
         return '<div style="font-size:10px;font-weight:800;color:#38bdf8;text-transform:uppercase;letter-spacing:0.4px">🎯 Neues Ziel (Nachher)</div>' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-            '<span class="ep-code-badge" style="background:rgba(16,185,129,0.22);border-color:#34d399;color:#6ee7b7">' + esc(targetCodeBadge) + '</span>' +
+            '<span class="ep-code-badge" style="background:rgba(16,185,129,0.2);border-color:#10b981;color:#10b981">' + esc(targetCodeBadge) + '</span>' +
             '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(st.selectedNewTitle || "Ziel wählen") + ' (#' + Number(st.selectedNewTmdbId || 0) + ')</span></div>' +
           '</div>' +
           '<div style="font-size:11px;color:#38bdf8;font-weight:700">' + scopeTxt + '</div>';
@@ -155,8 +155,10 @@
         const typeCode = opts?.typeCode === "m" ? "m" : "s";
         const tmdbId = Number(opts?.tmdbId || state.activeDetails?.id || 0);
         const title = String(opts?.title || state.activeDetails?.title || "Titel");
-        const season = Math.max(0, Number(opts?.season !== undefined && opts?.season !== null ? opts.season : 1));
-        const episode = Math.max(0, Number(opts?.episode !== undefined && opts?.episode !== null ? opts.episode : 1));
+        const rawModalSeason = (opts?.season !== undefined && opts?.season !== null && opts?.season !== "") ? Number(opts.season) : 1;
+        const rawModalEp = (opts?.episode !== undefined && opts?.episode !== null && opts?.episode !== "") ? Number(opts.episode) : 1;
+        const season = Number.isFinite(rawModalSeason) ? Math.max(0, Math.floor(rawModalSeason)) : 1;
+        const episode = Number.isFinite(rawModalEp) ? Math.max(1, Math.floor(rawModalEp)) : 1;
         const telegramFileId = String(opts?.telegramFileId || "");
         const versionLabel = String(opts?.versionLabel || "Originalfassung");
         const quality = String(opts?.quality || "1080p");
@@ -228,7 +230,7 @@
           });
 
         const directEpisodeSwitcherHtml = (st.typeCode === "s" && allAdminFiles.length > 1) ? (
-          '<div style="margin-bottom:10px;padding:8px 10px;border-radius:9px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.22)">' +
+          '<div class="admin-sub-box" style="margin-bottom:10px;padding:8px 10px;border-radius:9px">' +
             '<label class="ui-inline" style="font-size:11px;font-weight:800;color:#7dd3fc;margin-bottom:4px">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Folge / Datei direkt wechseln (' + allAdminFiles.length + ' Dateien in dieser Serie):</span></label>' +
             '<select class="tma-select" style="width:100%;padding:7px 9px;font-size:12px;font-weight:700" onchange="switchEpisodeCorrectionTargetFileClient(this.value)">' +
               allAdminFiles.map((f, idx) => {
@@ -830,9 +832,11 @@
         const cachedEpObj = curIdx >= 0 ? cachedList[curIdx] : null;
 
         const isTvEpStory = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
-        const stillUrl = st.stillPath
-          ? ("https://image.tmdb.org/t/p/" + (isTvEpStory ? "w500" : "w780") + st.stillPath)
-          : (state.activeDetails?.backdropUrl || state.activeDetails?.posterUrl || "");
+        const stillUrl = resolvePosterUrlClient(
+          st.stillPath,
+          isTvEpStory ? "w500" : "w780",
+          state.activeDetails?.backdropUrl || state.activeDetails?.posterUrl || ""
+        );
 
         const vipAllowed = isCurrentUserVip();
         const activeFile = cachedEpObj?._resolvedActiveFile || (Array.isArray(cachedEpObj?.files) && cachedEpObj.files[0]) || null;
@@ -1492,6 +1496,7 @@
             const subLeftHtml = folders.length > 0
               ? ('<span class="card-wl-folder-link ui-inline" title="Antippen, um Playlist / Ordner zuzuweisen" onclick="event.stopPropagation();openWishlistFolderAssignPopupClient(\\'' + escJs(it.uid) + '\\',\\'' + escJs(it.title || 'Titel') + '\\',\\'' + escJs(it.folderId || '') + '\\',' + (isSer ? 'true' : 'false') + ')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>' + (plObj ? (esc(plObj.name.slice(0, 11)) + ' ▾') : (mediaLabel + ' ▾')) + '</span></span>')
               : ('<span class="ui-inline">' + (plObj ? (uiIcoClient("folder", "ui-ico-xs") + '<span>' + esc(plObj.name.slice(0, 12)) + '</span>') : mediaLabel) + '</span>');
+            const isWlCoverMissing = !resolvedCardPoster;
             const wlPosterSrc = resolvedCardPoster ? esc(resolvedCardPoster) : buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM');
             return '<div class="card card-saved" tabindex="0" data-card-key="' + esc(cardKey) + '" data-card-type="' + tc + '" data-card-id="' + targetId + '" data-card-title="' + itemTitleSafe + '" data-card-year="' + yrStr + '" data-card-rating="' + esc(ratStr) + '" data-card-vip="" data-card-saved="1" data-card-media-label="' + mediaLabel + '" data-wl-uid="' + esc(it.uid || '') + '" onclick="openDetails(\\'' + tc + '\\',' + targetId + ')">' +
               '<div class="card-poster-wrap">' +
@@ -1502,7 +1507,7 @@
                 '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + targetId + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
                   '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
                 '</button>' +
-                '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + wlPosterSrc + '" decoding="async" draggable="false" alt="' + itemTitleSafe + '" />' +
+                '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + wlPosterSrc + '" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + targetId + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (isWlCoverMissing ? ' data-cover-missing="1"' : '') + ' decoding="async" draggable="false" alt="' + itemTitleSafe + '" />' +
               '</div>' +
               '<div class="card-body">' +
                 '<div class="card-title"><span class="card-title-text">' + itemTitleSafe + '</span></div>' +
@@ -1565,8 +1570,8 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
                 (thumbUrl
-                  ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
-                  : '<div style="width:32px;height:46px;background:var(--card);border-radius:4px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);flex-shrink:0">' + uiIcoClient(isSer ? "tv" : "film", "ui-ico-sm") + '</div>') +
+                  ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
+                  : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
                 '<div>' +
                   '<div style="font-size:12.5px;font-weight:800;color:var(--text)"><span class="ui-inline" style="color:var(--text-muted);font-size:11px;margin-right:6px">' + badge + '</span>' + esc(it.title) + (it.year && it.year !== 'K. A.' ? ' <span style="color:var(--text-muted);font-size:11px">(' + esc(it.year) + ')</span>' : '') + plTag + '</div>' +
                   (it.allQualities || it.quality ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + esc(it.allQualities || it.quality) + '</div>' : '') +
@@ -2426,8 +2431,8 @@
                       '<button type="button" class="btn ui-inline ' + (tMode === 'per_series' ? 'blue' : '') + '" style="padding:5px 10px;font-size:11.5px" onclick="switchTopicRoutingModeClient(\\'per_series\\',true)">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie ein Thema</span></button>' +
                     '</div>' +
                     (allTopics.length > 0 ? (
-                      '<div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08)">' +
-                        allTopics.slice(0, 10).map(t => '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.22);color:#e2e8f0">' + esc(t.name) + ' <code>#' + esc(String(t.threadId)) + '</code></span>').join('') +
+                      '<div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(148,163,184,0.22)">' +
+                        allTopics.slice(0, 10).map(t => '<span class="admin-code-pill" style="font-size:10.5px;padding:2px 7px;border-radius:6px">' + esc(t.name) + ' <code>#' + esc(String(t.threadId)) + '</code></span>').join('') +
                         (allTopics.length > 10 ? '<span style="font-size:10.5px;color:var(--muted)">+' + (allTopics.length - 10) + ' weitere</span>' : '') +
                       '</div>'
                     ) : '') +

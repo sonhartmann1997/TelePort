@@ -763,7 +763,9 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       },
       openLink: function(url) {
         const s = String(url || "").trim();
-        if (/^https?:\\/\\//i.test(s)) window.open(s, "_blank", "noopener,noreferrer");
+        if (/^https?:\\/\\//i.test(s)) {
+          try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "open_link", url: s }, "*"); } catch (e) {}
+        }
       },
       HapticFeedback: hapticFeedbackBridge,
       MainButton: {

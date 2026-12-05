@@ -26,11 +26,56 @@
         const useTvGridPosterSz = Boolean(isTvModeNow && typeof uiScale !== "undefined" && uiScale && Number(uiScale.cover || 100) <= 135);
         const posterThumb = resolvePosterUrlClient(d.poster_path, useTvGridPosterSz ? "w185" : "w342", d.external_poster_url || "");
         if (posterThumb && !isSeedOnly) {
-          syncCardPosterInDom(type, d.id || id, posterThumb);
+          syncCardPosterInDom(type, d.id || id, posterThumb, false);
         }
         const backdropOrig = resolvePosterUrlClient(d.backdrop_path, "original", "");
         const backdropW1280 = resolvePosterUrlClient(d.backdrop_path, isCompactDetailNow ? "w780" : "w1280", posterW780 || posterOrig);
         const portraitBg = posterW780 || backdropW1280 || posterOrig;
+        if (!isSeedOnly && typeof requestServerCoverHealClient === "function") {
+          const stageBgProbeUrl = backdropW1280 || portraitBg;
+          const applyDetailStageHealedBg = (healedUrl) => {
+            if (!healedUrl) return;
+            const safeCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(healedUrl) : healedUrl;
+            if (!safeCss) return;
+            const liveStage = document.getElementById("detailHeroStageEl");
+            if (liveStage && liveStage.getAttribute("data-detail-key") === detailKey) {
+              liveStage.style.setProperty("--hero-bg-landscape", "url('" + safeCss + "')");
+              liveStage.style.setProperty("--hero-bg-portrait", "url('" + safeCss + "')");
+              if (typeof applyDynamicHeroAmbilightClient === "function") applyDynamicHeroAmbilightClient(healedUrl);
+            }
+          };
+          if (!stageBgProbeUrl) {
+            requestServerCoverHealClient(type, d.id || id, {
+              title: d.title || "",
+              year: d.year && d.year !== "K.A." ? String(d.year).slice(0, 4) : "",
+              size: "w780",
+              brokenUrl: ""
+            }).then(applyDetailStageHealedBg);
+          } else {
+            const detailBgProbe = new Image();
+            detailBgProbe.decoding = "async";
+            detailBgProbe.onerror = () => {
+              const runServerDetailHeal = () => {
+                requestServerCoverHealClient(type, d.id || id, {
+                  title: d.title || "",
+                  year: d.year && d.year !== "K.A." ? String(d.year).slice(0, 4) : "",
+                  size: "w780",
+                  brokenUrl: stageBgProbeUrl
+                }).then(applyDetailStageHealedBg);
+              };
+              if (portraitBg && portraitBg !== stageBgProbeUrl) {
+                const localPosterProbe = new Image();
+                localPosterProbe.decoding = "async";
+                localPosterProbe.onload = () => applyDetailStageHealedBg(portraitBg);
+                localPosterProbe.onerror = runServerDetailHeal;
+                localPosterProbe.src = portraitBg;
+                return;
+              }
+              runServerDetailHeal();
+            };
+            detailBgProbe.src = stageBgProbeUrl;
+          }
+        }
         const ytSearchQuery = encodeURIComponent((d.title || "") + " " + (d.year && d.year !== "K.A." ? d.year : "") + " Trailer Deutsch");
         const ytSearchUrl = "https://www.youtube.com/results?search_query=" + ytSearchQuery;
 
@@ -367,8 +412,10 @@
         if (isDeltaHydration && existingStageEl && existingStageEl.getAttribute("data-detail-key") === detailKey) {
           // DELTA-HYDRATION: Obere Bühne steht bereits aus dem Slider/Katalog! Nur noch fehlende Felder & unteren Bereich nachziehen (0ms Flackern)
           if (!existingStageEl.getAttribute("data-has-backdrop") && (backdropW1280 || portraitBg)) {
-            existingStageEl.style.setProperty("--hero-bg-landscape", "url('" + (backdropW1280 || portraitBg) + "')");
-            existingStageEl.style.setProperty("--hero-bg-portrait", "url('" + (portraitBg || backdropW1280) + "')");
+            const safeLandCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(backdropW1280 || portraitBg) : (backdropW1280 || portraitBg);
+            const safePortCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(portraitBg || backdropW1280) : (portraitBg || backdropW1280);
+            if (safeLandCss) existingStageEl.style.setProperty("--hero-bg-landscape", "url('" + safeLandCss + "')");
+            if (safePortCss) existingStageEl.style.setProperty("--hero-bg-portrait", "url('" + safePortCss + "')");
             existingStageEl.setAttribute("data-has-backdrop", d.backdrop_path ? "1" : "");
             applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
           }
@@ -1214,7 +1261,7 @@
           const posters = Array.isArray(r?.posters) ? r.posters : [];
           liveBox.innerHTML =
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
-              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#e9d5ff">' + uiIcoClient("image", "ui-ico-sm") + 'Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text)">' + uiIcoClient("image", "ui-ico-sm") + 'Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
               '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\'">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
@@ -1224,14 +1271,14 @@
             (posters.length > 0 ? (
               '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;max-height:360px;overflow-y:auto;padding:4px">' +
                 posters.map(p =>
-                  '<div style="display:flex;flex-direction:column;gap:4px;background:rgba(255,255,255,0.04);padding:6px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);cursor:pointer" onclick="selectModalPosterOption(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ',\\'' + escJs(p.poster_path || '') + '\\',\\'' + escJs(p.external_poster_url || p.url || '') + '\\')">' +
+                  '<div class="admin-sub-box" style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;cursor:pointer" onclick="selectModalPosterOption(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ',\\'' + escJs(p.poster_path || '') + '\\',\\'' + escJs(p.external_poster_url || p.url || '') + '\\')">' +
                     '<img src="' + esc(p.thumb || p.url) + '" loading="lazy" decoding="async" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:#111" />' +
-                    '<div style="font-size:10.5px;font-weight:700;color:#e2e8f0;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(p.label || p.source || 'Poster') + '</div>' +
+                    '<div style="font-size:10.5px;font-weight:700;color:var(--text);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(p.label || p.source || 'Poster') + '</div>' +
                     '<button type="button" class="btn green" style="padding:3px 6px;font-size:10px;width:100%">✓ Wählen</button>' +
                   '</div>'
                 ).join("") +
               '</div>'
-            ) : '<div style="font-size:12px;color:#94a3b8">Keine alternativen Galerie-Poster gefunden – du kannst oben direkt eine eigene Bild-URL einfügen.</div>');
+            ) : '<div style="font-size:12px;color:var(--muted)">Keine alternativen Galerie-Poster gefunden – du kannst oben direkt eine eigene Bild-URL einfügen.</div>');
         } catch (e) {
           if (reqSeq !== modalPosterPickerReqSeq) return;
           const liveBox = document.getElementById("modalPosterPickerBox");
@@ -1273,7 +1320,7 @@
           clearClientMediaCaches();
           const newThumb = resolvePosterUrlClient(r.poster_path, "w342", r.external_poster_url || "");
           if (newThumb) {
-            syncCardPosterInDom(typeCode, mediaId, newThumb);
+            syncCardPosterInDom(typeCode, mediaId, newThumb, true);
           }
           showHudToast("✅ Neues Cover gespeichert!");
           await openDetails(typeCode, mediaId, false);
@@ -1347,17 +1394,17 @@
         const activeSourceBannerHtml =
           '<div class="ep-remap-compare-grid" style="margin-bottom:10px">' +
             '<div class="ep-remap-card">' +
-              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell ausgewählt (Vorher)</span></div>' +
+              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell ausgewählt (Vorher)</span></div>' +
               '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
                 '<span class="ep-code-badge ui-inline">' + (modalRemapSelectedFileIndex === -1 ? (uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + allFiles.length + ' Dateien</span>') : (typeCode === "s" ? esc(activeEpCode) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>'))) + '</span>' +
                 '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(modalRemapSelectedFileIndex === -1 ? (d.title + ' (Kompletter Titel)') : activeEpTitle) + '</span></div>' +
                 (activeFile.quality ? formatQualityBadgeHtmlClient(activeFile.quality, activeFile.codec) : '') +
               '</div>' +
-              (origFilename ? '<div class="ui-inline" style="font-family:monospace;font-size:10.5px;color:#cbd5e1;word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(origFilename) + '</span></div>' : '') +
+              (origFilename ? '<div class="ui-inline" style="font-family:monospace;font-size:10.5px;color:var(--muted);word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(origFilename) + '</span></div>' : '') +
             '</div>' +
             '<div class="ep-remap-compare-arrow">➔</div>' +
             '<div class="ep-remap-card target">' +
-              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#38bdf8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("target", "ui-ico-xs") + '<span>Neues Ziel (Nachher)</span></div>' +
+              '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#0284c7;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("target", "ui-ico-xs") + '<span>Neues Ziel (Nachher)</span></div>' +
               '<div id="modalRemapTargetPreviewText" style="font-size:12px;font-weight:800;color:var(--text)">' +
                 (modalRemapSelectedFileIndex === -1
                   ? 'Kompletten Titel / alle Folgen neu verknüpfen'
@@ -1368,9 +1415,9 @@
           '</div>';
 
         const filesMetaHtml = allFiles.length > 0 ? (
-          '<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.22);font-size:11.5px">' +
+          '<div class="admin-sub-box" style="margin-bottom:10px;padding:8px 10px;border-radius:8px;font-size:11.5px">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<span class="ui-inline" style="font-weight:800;color:#7dd3fc">' + uiIcoClient("folder", "ui-ico-xs") + '<span>1. Welche Folge / Datei soll neu zugeordnet werden? (' + allFiles.length + ' vorhanden)</span></span>' +
+              '<span class="ui-inline" style="font-weight:800;color:#0284c7">' + uiIcoClient("folder", "ui-ico-xs") + '<span>1. Welche Folge / Datei soll neu zugeordnet werden? (' + allFiles.length + ' vorhanden)</span></span>' +
               (allFiles.length > 1 ? (
                 '<button type="button" class="season-tab-btn ' + (modalRemapSelectedFileIndex === -1 ? 'active' : '') + '" style="padding:3px 9px;font-size:11px" onclick="selectModalRemapSourceFileClient(-1,\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + allFiles.length + ' Dateien gemeinsam</span></button>'
               ) : '') +
@@ -1384,12 +1431,12 @@
                 const eNum = Number(f.episode_number ?? 1);
                 const epCodeStr = typeCode === "s" ? ("S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0")) : "Film";
                 const epNameStr = typeCode === "s" ? resolveClientEpisodeTitle(d.id, sNum, eNum, f) : (d.title || "Film");
-                return '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:7px;background:' + (isSelected ? 'rgba(14,165,233,0.18)' : 'rgba(2,6,23,0.45)') + ';border:1px solid ' + (isSelected ? 'rgba(56,189,248,0.65)' : 'rgba(148,163,184,0.14)') + ';cursor:pointer" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' +
+                return '<div class="admin-surface-card" style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:7px;' + (isSelected ? 'background:rgba(14,165,233,0.14);border-color:rgba(14,165,233,0.65);' : '') + 'cursor:pointer" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;min-width:0">' +
                     '<span class="ep-code-badge ui-inline">' + (typeCode === "s" ? esc(epCodeStr) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>')) + '</span>' +
                     '<b style="color:var(--text);font-size:11.5px">' + esc(epNameStr) + '</b>' +
                     formatQualityBadgeHtmlClient(f.quality || "1080p", f.codec) +
-                    '<code class="ui-inline" style="font-size:10.5px;color:#94a3b8;word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(fn) + '</span></code>' +
+                    '<code class="ui-inline" style="font-size:10.5px;color:var(--muted);word-break:break-all">' + uiIcoClient("file", "ui-ico-xs") + '<span>' + esc(fn) + '</span></code>' +
                   '</div>' +
                   '<div style="display:flex;gap:5px;align-items:center" onclick="event.stopPropagation()">' +
                     '<button type="button" class="season-tab-btn ' + (isSelected ? 'active' : '') + '" style="padding:2px 8px;font-size:10.5px" onclick="selectModalRemapSourceFileClient(' + fIdx + ',\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + (isSelected ? (uiIcoClient("check", "ui-ico-xs") + '<span>Ausgewählt</span>') : 'Auswählen') + '</button>' +
@@ -1476,13 +1523,13 @@
 
           liveResBox.innerHTML = cands.map(c => {
             const epHint = c.inferredEpisode
-              ? (' • <span style="color:#fde047;font-weight:800">Erkannt: S' + String(c.inferredSeason || 1).padStart(2, '0') + 'E' + String(c.inferredEpisode).padStart(2, '0') + (c.inferredEpisodeTitle ? (' (' + esc(c.inferredEpisodeTitle) + ')') : '') + '</span>')
+              ? (' • <span style="color:#d97706;font-weight:800">Erkannt: S' + String(c.inferredSeason || 1).padStart(2, '0') + 'E' + String(c.inferredEpisode).padStart(2, '0') + (c.inferredEpisodeTitle ? (' (' + esc(c.inferredEpisodeTitle) + ')') : '') + '</span>')
               : '';
 
-            return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(15,23,42,0.68);border:1px solid rgba(148,163,184,0.2)">' +
+            return '<div class="admin-sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:8px">' +
               '<div style="display:flex;gap:8px;align-items:center;min-width:0;flex:1">' +
                 (c.poster ? '<img src="' + esc(c.poster) + '" loading="lazy" decoding="async" style="width:32px;height:48px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
-                '<div style="font-size:12px;min-width:0;flex:1">' +
+                '<div style="font-size:12px;min-width:0;flex:1;color:var(--text)">' +
                   '<b>' + esc(c.title) + '</b> (' + esc(c.year || 'k.A.') + ') ' +
                   '<span class="f-pill neutral" style="font-size:10px;padding:1px 5px">' + (c.typeCode === 's' ? '📺 Serie' : '🎬 Film') + ' • ' + esc(c.source || 'TMDb') + ' #' + c.tmdbId + '</span>' +
                   epHint +
@@ -2069,16 +2116,16 @@
           mount.innerHTML = '<div style="display:flex;flex-direction:column;gap:5px;max-height:170px;overflow-y:auto;padding-right:2px">' +
             entries.slice(0, 8).map(function(item) {
               const okBadge = item.status === "success"
-                ? '<span style="color:#34d399;font-weight:800">OK</span>'
-                : '<span style="color:#fb7185;font-weight:800">ERR</span>';
+                ? '<span style="color:#059669;font-weight:800">OK</span>'
+                : '<span style="color:#e11d48;font-weight:800">ERR</span>';
               const tStr = item.timestamp ? new Date(item.timestamp).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
-              return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.07);font-size:11px">' +
+              return '<div class="admin-sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;font-size:11px">' +
                 '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
-                  okBadge + ' <b style="color:#f8fafc">' + esc(item.title || "Telegram Event") + '</b> ' +
-                  '<span style="color:#38bdf8">[' + esc(item.method || "API") + ']</span> ' +
-                  '<span style="color:#94a3b8">' + esc(item.summary || "") + '</span>' +
+                  okBadge + ' <b style="color:var(--text)">' + esc(item.title || "Telegram Event") + '</b> ' +
+                  '<span style="color:#0284c7">[' + esc(item.method || "API") + ']</span> ' +
+                  '<span style="color:var(--muted)">' + esc(item.summary || "") + '</span>' +
                 '</div>' +
-                '<span style="color:#64748b;font-size:10px;white-space:nowrap">' + esc(tStr) + '</span>' +
+                '<span style="color:var(--muted);font-size:10px;white-space:nowrap">' + esc(tStr) + '</span>' +
               '</div>';
             }).join("") +
           '</div>';
@@ -2284,19 +2331,19 @@
       }
 
       function buildAntiSpamCockpitBoxHtmlClient() {
-        return '<div class="panel-box" style="border-color:rgba(245,158,11,0.5);background:linear-gradient(180deg,rgba(245,158,11,0.07),rgba(15,23,42,0.5))">' +
+        return '<div class="panel-box" style="border-color:rgba(245,158,11,0.5)">' +
           '<div class="section-title" style="margin-bottom:6px">' +
             '<span>🛡️ Telegram Anti-Spam Engine & Automatisierte Warteschleife (Live-Cockpit)</span>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
               '<button type="button" class="btn green" style="padding:4px 9px;font-size:11px" onclick="triggerAntiSpamQueueDrainClient(true)">▶️ Queue jetzt abarbeiten</button>' +
               '<button type="button" class="btn amber" style="padding:4px 9px;font-size:11px" onclick="simulateAntiSpamBurstClient(5)">⚡ Burst-Test (5 Sendungen)</button>' +
-              '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;color:#fb7185" onclick="clearAntiSpamQueueClient()">🗑️ Queue leeren</button>' +
+              '<button type="button" class="btn danger" style="padding:4px 9px;font-size:11px" onclick="clearAntiSpamQueueClient()">🗑️ Queue leeren</button>' +
             '</div>' +
           '</div>' +
-          '<p style="font-size:11.5px;color:#94a3b8;margin-bottom:10px">' +
+          '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">' +
             'Erzwingt strikt die offiziellen Telegram-Grenzwerte mit Sicherheitspuffer (<b>max. 1 Msg / 1,15s pro Chat</b> • <b>max. 18 Msg / 60s pro Gruppe</b> • <b>max. 25 Msg / Sek. global</b> + <b>HTTP 429 retry_after Automatik</b>). Bei Überschreitung greift nahtlos die D1/KV-Warteschleife.' +
           '</p>' +
-          '<div id="tmaAntiSpamCockpitMount"><div style="font-size:11.5px;color:#94a3b8">Lade Echtzeit-Telemetrie & Warteschleife...</div></div>' +
+          '<div id="tmaAntiSpamCockpitMount"><div style="font-size:11.5px;color:var(--muted)">Lade Echtzeit-Telemetrie & Warteschleife...</div></div>' +
         '</div>';
       }
 
@@ -2310,78 +2357,78 @@
         const qList = Array.isArray(snap.queue) ? snap.queue : [];
         const recentList = Array.isArray(snap.recentProcessed) ? snap.recentProcessed : [];
 
-        const gaugeColor = (pct) => pct >= 85 ? "#fb7185" : pct >= 50 ? "#fbbf24" : "#34d399";
+        const gaugeColor = (pct) => pct >= 85 ? "#e11d48" : pct >= 50 ? "#d97706" : "#059669";
 
         mount.innerHTML =
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px;font-variant-numeric:tabular-nums">' +
             // Gauge 1: Global / Sek
-            '<div style="padding:10px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid rgba(255,255,255,0.1)">' +
+            '<div class="admin-sub-box" style="padding:10px;border-radius:10px">' +
               '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:800;margin-bottom:5px">' +
-                '<span style="color:#cbd5e1">🌐 Global / Sekunde</span>' +
+                '<span style="color:var(--text)">🌐 Global / Sekunde</span>' +
                 '<span style="color:' + gaugeColor(gGlobal.pct) + '">' + gGlobal.used + ' / ' + gGlobal.max + ' Msg/s (' + gGlobal.pct + '%)</span>' +
               '</div>' +
-              '<div style="height:7px;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden">' +
+              '<div class="tp-meter-track" style="height:7px;border-radius:999px;background:rgba(148,163,184,0.22);overflow:hidden">' +
                 '<div style="height:100%;width:' + Math.max(4, gGlobal.pct) + '%;background:' + gaugeColor(gGlobal.pct) + ';transition:width 0.3s ease"></div>' +
               '</div>' +
-              '<div style="font-size:10.5px;color:#64748b;margin-top:5px">Telegram Hard-Limit: 30/Sek. (Puffer: 25/Sek.)</div>' +
+              '<div style="font-size:10.5px;color:var(--muted);margin-top:5px">Telegram Hard-Limit: 30/Sek. (Puffer: 25/Sek.)</div>' +
             '</div>' +
             // Gauge 2: Gruppe / Min
-            '<div style="padding:10px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid rgba(255,255,255,0.1)">' +
+            '<div class="admin-sub-box" style="padding:10px;border-radius:10px">' +
               '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:800;margin-bottom:5px">' +
-                '<span style="color:#cbd5e1">👥 Gruppe / Minute</span>' +
+                '<span style="color:var(--text)">👥 Gruppe / Minute</span>' +
                 '<span style="color:' + gaugeColor(gGroup.pct) + '">' + gGroup.used + ' / ' + gGroup.max + ' Msg/m (' + gGroup.pct + '%)</span>' +
               '</div>' +
-              '<div style="height:7px;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden">' +
+              '<div class="tp-meter-track" style="height:7px;border-radius:999px;background:rgba(148,163,184,0.22);overflow:hidden">' +
                 '<div style="height:100%;width:' + Math.max(4, gGroup.pct) + '%;background:' + gaugeColor(gGroup.pct) + ';transition:width 0.3s ease"></div>' +
               '</div>' +
-              '<div style="font-size:10.5px;color:#64748b;margin-top:5px">Telegram Hard-Limit: 20/Min. • Ziel: <code>' + esc(gGroup.chatId) + '</code></div>' +
+              '<div style="font-size:10.5px;color:var(--muted);margin-top:5px">Telegram Hard-Limit: 20/Min. • Ziel: <code>' + esc(gGroup.chatId) + '</code></div>' +
             '</div>' +
             // Gauge 3: Single-Chat Pacing & 429 Status
-            '<div style="padding:10px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid ' + (g429.active ? 'rgba(244,63,94,0.6)' : 'rgba(255,255,255,0.1)') + '">' +
+            '<div class="admin-sub-box" style="padding:10px;border-radius:10px;' + (g429.active ? 'border-color:rgba(244,63,94,0.6);' : '') + '">' +
               '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:800;margin-bottom:5px">' +
-                '<span style="color:#cbd5e1">⏱️ Single-Chat & 429 Schutz</span>' +
-                '<span style="color:' + (g429.active ? '#fb7185' : gaugeColor(gChat.pct)) + '">' +
+                '<span style="color:var(--text)">⏱️ Single-Chat & 429 Schutz</span>' +
+                '<span style="color:' + (g429.active ? '#e11d48' : gaugeColor(gChat.pct)) + '">' +
                   (g429.active ? ('429 WAIT: ' + g429.remainingSec + 's') : (gChat.cooldownMs > 0 ? (gChat.cooldownMs + ' ms') : 'FREI (0 ms)')) +
                 '</span>' +
               '</div>' +
-              '<div style="height:7px;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden">' +
-                '<div style="height:100%;width:' + (g429.active ? 100 : Math.max(4, gChat.pct)) + '%;background:' + (g429.active ? '#fb7185' : gaugeColor(gChat.pct)) + ';transition:width 0.3s ease"></div>' +
+              '<div class="tp-meter-track" style="height:7px;border-radius:999px;background:rgba(148,163,184,0.22);overflow:hidden">' +
+                '<div style="height:100%;width:' + (g429.active ? 100 : Math.max(4, gChat.pct)) + '%;background:' + (g429.active ? '#e11d48' : gaugeColor(gChat.pct)) + ';transition:width 0.3s ease"></div>' +
               '</div>' +
-              '<div style="font-size:10.5px;color:#64748b;margin-top:5px">Intervall: 1.150ms • Sofort: ' + (snap.stats?.totalSentImmediate || 0) + ' • Gequeued: ' + (snap.stats?.totalQueued || 0) + ' • Drained: ' + (snap.stats?.totalDrained || 0) + '</div>' +
+              '<div style="font-size:10.5px;color:var(--muted);margin-top:5px">Intervall: 1.150ms • Sofort: ' + (snap.stats?.totalSentImmediate || 0) + ' • Gequeued: ' + (snap.stats?.totalQueued || 0) + ' • Drained: ' + (snap.stats?.totalDrained || 0) + '</div>' +
             '</div>' +
           '</div>' +
 
           // Warteschleifen-Pipeline
-          '<div style="padding:10px;border-radius:10px;background:rgba(15,23,42,0.65);border:1px solid rgba(255,255,255,0.08);font-variant-numeric:tabular-nums">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
-              '<span style="font-size:12px;font-weight:800;color:#f8fafc">⏳ Aktive Warteschleife (' + qList.length + ' ausstehend)</span>' +
-              '<span style="font-size:11px;color:#38bdf8">Auto-Drain via Worker <code>waitUntil</code> + D1/KV Persistenz</span>' +
+          '<div class="admin-sub-box" style="padding:10px;border-radius:10px;font-variant-numeric:tabular-nums">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px">' +
+              '<span style="font-size:12px;font-weight:800;color:var(--text)">⏳ Aktive Warteschleife (' + qList.length + ' ausstehend)</span>' +
+              '<span style="font-size:11px;color:#0284c7">Auto-Drain via Worker <code>waitUntil</code> + D1/KV Persistenz</span>' +
             '</div>' +
             (qList.length === 0 ? (
-              '<div style="font-size:11.5px;color:#34d399;padding:6px 0">✅ Keine Rückstände – alle Telegram-Sendungen wurden innerhalb der Anti-Spam-Limits zugestellt.</div>'
+              '<div style="font-size:11.5px;color:#059669;padding:6px 0;font-weight:700">✅ Keine Rückstände – alle Telegram-Sendungen wurden innerhalb der Anti-Spam-Limits zugestellt.</div>'
             ) : (
               '<div style="display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto">' +
                 qList.map(item => (
-                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 9px;border-radius:8px;background:rgba(30,41,59,0.85);border:1px solid rgba(251,191,36,0.35);font-size:11.5px">' +
+                  '<div class="admin-surface-card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 9px;border-radius:8px;border-color:rgba(217,119,6,0.45);font-size:11.5px">' +
                     '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
-                      '<span style="color:#fbbf24;font-weight:800">#' + item.position + '</span> ' +
-                      '<b style="color:#fff">' + esc(item.title) + '</b> ' +
-                      '<span style="color:#38bdf8">[' + esc(item.quality) + ']</span> ' +
-                      '<span style="color:#94a3b8">➔ <code>' + esc(item.chatId) + '</code> • ' + esc(item.reason) + '</span>' +
+                      '<span style="color:#d97706;font-weight:800">#' + item.position + '</span> ' +
+                      '<b style="color:var(--text)">' + esc(item.title) + '</b> ' +
+                      '<span style="color:#0284c7">[' + esc(item.quality) + ']</span> ' +
+                      '<span style="color:var(--muted)">➔ <code>' + esc(item.chatId) + '</code> • ' + esc(item.reason) + '</span>' +
                     '</div>' +
-                    '<span style="font-size:11px;font-weight:800;color:#fbbf24;white-space:nowrap">in ' + item.etaSec + 's</span>' +
+                    '<span style="font-size:11px;font-weight:800;color:#d97706;white-space:nowrap">in ' + item.etaSec + 's</span>' +
                   '</div>'
                 )).join("") +
               '</div>'
             )) +
             (recentList.length > 0 ? (
-              '<div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.07)">' +
-                '<div style="font-size:11px;font-weight:800;color:#94a3b8;margin-bottom:5px">✅ Zuletzt automatisch aus der Warteschleife zugestellt:</div>' +
+              '<div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.2)">' +
+                '<div style="font-size:11px;font-weight:800;color:var(--muted);margin-bottom:5px">✅ Zuletzt automatisch aus der Warteschleife zugestellt:</div>' +
                 '<div style="display:flex;flex-direction:column;gap:4px">' +
                   recentList.slice(0, 4).map(r => (
-                    '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:#cbd5e1;padding:3px 6px;background:rgba(16,185,129,0.08);border-radius:5px">' +
+                    '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text);padding:3px 6px;background:rgba(16,185,129,0.10);border-radius:5px">' +
                       '<span>✅ <b>' + esc(r.title) + '</b> (' + esc(r.quality || "1080p") + ') ➔ <code>' + esc(r.chatId) + '</code></span>' +
-                      '<span style="color:#34d399">nach ' + ((Number(r.waitedMs || 0) / 1000).toFixed(1)) + 's Pacing zugestellt</span>' +
+                      '<span style="color:#059669;font-weight:700">nach ' + ((Number(r.waitedMs || 0) / 1000).toFixed(1)) + 's Pacing zugestellt</span>' +
                     '</div>'
                   )).join("") +
                 '</div>' +
@@ -2874,28 +2921,37 @@
           let lastSentRes = null;
           let usedCopyMessages = false;
           let batchAuthError = "";
+          const deliveredIndexSet = new Set();
+          let needsSingleFallback = batchItems.length < 2;
           if (batchItems.length >= 2) {
             try {
               const bRes = await sendStreamBatchClient(batchItems, prefs, (d.title || "Archiv") + " (" + batchItems.length + " Teile)");
               if (bRes && bRes.alreadyInFlight) return;
+              if (bRes) {
+                sentCount += Number(bRes.sentCount || 0);
+                queuedCount += Number(bRes.queuedCount || 0);
+                if (bRes.lastSentRes) lastSentRes = bRes.lastSentRes;
+                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+                for (const idx of (bRes.deliveredIndices || [])) deliveredIndexSet.add(Number(idx));
+              }
               if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
                 batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (bRes && bRes.ok) {
-                sentCount = bRes.sentCount;
-                queuedCount = bRes.queuedCount;
-                lastSentRes = bRes.lastSentRes;
-                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+                needsSingleFallback = true;
               }
-            } catch (e) {}
+            } catch (e) {
+              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+            }
           }
-          if (batchAuthError) {
+          if (batchAuthError && sentCount + queuedCount === 0) {
             showHudToast("⚠️ " + batchAuthError);
             return;
           }
-          if (sentCount + queuedCount === 0) {
+          if (needsSingleFallback && !batchAuthError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchItems.length; i++) {
+                if (deliveredIndexSet.has(i)) continue;
                 const item = batchItems[i];
                 setBusyState(true, "📦 Sende Archiv " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
                 try {
@@ -2908,6 +2964,7 @@
                       targetMode: prefs.targetMode || "dm",
                       targetGroupChatId: prefs.targetGroupChatId || "",
                       targetTopicId: prefs.targetTopicId || "",
+                      topicRoutingMode: prefs.topicRoutingMode || "off",
                       sourceBridgeChatId: prefs.sourceBridgeChatId || "",
                       customBotToken: prefs.customBotToken || "",
                       customBotUsername: prefs.customBotUsername || ""
@@ -3197,28 +3254,37 @@
           let lastSentRes = null;
           let usedCopyMessages = false;
           let batchAuthError = "";
+          const deliveredIndexSet = new Set();
+          let needsSingleFallback = batchItems.length < 2;
           if (batchItems.length >= 2) {
             try {
               const bRes = await sendStreamBatchClient(batchItems, prefs, d.title + " (" + batchItems.length + " Teile)");
               if (bRes && bRes.alreadyInFlight) return;
+              if (bRes) {
+                sentCount += Number(bRes.sentCount || 0);
+                queuedCount += Number(bRes.queuedCount || 0);
+                if (bRes.lastSentRes) lastSentRes = bRes.lastSentRes;
+                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+                for (const idx of (bRes.deliveredIndices || [])) deliveredIndexSet.add(Number(idx));
+              }
               if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
                 batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (bRes && bRes.ok) {
-                sentCount = bRes.sentCount;
-                queuedCount = bRes.queuedCount;
-                lastSentRes = bRes.lastSentRes;
-                usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
+              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+                needsSingleFallback = true;
               }
-            } catch (e) {}
+            } catch (e) {
+              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+            }
           }
-          if (batchAuthError) {
+          if (batchAuthError && sentCount + queuedCount === 0) {
             showHudToast("⚠️ " + batchAuthError);
             return;
           }
-          if (sentCount + queuedCount === 0) {
+          if (needsSingleFallback && !batchAuthError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchItems.length; i++) {
+                if (deliveredIndexSet.has(i)) continue;
                 const item = batchItems[i];
                 setBusyState(true, "📦 Sende Teil " + (i + 1) + "/" + batchItems.length + ": " + item.title + "...");
                 try {
@@ -3231,6 +3297,7 @@
                       targetMode: prefs.targetMode || "dm",
                       targetGroupChatId: prefs.targetGroupChatId || "",
                       targetTopicId: prefs.targetTopicId || "",
+                      topicRoutingMode: prefs.topicRoutingMode || "off",
                       sourceBridgeChatId: prefs.sourceBridgeChatId || "",
                       customBotToken: prefs.customBotToken || "",
                       customBotUsername: prefs.customBotUsername || ""
@@ -3387,6 +3454,8 @@
           let lastSentRes = null;
           let usedCopyMessages = false;
           let batchAuthError = "";
+          const deliveredIndexSet = new Set();
+          let needsSingleFallback = batchEntries.length < 2;
           if (batchEntries.length >= 2) {
             try {
               const bRes = await sendStreamBatchClient(
@@ -3395,28 +3464,35 @@
                 seriesTitle + " · " + sSummaryPrefix + " (" + batchEntries.length + " Folgen)"
               );
               if (bRes && bRes.alreadyInFlight) return;
-              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (bRes && bRes.ok) {
-                sentCount = bRes.sentCount;
-                queuedCount = bRes.queuedCount;
-                lastSentRes = bRes.lastSentRes;
+              if (bRes) {
+                sentCount += Number(bRes.sentCount || 0);
+                queuedCount += Number(bRes.queuedCount || 0);
+                if (bRes.lastSentRes) lastSentRes = bRes.lastSentRes;
                 usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
                 for (const idx of (bRes.deliveredIndices || [])) {
+                  deliveredIndexSet.add(Number(idx));
                   const deliveredEp = batchEntries[idx]?.ep;
                   if (deliveredEp) setSeriesProgress(seriesId, seasonNum, deliveredEp.episode_number, deliveredEp.name || "");
                 }
               }
-            } catch (e) {}
+              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
+                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+                needsSingleFallback = true;
+              }
+            } catch (e) {
+              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+            }
           }
-          if (batchAuthError) {
+          if (batchAuthError && sentCount + queuedCount === 0) {
             showHudToast("⚠️ " + batchAuthError);
             return;
           }
-          if (sentCount + queuedCount === 0) {
+          if (needsSingleFallback && !batchAuthError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchEntries.length; i++) {
+                if (deliveredIndexSet.has(i)) continue;
                 const { ep, payload } = batchEntries[i];
                 const epCode = "S" + String(seasonNum).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
                 setBusyState(true, "📦 " + sSummaryPrefix + " (" + (i + 1) + "/" + batchEntries.length + "): " + epCode + "...");
@@ -3509,15 +3585,30 @@
           });
         }
         const vipAllowed = isCurrentUserVip();
-        const s = typeof fetchSeasonDedupClient === "function"
-          ? await fetchSeasonDedupClient(seriesId, parsedSeasonNum, forceRefresh)
-          : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
+        let s = null;
+        try {
+          s = typeof fetchSeasonDedupClient === "function"
+            ? await fetchSeasonDedupClient(seriesId, parsedSeasonNum, forceRefresh)
+            : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
+        } catch (err) {
+          if (seasonReqSeq !== activeSeasonReqSeq) return;
+          if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
+          const errBox = document.getElementById("seasonBox");
+          if (errBox) {
+            errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:#ccc;margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+          }
+          return;
+        }
         // Race-Condition-Schutz: Veraltete Staffel-Antwort verwerfen, falls inzwischen eine andere Staffel oder Serie geöffnet wurde
         if (seasonReqSeq !== activeSeasonReqSeq) return;
         if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
         // Free-Plan Schutz: Folge-Staffel erst bei explizitem Staffel-Klick laden (kein automatischer Hintergrund-Prefetch)
         const box = document.getElementById("seasonBox");
         if (!box) return;
+        if (!s || s.ok === false) {
+          box.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:#ccc;margin:4px 0 8px">' + esc(s?.error || "Keine Episoden-Daten empfangen.") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+          return;
+        }
         const maxAllowedEpisodes = Number(s.seasonEpisodeCount || 0);
         const rawEpisodesArray = Array.isArray(s.episodes)
           ? s.episodes.map(ep => {
@@ -3759,7 +3850,7 @@
             : '';
 
           const reportBtnHtml = (canReportMedia && hasStreamFile)
-            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + epCode + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Melden</span></button>')
+            ? ('<button type="button" class="ep-ghost-btn" data-type="s" data-tmdb-id="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-fid="' + esc(activeFidStr) + '" data-ver="' + esc(activeVerLblStr) + '" onclick="openMediaReportFromBtn(this)" title="Fehler für ' + esc(epCode) + ' melden">' + uiIcoClient("alert", "ui-ico-xs") + '<span>Melden</span></button>')
             : '';
 
           const epRowKey = "s_" + seriesId + "_" + seasonNum + "_" + ep.episode_number;

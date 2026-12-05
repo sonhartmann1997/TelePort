@@ -126,6 +126,16 @@ object ServerConfigStore {
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("Accept", "application/json, text/html")
                 val code = conn.responseCode
+                try {
+                    (if (code in 200..399) conn.inputStream else conn.errorStream)?.close()
+                } catch (_e: Exception) {}
+                if (code in 300..399) {
+                    val loc = (conn.getHeaderField("Location") ?: "").trim()
+                    if (loc.startsWith("http://", ignoreCase = true)) {
+                        lastErr = "Server leitet unsicher auf HTTP um."
+                        continue
+                    }
+                }
                 if (code in 200..399) {
                     return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                 }

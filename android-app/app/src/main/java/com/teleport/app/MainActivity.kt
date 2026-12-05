@@ -548,11 +548,16 @@ class MainActivity : Activity() {
             jsKeepScreenOnRequested = false
             exitCustomVideoFullscreen()
             updateKeepScreenOnFlag()
+            val savedOrigin = configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
             val lastUrl = try {
-                webView.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                webView.url?.takeIf { candidate ->
+                    candidate.startsWith("https://", ignoreCase = true) &&
+                        savedOrigin != null &&
+                        ServerConfigStore.extractOrigin(candidate) == savedOrigin
+                }
             } catch (_e: Exception) {
                 null
-            } ?: ServerConfigStore.getActiveUrl(this) ?: configuredServerOrigin
+            } ?: ServerConfigStore.getActiveUrl(this) ?: savedOrigin
 
             try {
                 rootContainer.removeView(webView)
@@ -577,7 +582,7 @@ class MainActivity : Activity() {
             rootContainer.addView(freshWebView, 0)
 
             if (!lastUrl.isNullOrBlank()) {
-                configuredServerOrigin = ServerConfigStore.extractOrigin(lastUrl) ?: configuredServerOrigin
+                configuredServerOrigin = savedOrigin ?: ServerConfigStore.extractOrigin(lastUrl)
                 freshWebView.loadUrl(lastUrl)
                 freshWebView.requestFocus()
             } else {

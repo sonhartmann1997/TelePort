@@ -20,6 +20,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
       d1WriteBuffer: null,
       d1WriteBufferStartedAt: 0,
       d1WriteBufferDepth: 0,
+      chatThreadMap: new Map(),
       telemetry: {
         requestStartMs: Date.now(),
         syncCpuAccumMs: 0,
@@ -1554,10 +1555,24 @@ import { AsyncLocalStorage } from "node:async_hooks";
     };
     return map;
   })();
+  let tmdbCacheApproxBytes = 0;
   const tmdbCache = (() => {
     const map = new Map();
     const MAX_TMDB_CACHE_ENTRIES = 240;
     const origSet = map.set.bind(map);
+    const origDelete = map.delete.bind(map);
+    const origClear = map.clear.bind(map);
+    map.delete = (k) => {
+      const prev = map.get(k);
+      if (prev && typeof prev.sz === "number" && prev.sz > 0) {
+        tmdbCacheApproxBytes = Math.max(0, tmdbCacheApproxBytes - prev.sz);
+      }
+      return origDelete(k);
+    };
+    map.clear = () => {
+      tmdbCacheApproxBytes = 0;
+      return origClear();
+    };
     map.set = (k, v) => {
       if (map.has(k)) {
         map.delete(k);
@@ -1568,6 +1583,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
           evicted++;
           if (evicted >= 32) break;
         }
+      }
+      if (v && typeof v.sz === "number" && v.sz > 0) {
+        tmdbCacheApproxBytes += v.sz;
       }
       return origSet(k, v);
     };
@@ -1627,13 +1645,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
   const MAX_TMDB_CACHE_ENTRIES = 220;
   const MAX_TMDB_CACHE_BYTES = 4 * 1024 * 1024;
   const MAX_TMDB_SINGLE_BYTES = 192 * 1024;
-  let tmdbCacheApproxBytes = 0;
 
   function getCachedTmdb(key) {
     const entry = tmdbCache.get(key);
     if (!entry) return null;
     if (Date.now() > entry.exp) {
-      tmdbCacheApproxBytes = Math.max(0, tmdbCacheApproxBytes - (entry.sz || 0));
       tmdbCache.delete(key);
       return null;
     }
@@ -1648,14 +1664,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
     const sz = estimateWorkerRamBytes(val) + 64;
     if (sz > MAX_TMDB_SINGLE_BYTES) return val;
     if (tmdbCache.has(key)) {
-      const prev = tmdbCache.get(key);
-      tmdbCacheApproxBytes = Math.max(0, tmdbCacheApproxBytes - (prev?.sz || 0));
       tmdbCache.delete(key);
     }
     if (tmdbCache.size >= MAX_TMDB_CACHE_ENTRIES || (tmdbCacheApproxBytes + sz) > MAX_TMDB_CACHE_BYTES) {
       for (const [k, ent] of tmdbCache.entries()) {
         if (!ent || now > ent.exp || tmdbCache.size >= MAX_TMDB_CACHE_ENTRIES || (tmdbCacheApproxBytes + sz) > (MAX_TMDB_CACHE_BYTES * 0.75)) {
-          tmdbCacheApproxBytes = Math.max(0, tmdbCacheApproxBytes - (ent?.sz || 0));
           tmdbCache.delete(k);
         } else {
           break;
@@ -1663,7 +1676,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
       }
     }
     tmdbCache.set(key, { val, exp: now + ttlMs, sz });
-    tmdbCacheApproxBytes += sz;
     return val;
   }
 
@@ -1814,7 +1826,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
       }
       const cachedAt = Number(memoryFallback.get(cacheTsKey) || 0);
       const defaultTtl = cached === KV_EMPTY_SENTINEL ? 5000 : 15000;
-      const ttlMs = Number.isFinite(Number(options?.ttlMs)) ? Math.max(0, Number(options.ttlMs)) : defaultTtl;
+      const rawTtl = options?.ttlMs;
+      const ttlMs = (rawTtl !== undefined && rawTtl !== null && rawTtl !== "" && Number.isFinite(Number(rawTtl)))
+        ? Math.max(0, Number(rawTtl))
+        : defaultTtl;
       if (ttlMs > 0 && cachedAt > 0 && (Date.now() - cachedAt) < ttlMs) {
         return cached === KV_EMPTY_SENTINEL ? null : cached;
       }

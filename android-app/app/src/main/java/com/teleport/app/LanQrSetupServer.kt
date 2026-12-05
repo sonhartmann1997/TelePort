@@ -102,31 +102,45 @@ class LanQrSetupServer(
                 val input = BufferedInputStream(sock.getInputStream())
                 val rawBuf = java.io.ByteArrayOutputStream()
                 val chunk = ByteArray(2048)
-                var headerEndIdx = -1
+                var headerEndByteIdx = -1
                 var contentLength = 0
                 while (rawBuf.size() < 12288) {
                     val n = input.read(chunk)
                     if (n <= 0) break
                     rawBuf.write(chunk, 0, n)
-                    val cur = rawBuf.toString("UTF-8")
-                    if (headerEndIdx < 0) {
-                        headerEndIdx = cur.indexOf("\r\n\r\n")
-                        if (headerEndIdx >= 0) {
-                            val hdrs = cur.substring(0, headerEndIdx)
+                    if (headerEndByteIdx < 0) {
+                        val bytes = rawBuf.toByteArray()
+                        headerEndByteIdx = findHeaderEndByteIndex(bytes)
+                        if (headerEndByteIdx >= 0) {
+                            val hdrs = String(bytes, 0, headerEndByteIdx, Charsets.UTF_8)
                             val clLine = hdrs.lineSequence().firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
                             contentLength = clLine?.substringAfter(":")?.trim()?.toIntOrNull()?.coerceIn(0, 4096) ?: 0
                         }
                     }
-                    if (headerEndIdx >= 0) {
-                        val bodyBytesSoFar = rawBuf.size() - (headerEndIdx + 4)
+                    if (headerEndByteIdx >= 0) {
+                        val bodyBytesSoFar = rawBuf.size() - (headerEndByteIdx + 4)
                         if (bodyBytesSoFar >= contentLength) break
                     }
                 }
                 if (rawBuf.size() <= 0) return
 
-                val rawReq = rawBuf.toString("UTF-8")
-                val headerPart = if (headerEndIdx >= 0) rawReq.substring(0, headerEndIdx) else rawReq
-                val bodyPart = if (headerEndIdx >= 0) rawReq.substring(headerEndIdx + 4) else ""
+                val allBytes = rawBuf.toByteArray()
+                val headerPart = if (headerEndByteIdx >= 0) {
+                    String(allBytes, 0, headerEndByteIdx, Charsets.UTF_8)
+                } else {
+                    String(allBytes, Charsets.UTF_8)
+                }
+                val bodyPart = if (headerEndByteIdx >= 0 && allBytes.size > headerEndByteIdx + 4) {
+                    val bodyStart = headerEndByteIdx + 4
+                    val bodyLen = if (contentLength > 0) {
+                        minOf(contentLength, allBytes.size - bodyStart)
+                    } else {
+                        allBytes.size - bodyStart
+                    }
+                    String(allBytes, bodyStart, bodyLen, Charsets.UTF_8)
+                } else {
+                    ""
+                }
 
                 val firstLine = headerPart.lineSequence().firstOrNull() ?: return
                 val parts = firstLine.split(" ")
@@ -186,6 +200,20 @@ class LanQrSetupServer(
             } catch (_e: Exception) {
             }
         }
+    }
+
+    private fun findHeaderEndByteIndex(bytes: ByteArray): Int {
+        if (bytes.size < 4) return -1
+        for (i in 0..(bytes.size - 4)) {
+            if (bytes[i] == 13.toByte() &&
+                bytes[i + 1] == 10.toByte() &&
+                bytes[i + 2] == 13.toByte() &&
+                bytes[i + 3] == 10.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
     }
 
     private fun parseFormOrQuery(raw: String): Map<String, String> {

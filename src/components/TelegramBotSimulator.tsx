@@ -311,9 +311,6 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       return;
     }
     if (btn.url) {
-      if (isSafeExternalUrl(btn.url)) {
-        window.open(btn.url, '_blank', 'noopener,noreferrer');
-      }
       return;
     }
     if (btn.callback_data) {
@@ -505,20 +502,34 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                   <div className="w-full mt-1.5 flex flex-col gap-1">
                     {msg.replyMarkup.inline_keyboard.map((row, rIdx) => (
                       <div key={rIdx} className="grid grid-flow-col auto-cols-fr gap-1">
-                        {row.map((btn, bIdx) => (
-                          <button
-                            key={bIdx}
-                            onClick={() => handleInlineButtonClick(btn, msg.id)}
-                            disabled={isSending}
-                            className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11px] font-medium transition-all truncate shadow-xs"
-                            title={btn.callback_data || btn.url || btn.web_app?.url}
-                          >
-                            <span className="truncate">{btn.text}</span>
-                            {(btn.url || btn.web_app) && (
+                        {row.map((btn, bIdx) =>
+                          btn.url && isSafeExternalUrl(btn.url) ? (
+                            <a
+                              key={bIdx}
+                              href={btn.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11px] font-medium transition-all truncate shadow-xs no-underline"
+                              title={btn.url}
+                            >
+                              <span className="truncate">{btn.text}</span>
                               <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
-                            )}
-                          </button>
-                        ))}
+                            </a>
+                          ) : (
+                            <button
+                              key={bIdx}
+                              onClick={() => handleInlineButtonClick(btn, msg.id)}
+                              disabled={isSending}
+                              className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11px] font-medium transition-all truncate shadow-xs"
+                              title={btn.callback_data || btn.url || btn.web_app?.url}
+                            >
+                              <span className="truncate">{btn.text}</span>
+                              {(btn.url || btn.web_app) && (
+                                <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
+                              )}
+                            </button>
+                          )
+                        )}
                       </div>
                     ))}
                   </div>

@@ -457,11 +457,47 @@
   // Erweiterter Cleaner-Regex mit Umlaut-sicheren Wortgrenzen (schützt "Geisterjäger", "Jäger", "Bürger", "Body Cam", "Pines", "Fences", "World Wide Web" & "Grundkurs Spanish"):
   const TECH_JUNK_REGEX = /(?<![A-Za-zÄÖÜäöüß0-9])(1080p|720p|2160p|480p|4k|uhd|h265|h264|x264|x265|264|265|hevc|av1|xvid(?:-[a-z0-9]{2,12})?|divx|10bit|de-en|en-de|de-fr|fr-de|de-es|es-de|de-it|it-de|de-tr|tr-de|de-ru|ru-de|de-ja|de-jp|german|deutsch|germany|deu|ger|englisch|english|eng|französisch|franzoesisch|french|fra|fre|vff|vf|(?<!grundkurs\s+)(?:spanisch|spanish)|spa|esp|castellano|latino|italienisch|italian|ita|türkisch|tuerkisch|turkish|tur|russisch|russian|rus|japanisch|japanese|jap|jpn|koreanisch|korean|kor|dl|dual[\s._-]*audio|dual|multi|multilang|(?<!world\s+wide\s+)web|web-dl|webrip|webr|bluray|bdrip|brrip|dvdrip|dvdscr|hdrip|remux|fullhd|fhd|microhd(?:\s*720|\s*1080)?|hd|sd|dt__ov|dt[\s._-]*ov|ov|omu|omeu|oton|originalton|gerdub|engdub|japdub|dubbed|gersub|engsub|softsub|hardsub|subbed|forced|germanforced|extended[\s._-]*cut|extendet[\s._-]*cut|extendet|director'?s?[\s._-]*cut|theatrical[\s._-]*cut|ultimate[\s._-]*cut|final[\s._-]*cut|special[\s._-]*(?:cut|edition)|collector'?s?[\s._-]*edition|extended[\s._-]*(?:edition|version)|uncut[\s._-]*(?:edition|version)?|unrated[\s._-]*(?:cut|edition|version)?|farbfassung|langfassung|kinofassung|fernsehfassung|schnittfassung|remastered|restored|uncut|unrated|extended|recut|ac3md|ac3d|ac3|eac3|dts|dd5\.?1|5\.1|7\.1|aac|6ch|proper|repack|limited|doku|camrip|cam-rip|hdcam|hd-cam|ts-cam|mp4|mkv|avi|m4v|flv|mk3d|rar|zip|7z|iso|archemovie|gutfilm|filmwelt|weltderfilme|sauerkraut|wayne|wvf|dollhead|empir|tvnation|contribution|vivo|watch)(?![A-Za-zÄÖÜäöüß0-9])/gi;
 
-  // Volle Datumsangaben (DD.MM.YYYY wie 21.07.2012 oder 01.12.2018) erkennen & schützen (Regel 6 / Fall 17)
-  const FULL_DATE_REGEX = /\b\d{1,2}\.\d{1,2}\.(?:19\d{2}|20\d{2}|\d{2})\b/g;
+  // Volle Datumsangaben (DD.MM.YYYY wie 21.07.2012 oder 01.12.2018) erkennen & schützen — strikte 2-stellige Tag/Monat-Prüfung, damit Titel wie "M3GAN 2.0 2025" oder "Spider-Man 2.1 2007" niemals als Datum zerstört werden!
+  const FULL_DATE_REGEX = /\b(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.(?:19\d{2}|20[0-3]\d)\b/g;
 
   // Ignoriert Jahreszahlen, denen direkt ein Tag.Monat. (z.B. 21.07.2012) vorausgeht, und erkennt Länder-Präfixe wie (DDR 1976), (BRD 1980), (USA 2005)
   const YEAR_REGEX = /(?<!\d{1,2}[./-]\d{1,2}[./-])(?:[(\[\-\s_.·‧])(?:(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\s+)?(18\d{2}|19\d{2}|20[0-3]\d)(?![./-]\d|\d)(?:[)\]\s._\-·‧]|$)/i;
+  const YEAR_REGEX_GLOBAL = new RegExp(YEAR_REGEX.source, "gi");
+
+  // Wählt das beste echte Release-Jahr aus einem (mit führendem Leerzeichen gepolsterten) String:
+  // - Ignoriert ein führendes Titel-Jahr am String-Anfang ("1899.S01E01...", "1883.S01E01...", "1917.2019...")
+  // - Wenn zwei Jahre direkt nebeneinander stehen ("Wonder.Woman.1984.2020", "1984.1984"), gewinnt das spätere Release-Jahr!
+  function matchBestReleaseYear(paddedStr) {
+    if (!paddedStr) return null;
+    const matches = [];
+    YEAR_REGEX_GLOBAL.lastIndex = 0;
+    let m;
+    while ((m = YEAR_REGEX_GLOBAL.exec(paddedStr)) !== null) {
+      matches.push(m);
+      if (m[0].length > 1) {
+        YEAR_REGEX_GLOBAL.lastIndex = Math.max(m.index + 1, YEAR_REGEX_GLOBAL.lastIndex - 1);
+      }
+      if (matches.length >= 8) break;
+    }
+    if (matches.length === 0) return null;
+    if (matches.length === 1) {
+      if (matches[0].index === 0) return null;
+      return matches[0];
+    }
+    const startIdx = matches[0].index === 0 ? 1 : 0;
+    for (let i = startIdx; i < matches.length; i++) {
+      const cur = matches[i];
+      const next = matches[i + 1];
+      if (next) {
+        const between = paddedStr.slice(cur.index + cur[0].length, next.index);
+        if (/^[\s._\-()\[\]·‧]*$/.test(between)) {
+          continue;
+        }
+      }
+      return cur;
+    }
+    return matches[matches.length - 1];
+  }
 
   function detectLanguages(rawText = "", rawFileName = "") {
     const combined = `${rawText || ""}\n${rawFileName || ""}`;
@@ -677,16 +713,17 @@
   }
 
   // MODUL 5.3: Harter Cut-Off nach der Jahreszahl (auch ohne Leerzeichen wie "2012SiFi", "1998Action", "2002 Patrick Stewart 465 MB")
-  const HARD_YEAR_CUTOFF_REGEX = /^(.*?)(?:[\s._\-(\[]+)(19[2-9]\d|20[0-2]\d)(?=[\s._\-)\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|AC3MD|DTS|x264|x265|XviD|DivX|mp4|mkv|avi|rar|zip|$))/i;
+  const HARD_YEAR_CUTOFF_REGEX = /^(.*?)(?:[\s._\-(\[]+)(19[2-9]\d|20[0-3]\d)(?=[\s._\-)\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|AC3MD|DTS|x264|x265|XviD|DivX|mp4|mkv|avi|rar|zip|$))/i;
+  const HARD_YEAR_ADJACENT_NEXT_REGEX = /^[\s._\-(\[]+(19[2-9]\d|20[0-3]\d)(?=[\s._\-)\]]|(?:SiFi|SciFi|Sci-Fi|Action|Comedy|Komödie|Komoedie|Drama|Crime|Krimi|Thriller|Horror|Abenteuer|Adventure|Krieg|Geschichte|History|Fantasy|Animation|Familie|Romantik|Romance|Mystery|Western|Musik|Doku|Dokumentation|HD|FullHD|FHD|UHD|4K|1080p|720p|480p|German|Deutsch|DE|EN|AC3|AC3MD|DTS|x264|x265|XviD|DivX|mp4|mkv|avi|rar|zip|$))/i;
 
   function applyHardYearCutoff(rawString) {
     if (!rawString) return { titleBeforeYear: "", year: null, hadYearCutoff: false };
     // Entferne alleinstehendes " von" direkt vor einer Jahreszahl ("Die Studentin von 1988" -> "Die Studentin 1988")
     const s = String(rawString)
       .replace(FULL_DATE_REGEX, " ")
-      .replace(/\s+von(?=\s+(?:19[2-9]\d|20[0-2]\d)\b)/gi, " ");
+      .replace(/\s+von(?=\s+(?:19[2-9]\d|20[0-3]\d)\b)/gi, " ");
     // 1. Prüfe zuerst auf eingeklammerte Jahreszahl mit zwingender öffnender Klammer [(\[] und \b Wortgrenzen (schützt "The Place Beyond the Pines (2012)"!)
-    const parenMatch = s.match(/^(.*?)\s*[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(19[2-9]\d|20[0-2]\d)(?:\s*[-–—/bis]+\s*(?:19[2-9]\d|20[0-2]\d|heute|present)?)?\s*[\)\]](.*)$/i);
+    const parenMatch = s.match(/^(.*?)\s*[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(19[2-9]\d|20[0-3]\d)(?:\s*[-–—/bis]+\s*(?:19[2-9]\d|20[0-3]\d|heute|present)?)?\s*[\)\]](.*)$/i);
     if (parenMatch && parenMatch[1] && parenMatch[1].trim().length >= 2) {
       return {
         titleBeforeYear: parenMatch[1].trim(),
@@ -696,6 +733,16 @@
     }
     const yearCutMatch = s.match(HARD_YEAR_CUTOFF_REGEX);
     if (yearCutMatch && yearCutMatch[1] && yearCutMatch[1].trim().length >= 2) {
+      // Schützt Titel mit Jahreszahl direkt vor dem echten Release-Jahr (z.B. "Wonder.Woman.1984.2020.German.1080p")
+      const afterFirstYear = s.slice(yearCutMatch[0].length);
+      const nextAdjacentYear = afterFirstYear.match(HARD_YEAR_ADJACENT_NEXT_REGEX);
+      if (nextAdjacentYear) {
+        return {
+          titleBeforeYear: yearCutMatch[0].trim(),
+          year: parseInt(nextAdjacentYear[1], 10),
+          hadYearCutoff: true
+        };
+      }
       return {
         titleBeforeYear: yearCutMatch[1].trim(),
         year: parseInt(yearCutMatch[2], 10),
@@ -716,7 +763,7 @@
     return false;
   }
 
-  function cleanMediaTitle(raw) {
+  function cleanMediaTitle(raw, opts = {}) {
     if (!raw) return "";
     // MODUL 4.1, 4.2 & 4.4: Zuerst NFC + Kanal-Präfixe (@German_Vid, @ GERMAN MOVIES_) + Scene-Group-Kürzel (cyd-, cd-, nge-, inkl-) VOR der _-Umwandlung entfernen!
     let preCleaned = String(raw).normalize("NFC").trim();
@@ -742,22 +789,24 @@
          .replace(/\.doku\b/gi, " ")
          .replace(/󠄿/g, "")
          .replace(/_/g, " ");
-    // Volle Datumsangaben wie (21.07.2012) oder 01.12.2018 sofort entfernen
-    s = s.replace(/\(\s*\d{1,2}\.\d{1,2}\.(?:19\d{2}|20\d{2}|\d{2})\s*\)/g, " ");
+    // Volle Datumsangaben wie (21.07.2012) oder 01.12.2018 sofort entfernen (mit gültiger Tag/Monat-Prüfung)
+    s = s.replace(/\(\s*(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19\d{2}|20[0-3]\d|\d{2})\s*\)/g, " ");
     s = s.replace(FULL_DATE_REGEX, " ");
 
     // MODUL 5.1: Führende 01/02/03/04 direkt vor einer Jahresklammer (z.B. "The Postman 01 (1997)") vor dem Jahres-Cut-Off entfernen
-    s = s.replace(/\b0[1-4](?=\s*[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-2]\d)\s*[\)\]])/gi, " ");
+    s = s.replace(/\b0[1-4](?=\s*[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-3]\d)\s*[\)\]])/gi, " ");
 
-    // MODUL 5.3: Harter Cut-Off nach der Jahreszahl (schneidet alles rechts neben (YYYY) ab, lässt aber "Teil 2" VOR (2015) unberührt!)
-    const yearCutoffRes = applyHardYearCutoff(s);
-    if (yearCutoffRes.hadYearCutoff && yearCutoffRes.titleBeforeYear) {
+    // MODUL 5.3: Harter Cut-Off nach der Jahreszahl (nur ausführen, wenn nicht bereits durch den Aufrufer abgeschnitten — schützt Titel-Jahre wie "Wonder Woman 1984" oder "Death Race 2000"!)
+    const yearCutoffRes = opts?.hadYearCutoff
+      ? { titleBeforeYear: s, year: null, hadYearCutoff: true }
+      : applyHardYearCutoff(s);
+    if (!opts?.hadYearCutoff && yearCutoffRes.hadYearCutoff && yearCutoffRes.titleBeforeYear) {
       s = yearCutoffRes.titleBeforeYear;
     }
 
     // Jahres-Spannen wie "(2003 - 2006)" sowie einzelne Jahresklammern restlos entfernen
-    s = s.replace(/[\(\[]?\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-2]\d)\s*[-–—/bis]+\s*(?:19[2-9]\d|20[0-2]\d|heute|present)\s*[\)\]]?/gi, " ");
-    s = s.replace(/[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-2]\d)\s*[-–—]?\s*[\)\]]/gi, " ");
+    s = s.replace(/[\(\[]?\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-3]\d)\s*[-–—/bis]+\s*(?:19[2-9]\d|20[0-3]\d|heute|present)\s*[\)\]]?/gi, " ");
+    s = s.replace(/[\(\[]\s*(?:\b(?:DDR|BRD|USA|UK|DE|FR|IT|ES)\b\s+)?(?:19[2-9]\d|20[0-3]\d)\s*[-–—]?\s*[\)\]]/gi, " ");
 
     // Scene-Audio & Release-Group-Kombinationen (z. B. "AC3D.5.1", "BDRiP.XViD-HaN") vor dem Punkt-Splitter bereinigen
     s = s.replace(/\b(?:AC3MD|AC3D?|EAC3|AAC|DTS|DDP?)[\s._-]*(?:5\.1|7\.1|2\.0)?\b/gi, " ");
@@ -1445,7 +1494,7 @@
     const dateSafeFile = ` ${fileName.replace(FULL_DATE_REGEX, " ")} `;
     const dateSafeLine1 = ` ${line1.replace(FULL_DATE_REGEX, " ")} `;
     const parenYearMatch = dateSafePrimary.match(PAREN_YEAR_REGEX) || dateSafeLine1.match(PAREN_YEAR_REGEX) || dateSafeFile.match(PAREN_YEAR_REGEX);
-    const yearMatch = parenYearMatch || dateSafePrimary.match(YEAR_REGEX) || dateSafeLine1.match(YEAR_REGEX) || dateSafeFile.match(YEAR_REGEX) ||
+    const yearMatch = parenYearMatch || matchBestReleaseYear(dateSafePrimary) || matchBestReleaseYear(dateSafeLine1) || matchBestReleaseYear(dateSafeFile) ||
       (line1YearCut.year ? [String(line1YearCut.year), String(line1YearCut.year)] : null) ||
       (fileYearCut.year ? [String(fileYearCut.year), String(fileYearCut.year)] : null);
 
@@ -1511,7 +1560,7 @@
       const mainSe = (fileSeParts && fileSeParts.episode && (!textSeParts || fileSeParts.episode !== textSeParts.episode))
         ? fileSeParts
         : (textSeParts || fileSeParts);
-      season = mainSe.season || fileSeParts?.season || textSeParts?.season || 1;
+      season = mainSe.season ?? fileSeParts?.season ?? textSeParts?.season ?? 1;
       episode = mainSe.episode;
       episodeEnd = mainSe.episodeEnd;
 
@@ -1548,7 +1597,7 @@
       mediaType = "tv";
       hasExplicitEpisodeMarker = true;
       seriesTitle = cleanMediaTitle(seriesFolge[1].replace(/Staffel\s*\d+.*/i, "").replace(YEAR_REGEX, " "));
-      season = (fileSeParts && fileSeParts.season) ? fileSeParts.season : (seriesFolge[2] ? parseInt(seriesFolge[2], 10) : (inlineStaffelNum || 1));
+      season = (fileSeParts && fileSeParts.season !== undefined && fileSeParts.season !== null) ? fileSeParts.season : (seriesFolge[2] ? parseInt(seriesFolge[2], 10) : (inlineStaffelNum ?? 1));
       episode = (fileSeParts && fileSeParts.episode) ? fileSeParts.episode : parseInt(seriesFolge[3], 10);
       episodeTitle = cleanMediaTitle(seriesFolge[4]);
       const jacobMatch = seriesTitle.match(/^(Jacob\s*2[\s/_]*2)\s+(und\s+.+)$/i);
@@ -1559,7 +1608,7 @@
     } else if (leadingFolgeOnly) {
       mediaType = "tv";
       hasExplicitEpisodeMarker = true;
-      season = (fileSeParts && fileSeParts.season) ? fileSeParts.season : (inlineStaffelNum || 1);
+      season = (fileSeParts && fileSeParts.season !== undefined && fileSeParts.season !== null) ? fileSeParts.season : (inlineStaffelNum ?? 1);
       episode = (fileSeParts && fileSeParts.episode) ? fileSeParts.episode : parseInt(leadingFolgeOnly[1], 10);
       const remClean = cleanMediaTitle(leadingFolgeOnly[2].replace(YEAR_REGEX, " "));
       seriesTitle = activeContext.seriesHeader || remClean || "Unbekannt";
@@ -1587,7 +1636,7 @@
         mediaType = "tv";
         hasExplicitEpisodeMarker = true;
         episode = epNumVal;
-        season = inlineStaffelNum || activeContext.season || prevContext?.season || 1;
+        season = inlineStaffelNum ?? activeContext.season ?? prevContext?.season ?? 1;
         seriesTitle = fallbackSeriesFromCtx || afterNumTitle;
         episodeTitle = fallbackSeriesFromCtx ? afterNumTitle : "";
         sourceUsed = "leading_episode_number";
@@ -1610,7 +1659,7 @@
         if (numMatch) {
           mediaType = "tv";
           seriesTitle = activeContext.seriesHeader;
-          season = inlineStaffelNum || activeContext.season || 1;
+          season = inlineStaffelNum ?? activeContext.season ?? 1;
           episode = parseInt(numMatch[1], 10);
           episodeTitle = cleanMediaTitle(numMatch[2]);
           hasExplicitEpisodeMarker = true;
@@ -1623,7 +1672,7 @@
           if (headerWords.some(w => lineLow.includes(w))) {
             mediaType = "tv";
             seriesTitle = activeContext.seriesHeader;
-            season = inlineStaffelNum || activeContext.season || 1;
+            season = inlineStaffelNum ?? activeContext.season ?? 1;
             episode = parseInt(trailingNum[2], 10);
             hasExplicitEpisodeMarker = true;
             sourceUsed = "runtime_series_switch";
@@ -1653,7 +1702,7 @@
         if ((headerMatches || isKnownClassicNumberedSeries) && epNumVal >= 1 && epNumVal <= 99) {
           mediaType = "tv";
           seriesTitle = (headerMatches && activeContext.seriesHeader) ? activeContext.seriesHeader : cleanMediaTitle(midEp[1]);
-          season = inlineStaffelNum || activeContext.season || 1;
+          season = inlineStaffelNum ?? activeContext.season ?? 1;
           episode = epNumVal;
           episodeTitle = cleanMediaTitle(midEp[3]);
           hasExplicitEpisodeMarker = true;
@@ -1668,7 +1717,7 @@
           if ((headerMatches || isKnownClassicNumberedSeries) && epNumVal >= 1 && epNumVal <= 30) {
             mediaType = "tv";
             seriesTitle = (headerMatches && activeContext.seriesHeader) ? activeContext.seriesHeader : cleanMediaTitle(tailEpMatch[1]);
-            season = inlineStaffelNum || activeContext.season || 1;
+            season = inlineStaffelNum ?? activeContext.season ?? 1;
             episode = epNumVal;
             hasExplicitEpisodeMarker = true;
           }
@@ -1728,7 +1777,7 @@
       } else if (yearMatch && typeof yearMatch.index === "number" && yearMatch.index >= 2) {
         const matchedSource = parenYearMatch
           ? (dateSafePrimary.match(PAREN_YEAR_REGEX) ? dateSafePrimary : (dateSafeLine1.match(PAREN_YEAR_REGEX) ? dateSafeLine1 : dateSafeFile))
-          : (dateSafePrimary.match(YEAR_REGEX) ? dateSafePrimary : (dateSafeLine1.match(YEAR_REGEX) ? dateSafeLine1 : dateSafeFile));
+          : (matchBestReleaseYear(dateSafePrimary) ? dateSafePrimary : (matchBestReleaseYear(dateSafeLine1) ? dateSafeLine1 : dateSafeFile));
         rawTitle = matchedSource.slice(0, yearMatch.index).trim();
       }
     }
@@ -1842,7 +1891,7 @@
         } else if (!series[seriesKey].year && item.year) {
           series[seriesKey].year = item.year;
         }
-        const sNum = String(item.season || 1);
+        const sNum = String(item.season !== undefined && item.season !== null && Number.isFinite(Number(item.season)) ? Number(item.season) : 1);
         const eStart = Number(item.episode || 1);
         const eEnd = item.episodeEnd && Number(item.episodeEnd) >= eStart ? Number(item.episodeEnd) : eStart;
         if (!series[seriesKey].seasons[sNum]) {
@@ -2113,7 +2162,8 @@
       const seMatch = withoutExt.match(seRegex);
       if (seMatch) {
         isSeries = true;
-        season = isBonusFallback ? 0 : (parseInt(seMatch[1], 10) || 1);
+        const parsedSeasonNum = parseInt(seMatch[1], 10);
+        season = isBonusFallback ? 0 : (Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1);
         episode = parseInt(seMatch[2], 10) || 1;
         if (typeof seMatch.index === "number" && seMatch.index > 1) cutIndex = Math.min(cutIndex, seMatch.index);
       } else {
@@ -2134,7 +2184,7 @@
       cutIndex = Math.min(cutIndex, yearCutoffRes.titleBeforeYear.length);
     } else {
       const paddedWithoutExt = ` ${withoutExt} `;
-      const yearMatch = paddedWithoutExt.match(YEAR_REGEX);
+      const yearMatch = matchBestReleaseYear(paddedWithoutExt);
       if (yearMatch) {
         year = parseInt(yearMatch[1], 10);
         if (typeof yearMatch.index === "number" && yearMatch.index >= 2) {
@@ -2238,7 +2288,11 @@
     // 6. HTML-Entities im restlichen Text escapen
     s = escapeHtml(s);
 
-    // 7. *fett* und _kursiv_ als Tokens kapseln (verhindert überlappende <b><i>...</b></i> Tags!)
+    // 7. **fett**, *fett* und _kursiv_ als Tokens kapseln (verhindert überlappende <b><i>...</b></i> Tags und doppelte Sternchen!)
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, (_, inner) => {
+      const withItalic = inner.replace(/_([^_\n]+)_/g, "<i>$1</i>");
+      return pushToken(`<b>${withItalic}</b>`);
+    });
     s = s.replace(/\*([^*\n]+)\*/g, (_, inner) => {
       const withItalic = inner.replace(/_([^_\n]+)_/g, "<i>$1</i>");
       return pushToken(`<b>${withItalic}</b>`);
@@ -2269,6 +2323,149 @@
       text: plain.length > safeLimit ? (plain.slice(0, safeLimit - 3) + "…") : plain,
       parse_mode: undefined
     };
+  }
+
+  // Kürzt bereits gerendertes Telegram-HTML sicher nach sichtbarer UTF-16-Zeichenlänge,
+  // schneidet niemals mitten durch HTML-Tags, HTML-Entities oder Emoji-Surrogate-Paare
+  // und schließt alle geöffneten Tags sauber in umgekehrter Reihenfolge.
+  function truncateSafeTelegramHtml(htmlStr, maxVisibleLen = 1020) {
+    const src = String(htmlStr || "");
+    if (!src) return "";
+    const limit = Math.max(16, Math.floor(Number(maxVisibleLen) || 1020));
+    const voidTags = new Set(["br", "hr", "img"]);
+    const entityRe = /^&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|[a-z][a-z0-9]{1,12});/i;
+
+    let totalVisible = 0;
+    const scanStack = [];
+    let scanBroken = false;
+    for (let i = 0; i < src.length; ) {
+      const ch = src[i];
+      if (ch === "<") {
+        const closeIdx = src.indexOf(">", i + 1);
+        if (closeIdx < 0) {
+          scanBroken = true;
+          break;
+        }
+        const rawTag = src.slice(i + 1, closeIdx).trim();
+        const closeMatch = rawTag.match(/^\/\s*([a-z][a-z0-9-]*)/i);
+        if (closeMatch) {
+          const tName = closeMatch[1].toLowerCase();
+          if (scanStack.length > 0 && scanStack[scanStack.length - 1] === tName) {
+            scanStack.pop();
+          } else {
+            scanBroken = true;
+          }
+        } else {
+          const openMatch = rawTag.match(/^([a-z][a-z0-9-]*)/i);
+          if (openMatch && !rawTag.endsWith("/")) {
+            const tName = openMatch[1].toLowerCase();
+            if (!voidTags.has(tName)) scanStack.push(tName);
+          }
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+      if (ch === "&") {
+        const em = entityRe.exec(src.slice(i, i + 16));
+        if (em) {
+          const cp = em[1] ? parseInt(em[1], 10) : (em[2] ? parseInt(em[2], 16) : 0);
+          totalVisible += cp > 0xffff ? 2 : 1;
+          i += em[0].length;
+          continue;
+        }
+      }
+      const code = src.charCodeAt(i);
+      const nextCode = i + 1 < src.length ? src.charCodeAt(i + 1) : 0;
+      if (code >= 0xd800 && code <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        totalVisible += 2;
+        i += 2;
+      } else {
+        totalVisible += 1;
+        i += 1;
+      }
+    }
+    if (!scanBroken && scanStack.length === 0 && totalVisible <= limit) {
+      return src;
+    }
+
+    const needsEllipsis = totalVisible > limit;
+    const maxBody = needsEllipsis ? Math.max(1, limit - 1) : limit;
+    const openTags = [];
+    let out = "";
+    let visibleCount = 0;
+    let truncated = false;
+
+    for (let i = 0; i < src.length; ) {
+      const ch = src[i];
+      if (ch === "<") {
+        const closeIdx = src.indexOf(">", i + 1);
+        if (closeIdx < 0) {
+          truncated = true;
+          break;
+        }
+        const tagToken = src.slice(i, closeIdx + 1);
+        const rawTag = src.slice(i + 1, closeIdx).trim();
+        const closeMatch = rawTag.match(/^\/\s*([a-z][a-z0-9-]*)/i);
+        if (closeMatch) {
+          const tName = closeMatch[1].toLowerCase();
+          const idxInStack = openTags.lastIndexOf(tName);
+          if (idxInStack >= 0) {
+            while (openTags.length > idxInStack) {
+              out += `</${openTags.pop()}>`;
+            }
+          }
+        } else {
+          const openMatch = rawTag.match(/^([a-z][a-z0-9-]*)/i);
+          if (openMatch) {
+            const tName = openMatch[1].toLowerCase();
+            if (visibleCount >= maxBody) {
+              truncated = needsEllipsis;
+              break;
+            }
+            out += tagToken;
+            if (!rawTag.endsWith("/") && !voidTags.has(tName)) {
+              openTags.push(tName);
+            }
+          }
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+      if (ch === "&") {
+        const em = entityRe.exec(src.slice(i, i + 16));
+        if (em) {
+          const cp = em[1] ? parseInt(em[1], 10) : (em[2] ? parseInt(em[2], 16) : 0);
+          const cost = cp > 0xffff ? 2 : 1;
+          if (visibleCount + cost > maxBody) {
+            truncated = true;
+            break;
+          }
+          out += em[0];
+          visibleCount += cost;
+          i += em[0].length;
+          continue;
+        }
+      }
+      const code = src.charCodeAt(i);
+      const nextCode = i + 1 < src.length ? src.charCodeAt(i + 1) : 0;
+      const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff;
+      const step = isSurrogatePair ? 2 : 1;
+      if (visibleCount + step > maxBody) {
+        truncated = true;
+        break;
+      }
+      out += isSurrogatePair ? src.slice(i, i + 2) : ch;
+      visibleCount += step;
+      i += step;
+    }
+
+    if (truncated && needsEllipsis) {
+      out += "…";
+    }
+    while (openTags.length > 0) {
+      out += `</${openTags.pop()}>`;
+    }
+    return out;
   }
 
   function normalizeToken(str) {

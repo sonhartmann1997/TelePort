@@ -99,19 +99,21 @@
     const nodes = [];
 
     // 1. Original-Filmposter (in höchster Original-Auflösung) prominent ganz oben
-    if (details.poster_path) {
+    const dossierPosterSrc = resolvePosterUrl(details.poster_path, "original", details.external_poster_url);
+    const dossierBackdropSrc = resolvePosterUrl(details.backdrop_path, "original", "");
+    if (dossierPosterSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${details.poster_path}` } },
+          { tag: "img", attrs: { src: dossierPosterSrc } },
           { tag: "figcaption", children: [`🖼️ Offizielles Original-Poster • ${cleanTitle}${releaseYear ? ` (${releaseYear})` : ""}`] }
         ]
       });
-    } else if (details.backdrop_path) {
+    } else if (dossierBackdropSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${details.backdrop_path}` } },
+          { tag: "img", attrs: { src: dossierBackdropSrc } },
           { tag: "figcaption", children: [`🖼️ Titelbild • ${cleanTitle}${releaseYear ? ` (${releaseYear})` : ""}`] }
         ]
       });
@@ -210,11 +212,11 @@
     nodes.push({ tag: "ul", children: listItems });
 
     // 6. Optionales Widescreen-Szenenbild (Backdrop) in Original-Auflösung
-    if (details.backdrop_path && details.poster_path && details.backdrop_path !== details.poster_path) {
+    if (dossierBackdropSrc && dossierPosterSrc && dossierBackdropSrc !== dossierPosterSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${details.backdrop_path}` } },
+          { tag: "img", attrs: { src: dossierBackdropSrc } },
           { tag: "figcaption", children: [`🌄 Widescreen-Szenenbild (Backdrop) • ${cleanTitle}`] }
         ]
       });
@@ -256,11 +258,12 @@
     const pageTitle = `${seriesTitle} • ${sLabel} (Episoden-Guide)`;
 
     const nodes = [];
-    if (seriesDetails?.poster_path) {
+    const seasonPosterSrc = resolvePosterUrl(seriesDetails?.poster_path, "original", seriesDetails?.external_poster_url);
+    if (seasonPosterSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${seriesDetails.poster_path}` } },
+          { tag: "img", attrs: { src: seasonPosterSrc } },
           { tag: "figcaption", children: [`🖼️ Original-Serienposter • ${seriesTitle} (${sLabel})`] }
         ]
       });
@@ -338,21 +341,22 @@
     const pageTitle = `${seriesTitle} ${codeStr} – ${epName}`;
 
     const nodes = [];
-    if (seriesDetails?.poster_path) {
+    const epPosterSrc = resolvePosterUrl(seriesDetails?.poster_path, "original", seriesDetails?.external_poster_url);
+    if (epPosterSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${seriesDetails.poster_path}` } },
+          { tag: "img", attrs: { src: epPosterSrc } },
           { tag: "figcaption", children: [`🖼️ Original-Serienposter • ${seriesTitle} (${codeStr}: ${epName})`] }
         ]
       });
     }
-    if (epObj.still_path || seriesDetails?.backdrop_path) {
-      const stillImg = epObj.still_path || seriesDetails.backdrop_path;
+    const stillImgSrc = resolvePosterUrl(epObj.still_path, "original", seriesDetails?.backdrop_path || "");
+    if (stillImgSrc) {
       nodes.push({
         tag: "figure",
         children: [
-          { tag: "img", attrs: { src: `https://image.tmdb.org/t/p/original${stillImg}` } },
+          { tag: "img", attrs: { src: stillImgSrc } },
           { tag: "figcaption", children: [`🌄 Episoden-Szenenbild • ${codeStr} – ${epName}`] }
         ]
       });
@@ -648,7 +652,7 @@
           casts: det.casts || "Keine Angabe",
           country: det.country || "k.A.",
           overview: det.overview || "",
-          poster: det.poster_path ? `https://image.tmdb.org/t/p/w185${det.poster_path}` : (det.external_poster_url || ""),
+          poster: resolvePosterUrl(det.poster_path, "w185", det.external_poster_url),
           external_poster_url: det.external_poster_url || "",
           vote_average: det.vote_average || 0,
           numberOfSeasons: det.numberOfSeasons || 1,
@@ -679,7 +683,7 @@
           casts: det.casts || "Keine Angabe",
           country: det.country || "k.A.",
           overview: det.overview || "",
-          poster: det.poster_path ? `https://image.tmdb.org/t/p/w185${det.poster_path}` : (det.external_poster_url || ""),
+          poster: resolvePosterUrl(det.poster_path, "w185", det.external_poster_url),
           external_poster_url: det.external_poster_url || "",
           vote_average: det.vote_average || 0,
           confidence: 94
@@ -708,7 +712,7 @@
           casts: det.casts || "Keine Angabe",
           country: det.country || "k.A.",
           overview: det.overview || "",
-          poster: det.poster_path ? `https://image.tmdb.org/t/p/w185${det.poster_path}` : (det.external_poster_url || ""),
+          poster: resolvePosterUrl(det.poster_path, "w185", det.external_poster_url),
           external_poster_url: det.external_poster_url || "",
           vote_average: det.vote_average || 0,
           numberOfSeasons: det.numberOfSeasons || 1,
@@ -783,7 +787,7 @@
   async function resolveSeriesVersionOnTMDb(tmdbSeriesId, parsedItem, tmdbApiKeyOrEnv, customCachedFetchJson = null) {
     if (!isRealTmdbId(tmdbSeriesId)) return null;
     const baseUrl = "https://api.themoviedb.org/3";
-    const targetSeason  = Number(parsedItem?.season || 1);
+    const targetSeason  = (parsedItem?.season !== undefined && parsedItem?.season !== null && Number.isFinite(Number(parsedItem.season))) ? Number(parsedItem.season) : 1;
     const targetEpisode = Number(parsedItem?.episode || 1);
     const rawDurSec     = Number(parsedItem?.durationSec || parsedItem?.duration_sec || 0);
     const actualDurationMin = rawDurSec > 0 ? Math.round(rawDurSec / 60) : null;
@@ -1578,7 +1582,8 @@
       ? (100000000 + (rawImdbDigits % 99999999))
       : hashStringToPositiveInt(`omdb_${resolvedTc}_${data.Title}_${data.Year}`, 190000000, 9999999);
     const parsedYear = String(data.Year || "").match(/\d{4}/)?.[0] || (year ? String(year) : "k.A.");
-    const posterUrl = data.Poster && data.Poster !== "N/A" ? String(data.Poster) : "";
+    const rawOmdbPoster = data.Poster && data.Poster !== "N/A" ? String(data.Poster).trim() : "";
+    const posterUrl = /^http:\/\//i.test(rawOmdbPoster) ? ("https://" + rawOmdbPoster.slice(7)) : rawOmdbPoster;
     const voteAvg = parseFloat(data.imdbRating) || 0;
 
     return {
@@ -1687,7 +1692,7 @@
               casts: det.casts || "Keine Angabe",
               country: det.country || "k.A.",
               overview: det.overview || "",
-              poster: det.poster_path ? `https://image.tmdb.org/t/p/w185${det.poster_path}` : "",
+              poster: resolvePosterUrl(det.poster_path, "w185", det.external_poster_url),
               external_poster_url: det.external_poster_url || "",
               vote_average: det.vote_average || 0,
               confidence: 88
@@ -1713,7 +1718,7 @@
               casts: det.casts || "Keine Angabe",
               country: det.country || "k.A.",
               overview: det.overview || "",
-              poster: det.poster_path ? `https://image.tmdb.org/t/p/w185${det.poster_path}` : "",
+              poster: resolvePosterUrl(det.poster_path, "w185", det.external_poster_url),
               external_poster_url: det.external_poster_url || "",
               vote_average: det.vote_average || 0,
               confidence: 88
@@ -1815,7 +1820,7 @@
           .replace(/\s*\((?:Film|Fernsehserie|Serie|Miniserie|\d{4}.*?)\)$/i, "")
           .trim();
         const yrInExtract = extract.match(/\b(19[2-9]\d|20[0-3]\d)\b/)?.[1] || (year ? String(year) : "k.A.");
-        const posterUrl = p.thumbnail?.source || p.original?.source || "";
+        const posterUrl = normalizePosterHttpsUrl(p.thumbnail?.source || p.original?.source || "");
         // Disjunkter 600M-Block für Wikipedia DE (600M..649M) und EN (650M..699M) OHNE Modulo-290k-Kürzung!
         const wikiBase = w.host.startsWith("de.") ? 600000000 : 650000000;
         const pageIdNum = Number(p.pageid) > 0
@@ -1873,7 +1878,7 @@
       if (year && relYear && Math.abs(Number(year) - Number(relYear)) > 3 && normName !== normQ) continue;
 
       const highResArt = item.artworkUrl100
-        ? String(item.artworkUrl100).replace(/100x100bb/i, "600x900bb")
+        ? normalizePosterHttpsUrl(String(item.artworkUrl100).replace(/100x100bb/i, "600x900bb"))
         : "";
       // Disjunkter 700M..899M-Block für Apple iTunes DE (getrennt für Film 700M..799M und Serie 800M..899M)
       const itunesBase = typeCode === "s" ? 800000000 : 700000000;
@@ -1963,7 +1968,7 @@
           .replace(/\s+/g, " ")
           .trim();
         const bestTitle = String(m.title?.english || m.title?.romaji || matchedTitle).trim();
-        const posterUrl = m.coverImage?.extraLarge || m.coverImage?.large || "";
+        const posterUrl = normalizePosterHttpsUrl(m.coverImage?.extraLarge || m.coverImage?.large || "");
         // Disjunkter 300M-Block für AniList (300.000.000 .. 399.999.999) mit 1:1 nativer AniList-ID
         const resultObj = {
           source: "AniList Anime",
@@ -2023,7 +2028,7 @@
       const isMovie = String(item.type || "").toUpperCase() === "MOVIE";
       const resolvedTc = typeCode || (isMovie ? "m" : "s");
       const relYear = String(item.year || (item.aired?.from ? String(item.aired.from).split("-")[0] : "") || year || "k.A.");
-      const posterUrl = item.images?.jpg?.large_image_url || item.images?.jpg?.image_url || "";
+      const posterUrl = normalizePosterHttpsUrl(item.images?.jpg?.large_image_url || item.images?.jpg?.image_url || "");
       const bestTitle = String(item.title_german || item.title_english || item.title || matched).trim();
       // Disjunkter 400M-Block für MyAnimeList / Jikan (400.000.000 .. 499.999.999) mit 1:1 nativer MAL-ID
       return {
@@ -2619,18 +2624,19 @@
       return setCachedTmdb(cacheKey, d1EntityMovie);
     }
 
+    const d1FallbackMovie = d1Movie || d1EntityMovie || null;
     // 3. Bei Cache-Miss: Synthetische Fallback-IDs (>= 8.000.000) niemals an TMDb senden (immer 404!)
-    if (!isRealTmdbId(movieId)) return null;
+    if (!isRealTmdbId(movieId)) return d1FallbackMovie;
     if (!hasSubrequestBudget(42)) {
       setSubrequestBudgetExhausted(true);
-      return null;
+      return d1FallbackMovie;
     }
     const urlDe = `https://api.themoviedb.org/3/movie/${movieId}?append_to_response=credits,release_dates,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
     try {
       const data = await cachedExternalFetchJson(urlDe, {
         headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
       }, 4500, 21600);
-      if (!data) return null;
+      if (!data) return d1FallbackMovie;
 
       let posterPath = data.poster_path;
       if (!posterPath && Array.isArray(data.images?.posters) && data.images.posters.length > 0) {
@@ -2640,6 +2646,20 @@
       let backdropPath = data.backdrop_path;
       if (!backdropPath && Array.isArray(data.images?.backdrops) && data.images.backdrops.length > 0) {
         backdropPath = data.images.backdrops[0].file_path;
+      }
+
+      let fallbackExternalPoster = String(d1FallbackMovie?.external_poster_url || "").trim();
+      if (!posterPath && !fallbackExternalPoster && hasSubrequestBudget(20)) {
+        const movieLookupTitle = String(data.title || data.original_title || d1FallbackMovie?.title || "").trim();
+        const movieLookupYear = String(data.release_date || d1FallbackMovie?.releaseDate || "").slice(0, 4);
+        if (movieLookupTitle) {
+          const itunesHit = await fetchItunesFallback(env, movieLookupTitle, movieLookupYear, "m").catch(() => null);
+          if (itunesHit?.external_poster_url) fallbackExternalPoster = itunesHit.external_poster_url;
+          if (!fallbackExternalPoster && hasSubrequestBudget(16)) {
+            const omdbHit = await fetchOmdbFallback(env, movieLookupTitle, movieLookupYear, "m", data.imdb_id || null).catch(() => null);
+            if (omdbHit?.external_poster_url) fallbackExternalPoster = omdbHit.external_poster_url;
+          }
+        }
       }
 
       let overview = (data.overview || "").trim();
@@ -2717,6 +2737,7 @@
         allProviders,
         providerIds,
         poster_path: posterPath,
+        external_poster_url: !posterPath ? fallbackExternalPoster : "",
         backdrop_path: backdropPath,
         logo_path: extractBestTmdbClearLogoPath(data.images),
         vote_average: data.vote_average,
@@ -2732,7 +2753,7 @@
       scheduleBackgroundWork(() => (d1Movie ? saveMovieToD1(env, result) : saveEntityToD1(env, cacheKey, "tmdb_movie", result)));
       return result;
     } catch (e) {
-      return null;
+      return d1FallbackMovie;
     }
   }
 
@@ -2803,11 +2824,14 @@
         studios: studioName,
         casts: castNames.join(", "),
         vote_average: show.rating?.average || 0,
-        imageOriginal: show.image?.original || show.image?.medium || "",
+        imageOriginal: (() => {
+          const rawImg = String(show.image?.original || show.image?.medium || "").trim();
+          return /^http:\/\//i.test(rawImg) ? ("https://" + rawImg.slice(7)) : rawImg;
+        })(),
         seasons,
         episodes: rawEpisodes.map(ep => ({
           id: ep.id,
-          season_number: ep.season || 1,
+          season_number: (ep.season !== undefined && ep.season !== null && Number.isFinite(Number(ep.season))) ? Number(ep.season) : 1,
           episode_number: ep.number || 1,
           name: ep.name || `Folge ${ep.number || 1}`,
           air_date: ep.airdate || "",
@@ -2842,11 +2866,12 @@
       return setCachedTmdb(cacheKey, d1EntitySeries);
     }
 
+    const d1FallbackSeries = d1Series || d1EntitySeries || null;
     // 3. Bei Cache-Miss: Synthetische Fallback-IDs (>= 8.000.000) direkt über TVMaze statt 404-TMDb-Request auflösen
     if (!isRealTmdbId(seriesId)) {
-      const knownTitle = memoryFallback.get(`title_cache_s_${seriesId}`) || "";
+      const knownTitle = memoryFallback.get(`title_cache_s_${seriesId}`) || d1FallbackSeries?.title || "";
       const tvMazeOnly = knownTitle ? await fetchTvMazeSeriesFallback(knownTitle).catch(() => null) : null;
-      if (!tvMazeOnly) return null;
+      if (!tvMazeOnly) return d1FallbackSeries;
       return setCachedTmdb(cacheKey, {
         id: seriesId,
         directors: "Keine Angabe",
@@ -2881,7 +2906,7 @@
     }
     if (!hasSubrequestBudget(42)) {
       setSubrequestBudgetExhausted(true);
-      return null;
+      return d1FallbackSeries;
     }
     const urlDe = `https://api.themoviedb.org/3/tv/${seriesId}?append_to_response=credits,content_ratings,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
     try {
@@ -2892,10 +2917,10 @@
         const isTransientThrottle = (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
           (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted()) ||
           !hasSubrequestBudget(38);
-        if (isTransientThrottle) return null;
-        const knownTitle = memoryFallback.get(`title_cache_s_${seriesId}`) || "";
+        if (isTransientThrottle) return d1FallbackSeries;
+        const knownTitle = memoryFallback.get(`title_cache_s_${seriesId}`) || d1FallbackSeries?.title || "";
         const tvMazeOnly = knownTitle ? await fetchTvMazeSeriesFallback(knownTitle) : null;
-        if (!tvMazeOnly) return null;
+        if (!tvMazeOnly) return d1FallbackSeries;
         const fallbackResult = {
           id: seriesId,
           directors: "Keine Angabe",
@@ -2982,7 +3007,7 @@
       let fallbackExternalPoster = "";
       const lookupTitle = data.original_name || data.name || "";
       const lookupYear = (data.first_air_date || "").slice(0, 4);
-      const needsTvMazeFallback = (!posterPath && !overview) || !(data.seasons && data.seasons.length > 0);
+      const needsTvMazeFallback = (!posterPath || !overview || !(data.seasons && data.seasons.length > 0)) && hasSubrequestBudget(24);
       if (needsTvMazeFallback) {
         tvMazeData = await fetchTvMazeSeriesFallback(lookupTitle, lookupYear);
         if (!tvMazeData && data.name && data.name !== lookupTitle) {
@@ -3114,7 +3139,8 @@
 
   // Lädt alle Episoden einer Serien-Staffel von TMDB (bzw. aktiver Episode-Group) oder aus der D1 SQLite Datenbank (+ TVMaze API Fallback)
   async function fetchSeasonDetails(env, seriesId, seasonNumber = 1) {
-    const sNum = Math.max(1, parseInt(seasonNumber, 10) || 1);
+    const parsedSeasonNum = parseInt(seasonNumber, 10);
+    const sNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
     const sidNum = Number(seriesId);
     const cacheKey = `tv_season_${seriesId}_${sNum}`;
     const cachedFast = getCachedTmdb(cacheKey);
@@ -3231,7 +3257,7 @@
         }
       }
 
-      if (episodes.length === 0 && (!res || !res.ok)) return null;
+      if (episodes.length === 0 && (!data || typeof data !== "object")) return null;
 
       const result = {
         id: seasonId,
@@ -3573,7 +3599,7 @@
 
       // 4. Optionale TMDb-Discover-Seiten VOR Einzelfilmen laden (spart 50–70% Subrequests, da viele Klassiker schon per Discover geliefert werden!)
       const discoverItems = [];
-      if (uni.discoverParams && env && env.TMDB_BEARER_TOKEN) {
+      if (uni.discoverParams && hasTmdbCredentials(env)) {
         const maxPages = Math.max(1, Math.min(4, Number(uni.discoverPages || 2)));
         for (let p = 1; p <= maxPages; p++) {
           if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(34)) break;

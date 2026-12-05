@@ -3247,7 +3247,7 @@
       ? details.releaseDate.split("-")[0]
       : "";
     const voteAverage = details?.vote_average ? `${Math.round(details.vote_average * 10) / 10} / 10` : "Keine Angabe";
-    const posterUrl = details?.poster_path ? `https://image.tmdb.org/t/p/w780${details.poster_path}` : PLACEHOLDER_POSTER;
+    const posterUrl = resolvePosterUrl(details?.poster_path, "w780", details?.external_poster_url || details?.backdrop_path || "") || PLACEHOLDER_POSTER;
 
     const unified = buildUnifiedTelegramSharePost({
       typeCode,
@@ -3416,11 +3416,19 @@
       const voteAverage = rawVote ? `${Math.round(rawVote * 10) / 10} / 10` : "Keine Angabe";
 
       const posterPath = item.poster_path || details.poster_path;
+      const extPoster = item.external_poster_url || details.external_poster_url || "";
       const backdropPath = item.backdrop_path || details.backdrop_path;
       const candidatePosters = [];
-      if (posterPath) candidatePosters.push(`https://image.tmdb.org/t/p/w780${posterPath}`);
-      if (posterPath) candidatePosters.push(`https://image.tmdb.org/t/p/w500${posterPath}`);
-      if (backdropPath) candidatePosters.push(`https://image.tmdb.org/t/p/w780${backdropPath}`);
+      const primaryW780 = resolvePosterUrl(posterPath, "w780", extPoster);
+      const primaryW500 = resolvePosterUrl(posterPath, "w500", extPoster);
+      const backdropW780 = resolvePosterUrl(backdropPath, "w780", "");
+      if (primaryW780) candidatePosters.push(primaryW780);
+      if (primaryW500 && primaryW500 !== primaryW780) candidatePosters.push(primaryW500);
+      if (extPoster) {
+        const cleanExt = resolvePosterUrl(extPoster, "w780", "");
+        if (cleanExt && !candidatePosters.includes(cleanExt)) candidatePosters.push(cleanExt);
+      }
+      if (backdropW780 && !candidatePosters.includes(backdropW780)) candidatePosters.push(backdropW780);
       candidatePosters.push(PLACEHOLDER_POSTER);
 
       const clickableGenres = formatGenreLinks(details.genresList, details.genres, botUsername, typeCode, itemId);
@@ -3961,7 +3969,8 @@
       fsk: details.fsk,
       rating: Number(details.rating || details.vote_average || 0),
       vote_average: Number(details.rating || details.vote_average || 0),
-      poster: details.poster || details.poster_path || "",
+      poster: details.poster || details.poster_path || details.external_poster_url || "",
+      external_poster_url: details.external_poster_url || "",
       genres: details.genres
     };
 
@@ -4056,7 +4065,8 @@
         fsk: sDetails.fsk || "K. A.",
         rating: Number(sDetails.rating || sDetails.vote_average || 0),
         vote_average: Number(sDetails.rating || sDetails.vote_average || 0),
-        poster: sDetails.poster || sDetails.poster_path || "",
+        poster: sDetails.poster || sDetails.poster_path || sDetails.external_poster_url || "",
+        external_poster_url: sDetails.external_poster_url || "",
         genres: sDetails.genres || "K. A."
       }, sFolder.id);
     }
@@ -4104,8 +4114,8 @@
           const cleanTitle = (details.title || "Unbekannt").replace(/\s*\(\d{4}\)$/, "").replace(/`/g, "'");
           const releaseYear = details.releaseDate && details.releaseDate !== "Keine Angabe" ? details.releaseDate.split("-")[0] : "";
           const voteAverage = details.vote_average ? `${Math.round(details.vote_average * 10) / 10} / 10` : "Keine Angabe";
-          const posterUrl = details.poster_path ? `https://image.tmdb.org/t/p/w780${details.poster_path}` : PLACEHOLDER_POSTER;
-          const thumbUrl = details.poster_path ? `https://image.tmdb.org/t/p/w500${details.poster_path}` : PLACEHOLDER_POSTER;
+          const posterUrl = resolvePosterUrl(details.poster_path, "w780", details.external_poster_url || details.backdrop_path || "") || PLACEHOLDER_POSTER;
+          const thumbUrl = resolvePosterUrl(details.poster_path, "w500", details.external_poster_url || details.backdrop_path || "") || PLACEHOLDER_POSTER;
 
           const unified = buildUnifiedTelegramSharePost({
             typeCode: shType,
@@ -4384,12 +4394,8 @@
           : "";
 
         let rawOverview = (item.overview || "Keine deutsche Beschreibung in der Schnellvorschau verfügbar.").replace(/`/g, "'");
-        const posterUrl = item.poster_path
-          ? `https://image.tmdb.org/t/p/w780${item.poster_path}`
-          : PLACEHOLDER_POSTER;
-        const thumbUrl = item.poster_path
-          ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-          : PLACEHOLDER_POSTER;
+        const posterUrl = resolvePosterUrl(item.poster_path, "w780", item.external_poster_url || item.backdrop_path || "") || PLACEHOLDER_POSTER;
+        const thumbUrl = resolvePosterUrl(item.poster_path, "w500", item.external_poster_url || item.backdrop_path || "") || PLACEHOLDER_POSTER;
 
         const unified = buildUnifiedTelegramSharePost({
           typeCode,
@@ -4466,7 +4472,6 @@
           title: `${d.typeIcon} ${d.title} (${d.year})`,
           description: `⭐ ${d.vote} • ${d.rawOverview.slice(0, 90)}`,
           thumbnail_url: d.thumbUrl,
-          thumb_url: d.thumbUrl,
           input_message_content: {
             message_text: d.messageText,
             link_preview_options: {

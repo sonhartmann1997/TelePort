@@ -1204,7 +1204,7 @@
       if (!r.reviewReasonCode) {
         r.reviewReasonCode = inferReviewReasonCodeFromLogItem(r) || null;
       }
-      const dedupeKey = `${r.msgId || ""}|${r.fileName || ""}|${r.parsedTitle || ""}|${r.season || ""}|${r.episode || ""}`;
+      const dedupeKey = `${r.msgId || ""}|${r.fileName || ""}|${r.parsedTitle || ""}|${r.season ?? ""}|${r.episode ?? ""}`;
       if (!mergedMap.has(dedupeKey)) {
         mergedMap.set(dedupeKey, r);
       }
@@ -1272,10 +1272,19 @@
       if (String(item.id) === String(logId) || (item.msgId && String(item.msgId) === String(logId))) {
         item.status = newStatus;
         if (newTmdbResult) item.tmdbResult = newTmdbResult;
-        if (newTmdbId) item.tmdbId = Number(newTmdbId);
+        const parsedTmdbId = (newTmdbId !== null && newTmdbId !== undefined && newTmdbId !== "" && Number.isFinite(Number(newTmdbId)) && Number(newTmdbId) > 0)
+          ? Number(newTmdbId)
+          : null;
+        const parsedSeason = (newSeason !== null && newSeason !== undefined && newSeason !== "" && Number.isFinite(Number(newSeason)) && Number(newSeason) >= 0)
+          ? Number(newSeason)
+          : null;
+        const parsedEpisode = (newEpisode !== null && newEpisode !== undefined && newEpisode !== "" && Number.isFinite(Number(newEpisode)) && Number(newEpisode) >= 0)
+          ? Number(newEpisode)
+          : null;
+        if (parsedTmdbId !== null) item.tmdbId = parsedTmdbId;
         if (newTypeCode) item.typeCode = String(newTypeCode);
-        if (newSeason) item.season = Number(newSeason);
-        if (newEpisode) item.episode = Number(newEpisode);
+        if (parsedSeason !== null) item.season = parsedSeason;
+        if (parsedEpisode !== null) item.episode = parsedEpisode;
       }
     }
     memoryFallback.set(memKey, existingMem);
@@ -1283,10 +1292,19 @@
 
     const db = await ensureD1Schema(env);
     if (!db || !logId) return;
+    const bindTmdbId = (newTmdbId !== null && newTmdbId !== undefined && newTmdbId !== "" && Number.isFinite(Number(newTmdbId)) && Number(newTmdbId) > 0)
+      ? Number(newTmdbId)
+      : null;
+    const bindSeason = (newSeason !== null && newSeason !== undefined && newSeason !== "" && Number.isFinite(Number(newSeason)) && Number(newSeason) >= 0)
+      ? Number(newSeason)
+      : null;
+    const bindEpisode = (newEpisode !== null && newEpisode !== undefined && newEpisode !== "" && Number.isFinite(Number(newEpisode)) && Number(newEpisode) >= 0)
+      ? Number(newEpisode)
+      : null;
     try {
       await db
         .prepare("UPDATE import_diagnostic_logs SET status = ?1, tmdb_result = COALESCE(?2, tmdb_result), tmdb_id = COALESCE(?3, tmdb_id), type_code = COALESCE(?4, type_code), season = COALESCE(?5, season), episode = COALESCE(?6, episode) WHERE id = ?7 OR msg_id = ?8")
-        .bind(String(newStatus), newTmdbResult || null, newTmdbId ? Number(newTmdbId) : null, newTypeCode || null, newSeason ? Number(newSeason) : null, newEpisode ? Number(newEpisode) : null, Number(logId) || -1, String(logId))
+        .bind(String(newStatus), newTmdbResult || null, bindTmdbId, newTypeCode || null, bindSeason, bindEpisode, Number(logId) || -1, String(logId))
         .run();
     } catch (e) {}
   }
@@ -2255,8 +2273,9 @@
       const adminIds = Array.from(getConfiguredAdminIdSet(env));
       if (adminIds.length === 0 || !(env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN)) return;
 
-      const epTag = report.type_code === "s" && report.season_number
-        ? ` • <b>S${String(report.season_number).padStart(2, "0")}E${String(report.episode_number || 1).padStart(2, "0")}</b>${report.episode_title ? ` (${escapeHtml(report.episode_title)})` : ""}`
+      const hasReportSeason = report.season_number !== null && report.season_number !== undefined && Number.isFinite(Number(report.season_number));
+      const epTag = report.type_code === "s" && hasReportSeason
+        ? ` • <b>S${String(Number(report.season_number)).padStart(2, "0")}E${String(report.episode_number || 1).padStart(2, "0")}</b>${report.episode_title ? ` (${escapeHtml(report.episode_title)})` : ""}`
         : "";
       const verTag = report.version_label ? `\n🎞️ <b>Version:</b> ${escapeHtml(report.version_label)}` : "";
       const noteTag = report.note ? `\n💬 <b>Notiz:</b> <i>${escapeHtml(report.note)}</i>` : "";
@@ -3396,8 +3415,11 @@
       });
       return true;
     } else {
-      const sNum = Number(targetInfo.season || 1);
-      const eNum = Number(targetInfo.episode || 1);
+      const rawTargetSeason = targetInfo.season;
+      const sNum = (rawTargetSeason !== undefined && rawTargetSeason !== null && rawTargetSeason !== "" && Number.isFinite(Number(rawTargetSeason)))
+        ? Math.max(0, Number(rawTargetSeason))
+        : 1;
+      const eNum = Math.max(1, Number(targetInfo.episode || 1) || 1);
       const files = await getEpisodeFilesFromD1(env, tmdbId, sNum, eNum);
       const targetRow = (targetInfo.fileId ? files.find(f => f.telegram_file_id === targetInfo.fileId) : null) || files[0];
       if (!targetRow) return false;
@@ -3450,8 +3472,8 @@
       const cleanChannelId = parsedFallback.channelId || "";
       if (cleanChannelId && (cleanChannelId.startsWith("-100") || cleanChannelId.startsWith("@"))) {
         const [brokenM, brokenE] = await Promise.all([
-          db.prepare("SELECT id, telegram_file_id FROM movie_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%'").all().catch(() => ({ results: [] })),
-          db.prepare("SELECT id, telegram_file_id FROM episode_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%'").all().catch(() => ({ results: [] }))
+          db.prepare("SELECT id, telegram_file_id FROM movie_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%' LIMIT 1500").all().catch(() => ({ results: [] })),
+          db.prepare("SELECT id, telegram_file_id FROM episode_files WHERE telegram_file_id LIKE 'tg_export_0_%' OR telegram_file_id LIKE 'tg_export_vip_%' LIMIT 1500").all().catch(() => ({ results: [] }))
         ]);
         const nowUpgradeTs = Date.now();
         const upgradeStmts = [];
@@ -4006,6 +4028,9 @@
               const omdb = await fetchOmdbFallback(env, cleanLookupTitle, rowYear, "s");
               if (omdb?.external_poster_url) foundExternalPoster = omdb.external_poster_url;
             }
+            if (foundExternalPoster && /^http:\/\//i.test(foundExternalPoster)) {
+              foundExternalPoster = "https://" + foundExternalPoster.slice(7);
+            }
             if (foundPosterPath || foundExternalPoster) {
               let parsedDetails = {};
               try {
@@ -4025,6 +4050,9 @@
               memoryFallback.set(`d1_series_${sid}`, updatedDetails);
               memoryFallback.set(`d1_catalog_series_${sid}`, updatedDetails);
               setCachedTmdb(`tv_${sid}`, updatedDetails);
+              if (typeof backfillMediaPosterInLists === "function") {
+                await backfillMediaPosterInLists(env, "s", sid, foundPosterPath, foundExternalPoster, null, false).catch(() => null);
+              }
               healedPosters++;
             }
           } catch (e) {}
@@ -4616,10 +4644,12 @@
     if (db) {
       try {
         const mpRes = await db.prepare(`
-          SELECT mf.movie_id, mf.part, mf.part_number, mf.raw_filename, m.title, m.release_year, m.poster_path
+          SELECT mf.movie_id, mf.part, mf.part_number, mf.raw_filename, m.title, m.release_year, m.poster_path,
+                 json_extract(m.details_json, '$.external_poster_url') AS external_poster_url
           FROM movie_files mf
           LEFT JOIN movies m ON m.tmdb_id = mf.movie_id
           WHERE (mf.part IS NOT NULL AND mf.part != '') OR COALESCE(mf.part_number, 1) > 1
+          LIMIT 2500
         `).all();
         const byMovie = new Map();
         for (const r of (mpRes?.results || [])) {
@@ -4628,11 +4658,14 @@
           const pMatch = String(r.part || "").match(/(\d+)/);
           const pNum = Number(r.part_number || (pMatch ? pMatch[1] : 1)) || 1;
           if (!byMovie.has(mid)) {
+            const safePoster = !isInvalidPosterToken(r.poster_path)
+              ? r.poster_path
+              : (!isInvalidPosterToken(r.external_poster_url) ? String(r.external_poster_url).replace(/^http:\/\//i, "https://") : null);
             byMovie.set(mid, {
               movieId: mid,
               title: r.title || `Film #${mid}`,
               year: r.release_year || "k.A.",
-              posterPath: r.poster_path || null,
+              posterPath: safePoster,
               presentParts: new Set(),
               sampleFilename: r.raw_filename || ""
             });
@@ -4769,9 +4802,9 @@
   async function getEpisodeFilesFromD1(env, seriesId, seasonNumber, episodeNumber = null) {
     if (!seriesId) return [];
     const sid = Number(seriesId);
-    const sNum = (seasonNumber !== undefined && seasonNumber !== null && seasonNumber !== "")
-      ? Math.max(0, Number(seasonNumber))
-      : 1;
+    if (!Number.isFinite(sid) || sid <= 0) return [];
+    const parsedSeasonNum = (seasonNumber !== undefined && seasonNumber !== null && seasonNumber !== "") ? Number(seasonNumber) : NaN;
+    const sNum = Number.isFinite(parsedSeasonNum) ? Math.max(0, Math.floor(parsedSeasonNum)) : 1;
     const memKey = `d1_ep_files_${sid}_${sNum}`;
     const memSeasonTsKey = `d1_ep_files_season_ts_${sid}_${sNum}`;
     if (episodeNumber !== null) {
@@ -4869,6 +4902,7 @@
 
   // Ersetzt eine synthetische Export-Referenz (tg_export_<channelId>_<msgId> inkl. -100-Variante) dauerhaft durch eine echte Telegram file_id in D1 + Memory
   async function replaceExportFileIdInD1(env, oldExportFileId, realTelegramFileId, realUniqueId = null) {
+    if (env?._isCustomBotWebhook) return false;
     if (!oldExportFileId || !realTelegramFileId || oldExportFileId === realTelegramFileId) return false;
     const nowTs = Date.now();
     // Zero-Write-Fast-Exit: Wenn in D1 überhaupt keine tg_export_-Platzhalter existieren, sparen wir bei Videos
@@ -4918,13 +4952,19 @@
       }
       if (db) {
         trackStat("d1Writes");
-        const placeholders = candidates.map((_, idx) => `?${idx + 4}`).join(", ");
-        await db.batch([
-          db.prepare(`UPDATE movie_files SET telegram_file_id = ?1, telegram_unique_id = COALESCE(?2, telegram_unique_id), updated_at = ?3 WHERE telegram_file_id IN (${placeholders})`)
-            .bind(realTelegramFileId, realUniqueId, nowTs, ...candidates),
-          db.prepare(`UPDATE episode_files SET telegram_file_id = ?1, telegram_unique_id = COALESCE(?2, telegram_unique_id), updated_at = ?3 WHERE telegram_file_id IN (${placeholders})`)
-            .bind(realTelegramFileId, realUniqueId, nowTs, ...candidates)
-        ]);
+        const CHUNK = 80;
+        const stmts = [];
+        for (let i = 0; i < candidates.length; i += CHUNK) {
+          const part = candidates.slice(i, i + CHUNK);
+          const placeholders = part.map((_, idx) => `?${idx + 4}`).join(", ");
+          stmts.push(
+            db.prepare(`UPDATE movie_files SET telegram_file_id = ?1, telegram_unique_id = COALESCE(?2, telegram_unique_id), updated_at = ?3 WHERE telegram_file_id IN (${placeholders})`)
+              .bind(realTelegramFileId, realUniqueId, nowTs, ...part),
+            db.prepare(`UPDATE episode_files SET telegram_file_id = ?1, telegram_unique_id = COALESCE(?2, telegram_unique_id), updated_at = ?3 WHERE telegram_file_id IN (${placeholders})`)
+              .bind(realTelegramFileId, realUniqueId, nowTs, ...part)
+          );
+        }
+        await db.batch(stmts);
         updatedAny = true;
       }
     } catch (e) {}
@@ -4970,9 +5010,10 @@
       const hasInlinePoster = Boolean(it.poster_path || it.external_poster_url);
       if (tc === "s") {
         const cachedS = getCachedTmdb(`tv_${tid}`) || memoryFallback.get(`d1_catalog_series_${tid}`);
+        const missTsS = Number(memoryFallback.get(`d1_poster_miss_s_${tid}`) || 0);
         if (cachedS && (cachedS.poster_path || cachedS.external_poster_url)) {
           posterMap.set(`s_${tid}`, cachedS.poster_path || cachedS.external_poster_url);
-        } else if (!hasInlinePoster && !memoryFallback.has(`d1_poster_miss_s_${tid}`)) {
+        } else if (!hasInlinePoster && (!missTsS || (nowVipCheckTs - missTsS) >= 300000)) {
           uncachedPosterSeriesIds.push(tid);
         }
         if (hasVipStreamAccess) {
@@ -4993,9 +5034,10 @@
         }
       } else {
         const cachedM = getCachedTmdb(`movie_${tid}`) || memoryFallback.get(`d1_catalog_movie_${tid}`);
+        const missTsM = Number(memoryFallback.get(`d1_poster_miss_m_${tid}`) || 0);
         if (cachedM && (cachedM.poster_path || cachedM.external_poster_url)) {
           posterMap.set(`m_${tid}`, cachedM.poster_path || cachedM.external_poster_url);
-        } else if (!hasInlinePoster && !memoryFallback.has(`d1_poster_miss_m_${tid}`)) {
+        } else if (!hasInlinePoster && (!missTsM || (nowVipCheckTs - missTsM) >= 300000)) {
           uncachedPosterMovieIds.push(tid);
         }
         if (hasVipStreamAccess) {
@@ -5042,7 +5084,7 @@
         const batchStmts = [];
         const batchKinds = [];
         if (uniqPosterM.length > 0) {
-          batchStmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path FROM movies WHERE tmdb_id IN (${uniqPosterM.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqPosterM));
+          batchStmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, json_extract(details_json, '$.external_poster_url') AS ext_poster FROM movies WHERE tmdb_id IN (${uniqPosterM.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqPosterM));
           batchKinds.push("pm");
         }
         if (uniqVipM.length > 0) {
@@ -5050,7 +5092,7 @@
           batchKinds.push("vm");
         }
         if (uniqPosterS.length > 0) {
-          batchStmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path FROM series WHERE tmdb_id IN (${uniqPosterS.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqPosterS));
+          batchStmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, json_extract(details_json, '$.external_poster_url') AS ext_poster FROM series WHERE tmdb_id IN (${uniqPosterS.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqPosterS));
           batchKinds.push("ps");
         }
         if (uniqVipS.length > 0) {
@@ -5069,9 +5111,12 @@
               const foundPosterM = new Set();
               for (const row of rows) {
                 const mid = Number(row.tmdb_id);
-                const pVal = row.poster_path || "";
+                const pVal = !isInvalidPosterToken(row.poster_path)
+                  ? String(row.poster_path).trim()
+                  : (!isInvalidPosterToken(row.ext_poster) ? String(row.ext_poster).trim() : "");
                 if (pVal) {
                   posterMap.set(`m_${mid}`, pVal);
+                  memoryFallback.delete(`d1_poster_miss_m_${mid}`);
                   foundPosterM.add(mid);
                 }
               }
@@ -5103,9 +5148,12 @@
               const foundPosterS = new Set();
               for (const row of rows) {
                 const sid = Number(row.tmdb_id);
-                const pVal = row.poster_path || "";
+                const pVal = !isInvalidPosterToken(row.poster_path)
+                  ? String(row.poster_path).trim()
+                  : (!isInvalidPosterToken(row.ext_poster) ? String(row.ext_poster).trim() : "");
                 if (pVal) {
                   posterMap.set(`s_${sid}`, pVal);
+                  memoryFallback.delete(`d1_poster_miss_s_${sid}`);
                   foundPosterS.add(sid);
                 }
               }
@@ -5599,7 +5647,14 @@
           collection_name = COALESCE(excluded.collection_name, movies.collection_name),
           telegraph_url = COALESCE(excluded.telegraph_url, movies.telegraph_url),
           manual_override = CASE WHEN excluded.manual_override = 1 OR COALESCE(movies.manual_override, 0) = 1 THEN 1 ELSE 0 END,
-          details_json = excluded.details_json,
+          details_json = CASE
+            WHEN json_valid(movies.details_json)
+             AND json_valid(excluded.details_json)
+             AND COALESCE(json_extract(excluded.details_json, '$.external_poster_url'), '') = ''
+             AND COALESCE(json_extract(movies.details_json, '$.external_poster_url'), '') != ''
+            THEN json_set(excluded.details_json, '$.external_poster_url', json_extract(movies.details_json, '$.external_poster_url'))
+            ELSE excluded.details_json
+          END,
           updated_at = excluded.updated_at
         WHERE COALESCE(movies.manual_override, 0) = 0 OR excluded.manual_override = 1`)
         .bind(
@@ -5629,6 +5684,9 @@
         )
         .run();
       movieObj._persistedInD1 = true;
+      if (movieObj.poster_path || movieObj.external_poster_url) {
+        memoryFallback.delete(`d1_poster_miss_m_${mid}`);
+      }
       memoryFallback.set(`d1_movie_in_db_${mid}`, {
         manualOverride: isManualOverride,
         title: movieObj.title,
@@ -5818,7 +5876,14 @@
             number_of_episodes = excluded.number_of_episodes,
             telegraph_url = COALESCE(excluded.telegraph_url, series.telegraph_url),
             manual_override = CASE WHEN excluded.manual_override = 1 OR COALESCE(series.manual_override, 0) = 1 THEN 1 ELSE 0 END,
-            details_json = excluded.details_json,
+            details_json = CASE
+              WHEN json_valid(series.details_json)
+               AND json_valid(excluded.details_json)
+               AND COALESCE(json_extract(excluded.details_json, '$.external_poster_url'), '') = ''
+               AND COALESCE(json_extract(series.details_json, '$.external_poster_url'), '') != ''
+              THEN json_set(excluded.details_json, '$.external_poster_url', json_extract(series.details_json, '$.external_poster_url'))
+              ELSE excluded.details_json
+            END,
             updated_at = excluded.updated_at
           WHERE COALESCE(series.manual_override, 0) = 0 OR excluded.manual_override = 1`)
           .bind(
@@ -5874,6 +5939,9 @@
       }
       await db.batch(stmts);
       seriesObj._persistedInD1 = true;
+      if (seriesObj.poster_path || seriesObj.external_poster_url) {
+        memoryFallback.delete(`d1_poster_miss_s_${sid}`);
+      }
       memoryFallback.set(`d1_series_in_db_${sid}`, {
         manualOverride: isManualOverride,
         title: seriesObj.title,
@@ -6119,8 +6187,9 @@
         if (memEntry.notInD1) {
           if (isBrowserSandbox || ageMs <= 10000) return null;
         } else if (memEntry.data !== undefined) {
-          const effectiveRamTtl = Number.isFinite(Number(options?.ramTtlMs))
-            ? Math.max(0, Number(options.ramTtlMs))
+          const rawRamTtl = options?.ramTtlMs;
+          const effectiveRamTtl = (rawRamTtl !== undefined && rawRamTtl !== null && rawRamTtl !== "" && Number.isFinite(Number(rawRamTtl)))
+            ? Math.max(0, Number(rawRamTtl))
             : ttlMs;
           const dbAgeMs = Date.now() - Number(memEntry.ts || 0);
           if (dbAgeMs <= ttlMs && (isBrowserSandbox || ageMs <= effectiveRamTtl)) {
@@ -6325,7 +6394,8 @@
       }
       if (knownTmdbId > 0) {
         if (effTc === "s") {
-          const sNum = Number(item?.season ?? 1) || 1;
+          const parsedItemSeason = (item?.season !== undefined && item?.season !== null && item?.season !== "") ? Number(item.season) : NaN;
+          const sNum = Number.isFinite(parsedItemSeason) && parsedItemSeason >= 0 ? Math.trunc(parsedItemSeason) : 1;
           if (!memoryFallback.has(`d1_ep_files_season_ts_${knownTmdbId}_${sNum}`)) {
             seriesIdsToPrefetchFiles.add(knownTmdbId);
           }
@@ -6505,7 +6575,9 @@
                   matchedBy: "file_id",
                   typeCode: "s",
                   tmdbId: Number(epRow.series_id),
-                  season: Number(epRow.season_number || parsed?.season || 1),
+                  season: (epRow.season_number !== null && epRow.season_number !== undefined && Number.isFinite(Number(epRow.season_number)))
+                    ? Number(epRow.season_number)
+                    : (parsed?.season !== null && parsed?.season !== undefined && Number.isFinite(Number(parsed.season)) ? Number(parsed.season) : 1),
                   episode: Number(epRow.episode_number || parsed?.episode || 1),
                   confidence: 100,
                   source: "D1 (Datei-ID)"
@@ -9226,9 +9298,9 @@
           String(it.topicKey).slice(0, 96),
           String(it.topicName || "").slice(0, 128),
           Math.max(0, Math.floor(Number(it.topicIconColor || 0))),
-          String(it.seriesHeaderHtml || "").slice(0, 1020),
+          truncateSafeTelegramHtml(it.seriesHeaderHtml || "", 1020),
           String(it.seriesPosterUrl || "").slice(0, 500),
-          String(it.captionHtml).slice(0, 1020),
+          truncateSafeTelegramHtml(it.captionHtml || "", 1020),
           String(it.coverUrl || "").slice(0, 500),
           status,
           now

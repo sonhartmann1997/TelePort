@@ -4519,37 +4519,139 @@
         });
       }
 
-      // Universelle Client-Hilfsfunktion: Normalisiert TMDb-Poster-Pfade UND volle Fallback-URLs (OMDb, Wikidata, TVMaze)
-      function resolvePosterUrlClient(posterPathOrUrl, size, fallbackUrl) {
-        const sz = size || "w342";
-        const raw = String(posterPathOrUrl || fallbackUrl || "").trim();
-        if (!raw) return "";
-        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
-        if (raw.startsWith("/")) return "https://image.tmdb.org/t/p/" + sz + raw;
-        return "https://image.tmdb.org/t/p/" + sz + "/" + raw;
+      // Universelle Client-Hilfsfunktion: Normalisiert TMDb-Poster-Pfade UND volle Fallback-URLs (OMDb, Wikidata, TVMaze, iTunes)
+      function isInvalidPosterTokenClient(rawVal) {
+        const s = String(rawVal || "").trim();
+        if (!s) return true;
+        const low = s.toLowerCase();
+        return (
+          low === "null" ||
+          low === "undefined" ||
+          low === "n/a" ||
+          low === "none" ||
+          low.includes("via.placeholder.com") ||
+          low.includes("placehold.co")
+        );
       }
 
-      // Live-Synchronisation eines im Detail-Modal nachgeladenen Posters zurück in Katalog-Karten, Merkliste & Admin-Liste
-      function syncCardPosterInDom(typeCode, id, resolvedPosterUrl) {
+      function resolvePosterUrlClient(posterPathOrUrl, size, fallbackUrl) {
+        const sz = size || "w342";
+        const tryResolve = (val) => {
+          const raw = String(val || "").trim();
+          if (isInvalidPosterTokenClient(raw)) return "";
+          if (raw.startsWith("https://")) return raw;
+          if (raw.startsWith("http://")) return "https://" + raw.slice(7);
+          if (raw.startsWith("data:image/")) return raw;
+          if (raw.startsWith("/") && !raw.startsWith("//")) return "https://image.tmdb.org/t/p/" + sz + raw;
+          if (!/^[a-z]+:/i.test(raw)) return "https://image.tmdb.org/t/p/" + sz + "/" + raw;
+          return "";
+        };
+        return tryResolve(posterPathOrUrl) || tryResolve(fallbackUrl) || "";
+      }
+
+      function toSafeCssUrlTokenClient(rawUrl) {
+        const u = String(rawUrl || "").trim();
+        if (!u || (!u.startsWith("https://") && !u.startsWith("data:image/"))) return "";
+        return u.replace(/['"()\\\\\\r\\n]/g, "");
+      }
+
+      // Live-Synchronisation eines geheilten / nachgeladenen / manuell geänderten Posters zurück in Katalog-Karten, Merkliste, Similar & Hero
+      function syncCardPosterInDom(typeCode, id, resolvedPosterUrl, forceReplace = false) {
         if (!id || !resolvedPosterUrl) return;
-        const key = (typeCode === "s" ? "s" : "m") + "_" + id;
-        document.querySelectorAll('.card[data-card-key="' + key + '"] img').forEach(img => {
-          const curSrc = img.getAttribute("src") || "";
-          if (!curSrc || curSrc.includes("via.placeholder.com")) {
-            img.setAttribute("src", resolvedPosterUrl);
+        const safeUrl = String(resolvedPosterUrl || "").trim();
+        if (!safeUrl || (!safeUrl.startsWith("https://") && !safeUrl.startsWith("data:image/"))) return;
+        const tc = typeCode === "s" ? "s" : "m";
+        const key = tc + "_" + id;
+        const shouldSwapImg = (img) => {
+          if (!img) return false;
+          if (forceReplace) return true;
+          if (img.classList.contains("is-poster-broken")) return true;
+          if (img.getAttribute("data-cover-missing") === "1") return true;
+          const curSrc = String(img.getAttribute("src") || "").trim();
+          const lazySrc = String(img.getAttribute("data-lazy-src") || "").trim();
+          if (!curSrc || curSrc.includes("via.placeholder.com") || curSrc.includes("placehold.co") || curSrc.startsWith("data:image/svg+xml")) {
+            return !lazySrc || lazySrc.startsWith("data:image/svg+xml") || lazySrc.includes("via.placeholder.com");
           }
-        });
+          return false;
+        };
+        const applyUrlToImg = (img) => {
+          if (!shouldSwapImg(img)) return;
+          img.removeAttribute("data-cover-missing");
+          img.removeAttribute("data-lazy-src");
+          if (!img._coverTriedUrls) img._coverTriedUrls = new Set();
+          if (safeUrl.startsWith("https://")) {
+            img._coverTriedUrls.add(safeUrl);
+            img._coverTriedUrls.add(safeUrl.split("?")[0]);
+            img.dataset.coverServerHealTried = "1";
+            img.dataset.coverHealDone = "0";
+            if (!img._coverLoadBound) {
+              img._coverLoadBound = true;
+              img.addEventListener("load", () => {
+                img.classList.remove("is-loading", "is-poster-broken");
+                img.classList.add("is-loaded");
+                const loadedSrc = String(img.getAttribute("src") || "");
+                if (loadedSrc.startsWith("https://")) img.dataset.coverHealDone = "1";
+                const w = img.closest ? img.closest(".card-poster-wrap") : null;
+                if (w) w.classList.remove("has-poster-fallback");
+              });
+            }
+            img.classList.remove("is-poster-broken");
+            img.classList.add("is-loading");
+          } else {
+            img.dataset.coverHealDone = "1";
+            img.classList.remove("is-loading", "is-poster-broken");
+            img.classList.add("is-loaded");
+          }
+          img._origLazyCoverSrc = safeUrl;
+          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+          if (wrap) wrap.classList.remove("has-poster-fallback");
+          if (img.getAttribute("src") !== safeUrl) {
+            img.setAttribute("src", safeUrl);
+          }
+        };
+        document.querySelectorAll('.card[data-card-key="' + key + '"] img, img[data-cover-key="' + key + '"]').forEach(applyUrlToImg);
+
         if (Array.isArray(state.items)) {
           state.items.forEach(it => {
-            if (it && String(it.id) === String(id) && !it.poster_path && !it.external_poster_url) {
-              it.poster_path = resolvedPosterUrl;
+            if (!it || String(it.id) !== String(id)) return;
+            const itTc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
+            if (itTc !== tc) return;
+            if (forceReplace || (!it.poster_path && !it.external_poster_url)) {
+              if (safeUrl.startsWith("https://image.tmdb.org/t/p/")) {
+                const m = safeUrl.match(/\\/t\\/p\\/(?:w\\d+|original)(\\/[^?]+)/);
+                it.poster_path = m ? m[1] : safeUrl;
+              } else {
+                it.poster_path = null;
+                it.external_poster_url = safeUrl;
+              }
             }
           });
         }
         if (Array.isArray(state.cachedWishlistItems)) {
           state.cachedWishlistItems.forEach(it => {
-            if (it && String(it.tmdbId) === String(id) && !it.poster) {
-              it.poster = resolvedPosterUrl;
+            if (!it) return;
+            const isSer = it.contentType === "series" || it.contentType === "episode";
+            const tid = isSer && it.contentType === "episode" ? it.seriesId : it.tmdbId;
+            if ((isSer ? "s" : "m") === tc && String(tid) === String(id)) {
+              if (forceReplace || isInvalidPosterTokenClient(it.poster) || String(it.poster || "").startsWith("data:image/svg+xml")) {
+                it.poster = safeUrl;
+              }
+            }
+          });
+        }
+        if (Array.isArray(state.heroSlides)) {
+          state.heroSlides.forEach(sl => {
+            if (!sl || String(sl.id) !== String(id)) return;
+            const slTc = sl.media_type === "tv" ? "s" : (sl.media_type === "movie" ? "m" : state.type);
+            if (slTc !== tc) return;
+            if (forceReplace || (!sl.poster_path && !sl.external_poster_url)) {
+              if (safeUrl.startsWith("https://image.tmdb.org/t/p/")) {
+                const m = safeUrl.match(/\\/t\\/p\\/(?:w\\d+|original)(\\/[^?]+)/);
+                sl.poster_path = m ? m[1] : safeUrl;
+              } else {
+                sl.poster_path = null;
+                sl.external_poster_url = safeUrl;
+              }
             }
           });
         }
@@ -5477,6 +5579,298 @@
       const pendingIntersectedCoversSet = new Set();
       const preloadedHeroSlideUrlsSet = new Set();
 
+      // --- Selbstheilende Cover-Engine (Tier 1: Client-Größen-/Fallback-Retry | Tier 2: /api/tma/heal-cover + D1 | Tier 3: Titel-SVG) ---
+      const COVER_HEAL_STORAGE_KEY = "tma_cover_heal_v1";
+      const COVER_HEAL_HIT_TTL_MS = 24 * 60 * 60 * 1000;
+      const COVER_HEAL_MISS_TTL_MS = 6 * 60 * 60 * 1000;
+      const COVER_HEAL_MAX_ENTRIES = 240;
+      const _clientCoverHealResultCache = new Map();
+      const _clientCoverHealInflight = new Map();
+      const _clientCoverHealQueue = [];
+      let _clientCoverHealActiveCount = 0;
+      let _coverHealPersistTimer = null;
+      const MAX_CONCURRENT_COVER_HEALS = 2;
+
+      function hydrateCoverHealStorageClient() {
+        try {
+          const raw = localStorage.getItem(COVER_HEAL_STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const now = Date.now();
+          for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length < 3) continue;
+            const k = String(entry[0] || "");
+            const url = typeof entry[1] === "string" ? entry[1] : "";
+            const exp = Number(entry[2] || 0);
+            if (!k || exp <= now) continue;
+            if (url && !url.startsWith("https://")) continue;
+            _clientCoverHealResultCache.set(k, { url, exp });
+            if (_clientCoverHealResultCache.size >= COVER_HEAL_MAX_ENTRIES) break;
+          }
+        } catch (_e) {}
+      }
+
+      function schedulePersistCoverHealStorageClient() {
+        if (_coverHealPersistTimer) return;
+        _coverHealPersistTimer = setTimeout(() => {
+          _coverHealPersistTimer = null;
+          try {
+            const now = Date.now();
+            const fresh = [];
+            for (const [k, v] of _clientCoverHealResultCache.entries()) {
+              if (!v || Number(v.exp || 0) <= now) {
+                _clientCoverHealResultCache.delete(k);
+                continue;
+              }
+              fresh.push([k, v.url || "", v.exp]);
+            }
+            const trimmed = fresh.slice(-COVER_HEAL_MAX_ENTRIES);
+            if (trimmed.length === 0) {
+              localStorage.removeItem(COVER_HEAL_STORAGE_KEY);
+            } else {
+              localStorage.setItem(COVER_HEAL_STORAGE_KEY, JSON.stringify(trimmed));
+            }
+          } catch (_e) {}
+        }, 500);
+      }
+
+      hydrateCoverHealStorageClient();
+
+      function extractCoverMetaFromImgClient(img) {
+        const card = img && img.closest ? img.closest(".card[data-card-key], [data-card-id]") : null;
+        const rawType = (img && img.getAttribute("data-cover-type")) || (card && card.getAttribute("data-card-type")) || "";
+        const rawId = (img && img.getAttribute("data-cover-id")) || (card && card.getAttribute("data-card-id")) || "";
+        const typeCode = rawType === "s" ? "s" : (rawType === "m" ? "m" : (state && state.type === "s" ? "s" : "m"));
+        const mediaId = Number(rawId || 0);
+        const title = String(
+          (img && img.getAttribute("data-cover-title")) ||
+          (card && card.getAttribute("data-card-title")) ||
+          (img && img.getAttribute("alt")) ||
+          ""
+        ).trim();
+        const yearRaw = String(
+          (img && img.getAttribute("data-cover-year")) ||
+          (card && card.getAttribute("data-card-year")) ||
+          ""
+        ).trim();
+        const year = /^\\d{4}$/.test(yearRaw) ? yearRaw : "";
+        const fallbackSrc = String((img && img.getAttribute("data-fallback-src")) || "").trim();
+        return { typeCode, mediaId, title, year, fallbackSrc };
+      }
+
+      function computeNextClientCoverRetryUrl(curUrl, fallbackSrc, triedSet) {
+        const cleanUrl = String(curUrl || "").split("?")[0].trim();
+        if (fallbackSrc && fallbackSrc.startsWith("https://") && !triedSet.has(fallbackSrc) && fallbackSrc !== cleanUrl) {
+          return fallbackSrc;
+        }
+        // TMDb Auflösungs-Fallback + SW-Cache-Bypass (?_heal=1)
+        const tmdbM = cleanUrl.match(/^https:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(w\\d+|original)(\\/[^\\s"'<>]+)$/);
+        if (tmdbM) {
+          const curSz = tmdbM[1];
+          const pathPart = tmdbM[2];
+          const altSizes = curSz === "w185"
+            ? ["w342", "w500", "original"]
+            : (curSz === "w342" ? ["w500", "original"] : (curSz === "w500" ? ["w780", "original"] : (curSz === "w780" ? ["w1280", "original"] : [])));
+          for (const nextSz of altSizes) {
+            const cand = "https://image.tmdb.org/t/p/" + nextSz + pathPart + "?_heal=1";
+            if (!triedSet.has(cand)) return cand;
+          }
+        }
+        // OMDb / Amazon High-Res Downgrade (_V1_SX1000 -> _V1_SX300)
+        if (/_V1_SX(?:700|1000|1200)\\./i.test(cleanUrl)) {
+          const downgraded = cleanUrl.replace(/_V1_SX\\d+\\./i, "_V1_SX300.");
+          if (!triedSet.has(downgraded)) return downgraded;
+        }
+        return "";
+      }
+
+      function drainCoverHealQueueClient() {
+        while (_clientCoverHealActiveCount < MAX_CONCURRENT_COVER_HEALS && _clientCoverHealQueue.length > 0) {
+          const job = _clientCoverHealQueue.shift();
+          if (!job) continue;
+          _clientCoverHealActiveCount++;
+          job().finally(() => {
+            _clientCoverHealActiveCount = Math.max(0, _clientCoverHealActiveCount - 1);
+            drainCoverHealQueueClient();
+          });
+        }
+      }
+
+      function requestServerCoverHealClient(typeCode, mediaId, opts = {}) {
+        const tc = typeCode === "s" ? "s" : "m";
+        const numId = Number(mediaId || 0);
+        if (!Number.isInteger(numId) || numId <= 0) return Promise.resolve("");
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve("");
+        const brokenUrl = String(opts.brokenUrl || "").split("?")[0].trim();
+        const size = String(opts.size || "w342").trim();
+        const cacheKey = tc + "_" + numId + "_" + (brokenUrl ? brokenUrl.slice(-36) : "missing");
+        if (_clientCoverHealResultCache.has(cacheKey)) {
+          const cached = _clientCoverHealResultCache.get(cacheKey);
+          if (cached && Number(cached.exp || 0) > Date.now()) {
+            return Promise.resolve(cached.url || "");
+          }
+          _clientCoverHealResultCache.delete(cacheKey);
+        }
+        if (_clientCoverHealInflight.has(cacheKey)) {
+          return _clientCoverHealInflight.get(cacheKey);
+        }
+
+        const p = new Promise((resolve) => {
+          const runTask = async () => {
+            try {
+              const qs = new URLSearchParams({ type: tc, id: String(numId), size });
+              if (opts.title) qs.set("title", String(opts.title).slice(0, 120));
+              if (opts.year) qs.set("year", String(opts.year).slice(0, 4));
+              if (brokenUrl && brokenUrl.startsWith("https://")) qs.set("broken", brokenUrl.slice(0, 260));
+              const res = await fetch(API_BASE + "/heal-cover?" + qs.toString(), {
+                method: "GET",
+                credentials: "omit",
+                headers: { Accept: "application/json" }
+              });
+              if (!res || !res.ok) {
+                resolve("");
+                return;
+              }
+              const data = await res.json().catch(() => null);
+              const healedUrl = (data && data.ok && data.healed && typeof data.url === "string" && data.url.startsWith("https://"))
+                ? data.url.trim()
+                : "";
+              if (!data || !data.transient) {
+                if (_clientCoverHealResultCache.size >= COVER_HEAL_MAX_ENTRIES) {
+                  const oldest = _clientCoverHealResultCache.keys().next().value;
+                  if (oldest !== undefined) _clientCoverHealResultCache.delete(oldest);
+                }
+                const ttlMs = healedUrl ? COVER_HEAL_HIT_TTL_MS : COVER_HEAL_MISS_TTL_MS;
+                _clientCoverHealResultCache.set(cacheKey, { url: healedUrl, exp: Date.now() + ttlMs });
+                schedulePersistCoverHealStorageClient();
+              }
+              if (healedUrl) {
+                syncCardPosterInDom(tc, numId, healedUrl, true);
+              }
+              resolve(healedUrl);
+            } catch (_e) {
+              resolve("");
+            }
+          };
+
+          if (_clientCoverHealQueue.length >= 28) {
+            resolve("");
+            return;
+          }
+          _clientCoverHealQueue.push(runTask);
+          drainCoverHealQueueClient();
+        }).finally(() => {
+          _clientCoverHealInflight.delete(cacheKey);
+        });
+
+        _clientCoverHealInflight.set(cacheKey, p);
+        return p;
+      }
+
+      function applyGracefulPosterSvgFallbackClient(img, meta) {
+        if (!img || !(img instanceof Element)) return;
+        img.dataset.coverHealDone = "1";
+        img.classList.remove("is-loading");
+        const isCastPhoto = img.classList.contains("detail-cast-photo") || img.classList.contains("person-spotlight-avatar");
+        if (!isCastPhoto && typeof buildPosterFallbackSvg === "function") {
+          const fbSvg = buildPosterFallbackSvg((meta && meta.title) || img.getAttribute("alt") || "", (meta && meta.typeCode === "s"));
+          img.classList.remove("is-poster-broken");
+          img.classList.add("is-loaded");
+          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+          if (wrap) wrap.classList.remove("has-poster-fallback");
+          img.src = fbSvg;
+        } else {
+          img.classList.remove("is-loaded");
+          img.classList.add("is-poster-broken");
+          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+          if (wrap) wrap.classList.add("has-poster-fallback");
+        }
+      }
+
+      function healBrokenCoverImageClient(img, reason = "error") {
+        if (!img || !(img instanceof Element)) return;
+        if (img.dataset.coverHealDone === "1") return;
+        const curSrc = String(img.getAttribute("src") || "").trim();
+        if (reason !== "missing" && curSrc.startsWith("data:image/")) return;
+
+        if (!img._coverTriedUrls) img._coverTriedUrls = new Set();
+        if (curSrc && curSrc.startsWith("http")) {
+          img._coverTriedUrls.add(curSrc);
+          img._coverTriedUrls.add(curSrc.split("?")[0]);
+        }
+
+        const meta = extractCoverMetaFromImgClient(img);
+        const step = Number(img.dataset.coverHealStep || 0);
+
+        // Tier 1: Sofortiger Client-Retry (Fallback-URL, alternative TMDb-Auflösung + SW-Bypass, Amazon-Downgrade)
+        if (reason !== "missing" && step < 2) {
+          const nextClientUrl = computeNextClientCoverRetryUrl(curSrc, meta.fallbackSrc, img._coverTriedUrls);
+          if (nextClientUrl) {
+            img.dataset.coverHealStep = String(step + 1);
+            img._coverTriedUrls.add(nextClientUrl);
+            img.classList.remove("is-poster-broken");
+            img.classList.add("is-loading");
+            img.src = nextClientUrl;
+            return;
+          }
+        }
+
+        // Tier 2: Serverseitige Selbstheilung (/api/tma/heal-cover -> D1 -> TMDb -> TVMaze -> iTunes -> OMDb + D1-Persistenz)
+        if (img.dataset.coverServerHealTried !== "1" && meta.mediaId > 0) {
+          img.dataset.coverServerHealTried = "1";
+          const isTvGrid = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+          requestServerCoverHealClient(meta.typeCode, meta.mediaId, {
+            title: meta.title,
+            year: meta.year,
+            size: isTvGrid ? "w185" : "w342",
+            brokenUrl: reason === "missing" ? "" : curSrc
+          }).then((healedUrl) => {
+            if (!img.isConnected) return;
+            if (healedUrl && !img._coverTriedUrls.has(healedUrl) && !img._coverTriedUrls.has(healedUrl.split("?")[0])) {
+              img._coverTriedUrls.add(healedUrl);
+              img._coverTriedUrls.add(healedUrl.split("?")[0]);
+              img.dataset.coverHealDone = "0";
+              img.removeAttribute("data-cover-missing");
+              img._origLazyCoverSrc = healedUrl;
+              img.classList.remove("is-poster-broken");
+              img.classList.add("is-loading");
+              const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
+              if (wrap) wrap.classList.remove("has-poster-fallback");
+              if (img.getAttribute("src") !== healedUrl) {
+                img.src = healedUrl;
+              }
+            } else if (reason !== "missing" && img.getAttribute("src") !== healedUrl) {
+              applyGracefulPosterSvgFallbackClient(img, meta);
+            }
+          });
+          return;
+        }
+
+        // Tier 3: Sauberer Titel-SVG-Fallback (niemals defektes Bild-Icon)
+        applyGracefulPosterSvgFallbackClient(img, meta);
+      }
+
+      if (typeof document !== "undefined" && !window.__tmaGlobalCoverHealListenerBound) {
+        window.__tmaGlobalCoverHealListenerBound = true;
+        document.addEventListener("error", (ev) => {
+          const target = ev && ev.target;
+          if (!target || target.tagName !== "IMG") return;
+          if (target.dataset && target.dataset.coverHealDone === "1") return;
+          const src = String(target.getAttribute("src") || "");
+          if (!src || src.startsWith("data:")) return;
+          const isManagedCover = Boolean(
+            target.classList.contains("lazy-cover-img") ||
+            target.hasAttribute("data-cover-id") ||
+            target.closest(".card-poster-wrap") ||
+            target.closest(".detail-sim-card") ||
+            src.includes("image.tmdb.org/t/p/")
+          );
+          if (!isManagedCover) return;
+          healBrokenCoverImageClient(target, "error");
+        }, true);
+      }
+
       function hydrateLazyCoverImageClient(img) {
         if (!img || !(img instanceof Element)) return;
         if (img._dwellTimer) {
@@ -5485,9 +5879,11 @@
         }
         pendingIntersectedCoversSet.delete(img);
         const targetSrc = img.getAttribute("data-lazy-src");
+        const isMissingCover = img.getAttribute("data-cover-missing") === "1";
         if (!targetSrc) {
           img.classList.remove("is-loading");
           img.classList.add("is-loaded");
+          if (isMissingCover) healBrokenCoverImageClient(img, "missing");
           return;
         }
         img._origLazyCoverSrc = targetSrc;
@@ -5499,18 +5895,21 @@
         const finalizeLoaded = () => {
           img.classList.remove("is-loading", "is-poster-broken");
           img.classList.add("is-loaded");
+          const loadedSrc = String(img.getAttribute("src") || "");
+          if (loadedSrc.startsWith("https://")) {
+            img.dataset.coverHealDone = "1";
+          }
           const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
           if (wrap) wrap.classList.remove("has-poster-fallback");
         };
-        const finalizeError = () => {
-          img.classList.remove("is-loading", "is-loaded");
-          img.classList.add("is-poster-broken");
-          const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
-          if (wrap) wrap.classList.add("has-poster-fallback");
-        };
-        img.addEventListener("load", finalizeLoaded, { once: true });
-        img.addEventListener("error", finalizeError, { once: true });
+        if (!img._coverLoadBound) {
+          img._coverLoadBound = true;
+          img.addEventListener("load", finalizeLoaded);
+        }
         img.src = targetSrc;
+        if (isMissingCover) {
+          healBrokenCoverImageClient(img, "missing");
+        }
       }
 
       let _tvCoverPruneTimer = null;

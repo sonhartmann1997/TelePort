@@ -145,10 +145,11 @@
         return { ok: false, reasonCode: "INVALID_SIGNATURE", error: "Ungültige Telegram initData Signatur (prüfe TELEGRAM_BOT_TOKEN im Worker)." };
       }
 
-      if (!userObj || !userObj.id) {
+      const verifiedUid = userObj?.id != null ? String(userObj.id).trim() : "";
+      if (!userObj || !/^\d{1,20}$/.test(verifiedUid)) {
         return { ok: false, reasonCode: "MISSING_USER", error: "Kein gültiges User-Objekt in initData" };
       }
-      return { ok: true, user: userObj };
+      return { ok: true, user: { ...userObj, id: Number(verifiedUid) } };
     } catch (e) {
       return { ok: false, reasonCode: "PARSE_ERROR", error: "Fehler bei initData-Prüfung" };
     }
@@ -161,8 +162,8 @@
     }
     try {
       const receivedHash = String(widgetData.hash || "").trim();
-      const userId = widgetData.id ? String(widgetData.id).trim() : "";
-      if (!receivedHash || !userId) {
+      const userId = widgetData.id != null ? String(widgetData.id).trim() : "";
+      if (!receivedHash || !/^\d{1,20}$/.test(userId)) {
         return { ok: false, error: "Ungültige Login-Widget Daten (id oder hash fehlt)" };
       }
 
@@ -465,7 +466,9 @@
         tmaVerifiedTokenCache.delete(cacheKey);
       }
 
-      const [payloadHex, sigHex] = token.split(".");
+      const tokenParts = token.split(".");
+      if (tokenParts.length !== 2) return null;
+      const [payloadHex, sigHex] = tokenParts;
       if (!payloadHex || !sigHex) return null;
       const enc = new TextEncoder();
       const payloadBytes = enc.encode(payloadHex);
@@ -528,19 +531,23 @@
             authFailureReason: null
           };
         }
+        const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
         const dbRow = await getUserByTelegramIdFromD1(env, verifiedToken.telegramId).catch(() => null);
+        // Nur ohne aktives D1 (KV-/Sandbox-Modus) dürfen Token-Flags als Fallback dienen.
+        // Ist D1 aktiv und der Nutzer existiert dort nicht mehr, keine alten Privilegien aus dem Token wiederherstellen (env.ADMIN_IDS bleibt via formatUserRowForClient erhalten).
+        const allowTokenRoleFallback = !hasD1;
         const userProfile = formatUserRowForClient(
           dbRow || {
             telegram_id: verifiedToken.telegramId,
             tg_username: verifiedToken.tgUsername || "",
             first_name: verifiedToken.firstName || "",
-            is_admin: verifiedToken.isAdmin ? 1 : 0,
-            is_vip: verifiedToken.isVip ? 1 : 0
+            is_admin: allowTokenRoleFallback && verifiedToken.isAdmin ? 1 : 0,
+            is_vip: allowTokenRoleFallback && verifiedToken.isVip ? 1 : 0
           },
           env
         );
-        if (userProfile && !dbRow && verifiedToken.isAdmin) userProfile.isAdmin = true;
-        if (userProfile && !dbRow && verifiedToken.isVip) userProfile.isVip = true;
+        if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isAdmin) userProfile.isAdmin = true;
+        if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isVip) userProfile.isVip = true;
         return {
           isAuthenticated: true,
           isGuest: false,
@@ -556,7 +563,7 @@
 
     const rawInitData = request.headers.get("X-Telegram-Init-Data") || "";
     const effectiveBotToken = String(env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim();
-    if (rawInitData && effectiveBotToken) {
+    if (rawInitData) {
       const verifiedInit = await verifyTelegramInitDataHmac(rawInitData, effectiveBotToken, env);
       if (verifiedInit.ok && verifiedInit.user) {
         const userProfile = await upsertTelegramUserInD1(env, verifiedInit.user);
@@ -571,8 +578,6 @@
         };
       }
       failureReasons.push(verifiedInit?.reasonCode ? `initData_${verifiedInit.reasonCode.toLowerCase()}` : "invalid_init_data");
-    } else if (rawInitData && !effectiveBotToken) {
-      failureReasons.push("missing_bot_token");
     }
 
     let rawLaunchToken = request.headers.get("X-Telegram-Launch-Token") || "";
@@ -1918,6 +1923,23 @@
         color: #0f172a;
         border-color: #cbd5e1;
       }
+      body[data-theme="light"] .catalog-back-to-top-fab,
+      body[data-theme="light"] #smartPageIndicatorBtn {
+        background: rgba(255, 255, 255, 0.94);
+        border-color: #cbd5e1;
+        color: #0f172a;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+      }
+      body[data-theme="light"] .catalog-back-to-top-fab:hover,
+      body[data-theme="light"] .catalog-back-to-top-fab.spatial-focus,
+      body[data-theme="light"] #smartPageIndicatorBtn.is-scrolling-active,
+      body[data-theme="light"] #smartPageIndicatorBtn:hover,
+      body[data-theme="light"] #smartPageIndicatorBtn.spatial-focus {
+        background: #0284c7;
+        border-color: #0284c7;
+        color: #ffffff;
+        box-shadow: 0 10px 26px rgba(2, 132, 199, 0.28);
+      }
       body[data-theme="light"] .modal-hero-banner h2,
       body[data-theme="light"] .modal-hero-banner h2 span {
         color: #ffffff !important;
@@ -1951,12 +1973,18 @@
       body[data-theme="light"] .modal-body [style*="background:#14141d"],
       body[data-theme="light"] .modal-body [style*="background:#141414"],
       body[data-theme="light"] .modal-body [style*="background:#09090d"],
+      body[data-theme="light"] .modal-body [style*="background:rgba(15,23,42"],
+      body[data-theme="light"] .modal-body [style*="background:rgba(2,6,23"],
+      body[data-theme="light"] .modal-body [style*="background:rgba(30,41,59"],
+      body[data-theme="light"] .modal-body [style*="background:rgba(255,255,255,0.04)"],
       body[data-theme="light"] .detail-content-body [style*="background:#090d16"],
       body[data-theme="light"] .detail-content-body [style*="background:#14141c"],
       body[data-theme="light"] .detail-content-body [style*="background:#14141d"],
       body[data-theme="light"] .detail-content-body [style*="background:#141414"],
       body[data-theme="light"] .detail-content-body [style*="background:#09090d"],
       body[data-theme="light"] .detail-content-body [style*="background:rgba(15,23,42"],
+      body[data-theme="light"] .detail-content-body [style*="background:rgba(2,6,23"],
+      body[data-theme="light"] .detail-content-body [style*="background:rgba(30,41,59"],
       body[data-theme="light"] .panel-box [style*="background:#141414"],
       body[data-theme="light"] .panel-box [style*="background:#101015"],
       body[data-theme="light"] .panel-box [style*="background:#101016"],
@@ -1975,10 +2003,13 @@
       body[data-theme="light"] .panel-box [style*="background:#0d131f"],
       body[data-theme="light"] .panel-box [style*="background:#141b2d"],
       body[data-theme="light"] .panel-box [style*="background:rgba(15,23,42"],
+      body[data-theme="light"] .panel-box [style*="background:rgba(2,6,23"],
+      body[data-theme="light"] .panel-box [style*="background:rgba(30,41,59"],
       body[data-theme="light"] .submodal-box [style*="background:#090d16"],
       body[data-theme="light"] .submodal-box [style*="background:#101015"],
       body[data-theme="light"] .submodal-box [style*="background:#141414"],
-      body[data-theme="light"] .submodal-box [style*="background:rgba(15,23,42"] {
+      body[data-theme="light"] .submodal-box [style*="background:rgba(15,23,42"],
+      body[data-theme="light"] .submodal-box [style*="background:rgba(2,6,23"] {
         background: #f8fafc !important;
         color: #0f172a !important;
         border-color: #cbd5e1 !important;
@@ -2006,23 +2037,61 @@
       body[data-theme="light"] .submodal-box [style*="color:#fff"]:not(.btn):not(.ep-code-badge) {
         color: #0f172a !important;
       }
+      body[data-theme="light"] .panel-box .tp-dark-showcase-card [style*="color:#f8fafc"],
+      body[data-theme="light"] .panel-box .tp-dark-showcase-card [style*="color:#e2e8f0"],
+      body[data-theme="light"] .panel-box .tp-dark-showcase-card [style*="color:#cbd5e1"],
+      body[data-theme="light"] .panel-box .tp-dark-showcase-card [style*="color:#fff"]:not(.btn):not(.ep-code-badge),
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#f8fafc"],
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#e2e8f0"],
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#cbd5e1"],
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#fff"]:not(.btn):not(.ep-code-badge) {
+        color: #f8fafc !important;
+      }
       body[data-theme="light"] .modal-body [style*="color:#fde68a"],
+      body[data-theme="light"] .modal-body [style*="color:#fde047"],
+      body[data-theme="light"] .modal-body [style*="color:#fcd34d"],
+      body[data-theme="light"] .modal-body [style*="color:#fbbf24"],
       body[data-theme="light"] .detail-content-body [style*="color:#fde68a"],
+      body[data-theme="light"] .detail-content-body [style*="color:#fde047"],
+      body[data-theme="light"] .detail-content-body [style*="color:#fcd34d"],
+      body[data-theme="light"] .detail-content-body [style*="color:#fbbf24"],
       body[data-theme="light"] .panel-box [style*="color:#fde68a"],
+      body[data-theme="light"] .panel-box [style*="color:#fde047"],
+      body[data-theme="light"] .panel-box [style*="color:#fcd34d"],
+      body[data-theme="light"] .panel-box [style*="color:#fbbf24"]:not(.btn),
       body[data-theme="light"] .sidebar-body [style*="color:#fde68a"],
-      body[data-theme="light"] .submodal-box [style*="color:#fde68a"] {
+      body[data-theme="light"] .submodal-box [style*="color:#fde68a"],
+      body[data-theme="light"] .submodal-box [style*="color:#fde047"],
+      body[data-theme="light"] .submodal-box [style*="color:#fbbf24"],
+      body[data-theme="light"] .worker-health-monitor-mount [style*="color:#fde68a"] {
         color: #92400e !important;
       }
       body[data-theme="light"] .modal-body [style*="color:#6ee7b7"],
+      body[data-theme="light"] .modal-body [style*="color:#86efac"],
+      body[data-theme="light"] .modal-body [style*="color:#34d399"],
       body[data-theme="light"] .detail-content-body [style*="color:#6ee7b7"],
+      body[data-theme="light"] .detail-content-body [style*="color:#86efac"],
+      body[data-theme="light"] .detail-content-body [style*="color:#34d399"],
       body[data-theme="light"] .panel-box [style*="color:#6ee7b7"],
-      body[data-theme="light"] .submodal-box [style*="color:#6ee7b7"] {
+      body[data-theme="light"] .panel-box [style*="color:#86efac"],
+      body[data-theme="light"] .panel-box [style*="color:#34d399"],
+      body[data-theme="light"] .submodal-box [style*="color:#6ee7b7"],
+      body[data-theme="light"] .submodal-box [style*="color:#86efac"],
+      body[data-theme="light"] .submodal-box [style*="color:#34d399"],
+      body[data-theme="light"] .worker-health-monitor-mount [style*="color:#34d399"] {
         color: #065f46 !important;
+      }
+      body[data-theme="light"] .panel-box [style*="color:#fca5a5"],
+      body[data-theme="light"] .panel-box [style*="color:#fda4af"],
+      body[data-theme="light"] .panel-box [style*="color:#fb7185"]:not(.btn),
+      body[data-theme="light"] .worker-health-monitor-mount [style*="color:#fda4af"] {
+        color: #9f1239 !important;
       }
       body[data-theme="light"] .modal-body [style*="color:#7dd3fc"],
       body[data-theme="light"] .detail-content-body [style*="color:#7dd3fc"],
       body[data-theme="light"] .detail-content-body [style*="color:#38bdf8"],
       body[data-theme="light"] .panel-box [style*="color:#7dd3fc"],
+      body[data-theme="light"] .panel-box [style*="color:#93c5fd"],
       body[data-theme="light"] .panel-box [style*="color:#00f0ff"],
       body[data-theme="light"] .panel-box [style*="color:#00e5ff"],
       body[data-theme="light"] .panel-box [style*="color:#38bdf8"],
@@ -2030,13 +2099,24 @@
       body[data-theme="light"] .submodal-box [style*="color:#38bdf8"] {
         color: #0369a1 !important;
       }
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#38bdf8"],
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#00f0ff"] {
+        color: #38bdf8 !important;
+      }
       body[data-theme="light"] .modal-body [style*="color:#c4b5fd"],
+      body[data-theme="light"] .modal-body [style*="color:#e9d5ff"],
       body[data-theme="light"] .detail-content-body [style*="color:#c4b5fd"],
+      body[data-theme="light"] .detail-content-body [style*="color:#e9d5ff"],
       body[data-theme="light"] .panel-box [style*="color:#c4b5fd"],
       body[data-theme="light"] .panel-box [style*="color:#e9d5ff"],
+      body[data-theme="light"] .panel-box [style*="color:#a5b4fc"],
       body[data-theme="light"] .sidebar-body [style*="color:#c4b5fd"],
-      body[data-theme="light"] .submodal-box [style*="color:#c4b5fd"] {
+      body[data-theme="light"] .submodal-box [style*="color:#c4b5fd"],
+      body[data-theme="light"] .submodal-box [style*="color:#e9d5ff"] {
         color: #4338ca !important;
+      }
+      body[data-theme="light"] .tp-meter-track {
+        background: #e2e8f0 !important;
       }
       body[data-theme="light"] .btn.red,
       body[data-theme="light"] .btn.danger:hover,

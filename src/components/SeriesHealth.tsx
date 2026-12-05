@@ -361,7 +361,7 @@ export const SeriesHealth: React.FC<SeriesHealthProps> = ({ workerCode }) => {
               );
               if (computed.hasMultiEpisodeGap) sHasMulti = true;
               return {
-                seasonNumber: Number(sn.seasonNumber || 1),
+                seasonNumber: sn.seasonNumber !== undefined && sn.seasonNumber !== null && sn.seasonNumber !== '' && Number.isFinite(Number(sn.seasonNumber)) ? Number(sn.seasonNumber) : 1,
                 presentEpisodes: sn.presentEpisodes || [],
                 prereleaseEpisodes: sn.prereleaseEpisodes || [],
                 maxUploadedEp: computed.maxUploadedEp,

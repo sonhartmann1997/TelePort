@@ -631,7 +631,7 @@
             ...item,
             _typeCode: "s",
             _baseTitleForConf: trailingBaseTitle,
-            _inferredSeason: parsed?.season || 1,
+            _inferredSeason: parsed?.season ?? 1,
             _inferredEpisode: parsed?.episode || (!endsWithSameNum ? trailingEpNum : null),
             _confidenceBoost: 12
           });
@@ -668,7 +668,7 @@
           let verifiedEpTitle = midEpTitle;
           let epVerifiedBoost = 0;
           try {
-            const s1 = await fetchSeasonDetails(env, item.id, parsed?.season || 1);
+            const s1 = await fetchSeasonDetails(env, item.id, parsed?.season ?? 1);
             const eps = Array.isArray(s1?.episodes) ? s1.episodes : [];
             if (eps.length > 0) {
               const byTitle = eps.find(e => {
@@ -691,7 +691,7 @@
             ...item,
             _typeCode: "s",
             _baseTitleForConf: midBaseTitle,
-            _inferredSeason: parsed?.season || 1,
+            _inferredSeason: parsed?.season ?? 1,
             _inferredEpisode: verifiedEpNum,
             _inferredEpisodeTitle: verifiedEpTitle,
             _confidenceBoost: epVerifiedBoost
@@ -803,7 +803,7 @@
           title: String(item.title || item.name || "Unbekannt").trim(),
           originalTitle: String(item.original_title || item.original_name || "").trim(),
           year: (rawDate.split("-")[0]) || "k.A.",
-          poster: item.poster_path ? `https://image.tmdb.org/t/p/w185${item.poster_path}` : "",
+          poster: resolvePosterUrl(item.poster_path, "w185", item.external_poster_url || "") || "",
           voteAverage: Number(item.vote_average || 0).toFixed(1),
           voteCount: Number(item.vote_count || 0),
           popularity: Number(item.popularity || 0),
@@ -828,9 +828,9 @@
         options._fallbackAlreadyChecked = true;
       }
       const fbParsed = (trailingBaseTitle && trailingEpNum)
-        ? { ...parsed, cleanTitle: trailingBaseTitle, isSeries: true, season: parsed?.season || 1, episode: parsed?.episode || trailingEpNum }
+        ? { ...parsed, cleanTitle: trailingBaseTitle, isSeries: true, season: parsed?.season ?? 1, episode: parsed?.episode || trailingEpNum }
         : (midBaseTitle && midEpNum)
-          ? { ...parsed, cleanTitle: midBaseTitle, isSeries: true, season: parsed?.season || 1, episode: parsed?.episode || midEpNum, episodeTitle: midEpTitle || parsed?.episodeTitle }
+          ? { ...parsed, cleanTitle: midBaseTitle, isSeries: true, season: parsed?.season ?? 1, episode: parsed?.episode || midEpNum, episodeTitle: midEpTitle || parsed?.episodeTitle }
           : parsed;
       const fbForceType = strictMovieWithYearLock
         ? "m"
@@ -862,11 +862,11 @@
                   title: String(bItem.title || bItem.name || fbHit.title).trim(),
                   originalTitle: String(bItem.original_title || bItem.original_name || "").trim(),
                   year: (bRawDate.split("-")[0]) || fbHit.year || "k.A.",
-                  poster: bItem.poster_path ? `https://image.tmdb.org/t/p/w185${bItem.poster_path}` : (fbHit.poster || ""),
+                  poster: resolvePosterUrl(bItem.poster_path, "w185", bItem.external_poster_url || fbHit.poster || "") || "",
                   voteAverage: Number(bItem.vote_average || 0).toFixed(1),
                   popularity: Number(bItem.popularity || 60),
                   confidence: bConf,
-                  inferredSeason: (parsed?.season || trailingEpMatch || midEpMatch) ? (parsed?.season || 1) : null,
+                  inferredSeason: (parsed?.season !== undefined && parsed?.season !== null || trailingEpMatch || midEpMatch) ? (parsed?.season ?? 1) : null,
                   inferredEpisode: parsed?.episode || trailingEpNum || midEpNum || null,
                   inferredEpisodeTitle: midEpTitle || parsed?.episodeTitle || null,
                   source: "TMDb"
@@ -888,7 +888,7 @@
             voteAverage: Number(fbHit.vote_average || 0).toFixed(1),
             popularity: 50,
             confidence: fbHit.confidence || 76,
-            inferredSeason: fbHit.typeCode === "s" ? (parsed?.season || 1) : null,
+            inferredSeason: fbHit.typeCode === "s" ? (parsed?.season ?? 1) : null,
             inferredEpisode: fbHit.typeCode === "s" ? (parsed?.episode || trailingEpNum || midEpNum || null) : null,
             inferredEpisodeTitle: fbHit.typeCode === "s" ? (midEpTitle || parsed?.episodeTitle || null) : null,
             source: fbHit.source || "Fallback"
@@ -946,7 +946,7 @@
           );
           const pPath = imgData?.posters?.[0]?.file_path || "";
           if (pPath) {
-            cand.poster = `https://image.tmdb.org/t/p/w185${pPath}`;
+            cand.poster = resolvePosterUrl(pPath, "w185", "") || "";
           }
         }
       }
@@ -978,9 +978,9 @@
     let effectiveFileMeta = fileMeta ? { ...fileMeta } : null;
     let forceTypeCode = null;
     if (typeof rawEntry === "object" && rawEntry !== null) {
-      if (rawEntry.type === "series" || rawEntry.type === "tv" || rawEntry.typeCode === "s" || rawEntry.isSeries === true || rawEntry.season || rawEntry.episode) {
+      if (rawEntry.type === "series" || rawEntry.type === "tv" || rawEntry.typeCode === "s" || rawEntry.isSeries === true || (rawEntry.season !== undefined && rawEntry.season !== null) || rawEntry.episode) {
         parsed.isSeries = true;
-        parsed.season = Number(rawEntry.manualSeason || parsed.season || rawEntry.season || 1);
+        parsed.season = Number(rawEntry.manualSeason ?? parsed.season ?? rawEntry.season ?? 1);
         parsed.episode = Number(rawEntry.manualEpisode || parsed.episode || rawEntry.episode || 1);
         if (rawEntry.episodeEnd || parsed.episodeEnd) {
           parsed.episodeEnd = Number(rawEntry.episodeEnd || parsed.episodeEnd);
@@ -1203,7 +1203,7 @@
         if (resolvedTypeCode === "s" && (candidates[0].inferredEpisode || !parsed.hasExplicitEpisodePattern)) {
           parsed.isSeries = true;
           if (candidates[0].inferredEpisode) {
-            parsed.season = candidates[0].inferredSeason || parsed.season || 1;
+            parsed.season = candidates[0].inferredSeason ?? parsed.season ?? 1;
             parsed.episode = candidates[0].inferredEpisode;
           }
           if (candidates[0].inferredEpisodeTitle && !parsed.episodeTitle) {
@@ -1222,13 +1222,13 @@
       if (rawTailMatch) {
         const tailNum = parseInt(rawTailMatch[1], 10);
         if (tailNum >= 1 && tailNum <= 99) {
-          parsed.season = parsed.season || 1;
+          parsed.season = parsed.season ?? 1;
           parsed.episode = tailNum;
         }
       } else if (rawMidMatch) {
         const midNum = parseInt(rawMidMatch[2], 10);
         if (midNum >= 1 && midNum <= 99) {
-          parsed.season = parsed.season || 1;
+          parsed.season = parsed.season ?? 1;
           parsed.episode = midNum;
           if (!parsed.episodeTitle && rawMidMatch[3]) parsed.episodeTitle = rawMidMatch[3].trim();
         }
@@ -2329,10 +2329,10 @@
         if (item.cleanTitle && item.cleanTitle !== "Unbekannt") {
           parsed.cleanTitle = cleanMediaTitle(item.cleanTitle) || item.cleanTitle;
         }
-        if (item.type === "series" || item.type === "tv" || item.isSeries === true || item.season || item.episode) {
+        if (item.type === "series" || item.type === "tv" || item.isSeries === true || (item.season !== undefined && item.season !== null) || item.episode) {
           parsed.isSeries = true;
           // Dateiname hat Vorrang vor Caption-Tippfehlern (z.B. ID 911: "Queen of the South S01E13.mp4" vs. Caption "S01E3"):
-          parsed.season = Number(parsed.season || item.season || 1);
+          parsed.season = Number(parsed.season ?? item.season ?? 1);
           parsed.episode = Number(parsed.episode || item.episode || 1);
           if (item.episodeEnd || parsed.episodeEnd) parsed.episodeEnd = Number(parsed.episodeEnd || item.episodeEnd);
         } else if (item.isSeries === false) {
@@ -2369,7 +2369,7 @@
       const durationSec = Number((typeof item === "object" && (item.duration_sec || item.duration_seconds || item.duration)) || 0);
       const partSuffix = String(parsed.part || "").toUpperCase();
 
-      const workKey = `${item?.tmdb_id ? `id_${item.tmdb_id}` : normTitle}|${parsed.year || ""}|${parsed.isSeries ? `s_${parsed.season || 1}_${parsed.episode || 1}` : "m"}`;
+      const workKey = `${item?.tmdb_id ? `id_${item.tmdb_id}` : normTitle}|${parsed.year || ""}|${parsed.isSeries ? `s_${parsed.season ?? 1}_${parsed.episode || 1}` : "m"}`;
       // Nur bei identischer Dateigröße + Dauer + Dateiname + Part als exaktes Duplikat filtern (CD2 / -002 wird niemals verworfen!)
       const exactKey = (fileSizeBytes > 0 || durationSec > 0)
         ? `file|${rawFileNameKey}|sz:${fileSizeBytes}|dur:${durationSec}|part:${partSuffix}`
@@ -7072,7 +7072,7 @@
         if (resolved.ingestStatus === "merged_quality") {
           try {
             const existingFiles = resolved.typeCode === "s"
-              ? await getEpisodeFilesFromD1(env, resolved.tmdbId, resolved.season || 1, resolved.episode || 1)
+              ? await getEpisodeFilesFromD1(env, resolved.tmdbId, resolved.season ?? 1, resolved.episode || 1)
               : await getMovieFilesFromD1(env, resolved.tmdbId, false);
             for (const f of (existingFiles || [])) {
               if (String(f.telegram_file_id || "") === String(srcRow.payload?.telegram_file_id || "")) continue;
@@ -7132,7 +7132,7 @@
         lastResolvedRef = {
           typeCode: resolved.typeCode,
           tmdbId: resolved.tmdbId,
-          season: resolved.season || 1,
+          season: resolved.season ?? 1,
           episode: resolved.episode || 1,
           fileId: srcRow.payload?.telegram_file_id || "",
           title: resolved.cleanTitle
@@ -7636,7 +7636,7 @@
         if (resolved.ingestStatus === "merged_quality") {
           try {
             const existingFiles = resolved.typeCode === "s"
-              ? await getEpisodeFilesFromD1(env, resolved.tmdbId, resolved.season || 1, resolved.episode || 1)
+              ? await getEpisodeFilesFromD1(env, resolved.tmdbId, resolved.season ?? 1, resolved.episode || 1)
               : await getMovieFilesFromD1(env, resolved.tmdbId, false);
             for (const f of (existingFiles || [])) {
               if (String(f.telegram_file_id || "") === String(srcRow.payload?.telegram_file_id || "")) continue;
@@ -7696,7 +7696,7 @@
         lastResolvedRef = {
           typeCode: resolved.typeCode,
           tmdbId: resolved.tmdbId,
-          season: resolved.season || 1,
+          season: resolved.season ?? 1,
           episode: resolved.episode || 1,
           fileId: srcRow.payload?.telegram_file_id || "",
           title: resolved.cleanTitle
@@ -7887,8 +7887,8 @@
         const stagedRes = await stageGroupOrChannelMessageIfEnabled(env, message);
         stagedEnabled = Boolean(stagedRes?.enabled);
       }
-      // Passive tg_export_ Ernte nur in NICHT aktivierten Gruppen (in aktivierten Chats speichert Stufe 2 die echte file_id direkt -> spart 2 D1-Writes pro Video!)
-      if (!stagedEnabled && videoObj && Number(chatId) < 0 && message.message_id && videoObj.file_id) {
+      // Passive tg_export_ Ernte nur für den Haupt-Bot in NICHT aktivierten Gruppen (Custom-Bot file_ids sind bot-spezifisch und dürfen D1 niemals überschreiben!)
+      if (!env._isCustomBotWebhook && !stagedEnabled && videoObj && Number(chatId) < 0 && message.message_id && videoObj.file_id) {
         const rawChannelId = String(chatId).replace(/^-100/, "").replace(/^-/, "");
         const candidateExportId = `tg_export_${rawChannelId}_${message.message_id}`;
         await replaceExportFileIdInD1(env, candidateExportId, videoObj.file_id, videoObj.file_unique_id || null);
@@ -7919,7 +7919,7 @@
           `Deine Datei \`${escapeMd(docObj.file_name || "result.json")}\` ist *${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB* groß.\n\n` +
           `📌 *Telegram Bot-API Limit:* Bots dürfen über Telegram maximal *20 MB* direkt herunterladen.\n` +
           `🚀 *Lösung für 100.000+ Einträge (bis 500 MB+):*\n` +
-          `Öffne die **TelePort Mini-App ▸ 👑 Admin ▸ 📦 Backup-Import (100k+)**. Dort werden Formatfehler automatisch repariert, Duplikate gefiltert und unsichere Treffer im **Korrektur-Tab** angezeigt!`,
+          `Öffne die *TelePort Mini-App ▸ 👑 Admin ▸ 📦 Backup-Import (100k+)*. Dort werden Formatfehler automatisch repariert, Duplikate gefiltert und unsichere Treffer im *Korrektur-Tab* angezeigt!`,
           { reply_markup: { inline_keyboard: [buildFooterRow(chatId, true)] } }
         );
         return true;
@@ -8126,7 +8126,7 @@
         const boundOk = await attachSubtitleToMediaInD1(env, lastTarget, subItem);
         if (boundOk) {
           const seInfo = lastTarget.typeCode === "s"
-            ? ` (S${String(lastTarget.season || 1).padStart(2, "0")}E${String(lastTarget.episode || 1).padStart(2, "0")})`
+            ? ` (S${String(lastTarget.season ?? 1).padStart(2, "0")}E${String(lastTarget.episode || 1).padStart(2, "0")})`
             : "";
           await sendMessage(
             chatId,
@@ -8172,7 +8172,7 @@
       const ingestedRef = {
         typeCode: resolved.typeCode,
         tmdbId: resolved.tmdbId,
-        season: resolved.season || 1,
+        season: resolved.season ?? 1,
         episode: resolved.episode || 1,
         fileId: videoObj.file_id,
         title: resolved.cleanTitle
@@ -8329,8 +8329,8 @@
         // (In aktivierten Auto-Ingest-Gruppen spart das 2 D1-Writes pro Antwort/Untertitel-Reply!)
         const repliedDoc = message.reply_to_message?.document || null;
         const repliedVideo = message.reply_to_message?.video || (repliedDoc && (/^video\//i.test(repliedDoc.mime_type || "") || /\.(?:mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|mk3d)$/i.test(String(repliedDoc.file_name || ""))) ? repliedDoc : null);
-        if (repliedVideo && repliedVideo.file_id && Number(chatId) < 0 && message.reply_to_message?.message_id) {
-          const skipExportHarvest = !env._isCustomBotWebhook && await isAutoIngestChatEnabled(env, chatId);
+        if (!env._isCustomBotWebhook && repliedVideo && repliedVideo.file_id && Number(chatId) < 0 && message.reply_to_message?.message_id) {
+          const skipExportHarvest = await isAutoIngestChatEnabled(env, chatId);
           if (!skipExportHarvest) {
             const rawChannelId = String(chatId).replace(/^-100/, "").replace(/^-/, "");
             const exportKey = `tg_export_${rawChannelId}_${message.reply_to_message.message_id}`;
@@ -8702,7 +8702,7 @@
             await showUniversalWhereToSearchMenu(env, chatId, {
               kind: "ep",
               seriesId: parts[1],
-              seasonNumber: parseInt(parts[2], 10) || 1,
+              seasonNumber: Number.isFinite(parseInt(parts[2], 10)) && parseInt(parts[2], 10) >= 0 ? parseInt(parts[2], 10) : 1,
               episodeNumber: parseInt(parts[3], 10) || 1
             }, null);
             return;
@@ -8758,7 +8758,8 @@
           if (startParam.startsWith("ep_")) {
             const parts = startParam.split("_");
             const seriesId = parts[1];
-            const seasonNum = parseInt(parts[2], 10) || 1;
+            const parsedSeasonNum = parseInt(parts[2], 10);
+            const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
             const viewMode = parts[3] || "all";
             const pageNum = parseInt(parts[4], 10) || 1;
             await showSeriesEpisodes(env, chatId, seriesId, seasonNum, viewMode, pageNum, null);
@@ -8769,7 +8770,8 @@
           if (startParam.startsWith("epsv_")) {
             const parts = startParam.split("_");
             const seriesId = parts[1];
-            const seasonNum = parseInt(parts[2], 10) || 1;
+            const parsedSeasonNum = parseInt(parts[2], 10);
+            const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
             const epNum = parseInt(parts[3], 10) || 1;
             const explicitPage = parseInt(parts[4], 10) || 0;
             const res = await saveEpisodeById(env, chatId, seriesId, seasonNum, epNum);
@@ -8787,7 +8789,8 @@
           if (startParam.startsWith("eptg_")) {
             const parts = startParam.split("_");
             const seriesId = parts[1];
-            const seasonNum = parseInt(parts[2], 10) || 1;
+            const parsedSeasonNum = parseInt(parts[2], 10);
+            const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
             const epNum = parseInt(parts[3], 10) || 1;
             const explicitPage = parseInt(parts[4], 10) || 1;
             const listCtx = memoryFallback.get(`active_list_ctx_${chatId}`);
@@ -8950,7 +8953,14 @@
           }
 
           if (startParam.startsWith("search_")) {
-            const rawQ = decodeURIComponent(startParam.replace("search_", "")).trim();
+            const rawSearchSlice = startParam.replace("search_", "");
+            let rawQ = rawSearchSlice;
+            try {
+              rawQ = decodeURIComponent(rawSearchSlice);
+            } catch (_e) {
+              rawQ = rawSearchSlice;
+            }
+            rawQ = String(rawQ || "").trim();
             if (rawQ) {
               await saveSearchState(env, chatId, rawQ, 1, 0, 0, 0, "pop_desc", false);
               await displaySearchResults(env, chatId, rawQ, 1, null, "pop_desc", false);
@@ -9249,7 +9259,9 @@
             contentType: saveType === "s" ? "series" : "movie",
             releaseDate: details.releaseDate || "",
             vote_average: details.vote_average || 0,
+            poster: resolvePosterUrl(details.poster_path, "w185", details.external_poster_url || ""),
             poster_path: details.poster_path || "",
+            external_poster_url: details.external_poster_url || "",
             genres: details.genres || "",
             fsk: details.fsk || "",
             overview: details.overview || ""
@@ -10481,7 +10493,8 @@
         if (data.startsWith("ep_")) {
           const parts = data.split("_");
           const seriesId = parts[1];
-          const seasonNum = parseInt(parts[2], 10) || 1;
+          const parsedSeasonNum = parseInt(parts[2], 10);
+          const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
           const viewMode = parts[3] || "all";
           const pageNum = parseInt(parts[4], 10) || 1;
           await answerCallbackQuery(cq.id, "📺 Lade Episodenliste...");
@@ -10497,7 +10510,8 @@
         if (data.startsWith("epsv_")) {
           const parts = data.split("_");
           const seriesId = parts[1];
-          const seasonNum = parseInt(parts[2], 10) || 1;
+          const parsedSeasonNum = parseInt(parts[2], 10);
+          const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
           const epNum = parseInt(parts[3], 10) || 1;
           const res = await saveEpisodeById(env, chatId, seriesId, seasonNum, epNum);
           await answerCallbackQuery(
@@ -10514,7 +10528,8 @@
         if (data.startsWith("epall_")) {
           const parts = data.split("_");
           const seriesId = parts[1];
-          const seasonNum = parseInt(parts[2], 10) || 1;
+          const parsedSeasonNum = parseInt(parts[2], 10);
+          const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
           const [sDetails, seasonData, folders, list] = await Promise.all([
             fetchSeriesDetails(env, seriesId),
             fetchSeasonDetails(env, seriesId, seasonNum),

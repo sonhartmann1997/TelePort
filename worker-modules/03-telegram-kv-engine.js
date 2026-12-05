@@ -754,6 +754,7 @@
       // (gleicher Ziel-Chat, Topic, Bot-Token & Quell-Kanal mit strikt aufsteigenden message_ids -> 1 API-Call statt N!)
       const handledJobIds = new Set();
       let idx = 0;
+      let hitFloodWait429 = false;
       while (idx < dueJobs.length) {
         const firstJob = dueJobs[idx];
         const firstRef = parseTgExportRef(firstJob?.fileId, env, firstJob?.sourceBridgeChatId);
@@ -840,12 +841,15 @@
               idx = look;
               continue;
             } else if (batchRes && batchRes.throttled429) {
+              const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+              const retryUntil = Math.max(Date.now() + 2000, safeFloodUntil);
               group.forEach(j => {
                 handledJobIds.add(j.id);
                 j.status = "queued";
-                j.scheduledAt = Math.max(Date.now() + 2000, antiSpamState.floodWaitUntil);
+                j.scheduledAt = retryUntil;
                 j.reason = `429 retry_after (${batchRes.retryAfter || 5}s)`;
               });
+              hitFloodWait429 = true;
               break;
             } else {
               // Fallback: Einzeln versuchen (z. B. falls 1 gelöschte Nachricht im Batch war)
@@ -860,7 +864,12 @@
       }
 
       for (const job of dueJobs) {
+        if (hitFloodWait429) break;
         if (handledJobIds.has(job.id)) continue;
+        const safeLoopFlood = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+        if (!forceImmediate && safeLoopFlood > Date.now()) {
+          break;
+        }
         job.status = "sending";
         job.attempts = (job.attempts || 0) + 1;
         const startMs = Date.now();
@@ -870,13 +879,14 @@
 
         try {
           const effectiveToken = getBotToken(env, job.customBotToken);
-          if (!effectiveToken || job.fileId.startsWith("sim_burst_")) {
+          const safeFileId = String(job.fileId || "");
+          if (!effectiveToken || safeFileId.startsWith("sim_burst_")) {
             // Sandbox- oder Simulations-Job
             simulated = true;
             deliveredOk = true;
             recordActualTelegramSendSlot(job.chatId);
-          } else if (job.fileId.startsWith("tmdb_card_")) {
-            const msgRes = await tgApi({ ...env, TELEGRAM_BOT_TOKEN: effectiveToken }).sendMessage(
+          } else if (safeFileId.startsWith("tmdb_card_")) {
+            const msgRes = await tgApi({ ...env, TELEGRAM_BOT_TOKEN: effectiveToken, BOT_TOKEN: effectiveToken }).sendMessage(
               job.chatId,
               job.caption || `🎬 *${escapeMd(job.title)}*`,
               job.targetTopicId && /^\d+$/.test(job.targetTopicId)
@@ -886,9 +896,10 @@
             deliveredOk = Boolean(msgRes && !msgRes._throttled429);
             if (msgRes && msgRes._throttled429) {
               errorMsg = `429 retry_after (${msgRes.retryAfter || 5}s)`;
+              hitFloodWait429 = true;
             }
           } else {
-            const sent = await tgApi(env).deliverMediaOrCopyFromSource(job.chatId, job.fileId, job.caption, {
+            const sent = await tgApi(env).deliverMediaOrCopyFromSource(job.chatId, safeFileId, job.caption, {
               customBotToken: job.customBotToken,
               messageThreadId: job.targetTopicId,
               sourceBridgeChatId: job.sourceBridgeChatId,
@@ -900,6 +911,15 @@
               _fromAntiSpamQueue: true
             });
             deliveredOk = Boolean(sent && sent.ok);
+            if (!deliveredOk) {
+              const curFlood = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+              if (curFlood > Date.now()) {
+                errorMsg = `429 retry_after (${antiSpamState.lastRetryAfterSec || 5}s)`;
+                hitFloodWait429 = true;
+              } else if (sent && (sent.error || sent.description)) {
+                errorMsg = String(sent.error || sent.description).slice(0, 180);
+              }
+            }
           }
         } catch (err) {
           errorMsg = err?.message || "Queue-Versand fehlgeschlagen";
@@ -948,9 +968,12 @@
           // Bei 429 oder temporärem Fehler erneut für später einplanen (max 3 Versuche)
           if (job.attempts < 3) {
             job.status = "queued";
-            const extraWait = Math.max(2000, antiSpamState.floodWaitUntil - Date.now(), 1500 * job.attempts);
+            const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+            const floodDelta = Math.max(0, safeFloodUntil - Date.now());
+            const extraWait = Math.max(2000, floodDelta, 1500 * job.attempts);
             job.scheduledAt = Date.now() + extraWait;
             job.reason = errorMsg || `Retry #${job.attempts} nach Anti-Spam Pause`;
+            if (hitFloodWait429) break;
           } else {
             antiSpamState.queue = antiSpamState.queue.filter(q => q.id !== job.id);
             antiSpamState.recentProcessed.unshift({
@@ -1064,10 +1087,30 @@
     if (raw.startsWith("https://image.tmdb.org/t/p/")) {
       return raw.replace(/\/t\/p\/(?:w\d+|original)\//, `/t/p/${size}/`);
     }
-    if (raw.startsWith("https://") || raw.startsWith("http://")) {
-      return raw;
+    if (/^https:\/\//i.test(raw)) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password) return "";
+        if (parsed.port && parsed.port !== "443") return "";
+        const host = String(parsed.hostname || "").toLowerCase();
+        if (!host || !host.includes(".")) return "";
+        if (
+          host === "localhost" ||
+          host.endsWith(".localhost") ||
+          host.endsWith(".local") ||
+          host.endsWith(".internal") ||
+          host.endsWith(".arpa") ||
+          /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+          host.includes(":")
+        ) {
+          return "";
+        }
+        return parsed.toString();
+      } catch (_e) {
+        return "";
+      }
     }
-    if (raw.startsWith("/")) {
+    if (raw.startsWith("/") && !raw.startsWith("//")) {
       return `https://image.tmdb.org/t/p/${size}${raw}`;
     }
     return "";
@@ -1086,7 +1129,7 @@
     let backdropCandidate = toHighResTmdbImageUrl(extraOpts.backdropUrl, "w1280");
     let posterCandidate = toHighResTmdbImageUrl(extraOpts.posterUrl, "w780");
 
-    // Falls weder Backdrop noch Poster übergeben wurden, versuche anhand von tmdbId aus D1 aufzulösen
+    // Falls weder Backdrop noch Poster übergeben wurden, versuche anhand von tmdbId aus D1 aufzulösen (inkl. details_json.external_poster_url)
     const tmdbId = Number(extraOpts.tmdbId || 0);
     if (!backdropCandidate && !posterCandidate && tmdbId > 0) {
       const typeCode = String(extraOpts.typeCode || "m").toLowerCase().startsWith("s") ? "s" : "m";
@@ -1094,10 +1137,22 @@
         const db = await ensureD1Schema(env);
         if (db) {
           const table = typeCode === "s" ? "series" : "movies";
-          const row = await db.prepare(`SELECT poster_path, backdrop_path, external_poster_url FROM ${table} WHERE tmdb_id = ?1 LIMIT 1`).bind(tmdbId).first().catch(() => null);
+          const row = await db.prepare(
+            `SELECT poster_path, backdrop_path, json_extract(details_json, '$.external_poster_url') AS external_poster_url FROM ${table} WHERE tmdb_id = ?1 LIMIT 1`
+          ).bind(tmdbId).first().catch(() => null);
           if (row) {
             backdropCandidate = toHighResTmdbImageUrl(row.backdrop_path, "w1280");
             posterCandidate = toHighResTmdbImageUrl(row.poster_path || row.external_poster_url, "w780");
+          }
+        }
+        // Selbstheilender Fallback: Falls D1 noch kein Cover hat, gecachte/live Metadaten nachladen
+        if (!backdropCandidate && !posterCandidate && tmdbId < 8000000 && typeof hasSubrequestBudget === "function" && hasSubrequestBudget(36)) {
+          const fetchedDet = typeCode === "s"
+            ? (typeof fetchSeriesDetails === "function" ? await fetchSeriesDetails(env, tmdbId).catch(() => null) : null)
+            : (typeof fetchMovieDetails === "function" ? await fetchMovieDetails(env, tmdbId).catch(() => null) : null);
+          if (fetchedDet) {
+            backdropCandidate = toHighResTmdbImageUrl(fetchedDet.backdrop_path, "w1280");
+            posterCandidate = toHighResTmdbImageUrl(fetchedDet.poster_path || fetchedDet.external_poster_url, "w780");
           }
         }
       } catch (e) {}
@@ -1229,12 +1284,13 @@
     globalThis.__RECENT_TG_UPDATE_IDS = new Set();
   }
 
-  function isDuplicateTelegramUpdateId(updateId) {
+  function isDuplicateTelegramUpdateId(updateId, scopeKey = "main") {
     const idNum = Number(updateId || 0);
     if (!idNum) return false;
     const set = globalThis.__RECENT_TG_UPDATE_IDS;
-    if (set.has(idNum)) return true;
-    set.add(idNum);
+    const scopedId = scopeKey && scopeKey !== "main" ? `${scopeKey}:${idNum}` : idNum;
+    if (set.has(scopedId)) return true;
+    set.add(scopedId);
     if (set.size > 1000) {
       const firstVal = set.values().next().value;
       if (firstVal !== undefined) set.delete(firstVal);
@@ -1258,7 +1314,7 @@
 
   function getBotToken(env, overrideToken = "") {
     const ov = String(overrideToken || "").trim();
-    if (ov) return ov;
+    if (ov && /^\d{5,15}:[A-Za-z0-9_-]{20,100}$/.test(ov)) return ov;
     return String(env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim();
   }
 
@@ -1838,8 +1894,12 @@
     const raw = String(token || "").trim();
     if (!raw || !raw.includes(".")) return { ok: false, error: "Ungültiger Launch-Token" };
     try {
-      const [payloadHex, sigHex] = raw.split(".");
-      if (!payloadHex || !sigHex || payloadHex.length % 2 !== 0) return { ok: false, error: "Formatfehler im Launch-Token" };
+      const tokenParts = raw.split(".");
+      if (tokenParts.length !== 2) return { ok: false, error: "Formatfehler im Launch-Token" };
+      const [payloadHex, sigHex] = tokenParts;
+      if (!payloadHex || !sigHex || payloadHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(payloadHex) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
+        return { ok: false, error: "Formatfehler im Launch-Token" };
+      }
       const enc = new TextEncoder();
       const secrets = typeof getVerificationSigningSecrets === "function"
         ? await getVerificationSigningSecrets(env)
@@ -1937,36 +1997,46 @@
     return Number.isInteger(num) && num > 0 ? num : null;
   }
 
+  function getScopedChatThreadMap() {
+    const reqCtx = typeof getActiveWorkerRequestContext === "function" ? getActiveWorkerRequestContext() : null;
+    if (reqCtx && reqCtx.chatThreadMap instanceof Map) {
+      return reqCtx.chatThreadMap;
+    }
+    return activeChatThreadContextMap;
+  }
+
   function setActiveChatThreadId(chatId, threadId) {
     if (chatId === null || chatId === undefined) return;
     const key = String(chatId).trim();
     if (!key) return;
+    const targetMap = getScopedChatThreadMap();
     const parsed = parseValidTelegramThreadId(threadId);
     if (!parsed) {
-      activeChatThreadContextMap.delete(key);
+      targetMap.delete(key);
       return;
     }
-    if (activeChatThreadContextMap.size > 250) {
+    if (targetMap.size > 250) {
       const now = Date.now();
-      for (const [k, v] of activeChatThreadContextMap.entries()) {
-        if (!v || (now - v.ts) > ACTIVE_CHAT_THREAD_TTL_MS) activeChatThreadContextMap.delete(k);
+      for (const [k, v] of targetMap.entries()) {
+        if (!v || (now - v.ts) > ACTIVE_CHAT_THREAD_TTL_MS) targetMap.delete(k);
       }
-      if (activeChatThreadContextMap.size > 250) {
-        const firstKey = activeChatThreadContextMap.keys().next().value;
-        if (firstKey !== undefined) activeChatThreadContextMap.delete(firstKey);
+      if (targetMap.size > 250) {
+        const firstKey = targetMap.keys().next().value;
+        if (firstKey !== undefined) targetMap.delete(firstKey);
       }
     }
-    activeChatThreadContextMap.set(key, { threadId: parsed, ts: Date.now() });
+    targetMap.set(key, { threadId: parsed, ts: Date.now() });
   }
 
   function getActiveChatThreadId(chatId) {
     if (chatId === null || chatId === undefined) return null;
     const key = String(chatId).trim();
     if (!key) return null;
-    const entry = activeChatThreadContextMap.get(key);
+    const targetMap = getScopedChatThreadMap();
+    const entry = targetMap.get(key);
     if (!entry) return null;
     if ((Date.now() - entry.ts) > ACTIVE_CHAT_THREAD_TTL_MS) {
-      activeChatThreadContextMap.delete(key);
+      targetMap.delete(key);
       return null;
     }
     return entry.threadId;
@@ -1975,7 +2045,7 @@
   function clearActiveChatThreadId(chatId) {
     if (chatId === null || chatId === undefined) return;
     const key = String(chatId).trim();
-    if (key) activeChatThreadContextMap.delete(key);
+    if (key) getScopedChatThreadMap().delete(key);
   }
 
   // ============================================================================
@@ -2283,14 +2353,23 @@
       async answerInlineQuery(inlineQueryId, results, options = {}) {
         try {
           trackStat("telegramCalls");
-          const safeResults = (results || []).slice(0, 50).map(r => {
+          const seenInlineIds = new Set();
+          const safeResults = [];
+          for (const r of (results || [])) {
+            if (!r || typeof r !== "object") continue;
+            if (safeResults.length >= 50) break;
+            const rawId = String(r.id || `res_${safeResults.length}`).trim();
+            const safeId = (rawId || `res_${safeResults.length}`).slice(0, 64);
+            if (seenInlineIds.has(safeId)) continue;
+            seenInlineIds.add(safeId);
             const rawMsg = r.input_message_content?.message_text || "";
             const alreadyHtml = /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
             const preparedInline = alreadyHtml
-              ? { text: rawMsg, parse_mode: "HTML" }
+              ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4090) : rawMsg.slice(0, 4090), parse_mode: "HTML" }
               : prepareTelegramHtmlPayload(rawMsg, 4090);
-            return {
+            safeResults.push({
               ...r,
+              id: safeId,
               input_message_content: r.input_message_content
                 ? {
                     ...r.input_message_content,
@@ -2299,8 +2378,8 @@
                   }
                 : r.input_message_content,
               reply_markup: r.reply_markup ? sanitizeReplyMarkup(r.reply_markup) : undefined
-            };
-          });
+            });
+          }
           const effectiveWebAppBase = resolveDefaultWebAppBaseUrl(env);
           const cleanInlineOpts = { ...options };
           const switchPmText = cleanInlineOpts.switch_pm_text;
@@ -2348,10 +2427,14 @@
           const rawMsg = result.input_message_content?.message_text || "";
           const alreadyHtml = /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
           const preparedText = rawMsg
-            ? (alreadyHtml ? { text: rawMsg, parse_mode: "HTML" } : prepareTelegramHtmlPayload(rawMsg, 4090))
+            ? (alreadyHtml
+                ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4090) : rawMsg.slice(0, 4090), parse_mode: "HTML" }
+                : prepareTelegramHtmlPayload(rawMsg, 4090))
             : null;
+          const safePreparedId = result.id ? String(result.id).trim().slice(0, 64) : undefined;
           const safeResult = {
             ...result,
+            ...(safePreparedId ? { id: safePreparedId } : {}),
             input_message_content: (result.input_message_content && preparedText)
               ? {
                   ...result.input_message_content,
@@ -2591,6 +2674,8 @@
               memoryFallback.set(cacheKey, { member: data.result, ts: Date.now() });
               return data.result;
             }
+          } else {
+            cancelResponseBody(res);
           }
         } catch (e) {}
         return null;
@@ -2616,6 +2701,8 @@
               memoryFallback.set(cacheKey, { admins: data.result, ts: Date.now() });
               return data.result;
             }
+          } else {
+            cancelResponseBody(res);
           }
         } catch (_e) {}
         return [];
@@ -2843,6 +2930,12 @@
                 body: JSON.stringify(body),
                 _criticalSubrequest: true
               }, 7000);
+              if (res.status === 429) {
+                const err429Retry = await res.json().catch(() => ({}));
+                const retrySec = Number(err429Retry?.parameters?.retry_after) || 5;
+                registerAntiSpam429FloodWait(retrySec, chatId);
+                return null;
+              }
               if (!res.ok) {
                 errJson = await res.json().catch(() => null);
                 errDesc = String(errJson?.description || "");
@@ -2865,6 +2958,12 @@
                   body: JSON.stringify(fallbackBody),
                   _criticalSubrequest: true
                 }, 7000);
+                if (res.status === 429) {
+                  const err429Fb = await res.json().catch(() => ({}));
+                  const retrySec = Number(err429Fb?.parameters?.retry_after) || 5;
+                  registerAntiSpam429FloodWait(retrySec, chatId);
+                  return null;
+                }
               } else {
                 cancelResponseBody(res);
                 return null;
@@ -2979,6 +3078,12 @@
                 body: JSON.stringify(fallbackBody),
                 _criticalSubrequest: true
               }, 6000);
+              if (res.status === 429) {
+                const err429EditFb = await res.json().catch(() => ({}));
+                const retrySec = Number(err429EditFb?.parameters?.retry_after) || 5;
+                registerAntiSpam429FloodWait(retrySec, chatId);
+                return null;
+              }
             } else {
               cancelResponseBody(res);
               return null;
@@ -3030,9 +3135,13 @@
         }
       },
 
-      async getBotUsername(env) {
-        if (!env?._isCustomBotWebhook && env?.BOT_USERNAME) return String(env.BOT_USERNAME).replace(/^@/, "");
-        const activeToken = getBotToken(env) || resolvedBotToken;
+      async getBotUsername(envOverride) {
+        const effectiveEnv = envOverride || env;
+        const isCustomScoped = Boolean(env?._isCustomBotWebhook || effectiveEnv?._isCustomBotWebhook);
+        if (!isCustomScoped && effectiveEnv?.BOT_USERNAME) return String(effectiveEnv.BOT_USERNAME).replace(/^@/, "");
+        const activeToken = isCustomScoped
+          ? (resolvedBotToken || getBotToken(effectiveEnv))
+          : (getBotToken(effectiveEnv) || resolvedBotToken);
         if (!activeToken) return "";
         const botIdScope = String(activeToken).split(":")[0] || "main";
         const cacheKey = `bot_username_${botIdScope}`;
@@ -3821,7 +3930,7 @@
         if (!tChat || !fileId) {
           return { ok: false, error: "chat_id oder file_id fehlt." };
         }
-        const safeCaption = String(options.captionHtml || "").slice(0, 1020);
+        const safeCaption = truncateSafeTelegramHtml(options.captionHtml || "", 1020);
         const rawCover = String(options.coverUrl || "").trim();
         const validCover = /^https:\/\/[^\s"'<>]+$/i.test(rawCover) ? rawCover : "";
         const preferDoc = options.fileKind === "document";
@@ -3910,7 +4019,7 @@
       async sendArchiveTopicHeaderCard(chatId, options = {}) {
         const tChat = String(chatId || "").trim();
         const threadId = Number(options.messageThreadId || 0);
-        const textHtml = String(options.textHtml || "").slice(0, 1020);
+        const textHtml = truncateSafeTelegramHtml(options.textHtml || "", 1020);
         const rawPoster = String(options.posterUrl || "").trim();
         const validPoster = /^https:\/\/[^\s"'<>]+$/i.test(rawPoster) ? rawPoster : "";
         if (!tChat || !textHtml) return { ok: false, error: "Leerer Serien-Header." };
@@ -4804,24 +4913,58 @@
     await kvStageWrite(env, key, arr, { bindingName: "MOVIE_SAVED" });
   }
 
+  function isInvalidPosterToken(rawVal) {
+    const s = String(rawVal || "").trim();
+    if (!s) return true;
+    const low = s.toLowerCase();
+    return (
+      low === "null" ||
+      low === "undefined" ||
+      low === "n/a" ||
+      low === "none" ||
+      low.includes("via.placeholder.com") ||
+      low.includes("placehold.co")
+    );
+  }
+
+  function normalizePosterHttpsUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    if (/^http:\/\//i.test(s)) {
+      return "https://" + s.slice(7);
+    }
+    return s;
+  }
+
   function resolvePosterUrl(posterPathOrUrl, size = "w185", fallbackUrl = "") {
     const rawPrimary = String(posterPathOrUrl || "").trim();
-    if (rawPrimary && rawPrimary !== "null" && rawPrimary !== "undefined" && rawPrimary !== "N/A") {
-      if (rawPrimary.startsWith("http://") || rawPrimary.startsWith("https://") || rawPrimary.startsWith("data:")) {
+    if (!isInvalidPosterToken(rawPrimary)) {
+      if (rawPrimary.startsWith("http://") || rawPrimary.startsWith("https://")) {
+        return normalizePosterHttpsUrl(rawPrimary);
+      }
+      if (rawPrimary.startsWith("data:image/")) {
         return rawPrimary;
       }
       if (rawPrimary.startsWith("/")) {
         return `https://image.tmdb.org/t/p/${size}${rawPrimary}`;
       }
-      return `https://image.tmdb.org/t/p/${size}/${rawPrimary}`;
+      if (!/^[a-z]+:/i.test(rawPrimary)) {
+        return `https://image.tmdb.org/t/p/${size}/${rawPrimary}`;
+      }
     }
     const rawFb = String(fallbackUrl || "").trim();
-    if (rawFb && rawFb !== "null" && rawFb !== "undefined" && rawFb !== "N/A") {
-      if (rawFb.startsWith("http://") || rawFb.startsWith("https://") || rawFb.startsWith("data:")) {
+    if (!isInvalidPosterToken(rawFb)) {
+      if (rawFb.startsWith("http://") || rawFb.startsWith("https://")) {
+        return normalizePosterHttpsUrl(rawFb);
+      }
+      if (rawFb.startsWith("data:image/")) {
         return rawFb;
       }
       if (rawFb.startsWith("/")) {
         return `https://image.tmdb.org/t/p/${size}${rawFb}`;
+      }
+      if (!/^[a-z]+:/i.test(rawFb)) {
+        return `https://image.tmdb.org/t/p/${size}/${rawFb}`;
       }
     }
     return "";
@@ -4987,7 +5130,7 @@
                               (isSer && item.contentType === "episode" && Number(item.seriesId) === tid);
           const shouldReplace = forceOverwrite
             ? (item.poster !== cleanPoster)
-            : (!item.poster || String(item.poster).includes("placeholder"));
+            : (isInvalidPosterToken(item.poster) || String(item.poster || "").startsWith("data:image/svg+xml"));
           if (itemMatches && shouldReplace) {
             item.poster = cleanPoster;
             listChanged = true;
@@ -5083,11 +5226,11 @@
         const stmts = [];
         const keys = [];
         if (uniqMissingM.length > 0) {
-          stmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, vote_average, release_year, fsk FROM movies WHERE tmdb_id IN (${uniqMissingM.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqMissingM));
+          stmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, backdrop_path, json_extract(details_json, '$.external_poster_url') AS external_poster_url, vote_average, release_year, fsk FROM movies WHERE tmdb_id IN (${uniqMissingM.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqMissingM));
           keys.push("m");
         }
         if (uniqMissingS.length > 0) {
-          stmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, vote_average, release_year, fsk FROM series WHERE tmdb_id IN (${uniqMissingS.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqMissingS));
+          stmts.push(rawDb.prepare(`SELECT tmdb_id, poster_path, backdrop_path, json_extract(details_json, '$.external_poster_url') AS external_poster_url, vote_average, release_year, fsk FROM series WHERE tmdb_id IN (${uniqMissingS.map((_, i) => `?${i + 1}`).join(",")})`).bind(...uniqMissingS));
           keys.push("s");
         }
         if (uniqVipCheckM.length > 0) {
@@ -5106,7 +5249,7 @@
               for (const r of rows) {
                 const mid = Number(r.tmdb_id);
                 foundM.add(mid);
-                const p = r.poster_path ? resolvePosterUrl(r.poster_path, "w185", "") : "";
+                const p = resolvePosterUrl(r.poster_path, "w185", r.external_poster_url || r.backdrop_path || "");
                 posterLookup.set(`m_${mid}`, {
                   poster: p,
                   vote_average: Number(r.vote_average || 0),
@@ -5122,7 +5265,7 @@
               for (const r of rows) {
                 const sid = Number(r.tmdb_id);
                 foundS.add(sid);
-                const p = r.poster_path ? resolvePosterUrl(r.poster_path, "w185", "") : "";
+                const p = resolvePosterUrl(r.poster_path, "w185", r.external_poster_url || r.backdrop_path || "");
                 posterLookup.set(`s_${sid}`, {
                   poster: p,
                   vote_average: Number(r.vote_average || 0),
@@ -5168,15 +5311,20 @@
         const memObj = getCachedTmdb(isSer ? `tv_${tid}` : `movie_${tid}`) ||
                        memoryFallback.get(isSer ? `d1_catalog_series_${tid}` : `d1_catalog_movie_${tid}`);
 
-        if (!item.poster) {
+        const curPosterStr = String(item.poster || "").trim();
+        const needsPosterHeal = isInvalidPosterToken(curPosterStr) || curPosterStr.startsWith("data:image/svg+xml");
+        if (needsPosterHeal) {
           const foundPoster = d1Poster ||
-                              (memObj ? resolvePosterUrl(memObj.poster_path, "w185", memObj.external_poster_url || memObj.poster || "") : "");
+                              (memObj ? resolvePosterUrl(memObj.poster_path, "w185", memObj.external_poster_url || memObj.poster || memObj.backdrop_path || "") : "");
           if (foundPoster) {
             item.poster = foundPoster;
             changed = true;
+          } else if (curPosterStr && isInvalidPosterToken(curPosterStr)) {
+            item.poster = "";
+            changed = true;
           }
-        } else if (String(item.poster).startsWith("/")) {
-          item.poster = resolvePosterUrl(item.poster, "w185");
+        } else if (curPosterStr.startsWith("/") || /^http:\/\//i.test(curPosterStr)) {
+          item.poster = resolvePosterUrl(curPosterStr, "w185");
           changed = true;
         }
 
@@ -5914,8 +6062,10 @@
         const posterUrl = resolvePosterUrl(res.poster || d.poster_path, "w185", d.external_poster_url || "");
         const uid = `${prefix}_${res.tmdbId}_${cleanFolderId}`;
 
-        const sNum = Math.max(1, Number(res.season || 1));
-        const eNum = Math.max(1, Number(res.episode || 1));
+        const parsedResSeason = (res.season !== undefined && res.season !== null && res.season !== "") ? Number(res.season) : NaN;
+        const sNum = Number.isFinite(parsedResSeason) && parsedResSeason >= 0 ? Math.trunc(parsedResSeason) : 1;
+        const parsedResEp = Number(res.episode);
+        const eNum = Number.isFinite(parsedResEp) && parsedResEp >= 1 ? Math.trunc(parsedResEp) : 1;
         const epEntry = contentType === "series" ? {
           season: sNum,
           episode: eNum,

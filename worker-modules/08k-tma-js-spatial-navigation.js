@@ -5086,7 +5086,7 @@
             ev.preventDefault();
             return;
           }
-          if (typeof isRunningInTelePortApkClient === "function" && isRunningInTelePortApkClient()) {
+          if (typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient()) {
             // Auf Startseite ganz oben in der APK: Event nicht schlucken, damit die native Beenden-Abfrage sauber greift
             return;
           }

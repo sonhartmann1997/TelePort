@@ -599,13 +599,13 @@
                         (itemReasonMeta ? '<span style="font-family:monospace;font-size:10px;font-weight:900;padding:2px 7px;border-radius:5px;' + itemReasonMeta.badgeStyle + '">' + itemReasonMeta.icon + ' ' + esc(itemReasonMeta.code) + '</span>' : '') +
                         (item.msgId ? '<span style="font-family:monospace;font-size:11px;background:#0f172a;color:#38bdf8;padding:2px 6px;border-radius:5px;border:1px solid rgba(56,189,248,0.3)">Msg #' + esc(item.msgId) + '</span>' : '') +
                         '<span style="font-size:11px;color:#94a3b8">[' + esc(item.detectedType || 'auto') + ']</span>' +
-                        '<b style="font-size:12.5px;color:var(--text)">' + esc(item.fileName || item.parsedTitle || 'Eintrag') + '</b>' +
-                        (item.parsedTitle ? ' <span style="font-size:11px;color:#8b5cf6">🔍 Suchtitel: „' + esc(item.parsedTitle) + '“</span>' : '') +
-                        (item.matchedTitle ? ' <span style="font-size:11px;color:#10b981">🎯 Match: „' + esc(item.matchedTitle) + '“</span>' : '') +
+                        '<b style="font-size:12.5px;color:#f8fafc">' + esc(item.fileName || item.parsedTitle || 'Eintrag') + '</b>' +
+                        (item.parsedTitle ? ' <span style="font-size:11px;color:#c4b5fd">🔍 Suchtitel: „' + esc(item.parsedTitle) + '“</span>' : '') +
+                        (item.matchedTitle ? ' <span style="font-size:11px;color:#34d399">🎯 Match: „' + esc(item.matchedTitle) + '“</span>' : '') +
                         seLabel +
-                        (item.tmdbId ? ' <span style="font-size:11px;color:' + (isSynthetic900m ? '#8b5cf6' : '#10b981') + '">(' + (isSynthetic900m ? '900M #' : 'TMDb #') + esc(item.tmdbId) + ')</span>' : '') +
+                        (item.tmdbId ? ' <span style="font-size:11px;color:' + (isSynthetic900m ? '#c4b5fd' : '#34d399') + '">(' + (isSynthetic900m ? '900M #' : 'TMDb #') + esc(item.tmdbId) + ')</span>' : '') +
                       '</div>' +
-                      '<div style="font-size:11.5px;color:var(--muted);margin-top:3px">💬 <b>Grund:</b> ' + esc(item.reason || '–') + '</div>' +
+                      '<div style="font-size:11.5px;color:#cbd5e1;margin-top:3px">💬 <b>Grund:</b> ' + esc(item.reason || '–') + '</div>' +
                       (item.rawText ? '<div style="font-size:10.5px;color:#64748b;margin-top:2px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">📄 Roh-Text: ' + esc(item.rawText) + '</div>' : '') +
                     '</div>' +
                     (isSynthetic900m && origIdx >= 0 ? (
@@ -771,7 +771,7 @@
             quality: badEntry.quality || "1080p",
             codec: badEntry.codec || "x264",
             part: badEntry.part || null,
-            season: badEntry.season || null,
+            season: (badEntry.season !== undefined && badEntry.season !== null) ? badEntry.season : null,
             episode: badEntry.episode || null,
             metadataSource: "Prüfung",
             reviewReasonCode: "API_ERROR",
@@ -1215,7 +1215,7 @@
               streakBroken = true;
               continue;
             }
-            const lkType = (lkItem.typeCode === "s" || lkItem.isSeries || lkItem.season || lkItem.episode) ? "s" : "m";
+            const lkType = (lkItem.typeCode === "s" || lkItem.isSeries || (lkItem.season !== undefined && lkItem.season !== null) || lkItem.episode) ? "s" : "m";
             const lkYear = lkItem.year && lkItem.year !== "k.A." ? String(lkItem.year) : "any";
             const isResolvedInBrowser = Boolean(
               backupImportJob.resolvedTitlesCache[lkType + "_" + lkKey + "_" + lkYear]?.tmdbId ||
@@ -1324,7 +1324,7 @@
                 const refTmdbId = Number(refParts[1] || 0);
                 if (refTmdbId > 0) {
                   const catInfo = backupImportJob._tmdbCatalogByRef.get(mappedRef) || {};
-                  const linkSeason = Number(item.season || 1);
+                  const linkSeason = (item.season !== undefined && item.season !== null && Number.isFinite(Number(item.season))) ? Number(item.season) : 1;
                   const linkEpisode = Number(item.episode || 1);
                   const linkKey = refTc + "_" + refTmdbId + "_" + (refTc === "s" ? (linkSeason + "_" + linkEpisode) : "0");
                   if (!backupImportJob._pendingBothModePlaylistLinks.has(linkKey)) {
@@ -3260,7 +3260,7 @@
                 '<b>⚠️ Diagnose-Hinweise:</b><br/>' +
                 diagWarnings.map(w => '• ' + esc(w)).join('<br/>') +
               '</div>')
-            : '<div style="margin-top:5px;color:#34d399;font-size:11px">✅ <b>Selbstdiagnose:</b> Webhook-URL, Gatekeeper & Verbindung sind sauber synchronisiert.</div>';
+            : '<div style="margin-top:5px;color:#059669;font-size:11px;font-weight:700">✅ <b>Selbstdiagnose:</b> Webhook-URL, Gatekeeper & Verbindung sind sauber synchronisiert.</div>';
           let eventLogHtml = "";
           if (wDiag && typeof wDiag === "object") {
             const st = wDiag.stats || {};
@@ -3275,12 +3275,12 @@
                 '</div>')
               : "";
             const rowsHtml = evs.length
-              ? ('<div style="margin-top:5px;max-height:130px;overflow-y:auto;font-family:monospace;font-size:10.5px;line-height:1.45;color:#cbd5e1">' +
+              ? ('<div style="margin-top:5px;max-height:130px;overflow-y:auto;font-family:monospace;font-size:10.5px;line-height:1.45;color:var(--text)">' +
                   evs.map(ev => {
                     const stNum = Number(ev.status || 200);
                     const icon = stNum === 401 ? "🔒" : (stNum >= 500 || ev.error ? "❌" : (ev.fastPath === "duplicate_skip" ? "♻️" : "✅"));
-                    const color = stNum === 401 ? "#fbbf24" : (stNum >= 500 || ev.error ? "#f87171" : "#86efac");
-                    return '<div><span style="color:' + color + '">' + icon + ' ' + esc(fmtShortTime(ev.ts)) + ' [HTTP ' + stNum + ']</span> ' +
+                    const color = stNum === 401 ? "#d97706" : (stNum >= 500 || ev.error ? "#e11d48" : "#059669");
+                    return '<div><span style="color:' + color + ';font-weight:700">' + icon + ' ' + esc(fmtShortTime(ev.ts)) + ' [HTTP ' + stNum + ']</span> ' +
                       '<code>' + esc(String(ev.fastPath || "")) + '</code>' +
                       (ev.updateType ? (' · ' + esc(String(ev.updateType))) : '') +
                       (ev.command ? (' <b>' + esc(String(ev.command)) + '</b>') : '') +
@@ -3292,24 +3292,24 @@
                 '</div>')
               : '<div style="margin-top:4px;font-size:10.5px;color:var(--muted)">Noch keine Webhook-Events in diesem frischen Isolate aufgezeichnet.</div>';
             eventLogHtml =
-              '<div style="margin-top:7px;padding:7px 9px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.28)">' +
-                '<div style="font-size:11px;font-weight:800;color:#7dd3fc">🧾 Worker Webhook-Diagnose (aktuelles Isolate): ' +
-                  '<span style="color:#34d399">✅ ' + Number(st.totalOk || 0) + ' OK</span> · ' +
-                  '<span style="color:#fbbf24">🔒 ' + Number(st.total401 || 0) + '× 401</span> · ' +
-                  '<span style="color:#f87171">❌ ' + Number(st.totalErrors || 0) + ' Fehler</span> · ' +
-                  '<span style="color:#94a3b8">♻️ ' + Number(st.totalDuplicates || 0) + ' Duplikate</span>' +
+              '<div class="admin-surface-card" style="margin-top:7px;padding:7px 9px;border-radius:8px;border-color:rgba(56,189,248,0.32)">' +
+                '<div style="font-size:11px;font-weight:800;color:#0284c7">🧾 Worker Webhook-Diagnose (aktuelles Isolate): ' +
+                  '<span style="color:#059669">✅ ' + Number(st.totalOk || 0) + ' OK</span> · ' +
+                  '<span style="color:#d97706">🔒 ' + Number(st.total401 || 0) + '× 401</span> · ' +
+                  '<span style="color:#e11d48">❌ ' + Number(st.totalErrors || 0) + ' Fehler</span> · ' +
+                  '<span style="color:var(--muted)">♻️ ' + Number(st.totalDuplicates || 0) + ' Duplikate</span>' +
                 '</div>' +
                 lastFailHtml +
                 rowsHtml +
               '</div>';
           }
           if (statusBox) {
-            statusBox.style.color = hasProblem ? "#fbbf24" : "#34d399";
+            statusBox.style.color = hasProblem ? "#d97706" : "#059669";
             statusBox.innerHTML =
               '📡 <b>Telegram Live-Webhook-Status:</b><br/>' +
               '• <b>Registrierte URL:</b> <code>' + esc(info.url || "Nicht gesetzt") + '</code>' +
-                (diag && diag.urlMatchesExpected ? ' <span style="color:#34d399">(✓ stimmt)</span>' : (diag ? ' <span style="color:#f87171">(✗ abweichend)</span>' : '')) + '<br/>' +
-              '• <b>Wartende Updates (Retry-Stau):</b> <b style="color:' + (pending > 0 ? '#f87171' : '#34d399') + '">' + pending + '</b> • <b>max_connections:</b> <code>' + maxConn + '</code><br/>' +
+                (diag && diag.urlMatchesExpected ? ' <span style="color:#059669;font-weight:700">(✓ stimmt)</span>' : (diag ? ' <span style="color:#e11d48;font-weight:700">(✗ abweichend)</span>' : '')) + '<br/>' +
+              '• <b>Wartende Updates (Retry-Stau):</b> <b style="color:' + (pending > 0 ? '#e11d48' : '#059669') + '">' + pending + '</b> • <b>max_connections:</b> <code>' + maxConn + '</code><br/>' +
               '• <b>Passwort-Gatekeeper:</b> ' + (r?.hasWebhookPassword ? '🔒 Aktiv (<code>X-Telegram-Bot-Api-Secret-Token</code>)' : '⚠️ Kein Passwort gesetzt') +
                 (diag?.configSource ? (' • <b>Quelle:</b> <code>' + esc(String(diag.configSource).toUpperCase()) + '</code>') : '') + '<br/>' +
               '• <b>Letzter Telegram-Fehler:</b> <code>' + esc(lastErr) + '</code>' +
@@ -3634,19 +3634,19 @@
             const root = document.getElementById("appRoot");
             if (root) {
               root.innerHTML =
-                '<div style="max-width:680px;margin:28px auto;padding:20px;border-radius:16px;background:rgba(127,29,29,0.22);border:1px solid rgba(248,113,113,0.45);color:#fff;">' +
-                '<div style="font-size:18px;font-weight:800;margin-bottom:8px;">⛔ Admin-Zugriff abgelehnt (HTTP ' + authStatus + ')</div>' +
-                '<div style="font-size:13px;color:#fecaca;line-height:1.5;margin-bottom:14px;">' + esc(r.error || "Keine gültige Admin-Sitzung.") + '</div>' +
-                '<div style="font-size:12px;color:#e2e8f0;background:rgba(2,6,23,0.65);border:1px solid rgba(148,163,184,0.25);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-family:monospace;">' +
+                '<div class="panel-box" style="max-width:680px;margin:28px auto;padding:20px;border-radius:16px;border:1px solid rgba(239,68,68,0.45);color:var(--text);">' +
+                '<div style="font-size:18px;font-weight:800;margin-bottom:8px;color:#ef4444;">⛔ Admin-Zugriff abgelehnt (HTTP ' + authStatus + ')</div>' +
+                '<div style="font-size:13px;color:var(--text);line-height:1.5;margin-bottom:14px;">' + esc(r.error || "Keine gültige Admin-Sitzung.") + '</div>' +
+                '<div class="account-info-grid" style="font-size:12px;margin-bottom:14px;font-family:monospace;display:block;">' +
                 'Telegram-ID: ' + esc(String(detectedTid)) + '<br>' +
                 'Auth-Methode: ' + esc(String(diag.authMethod || "unbekannt")) + '<br>' +
                 'Ursache: ' + esc(String(failReason)) + '<br>' +
                 'Admin-Env gesetzt: ' + (diag.hasAdminEnvConfigured === false ? 'NEIN (ADMIN_ID / ADMIN_IDS fehlt im Worker)' : 'Ja') +
                 '</div>' +
                 '<div style="display:flex;gap:10px;flex-wrap:wrap;">' +
-                '<button class="btn-primary" onclick="openAccountModal()">🔐 Neu anmelden</button>' +
-                '<button class="btn-secondary" onclick="loadAdminPanelView(true)">🔄 Erneut prüfen</button>' +
-                '<button class="btn-secondary" onclick="loadDiscover(\\'m\\',\\'all\\',\\'trend\\',\\'pop_desc\\')">← Zurück</button>' +
+                '<button type="button" class="btn blue" onclick="openAccountModal()">🔐 Neu anmelden</button>' +
+                '<button type="button" class="btn" onclick="loadAdminPanelView(true)">🔄 Erneut prüfen</button>' +
+                '<button type="button" class="btn" onclick="loadDiscover(\\'m\\',\\'all\\',\\'trend\\',\\'pop_desc\\')">← Zurück</button>' +
                 '</div></div>';
             }
             showHudToast("⛔ Admin-Zugriff abgelehnt (HTTP " + authStatus + "): " + (r.error || failReason));
@@ -3748,22 +3748,23 @@
                     const pImg = resolvePosterUrlClient(it.poster, "w185", "");
                     const epsList = Array.isArray(it.episodes) ? it.episodes : [];
                     const drawerId = "adm_pl_" + esc(it.uid || (it.tmdbId + "_" + idx));
-                    const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ("S" + String(e.season || 1).padStart(2, "0") + "E" + String(e.episode || 1).padStart(2, "0"))).join(", ");
+                    const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ("S" + String(e.season ?? 1).padStart(2, "0") + "E" + String(e.episode || 1).padStart(2, "0"))).join(", ");
                     const epDrawerToggleHtml = (tc === "s" && epsList.length > 0)
                       ? ('<button type="button" class="btn" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.45);color:#38bdf8" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')" title="Importierte Serienfolgen auf-/zuklappen">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
                       : '';
                     const epDrawerBodyHtml = (tc === "s" && epsList.length > 0)
-                      ? ('<div id="epDrawer_' + drawerId + '" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;background:rgba(15,23,42,0.88);border:1px solid rgba(56,189,248,0.35)">' +
+                      ? ('<div id="epDrawer_' + drawerId + '" class="admin-sub-box" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;border-color:rgba(56,189,248,0.35)">' +
                           epsList.map(ep => {
-                            const epCode = ep.code || ("S" + String(ep.season || 1).padStart(2, "0") + "E" + String(ep.episode || 1).padStart(2, "0"));
+                            const epSeasonNum = (ep.season !== undefined && ep.season !== null && Number.isFinite(Number(ep.season))) ? Number(ep.season) : 1;
+                            const epCode = ep.code || ("S" + String(epSeasonNum).padStart(2, "0") + "E" + String(ep.episode || 1).padStart(2, "0"));
                             const epTitle = ep.title || ("Folge " + (ep.episode || 1));
                             const qStr = [ep.quality || "1080p", ep.codec || ""].filter(Boolean).join(" • ");
-                            return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11.5px">' +
-                              '<div style="cursor:pointer;flex:1" onclick="openDetails(\\'s\\',' + Number(it.tmdbId) + ',false,\\'\\',\\'\\',' + Number(ep.season || 1) + ')">' +
-                                '<b style="color:#38bdf8">' + esc(epCode) + '</b> – <span style="color:#f8fafc">' + esc(epTitle) + '</span>' +
-                                (qStr ? ' <span style="color:#94a3b8;font-size:10.5px">[' + esc(qStr) + ']</span>' : '') +
+                            return '<div class="admin-surface-card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;border-radius:6px;font-size:11.5px">' +
+                              '<div style="cursor:pointer;flex:1" onclick="openDetails(\\'s\\',' + Number(it.tmdbId) + ',false,\\'\\',\\'\\',' + epSeasonNum + ')">' +
+                                '<b style="color:#0284c7">' + esc(epCode) + '</b> – <span style="color:var(--text)">' + esc(epTitle) + '</span>' +
+                                (qStr ? ' <span style="color:var(--muted);font-size:10.5px">[' + esc(qStr) + ']</span>' : '') +
                               '</div>' +
-                              '<button type="button" class="btn" style="padding:2px 7px;font-size:10.5px" onclick="openDetails(\\'s\\',' + Number(it.tmdbId) + ',false,\\'\\',\\'\\',' + Number(ep.season || 1) + ')">Staffel ' + Number(ep.season || 1) + ' öffnen</button>' +
+                              '<button type="button" class="btn" style="padding:2px 7px;font-size:10.5px" onclick="openDetails(\\'s\\',' + Number(it.tmdbId) + ',false,\\'\\',\\'\\',' + epSeasonNum + ')">' + (epSeasonNum === 0 ? 'Specials öffnen' : ('Staffel ' + epSeasonNum + ' öffnen')) + '</button>' +
                             '</div>';
                           }).join("") +
                         '</div>')
@@ -3793,7 +3794,7 @@
                           (idx > 0 ? '<button class="btn" style="padding:4px 7px;font-size:11px" title="Position nach oben" onclick="adminReorderPlaylistItem(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(it.uid) + '\\',\\'up\\')">⬆️</button>' : '') +
                           (idx < activeFolderItems.length - 1 ? '<button class="btn" style="padding:4px 7px;font-size:11px" title="Position nach unten" onclick="adminReorderPlaylistItem(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(it.uid) + '\\',\\'down\\')">⬇️</button>' : '') +
                           '<button class="btn" style="padding:4px 8px;font-size:11px" title="Details & Streams öffnen" onclick="openDetails(\\'' + tc + '\\',' + Number(it.tmdbId) + ',false)">👁️</button>' +
-                          '<button class="btn" style="padding:4px 8px;font-size:11px;border-color:rgba(245,158,11,0.45);color:#fbbf24" title="Nur aus dieser Playlist entfernen (Film/Serie bleibt in D1 erhalten)" onclick="adminRemovePlaylistItem(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(it.uid) + '\\')">➖ Aus Playlist</button>' +
+                          '<button class="btn amber" style="padding:4px 8px;font-size:11px" title="Nur aus dieser Playlist entfernen (Film/Serie bleibt in D1 erhalten)" onclick="adminRemovePlaylistItem(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\',\\'' + escJs(it.uid) + '\\')">➖ Aus Playlist</button>' +
                           '<button class="btn danger" style="padding:4px 8px;font-size:11px" title="Komplett aus D1-Datenbank + Telegram-Bot UND aus Playlist löschen" data-target-uid="' + esc(state.adminPlaylistTargetChatId) + '" data-folder-id="' + esc(activeFolderObj.id) + '" data-item-uid="' + esc(it.uid) + '" data-type="' + esc(tc) + '" data-tmdb-id="' + Number(it.tmdbId) + '" data-title="' + esc(it.title) + '" onclick="adminDeletePlaylistItemFromBtn(this)">🗑️ Aus D1 + Bot</button>' +
                         '</div>' +
                       '</div>' +
@@ -3885,11 +3886,11 @@
           ].join("\\n");
 
           const botApi83CockpitHtml =
-            '<div class="panel-box" style="border-color:rgba(56,189,248,0.42);background:linear-gradient(135deg,rgba(15,23,42,0.92),rgba(17,24,39,0.88));margin-bottom:12px">' +
+            '<div class="panel-box" style="border-color:rgba(56,189,248,0.42);margin-bottom:12px">' +
               '<div class="section-title" style="margin-bottom:6px">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<span>🚀 Telegram Bot API 8.3+ & Cloudflare Anti-Timeout Cockpit</span>' +
-                  '<span style="font-size:10.5px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.38)">Bot API 8.0–8.3 aktiv</span>' +
+                  '<span style="font-size:10.5px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#059669;border:1px solid rgba(16,185,129,0.38);font-weight:700">Bot API 8.0–8.3 aktiv</span>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                   ((typeof isRealTelegramMiniAppClient === 'function' && isRealTelegramMiniAppClient()) ? (
@@ -3904,8 +3905,8 @@
               /* Anti-Timeout Worker Geschwindigkeits-Profil Umschalter */
               '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.35);border-radius:10px;padding:10px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
                 '<div style="flex:1;min-width:240px">' +
-                  '<div style="font-size:12px;font-weight:800;color:#34d399">⚡ Cloudflare Worker Geschwindigkeits-Profil (Anti-Timeout & 10ms CPU Schutz)</div>' +
-                  '<div style="font-size:11px;color:#cbd5e1;margin-top:2px">' +
+                  '<div style="font-size:12px;font-weight:800;color:#059669">⚡ Cloudflare Worker Geschwindigkeits-Profil (Anti-Timeout & 10ms CPU Schutz)</div>' +
+                  '<div style="font-size:11px;color:var(--muted);margin-top:2px">' +
                     'Verhindert Timeouts auf dem kostenlosen Cloudflare Worker durch <b>D1 Delta-Upsert</b> (0 Voll-Playlist-Reads), <b>TMDb-Direkt-Turbo</b> und parallelen 1.8s Notfall-Fallback nur bei 0 TMDb-Treffern.' +
                   '</div>' +
                 '</div>' +
@@ -3957,7 +3958,7 @@
               /* Box 3: Neon-Cinema PNG-Studio (512x512 Bot-Foto & 640x360 Mini-App Splashscreen) + Empfohlene Mini-App Farben */
               '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;align-items:stretch;margin-top:10px">' +
                 /* PNG-Studio für @BotFather */
-                '<div style="background:linear-gradient(135deg,rgba(7,11,25,0.92),rgba(18,9,43,0.88));border:1px solid rgba(0,240,255,0.32);border-radius:10px;padding:10px">' +
+                '<div class="tp-dark-showcase-card" style="background:linear-gradient(135deg,rgba(7,11,25,0.92),rgba(18,9,43,0.88));border:1px solid rgba(0,240,255,0.32);border-radius:10px;padding:10px">' +
                   '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap">' +
                     '<div style="font-size:12px;font-weight:800;color:#f8fafc">🖼️ @BotFather PNG-Studio (Neon-Cinema Design)</div>' +
                     '<button type="button" class="btn" style="padding:3px 8px;font-size:10.5px;border-color:rgba(0,240,255,0.45);color:#38bdf8" onclick="previewBootSplashscreenClient()">✨ In-App Splashscreen testen</button>' +
@@ -3982,7 +3983,7 @@
                   '</div>' +
                 '</div>' +
                 /* Empfohlene Mini-App Farben (Header, Body, Bottom-Bar) & 1-Klick Copy für @BotFather */
-                '<div style="background:linear-gradient(135deg,rgba(11,16,33,0.94),rgba(7,11,25,0.94));border:1px solid rgba(139,92,246,0.38);border-radius:10px;padding:10px">' +
+                '<div class="tp-dark-showcase-card" style="background:linear-gradient(135deg,rgba(11,16,33,0.94),rgba(7,11,25,0.94));border:1px solid rgba(139,92,246,0.38);border-radius:10px;padding:10px">' +
                   '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap">' +
                     '<div style="font-size:12px;font-weight:800;color:#f8fafc">🎨 Empfohlene Mini-App Farben (Telegram SDK & @BotFather)</div>' +
                     '<button type="button" class="btn green" style="padding:3px 8px;font-size:10.5px" onclick="applyAdminTelegramPaletteLiveClient(\\'dark\\')">⚡ Neon-Cinema Farben aktivieren</button>' +
@@ -4012,18 +4013,18 @@
               '</div>' +
               /* Aufklappbarer @BotFather Guide für Main Mini App & Chatlisten-Öffnen */
               (state.adminBotGuideOpen ? (
-                '<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.95);border:1px solid rgba(56,189,248,0.35);font-size:11.5px;color:#cbd5e1;line-height:1.55">' +
-                  '<div style="font-weight:800;color:#38bdf8;margin-bottom:6px">📖 Was du direkt hier per 1-Klick erledigst vs. was einmalig im @BotFather eingestellt wird:</div>' +
+                '<div class="admin-sub-box" style="margin-top:10px;padding:10px 12px;border-radius:10px;border-color:rgba(56,189,248,0.35);font-size:11.5px;color:var(--text);line-height:1.55">' +
+                  '<div style="font-weight:800;color:#0284c7;margin-bottom:6px">📖 Was du direkt hier per 1-Klick erledigst vs. was einmalig im @BotFather eingestellt wird:</div>' +
                   '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">' +
-                    '<div style="background:rgba(255,255,255,0.03);padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08)">' +
-                      '<b style="color:#34d399">1️⃣ Automatisch per Bot-API (Kein BotFather nötig):</b><br/>' +
+                    '<div class="admin-surface-card" style="padding:8px 10px;border-radius:8px">' +
+                      '<b style="color:#059669">1️⃣ Automatisch per Bot-API (Kein BotFather nötig):</b><br/>' +
                       '• <b>Menü-Button unten links im Chat:</b> Wird beim Klick auf <i>„🚀 Jetzt 1-Klick aktivieren“</i> (und automatisch bei <code>/start</code>) via <code>setChatMenuButton</code> gesetzt.<br/>' +
                       '• <b>Inline-Suche Start-Button:</b> Erscheint automatisch ganz oben über den Inline-Suchergebnissen.<br/>' +
                       '• <b>In-Place Video-Cover (Bot API 8.3):</b> Funktioniert vollautomatisch über den Worker.' +
                     '</div>' +
-                    '<div style="background:rgba(255,255,255,0.03);padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08)">' +
-                      '<b style="color:#fbbf24">2️⃣ Einmalig im @BotFather (Main Mini App, Bot-Foto, Splashscreen & Login Widget):</b><br/>' +
-                      '1. Öffne <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="color:#38bdf8;text-decoration:underline">@BotFather</a> ▸ <code>/mybots</code> ▸ <b>@' + esc(effBotUsername) + '</b>.<br/>' +
+                    '<div class="admin-surface-card" style="padding:8px 10px;border-radius:8px">' +
+                      '<b style="color:#d97706">2️⃣ Einmalig im @BotFather (Main Mini App, Bot-Foto, Splashscreen & Login Widget):</b><br/>' +
+                      '1. Öffne <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="color:#0284c7;text-decoration:underline">@BotFather</a> ▸ <code>/mybots</code> ▸ <b>@' + esc(effBotUsername) + '</b>.<br/>' +
                       '2. <b>Bot-Foto:</b> <i>Edit Bot ▸ Edit Botpic</i> ▸ das <b>512×512 PNG</b> hochladen.<br/>' +
                       '3. <b>Main Mini App & Farben:</b> <i>Bot Settings ▸ Configure Mini App</i> ▸ URL einfügen, das <b>640×360 PNG</b> sowie Header <code>#0B1021</code> & Background <code>#070B19</code> eintragen.<br/>' +
                       '4. <b>Telegram Login Widget im Browser:</b> Sende <code>/setdomain</code> an @BotFather und hinterlege deine Worker-Domain:' +
@@ -4097,22 +4098,22 @@
                     '</div>' +
                     '<div id="adminWebhookStatusBox" class="admin-sub-box" style="display:none;margin-top:6px;padding:8px 10px;font-size:11.5px;line-height:1.5"></div>' +
                     /* Manueller Webhook-Eintrag (Direktlinks zum Kopieren / Aufrufen) */
-                    '<div class="admin-sub-box" style="margin-top:6px;padding:10px 12px;border-color:rgba(56,189,248,0.35);background:rgba(15,23,42,0.55)">' +
-                      '<div style="font-size:11.5px;font-weight:900;color:#38bdf8;margin-bottom:6px">📋 Manueller Webhook-Eintrag (Direktlinks – passen sich live an deine Eingaben an)</div>' +
+                    '<div class="admin-sub-box" style="margin-top:6px;padding:10px 12px;border-color:rgba(56,189,248,0.35)">' +
+                      '<div style="font-size:11.5px;font-weight:900;color:#0284c7;margin-bottom:6px">📋 Manueller Webhook-Eintrag (Direktlinks – passen sich live an deine Eingaben an)</div>' +
                       '<div style="display:flex;flex-direction:column;gap:7px">' +
                         '<div>' +
-                          '<div style="font-size:10.5px;color:#cbd5e1;margin-bottom:3px"><b>Option A – Worker-Direktlink (<code>/setwebhook</code>):</b> Im Browser öffnen, damit dein Worker den Webhook inkl. Secret-Token setzt:</div>' +
+                          '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px"><b>Option A – Worker-Direktlink (<code>/setwebhook</code>):</b> Im Browser öffnen, damit dein Worker den Webhook inkl. Secret-Token setzt:</div>' +
                           '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                            '<input id="adminManualWorkerWebhookLinkInp" class="tma-input" value="' + esc(fallbackWorkerSetUrl) + '" readonly style="flex:1;min-width:220px;padding:6px 9px;font-family:monospace;font-size:11px;color:#93c5fd" />' +
+                            '<input id="adminManualWorkerWebhookLinkInp" class="tma-input" value="' + esc(fallbackWorkerSetUrl) + '" readonly style="flex:1;min-width:220px;padding:6px 9px;font-family:monospace;font-size:11px;color:var(--text)" />' +
                             '<button type="button" class="btn" style="padding:5px 9px;font-size:11px" onclick="copyAdminInputValueClient(\\'adminManualWorkerWebhookLinkInp\\',\\'Worker /setwebhook Link\\')">📋 Kopieren</button>' +
                             '<a id="adminManualWorkerOpenAnchor" href="' + esc(safeHttpUrl(fallbackWorkerSetUrl)) + '" target="_blank" rel="noopener noreferrer" class="btn blue" style="padding:5px 9px;font-size:11px;text-decoration:none">🌐 Öffnen</a>' +
                           '</div>' +
-                          '<div id="adminManualWorkerSecretHint" style="display:' + (hasWebhookPw ? 'none' : 'block') + ';font-size:10px;color:#fbbf24;margin-top:3px">ℹ️ Ohne gespeichertes Webhook-Passwort erfordert <code>/setwebhook</code> eine aktive Admin-Session – oder nutze Option B direkt über die Telegram API.</div>' +
+                          '<div id="adminManualWorkerSecretHint" style="display:' + (hasWebhookPw ? 'none' : 'block') + ';font-size:10px;color:#d97706;margin-top:3px">ℹ️ Ohne gespeichertes Webhook-Passwort erfordert <code>/setwebhook</code> eine aktive Admin-Session – oder nutze Option B direkt über die Telegram API.</div>' +
                         '</div>' +
                         '<div>' +
-                          '<div style="font-size:10.5px;color:#cbd5e1;margin-bottom:3px"><b>Option B – Direkter Telegram Bot API Link:</b> Ersetze <code>&lt;DEIN_BOT_TOKEN&gt;</code> durch dein BotFather-Token und öffne die URL im Browser:</div>' +
+                          '<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px"><b>Option B – Direkter Telegram Bot API Link:</b> Ersetze <code>&lt;DEIN_BOT_TOKEN&gt;</code> durch dein BotFather-Token und öffne die URL im Browser:</div>' +
                           '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                            '<input id="adminManualTelegramApiLinkInp" class="tma-input" value="' + esc(fallbackTgApiSetUrl) + '" readonly style="flex:1;min-width:220px;padding:6px 9px;font-family:monospace;font-size:11px;color:#86efac" />' +
+                            '<input id="adminManualTelegramApiLinkInp" class="tma-input" value="' + esc(fallbackTgApiSetUrl) + '" readonly style="flex:1;min-width:220px;padding:6px 9px;font-family:monospace;font-size:11px;color:var(--text)" />' +
                             '<button type="button" class="btn" style="padding:5px 9px;font-size:11px" onclick="copyAdminInputValueClient(\\'adminManualTelegramApiLinkInp\\',\\'Telegram API setWebhook Link\\')">📋 Kopieren</button>' +
                           '</div>' +
                         '</div>' +
@@ -4150,9 +4151,9 @@
                     '</div>' +
                     '<div id="adminBot105StatusBox" class="admin-sub-box" style="display:none;margin-bottom:8px;padding:7px 10px;font-size:11.5px"></div>' +
                     '<div class="admin-sub-box" style="padding:8px 10px;border-color:rgba(16,185,129,0.35)">' +
-                      '<div style="font-size:11px;font-weight:800;color:#34d399;margin-bottom:4px">📨 Bot API 10.5 Gruppen-Einladungslink (bis zu 10 Nutzer gleichzeitig in den Bot einladen)</div>' +
+                      '<div style="font-size:11px;font-weight:800;color:#059669;margin-bottom:4px">📨 Bot API 10.5 Gruppen-Einladungslink (bis zu 10 Nutzer gleichzeitig in den Bot einladen)</div>' +
                       '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                        '<input id="adminBot105InviteLinkInp" class="tma-input" value="' + esc(invUrl || "Bitte zuerst Bot-Username/Token setzen") + '" readonly style="flex:1;min-width:210px;padding:6px 9px;font-family:monospace;font-size:11.5px;color:#86efac" />' +
+                        '<input id="adminBot105InviteLinkInp" class="tma-input" value="' + esc(invUrl || "Bitte zuerst Bot-Username/Token setzen") + '" readonly style="flex:1;min-width:210px;padding:6px 9px;font-family:monospace;font-size:11.5px;color:var(--text)" />' +
                         (invUrl ? '<button type="button" class="btn" style="padding:5px 9px;font-size:11px" onclick="copyAdminInputValueClient(\\'adminBot105InviteLinkInp\\',\\'Bot API 10.5 Einladungslink\\')">📋 Kopieren</button>' : '') +
                         (invUrl ? '<a id="adminBot105InviteOpenAnchor" href="' + esc(safeHttpUrl(invUrl)) + '" target="_blank" rel="noopener noreferrer" class="btn blue" style="padding:5px 9px;font-size:11px;text-decoration:none">🚀 Einladen</a>' : '') +
                       '</div>' +
@@ -4161,40 +4162,40 @@
                 })() +
 
                 /* 2. @BotFather Studio inkl. 512x512 Single-<path> SVG + 512x512 WEBP + 512x512 PNG + 640x360 PNG */
-                '<div class="panel-box" style="border-color:rgba(99,102,241,0.45);background:linear-gradient(145deg,#091224,#101935)">' +
+                '<div class="panel-box" style="border-color:rgba(99,102,241,0.45)">' +
                   '<div class="section-title" style="margin-bottom:6px">' +
                     '<span>🎨 @BotFather Komplett-Baukasten (512×512 Single-<code>&lt;path&gt;</code> SVG, WEBP & PNGs)</span>' +
-                    '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;border-color:rgba(0,229,255,0.45);color:#00e5ff" onclick="previewBootSplashscreenClient()">✨ In-App Splashscreen testen</button>' +
+                    '<button type="button" class="btn blue" style="padding:3px 9px;font-size:11px" onclick="previewBootSplashscreenClient()">✨ In-App Splashscreen testen</button>' +
                   '</div>' +
-                  '<p style="font-size:11.5px;color:#cbd5e1;margin-bottom:10px;line-height:1.45">' +
+                  '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px;line-height:1.45">' +
                     'Exakt nach der offiziellen Telegram-Anforderung (<i>„Canvas size 512×512 and a single &lt;path&gt; element inside, or a WEBP file with the same size“</i>):' +
                   '</p>' +
                   '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px">' +
-                    '<div style="background:rgba(0,229,255,0.07);border:1px solid rgba(0,229,255,0.4);border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
+                    '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(14,165,233,0.4);border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
                       '<div>' +
-                        '<div style="font-size:12px;font-weight:900;color:#00e5ff">💎 Splashscreen SVG (512×512)</div>' +
-                        '<div style="font-size:10.5px;color:#cbd5e1;margin-top:2px">Strikte <code>512×512</code> Vektorgrafik mit exakt <b>1 einzigen <code>&lt;path&gt;</code>-Element</b> für @BotFather!</div>' +
+                        '<div style="font-size:12px;font-weight:900;color:#0284c7">💎 Splashscreen SVG (512×512)</div>' +
+                        '<div style="font-size:10.5px;color:var(--muted);margin-top:2px">Strikte <code>512×512</code> Vektorgrafik mit exakt <b>1 einzigen <code>&lt;path&gt;</code>-Element</b> für @BotFather!</div>' +
                       '</div>' +
                       '<button type="button" class="btn green" style="width:100%;justify-content:center;font-size:11px" onclick="downloadBotFatherSinglePathSvgClient()">⬇️ 512×512 Single-Path .SVG laden</button>' +
                     '</div>' +
                     '<div style="background:rgba(99,102,241,0.09);border:1px solid rgba(99,102,241,0.42);border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
                       '<div>' +
-                        '<div style="font-size:12px;font-weight:900;color:#a5b4fc">🖼️ Splashscreen WEBP (512×512)</div>' +
-                        '<div style="font-size:10.5px;color:#cbd5e1;margin-top:2px">Exakt <code>512×512 px</code> im verlustfreien <b>.WEBP</b> Format (Alternative für @BotFather).</div>' +
+                        '<div style="font-size:12px;font-weight:900;color:#4f46e5">🖼️ Splashscreen WEBP (512×512)</div>' +
+                        '<div style="font-size:10.5px;color:var(--muted);margin-top:2px">Exakt <code>512×512 px</code> im verlustfreien <b>.WEBP</b> Format (Alternative für @BotFather).</div>' +
                       '</div>' +
                       '<button type="button" class="btn blue" style="width:100%;justify-content:center;font-size:11px" onclick="downloadNeonBotAssetWebpClient()">⬇️ 512×512 .WEBP laden</button>' +
                     '</div>' +
-                    '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.12);border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
+                    '<div class="admin-sub-box" style="border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
                       '<div>' +
-                        '<div style="font-size:12px;font-weight:800;color:#fff">🤖 Bot-Profilbild PNG (512×512)</div>' +
-                        '<div style="font-size:10.5px;color:#94a3b8;margin-top:2px">Für <code>/setuserpic</code> im @BotFather.</div>' +
+                        '<div style="font-size:12px;font-weight:800;color:var(--text)">🤖 Bot-Profilbild PNG (512×512)</div>' +
+                        '<div style="font-size:10.5px;color:var(--muted);margin-top:2px">Für <code>/setuserpic</code> im @BotFather.</div>' +
                       '</div>' +
                       '<button type="button" class="btn" style="width:100%;justify-content:center;font-size:11px" onclick="downloadNeonBotAssetPngClient(\\'avatar_512\\')">⬇️ 512×512 .PNG laden</button>' +
                     '</div>' +
-                    '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.12);border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
+                    '<div class="admin-sub-box" style="border-radius:9px;padding:9px;display:flex;flex-direction:column;justify-content:space-between;gap:6px">' +
                       '<div>' +
-                        '<div style="font-size:12px;font-weight:800;color:#fff">🎬 Mini-App Header PNG (640×360)</div>' +
-                        '<div style="font-size:10.5px;color:#94a3b8;margin-top:2px">16:9 Vorschau-Banner für Mini-App Links.</div>' +
+                        '<div style="font-size:12px;font-weight:800;color:var(--text)">🎬 Mini-App Header PNG (640×360)</div>' +
+                        '<div style="font-size:10.5px;color:var(--muted);margin-top:2px">16:9 Vorschau-Banner für Mini-App Links.</div>' +
                       '</div>' +
                       '<button type="button" class="btn" style="width:100%;justify-content:center;font-size:11px" onclick="downloadNeonBotAssetPngClient(\\'splash_640x360\\')">⬇️ 640×360 .PNG laden</button>' +
                     '</div>' +
@@ -4743,7 +4744,7 @@
               '<span>📦 Batch: <b>' + Number(tb.batchSize || 6) + '</b></span>' +
             '</div>' +
             (tb.lastError ? (
-              '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.45);font-size:11.5px;color:#fecaca">' +
+              '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);font-size:11.5px;color:#ef4444;font-weight:700">' +
                 '⛔ ' + esc(tb.lastError) +
               '</div>'
             ) : '') +
@@ -4772,7 +4773,7 @@
           '</div>' +
           turboBoxHtml +
           (d.error ? (
-            '<div class="panel-box" style="border-color:rgba(239,68,68,0.55);background:rgba(127,29,29,0.2);margin-bottom:12px;color:#fecaca;font-size:12.5px">' +
+            '<div class="panel-box" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.12);margin-bottom:12px;color:#ef4444;font-weight:700;font-size:12.5px">' +
               '⛔ ' + esc(d.error) +
             '</div>'
           ) : '') +
@@ -4793,10 +4794,10 @@
                 return '<div class="ep-row" style="' + (ch.enabled ? 'border-color:rgba(16,185,129,0.38);' : 'opacity:0.75;') + '">' +
                   '<div style="flex:1;min-width:210px">' +
                     '<div style="font-size:13px;font-weight:800;color:var(--text)">' +
-                      '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;margin-right:6px;background:' + (ch.enabled ? 'rgba(16,185,129,0.2);color:#34d399' : 'rgba(148,163,184,0.2);color:#94a3b8') + '">' +
+                      '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;margin-right:6px;background:' + (ch.enabled ? 'rgba(16,185,129,0.2);color:#10b981' : 'rgba(148,163,184,0.2);color:var(--muted)') + '">' +
                         (ch.enabled ? '🟢 Aktiv' : '⚪ Pausiert') +
                       '</span>' +
-                      (archOn ? '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;margin-right:6px;background:rgba(139,92,246,0.22);color:#c4b5fd">🗂️ Live-Archiv</span>' : '') +
+                      (archOn ? '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;margin-right:6px;background:rgba(139,92,246,0.18);color:#8b5cf6">🗂️ Live-Archiv</span>' : '') +
                       icon + ' ' + esc(ch.title || ch.chatId) +
                     '</div>' +
                     '<div style="font-size:11px;color:var(--muted);margin-top:3px">' +
@@ -5569,12 +5570,12 @@
 
       function formatHistoryStatusBadgeClient(status) {
         const s = String(status || "");
-        if (s === "running") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.2);color:#34d399;font-weight:700">🟢 Läuft</span>';
-        if (s === "queued") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(56,189,248,0.2);color:#38bdf8;font-weight:700">🕒 Warteschlange</span>';
-        if (s === "flood_wait") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(245,158,11,0.22);color:#fbbf24;font-weight:700">⏳ 429-Pause</span>';
-        if (s === "paused") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.22);color:#cbd5e1;font-weight:700">⏸️ Pausiert</span>';
-        if (s === "completed") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.28);color:#6ee7b7;font-weight:700">✅ Fertig</span>';
-        return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(239,68,68,0.22);color:#fca5a5;font-weight:700">⛔ Fehler</span>';
+        if (s === "running") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.2);color:#10b981;font-weight:700">🟢 Läuft</span>';
+        if (s === "queued") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(14,165,233,0.2);color:#0ea5e9;font-weight:700">🕒 Warteschlange</span>';
+        if (s === "flood_wait") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(245,158,11,0.22);color:#d97706;font-weight:700">⏳ 429-Pause</span>';
+        if (s === "paused") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.22);color:var(--text);font-weight:700">⏸️ Pausiert</span>';
+        if (s === "completed") return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.24);color:#10b981;font-weight:700">✅ Fertig</span>';
+        return '<span style="font-size:10.5px;padding:2px 7px;border-radius:6px;background:rgba(239,68,68,0.2);color:#ef4444;font-weight:700">⛔ Fehler</span>';
       }
 
       function computeHistoryJobProgressPctClient(job) {
@@ -5751,7 +5752,7 @@
               '</label>'
             ) : '') +
             (tb.lastError ? (
-              '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.45);font-size:11.5px;color:#fecaca">' +
+              '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);font-size:11.5px;color:#ef4444;font-weight:700">' +
                 '⛔ ' + esc(tb.lastError) +
               '</div>'
             ) : '') +
@@ -5776,8 +5777,8 @@
                   : ('🧪 1-ID-Probe #' + Number(resObj.testProbe.messageId) + ': ' + esc(resObj.testProbe.error || 'nicht gefunden'))) +
               '</div>')
             : '';
-          return '<div style="margin-top:6px;padding:7px 9px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);font-size:11px">' +
-            '<div>' + badge + ' <b>' + esc(resObj.title || resObj.canonicalChatId || resObj.chatId || "") + '</b>' + (resObj.error ? (' — <span style="color:#fca5a5">' + esc(resObj.error) + '</span>') : '') + '</div>' +
+          return '<div class="admin-surface-card" style="margin-top:6px;padding:7px 9px;border-radius:8px;font-size:11px">' +
+            '<div>' + badge + ' <b>' + esc(resObj.title || resObj.canonicalChatId || resObj.chatId || "") + '</b>' + (resObj.error ? (' — <span style="color:#e11d48">' + esc(resObj.error) + '</span>') : '') + '</div>' +
             (checksHtml ? ('<div style="margin-top:3px">' + checksHtml + '</div>') : '') +
             probeInfoHtml +
             warnsHtml +
@@ -5822,7 +5823,7 @@
               }).join("") +
             '</div>' +
             '<div class="admin-sub-box" style="padding:10px;border-color:rgba(167,139,250,0.35);margin-bottom:10px">' +
-              '<div style="font-size:12px;font-weight:800;color:#c4b5fd;margin-bottom:6px">🗂️ Optionales Sortiertes Themen-Archiv (Private Forum-Supergruppe)</div>' +
+              '<div style="font-size:12px;font-weight:800;color:#8b5cf6;margin-bottom:6px">🗂️ Optionales Sortiertes Themen-Archiv (Private Forum-Supergruppe)</div>' +
               '<div style="font-size:11px;color:var(--muted);margin-bottom:8px">Erstelle eine private Supergruppe mit aktivierten <b>Themen (Topics)</b> und mache den Bot dort zum Admin (inkl. Recht <code>can_manage_topics</code>). Der Bot legt automatisch saubere Themen nach Genre oder je Serie an und postet mit max. 14 Posts/Min.</div>' +
               '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
                 '<input id="histArchiveId" class="inp" style="flex:1;min-width:180px" placeholder="Forum-Supergruppe (-100... oder t.me/c/... Link, optional)" value="' + esc(d.cfgArchive.channelId || "") + '">' +
@@ -5889,7 +5890,7 @@
             '</div>' +
             (d.form.enableArchiveMirror && archiveForum?.enabled ? (
               '<div class="admin-sub-box" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-color:rgba(167,139,250,0.35)">' +
-                '<span style="font-size:11px;font-weight:700;color:#c4b5fd">Archiv-Optionen für diesen Scan:</span>' +
+                '<span style="font-size:11px;font-weight:700;color:#8b5cf6">Archiv-Optionen für diesen Scan:</span>' +
                 '<select id="histJobArchiveMode" class="inp" style="min-width:185px">' +
                   '<option value="type_genre"' + (d.form.archiveTopicMode === "type_genre" ? ' selected' : '') + '>Typ + Genre</option>' +
                   '<option value="per_series_plus_genre"' + (d.form.archiveTopicMode === "per_series_plus_genre" ? ' selected' : '') + '>Thread je Serie + Film-Genres</option>' +
@@ -6065,7 +6066,7 @@
                 '<div style="display:grid;gap:5px">' +
                   aRecent.slice(0, 10).map(it => {
                     const safeLink = /^https:\\/\\/t\\.me\\/c\\/\\d+\\/\\d+(?:\\/\\d+)?$/.test(String(it.telegramLink || "")) ? it.telegramLink : "";
-                    const epBadge = it.mediaType === "series" ? (' S' + String(it.seasonNumber || 1).padStart(2, "0") + 'E' + String(it.episodeNumber || 1).padStart(2, "0")) : '';
+                    const epBadge = it.mediaType === "series" ? (' S' + String(it.seasonNumber ?? 1).padStart(2, "0") + 'E' + String(it.episodeNumber || 1).padStart(2, "0")) : '';
                     return '<div class="admin-sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 9px;font-size:11px">' +
                       '<div>' +
                         (it.status === "posted" ? '✅ ' : '⚠️ ') +
@@ -6096,13 +6097,13 @@
               'Liest bestehende Telegram-Gruppen &amp; Kanäle über 1–3 private Index-Kanäle (mit sofortiger Auto-Löschung) inkl. vollem Kontext ein, schleust alle Funde 1:1 durch den zentralen Parser und spiegelt sie auf Wunsch sortiert in ein privates Themen-Archiv. Arbeitet automatisch per 2-Min-Cron oder sofort beschleunigt über deinen Browser.' +
             '</div>' +
             (d.lastHygieneSummary ? (
-              '<div style="margin-top:8px;padding:6px 9px;border-radius:7px;background:rgba(16,185,129,0.12);border:1px solid rgba(52,211,153,0.35);font-size:11.5px;color:#a7f3d0">' +
+              '<div style="margin-top:8px;padding:6px 9px;border-radius:7px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.38);font-size:11.5px;color:#10b981;font-weight:700">' +
                 esc(d.lastHygieneSummary) +
               '</div>'
             ) : '') +
           '</div>' +
           (d.error ? (
-            '<div class="panel-box" style="border-color:rgba(239,68,68,0.55);background:rgba(127,29,29,0.2);margin-bottom:12px;color:#fecaca;font-size:12px">⛔ ' + esc(d.error) + '</div>'
+            '<div class="panel-box" style="border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.12);margin-bottom:12px;color:#ef4444;font-weight:700;font-size:12px">⛔ ' + esc(d.error) + '</div>'
           ) : '') +
           turboBoxHtml +
           setupHtml +
@@ -6639,6 +6640,7 @@
         }
 
         let cursor = 0;
+        let zeroProgressStops = 0;
         let lastRemaining = Number(winRes.totalPending || entries.length);
         while (cursor < entries.length && !tb.stopRequested) {
           while (tb.paused && !tb.stopRequested) {
@@ -6682,12 +6684,22 @@
             tb.seriesTmdbHints = ents.length > 100 ? Object.fromEntries(ents.slice(-100)) : merged;
           }
           if (s.stoppedByBudget && handled > 0) {
+            zeroProgressStops = 0;
             cursor += Math.min(slice.length, handled);
             if (tb.batchSize > 3) tb.batchSize = Math.max(3, tb.batchSize - 1);
           } else if (s.stoppedByBudget && handled === 0) {
+            zeroProgressStops++;
             if (tb.batchSize > 2) tb.batchSize = 2;
+            if (zeroProgressStops >= 2) {
+              tb.lastError = "Subrequest-Limit erreicht bevor ein Eintrag verarbeitet werden konnte – bitte kurz warten und Fortsetzen klicken.";
+              tb.paused = true;
+              tb.statusText = "⏸️ Pausiert wegen Worker-Subrequest-Limit.";
+              renderAdminHistoryScanDomInPlace();
+              return { ok: false, error: tb.lastError, remainingPending: lastRemaining };
+            }
             await waitWithHistoryTurboCountdownClient(2000);
           } else {
+            zeroProgressStops = 0;
             cursor += slice.length;
           }
           renderAdminHistoryScanDomInPlace();

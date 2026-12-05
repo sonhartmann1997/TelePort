@@ -1277,6 +1277,23 @@
         color: #0f172a;
         box-shadow: 0 20px 48px rgba(15, 23, 42, 0.22);
       }
+      body[data-theme="light"] .tp-kb-help-header {
+        border-bottom-color: #e2e8f0;
+      }
+      body[data-theme="light"] .tp-kb-help-title {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .tp-kb-help-close-btn {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
+      body[data-theme="light"] .tp-kb-help-close-btn:hover,
+      body[data-theme="light"] .tp-kb-help-close-btn:focus-visible {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #075985;
+      }
       body[data-theme="light"] .tp-kb-help-section {
         background: #f8fafc;
         border-color: rgba(15, 23, 42, 0.08);
@@ -2164,6 +2181,34 @@
         margin-bottom: 8px;
         padding-bottom: 8px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      body[data-theme="light"] .detail-delivery-popover {
+        background: rgba(255, 255, 255, 0.97);
+        border-color: #cbd5e1;
+        color: #0f172a;
+        --muted: #475569;
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+      }
+      body[data-theme="light"] .detail-delivery-popover .tma-input {
+        background: #ffffff;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
+      body[data-theme="light"] .detail-delivery-popover .tma-input::placeholder {
+        color: #64748b;
+      }
+      body[data-theme="light"] .detail-delivery-popover .delivery-pill-btn {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
+      body[data-theme="light"] .detail-delivery-popover .delivery-pill-btn.active {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #075985;
+      }
+      body[data-theme="light"] .detail-delivery-popover-row {
+        border-bottom-color: #e2e8f0;
       }
       .stream-row-main-col {
         display: flex;
@@ -3305,7 +3350,8 @@
       body[data-theme="light"] .detail-sticky-mini-title {
         color: #0f172a;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass {
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass,
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-version-select {
         background: #f1f5f9;
         border-color: #cbd5e1;
         color: #0f172a;

@@ -816,10 +816,10 @@
           badgeEl.innerHTML =
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div>' +
-                '<span style="font-size:10.5px;color:#cbd5e1">Synthetische Ziel-ID (' + rangeText + '):</span> ' +
-                '<code style="font-size:12.5px;font-weight:900;color:#e9d5ff;background:rgba(168,85,247,0.22);padding:2px 7px;border-radius:5px;border:1px solid rgba(168,85,247,0.5)">#' + displayId + '</code>' +
+                '<span style="font-size:10.5px;color:var(--muted)">Synthetische Ziel-ID (' + rangeText + '):</span> ' +
+                '<code style="font-size:12.5px;font-weight:900;color:#8b5cf6;background:rgba(139,92,246,0.16);padding:2px 7px;border-radius:5px;border:1px solid rgba(139,92,246,0.45)">#' + displayId + '</code>' +
               '</div>' +
-              '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (isReusing ? 'rgba(56,189,248,0.2);color:#38bdf8' : 'rgba(16,185,129,0.2);color:#34d399') + '">' +
+              '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (isReusing ? 'rgba(14,165,233,0.18);color:#0ea5e9' : 'rgba(16,185,129,0.18);color:#10b981') + '">' +
                 (isReusing
                   ? ('♻️ Bestehender 900M-Eintrag erkannt (' + esc(r.existingMatch?.title || title) + ')')
                   : '🟢 Frei & 100% kollisionsfrei in D1') +
@@ -1670,43 +1670,43 @@
             code: "TMDB_NOT_FOUND",
             icon: "❌",
             label: "Kein TMDb-Treffer",
-            badgeStyle: "background:rgba(239,68,68,0.22);color:#fca5a5;border:1px solid rgba(239,68,68,0.5)",
-            boxStyle: "background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.38);color:#fecaca"
+            badgeStyle: "background:rgba(239,68,68,0.18);color:#ef4444;border:1px solid rgba(239,68,68,0.48)",
+            boxStyle: "background:rgba(239,68,68,0.11);border:1px solid rgba(239,68,68,0.38);color:#ef4444"
           },
           YEAR_CONFLICT: {
             code: "YEAR_CONFLICT",
             icon: "📅",
             label: "Jahres-Konflikt",
-            badgeStyle: "background:rgba(245,158,11,0.22);color:#fde68a;border:1px solid rgba(245,158,11,0.5)",
-            boxStyle: "background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.38);color:#fde68a"
+            badgeStyle: "background:rgba(245,158,11,0.18);color:#d97706;border:1px solid rgba(245,158,11,0.48)",
+            boxStyle: "background:rgba(245,158,11,0.11);border:1px solid rgba(245,158,11,0.38);color:#d97706"
           },
           PARSER_AMBIGUITY: {
             code: "PARSER_AMBIGUITY",
             icon: "🔀",
             label: "Parser-/Titel-Mehrdeutigkeit",
-            badgeStyle: "background:rgba(168,85,247,0.22);color:#e9d5ff;border:1px solid rgba(168,85,247,0.5)",
-            boxStyle: "background:rgba(168,85,247,0.12);border:1px solid rgba(168,85,247,0.38);color:#e9d5ff"
+            badgeStyle: "background:rgba(139,92,246,0.18);color:#8b5cf6;border:1px solid rgba(139,92,246,0.48)",
+            boxStyle: "background:rgba(139,92,246,0.11);border:1px solid rgba(139,92,246,0.38);color:#8b5cf6"
           },
           SEASON_CONFLICT: {
             code: "SEASON_CONFLICT",
             icon: "📺",
             label: "Staffel-Konflikt",
-            badgeStyle: "background:rgba(14,165,233,0.22);color:#bae6fd;border:1px solid rgba(56,189,248,0.5)",
-            boxStyle: "background:rgba(14,165,233,0.12);border:1px solid rgba(56,189,248,0.38);color:#bae6fd"
+            badgeStyle: "background:rgba(14,165,233,0.18);color:#0ea5e9;border:1px solid rgba(14,165,233,0.48)",
+            boxStyle: "background:rgba(14,165,233,0.11);border:1px solid rgba(14,165,233,0.38);color:#0ea5e9"
           },
           SEQUEL_CONFLICT: {
             code: "SEQUEL_CONFLICT",
             icon: "🎬",
             label: "Fortsetzungs-Konflikt",
-            badgeStyle: "background:rgba(236,72,153,0.22);color:#fbcfe8;border:1px solid rgba(236,72,153,0.5)",
-            boxStyle: "background:rgba(236,72,153,0.12);border:1px solid rgba(236,72,153,0.38);color:#fbcfe8"
+            badgeStyle: "background:rgba(236,72,153,0.18);color:#db2777;border:1px solid rgba(236,72,153,0.48)",
+            boxStyle: "background:rgba(236,72,153,0.11);border:1px solid rgba(236,72,153,0.38);color:#db2777"
           },
           API_ERROR: {
             code: "API_ERROR",
             icon: "🔥",
             label: "API-/Timeout-Fehler",
-            badgeStyle: "background:rgba(239,68,68,0.25);color:#fecaca;border:1px solid rgba(248,113,113,0.55)",
-            boxStyle: "background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.42);color:#fecaca"
+            badgeStyle: "background:rgba(239,68,68,0.2);color:#ef4444;border:1px solid rgba(239,68,68,0.5)",
+            boxStyle: "background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.42);color:#ef4444"
           }
         };
         return catalog[code] || catalog.PARSER_AMBIGUITY;
@@ -2561,7 +2561,8 @@
           }
           const barFill = document.getElementById("floatingImportProgressBarFill");
           if (barFill) {
-            barFill.style.width = Math.min(100, Number(pct)) + "%";
+            const safePct = Number.isFinite(Number(pct)) ? Math.max(0, Math.min(100, Number(pct))) : 0;
+            barFill.style.width = safePct + "%";
           }
           if (wasHidden) {
             const curOff = adminPanelDragOffsets.get("floatingImportStatusWidget") || { x: 0, y: 0 };
@@ -2694,9 +2695,9 @@
           : '';
 
         const authAbortBannerHtml = j.authAbortError
-          ? ('<div style="background:rgba(220,38,38,0.18);border:1px solid rgba(248,113,113,0.6);border-radius:10px;padding:12px 14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
-              '<div style="font-size:12.5px;color:#fecaca;line-height:1.45">' +
-                '<div style="font-weight:800;color:#fff;margin-bottom:3px">⛔ Import sofort gestoppt (HTTP ' + esc(String(j.authAbortError.status || 403)) + ')</div>' +
+          ? ('<div style="background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.55);border-radius:10px;padding:12px 14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
+              '<div style="font-size:12.5px;color:var(--text);line-height:1.45">' +
+                '<div style="font-weight:800;color:#ef4444;margin-bottom:3px">⛔ Import sofort gestoppt (HTTP ' + esc(String(j.authAbortError.status || 403)) + ')</div>' +
                 esc(j.authAbortError.message || "Keine gültige Admin-Authentifizierung.") +
                 (j.authAbortError.telegramId ? (' <span style="opacity:0.85">[Telegram-ID: <code>' + esc(String(j.authAbortError.telegramId)) + '</code>]</span>') : '') +
               '</div>' +
@@ -2707,8 +2708,8 @@
           : '';
 
         const circuitBreakerBannerHtml = (!j.authAbortError && j.circuitBreakerNotice)
-          ? ('<div style="background:rgba(245,158,11,0.16);border:1px solid rgba(251,191,36,0.55);border-radius:10px;padding:11px 13px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
-              '<div style="font-size:12px;color:#fde68a;line-height:1.45">' + esc(j.circuitBreakerNotice) + '</div>' +
+          ? ('<div style="background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);border-radius:10px;padding:11px 13px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
+              '<div style="font-size:12px;color:#d97706;font-weight:700;line-height:1.45">' + esc(j.circuitBreakerNotice) + '</div>' +
               '<button type="button" class="btn green" style="padding:6px 11px;font-size:12px" onclick="startOrResumeBackupImport()">▶️ Fortsetzen</button>' +
             '</div>')
           : '';
@@ -2766,7 +2767,7 @@
                 /* Linke Hauptspalte (61.8%): Fortschritt, Kern-Kennzahlen & Live-Poster-Feed */
                 '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
                   '<div class="backup-progress-track">' +
-                    '<div style="width:' + Math.min(100, Number(pct)) + '%;height:100%;background:linear-gradient(90deg,#0284c7,#4f46e5,#10b981);transition:width 0.25s ease"></div>' +
+                    '<div style="width:' + (Number.isFinite(Number(pct)) ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%;height:100%;background:linear-gradient(90deg,#0284c7,#4f46e5,#10b981);transition:width 0.25s ease"></div>' +
                     '<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:900;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,0.85)">' +
                       pct + '% (' + done.toLocaleString('de-DE') + ' / ' + total.toLocaleString('de-DE') + ')' +
                     '</div>' +
