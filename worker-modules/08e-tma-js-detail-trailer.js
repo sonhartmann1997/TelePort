@@ -3455,10 +3455,32 @@
         }
       }
 
+      function hydrateVisibleHorizontalTrackImagesClient(trackEl) {
+        if (!trackEl || typeof hydrateLazyCoverImageClient !== "function") return;
+        const pending = trackEl.querySelectorAll("img.lazy-cover-img[data-lazy-src]");
+        if (!pending || pending.length === 0) return;
+        if (trackEl.classList.contains("detail-cast-track") || pending.length <= 16) {
+          for (let i = 0; i < pending.length; i++) hydrateLazyCoverImageClient(pending[i]);
+          return;
+        }
+        const trackRect = trackEl.getBoundingClientRect ? trackEl.getBoundingClientRect() : null;
+        if (!trackRect || trackRect.width <= 0) return;
+        const leftBound = trackRect.left - 320;
+        const rightBound = trackRect.right + 420;
+        for (let i = 0; i < pending.length; i++) {
+          const img = pending[i];
+          const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+          if (!r || (r.right >= leftBound && r.left <= rightBound)) {
+            hydrateLazyCoverImageClient(img);
+          }
+        }
+      }
+
       function scrollDetailHorizontalTrackClient(trackId, dir, ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const el = document.getElementById(trackId);
         if (!el) return;
+        hydrateVisibleHorizontalTrackImagesClient(el);
         const step = Math.max(260, Math.round(el.clientWidth * 0.76));
         const scrollBeh = typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth";
         try {
@@ -3466,7 +3488,10 @@
         } catch (_e) {
           el.scrollLeft += dir * step;
         }
-        setTimeout(() => syncDetailCarouselSideButtonsClient(el), scrollBeh === "auto" ? 30 : 320);
+        setTimeout(() => {
+          syncDetailCarouselSideButtonsClient(el);
+          hydrateVisibleHorizontalTrackImagesClient(el);
+        }, scrollBeh === "auto" ? 30 : 320);
       }
 
       function initDetailHorizontalDragScrollClient(containerEl) {
@@ -3487,6 +3512,7 @@
             requestAnimationFrame(() => {
               carouselScrollRafPending = false;
               syncDetailCarouselSideButtonsClient(track);
+              hydrateVisibleHorizontalTrackImagesClient(track);
             });
           }, { passive: true });
 
@@ -5423,6 +5449,13 @@
           if (typeof window._triggerDetailBelowFoldNowClient === "function") {
             window._triggerDetailBelowFoldNowClient();
           }
+          const liveCastTrack = document.getElementById("detailCastTrackEl");
+          if (liveCastTrack && typeof hydrateAllLazyCoversInContainerClient === "function") {
+            hydrateAllLazyCoversInContainerClient(liveCastTrack, 24);
+          }
+          if (bodyEl && typeof observeLazyCoversInContainerClient === "function") {
+            observeLazyCoversInContainerClient(bodyEl);
+          }
           if (scrollTargetId && scrollTargetId !== "detailContentBodyEl") {
             setTimeout(() => {
               const liveBackdrop = document.querySelector("#modalRoot .modal-backdrop");
@@ -5604,7 +5637,9 @@
         }
         const cleanName = String(personName || "Person").trim();
         const fbAvatar = buildActorAvatarFallbackSvgClient(cleanName);
-        const initialAvatar = photoUrl || fbAvatar;
+        const rawPhotoUrl = String(photoUrl || "").trim();
+        const hasRealPhotoUrl = Boolean(rawPhotoUrl && !rawPhotoUrl.startsWith("data:image/"));
+        const initialAvatar = hasRealPhotoUrl ? rawPhotoUrl : fbAvatar;
         const subText = roleLabel ? String(roleLabel) : "Schauspiel & Regie";
         activePersonSpotlightItemsCache = [];
         activePersonSpotlightFilter = "all";
@@ -5613,7 +5648,7 @@
           '<div class="person-spotlight-card" role="dialog" aria-label="' + esc(cleanName) + '">' +
             '<div class="person-spotlight-header">' +
               '<div class="person-spotlight-profile">' +
-                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" onerror="this.onerror=null;this.src=\\'' + escJs(fbAvatar) + '\\';" />' +
+                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" />' +
                 '<div>' +
                   '<h3 class="person-spotlight-name">' + esc(cleanName) + '</h3>' +
                   '<div id="personSpotlightSubEl" class="person-spotlight-sub">' + esc(subText) + '</div>' +
@@ -5673,9 +5708,30 @@
           if (!gridEl) return;
           const pInfo = Array.isArray(res?.persons) && res.persons[0] ? res.persons[0] : null;
           if (pInfo) {
-            if (pInfo.profile_path && !photoUrl) {
-              const avEl = document.getElementById("personSpotlightAvatarEl");
-              if (avEl) avEl.src = resolvePosterUrlClient(pInfo.profile_path, "w185", "");
+            if (pInfo.profile_path && !hasRealPhotoUrl) {
+              const resolvedRealAvatar = resolvePosterUrlClient(pInfo.profile_path, "w185", "");
+              if (resolvedRealAvatar) {
+                const avEl = document.getElementById("personSpotlightAvatarEl");
+                if (avEl) {
+                  avEl.dataset.coverHealDone = "0";
+                  avEl.src = resolvedRealAvatar;
+                }
+                const castTrackEl = document.getElementById("detailCastTrackEl");
+                if (castTrackEl) {
+                  castTrackEl.querySelectorAll("img.detail-cast-photo").forEach((cImg) => {
+                    const cPid = Number(cImg.getAttribute("data-cast-person-id") || 0);
+                    const cAlt = String(cImg.getAttribute("alt") || "").trim().toLowerCase();
+                    const curS = String(cImg.getAttribute("src") || "");
+                    if ((personId && cPid === Number(personId)) || (cAlt && cAlt === cleanName.toLowerCase())) {
+                      if (!curS || curS.startsWith("data:image/")) {
+                        cImg.dataset.coverHealDone = "0";
+                        cImg.removeAttribute("data-lazy-src");
+                        cImg.src = resolvedRealAvatar;
+                      }
+                    }
+                  });
+                }
+              }
             }
             if (pInfo.biography) {
               const bioWrap = document.getElementById("personSpotlightBioWrapEl");

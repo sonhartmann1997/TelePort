@@ -2611,6 +2611,132 @@
     return checkedAt > 0 && (Date.now() - checkedAt) < 21600000;
   }
 
+  function buildNormalizedCastListFromTmdb(creditsObj, aggregateCreditsObj = null, maxCount = 14) {
+    const out = [];
+    const byKey = new Map();
+    const ingestPool = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const c of arr) {
+        if (!c || !c.name) continue;
+        const cleanName = String(c.name).trim();
+        if (!cleanName) continue;
+        const personId = Number(c.id || 0) || null;
+        const key = personId ? `id:${personId}` : `name:${cleanName.toLowerCase()}`;
+        const charName = String(
+          c.character ||
+          (Array.isArray(c.roles) && c.roles[0]?.character ? c.roles[0].character : "")
+        ).trim();
+        const rawProfile = String(c.profile_path || "").trim();
+        const existing = byKey.get(key);
+        if (existing) {
+          if (!existing.profile_path && rawProfile) existing.profile_path = rawProfile;
+          if (!existing.character && charName) existing.character = charName;
+          if (!existing.id && personId) existing.id = personId;
+          continue;
+        }
+        if (out.length >= maxCount) continue;
+        const item = {
+          id: personId,
+          name: cleanName,
+          character: charName,
+          profile_path: rawProfile
+        };
+        byKey.set(key, item);
+        out.push(item);
+      }
+    };
+    ingestPool(creditsObj?.cast);
+    if (aggregateCreditsObj?.cast) {
+      ingestPool(aggregateCreditsObj.cast);
+    }
+    return out;
+  }
+
+  async function enrichMissingMediaCastFromTmdb(env, typeCode, details) {
+    if (!details || !isRealTmdbId(details.id)) return details;
+    const isSeries = typeCode === "s";
+    const curCast = Array.isArray(details.castList) ? details.castList : [];
+    const hasAnyCast = curCast.length > 0;
+    const hasAnyCastPhoto = curCast.some(c => c && String(c.profile_path || "").trim());
+    const needsEnrich = !hasAnyCast || !hasAnyCastPhoto;
+    if (!needsEnrich) return details;
+
+    const checkedAt = Number(details._castCheckedAt || 0);
+    const CAST_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
+    if (checkedAt > 0 && (Date.now() - checkedAt) < CAST_RECHECK_MS) return details;
+    if (!hasTmdbCredentials(env) || !hasSubrequestBudget(34)) return details;
+
+    const mediaId = Number(details.id);
+    const cacheKey = isSeries ? `tv_${mediaId}` : `movie_${mediaId}`;
+    const endpoint = isSeries
+      ? `https://api.themoviedb.org/3/tv/${mediaId}/aggregate_credits?language=de-DE`
+      : `https://api.themoviedb.org/3/movie/${mediaId}/credits?language=de-DE`;
+    try {
+      const credData = await cachedExternalFetchJson(
+        endpoint,
+        { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+        3000,
+        21600
+      );
+      let enrichedCast = buildNormalizedCastListFromTmdb(
+        isSeries ? null : credData,
+        isSeries ? credData : null,
+        14
+      );
+      if (isSeries && enrichedCast.length === 0 && hasSubrequestBudget(34)) {
+        const stdCred = await cachedExternalFetchJson(
+          `https://api.themoviedb.org/3/tv/${mediaId}/credits?language=de-DE`,
+          { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+          2500,
+          21600
+        );
+        enrichedCast = buildNormalizedCastListFromTmdb(stdCred, null, 14);
+      }
+      details._castCheckedAt = Date.now();
+      let changed = false;
+      if (enrichedCast.length > 0 && (!hasAnyCast || enrichedCast.some(c => c.profile_path))) {
+        details.castList = enrichedCast;
+        details.casts = enrichedCast.map(c => c.name).join(", ") || details.casts || "Keine Angabe";
+        changed = true;
+      }
+      if ((!Array.isArray(details.directorsList) || details.directorsList.length === 0) && Array.isArray(credData?.crew)) {
+        const rawDirCrew = credData.crew.filter(c => {
+          if (!c || !c.name) return false;
+          if (c.job === "Director" || c.job === "Series Director" || c.job === "Executive Producer") return true;
+          if (Array.isArray(c.jobs)) {
+            return c.jobs.some(j => j && (j.job === "Director" || j.job === "Series Director" || j.job === "Executive Producer"));
+          }
+          return false;
+        });
+        const seenD = new Set();
+        const dirs = [];
+        for (const d of rawDirCrew) {
+          const dk = d.id || d.name;
+          if (seenD.has(dk)) continue;
+          seenD.add(dk);
+          dirs.push({ id: d.id || null, name: d.name, profile_path: d.profile_path || "" });
+          if (dirs.length >= 3) break;
+        }
+        if (dirs.length > 0) {
+          details.directorsList = dirs;
+          if (!details.directors || details.directors === "Keine Angabe") {
+            details.directors = dirs.map(d => d.name).join(", ");
+          }
+          changed = true;
+        }
+      }
+      setCachedTmdb(cacheKey, details);
+      if (changed || details._persistedInD1) {
+        scheduleBackgroundWork(() => (
+          details._persistedInD1
+            ? (isSeries ? saveSeriesToD1(env, details, { forcePersist: true }) : saveMovieToD1(env, details, { forcePersist: true }))
+            : saveEntityToD1(env, cacheKey, isSeries ? "tmdb_tv" : "tmdb_movie", details)
+        ));
+      }
+    } catch (_e) {}
+    return details;
+  }
+
   async function fetchMovieDetails(env, movieId) {
     const cacheKey = `movie_${movieId}`;
     // 1. L1 In-Memory Cache prüfen (Poster vorhanden, Fallback-ID >= 8M oder erst kürzlich geprüft)
@@ -2709,15 +2835,7 @@
         .filter((c) => c && c.job === "Director" && c.name)
         .slice(0, 3)
         .map((d) => ({ id: d.id, name: d.name, profile_path: d.profile_path || "" }));
-      const castList = (data.credits?.cast || [])
-        .filter((c) => c && c.name)
-        .slice(0, 14)
-        .map((c) => ({
-          id: c.id,
-          name: c.name,
-          character: c.character || "",
-          profile_path: c.profile_path || ""
-        }));
+      const castList = buildNormalizedCastListFromTmdb(data.credits, null, 14);
       const genresList = (data.genres || []).map(g => ({ id: g.id, name: g.name }));
       // YouTube oEmbed NICHT bei jedem Metadaten-Fetch ausführen (spart 3 Subrequests pro Film bei Suche/Filter/Discover!)
       // Die Trailer-Prüfung erfolgt gecacht erst beim Öffnen von /api/tma/details.
@@ -2755,6 +2873,7 @@
         trailerKey,
         trailerCandidates,
         trailerCandidatesMeta,
+        _castCheckedAt: Date.now(),
         ...(!posterPath && !fallbackExternalPoster ? { _posterCheckedAt: Date.now() } : {})
       };
       if (result.logo_path) {
@@ -2806,10 +2925,20 @@
       else if (show.status === "Ended") statusText = "🔴 Beendet";
       else if (show.status === "To Be Determined" || show.status === "In Development") statusText = "🟡 In Planung";
 
-      const castNames = (show._embedded?.cast || [])
-        .map(c => c?.person?.name)
-        .filter(Boolean)
-        .slice(0, 5);
+      const castList = (show._embedded?.cast || [])
+        .filter(c => c?.person?.name)
+        .slice(0, 14)
+        .map(c => {
+          const rawPersonImg = String(c?.person?.image?.medium || c?.person?.image?.original || "").trim();
+          const safePersonImg = /^http:\/\//i.test(rawPersonImg) ? ("https://" + rawPersonImg.slice(7)) : rawPersonImg;
+          return {
+            id: null,
+            name: String(c.person.name).trim(),
+            character: String(c?.character?.name || "").trim(),
+            profile_path: safePersonImg
+          };
+        });
+      const castNames = castList.map(c => c.name).slice(0, 8);
       const studioName = show.network?.name || show.webChannel?.name || "";
       const rawSeasons = show._embedded?.seasons || [];
       const rawEpisodes = show._embedded?.episodes || [];
@@ -2834,6 +2963,7 @@
         genres: Array.isArray(show.genres) && show.genres.length > 0 ? show.genres.join(", ") : "",
         studios: studioName,
         casts: castNames.join(", "),
+        castList,
         vote_average: show.rating?.average || 0,
         imageOriginal: (() => {
           const rawImg = String(show.image?.original || show.image?.medium || "").trim();
@@ -2888,7 +3018,7 @@
         directors: "Keine Angabe",
         directorsList: [],
         casts: tvMazeOnly.casts || "Keine Angabe",
-        castList: [],
+        castList: Array.isArray(tvMazeOnly.castList) ? tvMazeOnly.castList : [],
         genres: tvMazeOnly.genres || "Keine Angabe",
         genresList: [],
         studios: tvMazeOnly.studios || "Keine Angabe",
@@ -2919,7 +3049,7 @@
       setSubrequestBudgetExhausted(true);
       return d1FallbackSeries;
     }
-    const urlDe = `https://api.themoviedb.org/3/tv/${seriesId}?append_to_response=credits,content_ratings,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
+    const urlDe = `https://api.themoviedb.org/3/tv/${seriesId}?append_to_response=credits,aggregate_credits,content_ratings,images,watch/providers,videos&include_image_language=de,en,null&include_video_language=de,en,null&language=de-DE`;
     try {
       const data = await cachedExternalFetchJson(urlDe, {
         headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` },
@@ -2937,7 +3067,7 @@
           directors: "Keine Angabe",
           directorsList: [],
           casts: tvMazeOnly.casts || "Keine Angabe",
-          castList: [],
+          castList: Array.isArray(tvMazeOnly.castList) ? tvMazeOnly.castList : [],
           genres: tvMazeOnly.genres || "Keine Angabe",
           genresList: [],
           studios: tvMazeOnly.studios || "Keine Angabe",
@@ -3075,15 +3205,10 @@
           if (directorsList.length >= 3) break;
         }
       }
-      const castList = (data.credits?.cast || [])
-        .filter((c) => c && c.name)
-        .slice(0, 14)
-        .map((c) => ({
-          id: c.id,
-          name: c.name,
-          character: c.character || (Array.isArray(c.roles) && c.roles[0]?.character ? c.roles[0].character : ""),
-          profile_path: c.profile_path || ""
-        }));
+      const tmdbCastList = buildNormalizedCastListFromTmdb(data.credits, data.aggregate_credits, 14);
+      const castList = tmdbCastList.length > 0
+        ? tmdbCastList
+        : (Array.isArray(tvMazeData?.castList) ? tvMazeData.castList : []);
       const genresList = (data.genres || []).map(g => ({ id: g.id, name: g.name }));
       // YouTube oEmbed erst gezielt beim Öffnen von /api/tma/details ausführen (spart 3 Subrequests pro Serie!)
       const extractedTrailers = extractYoutubeTrailerCandidatesMetaFromVideos(data.videos);
@@ -3136,6 +3261,7 @@
         numberOfSeasons: data.number_of_seasons || seasons.length || 1,
         numberOfEpisodes: data.number_of_episodes || tvMazeData?.episodes?.length || 0,
         seasons,
+        _castCheckedAt: Date.now(),
         ...(!posterPath && !fallbackExternalPoster ? { _posterCheckedAt: Date.now() } : {})
       };
       if (result.logo_path) {

@@ -5253,13 +5253,7 @@
         border: 1px solid rgba(255, 255, 255, 0.11);
         box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
         cursor: pointer;
-        content-visibility: auto;
-        contain-intrinsic-size: auto 190px;
         transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-      }
-      .detail-cast-card.spatial-focus,
-      .detail-cast-card:hover {
-        content-visibility: visible;
       }
       .detail-cast-card.spatial-focus {
         transform: translateY(-2px);

@@ -1270,8 +1270,8 @@
               if (canDeleteEdge) {
                 if (typeof incrementInvocationSubrequests === "function") incrementInvocationSubrequests(2);
                 await Promise.all([
-                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null),
-                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null)
+                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/base/v2?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null),
+                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/std/v2?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null)
                 ]);
               }
             }
@@ -1693,8 +1693,8 @@
         if (!edgeCache || !/^\d+$/.test(cleanId)) return 0;
         const tc = typeCode === "s" ? "s" : "m";
         const keys = [
-          new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${tc}&id=${encodeURIComponent(cleanId)}`, { method: "GET" }),
-          new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${tc}&id=${encodeURIComponent(cleanId)}`, { method: "GET" })
+          new Request(`${url.origin}/__edge_cache/api/tma/details/base/v2?type=${tc}&id=${encodeURIComponent(cleanId)}`, { method: "GET" }),
+          new Request(`${url.origin}/__edge_cache/api/tma/details/std/v2?type=${tc}&id=${encodeURIComponent(cleanId)}`, { method: "GET" })
         ];
         if (tc === "s" && Array.isArray(seasons)) {
           const uniqSeasons = new Set();
@@ -7057,7 +7057,7 @@
         const edgeCacheDet = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
         const canUseStdDetailsZeroCopy = !canSeeStreams && (skipSavedRead || !auth.isAuthenticated);
         const detStdCacheKey = (edgeCacheDet && canUseStdDetailsZeroCopy)
-          ? new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
+          ? new Request(`${url.origin}/__edge_cache/api/tma/details/std/v2?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
           : null;
         if (edgeCacheDet && detStdCacheKey && !forceRefresh) {
           try {
@@ -7078,7 +7078,7 @@
           } catch (_e) {}
         }
         const detBaseCacheKey = edgeCacheDet
-          ? new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
+          ? new Request(`${url.origin}/__edge_cache/api/tma/details/base/v2?type=${typeCode}&id=${encodeURIComponent(id)}`, { method: "GET" })
           : null;
 
         let detailsBase = null;
@@ -7249,6 +7249,9 @@
           ]);
           if (!details) {
             return new Response(JSON.stringify({ ok: false, error: "Not found" }), { status: 404, headers: corsHeaders });
+          }
+          if (typeof enrichMissingMediaCastFromTmdb === "function") {
+            await enrichMissingMediaCastFromTmdb(env, typeCode, details).catch(() => null);
           }
           savedList = prefetchedSavedList;
           botUsername = prefetchedBotUsername;
@@ -9497,7 +9500,7 @@
                   const wlIdStr = String(body.id || "").trim();
                   const edgeCacheWl = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
                   if (edgeCacheWl && /^\d+$/.test(wlIdStr)) {
-                    const detKey = new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${wlTypeCode}&id=${encodeURIComponent(wlIdStr)}`, { method: "GET" });
+                    const detKey = new Request(`${url.origin}/__edge_cache/api/tma/details/base/v2?type=${wlTypeCode}&id=${encodeURIComponent(wlIdStr)}`, { method: "GET" });
                     const hit = await edgeCacheWl.match(detKey);
                     if (hit && hit.ok) {
                       const parsed = await hit.json().catch(() => null);

@@ -5610,6 +5610,9 @@
           poster_path: parsed.poster_path || null,
           external_poster_url: parsed.external_poster_url || null,
           telegraphUrl: parsed.telegraphUrl || null,
+          downloadsCount: Array.isArray(parsed.downloads) ? parsed.downloads.length : 0,
+          castCount: Array.isArray(parsed.castList) ? parsed.castList.length : 0,
+          castPhotoCount: Array.isArray(parsed.castList) ? parsed.castList.filter(c => c && c.profile_path).length : 0,
           ts: Date.now()
         });
         memoryFallback.set(`d1_movie_saved_ts_${mid}`, Date.now());
@@ -5648,8 +5651,12 @@
       ? parseInt(String(movieObj.releaseDate).split("-")[0], 10) || null
       : null;
     registerLocalD1CatalogTitleInRam("m", mid, movieObj.title, releaseYearForIdx);
+    const forcePersist = Boolean(extraOpts?.forcePersist);
+    const nextCastCount = Array.isArray(movieObj.castList) ? movieObj.castList.length : 0;
+    const nextCastPhotoCount = Array.isArray(movieObj.castList) ? movieObj.castList.filter(c => c && c.profile_path).length : 0;
     // NUR dann den D1-Write überspringen, wenn der Film nachweislich bereits in D1 (_persistedInD1 / d1_movie_in_db_) liegt!
     if (
+      !forcePersist &&
       !movieObj.manualOverride &&
       knownInD1 &&
       prevSavedTs > 0 &&
@@ -5658,7 +5665,9 @@
       (knownInD1.poster_path || null) === (movieObj.poster_path || null) &&
       (knownInD1.external_poster_url || null) === (movieObj.external_poster_url || null) &&
       (knownInD1.telegraphUrl || null) === (movieObj.telegraphUrl || null) &&
-      Number(knownInD1.downloadsCount || 0) === existingDownloads.length
+      Number(knownInD1.downloadsCount || 0) === existingDownloads.length &&
+      Number(knownInD1.castCount || 0) === nextCastCount &&
+      Number(knownInD1.castPhotoCount || 0) === nextCastPhotoCount
     ) {
       movieObj._persistedInD1 = true;
       return;
@@ -5747,6 +5756,8 @@
         external_poster_url: movieObj.external_poster_url || null,
         telegraphUrl: movieObj.telegraphUrl || null,
         downloadsCount: Array.isArray(movieObj.downloads) ? movieObj.downloads.length : 0,
+        castCount: nextCastCount,
+        castPhotoCount: nextCastPhotoCount,
         ts: Date.now()
       });
       memoryFallback.set(`d1_movie_saved_ts_${mid}`, Date.now());
@@ -5795,6 +5806,9 @@
           poster_path: parsed.poster_path || null,
           external_poster_url: parsed.external_poster_url || null,
           telegraphUrl: parsed.telegraphUrl || null,
+          downloadsCount: Array.isArray(parsed.downloads) ? parsed.downloads.length : 0,
+          castCount: Array.isArray(parsed.castList) ? parsed.castList.length : 0,
+          castPhotoCount: Array.isArray(parsed.castList) ? parsed.castList.filter(c => c && c.profile_path).length : 0,
           ts: Date.now()
         });
         memoryFallback.set(`d1_series_saved_ts_${sid}`, Date.now());
@@ -5875,8 +5889,12 @@
       ? parseInt(String(seriesObj.releaseDate).split("-")[0], 10) || null
       : null;
     registerLocalD1CatalogTitleInRam("s", sid, seriesObj.title, releaseYearForIdx);
+    const forcePersistSeries = Boolean(extraOpts?.forcePersist);
+    const nextSeriesCastCount = Array.isArray(seriesObj.castList) ? seriesObj.castList.length : 0;
+    const nextSeriesCastPhotoCount = Array.isArray(seriesObj.castList) ? seriesObj.castList.filter(c => c && c.profile_path).length : 0;
     // NUR dann den D1-Write überspringen, wenn die Serie nachweislich bereits in D1 (_persistedInD1 / d1_series_in_db_) liegt!
     if (
+      !forcePersistSeries &&
       !seriesObj.manualOverride &&
       knownInD1 &&
       prevSavedTs > 0 &&
@@ -5885,7 +5903,9 @@
       (knownInD1.poster_path || null) === (seriesObj.poster_path || null) &&
       (knownInD1.external_poster_url || null) === (seriesObj.external_poster_url || null) &&
       (knownInD1.telegraphUrl || null) === (seriesObj.telegraphUrl || null) &&
-      Number(knownInD1.downloadsCount || 0) === existingSeriesDownloads.length
+      Number(knownInD1.downloadsCount || 0) === existingSeriesDownloads.length &&
+      Number(knownInD1.castCount || 0) === nextSeriesCastCount &&
+      Number(knownInD1.castPhotoCount || 0) === nextSeriesCastPhotoCount
     ) {
       seriesObj._persistedInD1 = true;
       return;
@@ -6002,6 +6022,8 @@
         external_poster_url: seriesObj.external_poster_url || null,
         telegraphUrl: seriesObj.telegraphUrl || null,
         downloadsCount: existingSeriesDownloads.length,
+        castCount: nextSeriesCastCount,
+        castPhotoCount: nextSeriesCastPhotoCount,
         ts: Date.now()
       });
       memoryFallback.set(`d1_series_saved_ts_${sid}`, Date.now());

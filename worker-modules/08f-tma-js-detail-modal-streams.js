@@ -275,11 +275,14 @@
                   const cName = String(c.name || "").trim();
                   const cRole = String(c.character || "Darsteller").trim();
                   const fbAvatar = buildActorAvatarFallbackSvgClient(cName);
-                  const photoUrl = c.profile_path ? resolvePosterUrlClient(c.profile_path, "w185", "") : fbAvatar;
-                  const spotlightCall = 'openPersonSpotlightOverlayClient(' + (c.id ? Number(c.id) : 'null') + ',\\'' + escJs(cName) + '\\',\\'' + escJs(cRole) + '\\',\\'' + escJs(photoUrl) + '\\')';
+                  const realPhotoUrl = c.profile_path ? resolvePosterUrlClient(c.profile_path, "w185", "") : "";
+                  const spotlightCall = 'openPersonSpotlightOverlayClient(' + (c.id ? Number(c.id) : 'null') + ',\\'' + escJs(cName) + '\\',\\'' + escJs(cRole) + '\\',\\'' + escJs(realPhotoUrl) + '\\')';
+                  const imgHtml = realPhotoUrl
+                    ? ('<img class="detail-cast-photo lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(realPhotoUrl) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />')
+                    : ('<img class="detail-cast-photo is-loaded" src="' + esc(fbAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />');
                   return '<div class="detail-cast-card" tabindex="0" onclick="' + spotlightCall + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();' + spotlightCall + ';}" title="Spotlight & Filme mit ' + esc(cName) + ' anzeigen">' +
                     '<div class="detail-cast-photo-wrap">' +
-                      '<img class="detail-cast-photo lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(photoUrl) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" onerror="this.onerror=null;this.src=\\'' + escJs(fbAvatar) + '\\';" />' +
+                      imgHtml +
                     '</div>' +
                     '<div class="detail-cast-info">' +
                       '<div class="detail-cast-name">' + esc(cName) + '</div>' +
@@ -489,6 +492,12 @@
           initDetailHorizontalDragScrollClient(m);
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(m);
+          if (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient()) {
+            const liveCastTrackDelta = document.getElementById("detailCastTrackEl");
+            if (liveCastTrackDelta && typeof hydrateAllLazyCoversInContainerClient === "function") {
+              hydrateAllLazyCoversInContainerClient(liveCastTrackDelta, 24);
+            }
+          }
           scheduleDetailBelowFoldLazyLoadClient(type, d.id || id, (type === "m" && d.collection && d.collection.id) ? d.collection.id : null);
           const pauseStreamBtn = document.getElementById("detailCinemaPauseStreamBtn");
           const endPrimaryBtn = document.getElementById("detailCinemaEndPrimaryBtn");

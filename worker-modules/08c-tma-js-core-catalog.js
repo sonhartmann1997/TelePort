@@ -5659,27 +5659,34 @@
         return { typeCode, mediaId, title, year, fallbackSrc };
       }
 
-      function computeNextClientCoverRetryUrl(curUrl, fallbackSrc, triedSet) {
+      function computeNextClientCoverRetryUrl(curUrl, fallbackSrc, triedSet, isCastPhoto = false) {
         const cleanUrl = String(curUrl || "").split("?")[0].trim();
         if (fallbackSrc && fallbackSrc.startsWith("https://") && !triedSet.has(fallbackSrc) && fallbackSrc !== cleanUrl) {
           return fallbackSrc;
         }
         // TMDb Auflösungs-Fallback + SW-Cache-Bypass (?_heal=1)
-        const tmdbM = cleanUrl.match(/^https:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(w\\d+|original)(\\/[^\\s"'<>]+)$/);
+        // WICHTIG: TMDb Personen-Profile unterstützen NUR w45, w185, h632 und original (NICHT w342/w500)!
+        const tmdbM = cleanUrl.match(/^https:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(w\\d+|h\\d+|original)(\\/[^\\s"'<>]+)$/);
         if (tmdbM) {
           const curSz = tmdbM[1];
           const pathPart = tmdbM[2];
-          const altSizes = curSz === "w185"
-            ? ["w342", "w500", "original"]
-            : (curSz === "w342"
-              ? ["w500", "original"]
-              : (curSz === "w500"
-                ? ["w780", "original"]
-                : (curSz === "w780"
-                  ? ["w1280", "original"]
-                  : (curSz === "w1280"
+          const altSizes = isCastPhoto
+            ? (curSz === "w185"
+                ? ["h632", "original"]
+                : (curSz === "h632"
+                    ? ["original", "w185"]
+                    : (curSz === "original" ? ["w185", "h632"] : ["w185", "h632", "original"])))
+            : (curSz === "w185"
+                ? ["w342", "w500", "original"]
+                : (curSz === "w342"
+                  ? ["w500", "original"]
+                  : (curSz === "w500"
                     ? ["w780", "original"]
-                    : (curSz === "original" ? ["w780", "w500"] : [])))));
+                    : (curSz === "w780"
+                      ? ["w1280", "original"]
+                      : (curSz === "w1280"
+                        ? ["w780", "original"]
+                        : (curSz === "original" ? ["w780", "w500"] : []))))));
           for (const nextSz of altSizes) {
             const cand = "https://image.tmdb.org/t/p/" + nextSz + pathPart + "?_heal=1";
             if (!triedSet.has(cand)) return cand;
@@ -5781,6 +5788,20 @@
         img.dataset.coverHealDone = "1";
         img.classList.remove("is-loading");
         const isCastPhoto = img.classList.contains("detail-cast-photo") || img.classList.contains("person-spotlight-avatar");
+        if (isCastPhoto) {
+          const customAvatar = String(img.getAttribute("data-fallback-avatar") || "").trim();
+          const avatarSvg = (customAvatar && customAvatar.startsWith("data:image/"))
+            ? customAvatar
+            : (typeof buildActorAvatarFallbackSvgClient === "function"
+                ? buildActorAvatarFallbackSvgClient(img.getAttribute("alt") || (meta && meta.title) || "Cast")
+                : "");
+          if (avatarSvg) {
+            img.classList.remove("is-poster-broken");
+            img.classList.add("is-loaded");
+            img.src = avatarSvg;
+            return;
+          }
+        }
         if (!isCastPhoto && typeof buildPosterFallbackSvg === "function") {
           const fbSvg = buildPosterFallbackSvg((meta && meta.title) || img.getAttribute("alt") || "", (meta && meta.typeCode === "s"));
           img.classList.remove("is-poster-broken");
@@ -5808,12 +5829,13 @@
           img._coverTriedUrls.add(curSrc.split("?")[0]);
         }
 
+        const isCastPhoto = img.classList.contains("detail-cast-photo") || img.classList.contains("person-spotlight-avatar");
         const meta = extractCoverMetaFromImgClient(img);
         const step = Number(img.dataset.coverHealStep || 0);
 
         // Tier 1: Sofortiger Client-Retry (Fallback-URL, alternative TMDb-Auflösung + SW-Bypass, Amazon-Downgrade)
         if (reason !== "missing" && step < 2) {
-          const nextClientUrl = computeNextClientCoverRetryUrl(curSrc, meta.fallbackSrc, img._coverTriedUrls);
+          const nextClientUrl = computeNextClientCoverRetryUrl(curSrc, meta.fallbackSrc, img._coverTriedUrls, isCastPhoto);
           if (nextClientUrl) {
             img.dataset.coverHealStep = String(step + 1);
             img._coverTriedUrls.add(nextClientUrl);
@@ -5825,7 +5847,7 @@
         }
 
         // Tier 2: Serverseitige Selbstheilung (/api/tma/heal-cover -> D1 -> TMDb -> TVMaze -> iTunes -> OMDb + D1-Persistenz)
-        if (img.dataset.coverServerHealTried !== "1" && meta.mediaId > 0) {
+        if (!isCastPhoto && img.dataset.coverServerHealTried !== "1" && meta.mediaId > 0) {
           img.dataset.coverServerHealTried = "1";
           const isTvGrid = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
           requestServerCoverHealClient(meta.typeCode, meta.mediaId, {
@@ -5855,7 +5877,7 @@
           return;
         }
 
-        // Tier 3: Sauberer Titel-SVG-Fallback (niemals defektes Bild-Icon)
+        // Tier 3: Sauberer Titel-/Initialen-SVG-Fallback (niemals defektes Bild-Icon)
         applyGracefulPosterSvgFallbackClient(img, meta);
       }
 
@@ -5869,6 +5891,8 @@
           if (!src || src.startsWith("data:")) return;
           const isManagedCover = Boolean(
             target.classList.contains("lazy-cover-img") ||
+            target.classList.contains("detail-cast-photo") ||
+            target.classList.contains("person-spotlight-avatar") ||
             target.hasAttribute("data-cover-id") ||
             target.closest(".card-poster-wrap") ||
             target.closest(".detail-sim-card") ||
@@ -6105,6 +6129,16 @@
       }
 
       const _observedLazyCoverImgs = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+
+      function hydrateAllLazyCoversInContainerClient(rootEl, maxCount = 24) {
+        const scope = rootEl || document;
+        if (!scope || typeof scope.querySelectorAll !== "function") return;
+        const imgs = scope.querySelectorAll("img.lazy-cover-img[data-lazy-src]");
+        const limit = Math.min(imgs.length, Math.max(1, Number(maxCount || 24)));
+        for (let i = 0; i < limit; i++) {
+          hydrateLazyCoverImageClient(imgs[i]);
+        }
+      }
 
       function observeLazyCoversInContainerClient(rootEl) {
         const scope = rootEl || document;
