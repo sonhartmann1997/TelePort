@@ -1522,9 +1522,12 @@
             : 'Alle zuordnen';
 
           liveResBox.innerHTML = cands.map(c => {
+            const hasInfSeason = c.inferredSeason !== undefined && c.inferredSeason !== null && c.inferredSeason !== "";
+            const infSeasonNum = hasInfSeason ? Number(c.inferredSeason) : null;
             const epHint = c.inferredEpisode
-              ? (' • <span style="color:#d97706;font-weight:800">Erkannt: S' + String(c.inferredSeason || 1).padStart(2, '0') + 'E' + String(c.inferredEpisode).padStart(2, '0') + (c.inferredEpisodeTitle ? (' (' + esc(c.inferredEpisodeTitle) + ')') : '') + '</span>')
+              ? (' • <span style="color:#d97706;font-weight:800">Erkannt: S' + String(infSeasonNum !== null ? infSeasonNum : 1).padStart(2, '0') + 'E' + String(c.inferredEpisode).padStart(2, '0') + (c.inferredEpisodeTitle ? (' (' + esc(c.inferredEpisodeTitle) + ')') : '') + '</span>')
               : '';
+            const infSeasonArg = infSeasonNum !== null && Number.isFinite(infSeasonNum) ? String(infSeasonNum) : 'null';
 
             return '<div class="admin-sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:8px">' +
               '<div style="display:flex;gap:8px;align-items:center;min-width:0;flex:1">' +
@@ -1535,7 +1538,7 @@
                   epHint +
                 '</div>' +
               '</div>' +
-              '<button type="button" class="btn green" style="padding:5px 10px;font-size:11px;flex-shrink:0" onclick="executeModalRemapMedia(\\'' + escJs(oldTypeCode) + '\\',' + Number(oldMediaId) + ',\\'' + escJs(c.typeCode) + '\\',' + Number(c.tmdbId) + ',' + Number(c.inferredSeason || 0) + ',' + Number(c.inferredEpisode || 0) + ')">✓ ' + esc(btnTargetBadge) + '</button>' +
+              '<button type="button" class="btn green" style="padding:5px 10px;font-size:11px;flex-shrink:0" onclick="executeModalRemapMedia(\\'' + escJs(oldTypeCode) + '\\',' + Number(oldMediaId) + ',\\'' + escJs(c.typeCode) + '\\',' + Number(c.tmdbId) + ',' + infSeasonArg + ',' + Number(c.inferredEpisode || 0) + ')">✓ ' + esc(btnTargetBadge) + '</button>' +
             '</div>';
           }).join("");
         } catch (e) {
@@ -1545,10 +1548,13 @@
         }
       }
 
-      async function executeModalRemapMedia(oldTypeCode, oldTmdbId, newTypeCode, newTmdbId, inferredSeason = 0, inferredEpisode = 0) {
+      async function executeModalRemapMedia(oldTypeCode, oldTmdbId, newTypeCode, newTmdbId, inferredSeason = null, inferredEpisode = 0) {
         if (modalRemapExecuteInFlight) return;
         modalRemapExecuteInFlight = true;
-        const sVal = Number(document.getElementById("modalRemapSeasonInp")?.value || inferredSeason || 1);
+        const rawSeasonInp = String(document.getElementById("modalRemapSeasonInp")?.value ?? "").trim();
+        const sVal = rawSeasonInp !== ""
+          ? Number(rawSeasonInp)
+          : (inferredSeason !== null && inferredSeason !== undefined && inferredSeason !== "" ? Number(inferredSeason) : 1);
         const eVal = Number(document.getElementById("modalRemapEpisodeInp")?.value || inferredEpisode || 1);
         const d = state.activeDetails || {};
         const allFiles = (Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 0
@@ -2690,6 +2696,14 @@
           } else {
             showHudToast("⚠️ " + (r?.error || "Datei konnte nicht gesendet werden."));
           }
+        } catch (err) {
+          const st = Number(err?.httpStatus || 0);
+          const waitSec = err?.retryAfterMs ? Math.max(1, Math.ceil(Number(err.retryAfterMs) / 1000)) : 0;
+          if (st === 429 || st === 503 || err?.isRateLimitOrHtml) {
+            showHudToast("⏳ Server kurzzeitig überlastet" + (waitSec ? (" – bitte in ~" + waitSec + "s erneut versuchen.") : " – bitte kurz warten und erneut versuchen."));
+          } else {
+            showHudToast("⚠️ Versand fehlgeschlagen: " + String(err?.message || "Verbindungsfehler zum Server."));
+          }
         } finally {
           inFlightTelegramStreamKeys.delete(sendLockKey);
           setBusyState(false);
@@ -2813,14 +2827,14 @@
           return { ok: false, alreadyInFlight: true, error: "Batch-Versand läuft bereits.", sentCount: 0, queuedCount: 0, failedCount: 0, batchApiCalls: 0, lastSentRes: null, deliveredIndices: [] };
         }
         telegramBatchSendInFlight = true;
+        let sentCount = 0;
+        let queuedCount = 0;
+        let failedCount = 0;
+        let batchApiCalls = 0;
+        let lastSentRes = null;
+        let methodUsed = "";
+        const deliveredIndices = [];
         try {
-          let sentCount = 0;
-          let queuedCount = 0;
-          let failedCount = 0;
-          let batchApiCalls = 0;
-          let lastSentRes = null;
-          let methodUsed = "";
-          const deliveredIndices = [];
           const CHUNK_SIZE = 100;
           for (let offset = 0; offset < itemsPayload.length; offset += CHUNK_SIZE) {
             const chunk = itemsPayload.slice(offset, offset + CHUNK_SIZE);
@@ -2867,6 +2881,26 @@
             }
           }
           return { ok: sentCount + queuedCount > 0, sentCount, queuedCount, failedCount, batchApiCalls, lastSentRes, deliveredIndices, methodUsed };
+        } catch (err) {
+          const st = Number(err?.httpStatus || 0);
+          const waitSec = err?.retryAfterMs ? Math.max(1, Math.ceil(Number(err.retryAfterMs) / 1000)) : 0;
+          const errText = (st === 429 || st === 503 || err?.isRateLimitOrHtml)
+            ? ("Server kurzzeitig überlastet" + (waitSec ? (" – bitte in ~" + waitSec + "s erneut versuchen.") : " – bitte kurz warten."))
+            : String(err?.message || "Verbindungsfehler beim Batch-Versand.");
+          return {
+            ok: false,
+            fallbackNeeded: false,
+            httpStatus: st,
+            retryAfterMs: Number(err?.retryAfterMs || 0),
+            error: errText,
+            sentCount,
+            queuedCount,
+            failedCount,
+            batchApiCalls,
+            lastSentRes,
+            deliveredIndices,
+            methodUsed
+          };
         } finally {
           telegramBatchSendInFlight = false;
         }

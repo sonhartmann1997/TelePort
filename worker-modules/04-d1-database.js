@@ -249,8 +249,8 @@
     const db = getD1Binding(env);
     if (!db || d1SchemaInitialized) return db;
     if (d1SchemaInitPromise) {
-      await d1SchemaInitPromise;
-      return db;
+      const ok = await d1SchemaInitPromise;
+      return ok ? db : null;
     }
     const rawDb = getRawD1Binding(env) || db;
     d1SchemaInitPromise = (async () => {
@@ -265,9 +265,16 @@
         if (verRow && String(verRow.data_json || "") === D1_SCHEMA_VERSION) {
           d1SchemaInitialized = true;
           d1SchemaInitPromise = null;
-          return;
+          return true;
         }
-      } catch (_fastPathErr) {
+      } catch (fastPathErr) {
+        const fastErrMsg = String(fastPathErr?.message || fastPathErr || "");
+        const isMissingTable = /no such table/i.test(fastErrMsg);
+        if (!isMissingTable) {
+          // Transiente D1-Sperre / Überlastung: KEINE 55 DDL-Writes hinterherfeuern & Schema NICHT als initialisiert markieren!
+          d1SchemaInitPromise = null;
+          return false;
+        }
         // Tabelle existiert noch nicht -> vollständige Erst-Initialisierung unten ausführen
       }
       try {
@@ -771,14 +778,16 @@
             .run();
         } catch (_saveVerErr) {}
         d1SchemaInitialized = true;
+        return true;
       } catch (e) {
-        d1SchemaInitialized = true;
+        // Bei D1-Fehler NICHT fälschlich d1SchemaInitialized = true setzen, damit der nächste Request sauber nachholt
+        return false;
       } finally {
         d1SchemaInitPromise = null;
       }
     })();
-    await d1SchemaInitPromise;
-    return db;
+    const initOk = await d1SchemaInitPromise;
+    return initOk ? db : null;
   }
 
   // Batch-Lookup für gecachte Medien-Metadaten (FSK, Studios, Anbieter, Overview, Poster, Logo) in 1 einziger D1-Batch-Abfrage!
@@ -1583,38 +1592,48 @@
     const now = Date.now();
     const adminFlag = isAuthorizedAdminId(env, telegramId) ? 1 : 0;
 
-    // Memory-Fallback Synchronisierung
-    const memKey = `d1_user_${telegramId}`;
-    const existingMem = memoryFallback.get(memKey) || {
-      telegram_id: telegramId,
-      tg_username: tgUsername,
-      first_name: firstName,
-      custom_username: null,
-      password_hash: null,
-      password_salt: null,
-      totp_secret: null,
-      totp_enabled: 0,
-      is_vip: adminFlag,
-      is_admin: adminFlag,
-      created_at: now,
-      last_seen_at: now
-    };
-    existingMem.tg_username = tgUsername || existingMem.tg_username;
-    existingMem.first_name = firstName || existingMem.first_name;
-    if (adminFlag) {
-      existingMem.is_admin = 1;
-      existingMem.is_vip = 1;
-    }
-    existingMem.last_seen_at = now;
-    existingMem._cachedAt = now;
-    memoryFallback.set(memKey, existingMem);
-
-    // RAM-First Debounce: Wenn derselbe User in den letzten 10 Minuten bereits in D1 synchronisiert wurde,
+    // RAM-First Debounce: Wenn derselbe User in den letzten 10 Minuten bereits echt aus D1 synchronisiert wurde,
     // spare den D1-Write + D1-Read bei wiederkehrenden Requests komplett ein!
-    if (existingMem._d1SyncedAt && (now - Number(existingMem._d1SyncedAt)) < 600000) {
+    const memKey = `d1_user_${telegramId}`;
+    const existingMem = memoryFallback.get(memKey) || null;
+    if (existingMem && existingMem._d1SyncedAt && (now - Number(existingMem._d1SyncedAt)) < 600000) {
+      if (tgUsername) existingMem.tg_username = tgUsername;
+      if (firstName) existingMem.first_name = firstName;
+      if (adminFlag) {
+        existingMem.is_admin = 1;
+        existingMem.is_vip = 1;
+      }
+      existingMem.last_seen_at = now;
+      existingMem._cachedAt = now;
       return formatUserRowForClient(existingMem, env);
     }
 
+    const fallbackRow = existingMem
+      ? {
+          ...existingMem,
+          tg_username: tgUsername || existingMem.tg_username,
+          first_name: firstName || existingMem.first_name,
+          is_admin: adminFlag ? 1 : existingMem.is_admin,
+          is_vip: adminFlag ? 1 : existingMem.is_vip,
+          last_seen_at: now
+        }
+      : {
+          telegram_id: telegramId,
+          tg_username: tgUsername,
+          first_name: firstName,
+          custom_username: null,
+          password_hash: null,
+          password_salt: null,
+          totp_secret: null,
+          totp_enabled: 0,
+          is_vip: adminFlag,
+          is_admin: adminFlag,
+          created_at: now,
+          last_seen_at: now
+        };
+
+    const hasD1Binding = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+    let d1UpsertFailed = false;
     const db = await ensureD1Schema(env);
     if (db) {
       try {
@@ -1639,13 +1658,28 @@
           if (row.custom_username) memoryFallback.set(`d1_username_${String(row.custom_username).toLowerCase()}`, telegramId);
           return formatUserRowForClient(row, env);
         }
-      } catch (e) {}
+      } catch (e) {
+        d1UpsertFailed = true;
+      }
+    } else if (!hasD1Binding) {
+      // Nur im reinen KV-/Sandbox-Modus ohne D1 darf der lokale Fallback dauerhaft gecacht werden.
+      fallbackRow._cachedAt = now;
+      memoryFallback.set(memKey, fallbackRow);
+    } else {
+      d1UpsertFailed = true;
     }
-    return formatUserRowForClient(existingMem, env);
+
+    // Bei aktivem D1 niemals einen unbestätigten is_admin=0 Eintrag in den 5-Minuten-RAM-Cache schreiben!
+    const formattedFallback = formatUserRowForClient(fallbackRow, env);
+    if (formattedFallback && d1UpsertFailed && !(existingMem && existingMem._d1SyncedAt)) {
+      formattedFallback._d1Unavailable = true;
+    }
+    return formattedFallback;
   }
 
-  async function getUserByTelegramIdFromD1(env, telegramId, forceFresh = false) {
-    if (!telegramId || telegramId === "guest") return null;
+  async function getUserByTelegramIdFromD1(env, telegramId, forceFresh = false, opts = {}) {
+    const wantMeta = Boolean(opts && opts.returnErrorMeta);
+    if (!telegramId || telegramId === "guest") return wantMeta ? { row: null, d1ReadFailed: false } : null;
     const tid = String(telegramId).trim();
     const memKey = `d1_user_${tid}`;
     const envIsAdmin = isAuthorizedAdminId(env, tid);
@@ -1656,8 +1690,10 @@
         cached.is_admin = 1;
         cached.is_vip = 1;
       }
-      return cached;
+      return wantMeta ? { row: cached, d1ReadFailed: false } : cached;
     }
+    const hasD1Binding = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+    let d1ReadFailed = false;
     const db = await ensureD1Schema(env);
     if (db) {
       try {
@@ -1674,20 +1710,30 @@
           row._cachedAt = Date.now();
           row._d1SyncedAt = Date.now();
           memoryFallback.set(memKey, row);
-          return row;
+          return wantMeta ? { row, d1ReadFailed: false } : row;
         }
-      } catch (e) {}
+      } catch (e) {
+        d1ReadFailed = true;
+      }
+    } else if (hasD1Binding) {
+      d1ReadFailed = true;
     }
     if (cached && envIsAdmin && !Number(cached.is_admin)) {
       cached.is_admin = 1;
       cached.is_vip = 1;
     }
+    if (wantMeta) {
+      return { row: cached || null, d1ReadFailed: Boolean(!cached && d1ReadFailed) };
+    }
     return cached || null;
   }
 
-  async function getUserByCustomUsernameFromD1(env, customUsername) {
+  async function getUserByCustomUsernameFromD1(env, customUsername, opts = {}) {
+    const wantMeta = Boolean(opts && opts.returnErrorMeta);
     const cleanUser = String(customUsername || "").trim();
-    if (!cleanUser) return null;
+    if (!cleanUser) return wantMeta ? { row: null, d1ReadFailed: false } : null;
+    const hasD1Binding = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+    let d1ReadFailed = false;
     const db = await ensureD1Schema(env);
     if (db) {
       try {
@@ -1696,12 +1742,19 @@
           .prepare("SELECT * FROM users WHERE LOWER(custom_username) = LOWER(?1)")
           .bind(cleanUser)
           .first();
-        if (row) return row;
-      } catch (e) {}
+        if (row) return wantMeta ? { row, d1ReadFailed: false } : row;
+      } catch (e) {
+        d1ReadFailed = true;
+      }
+    } else if (hasD1Binding) {
+      d1ReadFailed = true;
     }
     const mappedTid = memoryFallback.get(`d1_username_${cleanUser.toLowerCase()}`);
-    if (mappedTid) return memoryFallback.get(`d1_user_${mappedTid}`) || null;
-    return null;
+    const cachedRow = mappedTid ? (memoryFallback.get(`d1_user_${mappedTid}`) || null) : null;
+    if (wantMeta) {
+      return { row: cachedRow, d1ReadFailed: Boolean(!cachedRow && d1ReadFailed) };
+    }
+    return cachedRow;
   }
 
   async function setCustomCredentialsInD1(env, telegramId, customUsername, passwordHash, passwordSalt) {
@@ -2968,9 +3021,9 @@
       memoryFallback.delete("d1_vip_discover_cache_m");
       memoryFallback.delete("d1_vip_discover_rows_m");
       memoryFallback.delete("d1_admin_media_list_cache_m");
-      return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
+      return { ok: true, d1Persisted: true, d1WriteFailed: false, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     } catch (e) {
-      return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
+      return { ok: true, d1Persisted: false, d1WriteFailed: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     }
   }
 
@@ -3392,9 +3445,9 @@
       memoryFallback.delete("d1_vip_discover_cache_s");
       memoryFallback.delete("d1_vip_discover_rows_s");
       memoryFallback.delete("d1_admin_media_list_cache_s");
-      return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
+      return { ok: true, d1Persisted: true, d1WriteFailed: false, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     } catch (e) {
-      return { ok: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
+      return { ok: true, d1Persisted: false, d1WriteFailed: true, isExactDuplicate, isUpdated, isMergedQuality, isArchiveDownload, skippedPrerelease: false, replacedPrereleaseCount };
     }
   }
 
@@ -6367,7 +6420,8 @@
       const rawTitle = typeof item === "string"
         ? item
         : String(item.cleanTitle || item.title || item.filename || item.file_name || item.rawInput || "").trim();
-      const isSer = typeof item === "object" && Boolean(item.isSeries || item.type === "series" || item.typeCode === "s" || item.season || item.episode);
+      const hasItemSeason = typeof item === "object" && item.season !== undefined && item.season !== null && item.season !== "";
+      const isSer = typeof item === "object" && Boolean(item.isSeries || item.type === "series" || item.typeCode === "s" || hasItemSeason || item.episode);
       const yr = typeof item === "object" && item.year ? Number(item.year) : null;
       let knownTmdbId = typeof item === "object" ? Number(item.tmdb_id || item.tmdbId || 0) : 0;
       let effTc = isSer ? "s" : "m";
@@ -7389,13 +7443,25 @@
     let movedFilesCount = 0;
     let movedSeasonsCount = 0;
     let movedPlaylistsCount = 0;
+    const parseRowSubtitles = (row) => {
+      try {
+        if (Array.isArray(row?.subtitles)) return row.subtitles;
+        if (typeof row?.subtitles_json === "string" && row.subtitles_json.trim().startsWith("[")) {
+          const parsed = JSON.parse(row.subtitles_json);
+          return Array.isArray(parsed) ? parsed : [];
+        }
+      } catch (_e) {}
+      return [];
+    };
+
     try {
       trackStat("d1Writes");
       if (tc === "s") {
         const epFilesRes = await db.prepare("SELECT * FROM episode_files WHERE series_id = ?1").bind(oldId).all();
         const epFiles = Array.isArray(epFilesRes?.results) ? epFilesRes.results : [];
         for (const f of epFiles) {
-          await saveEpisodeFileToD1(env, newId, f.season_number != null ? Number(f.season_number) : 1, f.episode_number || 1, {
+          if (!f || !f.telegram_file_id) continue;
+          const saveRes = await saveEpisodeFileToD1(env, newId, f.season_number != null ? Number(f.season_number) : 1, f.episode_number || 1, {
             fileId: f.telegram_file_id,
             fileUniqueId: f.telegram_unique_id,
             fileFingerprint: f.file_fingerprint,
@@ -7405,14 +7471,24 @@
             partNumber: f.part_number || 1,
             editionLabel: f.edition_label,
             isBonus: Boolean(f.is_bonus),
+            isDownloadOnly: Boolean(f.is_download_only),
             tags: f.tags,
             versionLabel: f.version_label,
+            version_label: f.version_label,
+            subtitles: parseRowSubtitles(f),
             fileSize: f.file_size,
             mimeType: f.mime_type,
             rawFilename: f.raw_filename,
             rawCaption: f.raw_caption,
             messageLink: f.message_link
           });
+          if (!saveRes || saveRes.d1WriteFailed) {
+            return {
+              ok: false,
+              error: "Datenbank-Schreibfehler beim Übertragen der Episoden – alter Eintrag wurde sicherheitshalber nicht gelöscht.",
+              movedFilesCount
+            };
+          }
           movedFilesCount++;
         }
         const stmts = [
@@ -7445,7 +7521,8 @@
         const movFilesRes = await db.prepare("SELECT * FROM movie_files WHERE movie_id = ?1").bind(oldId).all();
         const movFiles = Array.isArray(movFilesRes?.results) ? movFilesRes.results : [];
         for (const f of movFiles) {
-          await saveMovieFileToD1(env, newId, {
+          if (!f || !f.telegram_file_id) continue;
+          const saveRes = await saveMovieFileToD1(env, newId, {
             fileId: f.telegram_file_id,
             fileUniqueId: f.telegram_unique_id,
             fileFingerprint: f.file_fingerprint,
@@ -7455,13 +7532,24 @@
             partNumber: f.part_number || 1,
             editionLabel: f.edition_label,
             isBonus: Boolean(f.is_bonus),
+            isDownloadOnly: Boolean(f.is_download_only),
             tags: f.tags,
+            versionLabel: f.version_label,
+            version_label: f.version_label,
+            subtitles: parseRowSubtitles(f),
             fileSize: f.file_size,
             mimeType: f.mime_type,
             rawFilename: f.raw_filename,
             rawCaption: f.raw_caption,
             messageLink: f.message_link
           });
+          if (!saveRes || saveRes.d1WriteFailed) {
+            return {
+              ok: false,
+              error: "Datenbank-Schreibfehler beim Übertragen der Filmdateien – alter Eintrag wurde sicherheitshalber nicht gelöscht.",
+              movedFilesCount
+            };
+          }
           movedFilesCount++;
         }
         const stmts = [
@@ -8630,7 +8718,7 @@
     const emptyHist = { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
     const emptyIngest = { chats: [], totalPending: 0, hasExpiredLocks: false, hasPendingReactions: false };
     const db = await ensureD1Schema(env);
-    if (!db) return { histProbe: emptyHist, ingestProbe: emptyIngest };
+    if (!db) return { histProbe: emptyHist, ingestProbe: emptyIngest, hasPendingAntiSpam: false };
     try {
       trackStat("d1Reads");
       const rawDb = getRawD1Binding(env) || db;
@@ -8660,7 +8748,10 @@
         ).bind(nowNum),
         db.prepare(
           `SELECT 1 AS hit FROM channel_ingest_inbox WHERE reaction_pending = 1 LIMIT 1`
-        )
+        ),
+        db.prepare(
+          `SELECT 1 AS hit FROM tg_anti_spam_queue WHERE status = 'queued' AND scheduled_at <= ?1 LIMIT 1`
+        ).bind(nowNum)
       ];
 
       let out;
@@ -8671,7 +8762,7 @@
         out = await Promise.all(stmts.map(s => s.all()));
       }
 
-      const [jobRes, archRes, cleanupRes, pendingRes, lockRes, reactRes] = out || [];
+      const [jobRes, archRes, cleanupRes, pendingRes, lockRes, reactRes, antiSpamRes] = out || [];
       const activeJobRow = jobRes?.results?.[0] || null;
       const histProbe = {
         hasActiveOrQueuedJob: Boolean(activeJobRow),
@@ -8707,7 +8798,8 @@
         hasExpiredLocks: Array.isArray(lockRes?.results) && lockRes.results.length > 0,
         hasPendingReactions: Array.isArray(reactRes?.results) && reactRes.results.length > 0
       };
-      return { histProbe, ingestProbe };
+      const hasPendingAntiSpam = Array.isArray(antiSpamRes?.results) && antiSpamRes.results.length > 0;
+      return { histProbe, ingestProbe, hasPendingAntiSpam };
     } catch (_e) {
       // Fehlertoleranter Fallback auf getrennte Probes, falls eine einzelne Tabelle noch fehlt
       const [histProbe, ingestProbe] = await Promise.all([
@@ -9351,11 +9443,14 @@
     }
   }
 
-  async function claimPendingArchiveMirrorBatchFromD1(env, limit = 6, now = Date.now(), archiveChatId = "") {
+  async function claimPendingArchiveMirrorBatchFromD1(env, limit = 6, now = Date.now(), archiveChatId = "", leaseMs = 90000) {
     const db = await ensureD1Schema(env);
     if (!db) return [];
     const safeLimit = Math.max(1, Math.min(20, Number(limit || 6)));
     const cid = String(archiveChatId || "").trim();
+    const nowNum = Number(now || Date.now());
+    const safeLeaseMs = Math.max(15000, Math.min(180000, Number(leaseMs || 90000)));
+    const leaseUntil = nowNum + safeLeaseMs;
     try {
       trackStat("d1Reads");
       const res = cid
@@ -9364,16 +9459,60 @@
              WHERE archive_chat_id = ?1 AND status = 'pending' AND next_attempt_at <= ?2
              ORDER BY media_type ASC, tmdb_id ASC, season_number ASC, episode_number ASC, part_number ASC, id ASC
              LIMIT ?3`
-          ).bind(cid, now, safeLimit).all()
+          ).bind(cid, nowNum, safeLimit).all()
         : await db.prepare(
             `SELECT * FROM archive_mirror_queue
              WHERE status = 'pending' AND next_attempt_at <= ?1
              ORDER BY media_type ASC, tmdb_id ASC, season_number ASC, episode_number ASC, part_number ASC, id ASC
              LIMIT ?2`
-          ).bind(now, safeLimit).all();
-      return (res?.results || []).map(parseArchiveMirrorRow).filter(Boolean);
+          ).bind(nowNum, safeLimit).all();
+      const candidates = (res?.results || []).map(parseArchiveMirrorRow).filter(Boolean);
+      if (candidates.length === 0) return [];
+
+      // Atomare Lease-Sperre über next_attempt_at: verhindert doppelte Posts & doppelte Topics bei parallelem Cron + Browser/Admin-Lauf!
+      const ids = candidates.map(c => Number(c.id)).filter(n => Number.isInteger(n) && n > 0);
+      if (ids.length === 0) return [];
+      const placeholders = ids.map((_, idx) => `?${idx + 3}`).join(", ");
+      trackStat("d1Writes");
+      try {
+        const claimed = await db.prepare(
+          `UPDATE archive_mirror_queue
+           SET next_attempt_at = ?1, updated_at = ?2
+           WHERE id IN (${placeholders}) AND status = 'pending' AND next_attempt_at <= ?2
+           RETURNING id`
+        ).bind(leaseUntil, nowNum, ...ids).all();
+        const claimedIds = new Set((claimed?.results || []).map(r => Number(r?.id)).filter(n => Number.isInteger(n) && n > 0));
+        if (claimedIds.size === 0) return [];
+        return candidates.filter(c => claimedIds.has(Number(c.id)));
+      } catch (_returningErr) {
+        // Fallback für einfache Mock-/Sandbox-D1 ohne RETURNING-Unterstützung
+        await db.prepare(
+          `UPDATE archive_mirror_queue
+           SET next_attempt_at = ?1, updated_at = ?2
+           WHERE id IN (${placeholders}) AND status = 'pending' AND next_attempt_at <= ?2`
+        ).bind(leaseUntil, nowNum, ...ids).run().catch(() => {});
+        return candidates;
+      }
     } catch (_e) {
       return [];
+    }
+  }
+
+  async function releaseArchiveMirrorItemLeasesInD1(env, ids = [], nextAttemptAt = 0, now = Date.now()) {
+    const db = await ensureD1Schema(env);
+    const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : []).map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0))).slice(0, 40);
+    if (!db || cleanIds.length === 0) return false;
+    const placeholders = cleanIds.map((_, idx) => `?${idx + 3}`).join(", ");
+    try {
+      trackStat("d1Writes");
+      await db.prepare(
+        `UPDATE archive_mirror_queue
+         SET next_attempt_at = ?1, updated_at = ?2
+         WHERE id IN (${placeholders}) AND status = 'pending'`
+      ).bind(Math.max(0, Math.floor(Number(nextAttemptAt || 0))), Number(now || Date.now()), ...cleanIds).run();
+      return true;
+    } catch (_e) {
+      return false;
     }
   }
 

@@ -242,56 +242,67 @@
     });
   }
 
-  async function hydrateAntiSpamStateFromStorage(env) {
-    if (antiSpamState.hydratedFromStorage) return;
+  async function hydrateAntiSpamStateFromStorage(env, options = {}) {
+    const forceRefreshQueue = Boolean(options && options.forceRefreshQueue);
+    const refreshIfStale = Boolean(options && options.refreshIfStale);
+    const minRefreshMs = Math.max(2000, Number(options && options.minRefreshMs) || 15000);
+    const nowSync = Date.now();
+    const isInitialHydration = !antiSpamState.hydratedFromStorage;
+    const isStaleD1Sync = refreshIfStale && (nowSync - Number(antiSpamState.lastD1QueueSyncAt || 0)) >= minRefreshMs;
+
+    if (!isInitialHydration && !forceRefreshQueue && !isStaleD1Sync) return;
     antiSpamState.hydratedFromStorage = true;
-    try {
-      let parsed = null;
-      const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
-      if (hasD1 && typeof getEntityFromD1 === "function") {
-        parsed = await getEntityFromD1(env, "TG_ANTI_SPAM_STATE_JSON", 7 * 86400000, { ramTtlMs: 30000 }).catch(() => null);
-      }
-      if (!parsed && (!hasD1 || (!memoryFallback.has("kv_empty_TG_ANTI_SPAM_STATE_JSON") && env?.MOVIE_SAVED))) {
-        const raw = await kvCachedGetRaw(env, "TG_ANTI_SPAM_STATE_JSON", "MOVIE_SAVED");
-        if (raw) {
-          parsed = JSON.parse(raw);
-          if (hasD1 && typeof saveEntityToD1 === "function" && parsed && typeof parsed === "object") {
-            saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", parsed).catch(() => {});
+
+    if (isInitialHydration) {
+      try {
+        let parsed = null;
+        const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+        if (hasD1 && typeof getEntityFromD1 === "function") {
+          parsed = await getEntityFromD1(env, "TG_ANTI_SPAM_STATE_JSON", 7 * 86400000, { ramTtlMs: 30000 }).catch(() => null);
+        }
+        if (!parsed && (!hasD1 || (!memoryFallback.has("kv_empty_TG_ANTI_SPAM_STATE_JSON") && env?.MOVIE_SAVED))) {
+          const raw = await kvCachedGetRaw(env, "TG_ANTI_SPAM_STATE_JSON", "MOVIE_SAVED");
+          if (raw) {
+            parsed = JSON.parse(raw);
+            if (hasD1 && typeof saveEntityToD1 === "function" && parsed && typeof parsed === "object") {
+              saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", parsed).catch(() => {});
+            }
+          } else if (hasD1) {
+            memoryFallback.set("kv_empty_TG_ANTI_SPAM_STATE_JSON", 1);
+            if (typeof saveEntityToD1 === "function") {
+              scheduleBackgroundWork(() => saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", {
+                queue: [],
+                recentProcessed: [],
+                totalEvaluated: 0,
+                totalSentImmediate: 0,
+                totalQueued: 0,
+                totalDrained: 0,
+                total429Hits: 0,
+                floodWaitUntil: 0,
+                savedAt: Date.now()
+              }));
+            }
           }
-        } else if (hasD1) {
-          memoryFallback.set("kv_empty_TG_ANTI_SPAM_STATE_JSON", 1);
-          if (typeof saveEntityToD1 === "function") {
-            scheduleBackgroundWork(() => saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", {
-              queue: [],
-              recentProcessed: [],
-              totalEvaluated: 0,
-              totalSentImmediate: 0,
-              totalQueued: 0,
-              totalDrained: 0,
-              total429Hits: 0,
-              floodWaitUntil: 0,
-              savedAt: Date.now()
-            }));
+        }
+        if (parsed && typeof parsed === "object") {
+          if (Array.isArray(parsed.queue) && antiSpamState.queue.length === 0) {
+            antiSpamState.queue = parsed.queue.filter(q => q && q.status === "queued");
+          }
+          if (Array.isArray(parsed.recentProcessed) && antiSpamState.recentProcessed.length === 0) {
+            antiSpamState.recentProcessed = parsed.recentProcessed.slice(0, 20);
+          }
+          antiSpamState.totalEvaluated = Math.max(antiSpamState.totalEvaluated, Number(parsed.totalEvaluated) || 0);
+          antiSpamState.totalSentImmediate = Math.max(antiSpamState.totalSentImmediate, Number(parsed.totalSentImmediate) || 0);
+          antiSpamState.totalQueued = Math.max(antiSpamState.totalQueued, Number(parsed.totalQueued) || 0);
+          antiSpamState.totalDrained = Math.max(antiSpamState.totalDrained, Number(parsed.totalDrained) || 0);
+          antiSpamState.total429Hits = Math.max(antiSpamState.total429Hits, Number(parsed.total429Hits) || 0);
+          if (Number(parsed.floodWaitUntil) > Date.now()) {
+            antiSpamState.floodWaitUntil = Number(parsed.floodWaitUntil);
           }
         }
-      }
-      if (parsed && typeof parsed === "object") {
-        if (Array.isArray(parsed.queue) && antiSpamState.queue.length === 0) {
-          antiSpamState.queue = parsed.queue.filter(q => q && q.status === "queued");
-        }
-        if (Array.isArray(parsed.recentProcessed) && antiSpamState.recentProcessed.length === 0) {
-          antiSpamState.recentProcessed = parsed.recentProcessed.slice(0, 20);
-        }
-        antiSpamState.totalEvaluated = Math.max(antiSpamState.totalEvaluated, Number(parsed.totalEvaluated) || 0);
-        antiSpamState.totalSentImmediate = Math.max(antiSpamState.totalSentImmediate, Number(parsed.totalSentImmediate) || 0);
-        antiSpamState.totalQueued = Math.max(antiSpamState.totalQueued, Number(parsed.totalQueued) || 0);
-        antiSpamState.totalDrained = Math.max(antiSpamState.totalDrained, Number(parsed.totalDrained) || 0);
-        antiSpamState.total429Hits = Math.max(antiSpamState.total429Hits, Number(parsed.total429Hits) || 0);
-        if (Number(parsed.floodWaitUntil) > Date.now()) {
-          antiSpamState.floodWaitUntil = Number(parsed.floodWaitUntil);
-        }
-      }
-    } catch (e) {}
+      } catch (e) {}
+    }
+
     try {
       const db = await ensureD1Schema(env);
       if (db) {
@@ -299,20 +310,46 @@
         const { results } = await db.prepare(
           "SELECT id, job_id, chat_id, payload_json, scheduled_at, created_at FROM tg_anti_spam_queue WHERE status = 'queued' ORDER BY scheduled_at ASC LIMIT 80"
         ).all();
-        if (Array.isArray(results) && results.length > 0) {
-          const existingIds = new Set(antiSpamState.queue.map(q => q.id));
-          for (const row of results) {
-            if (!existingIds.has(row.job_id)) {
-              try {
-                const jobObj = JSON.parse(row.payload_json);
-                if (jobObj && jobObj.id) {
-                  antiSpamState.queue.push(jobObj);
-                  existingIds.add(jobObj.id);
+        antiSpamState.lastD1QueueSyncAt = Date.now();
+        const rows = Array.isArray(results) ? results : [];
+        const d1JobIds = new Set();
+        const existingMap = new Map(antiSpamState.queue.map(q => [q.id, q]));
+        for (const row of rows) {
+          if (!row || !row.job_id) continue;
+          d1JobIds.add(String(row.job_id));
+          try {
+            const jobObj = JSON.parse(row.payload_json);
+            if (jobObj && jobObj.id) {
+              jobObj._d1Backed = true;
+              if (Number(row.scheduled_at) > 0) {
+                jobObj.scheduledAt = Number(row.scheduled_at);
+              }
+              const prev = existingMap.get(jobObj.id);
+              if (!prev) {
+                antiSpamState.queue.push(jobObj);
+                existingMap.set(jobObj.id, jobObj);
+              } else if (prev.status === "queued") {
+                prev._d1Backed = true;
+                if (Number(row.scheduled_at) > Number(prev.scheduledAt || 0)) {
+                  prev.scheduledAt = Number(row.scheduled_at);
                 }
-              } catch (e) {}
+                if (Number(jobObj.attempts || 0) > Number(prev.attempts || 0)) {
+                  prev.attempts = Number(jobObj.attempts || 0);
+                }
+              }
             }
-          }
+          } catch (e) {}
         }
+        // Veraltete D1-gesicherte Jobs entfernen, die bereits durch ein anderes Worker-Isolate zugestellt/gelöscht wurden
+        if (rows.length < 80) {
+          antiSpamState.queue = antiSpamState.queue.filter(q => {
+            if (!q) return false;
+            if (q.status === "sending") return true;
+            if (q._d1Backed && !d1JobIds.has(String(q.id))) return false;
+            return true;
+          });
+        }
+        antiSpamState.queue.sort((a, b) => (a.scheduledAt || 0) - (b.scheduledAt || 0));
       }
     } catch (e) {}
   }
@@ -473,6 +510,7 @@
         await db.prepare(
           "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
         ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
+        job._d1Backed = true;
         d1QueuePersisted = true;
       }
     } catch (e) {}
@@ -563,6 +601,7 @@
           if (typeof countD1Subrequest === "function") countD1Subrequest();
           await rawDb.batch(stmts);
         }
+        jobs.forEach(j => { j._d1Backed = true; });
         d1BatchPersisted = true;
       } else if (db) {
         for (const job of jobs) {
@@ -570,6 +609,7 @@
           await db.prepare(
             "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
           ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
+          job._d1Backed = true;
         }
         d1BatchPersisted = true;
       }
@@ -731,8 +771,12 @@
   }
 
   let isDrainingAntiSpamQueue = false;
-  async function drainAntiSpamQueue(env, maxJobs = 6, forceImmediate = false) {
-    await hydrateAntiSpamStateFromStorage(env);
+  async function drainAntiSpamQueue(env, maxJobs = 6, forceImmediate = false, options = {}) {
+    await hydrateAntiSpamStateFromStorage(env, {
+      forceRefreshQueue: Boolean(options && options.refreshFromD1),
+      refreshIfStale: true,
+      minRefreshMs: 12000
+    });
     if (isDrainingAntiSpamQueue) {
       return { drainedCount: 0, snapshot: getAntiSpamSnapshot(env) };
     }
@@ -745,10 +789,57 @@
         return { drainedCount: 0, snapshot: getAntiSpamSnapshot(env) };
       }
 
-      const dueJobs = antiSpamState.queue
+      let dueJobs = antiSpamState.queue
         .filter(q => q && q.status === "queued" && (forceImmediate || (q.scheduledAt || 0) <= Date.now()))
         .sort((a, b) => (a.scheduledAt || 0) - (b.scheduledAt || 0))
         .slice(0, maxJobs);
+
+      // Atomare Multi-Isolate Lease-Sperre für D1-gesicherte Anti-Spam-Jobs (60s Lease über scheduled_at, <=80 IDs pro Statement für D1 100-Param-Limit)
+      const d1ClaimTargets = dueJobs.filter(q => q && q._d1Backed && !String(q.fileId || "").startsWith("sim_burst_"));
+      if (d1ClaimTargets.length > 0) {
+        try {
+          const db = await ensureD1Schema(env);
+          if (db) {
+            const claimIds = d1ClaimTargets.map(q => String(q.id));
+            const leaseUntil = Date.now() + 60000;
+            const claimNow = Date.now();
+            const CLAIM_CHUNK = 80;
+            const claimedSet = new Set();
+            let usedReturning = true;
+            for (let off = 0; off < claimIds.length; off += CLAIM_CHUNK) {
+              const part = claimIds.slice(off, off + CLAIM_CHUNK);
+              const placeholders = part.map((_, i) => `?${i + (forceImmediate ? 2 : 3)}`).join(", ");
+              trackStat("d1Writes");
+              if (usedReturning) {
+                try {
+                  const claimRes = forceImmediate
+                    ? await db.prepare(
+                        `UPDATE tg_anti_spam_queue SET scheduled_at = ?1 WHERE job_id IN (${placeholders}) AND status = 'queued' RETURNING job_id`
+                      ).bind(leaseUntil, ...part).all()
+                    : await db.prepare(
+                        `UPDATE tg_anti_spam_queue SET scheduled_at = ?1 WHERE job_id IN (${placeholders}) AND status = 'queued' AND scheduled_at <= ?2 RETURNING job_id`
+                      ).bind(leaseUntil, claimNow, ...part).all();
+                  for (const r of (claimRes?.results || [])) {
+                    if (r?.job_id) claimedSet.add(String(r.job_id));
+                  }
+                  continue;
+                } catch (_retErr) {
+                  usedReturning = false;
+                }
+              }
+              // Fallback für Mock-/Sandbox-D1 ohne RETURNING
+              if (forceImmediate) {
+                await db.prepare(`UPDATE tg_anti_spam_queue SET scheduled_at = ?1 WHERE job_id IN (${placeholders}) AND status = 'queued'`).bind(leaseUntil, ...part).run().catch(() => {});
+              } else {
+                await db.prepare(`UPDATE tg_anti_spam_queue SET scheduled_at = ?1 WHERE job_id IN (${placeholders}) AND status = 'queued' AND scheduled_at <= ?2`).bind(leaseUntil, claimNow, ...part).run().catch(() => {});
+              }
+            }
+            if (usedReturning) {
+              dueJobs = dueJobs.filter(q => !q._d1Backed || String(q.fileId || "").startsWith("sim_burst_") || claimedSet.has(String(q.id)));
+            }
+          }
+        } catch (_claimErr) {}
+      }
 
       // Moderne Telegram Bot API 7.0+ copyMessages-Bündelung für aufeinanderfolgende Quellgruppen-Jobs
       // (gleicher Ziel-Chat, Topic, Bot-Token & Quell-Kanal mit strikt aufsteigenden message_ids -> 1 API-Call statt N!)
@@ -842,13 +933,30 @@
               continue;
             } else if (batchRes && batchRes.throttled429) {
               const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
-              const retryUntil = Math.max(Date.now() + 2000, safeFloodUntil);
+              const retryAfterMs = Math.max(2000, Number(batchRes.retryAfter || 5) * 1000);
+              const retryUntil = Math.max(Date.now() + retryAfterMs, safeFloodUntil);
               group.forEach(j => {
                 handledJobIds.add(j.id);
                 j.status = "queued";
+                j.attempts = Math.max(0, (j.attempts || 1) - 1);
                 j.scheduledAt = retryUntil;
                 j.reason = `429 retry_after (${batchRes.retryAfter || 5}s)`;
               });
+              try {
+                const db = await ensureD1Schema(env);
+                if (db) {
+                  trackStat("d1Writes");
+                  const updStmts = group.map(j =>
+                    db.prepare("UPDATE tg_anti_spam_queue SET scheduled_at = ?1, payload_json = ?2 WHERE job_id = ?3")
+                      .bind(retryUntil, JSON.stringify(j), j.id)
+                  );
+                  if (typeof db.batch === "function" && updStmts.length > 1) {
+                    await db.batch(updStmts);
+                  } else {
+                    for (const st of updStmts) await st.run();
+                  }
+                }
+              } catch (_updBatch429Err) {}
               hitFloodWait429 = true;
               break;
             } else {
@@ -965,14 +1073,27 @@
             });
           }
         } else {
-          // Bei 429 oder temporärem Fehler erneut für später einplanen (max 3 Versuche)
-          if (job.attempts < 3) {
+          // Bei 429 Flood-Wait niemals einen permanenten Fehlversuch abziehen (sonst werden gültige Lieferungen gelöscht!)
+          if (hitFloodWait429) {
+            job.attempts = Math.max(0, (job.attempts || 1) - 1);
+          }
+          // Bei 429 oder temporärem Fehler erneut für später einplanen (max 3 echte Fehlversuche)
+          if (hitFloodWait429 || job.attempts < 3) {
             job.status = "queued";
             const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
             const floodDelta = Math.max(0, safeFloodUntil - Date.now());
-            const extraWait = Math.max(2000, floodDelta, 1500 * job.attempts);
+            const extraWait = Math.max(2000, floodDelta, 1500 * Math.max(1, job.attempts));
             job.scheduledAt = Date.now() + extraWait;
-            job.reason = errorMsg || `Retry #${job.attempts} nach Anti-Spam Pause`;
+            job.reason = errorMsg || `Retry #${Math.max(1, job.attempts)} nach Anti-Spam Pause`;
+            try {
+              const db = await ensureD1Schema(env);
+              if (db) {
+                trackStat("d1Writes");
+                await db.prepare(
+                  "UPDATE tg_anti_spam_queue SET scheduled_at = ?1, payload_json = ?2 WHERE job_id = ?3"
+                ).bind(job.scheduledAt, JSON.stringify(job), job.id).run();
+              }
+            } catch (_updErr) {}
             if (hitFloodWait429) break;
           } else {
             antiSpamState.queue = antiSpamState.queue.filter(q => q.id !== job.id);
@@ -2828,6 +2949,26 @@
                 body: JSON.stringify(body),
                 _criticalSubrequest: true
               }, 6000);
+              if (res.status === 429) {
+                const err429Thread = await res.json().catch(() => ({}));
+                const retrySec = Number(err429Thread?.parameters?.retry_after) || 5;
+                registerAntiSpam429FloodWait(retrySec, chatId);
+                if (!_fromAntiSpamQueue) {
+                  await enqueueAntiSpamJob(env, {
+                    chatId,
+                    title: "Bot-Nachricht (429 Auto-Queue)",
+                    quality: "Text",
+                    fileId: `tmdb_card_${Date.now()}`,
+                    caption: text,
+                    targetTopicId: "",
+                    method: "sendMessage",
+                    reasonCode: "flood_429",
+                    reason: `Telegram 429 retry_after (${retrySec}s)`,
+                    scheduledAt: Date.now() + (retrySec + 1) * 1000
+                  });
+                }
+                return { ok: false, _throttled429: true, retryAfter: retrySec };
+              }
               if (!res.ok) {
                 errJson = await res.json().catch(() => null);
                 errDesc = String(errJson?.description || "");
@@ -2835,8 +2976,7 @@
             }
             if (!res.ok) {
               if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-                const plainTextRaw = unescapeMdChars(String(text || "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")).replace(/[*_`]/g, "");
-                const plainText = plainTextRaw.length > 4090 ? (plainTextRaw.slice(0, 4087) + "…") : plainTextRaw;
+                const plainText = stripTelegramMarkupToPlainText(text, 4090);
                 const plainBody = { ...body, text: plainText, parse_mode: undefined, reply_markup: safeMarkup };
                 res = await fetchWithTimeout(`${TELEGRAM_API}/sendMessage`, {
                   method: "POST",
@@ -2844,6 +2984,26 @@
                   body: JSON.stringify(plainBody),
                   _criticalSubrequest: true
                 }, 6000);
+                if (res.status === 429) {
+                  const err429Plain = await res.json().catch(() => ({}));
+                  const retrySec = Number(err429Plain?.parameters?.retry_after) || 5;
+                  registerAntiSpam429FloodWait(retrySec, chatId);
+                  if (!_fromAntiSpamQueue) {
+                    await enqueueAntiSpamJob(env, {
+                      chatId,
+                      title: "Bot-Nachricht (429 Auto-Queue)",
+                      quality: "Text",
+                      fileId: `tmdb_card_${Date.now()}`,
+                      caption: plainText,
+                      targetTopicId: body.message_thread_id ? String(body.message_thread_id) : "",
+                      method: "sendMessage",
+                      reasonCode: "flood_429",
+                      reason: `Telegram 429 retry_after (${retrySec}s)`,
+                      scheduledAt: Date.now() + (retrySec + 1) * 1000
+                    });
+                  }
+                  return { ok: false, _throttled429: true, retryAfter: retrySec };
+                }
               } else {
                 cancelResponseBody(res);
                 return null;
@@ -2943,12 +3103,10 @@
             }
             if (!res.ok) {
               if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-                const plainCaption = unescapeMdChars(
-                  (caption || "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-                ).replace(/[*_`]/g, "");
+                const plainCaption = stripTelegramMarkupToPlainText(caption || "", 1020);
                 const fallbackBody = {
                   ...body,
-                  caption: plainCaption.length > 1020 ? plainCaption.slice(0, 1017) + "…" : plainCaption,
+                  caption: plainCaption,
                   parse_mode: undefined,
                   reply_markup: safeMarkup
                 };
@@ -2990,6 +3148,11 @@
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 5000);
+          if (res.status === 429) {
+            const err429 = await res.json().catch(() => ({}));
+            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, chatId);
+            return null;
+          }
           if (!res.ok) {
             cancelResponseBody(res);
             return null;
@@ -3019,6 +3182,11 @@
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 5000);
+          if (res.status === 429) {
+            const err429 = await res.json().catch(() => ({}));
+            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, "");
+            return null;
+          }
           if (!res.ok) {
             cancelResponseBody(res);
             return null;
@@ -3064,8 +3232,7 @@
               return { ok: true, notModified: true };
             }
             if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-              const plainTextRaw = unescapeMdChars(String(text || "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")).replace(/[*_`]/g, "");
-              const plainText = plainTextRaw.length > 4090 ? (plainTextRaw.slice(0, 4087) + "…") : plainTextRaw;
+              const plainText = stripTelegramMarkupToPlainText(text, 4090);
               const fallbackBody = {
                 ...body,
                 text: plainText,
@@ -3234,7 +3401,8 @@
         try {
           trackStat("telegramCalls");
           recordActualTelegramSendSlot(targetChatId);
-          const res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
+          let topicFallbackTriggered = false;
+          let res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -3246,7 +3414,26 @@
             registerAntiSpam429FloodWait(retryAfter, targetChatId);
             return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
           }
-          const json = await res.json().catch(() => ({}));
+          let json = await res.json().catch(() => ({}));
+          if (!res.ok && res.status === 400 && threadId && isTelegramThreadNotFoundError(String(json?.description || ""))) {
+            clearActiveChatThreadId(targetChatId);
+            topicFallbackTriggered = true;
+            const retryPayload = { ...payload };
+            delete retryPayload.message_thread_id;
+            res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(retryPayload),
+              _criticalSubrequest: true
+            }, 10000);
+            if (res.status === 429) {
+              const err429Retry = await res.json().catch(() => ({}));
+              const retryAfter = Number(err429Retry?.parameters?.retry_after) || 5;
+              registerAntiSpam429FloodWait(retryAfter, targetChatId);
+              return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
+            }
+            json = await res.json().catch(() => ({}));
+          }
           if (res.ok && json?.ok && Array.isArray(json.result)) {
             const copiedIds = json.result
               .map(r => Number(r?.message_id || 0))
@@ -3256,6 +3443,7 @@
               copiedCount: copiedIds.length || cleanIds.length,
               messageIds: copiedIds,
               firstMessageId: copiedIds[0] || null,
+              topicFallbackTriggered,
               result: json.result
             };
           }
@@ -3347,12 +3535,12 @@
             if (!copyRes.ok) {
               cancelResponseBody(copyRes);
               // Fallback ohne HTML parse_mode falls Sonderzeichen im Caption-Text
-              const plainCaption = unescapeMdChars(String(caption || "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")).replace(/[*_`]/g, "");
+              const plainCaption = stripTelegramMarkupToPlainText(caption || "", 1020);
               const fallbackCopyPayload = {
                 chat_id: targetChatId,
                 from_chat_id: fromChatId,
                 message_id: sourceMsgId,
-                caption: plainCaption.slice(0, 1020)
+                caption: plainCaption
               };
               if (threadId) fallbackCopyPayload.message_thread_id = threadId;
               copyRes = await fetchWithTimeout(`${apiBase}/copyMessage`, {
@@ -3603,8 +3791,9 @@
           }, 6000);
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
-            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, chatId);
-            return { ok: false, throttled429: true, error: "Telegram 429 Rate-Limit" };
+            const retryAfter = Number(err429?.parameters?.retry_after) || 5;
+            registerAntiSpam429FloodWait(retryAfter, chatId);
+            return { ok: false, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
           if (res.ok && json?.ok && json?.result?.message_thread_id) {
@@ -3647,6 +3836,12 @@
             body: JSON.stringify(body),
             _criticalSubrequest: true
           }, 5000);
+          if (res.status === 429) {
+            const err429 = await res.json().catch(() => ({}));
+            const retryAfter = Number(err429?.parameters?.retry_after) || 5;
+            registerAntiSpam429FloodWait(retryAfter, chatId);
+            return { ok: false, status: 429, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
+          }
           const json = await res.json().catch(() => ({}));
           return (res.ok && json?.ok) ? { ok: true } : { ok: false, status: res.status, error: String(json?.description || `HTTP ${res.status}`) };
         } catch (e) {
@@ -3669,6 +3864,12 @@
             body: JSON.stringify({ chat_id: chatId, message_thread_id: tid }),
             _criticalSubrequest: true
           }, 5000);
+          if (res.status === 429) {
+            const err429 = await res.json().catch(() => ({}));
+            const retryAfter = Number(err429?.parameters?.retry_after) || 5;
+            registerAntiSpam429FloodWait(retryAfter, chatId);
+            return { ok: false, status: 429, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
+          }
           const json = await res.json().catch(() => ({}));
           return (res.ok && json?.ok) ? { ok: true } : { ok: false, status: res.status, error: String(json?.description || `HTTP ${res.status}`) };
         } catch (e) {
@@ -6581,16 +6782,28 @@
     return "FSK Keine Angabe";
   }
 
+  function isValidMyMemoryTranslation(json, rawCandidate) {
+    const status = Number(json?.responseStatus ?? 200);
+    if (status !== 200) return false;
+    const cand = String(rawCandidate || "").trim();
+    if (!cand) return false;
+    if (/MYMEMORY WARNING|YOU USED ALL AVAILABLE FREE TRANSLATIONS|QUERY LENGTH LIMIT|INVALID TARGET LANGUAGE|PLEASE SELECT TWO DISTINCT LANGUAGES/i.test(cand)) {
+      return false;
+    }
+    return true;
+  }
+
   // --- Multi-Engine Übersetzer ---
   async function translator(text, targetLang = "de") {
     if (!text) return "Keine Beschreibung verfügbar.";
     const cleanInput = String(text).trim();
     if (!cleanInput) return "Keine Beschreibung verfügbar.";
+    const safeLang = encodeURIComponent(String(targetLang || "de").trim() || "de");
 
     trackStat("translatorCalls");
 
     try {
-      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${targetLang}&dt=t&q=${encodeURIComponent(cleanInput)}`;
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${safeLang}&dt=t&q=${encodeURIComponent(cleanInput)}`;
       const res = await fetchWithTimeout(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -6611,7 +6824,7 @@
     } catch (e) {}
 
     try {
-      const url2 = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${targetLang}&q=${encodeURIComponent(cleanInput)}`;
+      const url2 = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${safeLang}&q=${encodeURIComponent(cleanInput)}`;
       const res2 = await fetchWithTimeout(url2, {
         headers: { "User-Agent": "Mozilla/5.0" }
       }, 3500);
@@ -6628,12 +6841,13 @@
 
     try {
       const shortInput = cleanInput.slice(0, 490);
-      const url3 = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(shortInput)}&langpair=en|${targetLang}`;
+      const url3 = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(shortInput)}&langpair=en|${safeLang}`;
       const res3 = await fetchWithTimeout(url3, {}, 3800);
       if (res3.ok) {
         const json3 = await res3.json();
-        if (json3?.responseData?.translatedText) {
-          return String(json3.responseData.translatedText).trim();
+        const cand3 = String(json3?.responseData?.translatedText || "").trim();
+        if (isValidMyMemoryTranslation(json3, cand3)) {
+          return cand3;
         }
       } else {
         cancelResponseBody(res3);

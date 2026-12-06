@@ -84,7 +84,7 @@ export function upgradeOmdbPosterToHighRes(posterUrl?: string | null, enableHigh
   if (!posterUrl || posterUrl === 'N/A' || !/^https?:\/\//i.test(posterUrl)) {
     return '';
   }
-  const trimmed = posterUrl.trim();
+  const trimmed = posterUrl.trim().replace(/^http:\/\//i, 'https://');
   if (!enableHighRes) return trimmed;
   return trimmed
     .replace(/\._V1_.*?\.(jpg|jpeg|png)$/i, '._V1_SX1000.$1')
@@ -133,7 +133,18 @@ export interface FetchOmdbOptions {
   kvNamespace?: string;
 }
 
+const MAX_OMDB_CACHE_ENTRIES = 500;
 const omdbMemoryCache = new Map<string, OmdbMediaResult | null>();
+
+function setOmdbMemoryCacheCapped(key: string, val: OmdbMediaResult | null): void {
+  if (omdbMemoryCache.has(key)) {
+    omdbMemoryCache.delete(key);
+  } else if (omdbMemoryCache.size >= MAX_OMDB_CACHE_ENTRIES) {
+    const oldest = omdbMemoryCache.keys().next().value;
+    if (oldest !== undefined) omdbMemoryCache.delete(oldest);
+  }
+  omdbMemoryCache.set(key, val);
+}
 
 export async function fetchOmdbMetadataAndPoster(
   options: FetchOmdbOptions
@@ -181,11 +192,19 @@ export async function fetchOmdbMetadataAndPoster(
     );
   }
 
+  let hadTransientError = false;
   for (const url of queryAttempts) {
     try {
       const res = await fetch(url);
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) hadTransientError = true;
+        continue;
+      }
       let data = await res.json();
+      if (data && data.Response === 'False' && /limit reached|too many/i.test(String(data.Error || ''))) {
+        hadTransientError = true;
+        break;
+      }
 
       if (data && data.Response === 'True' && Array.isArray(data.Search) && data.Search.length > 0) {
         const bestHit =
@@ -200,6 +219,8 @@ export async function fetchOmdbMetadataAndPoster(
             if (detailData && detailData.Response === 'True') {
               data = detailData;
             }
+          } else if (detailRes.status === 429 || detailRes.status >= 500) {
+            hadTransientError = true;
           }
         }
       }
@@ -243,14 +264,17 @@ export async function fetchOmdbMetadataAndPoster(
         runtime_minutes: runtimeMatch ? parseInt(runtimeMatch[1], 10) : undefined,
       };
 
-      omdbMemoryCache.set(cacheKey, result);
+      setOmdbMemoryCacheCapped(cacheKey, result);
       return result;
     } catch {
+      hadTransientError = true;
       // continue to next attempt
     }
   }
 
-  omdbMemoryCache.set(cacheKey, null);
+  if (!hadTransientError) {
+    setOmdbMemoryCacheCapped(cacheKey, null);
+  }
   return null;
 }
 
@@ -305,6 +329,8 @@ export async function enrichBatchEntriesWithOmdbFallback(
     const isSeries =
       item.media_type === 'tv' ||
       item.type === 'series' ||
+      item.season_number === 0 ||
+      item.season === 0 ||
       Boolean(item.season_number || item.episode_number || item.season || item.episode) ||
       /\b(S\d{1,2}E\d{1,3}|\d{1,2}x\d{1,3}|Staffel\s*\d+|Folge\s*\d+)\b/i.test(rawTitle);
 
@@ -385,6 +411,8 @@ export async function enrichBatchEntriesWithOmdbFallback(
     const isSeries =
       item.media_type === 'tv' ||
       item.type === 'series' ||
+      item.season_number === 0 ||
+      item.season === 0 ||
       Boolean(item.season_number || item.episode_number || item.season || item.episode) ||
       /\b(S\d{1,2}E\d{1,3}|\d{1,2}x\d{1,3}|Staffel\s*\d+|Folge\s*\d+)\b/i.test(rawTitle);
 

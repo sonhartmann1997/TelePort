@@ -1651,8 +1651,10 @@
     if (slice.length > 0) {
       let generatedNow = 0;
       for (const ep of slice) {
-        const epNum = Number(ep?.episode_number || 0);
-        const sNum = Number(ep?.season_number || activeSeasonNum);
+        const epNum = Number(ep?.episode_number ?? 0);
+        const sNum = (ep?.season_number !== undefined && ep?.season_number !== null && ep?.season_number !== "")
+          ? Number(ep.season_number)
+          : activeSeasonNum;
         const memKey = `tg_ep_url_${seriesId}_${sNum}_${epNum}`;
         if (ep?.telegraph_url || memoryFallback.get(memKey)) continue;
         if (generatedNow >= 2) break;
@@ -1692,8 +1694,12 @@
       }
     } else {
       for (const ep of slice) {
-        const sNum = ep.season_number || activeSeasonNum;
-        const eNum = ep.episode_number || 1;
+        const sNum = (ep?.season_number !== undefined && ep?.season_number !== null && ep?.season_number !== "")
+          ? Number(ep.season_number)
+          : activeSeasonNum;
+        const eNum = (ep?.episode_number !== undefined && ep?.episode_number !== null && ep?.episode_number !== "")
+          ? Number(ep.episode_number)
+          : 1;
         const sPad = String(sNum).padStart(2, "0");
         const ePad = String(eNum).padStart(2, "0");
         const codeStr = `S${sPad}E${ePad}`;

@@ -29,6 +29,7 @@
     const headers = {
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings",
+      "Access-Control-Expose-Headers": "Retry-After",
       "Vary": "Origin",
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
@@ -532,7 +533,9 @@
           };
         }
         const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
-        const dbRow = await getUserByTelegramIdFromD1(env, verifiedToken.telegramId).catch(() => null);
+        const dbLookup = await getUserByTelegramIdFromD1(env, verifiedToken.telegramId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1 }));
+        const dbRow = dbLookup?.row || null;
+        const d1ReadFailed = Boolean(hasD1 && !dbRow && dbLookup?.d1ReadFailed);
         // Nur ohne aktives D1 (KV-/Sandbox-Modus) dürfen Token-Flags als Fallback dienen.
         // Ist D1 aktiv und der Nutzer existiert dort nicht mehr, keine alten Privilegien aus dem Token wiederherstellen (env.ADMIN_IDS bleibt via formatUserRowForClient erhalten).
         const allowTokenRoleFallback = !hasD1;
@@ -555,6 +558,7 @@
           hasInitData: Boolean(verifiedToken.hasInitData),
           chatId: String(verifiedToken.telegramId),
           user: userProfile,
+          d1Unavailable: Boolean(d1ReadFailed && !userProfile?.isAdmin),
           authFailureReason: null
         };
       }
@@ -574,6 +578,7 @@
           hasInitData: true,
           chatId: String(verifiedInit.user.id),
           user: userProfile,
+          d1Unavailable: Boolean(userProfile?._d1Unavailable && !userProfile?.isAdmin),
           authFailureReason: null
         };
       }
@@ -589,15 +594,26 @@
     if (rawLaunchToken && typeof verifyTelegramChatLaunchToken === "function") {
       const verifiedLaunch = await verifyTelegramChatLaunchToken(rawLaunchToken, env);
       if (verifiedLaunch && verifiedLaunch.ok && verifiedLaunch.chatId) {
-        const existingRow = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId).catch(() => null);
+        const hasD1Launch = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+        const launchLookup = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1Launch }));
+        const existingRow = launchLookup?.row || null;
+        const launchD1Failed = Boolean(hasD1Launch && !existingRow && launchLookup?.d1ReadFailed);
         const userProfile = (existingRow && existingRow.telegram_id)
           ? formatUserRowForClient(existingRow, env)
-          : await upsertTelegramUserInD1(env, {
-              id: Number(verifiedLaunch.chatId),
-              first_name: "Telegram User",
-              last_name: "",
-              username: ""
-            });
+          : launchD1Failed
+            ? formatUserRowForClient({
+                telegram_id: String(verifiedLaunch.chatId),
+                tg_username: "",
+                first_name: "Telegram User",
+                is_admin: 0,
+                is_vip: 0
+              }, env)
+            : await upsertTelegramUserInD1(env, {
+                id: Number(verifiedLaunch.chatId),
+                first_name: "Telegram User",
+                last_name: "",
+                username: ""
+              });
         return {
           isAuthenticated: true,
           isGuest: false,
@@ -605,6 +621,7 @@
           hasInitData: true,
           chatId: String(verifiedLaunch.chatId),
           user: userProfile,
+          d1Unavailable: Boolean((launchD1Failed || userProfile?._d1Unavailable) && !userProfile?.isAdmin),
           authFailureReason: null
         };
       }

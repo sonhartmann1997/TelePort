@@ -1451,9 +1451,10 @@
 
     let season = null, episode = null, episodeEnd = null, seriesTitle = null, episodeTitle = "";
     let hasExplicitEpisodeMarker = false;
-    const inlineStaffelNum = text.match(/\b(?:Staffel|Season)\s*0*(\d{1,2})\b/i)?.[1]
-      ? parseInt(text.match(/\b(?:Staffel|Season)\s*0*(\d{1,2})\b/i)[1], 10)
-      : (activeContext.season || null);
+    const inlineStaffelMatch = text.match(/\b(?:Staffel|Season)\s*0*(\d{1,2})\b/i);
+    const inlineStaffelNum = inlineStaffelMatch?.[1] !== undefined
+      ? parseInt(inlineStaffelMatch[1], 10)
+      : (activeContext.season !== undefined && activeContext.season !== null ? activeContext.season : null);
 
     // Regel 3 + Breaking Bad S03E01 Fix: Prüfe bis zu 12 Zeilen nach S01E01 oder "Folge 1" / "Episode 1"
     let multiLineSeHit = null;
@@ -1466,7 +1467,7 @@
         }
         const mFolgeLine = lines[idx].match(/(?:^|[\s._\-(🔸🔶])(?:Staffel\s*0*(\d{1,2})[\s._\-·‧,]*)?(?:Folge|Episode)\s*0*(\d{1,3})\b/i);
         if (mFolgeLine) {
-          const sVal = mFolgeLine[1] ? parseInt(mFolgeLine[1], 10) : (inlineStaffelNum || 1);
+          const sVal = mFolgeLine[1] !== undefined ? parseInt(mFolgeLine[1], 10) : (inlineStaffelNum !== null ? inlineStaffelNum : 1);
           const eVal = parseInt(mFolgeLine[2], 10);
           const synthMatch = [`S${String(sVal).padStart(2, "0")}E${String(eVal).padStart(2, "0")}`, String(sVal), String(eVal), null];
           synthMatch.index = mFolgeLine.index || 0;
@@ -2308,6 +2309,24 @@
     return s;
   }
 
+  function stripTelegramMarkupToPlainText(rawText, maxLen = 4090) {
+    const rawStr = String(rawText || "");
+    const plain = unescapeMdChars(
+      rawStr
+        .replace(/<a\s+[^>]*>([\s\S]*?)<\/a>/gi, "$1")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|tg-emoji|span)\b[^>]*>/gi, "")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/&amp;/gi, "&")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    ).replace(/[*_`]/g, "");
+    const safeLimit = Math.max(20, Number(maxLen) || 4090);
+    return plain.length > safeLimit ? (plain.slice(0, safeLimit - 3) + "…") : plain;
+  }
+
   // Prüft die sichtbare Textlänge nach HTML-Parsing (Telegram-Limit: 4096 für Nachrichten, 1024 für Captions)
   // und schneidet NIEMALS mitten durch offene HTML-Tags (<a href=...>, <b>, <blockquote>)!
   function prepareTelegramHtmlPayload(rawMarkdown, maxVisibleLen = 4090) {
@@ -2317,10 +2336,12 @@
     if (visibleLen <= maxVisibleLen) {
       return { text: html, parse_mode: "HTML" };
     }
-    const plain = unescapeMdChars(rawStr.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")).replace(/[*_`]/g, "");
-    const safeLimit = Math.max(20, Number(maxVisibleLen) || 4090);
+    const safeHtml = truncateSafeTelegramHtml(html, maxVisibleLen);
+    if (safeHtml) {
+      return { text: safeHtml, parse_mode: "HTML" };
+    }
     return {
-      text: plain.length > safeLimit ? (plain.slice(0, safeLimit - 3) + "…") : plain,
+      text: stripTelegramMarkupToPlainText(rawStr, maxVisibleLen),
       parse_mode: undefined
     };
   }
@@ -2713,9 +2734,20 @@
         : null;
       const edgeCacheKey = edgeCacheApi ? buildEdgeCacheKeyRequest(targetUrl) : null;
 
-      // 1. Cloudflare Edge Cache (0ms externe Latenz, 0 TMDb-Subrequests!)
-      if (edgeCacheApi && edgeCacheKey) {
+      // 0. Harter Subrequest-Circuit-Breaker für Cloudflare Free Plan (50 Subrequests Limit)
+      // Hinweis: Auch caches.default.match() und caches.default.put() zählen im Free Plan jeweils als 1 Subrequest!
+      const hardSubrequestCap = isCriticalSubrequest ? 47 : 42;
+
+      // 1. Cloudflare Edge Cache (0ms externe Latenz, 1 lokaler Subrequest statt externem Fetch + Put)
+      if (
+        edgeCacheApi &&
+        edgeCacheKey &&
+        (typeof getInvocationSubrequests !== "function" || getInvocationSubrequests() < hardSubrequestCap)
+      ) {
         try {
+          if (typeof incrementInvocationSubrequests === "function") {
+            incrementInvocationSubrequests(1);
+          }
           const cachedEdgeRes = await edgeCacheApi.match(edgeCacheKey);
           if (cachedEdgeRes && cachedEdgeRes.ok) {
             clearTimeout(id);
@@ -2745,7 +2777,6 @@
       }
 
       // 2. Harter Subrequest-Circuit-Breaker für Cloudflare Free Plan (50 Subrequests Limit)
-      const hardSubrequestCap = isCriticalSubrequest ? 47 : 42;
       if (typeof getInvocationSubrequests === "function" && getInvocationSubrequests() >= hardSubrequestCap) {
         clearTimeout(id);
         if (typeof setSubrequestBudgetExhausted === "function") {
@@ -2819,8 +2850,10 @@
         return res;
       }
 
-      // Erfolgreiche GET-Antworten asynchron im Cloudflare Edge Cache sichern (blockiert nicht die Antwort)
-      if (edgeCacheApi && edgeCacheKey && res && res.ok && edgeCacheTtl > 0) {
+      // Erfolgreiche GET-Antworten asynchron im Cloudflare Edge Cache sichern (nur wenn Subrequest-Budget < 46)
+      const resContentType = String(res?.headers?.get("content-type") || "").toLowerCase();
+      const canPutEdgeCache = typeof getInvocationSubrequests !== "function" || getInvocationSubrequests() < 46;
+      if (edgeCacheApi && edgeCacheKey && canPutEdgeCache && res && res.ok && edgeCacheTtl > 0 && !resContentType.includes("text/html")) {
         let resClone = null;
         try {
           resClone = res.clone();
@@ -2832,6 +2865,9 @@
             statusText: resClone.statusText,
             headers: cacheHeaders
           });
+          if (typeof incrementInvocationSubrequests === "function") {
+            incrementInvocationSubrequests(1);
+          }
           scheduleBackgroundWork(() =>
             edgeCacheApi.put(edgeCacheKey, cacheableRes).catch(() => cancelResponseBody(cacheableRes))
           );

@@ -1275,6 +1275,18 @@
                       if (Number.isFinite(dtMs) && dtMs > 0) retryAfterMs = Math.min(60000, Math.round(dtMs));
                     }
                   }
+                  if (retryAfterMs <= 0 && trimmed.startsWith("{")) {
+                    try {
+                      const errBody = JSON.parse(trimmed);
+                      const bodyMs = Number(errBody?.retryAfterMs || 0);
+                      const bodySec = Number(errBody?.retryAfterSec || errBody?.retry_after || 0);
+                      if (Number.isFinite(bodyMs) && bodyMs > 0) {
+                        retryAfterMs = Math.min(60000, Math.round(bodyMs));
+                      } else if (Number.isFinite(bodySec) && bodySec > 0) {
+                        retryAfterMs = Math.min(60000, Math.round(bodySec * 1000));
+                      }
+                    } catch (_jsonErr) {}
+                  }
                   const cState = getClientWorkerCircuitState();
                   cState.consecutiveOverloads = Math.min(10, Number(cState.consecutiveOverloads || 0) + 1);
                   cState.lastStatus = res.status || 503;

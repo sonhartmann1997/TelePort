@@ -505,9 +505,17 @@ export default function App() {
         setLogs((prev) => [...d1Log, ...res.logs, ...prev].slice(0, 50));
       }
 
+      const httpStatus = res.response.status;
+      const httpOk = httpStatus >= 200 && httpStatus < 300;
       if (parsedBody) {
+        const bodyOk = typeof parsedBody.ok === 'boolean' ? parsedBody.ok && httpOk : httpOk;
         return {
           ...parsedBody,
+          ok: bodyOk,
+          status: httpStatus,
+          error:
+            parsedBody.error ||
+            (!bodyOk ? `Worker-Fehler (HTTP ${httpStatus})` : undefined),
           d1PreMatchedCount,
           deduplicatedItemsDropped,
           d1BatchCacheHits,
@@ -520,7 +528,9 @@ export default function App() {
       }
 
       return {
-        ok: res.response.status >= 200 && res.response.status < 300,
+        ok: httpOk,
+        status: httpStatus,
+        error: httpOk ? undefined : `Worker-Fehler (HTTP ${httpStatus})`,
         d1PreMatchedCount,
         deduplicatedItemsDropped,
         d1BatchCacheHits,

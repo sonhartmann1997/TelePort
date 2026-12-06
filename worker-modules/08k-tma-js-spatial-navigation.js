@@ -6620,6 +6620,12 @@
                 platform: document.body?.getAttribute("data-tv-profile") || document.body?.getAttribute("data-device") || "tv"
               })
             });
+            if (res && (res._httpStatus === 401 || res._httpStatus === 403 || res._authError)) {
+              if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
+              if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
+              teardownTvReceiverPeer();
+              return;
+            }
             if (res && res.ok) tvLastPresenceRefreshAt = Date.now();
           } catch (_e) {}
         }
@@ -6797,16 +6803,24 @@
             await waitForIceGatheringComplete(pc, 1500, 350);
             if (tvPeerConn !== pc) return;
             const finalLocal = pc.localDescription || answer;
-            await apiFetchJson(API_BASE + "/tv-sync/signal", {
+            const ansRes = await apiFetchJson(API_BASE + "/tv-sync/signal", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 action: "answer",
                 targetTvId: myDeviceId,
+                offerCreatedAt: Number(sig.createdAt || 0),
                 answer: { type: finalLocal.type, sdp: finalLocal.sdp },
                 ice: gatheredIce.slice(0, 20)
               })
             });
+            if (!ansRes || !ansRes.ok) {
+              if (ansRes && (ansRes._httpStatus === 401 || ansRes._httpStatus === 403 || ansRes._authError)) {
+                if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
+                if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
+              }
+              teardownTvReceiverPeer();
+            }
           } catch (_e) {
             teardownTvReceiverPeer();
           }
@@ -6853,6 +6867,8 @@
                 }
                 if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
                   tvStatePollTimer = null;
+                  if (tvPresenceTimer) { clearInterval(tvPresenceTimer); tvPresenceTimer = null; }
+                  teardownTvReceiverPeer();
                   return;
                 }
                 if (r && r.ok) {
@@ -7387,6 +7403,7 @@
               return;
             }
 
+            const expectedOfferCreatedAt = Number(offerRes.offerCreatedAt || 0);
             let appliedAnswer = false;
             let appliedIceCount = 0;
             let phoneSignalPollInFlight = false;
@@ -7432,7 +7449,8 @@
                   nextSignalDelayMs = 2500;
                 }
                 const sig = r && r.ok ? r.signal : null;
-                if (sig && sig.answer && !appliedAnswer && phonePeerConn === pc) {
+                const sigMatchesOffer = !expectedOfferCreatedAt || Number(sig?.createdAt || 0) === expectedOfferCreatedAt;
+                if (sig && sig.answer && sigMatchesOffer && !appliedAnswer && phonePeerConn === pc) {
                   appliedAnswer = true;
                   await pc.setRemoteDescription(new RTCSessionDescription(sig.answer));
                   if (Array.isArray(sig.answerIce) && phonePeerConn === pc) {

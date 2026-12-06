@@ -2604,23 +2604,30 @@
     });
   }
 
+  function hasResolvedOrRecentlyCheckedPoster(obj, mediaId) {
+    if (!obj) return false;
+    if (obj.poster_path || obj.external_poster_url || Number(mediaId) >= 8000000) return true;
+    const checkedAt = Number(obj._posterCheckedAt || 0);
+    return checkedAt > 0 && (Date.now() - checkedAt) < 21600000;
+  }
+
   async function fetchMovieDetails(env, movieId) {
     const cacheKey = `movie_${movieId}`;
-    // 1. L1 In-Memory Cache prüfen (nur wenn Poster bereits vorhanden oder Fallback-ID >= 8000000)
+    // 1. L1 In-Memory Cache prüfen (Poster vorhanden, Fallback-ID >= 8M oder erst kürzlich geprüft)
     const cached = getCachedTmdb(cacheKey);
-    if (cached && (cached.poster_path || cached.external_poster_url || Number(movieId) >= 8000000)) return cached;
+    if (hasResolvedOrRecentlyCheckedPoster(cached, movieId)) return cached;
     return withTmdbRequestInflightDedup(env, cacheKey, () => fetchMovieDetailsInner(env, movieId, cacheKey));
   }
 
   async function fetchMovieDetailsInner(env, movieId, cacheKey) {
 
-    // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster von TMDb nach!)
+    // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster einmalig nach!)
     const d1Movie = await getMovieFromD1(env, movieId);
-    if (d1Movie && (d1Movie.poster_path || d1Movie.external_poster_url || Number(movieId) >= 8000000)) {
+    if (hasResolvedOrRecentlyCheckedPoster(d1Movie, movieId)) {
       return setCachedTmdb(cacheKey, d1Movie);
     }
     const d1EntityMovie = !d1Movie ? await getEntityFromD1(env, cacheKey, D1_MOVIE_TTL_MS) : null;
-    if (d1EntityMovie && (d1EntityMovie.poster_path || d1EntityMovie.external_poster_url || Number(movieId) >= 8000000)) {
+    if (hasResolvedOrRecentlyCheckedPoster(d1EntityMovie, movieId)) {
       return setCachedTmdb(cacheKey, d1EntityMovie);
     }
 
@@ -2660,6 +2667,9 @@
             if (omdbHit?.external_poster_url) fallbackExternalPoster = omdbHit.external_poster_url;
           }
         }
+      }
+      if (!posterPath && !fallbackExternalPoster && backdropPath) {
+        posterPath = backdropPath;
       }
 
       let overview = (data.overview || "").trim();
@@ -2744,7 +2754,8 @@
         title: data.title || "Unbekannt",
         trailerKey,
         trailerCandidates,
-        trailerCandidatesMeta
+        trailerCandidatesMeta,
+        ...(!posterPath && !fallbackExternalPoster ? { _posterCheckedAt: Date.now() } : {})
       };
       if (result.logo_path) {
         memoryFallback.set(`logo_m_${result.id}`, result.logo_path);
@@ -2848,21 +2859,21 @@
 
   async function fetchSeriesDetails(env, seriesId) {
     const cacheKey = `tv_${seriesId}`;
-    // 1. L1 In-Memory Cache prüfen (nur wenn Poster bereits vorhanden oder Fallback-ID >= 8000000)
+    // 1. L1 In-Memory Cache prüfen (Poster vorhanden, Fallback-ID >= 8M oder erst kürzlich geprüft)
     const cached = getCachedTmdb(cacheKey);
-    if (cached && (cached.poster_path || cached.external_poster_url || Number(seriesId) >= 8000000)) return cached;
+    if (hasResolvedOrRecentlyCheckedPoster(cached, seriesId)) return cached;
     return withTmdbRequestInflightDedup(env, cacheKey, () => fetchSeriesDetailsInner(env, seriesId, cacheKey));
   }
 
   async function fetchSeriesDetailsInner(env, seriesId, cacheKey) {
 
-    // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster von TMDb nach!)
+    // 2. L2 Cloudflare D1 SQLite Datenbank prüfen (wenn Poster fehlt und echte TMDb-ID < 8000000, lade Poster einmalig nach!)
     const d1Series = await getSeriesFromD1(env, seriesId);
-    if (d1Series && (d1Series.poster_path || d1Series.external_poster_url || Number(seriesId) >= 8000000)) {
+    if (hasResolvedOrRecentlyCheckedPoster(d1Series, seriesId)) {
       return setCachedTmdb(cacheKey, d1Series);
     }
     const d1EntitySeries = !d1Series ? await getEntityFromD1(env, cacheKey, D1_MOVIE_TTL_MS) : null;
-    if (d1EntitySeries && (d1EntitySeries.poster_path || d1EntitySeries.external_poster_url || Number(seriesId) >= 8000000)) {
+    if (hasResolvedOrRecentlyCheckedPoster(d1EntitySeries, seriesId)) {
       return setCachedTmdb(cacheKey, d1EntitySeries);
     }
 
@@ -3124,7 +3135,8 @@
         trailerCandidatesMeta,
         numberOfSeasons: data.number_of_seasons || seasons.length || 1,
         numberOfEpisodes: data.number_of_episodes || tvMazeData?.episodes?.length || 0,
-        seasons
+        seasons,
+        ...(!posterPath && !fallbackExternalPoster ? { _posterCheckedAt: Date.now() } : {})
       };
       if (result.logo_path) {
         memoryFallback.set(`logo_s_${result.id}`, result.logo_path);
@@ -3133,7 +3145,7 @@
       scheduleBackgroundWork(() => (d1Series ? saveSeriesToD1(env, result) : saveEntityToD1(env, cacheKey, "tmdb_tv", result)));
       return result;
     } catch (e) {
-      return null;
+      return d1FallbackSeries;
     }
   }
 

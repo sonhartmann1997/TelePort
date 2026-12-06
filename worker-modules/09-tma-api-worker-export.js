@@ -137,6 +137,13 @@
 
   function scheduleEdgeCachePut(cacheObj, cacheKeyReq, cacheRes) {
     if (!cacheObj || !cacheKeyReq || !cacheRes) return;
+    if (typeof getInvocationSubrequests === "function" && getInvocationSubrequests() >= 47) {
+      cancelResponseBody(cacheRes);
+      return;
+    }
+    if (typeof incrementInvocationSubrequests === "function") {
+      incrementInvocationSubrequests(1);
+    }
     const putTask = () => Promise.resolve(cacheObj.put(cacheKeyReq, cacheRes)).catch(() => {
       cancelResponseBody(cacheRes);
     });
@@ -654,6 +661,7 @@
         path === "/api/tma/admin/playlists" ||
         path === "/api/tma/admin/playlist-bulk-link" ||
         path === "/api/tma/admin/reheal-conflicts" ||
+        path === "/api/tma/admin/ingest-inbox/flush" ||
         path === "/api/import-json"
       );
       const maxBytes = isBulkAdminPost ? 4194304 : 131072;
@@ -772,7 +780,7 @@
     }
 
     if (path === "/sw.js" || path === "/service-worker.js") {
-      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v3";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=900;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const isHtml=u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp";const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret")||u.searchParams.has("tvPair")||u.searchParams.has("code")||u.searchParams.has("tgWebAppData");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(isHtml?await c.match("/app"):null)):null;const np=fetch(r).then(nr=>{const ct=String((nr&&nr.headers&&nr.headers.get("content-type"))||"").toLowerCase();const okShellType=!isHtml||ct.includes("text/html");if(nr&&nr.status===200&&okShellType&&!parseSwCacheControl(nr).noStore&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached)return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"||(u.pathname==="/api/tma/collections"&&u.searchParams.has("q")&&!u.searchParams.has("id"))){const fbTtl=u.pathname==="/api/tma/collections"?900000:21600000;e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwCachedApiFresh(cached,fbTtl))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached){e.waitUntil(fp.catch(()=>{}));return cached}return fp})).catch(()=>fetch(r)));return}}if(u.hostname==="image.tmdb.org"){const isHealBypass=u.searchParams.has("_heal");const cleanKeyUrl=u.origin+u.pathname;e.respondWith((async()=>{const c=await getSwCache(IMG_CACHE).catch(()=>null);if(c&&isHealBypass){await c.delete(cleanKeyUrl).catch(()=>{});await c.delete(r).catch(()=>{})}else if(c){const cached=await c.match(cleanKeyUrl)||await c.match(r);if(cached&&cached.status===200){const ct=String(cached.headers.get("content-type")||"").toLowerCase();if(ct.startsWith("image/"))return cached;await c.delete(cleanKeyUrl).catch(()=>{})}}try{const corsReq=new Request(cleanKeyUrl,{mode:"cors",credentials:"omit"});const nr=await fetch(corsReq);const ct=String((nr&&nr.headers&&nr.headers.get("content-type"))||"").toLowerCase();if(nr&&nr.status===200&&ct.startsWith("image/")){if(c)e.waitUntil(putCapped(IMG_CACHE,new Request(cleanKeyUrl),nr.clone(),MAX_IMG));return nr}return nr||Response.error()}catch(_e){return fetch(r).catch(()=>Response.error())}})());return}});`;
+      const swCode = `const CACHE_NAME="teleport-v4";const ASSET_CACHE="teleport-assets-v1";const IMG_CACHE="teleport-img-v3";const LOGO_CACHE="teleport-logo-v1";const STORY_CACHE="teleport-story-v1";const MAX_IMG=150;const MAX_LOGOS=120;const MAX_STORIES=80;const MAX_ASSETS=32;const APP_SHELL_TIMEOUT_MS=900;const COLLECTION_SWR_FRESH_MS=300000;const APP_SHELL=["/app","/favicon.svg","/manifest.json"];const _h=Object.create(null);function getSwCache(n){if(!_h[n]){_h[n]=caches.open(n).catch(e=>{_h[n]=null;throw e})}return _h[n]}self.addEventListener("install",e=>{e.waitUntil(getSwCache(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()))});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE_NAME&&x!==ASSET_CACHE&&x!==IMG_CACHE&&x!==LOGO_CACHE&&x!==STORY_CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});const _pc=Object.create(null);const _tf=Object.create(null);const SW_TRIM_EVERY=15;async function trimIfNeeded(n,lim){if(_tf[n])return;_tf[n]=true;try{const c=await getSwCache(n);const ks=await c.keys();if(ks.length>lim){await Promise.all(ks.slice(0,ks.length-lim).map(k=>c.delete(k)))}}catch(_e){}finally{_tf[n]=false}}async function putCapped(n,req,res,lim){try{const c=await getSwCache(n);await c.put(req,res);const nx=(_pc[n]||0)+1;if(nx>=SW_TRIM_EVERY){_pc[n]=0;await trimIfNeeded(n,lim)}else{_pc[n]=nx}}catch(_e){}}function isSwResponseFresh(res,maxMs){if(!res||!res.headers)return false;const d=res.headers.get("date");if(!d)return false;const ms=Date.parse(d);return Number.isFinite(ms)&&(Date.now()-ms)<maxMs}function parseSwCacheControl(res){const cc=String((res&&res.headers&&res.headers.get("cache-control"))||"").toLowerCase();if(!cc)return{noStore:false,maxAgeMs:null};const noStore=cc.includes("no-store")||cc.includes("no-cache")||cc.includes("private");const m=cc.match(/max-age=([0-9]+)/);const maxAgeMs=m?(Number(m[1])*1000):null;return{noStore,maxAgeMs}}function isSwCachedApiFresh(res,fb){if(!res)return false;const p=parseSwCacheControl(res);if(p.noStore)return false;const ms=(typeof p.maxAgeMs==="number"&&Number.isFinite(p.maxAgeMs))?p.maxAgeMs:fb;if(!(ms>0))return false;const d=res.headers&&res.headers.get("date");if(!d)return ms>=300000;return isSwResponseFresh(res,ms)}function isSwJsonResponse(res){const ct=String((res&&res.headers&&res.headers.get("content-type"))||"").toLowerCase();return ct.includes("application/json")}function isSwValidAssetResponse(res){const ct=String((res&&res.headers&&res.headers.get("content-type"))||"").toLowerCase();return Boolean(ct)&&!ct.includes("text/html")}self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin===self.location.origin){if(u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp"||u.pathname==="/favicon.svg"||u.pathname==="/manifest.json"){const isHtml=u.pathname==="/"||u.pathname==="/app"||u.pathname==="/miniapp";const hasSens=u.searchParams.has("tgLaunch")||u.searchParams.has("token")||u.searchParams.has("secret")||u.searchParams.has("tvPair")||u.searchParams.has("code")||u.searchParams.has("tgWebAppData");const ck=new Request(u.origin+u.pathname);e.respondWith((async()=>{const c=await getSwCache(CACHE_NAME).catch(()=>null);const cachedShell=c?((await c.match(ck))||(isHtml?await c.match("/app"):null)):null;const np=fetch(r).then(nr=>{const ct=String((nr&&nr.headers&&nr.headers.get("content-type"))||"").toLowerCase();const okShellType=!isHtml||ct.includes("text/html");if(nr&&nr.status===200&&okShellType&&!parseSwCacheControl(nr).noStore&&!hasSens&&c){const cl=nr.clone();e.waitUntil(c.put(ck,cl).catch(()=>{}))}return nr});if(!cachedShell||hasSens){return np.catch(()=>cachedShell||Response.error())}let tid=null;const tp=new Promise(res=>{tid=setTimeout(()=>res(cachedShell),APP_SHELL_TIMEOUT_MS)});e.waitUntil(np.catch(()=>{}));try{const w=await Promise.race([np.catch(()=>cachedShell),tp]);return w||cachedShell}finally{if(tid!==null)clearTimeout(tid)}})());return}if(u.pathname.startsWith("/assets/")){e.respondWith(getSwCache(ASSET_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwValidAssetResponse(cached))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&isSwValidAssetResponse(nr)){e.waitUntil(putCapped(ASSET_CACHE,r,nr.clone(),MAX_ASSETS))}return nr}).catch(()=>Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/logo"||u.pathname==="/api/tma/logos"){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwJsonResponse(cached)&&isSwCachedApiFresh(cached,86400000))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&isSwJsonResponse(nr)&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if(u.pathname==="/api/tma/episode-story"||u.pathname==="/api/tma/translate"||(u.pathname==="/api/tma/collections"&&u.searchParams.has("q")&&!u.searchParams.has("id"))){const fbTtl=u.pathname==="/api/tma/collections"?900000:21600000;e.respondWith(getSwCache(STORY_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwJsonResponse(cached)&&isSwCachedApiFresh(cached,fbTtl))return cached;return fetch(r).then(nr=>{if(nr&&nr.status===200&&isSwJsonResponse(nr)&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(STORY_CACHE,r,nr.clone(),MAX_STORIES))}return nr}).catch(()=>cached||Response.error())})).catch(()=>fetch(r)));return}if((u.pathname==="/api/tma/collections"&&!u.searchParams.has("id")&&!u.searchParams.has("q"))||(u.pathname==="/api/tma/universes"&&!u.searchParams.has("id"))){e.respondWith(getSwCache(LOGO_CACHE).then(c=>c.match(r).then(cached=>{if(cached&&isSwJsonResponse(cached)&&isSwResponseFresh(cached,COLLECTION_SWR_FRESH_MS))return cached;const fp=fetch(r).then(nr=>{if(nr&&nr.status===200&&isSwJsonResponse(nr)&&!parseSwCacheControl(nr).noStore){e.waitUntil(putCapped(LOGO_CACHE,r,nr.clone(),MAX_LOGOS))}return nr}).catch(()=>cached||Response.error());if(cached&&isSwJsonResponse(cached)){e.waitUntil(fp.catch(()=>{}));return cached}return fp})).catch(()=>fetch(r)));return}}if(u.hostname==="image.tmdb.org"){const isHealBypass=u.searchParams.has("_heal");const cleanKeyUrl=u.origin+u.pathname;e.respondWith((async()=>{const c=await getSwCache(IMG_CACHE).catch(()=>null);if(c&&isHealBypass){await c.delete(cleanKeyUrl).catch(()=>{});await c.delete(r).catch(()=>{})}else if(c){const cached=await c.match(cleanKeyUrl)||await c.match(r);if(cached&&cached.status===200){const ct=String(cached.headers.get("content-type")||"").toLowerCase();if(ct.startsWith("image/"))return cached;await c.delete(cleanKeyUrl).catch(()=>{})}}try{const corsReq=new Request(cleanKeyUrl,{mode:"cors",credentials:"omit",cache:isHealBypass?"reload":"default"});const nr=await fetch(corsReq);const ct=String((nr&&nr.headers&&nr.headers.get("content-type"))||"").toLowerCase();if(nr&&nr.status===200&&ct.startsWith("image/")){if(c)e.waitUntil(putCapped(IMG_CACHE,new Request(cleanKeyUrl),nr.clone(),MAX_IMG));return nr}return nr||Response.error()}catch(_e){return fetch(r).catch(()=>Response.error())}})());return}});`;
       return new Response(swCode, {
         status: 200,
         headers: {
@@ -1039,9 +1047,10 @@
           const hit = await edgeCache.match(healEdgeKey);
           if (hit && hit.ok) {
             if (typeof activeWorkerTelemetry === "object" && activeWorkerTelemetry) activeWorkerTelemetry.cacheHit = true;
+            const cachedCc = hit.headers.get("Cache-Control") || "public, max-age=21600";
             return new Response(hit.body, {
               status: hit.status,
-              headers: { ...corsHeaders, "Cache-Control": "public, max-age=43200" }
+              headers: { ...corsHeaders, "Cache-Control": cachedCc }
             });
           } else if (hit) {
             cancelResponseBody(hit);
@@ -1090,6 +1099,7 @@
       let healedExtUrl = "";
       let healSource = "";
       let shouldPersistToD1 = false;
+      let hadTransientUpstreamError = false;
 
       // 1. Schnellpfad: D1 besitzt bereits ein anderes gültiges Cover als das gemeldete defekte
       if (d1PosterPath && !isSameAsBroken(d1PosterPath, "")) {
@@ -1144,9 +1154,14 @@
               }
             }
           } else {
+            if (!imgRes || imgRes.status === 429 || imgRes.status >= 500) {
+              hadTransientUpstreamError = true;
+            }
             cancelResponseBody(imgRes);
           }
-        } catch (_e) {}
+        } catch (_e) {
+          hadTransientUpstreamError = true;
+        }
       }
 
       // 3. Externe Fallback-Kaskade: TVMaze (Serien) -> Apple iTunes DE -> OMDb
@@ -1251,10 +1266,14 @@
               await backfillMediaPosterInLists(env, typeCode, mediaId, healedPosterPath, healedExtUrl, null, Boolean(brokenTmdbPath || brokenClean)).catch(() => null);
             }
             if (edgeCache) {
-              await Promise.all([
-                edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null),
-                edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null)
-              ]);
+              const canDeleteEdge = typeof getInvocationSubrequests !== "function" || getInvocationSubrequests() <= 45;
+              if (canDeleteEdge) {
+                if (typeof incrementInvocationSubrequests === "function") incrementInvocationSubrequests(2);
+                await Promise.all([
+                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/base/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null),
+                  edgeCache.delete(new Request(`${url.origin}/__edge_cache/api/tma/details/std/v1?type=${typeCode}&id=${mediaId}`, { method: "GET" })).catch(() => null)
+                ]);
+              }
             }
           } catch (_e) {}
         };
@@ -1266,10 +1285,11 @@
       }
 
       const isTransientMiss = !isHealed && (
+        hadTransientUpstreamError ||
         (typeof tmdbRateLimitUntilMs === "number" && tmdbRateLimitUntilMs > Date.now()) ||
         (typeof isSubrequestBudgetExhausted === "function" && isSubrequestBudgetExhausted())
       );
-      const ttlSec = isHealed ? 86400 : (isTransientMiss ? 60 : 21600);
+      const ttlSec = isHealed ? 86400 : (isTransientMiss ? 0 : 21600);
       const respObj = {
         ok: true,
         id: mediaId,
@@ -1291,7 +1311,7 @@
       }
       return new Response(respStr, {
         status: 200,
-        headers: { ...corsHeaders, "Cache-Control": `public, max-age=${ttlSec}` }
+        headers: { ...corsHeaders, "Cache-Control": isTransientMiss ? "no-store" : `public, max-age=${ttlSec}` }
       });
     }
 
@@ -1423,10 +1443,7 @@
       }
       const trRate = checkInMemoryIpRateLimit(translateIpRateMap, request, 20, 60000);
       if (trRate.blocked) {
-        return new Response(JSON.stringify({ ok: false, error: `Zu viele Übersetzungsanfragen. Bitte warte ${trRate.waitSec} Sekunden.` }), {
-          status: 429,
-          headers: { ...corsHeaders, "Retry-After": String(trRate.waitSec) }
-        });
+        return buildRateLimit429Response(corsHeaders, trRate.waitSec, `Zu viele Übersetzungsanfragen. Bitte warte ${trRate.waitSec} Sekunden.`);
       }
       let translatedText = "";
       if (typeof translator === "function") {
@@ -1460,8 +1477,12 @@
             const mRes = await fetchWithTimeout(mUrl, {}, 3800);
             if (mRes.ok) {
               const mData = await mRes.json();
-              if (mData?.responseData?.translatedText) {
-                translatedText = String(mData.responseData.translatedText).trim();
+              const mCand = String(mData?.responseData?.translatedText || "").trim();
+              const isValidMm = typeof isValidMyMemoryTranslation === "function"
+                ? isValidMyMemoryTranslation(mData, mCand)
+                : (Number(mData?.responseStatus ?? 200) === 200 && Boolean(mCand) && !/MYMEMORY WARNING|QUERY LENGTH LIMIT/i.test(mCand));
+              if (isValidMm) {
+                translatedText = mCand;
               }
             } else {
               cancelResponseBody(mRes);
@@ -1523,10 +1544,7 @@
         }
         const epRate = checkInMemoryIpRateLimit(episodeStoryIpRateMap, request, 15, 60000);
         if (epRate.blocked) {
-          return new Response(JSON.stringify({ ok: false, error: `Zu viele Anfragen. Bitte warte ${epRate.waitSec} Sekunden.` }), {
-            status: 429,
-            headers: { ...corsHeaders, "Retry-After": String(epRate.waitSec) }
-          });
+          return buildRateLimit429Response(corsHeaders, epRate.waitSec, `Zu viele Anfragen. Bitte warte ${epRate.waitSec} Sekunden.`);
         }
         const [sDetails, seasonData] = await Promise.all([
           fetchSeriesDetails(env, seriesIdNum),
@@ -1545,8 +1563,12 @@
           ok: true,
           telegraphUrl,
           episode: {
-            episode_number: Number(epObj.episode_number || episodeNum),
-            season_number: Number(epObj.season_number || seasonNum),
+            episode_number: (epObj.episode_number !== undefined && epObj.episode_number !== null && epObj.episode_number !== "")
+              ? Number(epObj.episode_number)
+              : episodeNum,
+            season_number: (epObj.season_number !== undefined && epObj.season_number !== null && epObj.season_number !== "")
+              ? Number(epObj.season_number)
+              : seasonNum,
             name: epObj.name || `Folge ${episodeNum}`,
             overview: epObj.overview || "",
             air_date: epObj.air_date || "",
@@ -1685,8 +1707,16 @@
             keys.push(new Request(`${url.origin}/__edge_cache/api/tma/season/std/v1?seriesId=${encodeURIComponent(cleanId)}&season=${sn}`, { method: "GET" }));
           }
         }
+        const remainingBudget = typeof getInvocationSubrequests === "function"
+          ? Math.max(0, 46 - getInvocationSubrequests())
+          : keys.length;
+        const keysToDelete = keys.slice(0, Math.min(remainingBudget, 12));
+        if (!keysToDelete.length) return 0;
+        if (typeof incrementInvocationSubrequests === "function") {
+          incrementInvocationSubrequests(keysToDelete.length);
+        }
         let deleted = 0;
-        await Promise.all(keys.map(async (k) => {
+        await Promise.all(keysToDelete.map(async (k) => {
           try {
             const did = await edgeCache.delete(k);
             if (did) deleted++;
@@ -1774,6 +1804,14 @@
           const verified = await verifyTelegramInitDataHmac(rawInit, effBotToken, env);
           if (verified.ok && verified.user) {
             const userProfile = await upsertTelegramUserInD1(env, verified.user);
+            if (userProfile?._d1Unavailable && !userProfile?.isAdmin) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Anmeldung bitte gleich erneut versuchen.",
+                retryAfterSec: 3
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+            }
             const sessionToken = await signTmaSessionToken({
               telegramId: String(verified.user.id),
               tgUsername: verified.user.username || "",
@@ -1804,7 +1842,17 @@
         if (rawLaunch && typeof verifyTelegramChatLaunchToken === "function") {
           const verifiedLaunch = await verifyTelegramChatLaunchToken(rawLaunch, env);
           if (verifiedLaunch && verifiedLaunch.ok && verifiedLaunch.chatId) {
-            const existingRow = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId).catch(() => null);
+            const hasD1LaunchInit = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
+            const launchInitLookup = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1LaunchInit }));
+            const existingRow = launchInitLookup?.row || null;
+            if (hasD1LaunchInit && !existingRow && launchInitLookup?.d1ReadFailed && !(typeof isAuthorizedAdminId === "function" && isAuthorizedAdminId(env, verifiedLaunch.chatId))) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Anmeldung bitte gleich erneut versuchen.",
+                retryAfterSec: 3
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+            }
             const userProfile = (existingRow && existingRow.telegram_id)
               ? formatUserRowForClient(existingRow, env)
               : await upsertTelegramUserInD1(env, {
@@ -1813,6 +1861,14 @@
                   last_name: "",
                   username: ""
                 });
+            if (userProfile?._d1Unavailable && !userProfile?.isAdmin) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Anmeldung bitte gleich erneut versuchen.",
+                retryAfterSec: 3
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+            }
             const sessionToken = await signTmaSessionToken({
               telegramId: String(verifiedLaunch.chatId),
               tgUsername: userProfile?.tgUsername || "",
@@ -1843,6 +1899,14 @@
 
       // 2. Aktuellen Session-Status abfragen
       if (path === "/api/tma/auth/me" && request.method === "GET") {
+        if (auth.isAuthenticated && auth.d1Unavailable && !auth.user?.isAdmin) {
+          return new Response(JSON.stringify({
+            ok: false,
+            code: "D1_TEMPORARILY_UNAVAILABLE",
+            error: "Datenbank vorübergehend überlastet – Sitzungsprüfung bitte gleich erneut versuchen.",
+            retryAfterSec: 3
+          }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+        }
         return new Response(JSON.stringify({
           ok: true,
           isAuthenticated: auth.isAuthenticated,
@@ -1867,6 +1931,14 @@
           return new Response(JSON.stringify({ ok: false, error: verified.error || "Telegram Login-Widget Validierung fehlgeschlagen." }), { status: 401, headers: corsHeaders });
         }
         const userProfile = await upsertTelegramUserInD1(env, verified.user);
+        if (userProfile?._d1Unavailable && !userProfile?.isAdmin) {
+          return new Response(JSON.stringify({
+            ok: false,
+            code: "D1_TEMPORARILY_UNAVAILABLE",
+            error: "Datenbank vorübergehend überlastet – Widget-Anmeldung bitte gleich erneut versuchen.",
+            retryAfterSec: 3
+          }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+        }
         const sessionToken = await signTmaSessionToken({
           telegramId: String(verified.user.id),
           tgUsername: verified.user.username || "",
@@ -1910,9 +1982,7 @@
           const randIdBytes = new Uint8Array(12);
           crypto.getRandomValues(randIdBytes);
           const challengeId = `wac_${bytesToHex(randIdBytes)}`;
-          const randCodeBuf = new Uint32Array(1);
-          crypto.getRandomValues(randCodeBuf);
-          const code = String(100000 + (randCodeBuf[0] % 900000));
+          let code = generateCryptoDigits(6);
           const expiresAt = nowTs + 300000; // 5 Minuten gültig
           const botUsername = (await tgApi(env).getBotUsername(env).catch(() => "")) || "";
           const challengeObj = {
@@ -1928,6 +1998,20 @@
             try {
               const db = await ensureD1Schema(env);
               if (!db) throw new Error("D1 unavailable");
+              for (let codeTry = 0; codeTry < 4; codeTry++) {
+                const existingCodeRow = await db.prepare("SELECT data_json FROM entity_cache WHERE cache_key = ?1")
+                  .bind(`webauth_code_${code}`).first().catch(() => null);
+                let activeCollision = false;
+                if (existingCodeRow?.data_json) {
+                  try {
+                    const parsedEx = JSON.parse(existingCodeRow.data_json);
+                    if (Number(parsedEx?.expiresAt || 0) > nowTs) activeCollision = true;
+                  } catch (_e) {}
+                }
+                if (!activeCollision) break;
+                code = generateCryptoDigits(6);
+                challengeObj.code = code;
+              }
               await db.batch([
                 db.prepare("INSERT OR REPLACE INTO entity_cache (cache_key, entity_type, data_json, updated_at) VALUES (?1, 'webauth', ?2, ?3)")
                   .bind(`webauth_id_${challengeId}`, JSON.stringify(challengeObj), nowTs),
@@ -2025,14 +2109,20 @@
             // Einmal-Verwendung: atomar VOR Token-Ausstellung löschen (Replay-Schutz bei parallelen Polls!)
             if (hasD1 && typeof ensureD1Schema === "function") {
               const db = await ensureD1Schema(env);
-              if (db) {
-                const delRes = await db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_id_${challengeId}`).run();
-                if (delRes?.meta && Number(delRes.meta.changes || 0) === 0) {
-                  return new Response(JSON.stringify({ ok: true, status: "expired" }), { status: 200, headers: corsHeaders });
-                }
-                if (challengeObj.code) {
-                  await db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_code_${challengeObj.code}`).run().catch(() => {});
-                }
+              if (!db) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  code: "D1_TEMPORARILY_UNAVAILABLE",
+                  error: "Datenbank vorübergehend überlastet – Bot-Login bitte gleich erneut prüfen.",
+                  retryAfterSec: 3
+                }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+              }
+              const delRes = await db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_id_${challengeId}`).run();
+              if (delRes?.meta && Number(delRes.meta.changes || 0) === 0) {
+                return new Response(JSON.stringify({ ok: true, status: "expired" }), { status: 200, headers: corsHeaders });
+              }
+              if (challengeObj.code) {
+                await db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_code_${challengeObj.code}`).run().catch(() => {});
               }
             } else {
               await kvStageDelete(env, `webauth_id_${challengeId}`, "MOVIE_SAVED").catch(() => {});
@@ -2047,6 +2137,14 @@
               memoryFallback.delete(`webauth_code_${challengeObj.code}`);
             }
             const userProfile = await upsertTelegramUserInD1(env, challengeObj.user);
+            if (userProfile?._d1Unavailable && !userProfile?.isAdmin) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Bot-Login bitte gleich erneut versuchen.",
+                retryAfterSec: 3
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+            }
             const sessionToken = await signTmaSessionToken({
               telegramId: String(challengeObj.user.id),
               tgUsername: challengeObj.user.username || "",
@@ -2120,7 +2218,16 @@
           }
         };
 
-        const userRow = await getUserByCustomUsernameFromD1(env, username);
+        const loginLookup = await getUserByCustomUsernameFromD1(env, username, { returnErrorMeta: true });
+        if (loginLookup?.d1ReadFailed && !loginLookup?.row) {
+          return new Response(JSON.stringify({
+            ok: false,
+            code: "D1_TEMPORARILY_UNAVAILABLE",
+            error: "Datenbank vorübergehend überlastet – Anmeldung bitte in wenigen Sekunden erneut versuchen.",
+            retryAfterSec: 3
+          }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+        }
+        const userRow = loginLookup?.row || null;
         if (!userRow || !userRow.password_hash || !userRow.password_salt) {
           await recordLoginFailure();
           return new Response(JSON.stringify({ ok: false, error: "Ungültiger Username oder Passwort." }), { status: 401, headers: corsHeaders });
@@ -2178,6 +2285,14 @@
           }), { status: 401, headers: corsHeaders });
         }
         if (!auth.hasInitData && !auth.user.hasPasswordAccount && auth.authMethod !== "tv_pair") {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – Kontoprüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({
             ok: false,
             error: "Erstmaliges Erstellen eines Accounts erfordert eine verifizierte Telegram- oder TV-Anmeldung."
@@ -2462,8 +2577,8 @@
             return new Response(JSON.stringify({ ok: false, error: "TV-Code wurde bereits verwendet oder gesperrt." }), { status: 409, headers: corsHeaders });
           }
           const updRes = await tvDb.prepare(
-            "UPDATE tma_tv_login_pairs SET status = 'approved', telegram_id = ?, approved_user_json = ?, attempts = attempts + 1 WHERE code = ? AND status = 'pending'"
-          ).bind(approvedPayload.id, JSON.stringify(approvedPayload), code).run();
+            "UPDATE tma_tv_login_pairs SET status = 'approved', telegram_id = ?, approved_user_json = ?, attempts = attempts + 1 WHERE code = ? AND status = 'pending' AND expires_at > ?"
+          ).bind(approvedPayload.id, JSON.stringify(approvedPayload), code, now).run();
           if (updRes?.meta && Number(updRes.meta.changes || 0) === 0) {
             recordApproveFail();
             return new Response(JSON.stringify({ ok: false, error: "TV-Code wurde bereits verwendet oder gesperrt." }), { status: 409, headers: corsHeaders });
@@ -2542,6 +2657,14 @@
             first_name: String(parsedUser?.first_name || "TelePort")
           };
           const userProfile = await upsertTelegramUserInD1(env, userObj);
+          if (userProfile?._d1Unavailable && !userProfile?.isAdmin) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – TV-Kopplung bitte gleich erneut versuchen.",
+              retryAfterSec: 3
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
+          }
           const sessionToken = await signTmaSessionToken({
             telegramId: tgIdStr,
             tgUsername: userProfile?.tgUsername || userObj.username || "",
@@ -2765,7 +2888,7 @@
                 error: "TV-Sync Signaling vorübergehend überlastet (D1) – bitte kurz warten."
               }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
             }
-            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: corsHeaders });
+            return new Response(JSON.stringify({ ok: true, offerCreatedAt: now }), { status: 200, headers: corsHeaders });
           }
 
           if (action === "answer") {
@@ -2774,6 +2897,10 @@
               return new Response(JSON.stringify({ ok: false, retryAfterSec: 3, error: "TV-Sync Signaling vorübergehend überlastet (D1) – bitte kurz warten." }), { status: 503, headers: { ...corsHeaders, "Retry-After": "3" } });
             }
             if (!cur) return new Response(JSON.stringify({ ok: false, error: "Kein aktives Offer gefunden" }), { status: 404, headers: corsHeaders });
+            const reqOfferCreatedAt = Number(body.offerCreatedAt || 0);
+            if (reqOfferCreatedAt > 0 && Number(cur.data?.createdAt || 0) !== reqOfferCreatedAt) {
+              return new Response(JSON.stringify({ ok: false, staleOffer: true, error: "Offer wurde inzwischen durch eine neuere Anfrage ersetzt" }), { status: 409, headers: corsHeaders });
+            }
             const answer = body.answer && typeof body.answer === "object" ? { type: String(body.answer.type || "answer"), sdp: String(body.answer.sdp || "").slice(0, 8192) } : null;
             if (!answer || !answer.sdp) return new Response(JSON.stringify({ ok: false, error: "SDP-Answer fehlt" }), { status: 400, headers: corsHeaders });
             cur.data.answer = answer;
@@ -2983,6 +3110,14 @@
           }), { status: 401, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({
             ok: false,
             code: "ADMIN_REQUIRED",
@@ -4567,15 +4702,19 @@
             memoryFallback.delete("d1_catalog_preseed_cache");
             memoryFallback.delete("d1_catalog_preseed_ver_cache");
           }
+          const wasCappedByMaxSlice = incomingArr.length > rawEntries.length;
+          const effectivePartialBatch = Boolean(partialBatch || wasCappedByMaxSlice);
+          const effectiveStatus = effectivePartialBatch ? "PARTIAL_BATCH" : (status || "COMPLETED_BATCH");
+          const effectivePauseReason = pauseReason || (wasCappedByMaxSlice ? "BATCH_CAP" : null);
           const batchRespHeaders = shouldDeferKvFlush
             ? { ...corsHeaders, "X-Internal-Defer-Kv-Flush": "1" }
             : corsHeaders;
           return new Response(JSON.stringify({
             ok: true,
-            status: status || "COMPLETED_BATCH",
-            partialBatch: Boolean(partialBatch),
+            status: effectiveStatus,
+            partialBatch: effectivePartialBatch,
             nextStartIndex: effectiveProcessedCount,
-            pauseReason: pauseReason || null,
+            pauseReason: effectivePauseReason,
             retryAfterMs: tmdbRetryAfterMs,
             subrequestCount: Number(subrequestCount || 0),
             moviesAddedCount: moviesAdded.length,
@@ -4707,23 +4846,8 @@
             return new Response(JSON.stringify({ ok: false, error: "Ungültige Ziel-ID (weder TMDb-ID noch manuelle Bestätigung)." }), { status: 400, headers: corsHeaders });
           }
 
-          // 1. Falls zuvor ein falscher Treffer in der Playlist gespeichert wurde, diesen sauber aus der Ziel-Playlist entfernen
-          if (oldTmdbId && playlistFolderId && (oldTmdbId !== newTmdbId || oldTypeCode !== newTypeCode)) {
-            try {
-              const oldContentType = oldTypeCode === "s" ? "series" : "movie";
-              let list = await getSavedList(env, targetChatId);
-              const filtered = list.filter(i =>
-                !(String(i.folderId || "") === playlistFolderId &&
-                  String(i.tmdbId) === String(oldTmdbId) &&
-                  i.contentType === oldContentType)
-              );
-              if (filtered.length !== list.length) {
-                await saveRawList(env, targetChatId, filtered);
-              }
-            } catch (e) {}
-          }
-
-          // 2. Neuen Wunsch-Titel (inkl. evtl. vorhandener Datei-/Qualitäts-Infos aus dem Backup) in D1 speichern
+          // 1. Neuen Wunsch-Titel (inkl. evtl. vorhandener Datei-/Qualitäts-Infos aus dem Backup) in D1 speichern
+          // (Alten Playlist-Eintrag erst entfernen, nachdem das Speichern des neuen Titels erfolgreich war!)
           const entryFileMeta = rawEntry.telegram_file_id
             ? {
                 fileId: rawEntry.telegram_file_id,
@@ -4780,6 +4904,22 @@
 
           if (!resolved || !resolved.ok) {
             return new Response(JSON.stringify({ ok: false, error: "Eintrag konnte nicht geladen oder gespeichert werden." }), { status: 404, headers: corsHeaders });
+          }
+
+          // 2. Erst nach erfolgreichem Speichern den alten Fehltreffer sauber aus der Ziel-Playlist entfernen
+          if (oldTmdbId && playlistFolderId && (oldTmdbId !== newTmdbId || oldTypeCode !== newTypeCode)) {
+            try {
+              const oldContentType = oldTypeCode === "s" ? "series" : "movie";
+              let list = await getSavedList(env, targetChatId);
+              const filtered = list.filter(i =>
+                !(String(i.folderId || "") === playlistFolderId &&
+                  String(i.tmdbId) === String(oldTmdbId) &&
+                  i.contentType === oldContentType)
+              );
+              if (filtered.length !== list.length) {
+                await saveRawList(env, targetChatId, filtered);
+              }
+            } catch (e) {}
           }
 
           // Selbstlernendes Alias-Gedächtnis: Sowohl bereinigten Titel als auch rohen Dateinamen-Stamm mit manualOverride=true in D1 cachen
@@ -4930,8 +5070,23 @@
           const slice = eligibleLogs.slice(0, batchLimit);
           const healedItems = [];
           const stillOpenItems = [];
+          const rehealStartMs = Date.now();
+          const REHEAL_TIME_BUDGET_MS = 14000;
+          let processedCount = 0;
+          let stoppedByBudget = false;
 
           for (const logItem of slice) {
+            if (
+              processedCount > 0 &&
+              (
+                (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(34)) ||
+                (Date.now() - rehealStartMs >= REHEAL_TIME_BUDGET_MS)
+              )
+            ) {
+              stoppedByBudget = true;
+              break;
+            }
+            processedCount++;
             const fileName = String(logItem.fileName || logItem.file_name || "").trim();
             const rawText = String(logItem.rawText || logItem.raw_text || "").trim();
             const msgId = Number(logItem.msgId || logItem.msg_id || 0);
@@ -4997,6 +5152,7 @@
           if (healedItems.length > 0) {
             const seenPurgeKeys = new Set();
             for (const healed of healedItems) {
+              if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(44)) break;
               const pKey = `${healed.typeCode}:${healed.tmdbId}`;
               if (seenPurgeKeys.has(pKey)) continue;
               seenPurgeKeys.add(pKey);
@@ -5006,9 +5162,10 @@
 
           return new Response(JSON.stringify({
             ok: true,
-            checkedCount: slice.length,
+            checkedCount: processedCount,
             healedCount: healedItems.length,
-            remainingCount: Math.max(0, eligibleLogs.length - slice.length),
+            remainingCount: Math.max(0, eligibleLogs.length - processedCount),
+            stoppedByBudget,
             healedItems,
             stillOpenItems
           }), { status: 200, headers: corsHeaders });
@@ -5021,7 +5178,12 @@
             return new Response(JSON.stringify({ ok: true, queueStats }), { status: 200, headers: corsHeaders });
           }
           const rounds = Math.min(Math.max(1, Number(body.rounds) || 2), 3);
+          let stoppedByBudget = false;
           for (let r = 0; r < rounds; r++) {
+            if (r > 0 && typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(32)) {
+              stoppedByBudget = true;
+              break;
+            }
             const pendingBatch = await fetchPendingImportBatchFromD1(env, 12);
             if (pendingBatch.length === 0) break;
             const firstEntryMeta = pendingBatch[0]?.entry?._playlistMeta || null;
@@ -5043,10 +5205,27 @@
               ? { chatId: meta.targetChatId, folderId: meta.playlistFolderId, playlistName: meta.playlistName }
               : (firstEntryMeta?.chatId && firstEntryMeta?.folderId ? firstEntryMeta : null);
 
-            const rawEntries = pendingBatch.map(b => b.entry);
-            const { moviesAdded, seriesAdded, failedItems } = await processEntriesBatchWithLimit(env, rawEntries, null, plCtx);
-            await deleteImportQueueIdsFromD1(env, pendingBatch.map(b => b.id));
-            meta.processedCount = Number(meta.processedCount || 0) + pendingBatch.length;
+            const rawEntries = pendingBatch.map(b => (
+              b.entry && typeof b.entry === "object"
+                ? { ...b.entry, _queueRowId: b.id }
+                : { title: String(b.entry || ""), _queueRowId: b.id }
+            ));
+            const {
+              moviesAdded,
+              seriesAdded,
+              failedItems,
+              partialBatch,
+              nextStartIndex
+            } = await processEntriesBatchWithLimit(env, rawEntries, null, plCtx);
+
+            const processedInRound = partialBatch
+              ? Math.max(0, Math.min(rawEntries.length, Number(nextStartIndex || 0)))
+              : rawEntries.length;
+            const processedIds = rawEntries.slice(0, processedInRound).map(e => e._queueRowId).filter(id => id != null);
+            if (processedIds.length > 0) {
+              await deleteImportQueueIdsFromD1(env, processedIds);
+            }
+            meta.processedCount = Number(meta.processedCount || 0) + processedIds.length;
             meta.moviesSaved = Number(meta.moviesSaved || 0) + moviesAdded.length;
             meta.seriesSaved = Number(meta.seriesSaved || 0) + seriesAdded.length;
             meta.failedCount = Number(meta.failedCount || 0) + failedItems.length;
@@ -5055,9 +5234,13 @@
             } else {
               memoryFallback.set("import_queue_meta", meta);
             }
+            if (partialBatch || processedIds.length === 0) {
+              stoppedByBudget = Boolean(partialBatch);
+              break;
+            }
           }
           const queueStats = await getImportQueueStatsFromD1(env);
-          return new Response(JSON.stringify({ ok: true, queueStats }), { status: 200, headers: corsHeaders });
+          return new Response(JSON.stringify({ ok: true, stoppedByBudget, queueStats }), { status: 200, headers: corsHeaders });
         }
         // --- Kanal- & Gruppen-Inbox (500+ Staging & Browser-Turbo-Offload) ---
         if (path === "/api/tma/admin/ingest-inbox" && request.method === "GET") {
@@ -5225,7 +5408,7 @@
           const typeCode = body.typeCode === "s" ? "s" : "m";
           if (body.action === "delete") {
             const ok = await deleteMediaFromD1(env, typeCode, body.tmdbId);
-            await purgeMediaEdgeCache(typeCode, body.tmdbId, typeCode === "s" ? Array.from({ length: 21 }, (_, idx) => idx) : []);
+            await purgeMediaEdgeCache(typeCode, body.tmdbId, typeCode === "s" ? [1, 2, 3, 4, 0] : []);
             return new Response(JSON.stringify({ ok }), { status: 200, headers: corsHeaders });
           }
           if (body.action === "upsert") {
@@ -5524,33 +5707,60 @@
             return new Response(JSON.stringify({ ok: false, error: "Ziel-Titel konnte nicht geladen werden." }), { status: 404, headers: corsHeaders });
           }
 
-          // 3. Alle Stream-Dateien auf den neuen Film / die neue Serie übertragen
+          // 3. Alle Stream-Dateien vollständig & verlustsicher auf den neuen Film / die neue Serie übertragen
+          const parseRemapSubs = (row) => {
+            try {
+              if (Array.isArray(row?.subtitles)) return row.subtitles;
+              if (typeof row?.subtitles_json === "string" && row.subtitles_json.trim().startsWith("[")) {
+                const parsed = JSON.parse(row.subtitles_json);
+                return Array.isArray(parsed) ? parsed : [];
+              }
+            } catch (_e) {}
+            return [];
+          };
           for (const f of sourceFiles) {
+            if (!f || !f.telegram_file_id) continue;
             const filePayload = {
               fileId: f.telegram_file_id,
               fileUniqueId: f.telegram_unique_id || null,
+              fileFingerprint: f.file_fingerprint || null,
               quality: f.quality || "1080p",
               codec: f.codec || "x264",
               part: f.part || null,
-              tags: f.tags || "",
+              partNumber: f.part_number || 1,
+              editionLabel: f.edition_label || null,
+              isBonus: Boolean(f.is_bonus),
+              isDownloadOnly: Boolean(f.is_download_only),
+              tags: f.tags || f.version_label || "",
+              versionLabel: f.version_label || f.versionLabel || "Originalfassung",
+              version_label: f.version_label || f.versionLabel || "Originalfassung",
+              subtitles: parseRemapSubs(f),
               fileSize: f.file_size || null,
               mimeType: f.mime_type || "video/mp4",
               rawFilename: f.raw_filename || "",
               rawCaption: f.raw_caption || "",
               messageLink: f.message_link || ""
             };
+            let saveRes = null;
             if (newTypeCode === "s") {
               const rawFileSeason = (f.season_number !== undefined && f.season_number !== null && f.season_number !== "") ? Number(f.season_number) : NaN;
               const sNum = (oldTypeCode === "s" && Number.isFinite(rawFileSeason) && rawFileSeason >= 0) ? Math.trunc(rawFileSeason) : targetSeason;
               const rawFileEp = Number(f.episode_number);
               const eNum = (oldTypeCode === "s" && Number.isFinite(rawFileEp) && rawFileEp >= 1) ? Math.trunc(rawFileEp) : targetEpisode;
-              await saveEpisodeFileToD1(env, newTmdbId, sNum, eNum, filePayload);
+              if (f.episode_title) filePayload.episodeTitle = f.episode_title;
+              saveRes = await saveEpisodeFileToD1(env, newTmdbId, sNum, eNum, filePayload);
             } else {
-              await saveMovieFileToD1(env, newTmdbId, filePayload);
+              saveRes = await saveMovieFileToD1(env, newTmdbId, filePayload);
+            }
+            if (!saveRes || saveRes.d1WriteFailed) {
+              return new Response(JSON.stringify({
+                ok: false,
+                error: "Datenbank-Schreibfehler beim Neuzuordnen – bisherige Dateien wurden sicherheitshalber nicht gelöscht."
+              }), { status: 503, headers: corsHeaders });
             }
           }
 
-          // 4. Alten Fehleintrag aus D1 & Playlists bereinigen (sofern Quell- und Ziel-Eintrag unterschiedlich sind)
+          // 4. Alten Fehleintrag aus D1 & Playlists bereinigen (erst nachdem alle Ziel-Dateien sicher geschrieben wurden!)
           if (oldTmdbId !== newTmdbId || oldTypeCode !== newTypeCode) {
             await deleteMediaFromD1(env, oldTypeCode, oldTmdbId);
           }
@@ -5738,25 +5948,50 @@
               if (matchedEp?.name) targetEpTitle = matchedEp.name;
             } catch (e) {}
 
+            const parseReassignSubs = (row) => {
+              try {
+                if (Array.isArray(row?.subtitles)) return row.subtitles;
+                if (typeof row?.subtitles_json === "string" && row.subtitles_json.trim().startsWith("[")) {
+                  const parsed = JSON.parse(row.subtitles_json);
+                  return Array.isArray(parsed) ? parsed : [];
+                }
+              } catch (_e) {}
+              return [];
+            };
+            let movedCount = 0;
             for (const f of filesToMove) {
-              if (oldSeason !== newSeason || oldEpisode !== newEpisode) {
-                await removeOldEpisodeFileRecord(f.telegram_file_id);
-              }
-              await saveEpisodeFileToD1(env, oldTmdbId, newSeason, newEpisode, {
+              const saveRes = await saveEpisodeFileToD1(env, oldTmdbId, newSeason, newEpisode, {
                 fileId: f.telegram_file_id,
                 fileUniqueId: f.telegram_unique_id || null,
+                fileFingerprint: f.file_fingerprint || null,
                 episodeTitle: targetEpTitle,
                 quality: f.quality || "1080p",
                 codec: f.codec || "x264",
                 part: f.part || null,
+                partNumber: f.part_number || 1,
+                editionLabel: f.edition_label || null,
+                isBonus: Boolean(f.is_bonus),
+                isDownloadOnly: Boolean(f.is_download_only),
                 tags: f.tags || f.version_label || "Originalfassung",
+                versionLabel: f.version_label || f.versionLabel || "Originalfassung",
                 version_label: f.version_label || f.versionLabel || "Originalfassung",
+                subtitles: parseReassignSubs(f),
                 fileSize: f.file_size || null,
                 mimeType: f.mime_type || "video/mp4",
                 rawFilename: f.raw_filename || "",
                 rawCaption: f.raw_caption || "",
                 messageLink: f.message_link || ""
               });
+              if (!saveRes || saveRes.d1WriteFailed) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  error: "Datenbank-Schreibfehler beim Verschieben – bisherige Episode wurde sicherheitshalber nicht gelöscht."
+                }), { status: 503, headers: corsHeaders });
+              }
+              if (oldSeason !== newSeason || oldEpisode !== newEpisode) {
+                await removeOldEpisodeFileRecord(f.telegram_file_id);
+              }
+              movedCount++;
             }
 
             if (autoResolveReport) {
@@ -5781,7 +6016,7 @@
               newSeason,
               newEpisode,
               newEpisodeTitle: targetEpTitle,
-              movedFilesCount: filesToMove.length
+              movedFilesCount: movedCount
             }), { status: 200, headers: corsHeaders });
           }
 
@@ -5794,40 +6029,70 @@
               }
               return new Response(JSON.stringify({ ok: false, error: "Keine Stream-Datei zum Ändern der Schnittfassung gefunden (Meldung wurde als erledigt markiert)." }), { status: 404, headers: corsHeaders });
             }
+            const parseVersionSubs = (row) => {
+              try {
+                if (Array.isArray(row?.subtitles)) return row.subtitles;
+                if (typeof row?.subtitles_json === "string" && row.subtitles_json.trim().startsWith("[")) {
+                  const parsed = JSON.parse(row.subtitles_json);
+                  return Array.isArray(parsed) ? parsed : [];
+                }
+              } catch (_e) {}
+              return [];
+            };
             if (oldTypeCode === "m") {
               for (const f of filesToUpdate) {
-                await saveMovieFileToD1(env, oldTmdbId, {
+                const verRes = await saveMovieFileToD1(env, oldTmdbId, {
                   fileId: f.telegram_file_id,
                   fileUniqueId: f.telegram_unique_id || null,
+                  fileFingerprint: f.file_fingerprint || null,
                   quality: f.quality || "1080p",
                   codec: f.codec || "x264",
                   part: f.part || null,
+                  partNumber: f.part_number || 1,
+                  editionLabel: f.edition_label || null,
+                  isBonus: Boolean(f.is_bonus),
+                  isDownloadOnly: Boolean(f.is_download_only),
                   tags: newVersionLabel,
+                  version_label: newVersionLabel,
+                  versionLabel: newVersionLabel,
+                  subtitles: parseVersionSubs(f),
                   fileSize: f.file_size || null,
                   mimeType: f.mime_type || "video/mp4",
                   rawFilename: f.raw_filename || "",
                   rawCaption: f.raw_caption || "",
                   messageLink: f.message_link || ""
                 });
+                if (!verRes || verRes.d1WriteFailed) {
+                  return new Response(JSON.stringify({ ok: false, error: "Datenbank-Schreibfehler beim Aktualisieren der Schnittfassung." }), { status: 503, headers: corsHeaders });
+                }
               }
             } else {
               for (const f of filesToUpdate) {
-                await saveEpisodeFileToD1(env, oldTmdbId, oldSeason, oldEpisode, {
+                const verRes = await saveEpisodeFileToD1(env, oldTmdbId, oldSeason, oldEpisode, {
                   fileId: f.telegram_file_id,
                   fileUniqueId: f.telegram_unique_id || null,
+                  fileFingerprint: f.file_fingerprint || null,
                   episodeTitle: f.episode_title || `Folge ${oldEpisode}`,
                   quality: f.quality || "1080p",
                   codec: f.codec || "x264",
                   part: f.part || null,
+                  partNumber: f.part_number || 1,
+                  editionLabel: f.edition_label || null,
+                  isBonus: Boolean(f.is_bonus),
+                  isDownloadOnly: Boolean(f.is_download_only),
                   tags: newVersionLabel,
                   version_label: newVersionLabel,
                   versionLabel: newVersionLabel,
+                  subtitles: parseVersionSubs(f),
                   fileSize: f.file_size || null,
                   mimeType: f.mime_type || "video/mp4",
                   rawFilename: f.raw_filename || "",
                   rawCaption: f.raw_caption || "",
                   messageLink: f.message_link || ""
                 });
+                if (!verRes || verRes.d1WriteFailed) {
+                  return new Response(JSON.stringify({ ok: false, error: "Datenbank-Schreibfehler beim Aktualisieren der Schnittfassung." }), { status: 503, headers: corsHeaders });
+                }
               }
             }
 
@@ -5913,28 +6178,47 @@
               const resolvedEpTitle = (scope === "entire_series" && oldTypeCode === "s")
                 ? (f.episode_title || `Folge ${destEpisode}`)
                 : targetEpTitle;
+              let parsedRelinkSubs = [];
+              try {
+                if (Array.isArray(f.subtitles)) parsedRelinkSubs = f.subtitles;
+                else if (typeof f.subtitles_json === "string" && f.subtitles_json.trim().startsWith("[")) {
+                  const pSubs = JSON.parse(f.subtitles_json);
+                  if (Array.isArray(pSubs)) parsedRelinkSubs = pSubs;
+                }
+              } catch (_e) {}
               const filePayload = {
                 fileId: f.telegram_file_id,
                 fileUniqueId: f.telegram_unique_id || null,
+                fileFingerprint: f.file_fingerprint || null,
                 episodeTitle: resolvedEpTitle,
                 quality: f.quality || "1080p",
                 codec: f.codec || "x264",
                 part: f.part || null,
+                partNumber: f.part_number || 1,
+                editionLabel: f.edition_label || null,
+                isBonus: Boolean(f.is_bonus),
+                isDownloadOnly: Boolean(f.is_download_only),
                 tags: f.tags || f.version_label || "Originalfassung",
+                versionLabel: f.version_label || f.versionLabel || "Originalfassung",
                 version_label: f.version_label || f.versionLabel || "Originalfassung",
+                subtitles: parsedRelinkSubs,
                 fileSize: f.file_size || null,
                 mimeType: f.mime_type || "video/mp4",
                 rawFilename: f.raw_filename || "",
                 rawCaption: f.raw_caption || "",
                 messageLink: f.message_link || ""
               };
-              if (newTypeCode === "s") {
-                await saveEpisodeFileToD1(env, newTmdbId, destSeason, destEpisode, filePayload);
-              } else {
-                await saveMovieFileToD1(env, newTmdbId, filePayload);
+              const relinkSaveRes = newTypeCode === "s"
+                ? await saveEpisodeFileToD1(env, newTmdbId, destSeason, destEpisode, filePayload)
+                : await saveMovieFileToD1(env, newTmdbId, filePayload);
+              if (!relinkSaveRes || relinkSaveRes.d1WriteFailed) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  error: "Datenbank-Schreibfehler beim Neuverknüpfen – bisherige Dateien wurden sicherheitshalber beibehalten."
+                }), { status: 503, headers: corsHeaders });
               }
 
-              // Bei single_episode nur die verschobene Datei aus der Quell-Serie/Film löschen
+              // Bei single_episode nur die erfolgreich gespeicherte Datei aus der Quell-Serie/Film löschen
               if (scope === "single_episode" && (oldTmdbId !== newTmdbId || oldTypeCode !== newTypeCode || oldSeason !== newSeason || oldEpisode !== newEpisode)) {
                 if (oldTypeCode === "s") {
                   await removeOldEpisodeFileRecord(f.telegram_file_id);
@@ -6287,7 +6571,7 @@
         const colId = String(url.searchParams.get("id") || "").trim();
         const q = (url.searchParams.get("q") || "").trim();
         const sortBy = url.searchParams.get("sort") || "year_asc";
-        const forceRefresh = url.searchParams.get("refresh") === "1";
+        const forceRefresh = url.searchParams.get("refresh") === "1" && Boolean(auth.user?.isAdmin);
         const edgeCacheCol = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
 
         if (colId) {
@@ -6359,7 +6643,7 @@
         const uniId = url.searchParams.get("id");
         const uniCfg = uniId ? CINEMATIC_UNIVERSES.find(u => u.id === uniId) : null;
         const sortBy = url.searchParams.get("sort") || (uniCfg && uniCfg.defaultSort) || "year_asc";
-        const forceRefresh = url.searchParams.get("refresh") === "1";
+        const forceRefresh = url.searchParams.get("refresh") === "1" && Boolean(auth.user?.isAdmin);
         const edgeCacheUni = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
 
         if (uniId) {
@@ -7432,6 +7716,14 @@
           }), { status: 401, headers: corsHeaders });
         }
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – Berechtigungsprüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({
             ok: false,
             code: "VIP_OR_ADMIN_REQUIRED",
@@ -7792,6 +8084,14 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Im Gast-Modus nicht verfügbar. Bitte zuerst einloggen oder über Telegram öffnen." }), { status: 401, headers: corsHeaders });
         }
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – VIP-/Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin) {
@@ -8143,7 +8443,8 @@
           }
           let subtitlesSentCount = 0;
           let lastSubRes = null;
-          for (const sub of boundSubtitles) {
+          for (const sub of boundSubtitles.slice(0, 6)) {
+            if (Number(antiSpamState.floodWaitUntil || 0) > Date.now()) break;
             const subFid = String(sub?.file_id || "").trim();
             if (!subFid) continue;
             const subCap = `💬 *Untertitel:* \`${escapeMd(sub.file_name || "subtitle.srt")}\`\n🎬 *Zu:* ${escapeMd(cleanTitle)}`;
@@ -8236,10 +8537,11 @@
           }), { status: 500, headers: corsHeaders });
         }
 
-        // Automatisch verknüpfte Untertitel (.srt / .vtt / .sub) direkt nach dem Video mitsenden!
+        // Automatisch verknüpfte Untertitel (.srt / .vtt / .sub) direkt nach dem Video mitsenden (gedeckelt + 429-Schutz)!
         let subtitlesSentCount = 0;
         if (boundSubtitles.length > 0) {
-          for (const sub of boundSubtitles) {
+          for (const sub of boundSubtitles.slice(0, 6)) {
+            if (Number(antiSpamState.floodWaitUntil || 0) > Date.now()) break;
             const subFid = String(sub?.file_id || "").trim();
             if (!subFid) continue;
             const subCap = `💬 *Untertitel:* \`${escapeMd(sub.file_name || "subtitle.srt")}\`\n🎬 *Zu:* ${escapeMd(cleanTitle)}`;
@@ -8296,6 +8598,14 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Im Gast-Modus nicht verfügbar. Bitte zuerst einloggen oder über Telegram öffnen." }), { status: 401, headers: corsHeaders });
         }
         if (!hasVipStreamAccess && !auth.user?.isAdmin) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – VIP-/Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Streams & Qualitäten sind exklusiv für VIP-Mitglieder und Administratoren freigeschaltet." }), { status: 403, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin) {
@@ -8466,13 +8776,14 @@
           return `🎬 *${escapeMd(cleanTitle)}*\n${extraLines}`;
         };
 
+        const pendingSingleQueueJobs = [];
         const enqueueOrSendSingle = async (it, itemIdx) => {
           const fid = String(it.fileId || "").trim();
           const cap = buildItemCaption(it);
           const mLabel = fid.startsWith("tg_export_") ? "copyMessage" : "sendVideo";
           const slot = evaluateAntiSpamSlot(targetChat, mLabel, true);
           if (!slot.canSendNow) {
-            await enqueueAntiSpamJob(env, {
+            pendingSingleQueueJobs.push({
               chatId: targetChat,
               title: String(it.title || "Stream").trim(),
               quality: String(it.quality || "1080p").trim(),
@@ -8490,7 +8801,7 @@
               reason: slot.reason,
               reasonCode: slot.reasonCode,
               scheduledAt: slot.scheduledAt
-            }, ctx);
+            });
             queuedCount += 1;
             deliveredIndices.push(itemIdx);
             return;
@@ -8513,11 +8824,11 @@
             }
             deliveredIndices.push(itemIdx);
           } else {
-            // Bei 429 oder temporärem Fehler sauber in Queue legen statt zu verlieren
+            // Bei 429 oder temporärem Fehler sauber gebündelt in Queue legen statt zu verlieren
             const retrySlot = evaluateAntiSpamSlot(targetChat, mLabel, false);
             const safeFloodUntilSingle = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
             if (safeFloodUntilSingle > Date.now()) {
-              await enqueueAntiSpamJob(env, {
+              pendingSingleQueueJobs.push({
                 chatId: targetChat,
                 title: String(it.title || "Stream").trim(),
                 quality: String(it.quality || "1080p").trim(),
@@ -8535,7 +8846,7 @@
                 reason: "Telegram 429 Cooldown",
                 reasonCode: "FLOOD_WAIT_429",
                 scheduledAt: Math.max(Date.now() + 2500, safeFloodUntilSingle, Number(retrySlot.scheduledAt) || 0)
-              }, ctx);
+              });
               queuedCount += 1;
               deliveredIndices.push(itemIdx);
             } else {
@@ -8546,6 +8857,7 @@
 
         // Gruppiere aufeinanderfolgende tg_export_-Einträge desselben Quellkanals mit strikt aufsteigender message_id
         let cursor = 0;
+        let batchTopicFallbackTriggered = false;
         while (cursor < items.length) {
           const curItem = items[cursor];
           const curRef = parseTgExportRef(curItem.fileId, env, sourceBridgeChatId);
@@ -8574,11 +8886,14 @@
                 batchApiCalls += 1;
                 const bRes = await tgApi(env).copyMessagesBatch(targetChat, curRef.fromChatId, msgIds, {
                   customBotToken: effectiveCustomToken,
-                  messageThreadId: targetTopicId
+                  messageThreadId: batchTopicFallbackTriggered ? "" : targetTopicId
                 });
                 if (bRes && bRes.ok) {
                   usedCopyMessages = true;
                   sentCount += runItems.length;
+                  if (bRes.topicFallbackTriggered) {
+                    batchTopicFallbackTriggered = true;
+                  }
                   if (!firstDeliveredMessageId && bRes.firstMessageId) {
                     firstDeliveredMessageId = bRes.firstMessageId;
                   }
@@ -8593,17 +8908,22 @@
                   const batchJobs429 = [];
                   for (let k = cursor; k < items.length; k++) {
                     const rem = items[k];
+                    const remFid = String(rem.fileId || "").trim();
                     batchJobs429.push({
                       chatId: targetChat,
                       title: String(rem.title || "Stream").trim(),
                       quality: String(rem.quality || "1080p").trim(),
-                      fileId: String(rem.fileId || "").trim(),
+                      fileId: remFid,
                       caption: buildItemCaption(rem),
                       targetMode,
                       targetTopicId,
                       sourceBridgeChatId,
                       customBotToken: effectiveCustomToken,
-                      method: "copyMessages",
+                      posterUrl: String(rem.posterUrl || ""),
+                      backdropUrl: String(rem.backdropUrl || ""),
+                      tmdbId: rem.tmdbId ? Number(rem.tmdbId) : null,
+                      typeCode: String(rem.typeCode || ""),
+                      method: remFid.startsWith("tg_export_") ? "copyMessages" : "sendVideo",
                       reason: `Telegram 429 (${bRes.retryAfter || 5}s)`,
                       reasonCode: "FLOOD_WAIT_429",
                       scheduledAt: floodScheduledAt
@@ -8624,17 +8944,22 @@
                 // Slot gerade im Cooldown -> gebündelt in 1x D1-Batch einreihen (drainAntiSpamQueue nutzt dann copyMessages!)
                 const batchJobsCooldown = [];
                 for (const r of runItems) {
+                  const runFid = String(r.item.fileId || "").trim();
                   batchJobsCooldown.push({
                     chatId: targetChat,
                     title: String(r.item.title || "Stream").trim(),
                     quality: String(r.item.quality || "1080p").trim(),
-                    fileId: String(r.item.fileId || "").trim(),
+                    fileId: runFid,
                     caption: buildItemCaption(r.item),
                     targetMode,
                     targetTopicId,
                     sourceBridgeChatId,
                     customBotToken: effectiveCustomToken,
-                    method: "copyMessages",
+                    posterUrl: String(r.item.posterUrl || ""),
+                    backdropUrl: String(r.item.backdropUrl || ""),
+                    tmdbId: r.item.tmdbId ? Number(r.item.tmdbId) : null,
+                    typeCode: String(r.item.typeCode || ""),
+                    method: runFid.startsWith("tg_export_") ? "copyMessages" : "sendVideo",
                     reason: slotCheck.reason,
                     reasonCode: slotCheck.reasonCode,
                     scheduledAt: slotCheck.scheduledAt
@@ -8651,6 +8976,12 @@
 
           await enqueueOrSendSingle(curItem, cursor);
           cursor += 1;
+        }
+        if (pendingSingleQueueJobs.length > 0) {
+          await enqueueAntiSpamJobsBatch(env, pendingSingleQueueJobs, ctx);
+        }
+        if (batchTopicFallbackTriggered && batchTopicResolution?.topicKey) {
+          await invalidateDeliveryTopicEntry(env, auth.chatId, targetChat, batchTopicResolution.topicKey);
         }
 
         const resolvedMethod = usedCopyMessages
@@ -8693,6 +9024,14 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Anmeldung erforderlich (HTTP 401)." }), { status: 401, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin && !hasVipStreamAccess) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – VIP-/Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Zugriff verweigert: Nur für angemeldete VIP-Nutzer oder Administratoren." }), { status: 403, headers: corsHeaders });
         }
         const customVerifyRate = checkScopedRateLimit(customBotVerifyRateMap, `u:${auth.chatId || extractClientIpKey(request)}`, 8, 60000);
@@ -8807,6 +9146,14 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Anmeldung erforderlich (HTTP 401)." }), { status: 401, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin && !hasVipStreamAccess) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – VIP-/Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({ ok: false, code: "VIP_OR_ADMIN_REQUIRED", error: "Zugriff verweigert: VIP- oder Admin-Status erforderlich." }), { status: 403, headers: corsHeaders });
         }
         if (request.method === "GET") {
@@ -8824,6 +9171,14 @@
         }
         if (request.method === "POST") {
           if (!auth.user?.isAdmin) {
+            if (auth.d1Unavailable) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Admin-Prüfung bitte gleich erneut versuchen.",
+                retryAfterSec: 4
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+            }
             return new Response(JSON.stringify({ ok: false, error: "Zugriff verweigert: Nur Administratoren dürfen das Activity-Log ändern." }), { status: 403, headers: corsHeaders });
           }
           const body = await readJsonBodyObject(request);
@@ -8868,6 +9223,14 @@
           }), { status: 401, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin && !hasVipStreamAccess) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – Berechtigungsprüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({
             ok: false,
             code: "VIP_OR_ADMIN_REQUIRED",
@@ -8881,9 +9244,7 @@
             return buildRateLimit429Response(corsHeaders, asRl.waitSec, "Zu viele Status-Abfragen. Bitte kurz warten.");
           }
         }
-        if (!antiSpamState.hydratedFromStorage) {
-          await hydrateAntiSpamStateFromStorage(env);
-        }
+        await hydrateAntiSpamStateFromStorage(env, { refreshIfStale: true, minRefreshMs: 10000 });
         const focusChat = isAdminAntiSpamCaller
           ? String(url.searchParams.get("chatId") || auth.chatId || "").trim()
           : String(auth.chatId || "").trim();
@@ -8920,6 +9281,14 @@
         }
         if (request.method === "POST") {
           if (!auth.user?.isAdmin) {
+            if (auth.d1Unavailable) {
+              return new Response(JSON.stringify({
+                ok: false,
+                code: "D1_TEMPORARILY_UNAVAILABLE",
+                error: "Datenbank vorübergehend überlastet – Admin-Prüfung bitte gleich erneut versuchen.",
+                retryAfterSec: 4
+              }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+            }
             return new Response(JSON.stringify({ ok: false, error: "Zugriff verweigert: Nur Administratoren dürfen die Anti-Spam-Warteschlange steuern." }), { status: 403, headers: corsHeaders });
           }
           const body = await readJsonBodyObject(request);
@@ -9721,6 +10090,14 @@
           return new Response(JSON.stringify({ ok: false, code: "AUTH_REQUIRED", error: "Anmeldung erforderlich: Bitte als Administrator einloggen oder gültiges Webhook-Secret senden." }), { status: 401, headers: corsHeaders });
         }
         if (!auth.user?.isAdmin && !hasValidImportSecret) {
+          if (auth.d1Unavailable) {
+            return new Response(JSON.stringify({
+              ok: false,
+              code: "D1_TEMPORARILY_UNAVAILABLE",
+              error: "Datenbank vorübergehend überlastet – Admin-Prüfung bitte gleich erneut versuchen.",
+              retryAfterSec: 4
+            }), { status: 503, headers: { ...corsHeaders, "Retry-After": "4" } });
+          }
           return new Response(JSON.stringify({ ok: false, code: "ADMIN_REQUIRED", error: "Zugriff verweigert: Nur autorisierte Administratoren dürfen /api/import-json verwenden." }), { status: 403, headers: corsHeaders });
         }
         const body = await readJsonBodyObject(request);
@@ -9734,6 +10111,9 @@
         const targetChatId = auth.isAuthenticated ? auth.chatId : "admin";
         const playlistFolder = await createOrGetJsonPlaylistFolder(env, targetChatId, playlistName, "Stream Splitter");
         const {
+          partialBatch,
+          nextStartIndex,
+          pauseReason,
           moviesAdded,
           seriesAdded,
           failedItems,
@@ -9744,13 +10124,19 @@
           env,
           slice,
           null,
-          { chatId: targetChatId, folderId: playlistFolder.id, playlistName: playlistFolder.name }
+          { chatId: targetChatId, folderId: playlistFolder.id, playlistName: playlistFolder.name, alreadySorted: true }
         );
+        const processedInBatch = partialBatch
+          ? Math.max(0, Math.min(slice.length, Number(nextStartIndex || 0)))
+          : slice.length;
         return new Response(JSON.stringify({
           ok: true,
           chunkIndex: Number(body.chunkIndex || 1),
           totalChunks: Number(body.totalChunks || 1),
-          processedInBatch: slice.length,
+          partialBatch: Boolean(partialBatch),
+          nextStartIndex: processedInBatch,
+          pauseReason: pauseReason || null,
+          processedInBatch,
           moviesAddedCount: moviesAdded.length,
           seriesAddedCount: seriesAdded.length,
           failedCount: failedItems.length,
@@ -10061,6 +10447,7 @@
             const eqSecret = typeof timingSafeEqualStr === "function" ? timingSafeEqualStr : ((a, b) => a === b);
             const hasValidWhSecret = Boolean(activeSetWhSecret && (eqSecret(incomingWhHeader, activeSetWhSecret) || eqSecret(incomingWhQuery, activeSetWhSecret)));
             let hasValidQueryAdminToken = false;
+            let queryTokenD1Unavailable = false;
             if (!hasValidWhSecret && incomingTokenQuery && typeof verifyTmaSessionToken === "function") {
               const qPayload = await verifyTmaSessionToken(incomingTokenQuery, env).catch(() => null);
               const rawQTid = qPayload?.telegramId || qPayload?.tid || "";
@@ -10070,8 +10457,9 @@
                 if (typeof isAuthorizedAdminId === "function" && isAuthorizedAdminId(env, qTid)) {
                   hasValidQueryAdminToken = true;
                 } else if (hasD1) {
-                  const qUser = await getUserByTelegramIdFromD1(env, qTid).catch(() => null);
-                  if (qUser && Number(qUser.is_admin) === 1) hasValidQueryAdminToken = true;
+                  const qLookup = await getUserByTelegramIdFromD1(env, qTid, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: true }));
+                  if (qLookup?.row && Number(qLookup.row.is_admin) === 1) hasValidQueryAdminToken = true;
+                  else if (qLookup?.d1ReadFailed) queryTokenD1Unavailable = true;
                 } else if (Boolean(qPayload?.isAdmin)) {
                   hasValidQueryAdminToken = true;
                 }
@@ -10082,6 +10470,17 @@
               : await resolveTmaAuthContext(request, env).catch(() => null);
             const isWhAdmin = Boolean(hasValidWhSecret || hasValidQueryAdminToken || (whAdminAuth?.isAuthenticated && whAdminAuth?.user?.isAdmin));
             if (!isWhAdmin) {
+              if (queryTokenD1Unavailable || whAdminAuth?.d1Unavailable) {
+                return new Response(JSON.stringify({
+                  ok: false,
+                  code: "D1_TEMPORARILY_UNAVAILABLE",
+                  error: "Datenbank vorübergehend überlastet – Admin-Prüfung bitte gleich erneut versuchen.",
+                  retryAfterSec: 4
+                }, null, 2), {
+                  status: 503,
+                  headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "4", ...EDGE_HTML_SECURITY_HEADERS }
+                });
+              }
               const swFailRl = checkInMemoryIpRateLimit(setWebhookFailIpRateMap, request, 10, 300000);
               if (swFailRl.blocked) {
                 return new Response(JSON.stringify({
@@ -10416,11 +10815,13 @@
             const emptyHistProbe = { hasActiveOrQueuedJob: false, activeJob: null, hasPendingArchive: false, hasPendingProbeDeletes: false };
             let histProbe = emptyHistProbe;
             let ingestProbe = null;
+            let hasPendingAntiSpam = false;
             if (typeof getCombinedCronFastProbeFromD1 === "function") {
               const combined = await getCombinedCronFastProbeFromD1(env, now).catch(() => null);
               if (combined) {
                 histProbe = combined.histProbe || emptyHistProbe;
                 ingestProbe = combined.ingestProbe || null;
+                hasPendingAntiSpam = Boolean(combined.hasPendingAntiSpam);
               }
             } else {
               [histProbe, ingestProbe] = await Promise.all([
@@ -10431,6 +10832,15 @@
                   ? getChannelIngestCronFastProbeFromD1(env, now, null).catch(() => null)
                   : Promise.resolve(null)
               ]);
+            }
+
+            // 1b. Liegengebliebene Anti-Spam-Zustellungen aus D1 zuverlässig im Hintergrund abarbeiten (0 Kosten im Leerlauf!)
+            if (
+              hasPendingAntiSpam &&
+              typeof drainAntiSpamQueue === "function" &&
+              hasSubrequestBudget(36)
+            ) {
+              await drainAntiSpamQueue(env, 8, false, { refreshFromD1: true }).catch(() => null);
             }
 
             // 2. Bestehende Ingest-Inbox (Live-Priorität vor History!) zuerst flushen – im reinen Leerlauf komplett überspringen.

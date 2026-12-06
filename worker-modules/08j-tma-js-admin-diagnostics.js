@@ -659,6 +659,7 @@
         backupImportJob.authAbortError = null;
         backupImportJob.circuitBreakerNotice = null;
         backupImportJob.overloadStreak = 0;
+        backupImportJob._zeroProgressStreak = 0;
 
         const inpEl = document.getElementById("backupPlaylistNameInp");
         if ( inpEl && inpEl.value.trim()) {
@@ -1478,24 +1479,57 @@
               break;
             }
             if (r && r.ok) {
-              backupImportJob.overloadStreak = 0;
-              if (Number(backupImportJob._postOverloadRecoveryBatches || 0) > 0) {
-                backupImportJob._postOverloadRecoveryBatches = Math.max(0, Number(backupImportJob._postOverloadRecoveryBatches) - 1);
-              }
-              delete backupImportJob.cursorRetries[backupImportJob.cursor];
               if (r.playlistFolder?.id) {
                 backupImportJob.playlistFolderId = r.playlistFolder.id;
                 backupImportJob.customPlaylistName = r.playlistFolder.name;
               }
               const batchStartIdx = backupImportJob.cursor;
-              // MODUL 1.2: 38-Subrequest- & 6000ms-Zeit-Guard: Wenn der Worker PARTIAL_BATCH meldet, rückt der Cursor exakt zum nächsten unverarbeiteten Original-Index vor!
-              const processedSliceCount = (r.status === "PARTIAL_BATCH" && typeof r.nextStartIndex === "number" && r.nextStartIndex >= 0)
-                ? r.nextStartIndex
+              const isPartialAdvance = Boolean(
+                r.status === "PARTIAL_BATCH" ||
+                r.partialBatch ||
+                (typeof r.nextStartIndex === "number" && r.nextStartIndex >= 0 && r.nextStartIndex < slice.length)
+              );
+              const processedSliceCount = (isPartialAdvance && typeof r.nextStartIndex === "number" && r.nextStartIndex >= 0)
+                ? Math.min(slice.length, r.nextStartIndex)
                 : slice.length;
-              const rawAdvanceCount = (r.status === "PARTIAL_BATCH" && processedSliceCount < dedupedOrigIndices.length)
+              const rawAdvanceCount = (isPartialAdvance && processedSliceCount < dedupedOrigIndices.length)
                 ? dedupedOrigIndices[processedSliceCount]
                 : rawSlice.length;
               const processedCount = processedSliceCount;
+              const isZeroProgressPartial = Boolean(isPartialAdvance && processedSliceCount === 0 && rawAdvanceCount === 0);
+
+              if (isZeroProgressPartial) {
+                const zpStreak = Number(backupImportJob._zeroProgressStreak || 0) + 1;
+                backupImportJob._zeroProgressStreak = zpStreak;
+                backupImportJob._postOverloadRecoveryBatches = Math.max(Number(backupImportJob._postOverloadRecoveryBatches || 0), 2);
+                saveBackupCheckpointClient(false);
+                if (zpStreak >= 5) {
+                  backupImportJob.running = false;
+                  backupImportJob.paused = true;
+                  backupImportJob.circuitBreakerNotice = "⚡ Schutzpause aktiv: Worker hat " + zpStreak + "x in Folge 0 Einträge bei #" + backupImportJob.cursor + " verarbeiten können (" + (r.pauseReason || "BUDGET_GUARD") + "). Import verlustfrei pausiert – bitte kurz warten und Fortsetzen klicken.";
+                  backupImportJob.currentBatchModeLabel = "⚡ Schutzpause (0-Fortschritt-Schutz)";
+                  backupImportJob.currentBatchModeColor = "#f59e0b";
+                  pushRecentImportLog(backupImportJob.circuitBreakerNotice);
+                  showHudToast("⚡ Import nach wiederholtem 0-Fortschritt sauber pausiert.");
+                  renderBackupImportBoxDom();
+                  break;
+                }
+                const isTmdb429Pause = r.pauseReason === "TMDB_RATE_LIMIT";
+                const zpBaseWait = isTmdb429Pause
+                  ? Math.min(15000, Math.max(3500, Number(r.retryAfterMs || 4500)))
+                  : Math.min(20000, 2500 * Math.pow(2, zpStreak - 1));
+                const zpWaitMs = zpBaseWait + Math.floor(Math.random() * 600);
+                pushRecentImportLog("⏳ Worker meldet 0 verarbeitete Einträge (" + (r.pauseReason || "GUARD") + ", Versuch " + zpStreak + "/5) – warte " + Math.ceil(zpWaitMs / 1000) + "s vor erneutem Versuch bei #" + backupImportJob.cursor + "...");
+                await sleepWithImportCountdown(zpWaitMs, "⏳ Schutzpause (" + zpStreak + "/5)");
+                continue;
+              }
+
+              backupImportJob._zeroProgressStreak = 0;
+              backupImportJob.overloadStreak = 0;
+              if (Number(backupImportJob._postOverloadRecoveryBatches || 0) > 0) {
+                backupImportJob._postOverloadRecoveryBatches = Math.max(0, Number(backupImportJob._postOverloadRecoveryBatches) - 1);
+              }
+              delete backupImportJob.cursorRetries[backupImportJob.cursor];
               for (let pi = 0; pi < processedSliceCount; pi++) {
                 const pEntry = slice[pi] || dedupedRawSlice[pi];
                 const pMsgId = Number(pEntry?.msg_id || pEntry?.message_id || pEntry?.messageId || 0);
@@ -1669,21 +1703,24 @@
                 // Falls eine frühere Episode derselben Serie im aktuellen Lauf wegen Subrequest-Cutoff oder temporärem Timeout
                 // als TMDB_NOT_FOUND liegen geblieben ist, verknüpfe sie jetzt sofort automatisch mit der erkannten TMDb-ID!
                 if (Object.keys(newlyResolvedSeriesMap).length > 0 && Array.isArray(backupImportJob.reviewItems)) {
-                  const orphansToHeal = [];
-                  for (let ri = 0; ri < backupImportJob.reviewItems.length; ri++) {
-                    const prevRev = backupImportJob.reviewItems[ri];
-                    if (!prevRev || prevRev.status !== "failed" || prevRev.tmdbId || prevRev._autoHealed) continue;
-                    const pType = (prevRev.typeCode === "s" || prevRev.season || prevRev.episode) ? "s" : "m";
-                    const pNorm = normClientTitleKey(prevRev.cleanTitle || prevRev.rawEntry?.cleanTitle || "");
-                    const matchedResolved = pNorm ? newlyResolvedSeriesMap[pType + "_" + pNorm] : null;
-                    if (matchedResolved && matchedResolved.tmdbId) {
-                      prevRev._autoHealed = true;
-                      orphansToHeal.push({ revItem: prevRev, resolved: matchedResolved });
-                    }
-                  }
                   const isWorkerHealthyForHeal = Number(backupImportJob.overloadStreak || 0) === 0 &&
                     Number(backupImportJob._postOverloadRecoveryBatches || 0) === 0 &&
                     !(typeof getClientWorkerCircuitState === "function" && getClientWorkerCircuitState().cooldownUntil > Date.now());
+                  const orphansToHeal = [];
+                  if (isWorkerHealthyForHeal) {
+                    for (let ri = 0; ri < backupImportJob.reviewItems.length; ri++) {
+                      const prevRev = backupImportJob.reviewItems[ri];
+                      if (!prevRev || prevRev.status !== "failed" || prevRev.tmdbId || prevRev._autoHealed) continue;
+                      const hasSeasonVal = prevRev.season !== undefined && prevRev.season !== null && prevRev.season !== "";
+                      const pType = (prevRev.typeCode === "s" || hasSeasonVal || prevRev.episode) ? "s" : "m";
+                      const pNorm = normClientTitleKey(prevRev.cleanTitle || prevRev.rawEntry?.cleanTitle || "");
+                      const matchedResolved = pNorm ? newlyResolvedSeriesMap[pType + "_" + pNorm] : null;
+                      if (matchedResolved && matchedResolved.tmdbId) {
+                        orphansToHeal.push({ revItem: prevRev, resolved: matchedResolved });
+                        if (orphansToHeal.length >= 6) break;
+                      }
+                    }
+                  }
                   if (orphansToHeal.length > 0 && isWorkerHealthyForHeal) {
                     try {
                       const healEntries = orphansToHeal.map(o => ({
@@ -1718,6 +1755,7 @@
                         for (let hi = 0; hi < orphansToHeal.length; hi++) {
                           const healedItem = healRes.batchItems[hi];
                           const targetRev = orphansToHeal[hi].revItem;
+                          targetRev._autoHealed = true;
                           if (healedItem && healedItem.tmdbId) {
                             targetRev.status = healedItem.ingestStatus || "added";
                             targetRev.isUncertain = false;
@@ -1745,14 +1783,26 @@
                                 }
                               }
                             }
-                            const seLabel = targetRev.season
+                            const hasTargetSeason = targetRev.season !== undefined && targetRev.season !== null && targetRev.season !== "";
+                            const seLabel = hasTargetSeason
                               ? (" S" + String(targetRev.season).padStart(2, "0") + "E" + String(targetRev.episode || 1).padStart(2, "0"))
                               : "";
                             pushRecentImportLog("🩹 Auto-Nachheilung: " + targetRev.cleanTitle + seLabel + " nachträglich mit TMDb #" + healedItem.tmdbId + " verknüpft!");
                           }
                         }
+                      } else if (healRes && (healRes._httpStatus === 503 || healRes._httpStatus === 429 || healRes._httpStatus === 502 || healRes._httpStatus === 524)) {
+                        backupImportJob._postOverloadRecoveryBatches = Math.max(Number(backupImportJob._postOverloadRecoveryBatches || 0), 2);
                       }
-                    } catch (healErr) {}
+                    } catch (healErr) {
+                      const healErrSt = Number(healErr?.httpStatus || 0);
+                      if (healErrSt === 401 || healErrSt === 403) {
+                        abortBackupImportOnAuthError(healErrSt, { error: String(healErr?.message || "Auth-Fehler") }, "import-batch-heal");
+                        break;
+                      }
+                      if (healErr?.isRateLimitOrHtml || healErrSt === 503 || healErrSt === 429 || healErrSt === 502 || healErrSt === 524) {
+                        backupImportJob._postOverloadRecoveryBatches = Math.max(Number(backupImportJob._postOverloadRecoveryBatches || 0), 2);
+                      }
+                    }
                   }
                 }
               }
@@ -1792,7 +1842,12 @@
                   break;
                 }
                 const expSchedule = [3500, 7000, 14000, 25000, 40000];
-                const baseWaitMs = expSchedule[Math.min(expSchedule.length - 1, nextStreak - 1)];
+                const schedMs = expSchedule[Math.min(expSchedule.length - 1, nextStreak - 1)];
+                const serverHintMs = Math.max(
+                  Number(r?.retryAfterMs || 0),
+                  Number(r?.retryAfterSec || r?.retry_after || 0) * 1000
+                );
+                const baseWaitMs = Math.max(schedMs, Math.min(45000, serverHintMs > 0 ? serverHintMs : 0));
                 const waitMs = baseWaitMs + Math.floor(Math.random() * 1200);
                 pushRecentImportLog("⏳ Exponential Backoff (" + nextStreak + "/5 • " + Math.round(waitMs / 1000) + "s Pause) bei #" + backupImportJob.cursor + ": " + errMsg);
                 await sleepWithImportCountdown(waitMs, "⏳ 503-Backoff (" + nextStreak + "/5)");
@@ -1940,6 +1995,7 @@
         backupImportJob.authAbortError = null;
         backupImportJob.circuitBreakerNotice = null;
         backupImportJob.overloadStreak = 0;
+        backupImportJob._zeroProgressStreak = 0;
         backupImportJob._postOverloadRecoveryBatches = 0;
         backupImportJob._processedMsgIds = new Set();
         backupImportJob.recentLog = [];
@@ -2071,7 +2127,12 @@
               body: JSON.stringify(payload)
             });
           } catch (netErr) {
-            r = { ok: false, _httpStatus: 0, error: netErr?.message || "Netzwerkfehler" };
+            r = {
+              ok: false,
+              _httpStatus: Number(netErr?.httpStatus || 0),
+              retryAfterMs: Number(netErr?.retryAfterMs || 0),
+              error: netErr?.message || "Netzwerkfehler"
+            };
           }
           lastRes = r;
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
@@ -2088,7 +2149,15 @@
           if (!isTransient || attempt >= MAX_ATTEMPTS - 1) {
             return r || { ok: false, error: "Serverfehler" };
           }
-          const waitMs = Math.min(8000, 1500 * Math.pow(2, attempt)) + Math.floor(Math.random() * 450);
+          const serverRetryMs = Math.min(
+            30000,
+            Math.max(
+              Number(r?.retryAfterMs || 0),
+              Number(r?.retryAfterSec || r?.retry_after || 0) * 1000
+            )
+          );
+          const expWaitMs = Math.min(8000, 1500 * Math.pow(2, attempt)) + Math.floor(Math.random() * 450);
+          const waitMs = Math.max(expWaitMs, serverRetryMs);
           if (progBox) {
             progBox.innerHTML = '<div style="font-size:12px;color:#fbbf24">⏳ ' + esc(statusLabel) + ': Server kurz ausgelastet (HTTP ' + (st || "Netzwerk") + '), warte ' + (waitMs / 1000).toFixed(1) + 's vor Versuch ' + (attempt + 2) + '/' + MAX_ATTEMPTS + '...</div>';
           }
@@ -5290,6 +5359,7 @@
                   zeroProgressStops++;
                   if (tb.batchSize > 2) tb.batchSize = Math.max(2, tb.batchSize - 2);
                   if (zeroProgressStops >= 2) {
+                    zeroProgressStops = 0;
                     tb.lastError = "Subrequest-Limit erreicht bevor ein Eintrag verarbeitet werden konnte – bitte kurz warten und Fortsetzen klicken.";
                     tb.paused = true;
                     tb.statusText = "⏸️ Pausiert wegen Worker-Subrequest-Limit.";

@@ -602,7 +602,11 @@ class MainActivity : Activity() {
 
     private fun reloadOrLoadActiveUrl() {
         val currentHttps = try {
-            webView.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+            webView.url?.takeIf { url ->
+                url.startsWith("https://", ignoreCase = true) &&
+                    (configuredServerOrigin.isNullOrBlank() ||
+                        ServerConfigStore.extractOrigin(url) == configuredServerOrigin)
+            }
         } catch (_e: Exception) {
             null
         }
@@ -823,6 +827,7 @@ class MainActivity : Activity() {
 
         lateinit var connectBtn: Button
         fun triggerConnect(rawUrl: String) {
+            if (!connectBtn.isEnabled) return
             val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
             if (normalized == null) {
                 feedbackText.setTextColor(Color.parseColor("#F87171"))
@@ -835,7 +840,7 @@ class MainActivity : Activity() {
             Thread {
                 val (ok, msg) = ServerConfigStore.testServerReachability(normalized)
                 mainHandler.post {
-                    if (isFinishing || isDestroyed) return@post
+                    if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                     connectBtn.isEnabled = true
                     if (ok) {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
@@ -913,6 +918,8 @@ class MainActivity : Activity() {
         // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!)
         val onQrUrlReceived: (String) -> Unit = { receivedUrl ->
             mainHandler.post {
+                if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
+                if (!connectBtn.isEnabled) return@post
                 urlInput.setText(receivedUrl)
                 Toast.makeText(this@MainActivity, "Server-URL vom Handy empfangen!", Toast.LENGTH_SHORT).show()
                 triggerConnect(receivedUrl)
@@ -960,12 +967,21 @@ class MainActivity : Activity() {
     }
 
     private fun buildLanQrSetupSection(onUrlReceived: (String) -> Unit): View? {
+        stopLanQrSetupServer()
         val server = LanQrSetupServer(onUrlReceived)
         if (!server.start()) return null
-        lanQrSetupServer = server
-        val localUrl = server.setupUrl ?: return null
+        val localUrl = server.setupUrl
+        if (localUrl.isNullOrBlank()) {
+            server.stop()
+            return null
+        }
         val pin = server.pinCode
-        val qrBmp = LanQrSetupServer.generateQrBitmap(localUrl, dp(156)) ?: return null
+        val qrBmp = LanQrSetupServer.generateQrBitmap(localUrl, dp(156))
+        if (qrBmp == null) {
+            server.stop()
+            return null
+        }
+        lanQrSetupServer = server
 
         val box = LinearLayout(this).apply {
             orientation = if (ServerConfigStore.isTvPlatform(platformName)) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -1074,13 +1090,13 @@ class MainActivity : Activity() {
         }
         val reloadBtn = createCinemaButton("Seite neu laden", primary = false) {
             dialog.dismiss()
-            webView.reload()
+            reloadOrLoadActiveUrl()
         }
         val cacheBtn = createCinemaButton("WebView-Cache leeren", primary = false) {
             dialog.dismiss()
             webView.clearCache(true)
             Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
-            webView.reload()
+            reloadOrLoadActiveUrl()
         }
         val closeBtn = createCinemaButton("Schließen", primary = false) {
             dialog.dismiss()

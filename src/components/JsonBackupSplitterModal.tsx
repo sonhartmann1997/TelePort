@@ -420,6 +420,9 @@ export const JsonBackupSplitterModal: React.FC<JsonBackupSplitterModalProps> = (
     }
 
     const verifiedChannelId = activeValidation.channelId;
+    if (!isBatchImportingAll) {
+      abortBatchRef.current = false;
+    }
     setImportingChunkIdx(chunk.chunkIndex);
 
     setSplitResult((prev) =>
@@ -437,7 +440,9 @@ export const JsonBackupSplitterModal: React.FC<JsonBackupSplitterModalProps> = (
 
     const startMs = Date.now();
     try {
-      const rawBatchEntries = chunk.entries.slice(0, 20).map((e) => {
+      const SUB_BATCH_SIZE = 20;
+      const MAX_RETRIES_503 = 3;
+      const allMappedEntries = chunk.entries.map((e) => {
         const msgId = e.messageId || e.index || undefined;
         const boundTgFileId =
           e.telegram_file_id && String(e.telegram_file_id).startsWith('tg_export_0_') && msgId
@@ -455,38 +460,130 @@ export const JsonBackupSplitterModal: React.FC<JsonBackupSplitterModalProps> = (
         };
       });
 
-      const {
-        entries: batchEntries,
-        enrichedCount: omdbEnrichedCount,
-        d1PreMatchedCount: modalD1Hits,
-      } = await enrichBatchEntriesWithOmdbFallback(rawBatchEntries, {
-        apiKey: omdbConfig.apiKey,
-        kvInstance: kvNamespace,
-        maxLookups: 8,
-      });
+      let totalD1Hits = 0;
+      let totalOmdbEnriched = 0;
+      let remainingOmdbBudget = 8;
+      let importedCount = 0;
 
-      let workerRes: any = null;
-      if (onImportBatchToWorker) {
-        workerRes = await onImportBatchToWorker({
+      let zeroProgressStreak = 0;
+      let offset = 0;
+      while (offset < allMappedEntries.length) {
+        if (abortBatchRef.current) {
+          setSplitResult((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  chunks: prev.chunks.map((c) =>
+                    c.chunkIndex === chunk.chunkIndex
+                      ? {
+                          ...c,
+                          importedStatus: 'error',
+                          importedSummary: `Import manuell gestoppt (${importedCount}/${allMappedEntries.length} Einträge gesendet)`,
+                        }
+                      : c
+                  ),
+                }
+              : null
+          );
+          return false;
+        }
+
+        const rawSubBatch = allMappedEntries.slice(offset, offset + SUB_BATCH_SIZE);
+        const omdbLookupCap = Math.min(4, remainingOmdbBudget);
+        const {
           entries: batchEntries,
-          playlistName,
-          sourceChannelId: verifiedChannelId,
-          chunkIndex: chunk.chunkIndex,
-          totalChunks: chunk.totalChunks,
+          enrichedCount: omdbEnrichedCount,
+          d1PreMatchedCount: modalD1Hits,
+        } = await enrichBatchEntriesWithOmdbFallback(rawSubBatch, {
+          apiKey: omdbConfig.apiKey,
+          kvInstance: kvNamespace,
+          maxLookups: omdbLookupCap,
         });
-      } else {
-        await new Promise((r) => setTimeout(r, 320));
+        remainingOmdbBudget = Math.max(0, remainingOmdbBudget - omdbEnrichedCount);
+        totalOmdbEnriched += omdbEnrichedCount;
+
+        let workerRes: any = null;
+        if (onImportBatchToWorker) {
+          let attempt = 0;
+          while (true) {
+            if (abortBatchRef.current) {
+              throw new Error(`Import gestoppt nach ${importedCount}/${allMappedEntries.length} Einträgen`);
+            }
+            workerRes = await onImportBatchToWorker({
+              entries: batchEntries,
+              playlistName,
+              sourceChannelId: verifiedChannelId,
+              chunkIndex: chunk.chunkIndex,
+              totalChunks: chunk.totalChunks,
+            });
+
+            const status = Number(workerRes?.status || 0);
+            const errMsg = String(workerRes?.error || '');
+
+            // Hard stop immediately on HTTP 401 or 403 (auth / admin permission error)
+            if (status === 401 || status === 403) {
+              abortBatchRef.current = true;
+              throw new Error(
+                `HTTP ${status}: ${errMsg || 'Auth-/Admin-Zugriff verweigert'} – Import sofort gestoppt.`
+              );
+            }
+
+            const isTransientOverload =
+              status === 503 ||
+              status === 429 ||
+              (workerRes?.ok === false && /503|429|overload|busy|locked|rate|timeout/i.test(errMsg));
+
+            if (isTransientOverload && attempt < MAX_RETRIES_503) {
+              const backoffMs = Math.min(10000, 1500 * Math.pow(2, attempt));
+              attempt += 1;
+              await new Promise((r) => setTimeout(r, backoffMs));
+              continue;
+            }
+
+            if (workerRes?.ok === false || (status >= 400 && status !== 0)) {
+              throw new Error(
+                errMsg || `Worker-Import fehlgeschlagen (HTTP ${status || 500})`
+              );
+            }
+
+            break;
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+
+        totalD1Hits += Math.max(
+          Number(modalD1Hits || 0),
+          Number(workerRes?.d1PreMatchedCount || 0)
+        );
+        const reportedProcessed = workerRes?.partialBatch
+          ? Number(workerRes?.nextStartIndex ?? workerRes?.processedInBatch ?? 0)
+          : rawSubBatch.length;
+        if (workerRes?.partialBatch && (!Number.isFinite(reportedProcessed) || reportedProcessed <= 0)) {
+          zeroProgressStreak += 1;
+          if (zeroProgressStreak > MAX_RETRIES_503) {
+            throw new Error(
+              `Worker-Budget/Rate-Limit (${workerRes?.pauseReason || 'PARTIAL_BATCH'}) nach ${importedCount}/${allMappedEntries.length} Einträgen – bitte kurz warten und erneut versuchen.`
+            );
+          }
+          const pauseMs = workerRes?.pauseReason === 'TMDB_RATE_LIMIT' ? 2500 * zeroProgressStreak : 1200 * zeroProgressStreak;
+          await new Promise((r) => setTimeout(r, Math.min(10000, pauseMs)));
+          continue;
+        }
+        zeroProgressStreak = 0;
+        const stepAdvance = Math.max(1, Math.min(rawSubBatch.length, reportedProcessed));
+        importedCount += stepAdvance;
+        offset += stepAdvance;
+        if (workerRes?.partialBatch && offset < allMappedEntries.length) {
+          await new Promise((r) => setTimeout(r, workerRes?.pauseReason === 'TMDB_RATE_LIMIT' ? 2000 : 450));
+        }
       }
 
-      const effD1Hits = Math.max(
-        Number(modalD1Hits || 0),
-        Number(workerRes?.d1PreMatchedCount || 0)
-      );
       const d1Note =
-        effD1Hits > 0 ? ` · ⚡ ${effD1Hits} D1-Treffer ≥85% (0 API-Calls)` : '';
+        totalD1Hits > 0 ? ` · ⚡ ${totalD1Hits} D1-Treffer ≥85% (0 API-Calls)` : '';
       const omdbNote =
-        omdbEnrichedCount > 0 ? ` · ${omdbEnrichedCount} High-Res OMDb Posters` : '';
-      const summary = `Imported ${chunk.entries.length} entries (${chunk.moviesCount} movies · ${chunk.seriesCount} series${d1Note}${omdbNote}) [Channel ${verifiedChannelId}] into D1`;
+        totalOmdbEnriched > 0 ? ` · ${totalOmdbEnriched} High-Res OMDb Posters` : '';
+      const summary = `Imported ${importedCount} entries (${chunk.moviesCount} movies · ${chunk.seriesCount} series${d1Note}${omdbNote}) [Channel ${verifiedChannelId}] into D1`;
 
       appendTelegramActivityLog(
         {
@@ -494,7 +591,7 @@ export const JsonBackupSplitterModal: React.FC<JsonBackupSplitterModalProps> = (
           status: 'success',
           deliveryMode: 'system',
           method: `importBatch (Chunk ${chunk.chunkIndex}/${chunk.totalChunks})`,
-          title: `${chunk.fileName} (${chunk.entries.length} Videos)`,
+          title: `${chunk.fileName} (${importedCount} Videos)`,
           mediaType: 'movie',
           targetChatId: playlistName,
           durationMs: Date.now() - startMs,

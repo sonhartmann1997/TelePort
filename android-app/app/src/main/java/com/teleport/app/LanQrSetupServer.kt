@@ -8,6 +8,8 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.io.BufferedInputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -35,18 +37,22 @@ class LanQrSetupServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
 
+    @Volatile
     var setupUrl: String? = null
         private set
+    @Volatile
     var pinCode: String = ""
         private set
+    @Volatile
     private var sessionToken: String = ""
 
     fun start(): Boolean {
         stop()
         val lanIp = findLocalLanIpv4() ?: return false
         return try {
-            val socket = ServerSocket(0)
+            val socket = ServerSocket()
             socket.reuseAddress = true
+            socket.bind(InetSocketAddress(InetAddress.getByName(lanIp), 0))
             serverSocket = socket
             pinCode = (1000 + random.nextInt(9000)).toString()
             sessionToken = generateHexToken(12)
@@ -103,6 +109,7 @@ class LanQrSetupServer(
                 val rawBuf = java.io.ByteArrayOutputStream()
                 val chunk = ByteArray(2048)
                 var headerEndByteIdx = -1
+                var rawContentLength = 0
                 var contentLength = 0
                 while (rawBuf.size() < 12288) {
                     val n = input.read(chunk)
@@ -114,7 +121,9 @@ class LanQrSetupServer(
                         if (headerEndByteIdx >= 0) {
                             val hdrs = String(bytes, 0, headerEndByteIdx, Charsets.UTF_8)
                             val clLine = hdrs.lineSequence().firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
-                            contentLength = clLine?.substringAfter(":")?.trim()?.toIntOrNull()?.coerceIn(0, 4096) ?: 0
+                            rawContentLength = clLine?.substringAfter(":")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                            contentLength = rawContentLength.coerceIn(0, 4096)
+                            if (rawContentLength > 4096) break
                         }
                     }
                     if (headerEndByteIdx >= 0) {
@@ -166,8 +175,8 @@ class LanQrSetupServer(
                 }
 
                 if (method == "POST" && path == "/submit") {
-                    if (bodyPart.length > 4096) {
-                        sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß.", showBackLink = true))
+                    if (rawContentLength > 4096 || bodyPart.length > 4096) {
+                        sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß.", showBackLink = false))
                         return
                     }
                     val fields = parseFormOrQuery(bodyPart)

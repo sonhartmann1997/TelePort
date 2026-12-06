@@ -1836,6 +1836,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
     }
     try {
       if (hasRealKv) {
+        if (typeof getInvocationSubrequests === "function" && getInvocationSubrequests() >= 48) {
+          if (memoryFallback.has(cacheKey)) {
+            const stale = memoryFallback.get(cacheKey);
+            return stale === KV_EMPTY_SENTINEL ? null : stale;
+          }
+          return null;
+        }
         trackStat("kvReads");
         countKvSubrequest();
         const raw = await kv.get(cleanKey);
@@ -1912,6 +1919,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
     try {
       const kv = resolveKvBinding(env, bindingName);
       if (kv && typeof kv.delete === "function") {
+        if (typeof getInvocationSubrequests === "function" && getInvocationSubrequests() >= 48) {
+          return;
+        }
         countKvSubrequest();
         await kv.delete(cleanKey).catch(() => {});
       }
@@ -1933,19 +1943,28 @@ import { AsyncLocalStorage } from "node:async_hooks";
           continue;
         }
       }
-      entriesToFlush.push(entry);
+      const lastSavedKey = `kv_last_saved_${entry.key}`;
+      const entrySig = entry.valueSig || computeFastStringSig(entry.valueStr);
+      if (!force && memoryFallback.get(lastSavedKey) === entrySig) {
+        kvDirtyBuffer.delete(entry.key);
+        continue;
+      }
+      entriesToFlush.push({ entry, lastSavedKey, entrySig });
     }
 
     if (!entriesToFlush.length) return 0;
 
+    // Cloudflare Free Plan (50 Subrequests Limit): Nur so viele KV-Puts absenden wie noch Budget übrig ist;
+    // verbleibende Dirty-Einträge bleiben sicher in kvDirtyBuffer für den nächsten Request.
+    const maxKvPutsAllowed = typeof getInvocationSubrequests === "function"
+      ? Math.max(0, 48 - getInvocationSubrequests())
+      : entriesToFlush.length;
+    if (maxKvPutsAllowed <= 0) return 0;
+    const batchToWrite = entriesToFlush.slice(0, maxKvPutsAllowed);
+
     let writtenCount = 0;
-    await Promise.allSettled(entriesToFlush.map(async (entry) => {
+    await Promise.allSettled(batchToWrite.map(async ({ entry, lastSavedKey, entrySig }) => {
       kvDirtyBuffer.delete(entry.key);
-      const lastSavedKey = `kv_last_saved_${entry.key}`;
-      const entrySig = entry.valueSig || computeFastStringSig(entry.valueStr);
-      if (!force && memoryFallback.get(lastSavedKey) === entrySig) {
-        return;
-      }
       const kv = resolveKvBinding(env, entry.bindingName);
       if (!kv || typeof kv.put !== "function") return;
       const putOpts = entry.expirationTtl && Number(entry.expirationTtl) >= 60

@@ -5671,7 +5671,15 @@
           const pathPart = tmdbM[2];
           const altSizes = curSz === "w185"
             ? ["w342", "w500", "original"]
-            : (curSz === "w342" ? ["w500", "original"] : (curSz === "w500" ? ["w780", "original"] : (curSz === "w780" ? ["w1280", "original"] : [])));
+            : (curSz === "w342"
+              ? ["w500", "original"]
+              : (curSz === "w500"
+                ? ["w780", "original"]
+                : (curSz === "w780"
+                  ? ["w1280", "original"]
+                  : (curSz === "w1280"
+                    ? ["w780", "original"]
+                    : (curSz === "original" ? ["w780", "w500"] : [])))));
           for (const nextSz of altSizes) {
             const cand = "https://image.tmdb.org/t/p/" + nextSz + pathPart + "?_heal=1";
             if (!triedSet.has(cand)) return cand;
@@ -5736,7 +5744,7 @@
               const healedUrl = (data && data.ok && data.healed && typeof data.url === "string" && data.url.startsWith("https://"))
                 ? data.url.trim()
                 : "";
-              if (!data || !data.transient) {
+              if (data && data.ok && !data.transient) {
                 if (_clientCoverHealResultCache.size >= COVER_HEAL_MAX_ENTRIES) {
                   const oldest = _clientCoverHealResultCache.keys().next().value;
                   if (oldest !== undefined) _clientCoverHealResultCache.delete(oldest);

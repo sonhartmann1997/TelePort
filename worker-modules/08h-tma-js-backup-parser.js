@@ -1800,16 +1800,31 @@
         const extractedMessages = [];
         const recentWindowMsgs = [];
 
-        let insideArray = false;
+        const utf8Decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+        const TARGET_ARRAY_KEYS = new Set(["messages", "items", "entries", "videos", "media", "files", "records", "movies", "series", "catalog", "results", "data"]);
+        const NON_TARGET_ARRAY_KEYS = new Set(["list", "chats", "left_chats", "contacts", "frequent_contacts", "profile_pictures", "stories", "ips", "sessions", "other_data", "text", "text_entities", "reactions", "answers"]);
+        const MAX_SINGLE_OBJECT_CHARS = 8 * 1024 * 1024;
+        const containerStack = [];
+        let inTargetArray = false;
         let braceDepth = 0;
+        let nestedArrayDepthInTarget = 0;
         let inString = false;
         let isEscaped = false;
+        let currentKeyBuf = "";
+        let lastCompletedString = "";
+        let expectColonForKey = false;
+        let pendingKey = "";
         let currentObjStr = "";
+        let objOverflowed = false;
         let postVideoFollowRemaining = 0;
 
         while (offset < totalBytes) {
           const end = Math.min(totalBytes, offset + SLICE_BYTES);
-          const chunkText = await file.slice(offset, end).text();
+          const isLastSlice = end >= totalBytes;
+          const sliceBlob = file.slice(offset, end);
+          const chunkText = utf8Decoder
+            ? utf8Decoder.decode(await sliceBlob.arrayBuffer(), { stream: !isLastSlice })
+            : await sliceBlob.text();
 
           if (offset === 0) {
             const headerSlice = chunkText.slice(0, 2048);
@@ -1821,63 +1836,147 @@
 
           for (let i = 0; i < chunkText.length; i++) {
             const ch = chunkText[i];
-            if (!insideArray) {
-              if (ch === "[") insideArray = true;
-              continue;
+            if (inTargetArray && braceDepth > 0 && !objOverflowed) {
+              if (currentObjStr.length < MAX_SINGLE_OBJECT_CHARS) {
+                currentObjStr += ch;
+              } else {
+                objOverflowed = true;
+                currentObjStr = "";
+              }
             }
-            if (braceDepth > 0) currentObjStr += ch;
             if (inString) {
-              if (isEscaped) isEscaped = false;
-              else if (ch === "\\\\") isEscaped = true;
-              else if (ch === '"') inString = false;
+              if (isEscaped) {
+                if (!inTargetArray && currentKeyBuf.length < 64) currentKeyBuf += ch;
+                isEscaped = false;
+              } else if (ch === "\\\\") {
+                isEscaped = true;
+              } else if (ch === '"') {
+                inString = false;
+                if (!inTargetArray) {
+                  lastCompletedString = currentKeyBuf;
+                  expectColonForKey = containerStack[containerStack.length - 1] === "object";
+                }
+              } else if (!inTargetArray && currentKeyBuf.length < 64) {
+                currentKeyBuf += ch;
+              }
               continue;
             }
             if (ch === '"') {
               inString = true;
+              if (!inTargetArray) currentKeyBuf = "";
+              continue;
+            }
+            if (inTargetArray) {
+              if (braceDepth === 0) {
+                if (ch === "{" && nestedArrayDepthInTarget === 0) {
+                  currentObjStr = "{";
+                  objOverflowed = false;
+                  braceDepth = 1;
+                } else if (ch === "[") {
+                  nestedArrayDepthInTarget++;
+                } else if (ch === "]") {
+                  if (nestedArrayDepthInTarget > 0) {
+                    nestedArrayDepthInTarget--;
+                  } else {
+                    containerStack.pop();
+                    inTargetArray = false;
+                    pendingKey = "";
+                    expectColonForKey = false;
+                  }
+                }
+              } else if (ch === "{") {
+                braceDepth++;
+              } else if (ch === "}") {
+                braceDepth--;
+                if (braceDepth === 0) {
+                  if (objOverflowed) {
+                    objOverflowed = false;
+                  } else if (currentObjStr) {
+                    rawMsgCount++;
+                    const isCandidateVideo =
+                      currentObjStr.includes("video") ||
+                      currentObjStr.includes("file_name") ||
+                      currentObjStr.includes(".mkv") ||
+                      currentObjStr.includes(".mp4") ||
+                      currentObjStr.includes(".avi") ||
+                      currentObjStr.includes("1080p") ||
+                      currentObjStr.includes("2160p") ||
+                      currentObjStr.includes("720p") ||
+                      currentObjStr.includes("4K");
+
+                    try {
+                      const parsedMsgObj = JSON.parse(currentObjStr);
+                      if (isCandidateVideo) {
+                        parsedMsgObj._prevMessages = recentWindowMsgs.slice(-2);
+                        extractedMessages.push(parsedMsgObj);
+                        postVideoFollowRemaining = 2;
+                      } else if (postVideoFollowRemaining > 0) {
+                        extractedMessages.push(parsedMsgObj);
+                        postVideoFollowRemaining--;
+                      }
+                      recentWindowMsgs.push({
+                        id: parsedMsgObj.id,
+                        date: parsedMsgObj.date,
+                        photo: parsedMsgObj.photo,
+                        file_name: parsedMsgObj.file_name,
+                        text: parsedMsgObj.text,
+                        caption: parsedMsgObj.caption,
+                        text_entities: parsedMsgObj.text_entities
+                      });
+                      if (recentWindowMsgs.length > 4) recentWindowMsgs.shift();
+                    } catch (e) {}
+                    currentObjStr = "";
+                  }
+                }
+              }
+              continue;
+            }
+            if (ch === " " || ch === "\\t" || ch === "\\n" || ch === "\\r") continue;
+            if (ch === ":") {
+              if (expectColonForKey) {
+                pendingKey = lastCompletedString.trim().toLowerCase();
+                expectColonForKey = false;
+              }
+              continue;
+            }
+            if (ch === "[") {
+              const isRootArray = containerStack.length === 0;
+              const isNamedTarget = TARGET_ARRAY_KEYS.has(pendingKey);
+              const isTopLevelCustomArray = containerStack.length === 1 && containerStack[0] === "object" && pendingKey.length > 0 && !NON_TARGET_ARRAY_KEYS.has(pendingKey);
+              if (isRootArray || isNamedTarget || isTopLevelCustomArray) {
+                containerStack.push("target-array");
+                inTargetArray = true;
+                braceDepth = 0;
+                nestedArrayDepthInTarget = 0;
+                currentObjStr = "";
+                objOverflowed = false;
+                recentWindowMsgs.length = 0;
+                postVideoFollowRemaining = 0;
+              } else {
+                containerStack.push("array");
+              }
+              pendingKey = "";
+              expectColonForKey = false;
               continue;
             }
             if (ch === "{") {
-              if (braceDepth === 0) currentObjStr = "{";
-              braceDepth++;
-            } else if (ch === "}") {
-              braceDepth--;
-              if (braceDepth === 0 && currentObjStr) {
-                rawMsgCount++;
-                const isCandidateVideo =
-                  currentObjStr.includes("video") ||
-                  currentObjStr.includes("file_name") ||
-                  currentObjStr.includes(".mkv") ||
-                  currentObjStr.includes(".mp4") ||
-                  currentObjStr.includes(".avi") ||
-                  currentObjStr.includes("1080p") ||
-                  currentObjStr.includes("2160p") ||
-                  currentObjStr.includes("720p") ||
-                  currentObjStr.includes("4K");
-
-                try {
-                  const parsedMsgObj = JSON.parse(currentObjStr);
-                  if (isCandidateVideo) {
-                    parsedMsgObj._prevMessages = recentWindowMsgs.slice(-2);
-                    extractedMessages.push(parsedMsgObj);
-                    postVideoFollowRemaining = 2;
-                  } else if (postVideoFollowRemaining > 0) {
-                    extractedMessages.push(parsedMsgObj);
-                    postVideoFollowRemaining--;
-                  }
-                  recentWindowMsgs.push({
-                    id: parsedMsgObj.id,
-                    date: parsedMsgObj.date,
-                    photo: parsedMsgObj.photo,
-                    file_name: parsedMsgObj.file_name,
-                    text: parsedMsgObj.text,
-                    caption: parsedMsgObj.caption,
-                    text_entities: parsedMsgObj.text_entities
-                  });
-                  if (recentWindowMsgs.length > 4) recentWindowMsgs.shift();
-                } catch (e) {}
-                currentObjStr = "";
-              }
+              containerStack.push("object");
+              pendingKey = "";
+              expectColonForKey = false;
+              continue;
             }
+            if (ch === "}" || ch === "]") {
+              containerStack.pop();
+              pendingKey = "";
+              expectColonForKey = false;
+              continue;
+            }
+            if (ch === ",") {
+              pendingKey = "";
+              expectColonForKey = false;
+              continue;
+            }
+            expectColonForKey = false;
           }
 
           offset = end;

@@ -2683,7 +2683,9 @@
       : { id: "free_turbo", wallClockLimitMs: 3600, subrequestGuard: 18, fallbackMode: "smart_emergency" };
     const BATCH_WALL_CLOCK_LIMIT_MS = Math.max(2200, Math.min(8000, Number(speedProfileObj.wallClockLimitMs || 3600)));
     const SUBREQUEST_GUARD_LIMIT = Math.max(10, Math.min(42, Number(speedProfileObj.subrequestGuard || 18)));
-    resetSubrequestBudget();
+    // Niemals den globalen Invocation-Subrequest-Zähler mitten im Request zurücksetzen (sonst droht Cloudflare-Free-50-Limit-Crash!),
+    // sondern nur das Batch-interne TMDb-429-Flag zurücksetzen.
+    setTmdbRateLimitHitInBatch(false);
 
     // MODUL 1.1: Sortiere messages/entries vor dem Loop aufsteigend nach msg.id (überspringe wenn Browser bereits sortiert hat)
     if (!playlistContext?.alreadySorted && Array.isArray(entriesList) && entriesList.length > 1) {
@@ -3163,6 +3165,7 @@
     const batchPerRound = 12;
 
     for (let r = 0; r < safeRounds; r++) {
+      if (r > 0 && typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(32)) break;
       const pendingBatch = await fetchPendingImportBatchFromD1(env, batchPerRound);
       if (pendingBatch.length === 0) break;
 
@@ -3185,15 +3188,35 @@
         playlistName: firstEntryMeta?.playlistName || null
       };
 
-      const rawEntries = pendingBatch.map(b => b.entry);
+      const rawEntries = pendingBatch.map(b => (
+        b.entry && typeof b.entry === "object"
+          ? { ...b.entry, _queueRowId: b.id }
+          : { title: String(b.entry || ""), _queueRowId: b.id }
+      ));
       const plCtx = (meta.targetChatId && meta.playlistFolderId)
         ? { chatId: meta.targetChatId, folderId: meta.playlistFolderId, playlistName: meta.playlistName }
         : (firstEntryMeta?.chatId && firstEntryMeta?.folderId ? firstEntryMeta : null);
 
-      const { moviesAdded, seriesAdded, failedItems, duplicatesCount, mergedQualitiesCount, uncertainCount } = await processEntriesBatchWithLimit(env, rawEntries, null, plCtx);
-      await deleteImportQueueIdsFromD1(env, pendingBatch.map(b => b.id));
+      const {
+        moviesAdded,
+        seriesAdded,
+        failedItems,
+        duplicatesCount,
+        mergedQualitiesCount,
+        uncertainCount,
+        partialBatch,
+        nextStartIndex
+      } = await processEntriesBatchWithLimit(env, rawEntries, null, plCtx);
 
-      meta.processedCount = Number(meta.processedCount || 0) + pendingBatch.length;
+      const processedInRound = partialBatch
+        ? Math.max(0, Math.min(rawEntries.length, Number(nextStartIndex || 0)))
+        : rawEntries.length;
+      const processedIds = rawEntries.slice(0, processedInRound).map(e => e._queueRowId).filter(id => id != null);
+      if (processedIds.length > 0) {
+        await deleteImportQueueIdsFromD1(env, processedIds);
+      }
+
+      meta.processedCount = Number(meta.processedCount || 0) + processedIds.length;
       meta.moviesSaved = Number(meta.moviesSaved || 0) + moviesAdded.length;
       meta.seriesSaved = Number(meta.seriesSaved || 0) + seriesAdded.length;
       meta.failedCount = Number(meta.failedCount || 0) + failedItems.length;
@@ -3205,6 +3228,7 @@
       } else {
         memoryFallback.set("import_queue_meta", meta);
       }
+      if (partialBatch || processedIds.length === 0) break;
     }
 
     const stats = await getImportQueueStatsFromD1(env);
@@ -3785,7 +3809,13 @@
         } else {
           errorCount++;
           prevMediaMeta = null;
-          if (!stopFurtherAdvance) highestProcessedMsgId = Math.max(highestProcessedMsgId, msgId);
+          const isTransientNetOr5xx = Boolean(res?.networkError || Number(res?.status || 0) >= 500);
+          if (isTransientNetOr5xx) {
+            // Kurzzeitiger Netzwerk-/Serverfehler: Cursor NICHT über diese Nachricht hinweg vorschieben, damit der nächste Step sie sauber nachholt!
+            stopFurtherAdvance = true;
+          } else if (!stopFurtherAdvance) {
+            highestProcessedMsgId = Math.max(highestProcessedMsgId, msgId);
+          }
         }
       }
 
@@ -4419,6 +4449,8 @@
       return { ok: true, topic: topicRec, newlyCreated: true, topicKey: targetKey, topicName: targetName };
     };
 
+    const processedItemIds = new Set();
+
     for (const item of items) {
       if (hit429RetryAfter > 0 || fatalError) break;
       if (typeof hasSubrequestBudget === "function" && !hasSubrequestBudget(subrequestCeiling - 2)) {
@@ -4443,6 +4475,7 @@
             attempts: item.attempts + 1,
             lastError: fatalError
           });
+          processedItemIds.add(item.id);
           failedCount++;
           break;
         }
@@ -4454,6 +4487,7 @@
           nextAttemptAt: isFinalFail ? 0 : (Date.now() + Math.min(3600000, 30000 * Math.pow(2, nextAtt - 1))),
           lastError: topicRes.error || "Topic konnte nicht angelegt werden"
         });
+        processedItemIds.add(item.id);
         if (isFinalFail) failedCount++;
         continue;
       }
@@ -4527,6 +4561,7 @@
           nextAttemptAt: Date.now() + (hit429RetryAfter + 2) * 1000,
           lastError: `Telegram 429 Pause (${hit429RetryAfter}s)`
         });
+        processedItemIds.add(item.id);
         break;
       }
 
@@ -4537,6 +4572,7 @@
           attempts: item.attempts + 1,
           lastError: fatalError
         });
+        processedItemIds.add(item.id);
         failedCount++;
         break;
       }
@@ -4551,6 +4587,7 @@
           topicName: activeTopic.topicName,
           lastError: ""
         });
+        processedItemIds.add(item.id);
       } else {
         const nextAtt = item.attempts + 1;
         const isFinalFail = nextAtt >= 5;
@@ -4560,11 +4597,18 @@
           nextAttemptAt: isFinalFail ? 0 : (Date.now() + Math.min(3600000, 30000 * Math.pow(2, nextAtt - 1))),
           lastError: String(sendRes?.error || "Archiv-Post fehlgeschlagen")
         });
+        processedItemIds.add(item.id);
         if (isFinalFail) failedCount++;
       }
     }
 
     const finishedAt = Date.now();
+    // Bei vorzeitigem Abbruch (Budget/Topic-Limit/429) die Lease-Sperre aller nicht bearbeiteten Zeilen direkt wieder freigeben
+    const unprocessedIds = items.filter(it => it && !processedItemIds.has(it.id)).map(it => it.id);
+    if (unprocessedIds.length > 0 && typeof releaseArchiveMirrorItemLeasesInD1 === "function") {
+      const releaseNextAt = hit429RetryAfter > 0 ? (finishedAt + (hit429RetryAfter + 2) * 1000) : 0;
+      await releaseArchiveMirrorItemLeasesInD1(env, unprocessedIds, releaseNextAt, finishedAt).catch(() => {});
+    }
     const nextAllowedAt = Math.max(
       Number(archiveForum.nextAllowedAt || 0),
       finishedAt + Math.max(1, postedCount + newTopicsCreated) * ARCHIVE_MIN_GAP_MS
@@ -7828,7 +7872,7 @@
     const prevCarryTmdbId = Number(chatCfg?.lastContextSnapshot?.lastSeriesTmdbId || 0);
     const prevTurboLeaseUntil = Number(chatCfg?.lastContextSnapshot?.browserTurboUntil || 0);
     const needLeaseUpdate = (remainingPending > 0 && prevTurboLeaseUntil < (Date.now() + 45000)) || (remainingPending === 0 && prevTurboLeaseUntil > Date.now());
-    if (canUpdateCarryoverContent && payload.nextContextSnapshot && typeof payload.nextContextSnapshot === "object") {
+    if (!summary.stoppedByBudget && canUpdateCarryoverContent && payload.nextContextSnapshot && typeof payload.nextContextSnapshot === "object") {
       const snap = payload.nextContextSnapshot;
       await updateAutoIngestChatContextSnapshot(env, cid, {
         anchorMessages: Array.isArray(snap.anchorMessages) ? snap.anchorMessages.slice(-2) : [],
@@ -8007,7 +8051,16 @@
       }
 
       let lastEditTime = Date.now();
-      const { moviesAdded, seriesAdded, failedItems, duplicatesCount, mergedQualitiesCount, uncertainCount } = await processEntriesBatchWithLimit(
+      const {
+        moviesAdded,
+        seriesAdded,
+        failedItems,
+        duplicatesCount,
+        mergedQualitiesCount,
+        uncertainCount,
+        partialBatch: immediatePartialBatch,
+        nextStartIndex: immediateNextStartIndex
+      } = await processEntriesBatchWithLimit(
         env,
         immediateSlice,
         async (doneInBatch, totalInBatch, mCnt, sCnt, fCnt, dupCnt, mrgCnt, uncCnt) => {
@@ -8029,11 +8082,21 @@
         { chatId, folderId: playlistFolder.id, playlistName: playlistFolder.name }
       );
 
-      if (remainingSlice.length > 0) {
+      const actualImmediateProcessed = immediatePartialBatch
+        ? Math.max(0, Math.min(immediateSlice.length, Number(immediateNextStartIndex || 0)))
+        : immediateSlice.length;
+      const unprocessedImmediateSlice = actualImmediateProcessed < immediateSlice.length
+        ? immediateSlice.slice(actualImmediateProcessed)
+        : [];
+      const effectiveRemainingSlice = unprocessedImmediateSlice.length > 0
+        ? [...unprocessedImmediateSlice, ...remainingSlice]
+        : remainingSlice;
+
+      if (effectiveRemainingSlice.length > 0) {
         const nextQueueMeta = {
           sourceLabel,
           initialTotal: totalExtracted,
-          processedCount: immediateSlice.length,
+          processedCount: actualImmediateProcessed,
           moviesSaved: moviesAdded.length,
           seriesSaved: seriesAdded.length,
           failedCount: failedItems.length,
@@ -8049,7 +8112,7 @@
         } else {
           memoryFallback.set("import_queue_meta", nextQueueMeta);
         }
-        const remainingWithPlaylist = remainingSlice.map(item =>
+        const remainingWithPlaylist = effectiveRemainingSlice.map(item =>
           typeof item === "object" && item !== null
             ? { ...item, _playlistMeta: { chatId, folderId: playlistFolder.id, playlistName: playlistFolder.name } }
             : { title: String(item), _playlistMeta: { chatId, folderId: playlistFolder.id, playlistName: playlistFolder.name } }
@@ -8057,18 +8120,18 @@
         await enqueueImportEntriesInD1(env, remainingWithPlaylist, sourceLabel);
       }
 
-      const finalBar = buildVisualProgressBar(immediateSlice.length, totalExtracted, 14);
-      const queueHint = remainingSlice.length > 0
-        ? `\n\n📦 *Warteschlange (D1 Queue) aktiv:*\nNoch \`${remainingSlice.length}\` weitere Einträge warten in der Queue und werden beim Fortsetzen automatisch in deine Playlist \`${escapeMd(playlistFolder.name)}\` einsortiert.`
+      const finalBar = buildVisualProgressBar(actualImmediateProcessed, totalExtracted, 14);
+      const queueHint = effectiveRemainingSlice.length > 0
+        ? `\n\n📦 *Warteschlange (D1 Queue) aktiv:*\nNoch \`${effectiveRemainingSlice.length}\` weitere Einträge warten in der Queue und werden beim Fortsetzen automatisch in deine Playlist \`${escapeMd(playlistFolder.name)}\` einsortiert.`
         : "";
 
       const summaryText =
-        `${remainingSlice.length > 0 ? "⏸️ *ERSTER BATCH ABGESCHLOSSEN – QUEUE BEREIT*" : "✅ *SMART JSON-IMPORT & CUSTOM PLAYLIST BEREIT*"}\n` +
+        `${effectiveRemainingSlice.length > 0 ? "⏸️ *ERSTER BATCH ABGESCHLOSSEN – QUEUE BEREIT*" : "✅ *SMART JSON-IMPORT & CUSTOM PLAYLIST BEREIT*"}\n` +
         `${SEP}\n` +
         (detected.repaired ? `🛠️ *Auto-Repair:* \`${escapeMd(detected.repairNotes.join(" • "))}\`\n` : "") +
         `🎵 *Merklisten-Playlist:* \`${escapeMd(playlistFolder.name)}\` (${playlistFolder.enabled !== false ? "🟢 Eingeschaltet" : "⚪ Ausgeschaltet"})\n` +
         `🗂️ *Quelle:* \`${escapeMd(sourceLabel)}\`\n` +
-        `📊 *Fortschritt:* \`${finalBar}\` (\`${immediateSlice.length} / ${totalExtracted}\`)\n` +
+        `📊 *Fortschritt:* \`${finalBar}\` (\`${actualImmediateProcessed} / ${totalExtracted}\`)\n` +
         `🎬 *Filme gespeichert:* \`${moviesAdded.length}\`\n` +
         `📺 *Serien/Episoden gespeichert:* \`${seriesAdded.length}\`\n` +
         `♻️ *Exakte Duplikate gefiltert:* \`${Number(detected.duplicatesSkippedCount || 0) + Number(duplicatesCount || 0)}\`\n` +
@@ -8079,7 +8142,7 @@
         (seriesAdded.length > 0 ? `\n\n📺 *Serien (Auszug):*\n• ${seriesAdded.slice(0, 5).map(escapeMd).join("\n• ")}` : "");
 
       const inline_keyboard = [];
-      if (remainingSlice.length > 0) {
+      if (effectiveRemainingSlice.length > 0) {
         inline_keyboard.push([
           { text: `▶️ Nächsten Batch (+12)`, callback_data: "impq_step_1" },
           { text: `⚡ Turbo-Batch (+36)`, callback_data: "impq_step_3" }
@@ -8579,10 +8642,12 @@
                   persistOk = true;
                 }
               } catch (_e) {}
-              memoryFallback.set(`webauth_id_${cId}`, challengeObj);
-              memoryFallback.delete(`webauth_code_${cleanCode}`);
-              await deleteMessage(chatId, message.message_id);
               if (persistOk) {
+                memoryFallback.set(`webauth_id_${cId}`, challengeObj);
+                memoryFallback.delete(`webauth_code_${cleanCode}`);
+                memoryFallback.delete(`d1_entity_webauth_id_${cId}`);
+                memoryFallback.delete(`d1_entity_webauth_code_${cleanCode}`);
+                await deleteMessage(chatId, message.message_id);
                 await sendMessage(chatId, `✅ *6-stelliger Login-Code (${cleanCode}) bestätigt!*\nDein Browser / Smart-TV wird jetzt automatisch in der Mediathek Mini-App angemeldet.`);
               } else {
                 await sendMessage(chatId, `⚠️ *Login-Bestätigung konnte gerade nicht gespeichert werden.*\nBitte versuche es in wenigen Sekunden erneut.`);
@@ -8661,9 +8726,13 @@
                   persistOk = true;
                 }
               } catch (_e) {}
-              memoryFallback.set(`webauth_id_${cId}`, challengeObj);
-              if (challengeObj.code) memoryFallback.delete(`webauth_code_${challengeObj.code}`);
               if (persistOk) {
+                memoryFallback.set(`webauth_id_${cId}`, challengeObj);
+                memoryFallback.delete(`d1_entity_webauth_id_${cId}`);
+                if (challengeObj.code) {
+                  memoryFallback.delete(`webauth_code_${challengeObj.code}`);
+                  memoryFallback.delete(`d1_entity_webauth_code_${challengeObj.code}`);
+                }
                 await sendMessage(chatId, `✅ *Web- & Smart-TV-Login erfolgreich bestätigt!*\nDu bist jetzt in deiner Mediathek Mini-App angemeldet und kannst zum Browser / Smart-TV zurückkehren.`);
               } else {
                 await sendMessage(chatId, `⚠️ *Login-Bestätigung konnte gerade nicht gespeichert werden.*\nBitte tippe in wenigen Sekunden erneut auf den Link.`);

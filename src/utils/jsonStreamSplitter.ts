@@ -104,7 +104,8 @@ export interface JsonStreamSplitOutput {
 /**
  * Low-level Blob-based stream reader that slices a `Blob` or `File` in 2 MB increments
  * (with UTF-8 multi-byte boundary safety via `TextDecoder` stream mode) and yields
- * top-level JSON objects from root arrays `[...]` or nested `{ "messages": [...] }` structures.
+ * JSON objects from root arrays `[...]`, single-chat `{ "messages": [...] }`, and
+ * multi-chat Telegram full-account `{ "chats": { "list": [{ "messages": [...] }] } }` exports.
  */
 export async function streamReadJsonBlobObjects(
   blob: Blob,
@@ -123,12 +124,51 @@ export async function streamReadJsonBlobObjects(
   let offset = 0;
   let rawObjectsScanned = 0;
 
-  // Incremental JSON object boundary state machine
-  let insideArray = false;
+  const TARGET_ARRAY_KEYS = new Set([
+    'messages',
+    'items',
+    'entries',
+    'videos',
+    'media',
+    'files',
+    'records',
+    'movies',
+    'series',
+    'catalog',
+    'results',
+    'data',
+  ]);
+  const NON_TARGET_ARRAY_KEYS = new Set([
+    'list',
+    'chats',
+    'left_chats',
+    'contacts',
+    'frequent_contacts',
+    'profile_pictures',
+    'stories',
+    'ips',
+    'sessions',
+    'other_data',
+    'text',
+    'text_entities',
+    'reactions',
+    'answers',
+  ]);
+  const MAX_SINGLE_OBJECT_CHARS = 8 * 1024 * 1024;
+
+  // Incremental JSON container-stack state machine
+  const containerStack: Array<'object' | 'array' | 'target-array'> = [];
+  let inTargetArray = false;
   let braceDepth = 0;
+  let nestedArrayDepthInTarget = 0;
   let inString = false;
   let isEscaped = false;
+  let currentKeyBuf = '';
+  let lastCompletedString = '';
+  let expectColonForKey = false;
+  let pendingKey = '';
   let currentObjectChars = '';
+  let objectOverflowed = false;
 
   while (offset < totalBytes) {
     const sliceEnd = Math.min(totalBytes, offset + sliceSizeBytes);
@@ -147,53 +187,141 @@ export async function streamReadJsonBlobObjects(
     for (let i = 0; i < textChunk.length; i++) {
       const ch = textChunk[i];
 
-      if (!insideArray) {
-        if (ch === '[') {
-          insideArray = true;
+      if (inTargetArray && braceDepth > 0 && !objectOverflowed) {
+        if (currentObjectChars.length < MAX_SINGLE_OBJECT_CHARS) {
+          currentObjectChars += ch;
+        } else {
+          objectOverflowed = true;
+          currentObjectChars = '';
         }
-        continue;
-      }
-
-      if (braceDepth > 0) {
-        currentObjectChars += ch;
       }
 
       if (inString) {
         if (isEscaped) {
+          if (!inTargetArray && currentKeyBuf.length < 64) {
+            currentKeyBuf += ch;
+          }
           isEscaped = false;
         } else if (ch === '\\') {
           isEscaped = true;
         } else if (ch === '"') {
           inString = false;
+          if (!inTargetArray) {
+            lastCompletedString = currentKeyBuf;
+            expectColonForKey = containerStack[containerStack.length - 1] === 'object';
+          }
+        } else if (!inTargetArray && currentKeyBuf.length < 64) {
+          currentKeyBuf += ch;
         }
         continue;
       }
 
       if (ch === '"') {
         inString = true;
+        if (!inTargetArray) {
+          currentKeyBuf = '';
+        }
         continue;
       }
 
-      if (ch === '{') {
+      // Fast path when actively inside a target array (messages/items/root array)
+      if (inTargetArray) {
         if (braceDepth === 0) {
-          currentObjectChars = '{';
-        }
-        braceDepth++;
-      } else if (ch === '}') {
-        braceDepth--;
-        if (braceDepth === 0 && currentObjectChars) {
-          rawObjectsScanned++;
-          try {
-            const parsedObj = JSON.parse(currentObjectChars) as Record<string, unknown>;
-            options.onObjectParsed(parsedObj, rawObjectsScanned);
-          } catch {
-            if (options.onInvalidObject) {
-              options.onInvalidObject();
+          if (ch === '{' && nestedArrayDepthInTarget === 0) {
+            currentObjectChars = '{';
+            objectOverflowed = false;
+            braceDepth = 1;
+          } else if (ch === '[') {
+            nestedArrayDepthInTarget++;
+          } else if (ch === ']') {
+            if (nestedArrayDepthInTarget > 0) {
+              nestedArrayDepthInTarget--;
+            } else {
+              containerStack.pop();
+              inTargetArray = false;
+              pendingKey = '';
+              expectColonForKey = false;
             }
           }
-          currentObjectChars = '';
+        } else if (ch === '{') {
+          braceDepth++;
+        } else if (ch === '}') {
+          braceDepth--;
+          if (braceDepth === 0) {
+            if (objectOverflowed) {
+              objectOverflowed = false;
+              if (options.onInvalidObject) {
+                options.onInvalidObject();
+              }
+            } else if (currentObjectChars) {
+              rawObjectsScanned++;
+              try {
+                const parsedObj = JSON.parse(currentObjectChars) as Record<string, unknown>;
+                options.onObjectParsed(parsedObj, rawObjectsScanned);
+              } catch {
+                if (options.onInvalidObject) {
+                  options.onInvalidObject();
+                }
+              }
+              currentObjectChars = '';
+            }
+          }
         }
+        continue;
       }
+
+      // Structural navigation outside target arrays (handles root objects, chats.list, etc.)
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        continue;
+      }
+      if (ch === ':') {
+        if (expectColonForKey) {
+          pendingKey = lastCompletedString.trim().toLowerCase();
+          expectColonForKey = false;
+        }
+        continue;
+      }
+      if (ch === '[') {
+        const isRootArray = containerStack.length === 0;
+        const isNamedTarget = TARGET_ARRAY_KEYS.has(pendingKey);
+        const isTopLevelCustomArray =
+          containerStack.length === 1 &&
+          containerStack[0] === 'object' &&
+          pendingKey.length > 0 &&
+          !NON_TARGET_ARRAY_KEYS.has(pendingKey);
+
+        if (isRootArray || isNamedTarget || isTopLevelCustomArray) {
+          containerStack.push('target-array');
+          inTargetArray = true;
+          braceDepth = 0;
+          nestedArrayDepthInTarget = 0;
+          currentObjectChars = '';
+          objectOverflowed = false;
+        } else {
+          containerStack.push('array');
+        }
+        pendingKey = '';
+        expectColonForKey = false;
+        continue;
+      }
+      if (ch === '{') {
+        containerStack.push('object');
+        pendingKey = '';
+        expectColonForKey = false;
+        continue;
+      }
+      if (ch === '}' || ch === ']') {
+        containerStack.pop();
+        pendingKey = '';
+        expectColonForKey = false;
+        continue;
+      }
+      if (ch === ',') {
+        pendingKey = '';
+        expectColonForKey = false;
+        continue;
+      }
+      expectColonForKey = false;
     }
 
     offset = sliceEnd;

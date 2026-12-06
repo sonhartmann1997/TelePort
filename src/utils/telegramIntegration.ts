@@ -440,21 +440,11 @@ export function syncTelegramConfigToKV(
   kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.BOT_TOKEN, config.botToken || '');
   kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.DEFAULT_CHAT_ID, config.defaultChatId || '');
   kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.DELIVERY_MODE, config.deliveryMode || 'dm');
-  if (config.targetGroupId) {
-    kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.TARGET_GROUP_ID, config.targetGroupId);
-  }
-  if (config.targetTopicId) {
-    kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.TARGET_TOPIC_ID, config.targetTopicId);
-  }
-  if (config.sourceGroupId) {
-    kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.SOURCE_GROUP_ID, config.sourceGroupId);
-  }
-  if (config.botUsername) {
-    kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.BOT_USERNAME, config.botUsername);
-  }
-  if (config.webhookSecret) {
-    kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.WEBHOOK_SECRET, config.webhookSecret);
-  }
+  kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.TARGET_GROUP_ID, config.targetGroupId || '');
+  kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.TARGET_TOPIC_ID, config.targetTopicId || '');
+  kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.SOURCE_GROUP_ID, config.sourceGroupId || '');
+  kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.BOT_USERNAME, config.botUsername || '');
+  kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.WEBHOOK_SECRET, config.webhookSecret || '');
   kvNamespace.setItemDirect(KV_TELEGRAM_KEYS.CONFIG_JSON, JSON.stringify(config));
 }
 
@@ -822,7 +812,9 @@ export function detectMediaItemsFromResponse(
 
     // Case 2: Season Episodes response (/api/tma/season)
     if (Array.isArray(data.episodes) && data.episodes.length > 0) {
-      const seasonNum = Number(data.season_number || 1);
+      const seasonNum = (data.season_number !== undefined && data.season_number !== null && data.season_number !== '')
+        ? Number(data.season_number)
+        : 1;
       for (const ep of data.episodes.slice(0, 30)) {
         if (!ep) continue;
         const epNum = Number(ep.episode_number || 1);
@@ -966,11 +958,23 @@ export async function sendMediaToTelegram(
     };
   }
 
-  const tagsLabel = fileToUse?.tags ? ` • 🏷️ ${fileToUse.tags}` : '';
+  const escapeLegacyMd = (val: string): string =>
+    String(val || '').replace(/([_*`\[])/g, '\\$1');
+  const safeTags = fileToUse?.tags ? ` • 🏷️ ${escapeLegacyMd(fileToUse.tags)}` : '';
+  const plainTags = fileToUse?.tags ? ` • 🏷️ ${fileToUse.tags}` : '';
+  const safeQuality = String(qualityLabel || '1080p').replace(/`/g, "'");
+  const safeTitle = escapeLegacyMd(`${item.title}${yearSuffix}`);
+  const overviewSlice = item.overview
+    ? `${item.overview.slice(0, 220)}${item.overview.length > 220 ? '…' : ''}`
+    : '';
   const caption =
-    `🍿 *${item.title}${yearSuffix}*\n` +
-    `💿 Qualität: \`${qualityLabel}\`${tagsLabel}\n` +
-    (item.overview ? `\n_${item.overview.slice(0, 220)}${item.overview.length > 220 ? '…' : ''}_` : '');
+    `🍿 *${safeTitle}*\n` +
+    `💿 Qualität: \`${safeQuality}\`${safeTags}\n` +
+    (overviewSlice ? `\n_${escapeLegacyMd(overviewSlice)}_` : '');
+  const plainCaption =
+    `🍿 ${item.title}${yearSuffix}\n` +
+    `💿 Qualität: ${qualityLabel}${plainTags}` +
+    (overviewSlice ? `\n\n${overviewSlice}` : '');
 
   const threadIdNum =
     mode === 'group' && config.targetTopicId && /^\d+$/.test(config.targetTopicId.trim())
@@ -1097,38 +1101,52 @@ export async function sendMediaToTelegram(
           };
         }
 
-        // 2. Standard Telegram file_id delivery via sendVideo / sendDocument
-        const videoBody: Record<string, unknown> = {
-          chat_id: targetChatId,
-          video: fileToUse.telegram_file_id,
-          caption,
-          parse_mode: 'Markdown',
-          supports_streaming: true,
-        };
-        if (threadIdNum) videoBody.message_thread_id = threadIdNum;
-
-        let methodUsed = 'sendVideo';
-        let res = await fetch(`${apiBase}/sendVideo`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(videoBody),
-        });
-        if (!res.ok) {
-          methodUsed = 'sendDocument';
-          const docBody: Record<string, unknown> = {
+        // 2. Standard Telegram file_id delivery via sendVideo / sendDocument (with plain-text fallback on Markdown parse errors)
+        const postMediaWithFallback = async (
+          endpoint: 'sendVideo' | 'sendDocument',
+          mediaField: 'video' | 'document',
+          extra: Record<string, unknown> = {}
+        ) => {
+          const mdBody: Record<string, unknown> = {
             chat_id: targetChatId,
-            document: fileToUse.telegram_file_id,
+            [mediaField]: fileToUse.telegram_file_id,
             caption,
             parse_mode: 'Markdown',
+            ...extra,
           };
-          if (threadIdNum) docBody.message_thread_id = threadIdNum;
-          res = await fetch(`${apiBase}/sendDocument`, {
+          if (threadIdNum) mdBody.message_thread_id = threadIdNum;
+          let resp = await fetch(`${apiBase}/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(docBody),
+            body: JSON.stringify(mdBody),
           });
+          let json = await resp.json().catch(() => null);
+          if ((!resp.ok || !json?.ok) && /parse entities|can't find end/i.test(String(json?.description || ''))) {
+            const plainBody: Record<string, unknown> = {
+              chat_id: targetChatId,
+              [mediaField]: fileToUse.telegram_file_id,
+              caption: plainCaption,
+              ...extra,
+            };
+            if (threadIdNum) plainBody.message_thread_id = threadIdNum;
+            resp = await fetch(`${apiBase}/${endpoint}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(plainBody),
+            });
+            json = await resp.json().catch(() => null);
+          }
+          return { resp, json };
+        };
+
+        let methodUsed = 'sendVideo';
+        let { resp: res, json: resJson } = await postMediaWithFallback('sendVideo', 'video', {
+          supports_streaming: true,
+        });
+        if (!res.ok || !resJson?.ok) {
+          methodUsed = 'sendDocument';
+          ({ resp: res, json: resJson } = await postMediaWithFallback('sendDocument', 'document'));
         }
-        const resJson = await res.json();
         if (res.ok && resJson?.ok) {
           const msgId = resJson.result?.message_id || null;
           const msg = `Stream „${item.title}“ (${qualityLabel}) über eigenen Bot an ${targetChatId} gesendet!`;
@@ -1150,29 +1168,46 @@ export async function sendMediaToTelegram(
 
       // 3. Fallback / Metadata Card delivery via sendPhoto or sendMessage
       const tmdbUrl = `https://www.themoviedb.org/${item.typeCode === 's' ? 'tv' : 'movie'}/${item.id}?language=de-DE`;
-      const posterUrl = item.posterPath
-        ? `https://image.tmdb.org/t/p/w780${item.posterPath}`
+      const rawPoster = String(item.posterPath || '').trim();
+      const posterUrl = rawPoster
+        ? (/^https?:\/\//i.test(rawPoster)
+            ? rawPoster.replace(/^http:\/\//i, 'https://')
+            : `https://image.tmdb.org/t/p/w780${rawPoster.startsWith('/') ? rawPoster : `/${rawPoster}`}`)
         : null;
 
       if (posterUrl) {
+        const photoMarkup = {
+          inline_keyboard: [[{ text: '🌐 Auf TMDb öffnen', url: tmdbUrl }]],
+        };
         const photoBody: Record<string, unknown> = {
           chat_id: targetChatId,
           photo: posterUrl,
           caption,
           parse_mode: 'Markdown',
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '🌐 Auf TMDb öffnen', url: tmdbUrl }],
-            ],
-          },
+          reply_markup: photoMarkup,
         };
         if (threadIdNum) photoBody.message_thread_id = threadIdNum;
-        const pRes = await fetch(`${apiBase}/sendPhoto`, {
+        let pRes = await fetch(`${apiBase}/sendPhoto`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(photoBody),
         });
-        const pJson = await pRes.json();
+        let pJson = await pRes.json().catch(() => null);
+        if ((!pRes.ok || !pJson?.ok) && /parse entities|can't find end/i.test(String(pJson?.description || ''))) {
+          const plainPhotoBody: Record<string, unknown> = {
+            chat_id: targetChatId,
+            photo: posterUrl,
+            caption: plainCaption,
+            reply_markup: photoMarkup,
+          };
+          if (threadIdNum) plainPhotoBody.message_thread_id = threadIdNum;
+          pRes = await fetch(`${apiBase}/sendPhoto`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(plainPhotoBody),
+          });
+          pJson = await pRes.json().catch(() => null);
+        }
         if (pRes.ok && pJson?.ok) {
           const msgId = pJson.result?.message_id || null;
           const msg = `Film-/Serienkarte „${item.title}“ mit Poster über eigenen Bot an ${targetChatId} gesendet!`;
@@ -1194,12 +1229,25 @@ export async function sendMediaToTelegram(
         parse_mode: 'Markdown',
       };
       if (threadIdNum) msgBody.message_thread_id = threadIdNum;
-      const mRes = await fetch(`${apiBase}/sendMessage`, {
+      let mRes = await fetch(`${apiBase}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(msgBody),
       });
-      const mJson = await mRes.json();
+      let mJson = await mRes.json().catch(() => null);
+      if ((!mRes.ok || !mJson?.ok) && /parse entities|can't find end/i.test(String(mJson?.description || ''))) {
+        const plainMsgBody: Record<string, unknown> = {
+          chat_id: targetChatId,
+          text: `${plainCaption}\n\n🌐 ${tmdbUrl}`,
+        };
+        if (threadIdNum) plainMsgBody.message_thread_id = threadIdNum;
+        mRes = await fetch(`${apiBase}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(plainMsgBody),
+        });
+        mJson = await mRes.json().catch(() => null);
+      }
       if (mRes.ok && mJson?.ok) {
         const msgId = mJson.result?.message_id || null;
         const msg = `Titel-Info „${item.title}“ über eigenen Bot an ${targetChatId} gesendet!`;
@@ -1255,8 +1303,8 @@ export async function sendMediaToTelegram(
         customBotToken: config.botToken || '',
         typeCode: item.typeCode,
         tmdbId: item.id,
-        season: item.seasonNumber || null,
-        episode: item.episodeNumber || null,
+        season: item.seasonNumber ?? null,
+        episode: item.episodeNumber ?? null,
       };
       const res = await workerDispatcher(payload);
       if (res && res.ok) {

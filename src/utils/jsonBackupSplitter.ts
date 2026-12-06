@@ -146,7 +146,8 @@ export function quickParseFilenameMeta(rawName: string): {
   if (seMatch) {
     isSeries = true;
     const isTwisted = /^E\d/i.test(seMatch[0]);
-    season = parseInt(isTwisted ? seMatch[2] : seMatch[1], 10) || 1;
+    const parsedSeason = parseInt(isTwisted ? seMatch[2] : seMatch[1], 10);
+    season = Number.isFinite(parsedSeason) && parsedSeason >= 0 ? parsedSeason : 1;
     episode = parseInt(isTwisted ? seMatch[1] : seMatch[2], 10) || 1;
     if (typeof seMatch.index === 'number') cutIndex = Math.min(cutIndex, seMatch.index);
   } else {
