@@ -3618,13 +3618,119 @@
         return { items: list, totalRaw: rawList.length, rawList };
       }
 
+      let _lastRightMenuSubPanelTab = null;
+      const _lastRightMenuSubFocusByTab = {};
+
+      function rememberRightMenuSubFocusClient(el) {
+        if (!el || !state || !state.rightMenuTab) return;
+        const subPanel = document.getElementById("rightMenuSubPanel");
+        if (!subPanel || !subPanel.contains(el)) return;
+        const card = (el.classList && el.classList.contains("rm-entry-card"))
+          ? el
+          : (el.closest ? el.closest(".rm-entry-card") : null);
+        if (card) {
+          const cards = Array.from(subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card"));
+          const inlineBtns = el !== card ? Array.from(card.querySelectorAll(".btn")) : [];
+          const btnIdx = el !== card ? inlineBtns.indexOf(el) : -1;
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = {
+            kind: "entry",
+            rmKey: card.getAttribute("data-rm-key") || null,
+            entryIdx: Math.max(0, cards.indexOf(card)),
+            btnIdx
+          };
+          return;
+        }
+        const ltr = el.getAttribute ? el.getAttribute("data-rm-letter") : null;
+        if (ltr) {
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = { kind: "letter", letter: ltr };
+          return;
+        }
+        const elId = el.id || null;
+        if (elId && elId !== "rmSubBackBtn" && elId !== "rmHeaderResetBtn" && elId !== "rmYearClearBtn") {
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = { kind: "id", id: elId };
+        }
+      }
+      window.rememberRightMenuSubFocusClient = rememberRightMenuSubFocusClient;
+
+      function focusRightMenuSubPanelBestTarget(ignoreSaved = false) {
+        const subPanel = document.getElementById("rightMenuSubPanel");
+        if (!subPanel) return false;
+        const isPickableRmEl = (el) => Boolean(
+          el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null
+        );
+        const tabKey = state.rightMenuTab;
+        if (!ignoreSaved && tabKey && _lastRightMenuSubFocusByTab[tabKey]) {
+          const saved = _lastRightMenuSubFocusByTab[tabKey];
+          let restored = null;
+          if (saved.kind === "entry") {
+            let card = null;
+            if (saved.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              card = subPanel.querySelector('#rmEntriesScrollMount .rm-entry-card[data-rm-key="' + CSS.escape(saved.rmKey) + '"]');
+            }
+            if (!card && typeof saved.entryIdx === "number") {
+              const allCards = subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card");
+              if (allCards.length > 0) {
+                card = allCards[Math.min(allCards.length - 1, Math.max(0, saved.entryIdx))];
+              }
+            }
+            if (card) {
+              if (typeof saved.btnIdx === "number" && saved.btnIdx >= 0) {
+                const btns = card.querySelectorAll(".btn");
+                if (btns[saved.btnIdx] && isPickableRmEl(btns[saved.btnIdx])) restored = btns[saved.btnIdx];
+              }
+              if (!restored && isPickableRmEl(card)) restored = card;
+            }
+          } else if (saved.kind === "letter" && saved.letter && typeof CSS !== "undefined" && CSS.escape) {
+            const chip = subPanel.querySelector('.rm-az-chip[data-rm-letter="' + CSS.escape(saved.letter) + '"]');
+            if (isPickableRmEl(chip)) restored = chip;
+          } else if (saved.kind === "id" && saved.id) {
+            const byId = document.getElementById(saved.id);
+            if (byId && subPanel.contains(byId) && isPickableRmEl(byId)) restored = byId;
+          }
+          if (restored && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(restored, true, "left");
+            return true;
+          }
+        }
+        const prioritySelectors = [
+          "#rmEntriesScrollMount .rm-entry-card",
+          "#rmLoadMoreBtn",
+          "#rmSortSelect",
+          "#rmTypeSelect",
+          "#rmFskSelect",
+          "#rmEraSelect",
+          "#rmYearInput",
+          "#rmQueryInput",
+          "#rmAzToggleBtn",
+          ".rm-az-chip",
+          "#rmSubBackBtn"
+        ];
+        for (let i = 0; i < prioritySelectors.length; i++) {
+          const hit = subPanel.querySelector(prioritySelectors[i]);
+          if (isPickableRmEl(hit) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(hit, true, "left");
+            return true;
+          }
+        }
+        return false;
+      }
+      window.focusRightMenuSubPanelBestTarget = focusRightMenuSubPanelBestTarget;
+
       async function toggleRightMenuSubPanelClient(tabName, jumpFocusIntoPanel = false) {
         const elev = document.getElementById("tvQuickJumpElevator");
         if (!elev) return;
         elev.classList.remove("is-dismissed");
-        if (state.rightMenuTab === tabName && elev.classList.contains("has-subpanel") && !jumpFocusIntoPanel) {
-          closeRightMenuSubPanelClient();
+        const alreadyOpenSameTab = Boolean(state.rightMenuTab === tabName && elev.classList.contains("has-subpanel"));
+        if (alreadyOpenSameTab) {
+          if (jumpFocusIntoPanel) {
+            focusRightMenuSubPanelBestTarget(false);
+            return;
+          }
+          closeRightMenuSubPanelClient(shouldUseAutoSpatialFocusClient());
           return;
+        }
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && state.rightMenuTab) {
+          rememberRightMenuSubFocusClient(currentSpatialEl);
         }
         state.rightMenuTab = tabName;
         ensureRightMenuFilterStateClient();
@@ -3634,7 +3740,8 @@
         }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
-        renderRightMenuSubPanelContentClient(jumpFocusIntoPanel && shouldUseAutoSpatialFocusClient());
+        const shouldAutoJump = Boolean(jumpFocusIntoPanel || shouldUseAutoSpatialFocusClient());
+        renderRightMenuSubPanelContentClient(shouldAutoJump && shouldUseAutoSpatialFocusClient());
         syncTelegramBackButtonClient();
 
         if (tabName === "wishlist" && state.isAuthenticated) {
@@ -3697,6 +3804,9 @@
       }
 
       function closeRightMenuSubPanelClient(returnFocusToTabBtn = false) {
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && state.rightMenuTab) {
+          rememberRightMenuSubFocusClient(currentSpatialEl);
+        }
         const prevTab = state.rightMenuTab;
         state.rightMenuTab = null;
         const elev = document.getElementById("tvQuickJumpElevator");
@@ -3831,6 +3941,19 @@
         elev.classList.add("is-visible", "is-hover-expanded");
         if (typeof syncRightMenuBadgesClient === "function") {
           syncRightMenuBadgesClient();
+        }
+        if (forceImmediate && shouldUseAutoSpatialFocusClient()) {
+          const hasFocusInside = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && elev.contains(currentSpatialEl));
+          if (!hasFocusInside && typeof setSpatialFocus === "function") {
+            const targetBtn = elev.classList.contains("has-subpanel")
+              ? null
+              : (document.getElementById("tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch") || elev.querySelector(".tv-elevator-btn"));
+            if (elev.classList.contains("has-subpanel")) {
+              focusRightMenuSubPanelBestTarget(false);
+            } else if (targetBtn) {
+              setSpatialFocus(targetBtn, false, "right");
+            }
+          }
         }
         syncTelegramBackButtonClient();
       }
@@ -4160,11 +4283,18 @@
 
       function clearRightMenuManualYearClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const wasOnClearBtn = Boolean(
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "rmYearClearBtn") ||
+          (document.activeElement && document.activeElement.id === "rmYearClearBtn")
+        );
         state.rmYear = "";
         const yrInp = document.getElementById("rmYearInput");
         if (yrInp) yrInp.value = "";
         syncRightMenuTimeFilterDomClient();
         renderRightMenuSubPanelEntriesOnlyClient();
+        if (wasOnClearBtn && yrInp && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          setSpatialFocus(yrInp, false, "left");
+        }
       }
 
       function setRightMenuFilterFieldClient(field, val, onlyRefreshEntries = false) {
@@ -4223,18 +4353,19 @@
         const ratingBadge = it.ratingNum > 0 ? ('<span style="color:#fbbf24;font-weight:800">★ ' + it.ratingNum.toFixed(1) + '</span>') : '';
         const fskBadge = it.fskLabel ? ('<span style="padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);border:1px solid rgba(148,163,184,0.3);font-size:10px">' + esc(it.fskLabel) + '</span>') : '';
         const epBadge = it.epCount > 0 ? ('<span style="color:#38bdf8;font-size:10.5px;font-weight:700">• ' + it.epCount + ' Flg.</span>') : '';
+        const rmKey = String(it.uid || (it.tc + "_" + Number(it.targetId)));
         let rightActionsHtml = "";
         if (!isTvMode) {
           const delActionHtml = tabMode === "wishlist"
-            ? ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
-            : ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
+            ? ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
+            : ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
           rightActionsHtml =
             '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
-              '<button type="button" class="btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Trailer direkt abspielen">▶</button>' +
+              '<button type="button" class="btn rm-entry-play-btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen">▶</button>' +
               delActionHtml +
             '</div>';
         }
-        return '<div class="rm-entry-card" tabindex="0" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
+        return '<div class="rm-entry-card" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
           '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
             (thumbUrl
               ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
@@ -4335,10 +4466,43 @@
         const listEl = document.getElementById("rmEntriesScrollMount");
         const countEl = document.getElementById("rmHeaderCountBadge");
         if (listEl) {
+          let prevFocusMeta = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && listEl.contains(currentSpatialEl)) {
+            const card = currentSpatialEl.classList.contains("rm-entry-card") ? currentSpatialEl : currentSpatialEl.closest(".rm-entry-card");
+            if (card) {
+              const allCards = Array.from(listEl.querySelectorAll(".rm-entry-card"));
+              prevFocusMeta = {
+                rmKey: card.getAttribute("data-rm-key") || null,
+                entryIdx: Math.max(0, allCards.indexOf(card)),
+                isLoadMore: false
+              };
+            } else if (currentSpatialEl.id === "rmLoadMoreBtn") {
+              prevFocusMeta = { isLoadMore: true };
+            }
+          }
           const prevScrollTop = preserveScroll ? (listEl.scrollTop || 0) : 0;
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
           listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
+          if (prevFocusMeta && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+            let nextTarget = null;
+            if (prevFocusMeta.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              nextTarget = listEl.querySelector('.rm-entry-card[data-rm-key="' + CSS.escape(prevFocusMeta.rmKey) + '"]');
+            }
+            if (!nextTarget && typeof prevFocusMeta.entryIdx === "number") {
+              const newCards = listEl.querySelectorAll(".rm-entry-card");
+              if (newCards.length > 0) {
+                nextTarget = newCards[Math.min(newCards.length - 1, prevFocusMeta.entryIdx)];
+              }
+            }
+            if (!nextTarget) nextTarget = document.getElementById("rmLoadMoreBtn");
+            if (nextTarget) {
+              setSpatialFocus(nextTarget, false);
+            } else {
+              const fallbackCtrl = document.getElementById("rmQueryInput") || document.getElementById("rmSortSelect");
+              if (fallbackCtrl) setSpatialFocus(fallbackCtrl, false);
+            }
+          }
         }
         if (countEl) {
           countEl.textContent = items.length + " / " + totalRaw;
@@ -4353,6 +4517,41 @@
         const isTvMode = isRightMenuTvModeClient();
         state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw, rawList } = getRightMenuFilteredAndSortedItemsClient(tabMode);
+
+        let prevSubFocus = null;
+        let prevEntriesScrollTop = 0;
+        if (!jumpToFirstEntry && _lastRightMenuSubPanelTab === tabMode) {
+          const prevMount = document.getElementById("rmEntriesScrollMount");
+          if (prevMount) prevEntriesScrollTop = prevMount.scrollTop || 0;
+        }
+        if (!jumpToFirstEntry) {
+          const activeCand = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && subPanel.contains(currentSpatialEl))
+            ? currentSpatialEl
+            : ((document.activeElement && subPanel.contains(document.activeElement)) ? document.activeElement : null);
+          if (activeCand) {
+            const card = (activeCand.classList && activeCand.classList.contains("rm-entry-card"))
+              ? activeCand
+              : (activeCand.closest ? activeCand.closest(".rm-entry-card") : null);
+            if (card) {
+              const allCards = Array.from(subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card"));
+              const inlineBtns = activeCand !== card ? Array.from(card.querySelectorAll(".btn")) : [];
+              prevSubFocus = {
+                kind: "entry",
+                rmKey: card.getAttribute("data-rm-key") || null,
+                entryIdx: Math.max(0, allCards.indexOf(card)),
+                btnIdx: activeCand !== card ? inlineBtns.indexOf(activeCand) : -1
+              };
+            } else {
+              const ltr = activeCand.getAttribute ? activeCand.getAttribute("data-rm-letter") : null;
+              if (ltr) {
+                prevSubFocus = { kind: "letter", letter: ltr };
+              } else if (activeCand.id) {
+                prevSubFocus = { kind: "id", id: activeCand.id };
+              }
+            }
+          }
+        }
+        _lastRightMenuSubPanelTab = tabMode;
 
         const rawYears = rawList.map(it => extractRightMenuItemYearClient(it)).filter(y => y > 0);
         const availableYears = isTvMode ? [] : Array.from(new Set(rawYears)).sort((a, b) => b - a);
@@ -4374,7 +4573,7 @@
               (showAzStrip
                 ? '<div class="rm-az-strip">' +
                     azLetters.map(ltr =>
-                      '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                      '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
                     ).join("") +
                   '</div>'
                 : '')
@@ -4382,7 +4581,7 @@
           : (
               '<div class="rm-az-strip">' +
                 azLetters.map(ltr =>
-                  '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                  '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
                 ).join("") +
               '</div>'
             );
@@ -4396,15 +4595,15 @@
             '</div>' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               (isWishlist
-                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+                ? '<button type="button" id="rmSubFullViewBtn" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
               '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
+              '<button type="button" id="rmSubBackBtn" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
             '<div class="rm-filter-row">' +
-              '<select class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
+              '<select id="rmSortSelect" class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
                 '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste zuerst</option>' +
                 '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste zuerst</option>' +
                 '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>TMDb-Bewertung (Höchste)</option>' +
@@ -4414,12 +4613,12 @@
                 '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Alphabetisch (A–Z)</option>' +
                 '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Alphabetisch (Z–A)</option>' +
               '</select>' +
-              '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
+              '<select id="rmTypeSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
                 '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>Alle Typen</option>' +
                 '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>Filme</option>' +
                 '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>Serien</option>' +
               '</select>' +
-              '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
+              '<select id="rmFskSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
                 '<option value="ALL"' + (state.rmFsk === "ALL" ? " selected" : "") + '>Alle FSK</option>' +
                 '<option value="0"' + (state.rmFsk === "0" ? " selected" : "") + '>FSK 0</option>' +
                 '<option value="6"' + (state.rmFsk === "6" ? " selected" : "") + '>FSK 6</option>' +
@@ -4447,11 +4646,11 @@
               '</div>' +
               '<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(8,13,26,0.55);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
                 '<span style="font-size:10.5px;color:#fbbf24;font-weight:800">★</span>' +
-                '<input type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
+                '<input id="rmMinRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
                 '<span style="font-size:10px;color:#64748b">–</span>' +
-                '<input type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
+                '<input id="rmMaxRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
               '</div>' +
-              '<input type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
+              '<input id="rmQueryInput" type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
             '</div>' +
             azSectionHtml +
           '</div>' +
@@ -4459,15 +4658,47 @@
             buildRightMenuEntriesHtmlClient(items, tabMode) +
           '</div>';
 
+        const newMount = document.getElementById("rmEntriesScrollMount");
+        if (newMount && prevEntriesScrollTop > 0) {
+          newMount.scrollTop = prevEntriesScrollTop;
+        }
         bindRightMenuEntriesScrollAutoLoadClient();
 
         if (jumpToFirstEntry && typeof setSpatialFocus === "function") {
-          const firstTarget =
-            subPanel.querySelector(".rm-entry-card") ||
-            subPanel.querySelector(".rm-ctrl-select") ||
-            subPanel.querySelector(".rm-ctrl-input") ||
-            subPanel.querySelector(".rm-az-chip");
-          if (firstTarget) setSpatialFocus(firstTarget, false, "left");
+          focusRightMenuSubPanelBestTarget(false);
+        } else if (prevSubFocus && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          const isVisRestore = (el) => Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
+          let restored = null;
+          if (prevSubFocus.kind === "entry") {
+            let card = null;
+            if (prevSubFocus.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              card = subPanel.querySelector('#rmEntriesScrollMount .rm-entry-card[data-rm-key="' + CSS.escape(prevSubFocus.rmKey) + '"]');
+            }
+            if (!card) {
+              const allCards = subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card");
+              if (allCards.length > 0) {
+                card = allCards[Math.min(allCards.length - 1, Math.max(0, prevSubFocus.entryIdx))];
+              }
+            }
+            if (card) {
+              if (prevSubFocus.btnIdx >= 0) {
+                const btns = card.querySelectorAll(".btn");
+                if (btns[prevSubFocus.btnIdx] && isVisRestore(btns[prevSubFocus.btnIdx])) restored = btns[prevSubFocus.btnIdx];
+              }
+              if (!restored && isVisRestore(card)) restored = card;
+            }
+          } else if (prevSubFocus.kind === "letter" && typeof CSS !== "undefined" && CSS.escape) {
+            const chip = subPanel.querySelector('.rm-az-chip[data-rm-letter="' + CSS.escape(prevSubFocus.letter) + '"]');
+            if (isVisRestore(chip)) restored = chip;
+          } else if (prevSubFocus.kind === "id" && prevSubFocus.id) {
+            const byId = document.getElementById(prevSubFocus.id);
+            if (byId && subPanel.contains(byId) && isVisRestore(byId)) restored = byId;
+          }
+          if (restored) {
+            setSpatialFocus(restored, false);
+          } else {
+            focusRightMenuSubPanelBestTarget(true);
+          }
         }
       }
 

@@ -59677,13 +59677,119 @@ import { AsyncLocalStorage } from "node:async_hooks";
         return { items: list, totalRaw: rawList.length, rawList };
       }
 
+      let _lastRightMenuSubPanelTab = null;
+      const _lastRightMenuSubFocusByTab = {};
+
+      function rememberRightMenuSubFocusClient(el) {
+        if (!el || !state || !state.rightMenuTab) return;
+        const subPanel = document.getElementById("rightMenuSubPanel");
+        if (!subPanel || !subPanel.contains(el)) return;
+        const card = (el.classList && el.classList.contains("rm-entry-card"))
+          ? el
+          : (el.closest ? el.closest(".rm-entry-card") : null);
+        if (card) {
+          const cards = Array.from(subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card"));
+          const inlineBtns = el !== card ? Array.from(card.querySelectorAll(".btn")) : [];
+          const btnIdx = el !== card ? inlineBtns.indexOf(el) : -1;
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = {
+            kind: "entry",
+            rmKey: card.getAttribute("data-rm-key") || null,
+            entryIdx: Math.max(0, cards.indexOf(card)),
+            btnIdx
+          };
+          return;
+        }
+        const ltr = el.getAttribute ? el.getAttribute("data-rm-letter") : null;
+        if (ltr) {
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = { kind: "letter", letter: ltr };
+          return;
+        }
+        const elId = el.id || null;
+        if (elId && elId !== "rmSubBackBtn" && elId !== "rmHeaderResetBtn" && elId !== "rmYearClearBtn") {
+          _lastRightMenuSubFocusByTab[state.rightMenuTab] = { kind: "id", id: elId };
+        }
+      }
+      window.rememberRightMenuSubFocusClient = rememberRightMenuSubFocusClient;
+
+      function focusRightMenuSubPanelBestTarget(ignoreSaved = false) {
+        const subPanel = document.getElementById("rightMenuSubPanel");
+        if (!subPanel) return false;
+        const isPickableRmEl = (el) => Boolean(
+          el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null
+        );
+        const tabKey = state.rightMenuTab;
+        if (!ignoreSaved && tabKey && _lastRightMenuSubFocusByTab[tabKey]) {
+          const saved = _lastRightMenuSubFocusByTab[tabKey];
+          let restored = null;
+          if (saved.kind === "entry") {
+            let card = null;
+            if (saved.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              card = subPanel.querySelector('#rmEntriesScrollMount .rm-entry-card[data-rm-key="' + CSS.escape(saved.rmKey) + '"]');
+            }
+            if (!card && typeof saved.entryIdx === "number") {
+              const allCards = subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card");
+              if (allCards.length > 0) {
+                card = allCards[Math.min(allCards.length - 1, Math.max(0, saved.entryIdx))];
+              }
+            }
+            if (card) {
+              if (typeof saved.btnIdx === "number" && saved.btnIdx >= 0) {
+                const btns = card.querySelectorAll(".btn");
+                if (btns[saved.btnIdx] && isPickableRmEl(btns[saved.btnIdx])) restored = btns[saved.btnIdx];
+              }
+              if (!restored && isPickableRmEl(card)) restored = card;
+            }
+          } else if (saved.kind === "letter" && saved.letter && typeof CSS !== "undefined" && CSS.escape) {
+            const chip = subPanel.querySelector('.rm-az-chip[data-rm-letter="' + CSS.escape(saved.letter) + '"]');
+            if (isPickableRmEl(chip)) restored = chip;
+          } else if (saved.kind === "id" && saved.id) {
+            const byId = document.getElementById(saved.id);
+            if (byId && subPanel.contains(byId) && isPickableRmEl(byId)) restored = byId;
+          }
+          if (restored && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(restored, true, "left");
+            return true;
+          }
+        }
+        const prioritySelectors = [
+          "#rmEntriesScrollMount .rm-entry-card",
+          "#rmLoadMoreBtn",
+          "#rmSortSelect",
+          "#rmTypeSelect",
+          "#rmFskSelect",
+          "#rmEraSelect",
+          "#rmYearInput",
+          "#rmQueryInput",
+          "#rmAzToggleBtn",
+          ".rm-az-chip",
+          "#rmSubBackBtn"
+        ];
+        for (let i = 0; i < prioritySelectors.length; i++) {
+          const hit = subPanel.querySelector(prioritySelectors[i]);
+          if (isPickableRmEl(hit) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(hit, true, "left");
+            return true;
+          }
+        }
+        return false;
+      }
+      window.focusRightMenuSubPanelBestTarget = focusRightMenuSubPanelBestTarget;
+
       async function toggleRightMenuSubPanelClient(tabName, jumpFocusIntoPanel = false) {
         const elev = document.getElementById("tvQuickJumpElevator");
         if (!elev) return;
         elev.classList.remove("is-dismissed");
-        if (state.rightMenuTab === tabName && elev.classList.contains("has-subpanel") && !jumpFocusIntoPanel) {
-          closeRightMenuSubPanelClient();
+        const alreadyOpenSameTab = Boolean(state.rightMenuTab === tabName && elev.classList.contains("has-subpanel"));
+        if (alreadyOpenSameTab) {
+          if (jumpFocusIntoPanel) {
+            focusRightMenuSubPanelBestTarget(false);
+            return;
+          }
+          closeRightMenuSubPanelClient(shouldUseAutoSpatialFocusClient());
           return;
+        }
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && state.rightMenuTab) {
+          rememberRightMenuSubFocusClient(currentSpatialEl);
         }
         state.rightMenuTab = tabName;
         ensureRightMenuFilterStateClient();
@@ -59693,7 +59799,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
         }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
-        renderRightMenuSubPanelContentClient(jumpFocusIntoPanel && shouldUseAutoSpatialFocusClient());
+        const shouldAutoJump = Boolean(jumpFocusIntoPanel || shouldUseAutoSpatialFocusClient());
+        renderRightMenuSubPanelContentClient(shouldAutoJump && shouldUseAutoSpatialFocusClient());
         syncTelegramBackButtonClient();
 
         if (tabName === "wishlist" && state.isAuthenticated) {
@@ -59756,6 +59863,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
       }
 
       function closeRightMenuSubPanelClient(returnFocusToTabBtn = false) {
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && state.rightMenuTab) {
+          rememberRightMenuSubFocusClient(currentSpatialEl);
+        }
         const prevTab = state.rightMenuTab;
         state.rightMenuTab = null;
         const elev = document.getElementById("tvQuickJumpElevator");
@@ -59890,6 +60000,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
         elev.classList.add("is-visible", "is-hover-expanded");
         if (typeof syncRightMenuBadgesClient === "function") {
           syncRightMenuBadgesClient();
+        }
+        if (forceImmediate && shouldUseAutoSpatialFocusClient()) {
+          const hasFocusInside = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && elev.contains(currentSpatialEl));
+          if (!hasFocusInside && typeof setSpatialFocus === "function") {
+            const targetBtn = elev.classList.contains("has-subpanel")
+              ? null
+              : (document.getElementById("tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch") || elev.querySelector(".tv-elevator-btn"));
+            if (elev.classList.contains("has-subpanel")) {
+              focusRightMenuSubPanelBestTarget(false);
+            } else if (targetBtn) {
+              setSpatialFocus(targetBtn, false, "right");
+            }
+          }
         }
         syncTelegramBackButtonClient();
       }
@@ -60219,11 +60342,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
       function clearRightMenuManualYearClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const wasOnClearBtn = Boolean(
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "rmYearClearBtn") ||
+          (document.activeElement && document.activeElement.id === "rmYearClearBtn")
+        );
         state.rmYear = "";
         const yrInp = document.getElementById("rmYearInput");
         if (yrInp) yrInp.value = "";
         syncRightMenuTimeFilterDomClient();
         renderRightMenuSubPanelEntriesOnlyClient();
+        if (wasOnClearBtn && yrInp && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          setSpatialFocus(yrInp, false, "left");
+        }
       }
 
       function setRightMenuFilterFieldClient(field, val, onlyRefreshEntries = false) {
@@ -60282,18 +60412,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
         const ratingBadge = it.ratingNum > 0 ? ('<span style="color:#fbbf24;font-weight:800">★ ' + it.ratingNum.toFixed(1) + '</span>') : '';
         const fskBadge = it.fskLabel ? ('<span style="padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);border:1px solid rgba(148,163,184,0.3);font-size:10px">' + esc(it.fskLabel) + '</span>') : '';
         const epBadge = it.epCount > 0 ? ('<span style="color:#38bdf8;font-size:10.5px;font-weight:700">• ' + it.epCount + ' Flg.</span>') : '';
+        const rmKey = String(it.uid || (it.tc + "_" + Number(it.targetId)));
         let rightActionsHtml = "";
         if (!isTvMode) {
           const delActionHtml = tabMode === "wishlist"
-            ? ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
-            : ('<button type="button" class="btn danger" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
+            ? ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
+            : ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
           rightActionsHtml =
             '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
-              '<button type="button" class="btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Trailer direkt abspielen">▶</button>' +
+              '<button type="button" class="btn rm-entry-play-btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen">▶</button>' +
               delActionHtml +
             '</div>';
         }
-        return '<div class="rm-entry-card" tabindex="0" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
+        return '<div class="rm-entry-card" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
           '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
             (thumbUrl
               ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
@@ -60394,10 +60525,43 @@ import { AsyncLocalStorage } from "node:async_hooks";
         const listEl = document.getElementById("rmEntriesScrollMount");
         const countEl = document.getElementById("rmHeaderCountBadge");
         if (listEl) {
+          let prevFocusMeta = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && listEl.contains(currentSpatialEl)) {
+            const card = currentSpatialEl.classList.contains("rm-entry-card") ? currentSpatialEl : currentSpatialEl.closest(".rm-entry-card");
+            if (card) {
+              const allCards = Array.from(listEl.querySelectorAll(".rm-entry-card"));
+              prevFocusMeta = {
+                rmKey: card.getAttribute("data-rm-key") || null,
+                entryIdx: Math.max(0, allCards.indexOf(card)),
+                isLoadMore: false
+              };
+            } else if (currentSpatialEl.id === "rmLoadMoreBtn") {
+              prevFocusMeta = { isLoadMore: true };
+            }
+          }
           const prevScrollTop = preserveScroll ? (listEl.scrollTop || 0) : 0;
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
           listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
+          if (prevFocusMeta && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+            let nextTarget = null;
+            if (prevFocusMeta.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              nextTarget = listEl.querySelector('.rm-entry-card[data-rm-key="' + CSS.escape(prevFocusMeta.rmKey) + '"]');
+            }
+            if (!nextTarget && typeof prevFocusMeta.entryIdx === "number") {
+              const newCards = listEl.querySelectorAll(".rm-entry-card");
+              if (newCards.length > 0) {
+                nextTarget = newCards[Math.min(newCards.length - 1, prevFocusMeta.entryIdx)];
+              }
+            }
+            if (!nextTarget) nextTarget = document.getElementById("rmLoadMoreBtn");
+            if (nextTarget) {
+              setSpatialFocus(nextTarget, false);
+            } else {
+              const fallbackCtrl = document.getElementById("rmQueryInput") || document.getElementById("rmSortSelect");
+              if (fallbackCtrl) setSpatialFocus(fallbackCtrl, false);
+            }
+          }
         }
         if (countEl) {
           countEl.textContent = items.length + " / " + totalRaw;
@@ -60412,6 +60576,41 @@ import { AsyncLocalStorage } from "node:async_hooks";
         const isTvMode = isRightMenuTvModeClient();
         state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw, rawList } = getRightMenuFilteredAndSortedItemsClient(tabMode);
+
+        let prevSubFocus = null;
+        let prevEntriesScrollTop = 0;
+        if (!jumpToFirstEntry && _lastRightMenuSubPanelTab === tabMode) {
+          const prevMount = document.getElementById("rmEntriesScrollMount");
+          if (prevMount) prevEntriesScrollTop = prevMount.scrollTop || 0;
+        }
+        if (!jumpToFirstEntry) {
+          const activeCand = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && subPanel.contains(currentSpatialEl))
+            ? currentSpatialEl
+            : ((document.activeElement && subPanel.contains(document.activeElement)) ? document.activeElement : null);
+          if (activeCand) {
+            const card = (activeCand.classList && activeCand.classList.contains("rm-entry-card"))
+              ? activeCand
+              : (activeCand.closest ? activeCand.closest(".rm-entry-card") : null);
+            if (card) {
+              const allCards = Array.from(subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card"));
+              const inlineBtns = activeCand !== card ? Array.from(card.querySelectorAll(".btn")) : [];
+              prevSubFocus = {
+                kind: "entry",
+                rmKey: card.getAttribute("data-rm-key") || null,
+                entryIdx: Math.max(0, allCards.indexOf(card)),
+                btnIdx: activeCand !== card ? inlineBtns.indexOf(activeCand) : -1
+              };
+            } else {
+              const ltr = activeCand.getAttribute ? activeCand.getAttribute("data-rm-letter") : null;
+              if (ltr) {
+                prevSubFocus = { kind: "letter", letter: ltr };
+              } else if (activeCand.id) {
+                prevSubFocus = { kind: "id", id: activeCand.id };
+              }
+            }
+          }
+        }
+        _lastRightMenuSubPanelTab = tabMode;
 
         const rawYears = rawList.map(it => extractRightMenuItemYearClient(it)).filter(y => y > 0);
         const availableYears = isTvMode ? [] : Array.from(new Set(rawYears)).sort((a, b) => b - a);
@@ -60433,7 +60632,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
               (showAzStrip
                 ? '<div class="rm-az-strip">' +
                     azLetters.map(ltr =>
-                      '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                      '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
                     ).join("") +
                   '</div>'
                 : '')
@@ -60441,7 +60640,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
           : (
               '<div class="rm-az-strip">' +
                 azLetters.map(ltr =>
-                  '<button type="button" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+                  '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
                 ).join("") +
               '</div>'
             );
@@ -60455,15 +60654,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
             '</div>' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               (isWishlist
-                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+                ? '<button type="button" id="rmSubFullViewBtn" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
               '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
+              '<button type="button" id="rmSubBackBtn" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
             '<div class="rm-filter-row">' +
-              '<select class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
+              '<select id="rmSortSelect" class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
                 '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste zuerst</option>' +
                 '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste zuerst</option>' +
                 '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>TMDb-Bewertung (Höchste)</option>' +
@@ -60473,12 +60672,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
                 '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Alphabetisch (A–Z)</option>' +
                 '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Alphabetisch (Z–A)</option>' +
               '</select>' +
-              '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
+              '<select id="rmTypeSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
                 '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>Alle Typen</option>' +
                 '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>Filme</option>' +
                 '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>Serien</option>' +
               '</select>' +
-              '<select class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
+              '<select id="rmFskSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
                 '<option value="ALL"' + (state.rmFsk === "ALL" ? " selected" : "") + '>Alle FSK</option>' +
                 '<option value="0"' + (state.rmFsk === "0" ? " selected" : "") + '>FSK 0</option>' +
                 '<option value="6"' + (state.rmFsk === "6" ? " selected" : "") + '>FSK 6</option>' +
@@ -60506,11 +60705,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
               '</div>' +
               '<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(8,13,26,0.55);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
                 '<span style="font-size:10.5px;color:#fbbf24;font-weight:800">★</span>' +
-                '<input type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
+                '<input id="rmMinRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
                 '<span style="font-size:10px;color:#64748b">–</span>' +
-                '<input type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
+                '<input id="rmMaxRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
               '</div>' +
-              '<input type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
+              '<input id="rmQueryInput" type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
             '</div>' +
             azSectionHtml +
           '</div>' +
@@ -60518,15 +60717,47 @@ import { AsyncLocalStorage } from "node:async_hooks";
             buildRightMenuEntriesHtmlClient(items, tabMode) +
           '</div>';
 
+        const newMount = document.getElementById("rmEntriesScrollMount");
+        if (newMount && prevEntriesScrollTop > 0) {
+          newMount.scrollTop = prevEntriesScrollTop;
+        }
         bindRightMenuEntriesScrollAutoLoadClient();
 
         if (jumpToFirstEntry && typeof setSpatialFocus === "function") {
-          const firstTarget =
-            subPanel.querySelector(".rm-entry-card") ||
-            subPanel.querySelector(".rm-ctrl-select") ||
-            subPanel.querySelector(".rm-ctrl-input") ||
-            subPanel.querySelector(".rm-az-chip");
-          if (firstTarget) setSpatialFocus(firstTarget, false, "left");
+          focusRightMenuSubPanelBestTarget(false);
+        } else if (prevSubFocus && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          const isVisRestore = (el) => Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
+          let restored = null;
+          if (prevSubFocus.kind === "entry") {
+            let card = null;
+            if (prevSubFocus.rmKey && typeof CSS !== "undefined" && CSS.escape) {
+              card = subPanel.querySelector('#rmEntriesScrollMount .rm-entry-card[data-rm-key="' + CSS.escape(prevSubFocus.rmKey) + '"]');
+            }
+            if (!card) {
+              const allCards = subPanel.querySelectorAll("#rmEntriesScrollMount .rm-entry-card");
+              if (allCards.length > 0) {
+                card = allCards[Math.min(allCards.length - 1, Math.max(0, prevSubFocus.entryIdx))];
+              }
+            }
+            if (card) {
+              if (prevSubFocus.btnIdx >= 0) {
+                const btns = card.querySelectorAll(".btn");
+                if (btns[prevSubFocus.btnIdx] && isVisRestore(btns[prevSubFocus.btnIdx])) restored = btns[prevSubFocus.btnIdx];
+              }
+              if (!restored && isVisRestore(card)) restored = card;
+            }
+          } else if (prevSubFocus.kind === "letter" && typeof CSS !== "undefined" && CSS.escape) {
+            const chip = subPanel.querySelector('.rm-az-chip[data-rm-letter="' + CSS.escape(prevSubFocus.letter) + '"]');
+            if (isVisRestore(chip)) restored = chip;
+          } else if (prevSubFocus.kind === "id" && prevSubFocus.id) {
+            const byId = document.getElementById(prevSubFocus.id);
+            if (byId && subPanel.contains(byId) && isVisRestore(byId)) restored = byId;
+          }
+          if (restored) {
+            setSpatialFocus(restored, false);
+          } else {
+            focusRightMenuSubPanelBestTarget(true);
+          }
         }
       }
 
@@ -97899,13 +98130,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
         const elevElForHoverCheck = document.getElementById("tvQuickJumpElevator");
         if (
           elevElForHoverCheck &&
-          elevElForHoverCheck.classList.contains("is-hover-expanded") &&
+          !elevElForHoverCheck.classList.contains("is-dismissed") &&
+          (elevElForHoverCheck.classList.contains("is-hover-expanded") || elevElForHoverCheck.classList.contains("has-subpanel")) &&
           (!currentSpatialEl || !(currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator")))
         ) {
           if (currentSpatialEl && !(currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))) {
             lastElevatorReturnEl = currentSpatialEl;
           }
-          const firstElevBtn = document.getElementById("tvElevBtnSearch") || document.getElementById("tvElevBtnBot") || document.getElementById("tvElevBtnTop") || elevElForHoverCheck.querySelector(".tv-elevator-btn");
+          if (elevElForHoverCheck.classList.contains("has-subpanel") && typeof window.focusRightMenuSubPanelBestTarget === "function") {
+            if (window.focusRightMenuSubPanelBestTarget(false)) return;
+          }
+          const firstElevBtn = document.getElementById("tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch") || document.getElementById("tvElevBtnBot") || document.getElementById("tvElevBtnTop") || elevElForHoverCheck.querySelector(".tv-elevator-btn");
           if (firstElevBtn) {
             setSpatialFocus(firstElevBtn, false, dir);
             return;
@@ -98750,7 +98985,68 @@ import { AsyncLocalStorage } from "node:async_hooks";
         const inRightMenuSubPanel = Boolean(currentSpatialEl.closest && currentSpatialEl.closest("#rightMenuSubPanel"));
         if (inTvElevator) {
           const elevContainer = document.getElementById("tvQuickJumpElevator");
+          const rightHeaderEl = elevContainer ? elevContainer.querySelector(".right-sidebar-header") : null;
+          const rightHeaderCloseBtn = document.getElementById("rightSidebarHeaderCloseBtn");
+          const mainColEl = elevContainer ? elevContainer.querySelector(".tv-elevator-main-col") : null;
+          const subPanelEl = document.getElementById("rightMenuSubPanel");
+          const listSetRm = new Set(list);
+
+          const isRmItemVisible = (el) => {
+            if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
+            if (!listSetRm.has(el)) return false;
+            if (el.offsetParent === null) return false;
+            const r = getSpatialLayoutBox(el);
+            return r.width > 4 && r.height > 4;
+          };
+          const isMainColVisible = Boolean(
+            mainColEl && mainColEl.offsetParent !== null && mainColEl.getBoundingClientRect().width > 16
+          );
+          const hasSubPanelVisible = Boolean(
+            elevContainer &&
+            elevContainer.classList.contains("has-subpanel") &&
+            subPanelEl &&
+            subPanelEl.offsetParent !== null &&
+            subPanelEl.getBoundingClientRect().width > 16
+          );
+          const groupRmItemsIntoRows = (els) => {
+            if (!els || !els.length) return [];
+            const meta = els.map(el => {
+              const r = getSpatialLayoutBox(el);
+              return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+            }).sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
+            const rows = [];
+            for (let i = 0; i < meta.length; i++) {
+              const it = meta[i];
+              let placed = false;
+              for (let j = rows.length - 1; j >= Math.max(0, rows.length - 2); j--) {
+                const ref = rows[j][0];
+                const vOv = Math.min(ref.r.bottom, it.r.bottom) - Math.max(ref.r.top, it.r.top);
+                if (vOv > 4 || Math.abs(it.cy - ref.cy) <= Math.max(ref.r.height, it.r.height) * 0.55) {
+                  rows[j].push(it);
+                  placed = true;
+                  break;
+                }
+              }
+              if (!placed) rows.push([it]);
+            }
+            rows.forEach(row => row.sort((a, b) => a.r.left - b.r.left));
+            return rows;
+          };
+          const pickRmClosestByX = (row, targetX) => {
+            if (!row || !row.length) return null;
+            let best = row[0];
+            let bestDist = Infinity;
+            for (let i = 0; i < row.length; i++) {
+              const d = Math.abs(row[i].cx - targetX);
+              if (d < bestDist) { bestDist = d; best = row[i]; }
+            }
+            return best.el;
+          };
+
           const returnFocusToCatalogFromRightMenu = () => {
+            if (typeof window.rememberRightMenuSubFocusClient === "function") {
+              window.rememberRightMenuSubFocusClient(currentSpatialEl);
+            }
             if (typeof closeRightMenuOverlayClient === "function") {
               closeRightMenuOverlayClient(null, true);
             } else {
@@ -98771,28 +99067,105 @@ import { AsyncLocalStorage } from "node:async_hooks";
               setSpatialFocus(visibleCards[0], false, "left");
             }
           };
-          const focusActiveElevatorTabBtn = () => {
-            if (typeof closeRightMenuSubPanelClient === "function") {
-              closeRightMenuSubPanelClient(true);
+
+          const focusActiveElevatorTabBtn = (forceCloseSubPanel = false) => {
+            if (typeof window.rememberRightMenuSubFocusClient === "function") {
+              window.rememberRightMenuSubFocusClient(currentSpatialEl);
+            }
+            // Auf schmalen Bildschirmen (<= 720px) ist .tv-elevator-main-col bei geöffnetem Subpanel ausgeblendet -> Subpanel schließen.
+            // Auf Desktop/TV bleibt die Split-View offen, damit man mit minimalen Klicks zwischen Merkliste/Zuletzt/Suche wechseln kann!
+            if (forceCloseSubPanel || !isMainColVisible) {
+              if (typeof closeRightMenuSubPanelClient === "function") {
+                closeRightMenuSubPanelClient(true);
+                return true;
+              }
+            }
+            const activeTabBtn =
+              document.getElementById(state.rightMenuTab === "recent" ? "tvElevBtnRecent" : "tvElevBtnWishlist") ||
+              document.getElementById("tvElevBtnSearch");
+            if (activeTabBtn && isRmItemVisible(activeTabBtn)) {
+              window._rmPrefXSubCtrl = null;
+              setSpatialFocus(activeTabBtn, false, "right");
               return true;
             }
-            const activeTabBtn = document.getElementById(state.rightMenuTab === "recent" ? "tvElevBtnRecent" : "tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch");
-            if (activeTabBtn) {
-              setSpatialFocus(activeTabBtn, false, "right");
+            if (typeof closeRightMenuSubPanelClient === "function") {
+              closeRightMenuSubPanelClient(true);
               return true;
             }
             return false;
           };
 
-          if (!inRightMenuSubPanel) {
-            const elevBtns = Array.from(document.querySelectorAll("#tvQuickJumpElevator .tv-elevator-main-col .tv-elevator-btn")).filter(el => !el.disabled);
-            const eIdx = elevBtns.indexOf(currentSpatialEl);
-            if (dir === "up" || dir === "down") {
+          const elevBtns = mainColEl && isMainColVisible
+            ? Array.from(mainColEl.querySelectorAll(".tv-elevator-btn")).filter(isRmItemVisible)
+            : [];
+          const entriesMountEl = document.getElementById("rmEntriesScrollMount");
+          const getSubPanelControlElements = () => {
+            if (!subPanelEl) return [];
+            return Array.from(subPanelEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
+              if (!isRmItemVisible(el)) return false;
+              if (entriesMountEl && entriesMountEl.contains(el)) return false;
+              return true;
+            });
+          };
+
+          const inRightHeader = Boolean(rightHeaderEl && rightHeaderEl.contains(currentSpatialEl));
+          if (inRightHeader) {
+            if (dir === "right") {
+              returnFocusToCatalogFromRightMenu();
+              return;
+            }
+            if (dir === "left") {
+              if (hasSubPanelVisible) {
+                if (typeof window.focusRightMenuSubPanelBestTarget === "function" && window.focusRightMenuSubPanelBestTarget(false)) {
+                  return;
+                }
+                const subRows = groupRmItemsIntoRows(getSubPanelControlElements());
+                if (subRows.length > 0) {
+                  setSpatialFocus(subRows[0][0].el, false, "left");
+                }
+              }
+              return;
+            }
+            if (dir === "down") {
+              if ((window._rmHeaderReturnCol === "sub" || !isMainColVisible) && hasSubPanelVisible) {
+                const subRows = groupRmItemsIntoRows(getSubPanelControlElements());
+                if (subRows.length > 0) {
+                  setSpatialFocus(subRows[0][0].el, false, "down");
+                  return;
+                }
+                if (typeof window.focusRightMenuSubPanelBestTarget === "function") {
+                  window.focusRightMenuSubPanelBestTarget(false);
+                  return;
+                }
+              }
               if (elevBtns.length > 0) {
-                const nextEIdx = dir === "down"
-                  ? ((eIdx + 1) % elevBtns.length)
-                  : ((eIdx - 1 + elevBtns.length) % elevBtns.length);
-                setSpatialFocus(elevBtns[nextEIdx], false, dir);
+                setSpatialFocus(elevBtns[0], false, "down");
+                return;
+              }
+              if (hasSubPanelVisible && typeof window.focusRightMenuSubPanelBestTarget === "function") {
+                window.focusRightMenuSubPanelBestTarget(false);
+              }
+              return;
+            }
+            if (dir === "up") return;
+          }
+
+          if (!inRightMenuSubPanel && isMainColVisible) {
+            const eIdx = elevBtns.indexOf(currentSpatialEl);
+            if (dir === "down") {
+              if (eIdx >= 0 && eIdx + 1 < elevBtns.length) {
+                setSpatialFocus(elevBtns[eIdx + 1], false, "down");
+              } else if (eIdx === -1 && elevBtns.length > 0) {
+                setSpatialFocus(elevBtns[0], false, "down");
+              }
+              return;
+            }
+            if (dir === "up") {
+              if (eIdx > 0) {
+                setSpatialFocus(elevBtns[eIdx - 1], false, "up");
+              } else if (rightHeaderCloseBtn && isRmItemVisible(rightHeaderCloseBtn)) {
+                window._rmHeaderReturnCol = "main";
+                setSpatialFocus(rightHeaderCloseBtn, false, "up");
               }
               return;
             }
@@ -98805,13 +99178,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
                 toggleRightMenuSubPanelClient(rmTab, true);
                 return;
               }
-              if (elevContainer && elevContainer.classList.contains("has-subpanel")) {
-                const subPanelEl = document.getElementById("rightMenuSubPanel");
-                const firstSubTarget = subPanelEl
-                  ? (subPanelEl.querySelector(".rm-entry-card") || subPanelEl.querySelector(".rm-ctrl-select") || subPanelEl.querySelector(".rm-ctrl-input") || subPanelEl.querySelector(".btn"))
-                  : null;
-                if (firstSubTarget) {
-                  setSpatialFocus(firstSubTarget, false, "left");
+              if (hasSubPanelVisible) {
+                if (typeof window.focusRightMenuSubPanelBestTarget === "function" && window.focusRightMenuSubPanelBestTarget(false)) {
                   return;
                 }
               }
@@ -98821,18 +99189,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
               returnFocusToCatalogFromRightMenu();
               return;
             }
-          } else {
-            const subPanelEl = document.getElementById("rightMenuSubPanel");
-            const entriesMountEl = document.getElementById("rmEntriesScrollMount");
+          } else if (inRightMenuSubPanel && hasSubPanelVisible) {
             const isInEntriesMount = Boolean(entriesMountEl && entriesMountEl.contains(currentSpatialEl));
-            const getSubPanelControlElements = () => {
-              if (!subPanelEl) return [];
-              const listSet = new Set(list);
-              return Array.from(subPanelEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
-                if (!el || !listSet.has(el)) return false;
-                if (entriesMountEl && entriesMountEl.contains(el)) return false;
-                return el.offsetParent !== null;
-              });
+            const rememberRmFocus = (el) => {
+              if (typeof window.rememberRightMenuSubFocusClient === "function") {
+                window.rememberRightMenuSubFocusClient(el);
+              }
             };
 
             // O(1)-Navigation direkt auf der Eintragsliste (.rm-entry-card / #rmLoadMoreBtn) – kein teurer Geometrie-Scan!
@@ -98864,6 +99226,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
                   }
                   if (nextSib) {
                     setSpatialFocus(nextSib, true, "down");
+                    rememberRmFocus(nextSib);
                     return;
                   }
                 }
@@ -98876,11 +99239,26 @@ import { AsyncLocalStorage } from "node:async_hooks";
                 }
                 if (prevSib) {
                   setSpatialFocus(prevSib, true, "up");
+                  rememberRmFocus(prevSib);
                   return;
                 }
                 const ctrlEls = getSubPanelControlElements();
-                if (ctrlEls.length > 0) {
-                  setSpatialFocus(ctrlEls[ctrlEls.length - 1], false, "up");
+                if (window._lastRmControlBeforeEntries && ctrlEls.includes(window._lastRmControlBeforeEntries)) {
+                  const retCtrl = window._lastRmControlBeforeEntries;
+                  window._lastRmControlBeforeEntries = null;
+                  setSpatialFocus(retCtrl, false, "up");
+                  rememberRmFocus(retCtrl);
+                  return;
+                }
+                const ctrlRows = groupRmItemsIntoRows(ctrlEls);
+                if (ctrlRows.length > 0) {
+                  const bottomRow = ctrlRows[ctrlRows.length - 1];
+                  const targetCtrl = bottomRow[0].el;
+                  setSpatialFocus(targetCtrl, false, "up");
+                  rememberRmFocus(targetCtrl);
+                } else if (rightHeaderCloseBtn && isRmItemVisible(rightHeaderCloseBtn)) {
+                  window._rmHeaderReturnCol = "sub";
+                  setSpatialFocus(rightHeaderCloseBtn, false, "up");
                 }
                 return;
               }
@@ -98889,17 +99267,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
                   const inlineBtns = Array.from(hostCard.querySelectorAll(".btn")).filter(b => !b.disabled && b.offsetParent !== null);
                   if (!isInsideCardBtn && inlineBtns.length > 0) {
                     setSpatialFocus(inlineBtns[0], false, "right");
+                    rememberRmFocus(inlineBtns[0]);
                     return;
                   }
                   if (isInsideCardBtn) {
                     const bIdx = inlineBtns.indexOf(currentSpatialEl);
                     if (bIdx !== -1 && bIdx + 1 < inlineBtns.length) {
                       setSpatialFocus(inlineBtns[bIdx + 1], false, "right");
+                      rememberRmFocus(inlineBtns[bIdx + 1]);
                       return;
                     }
                   }
                 }
-                focusActiveElevatorTabBtn();
+                focusActiveElevatorTabBtn(false);
                 return;
               }
               if (dir === "left") {
@@ -98908,72 +99288,88 @@ import { AsyncLocalStorage } from "node:async_hooks";
                   const bIdx = inlineBtns.indexOf(currentSpatialEl);
                   if (bIdx > 0) {
                     setSpatialFocus(inlineBtns[bIdx - 1], false, "left");
+                    rememberRmFocus(inlineBtns[bIdx - 1]);
                   } else {
                     setSpatialFocus(hostCard, false, "left");
+                    rememberRmFocus(hostCard);
                   }
                 }
                 return;
               }
             } else {
-              // Navigation im kleinen Kopf-/Filterbereich des Subpanels (nur ~6-12 Elemente, O(N) ohne Eintrags-Scan)
+              // Deterministische Zeilen-Navigation im Kopf-/Filterbereich des Subpanels
               const ctrlEls = getSubPanelControlElements();
-              const curSubBox = getSpatialLayoutBox(currentSpatialEl);
-              const curSubCx = curSubBox.left + curSubBox.width / 2;
-              const curSubCy = curSubBox.top + curSubBox.height / 2;
-              if (dir === "left" || dir === "right") {
-                const sameRow = ctrlEls.filter(cand => {
-                  const r = getSpatialLayoutBox(cand);
-                  const vOverlap = Math.min(curSubBox.bottom, r.bottom) - Math.max(curSubBox.top, r.top);
-                  return vOverlap > 4 || Math.abs((r.top + r.height / 2) - curSubCy) < Math.max(curSubBox.height, r.height) * 0.65;
-                }).sort((a, b) => getSpatialLayoutBox(a).left - getSpatialLayoutBox(b).left);
-                const rIdx = sameRow.indexOf(currentSpatialEl);
-                if (rIdx !== -1) {
-                  const nextIdx = dir === "right" ? rIdx + 1 : rIdx - 1;
-                  if (nextIdx >= 0 && nextIdx < sameRow.length) {
-                    setSpatialFocus(sameRow[nextIdx], false, dir);
+              const ctrlRows = groupRmItemsIntoRows(ctrlEls);
+              let rIdx = -1;
+              let cIdx = -1;
+              for (let r = 0; r < ctrlRows.length; r++) {
+                const c = ctrlRows[r].findIndex(it => it.el === currentSpatialEl);
+                if (c !== -1) { rIdx = r; cIdx = c; break; }
+              }
+              if (rIdx !== -1) {
+                const curItem = ctrlRows[rIdx][cIdx];
+                if (dir === "left" || dir === "right") {
+                  window._rmPrefXSubCtrl = null;
+                  const nextIdx = dir === "right" ? cIdx + 1 : cIdx - 1;
+                  if (nextIdx >= 0 && nextIdx < ctrlRows[rIdx].length) {
+                    const nextCtrl = ctrlRows[rIdx][nextIdx].el;
+                    setSpatialFocus(nextCtrl, false, dir);
+                    rememberRmFocus(nextCtrl);
                     return;
                   }
-                }
-                if (dir === "right") {
-                  focusActiveElevatorTabBtn();
-                }
-                return;
-              }
-              if (dir === "down") {
-                const lowerCtrls = ctrlEls.filter(cand => cand !== currentSpatialEl && getSpatialLayoutBox(cand).top >= curSubBox.bottom - 4);
-                if (lowerCtrls.length > 0) {
-                  let bestLow = lowerCtrls[0];
-                  let bestDist = Infinity;
-                  for (let i = 0; i < lowerCtrls.length; i++) {
-                    const r = getSpatialLayoutBox(lowerCtrls[i]);
-                    const d = Math.abs((r.left + r.width / 2) - curSubCx) + Math.abs(r.top - curSubBox.bottom) * 2.4;
-                    if (d < bestDist) { bestDist = d; bestLow = lowerCtrls[i]; }
+                  if (dir === "right") {
+                    focusActiveElevatorTabBtn(false);
                   }
-                  setSpatialFocus(bestLow, false, "down");
                   return;
                 }
-                const firstEntry = entriesMountEl ? entriesMountEl.querySelector(".rm-entry-card, #rmLoadMoreBtn") : null;
-                if (firstEntry) {
-                  setSpatialFocus(firstEntry, true, "down");
-                }
-                return;
-              }
-              if (dir === "up") {
-                const higherCtrls = ctrlEls.filter(cand => cand !== currentSpatialEl && getSpatialLayoutBox(cand).bottom <= curSubBox.top + 4);
-                if (higherCtrls.length > 0) {
-                  let bestHigh = higherCtrls[0];
-                  let bestDist = Infinity;
-                  for (let i = 0; i < higherCtrls.length; i++) {
-                    const r = getSpatialLayoutBox(higherCtrls[i]);
-                    const d = Math.abs((r.left + r.width / 2) - curSubCx) + Math.abs(curSubBox.top - r.bottom) * 2.4;
-                    if (d < bestDist) { bestDist = d; bestHigh = higherCtrls[i]; }
+                if (dir === "down") {
+                  const prefX = (typeof window._rmPrefXSubCtrl === "number") ? window._rmPrefXSubCtrl : curItem.cx;
+                  window._rmPrefXSubCtrl = prefX;
+                  if (rIdx + 1 < ctrlRows.length) {
+                    const nextRowCtrl = pickRmClosestByX(ctrlRows[rIdx + 1], prefX);
+                    if (nextRowCtrl) {
+                      setSpatialFocus(nextRowCtrl, false, "down");
+                      rememberRmFocus(nextRowCtrl);
+                      return;
+                    }
                   }
-                  setSpatialFocus(bestHigh, false, "up");
+                  const firstEntry = entriesMountEl ? entriesMountEl.querySelector(".rm-entry-card, #rmLoadMoreBtn") : null;
+                  if (firstEntry && isRmItemVisible(firstEntry)) {
+                    window._lastRmControlBeforeEntries = currentSpatialEl;
+                    setSpatialFocus(firstEntry, true, "down");
+                    rememberRmFocus(firstEntry);
+                  }
+                  return;
                 }
-                return;
+                if (dir === "up") {
+                  const prefX = (typeof window._rmPrefXSubCtrl === "number") ? window._rmPrefXSubCtrl : curItem.cx;
+                  window._rmPrefXSubCtrl = prefX;
+                  if (rIdx > 0) {
+                    const prevRowCtrl = pickRmClosestByX(ctrlRows[rIdx - 1], prefX);
+                    if (prevRowCtrl) {
+                      setSpatialFocus(prevRowCtrl, false, "up");
+                      rememberRmFocus(prevRowCtrl);
+                      return;
+                    }
+                  } else if (rightHeaderCloseBtn && isRmItemVisible(rightHeaderCloseBtn)) {
+                    window._rmHeaderReturnCol = "sub";
+                    setSpatialFocus(rightHeaderCloseBtn, false, "up");
+                  }
+                  return;
+                }
               }
             }
           }
+
+          // Sicherheits-Fallback innerhalb des rechten Menüs (z. B. nach responsivem Resize oder ausgeblendetem Main-Panel)
+          if (hasSubPanelVisible && typeof window.focusRightMenuSubPanelBestTarget === "function") {
+            if (window.focusRightMenuSubPanelBestTarget(false)) return;
+          }
+          const fallbackRm = (elevBtns[0]) || (rightHeaderCloseBtn && isRmItemVisible(rightHeaderCloseBtn) ? rightHeaderCloseBtn : null);
+          if (fallbackRm) {
+            setSpatialFocus(fallbackRm, false, dir);
+          }
+          return;
         }
 
         // Sidebar-Header wird bereits im zentralen 2D-Sidebar-Engine-Block behandelt.
@@ -101041,6 +101437,184 @@ import { AsyncLocalStorage } from "node:async_hooks";
           }
         }
 
+        // Tastatur- & TV-Power-Funktionen bei geöffnetem rechtem Schnellmenü (#tvQuickJumpElevator):
+        // Tab-Fokusfalle, Home/End, PageUp/PageDown (6er-Sprung + Auto-Nachladen), Leertaste/Play = Direkt-Trailer, Entf = Eintrag entfernen, A–Z = Buchstabensprung!
+        const elevForKeys = document.getElementById("tvQuickJumpElevator");
+        const isRightSidebarTopForKeys = Boolean(
+          !isTypingInInput &&
+          !isLeftSidebarTopForKeys &&
+          elevForKeys &&
+          !elevForKeys.classList.contains("is-dismissed") &&
+          (
+            elevForKeys.classList.contains("has-subpanel") ||
+            elevForKeys.classList.contains("is-visible") ||
+            elevForKeys.classList.contains("is-hover-expanded") ||
+            (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))
+          ) &&
+          !document.getElementById("modalRoot")?.firstElementChild &&
+          !document.getElementById("customDialogRoot")?.firstElementChild &&
+          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
+          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
+          !document.getElementById("lightboxRoot")?.firstElementChild &&
+          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+        );
+        if (isRightSidebarTopForKeys) {
+          const rmSub = document.getElementById("rightMenuSubPanel");
+          const rmMainCol = elevForKeys.querySelector(".tv-elevator-main-col");
+          const rmEntriesMount = document.getElementById("rmEntriesScrollMount");
+          const rmVisibleAll = getVisibleFocusables().filter(el => elevForKeys.contains(el));
+
+          if (ev.key === "Tab" && rmVisibleAll.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const curIdx = rmVisibleAll.indexOf(currentSpatialEl);
+            const nextIdx = ev.shiftKey
+              ? (curIdx <= 0 ? rmVisibleAll.length - 1 : curIdx - 1)
+              : (curIdx === -1 || curIdx >= rmVisibleAll.length - 1 ? 0 : curIdx + 1);
+            setSpatialFocus(rmVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
+            return;
+          }
+
+          const inRmSubKey = Boolean(rmSub && currentSpatialEl && rmSub.contains(currentSpatialEl));
+          const inRmEntriesKey = Boolean(rmEntriesMount && currentSpatialEl && rmEntriesMount.contains(currentSpatialEl));
+          const rmActiveColEl = inRmSubKey
+            ? rmSub
+            : ((rmMainCol && rmMainCol.offsetParent !== null) ? rmMainCol : rmSub);
+          const rmColItems = rmActiveColEl ? rmVisibleAll.filter(el => rmActiveColEl.contains(el)) : rmVisibleAll;
+
+          if (ev.key === "Home") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (inRmEntriesKey && rmEntriesMount) {
+              const firstEntry = rmEntriesMount.querySelector(".rm-entry-card");
+              if (firstEntry && currentSpatialEl !== firstEntry) {
+                setSpatialFocus(firstEntry, true, "up");
+                return;
+              }
+            }
+            if (rmColItems.length > 0) {
+              setSpatialFocus(rmColItems[0], true, "up");
+            }
+            return;
+          }
+          if (ev.key === "End") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (inRmSubKey && rmEntriesMount) {
+              const entries = Array.from(rmEntriesMount.querySelectorAll(".rm-entry-card, #rmLoadMoreBtn")).filter(el => el.offsetParent !== null);
+              if (entries.length > 0) {
+                setSpatialFocus(entries[entries.length - 1], true, "down");
+                return;
+              }
+            }
+            if (rmColItems.length > 0) {
+              setSpatialFocus(rmColItems[rmColItems.length - 1], true, "down");
+            }
+            return;
+          }
+          if (ev.key === "PageDown" || ev.key === "ChannelDown" || isMediaFastForwardKeyClient(ev)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (inRmSubKey) {
+              for (let s = 0; s < 6; s++) moveSpatialFocus("down", false, true);
+            } else if (rmColItems.length > 0) {
+              setSpatialFocus(rmColItems[rmColItems.length - 1], false, "down");
+            }
+            return;
+          }
+          if (ev.key === "PageUp" || ev.key === "ChannelUp" || isMediaRewindKeyClient(ev)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (inRmEntriesKey && rmEntriesMount) {
+              const firstEntry = rmEntriesMount.querySelector(".rm-entry-card");
+              if (firstEntry && currentSpatialEl !== firstEntry) {
+                for (let s = 0; s < 6; s++) {
+                  if (!currentSpatialEl || currentSpatialEl === firstEntry || !rmEntriesMount.contains(currentSpatialEl)) break;
+                  const hostNow = currentSpatialEl.classList.contains("rm-entry-card") ? currentSpatialEl : currentSpatialEl.closest(".rm-entry-card");
+                  if (hostNow === firstEntry) {
+                    setSpatialFocus(firstEntry, true, "up");
+                    break;
+                  }
+                  moveSpatialFocus("up", false, true);
+                  if (currentSpatialEl && !rmEntriesMount.contains(currentSpatialEl)) {
+                    setSpatialFocus(firstEntry, true, "up");
+                    break;
+                  }
+                }
+                return;
+              }
+            }
+            if (inRmSubKey) {
+              for (let s = 0; s < 6; s++) moveSpatialFocus("up", false, true);
+            } else if (rmColItems.length > 0) {
+              setSpatialFocus(rmColItems[0], false, "up");
+            }
+            return;
+          }
+
+          const curRmEntryCard = currentSpatialEl && currentSpatialEl.closest
+            ? currentSpatialEl.closest("#rightMenuSubPanel .rm-entry-card")
+            : null;
+          const isRmSpaceKey = (ev.code === "Space" || ev.key === " ") && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+          if ((isRmSpaceKey || isMediaPlayPauseKeyClient(ev)) && curRmEntryCard) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat && typeof playInstantTrailerFromCard === "function") {
+              const tc = curRmEntryCard.getAttribute("data-rm-tc") || "m";
+              const tid = Number(curRmEntryCard.getAttribute("data-rm-id") || 0);
+              const tTitle = curRmEntryCard.getAttribute("data-rm-title") || "";
+              const tPoster = curRmEntryCard.getAttribute("data-rm-poster") || "";
+              if (tid > 0) {
+                if (typeof closeRightMenuOverlayClient === "function") closeRightMenuOverlayClient(null, true);
+                playInstantTrailerFromCard(null, tc, tid, tTitle, tPoster);
+              }
+            }
+            return;
+          }
+          if (ev.key === "Delete" && curRmEntryCard && !ev.repeat) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const uid = curRmEntryCard.getAttribute("data-rm-uid") || "";
+            const tc = curRmEntryCard.getAttribute("data-rm-tc") || "m";
+            const tid = Number(curRmEntryCard.getAttribute("data-rm-id") || 0);
+            if (state.rightMenuTab === "wishlist" && uid && typeof deleteWishlistItemFromRightMenuClient === "function") {
+              deleteWishlistItemFromRightMenuClient(null, uid);
+            } else if (state.rightMenuTab === "recent" && tid > 0 && typeof removeRecentViewedItem === "function") {
+              removeRecentViewedItem(null, tc, tid);
+            }
+            return;
+          }
+          if (isRmSpaceKey && currentSpatialEl && elevForKeys.contains(currentSpatialEl)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) handleSpatialConfirmAction();
+            return;
+          }
+          if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key && ev.key.length === 1 && /[a-zA-Z0-9äöüÄÖÜß]/.test(ev.key)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (inRmSubKey && rmEntriesMount) {
+              const ch = ev.key.toLowerCase();
+              const cards = Array.from(rmEntriesMount.querySelectorAll(".rm-entry-card")).filter(el => el.offsetParent !== null);
+              const matches = cards.filter(c => {
+                const rawTitle = (c.getAttribute("data-rm-title") || c.textContent || "").trim().toLowerCase();
+                return rawTitle.startsWith(ch);
+              });
+              if (matches.length > 0) {
+                const curMatchIdx = curRmEntryCard ? matches.indexOf(curRmEntryCard) : -1;
+                const nextCard = matches[(curMatchIdx + 1) % matches.length];
+                if (nextCard) {
+                  setSpatialFocus(nextCard, true, "down");
+                  if (typeof window.rememberRightMenuSubFocusClient === "function") {
+                    window.rememberRightMenuSubFocusClient(nextCard);
+                  }
+                }
+              }
+            }
+            return;
+          }
+        }
+
         // Fire TV / Smart-TV Fernbedienung & Tastatur Schnell-Tasten: Rewind/FastForward, Play/Pause, Menü, PageUp/PageDown, Home/End & Leertaste auf Cover (KEINE Buchstaben-Shortcuts!)
         if (!isTypingInInput) {
           if (ev.key === "PageDown" || ev.key === "ChannelDown" || isMediaFastForwardKeyClient(ev)) {
@@ -101177,9 +101751,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
             const nextBtn = document.getElementById("modalAdjNextBtn");
             if (nextBtn) { ev.preventDefault(); nextBtn.click(); return; }
           }
-          if (isSearchInpFocused) {
+          const isRmInputFocused = Boolean(
+            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
+          );
+          if (isSearchInpFocused || isRmInputFocused) {
             const valLen = (activeEl.value || "").length;
-            const atEnd = valLen === 0 || activeEl.selectionEnd === valLen;
+            let atEnd = valLen === 0;
+            if (!atEnd) {
+              try {
+                if (activeEl.selectionEnd !== null && activeEl.selectionEnd !== undefined) {
+                  atEnd = activeEl.selectionEnd === valLen;
+                }
+              } catch (_selErr) {}
+            }
             if (!atEnd) return;
             if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
@@ -101215,9 +101799,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
             const prevBtn = document.getElementById("modalAdjPrevBtn");
             if (prevBtn) { ev.preventDefault(); prevBtn.click(); return; }
           }
-          if (isSearchInpFocused) {
+          const isRmInputFocused = Boolean(
+            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
+          );
+          if (isSearchInpFocused || isRmInputFocused) {
             const valLen = (activeEl.value || "").length;
-            const atStart = valLen === 0 || activeEl.selectionStart === 0;
+            let atStart = valLen === 0;
+            if (!atStart) {
+              try {
+                if (activeEl.selectionStart !== null && activeEl.selectionStart !== undefined) {
+                  atStart = activeEl.selectionStart === 0;
+                }
+              } catch (_selErr) {}
+            }
             if (!atStart) return;
             if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
@@ -101261,7 +101855,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
             return;
           }
           ev.preventDefault();
-          if (isSearchInpFocused && !acOpen) {
+          const isRmInputFocusedDown = Boolean(
+            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
+          );
+          if ((isSearchInpFocused && !acOpen) || isRmInputFocusedDown) {
             if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
           } else if (activeTag === "SELECT") {
@@ -101316,13 +101913,32 @@ import { AsyncLocalStorage } from "node:async_hooks";
             return;
           }
           ev.preventDefault();
-          if (isSearchInpFocused && !acOpen) {
+          const isRmInputFocusedUp = Boolean(
+            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
+          );
+          if ((isSearchInpFocused && !acOpen) || isRmInputFocusedUp) {
             if (currentSpatialEl !== activeEl) setSpatialFocus(activeEl, false);
             activeEl.blur();
           } else if (activeTag === "SELECT") {
             activeEl.blur();
           }
           handleVerticalDirectionStepWithTurboClient("up", isEffectiveUpRepeat);
+          return;
+        }
+
+        // In Filter-Inputs des rechten Menüs beendet Enter/OK sauber die Texteingabe, damit D-Pad/Pfeiltasten direkt wieder navigieren!
+        if (
+          isConfirmSelectKeyClient(ev) &&
+          isTypingInInput &&
+          activeEl &&
+          activeEl.closest &&
+          activeEl.closest("#rightMenuSubPanel")
+        ) {
+          ev.preventDefault();
+          if (!ev.repeat) {
+            activeEl.blur();
+            setSpatialFocus(activeEl, false);
+          }
           return;
         }
 
@@ -101374,7 +101990,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
           const dialogOpen = Boolean(document.getElementById("customDialogRoot")?.firstElementChild);
           const subModalOpen = Boolean(document.getElementById("subModalOverlayRoot")?.firstElementChild);
-          const rmOpen = Boolean(document.getElementById("tvQuickJumpElevator")?.classList.contains("has-subpanel"));
+          const elevForType = document.getElementById("tvQuickJumpElevator");
+          const rmOpen = Boolean(
+            elevForType &&
+            !elevForType.classList.contains("is-dismissed") &&
+            (elevForType.classList.contains("has-subpanel") || elevForType.classList.contains("is-visible") || elevForType.classList.contains("is-hover-expanded"))
+          );
           if (!modalOpen && !dialogOpen && !subModalOpen && !rmOpen && !state.sidebarOpen) {
             const sInp = document.getElementById("searchInput");
             if (sInp) {
