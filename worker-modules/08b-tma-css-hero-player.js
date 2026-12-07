@@ -3128,6 +3128,7 @@
         overflow-x: hidden;
         -webkit-overflow-scrolling: touch;
         overscroll-behavior-y: contain;
+        overflow-anchor: none;
         touch-action: pan-y;
         padding: 0;
         scroll-padding-top: calc(var(--sticky-header-height, 54px) + 18px);
@@ -6950,6 +6951,7 @@
       body[data-device="tv"]:not([data-theme="light"]) .catalog-focus-info-bar,
       body[data-device="tv"]:not([data-theme="light"]) .lightbox-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator,
+      body[data-device="tv"]:not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock {
         background-color: rgba(19, 21, 26, 0.97);
       }
@@ -6962,12 +6964,15 @@
       body[data-device="tv"][data-theme="light"] .floating-filter-bar,
       body[data-device="tv"][data-theme="light"] .catalog-focus-info-bar,
       body[data-device="tv"][data-theme="light"] .tv-quick-jump-elevator,
+      body[data-device="tv"][data-theme="light"] .tv-elevator-subpanel,
       body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock {
         background-color: rgba(255, 255, 255, 0.97);
       }
       body[data-device="tv"] .tv-quick-jump-elevator,
+      body[data-device="tv"] .tv-elevator-subpanel,
       body[data-device="tv"] .elevator-backdrop {
         transition: none !important;
+        animation: none !important;
       }
       body[data-device="tv"] .rm-entry-card {
         content-visibility: visible !important;
@@ -7145,10 +7150,12 @@
       body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar {
         background: rgba(8, 13, 24, 0.94);
       }
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer {
+      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer,
+      body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator {
         background: rgba(10, 16, 30, 0.97);
       }
       body[data-device="tv"]:not([data-theme="light"]) .sidebar-backdrop,
+      body[data-device="tv"]:not([data-theme="light"]) .elevator-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .submodal-backdrop {
         background: rgba(2, 6, 18, 0.84);
       }
@@ -7364,7 +7371,9 @@
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-visible,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.has-subpanel,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-hover-expanded {
-        right: var(--tv-os-x, 0px);
+        padding-right: var(--tv-os-x, 0px);
+        padding-top: var(--tv-os-y, 0px);
+        padding-bottom: var(--tv-os-y, 0px);
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) #hudToast {
         bottom: calc(18px + var(--tv-os-y, 0px));
@@ -7467,6 +7476,7 @@
       body[data-perf="lite"]:not([data-device="tv"]) .page-jump-modal-backdrop,
       body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-backdrop,
       body[data-perf="lite"]:not([data-device="tv"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]) .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"]) #tvSofaRemoteDock,
       body[data-perf="lite"]:not([data-device="tv"]) #controllerHudBar,
       body[data-perf="lite"]:not([data-device="tv"]) #hudToast,
@@ -7500,6 +7510,8 @@
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) header,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-drawer,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .floating-filter-bar,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-sticky-mini-header,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-autocomplete-box,
@@ -7514,6 +7526,8 @@
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-drawer,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .floating-filter-bar,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-autocomplete-box,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
@@ -7586,6 +7600,11 @@
         .modal,
         .modal-backdrop,
         .sidebar-drawer,
+        .sidebar-right-subpanel,
+        .tv-quick-jump-elevator,
+        .tv-elevator-subpanel,
+        .elevator-backdrop,
+        .sidebar-backdrop,
         .btn,
         .ff-tab-btn,
         .f-pill,
@@ -8006,14 +8025,37 @@
     <div id="catalogEdgeTriggerRight" class="catalog-edge-trigger-right" onclick="cancelSideMenuHoverTimersClient();openRightMenuOverlayClient(true)" onmouseenter="scheduleRightEdgeHoverOpenClient()" onmouseleave="cancelRightEdgeHoverOpenClient()" title="Schnellmenü öffnen" aria-label="Schnellmenü öffnen">
       <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 3.25L5.25 8L10 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
-    <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Katalog-Navigation">
-      <div id="rightMenuSubPanel" class="tv-elevator-subpanel" aria-live="polite"></div>
-      <div class="tv-elevator-main-col">
-        <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></button>
-        <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></button>
-        <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></button>
-        <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
-        <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+    <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Schnellmenü & Sammlungen">
+      <div class="sidebar-header right-sidebar-header">
+        <button type="button" id="rightSidebarHeaderCloseBtn" class="btn close-slate" onclick="closeRightMenuOverlayClient(event, true)" title="Schnellmenü schließen" aria-label="Schnellmenü schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <span class="right-sidebar-header-title">
+          <svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          <span>Schnellmenü</span>
+        </span>
+      </div>
+      <div class="sidebar-columns-wrap right-sidebar-columns-wrap">
+        <div id="rightMenuSubPanel" class="tv-elevator-subpanel" aria-live="polite"></div>
+        <div class="tv-elevator-main-col">
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Navigation</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></span></button>
+              <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></span></button>
+              <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></span></button>
+            </div>
+          </div>
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Sammlungen</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span></span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
+              <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span></span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+            </div>
+          </div>
+        </div>
       </div>
     </nav>
     <div id="elevatorBackdrop" class="elevator-backdrop" onclick="closeRightMenuOverlayClient(event, true)" aria-hidden="true"></div>

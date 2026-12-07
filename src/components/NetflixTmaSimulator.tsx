@@ -429,12 +429,16 @@ export function useMouseDragScroll(
         ) {
           return true;
         }
-        // Inside the open Hero Slider (when not inside an expanded description box), let useSwipeable handle rubber-band/slide gestures
+        // Inside the open Hero Slider or open Detail Stage (when not inside an expanded description box), let curtain/tap gestures handle it
         const inOpenHero =
           Boolean(el.closest('.hero, #heroStageWrapEl')) &&
           !doc.body?.classList.contains('hero-scrolled-past') &&
           !el.closest('.expandable-desc-box.is-expanded');
-        if (inOpenHero) return true;
+        const inOpenDetailStage =
+          Boolean(el.closest('#detailHeroStageEl')) &&
+          !doc.body?.classList.contains('detail-scrolled') &&
+          !el.closest('.expandable-desc-box.is-expanded');
+        if (inOpenHero || inOpenDetailStage) return true;
         return false;
       };
 
@@ -494,8 +498,12 @@ export function useMouseDragScroll(
             momentumRafId = 0;
             return;
           }
-          // When scrolling up in the main window and reaching top (scrollY <= 0), stop momentum so rubber-band guard takes over cleanly
+          // When scrolling up in the main window or modal-backdrop and reaching top (scrollY/scrollTop <= 0), stop momentum cleanly
           if (target === win && vy < 0 && (win.scrollY || win.pageYOffset || 0) <= 0) {
+            momentumRafId = 0;
+            return;
+          }
+          if (target !== win && vy < 0 && (target as HTMLElement).scrollTop <= 0) {
             momentumRafId = 0;
             return;
           }

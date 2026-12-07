@@ -5280,6 +5280,9 @@
       let detailSnapAnimatingUntil = 0;
       let detailMomentumDrainActive = false;
       let detailMomentumDrainDir = 0;
+      let detailMomentumDrainStartedAt = 0;
+      let detailMomentumDrainMinAbsDy = 0;
+      let detailScrollZeroLockUntil = 0;
       let detailLastWheelEventAt = 0;
       let detailBounceLockUntil = 0;
       let detailBounceLockTimer = null;
@@ -5327,6 +5330,9 @@
         detailSnapAnimatingUntil = 0;
         detailMomentumDrainActive = false;
         detailMomentumDrainDir = 0;
+        detailMomentumDrainStartedAt = 0;
+        detailMomentumDrainMinAbsDy = 0;
+        detailScrollZeroLockUntil = 0;
         detailBounceLockUntil = 0;
         if (detailWheelDecayTimer) {
           clearTimeout(detailWheelDecayTimer);
@@ -5397,10 +5403,16 @@
         }
 
         const nowMs = Date.now();
+        const animDurMs = isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420;
         detailMomentumDrainActive = true;
         detailMomentumDrainDir = goingToBody ? 1 : -1;
+        detailMomentumDrainStartedAt = nowMs;
+        detailMomentumDrainMinAbsDy = 0;
         detailLastWheelEventAt = nowMs;
-        detailSnapAnimatingUntil = nowMs + (isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420);
+        detailSnapAnimatingUntil = nowMs + animDurMs;
+        detailScrollZeroLockUntil = (goingToBody && scrollTargetId && scrollTargetId !== "detailContentBodyEl")
+          ? 0
+          : (nowMs + animDurMs + 40);
 
         const bodyEl = document.getElementById("detailContentBodyEl");
         if (isBounceLock) {
@@ -5446,6 +5458,14 @@
           if (modalBackdrop.scrollTop !== 0) {
             modalBackdrop.scrollTop = 0;
           }
+          if (!scrollTargetId || scrollTargetId === "detailContentBodyEl") {
+            requestAnimationFrame(() => {
+              if (detailCurtainCollapsed && detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil) {
+                const liveBd = document.querySelector("#modalRoot .modal-backdrop");
+                if (liveBd && liveBd.scrollTop !== 0) liveBd.scrollTop = 0;
+              }
+            });
+          }
           if (typeof window._triggerDetailBelowFoldNowClient === "function") {
             window._triggerDetailBelowFoldNowClient();
           }
@@ -5461,11 +5481,17 @@
               const liveBackdrop = document.querySelector("#modalRoot .modal-backdrop");
               const targetEl = document.getElementById(scrollTargetId);
               if (!liveBackdrop || !targetEl || !detailCurtainCollapsed) return;
+              const liveCurtain = document.getElementById("detailCurtainShell");
+              const pendingCurtainH = (
+                liveCurtain &&
+                liveCurtain.classList.contains("is-collapsed") &&
+                liveCurtain.offsetHeight > 2
+              ) ? Math.max(0, liveCurtain.offsetHeight) : 0;
               const topBarH = (document.getElementById("topUnifiedBar")?.offsetHeight) || 54;
               const miniH = (document.getElementById("detailStickyMiniHeader")?.offsetHeight) || 48;
               const backdropRect = liveBackdrop.getBoundingClientRect();
               const targetRect = targetEl.getBoundingClientRect();
-              const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - (topBarH + miniH + 14));
+              const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - pendingCurtainH - (topBarH + miniH + 14));
               if (typeof animateContainerScrollTopSmoothClient === "function") {
                 animateContainerScrollTopSmoothClient(liveBackdrop, offsetTop, 320);
               } else {
@@ -5498,7 +5524,12 @@
 
       let detailModalScrollRafPending = false;
       function onDetailModalScrollClient(scrollEl) {
-        if (!scrollEl || detailModalScrollRafPending) return;
+        if (!scrollEl) return;
+        const isZeroLocked = !detailCurtainCollapsed || (detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil);
+        if (isZeroLocked && scrollEl.scrollTop > 0) {
+          scrollEl.scrollTop = 0;
+        }
+        if (detailModalScrollRafPending) return;
         detailModalScrollRafPending = true;
         requestAnimationFrame(() => {
           detailModalScrollRafPending = false;
@@ -5510,6 +5541,9 @@
               document.body.classList.remove("detail-scrolled");
             }
             return;
+          }
+          if (detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil && scrollEl.scrollTop > 0) {
+            scrollEl.scrollTop = 0;
           }
           if (document.body && !document.body.classList.contains("detail-scrolled")) {
             document.body.classList.add("detail-scrolled");
@@ -5970,19 +6004,37 @@
 
         const gapMs = now - detailLastWheelEventAt;
         detailLastWheelEventAt = now;
+        const absDy = Math.abs(dy);
 
         if (now < detailSnapAnimatingUntil) {
+          if (detailMomentumDrainActive && ((detailMomentumDrainDir > 0 && dy > 0) || (detailMomentumDrainDir < 0 && dy < 0)) && absDy > 0) {
+            detailMomentumDrainMinAbsDy = detailMomentumDrainMinAbsDy > 0
+              ? Math.min(detailMomentumDrainMinAbsDy, absDy)
+              : absDy;
+          }
           if (ev.cancelable) ev.preventDefault();
           return;
         }
         if (detailMomentumDrainActive) {
           const sameDir = (detailMomentumDrainDir > 0 && dy > 0) || (detailMomentumDrainDir < 0 && dy < 0);
-          if (sameDir && gapMs < 130) {
+          const drainElapsed = now - detailMomentumDrainStartedAt;
+          const isDeliberateNewBurst =
+            drainElapsed > 360 &&
+            detailMomentumDrainMinAbsDy > 0 &&
+            absDy > Math.max(24, detailMomentumDrainMinAbsDy * 2.2);
+          if (sameDir && gapMs < 230 && drainElapsed < 1600 && !isDeliberateNewBurst) {
+            if (absDy > 0) {
+              detailMomentumDrainMinAbsDy = detailMomentumDrainMinAbsDy > 0
+                ? Math.min(detailMomentumDrainMinAbsDy, absDy)
+                : absDy;
+            }
             if (ev.cancelable) ev.preventDefault();
             return;
           }
           detailMomentumDrainActive = false;
           detailMomentumDrainDir = 0;
+          detailMomentumDrainStartedAt = 0;
+          detailMomentumDrainMinAbsDy = 0;
         }
 
         if (Math.abs(dy) < 1) return;
@@ -6096,9 +6148,21 @@
           resetDetailCurtainResistancePreviewClient();
           return;
         }
-        if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
         const nowPerf = performance.now();
-        if (nowPerf < detailBounceLockUntil || !isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) {
+        const nowMsTouch = Date.now();
+        if (
+          (nowPerf < detailBounceLockUntil || nowMsTouch < detailSnapAnimatingUntil || (detailScrollZeroLockUntil > 0 && nowMsTouch < detailScrollZeroLockUntil)) &&
+          isDetailCurtainCouplingActiveClient() &&
+          ev.target && typeof ev.target.closest === "function" && ev.target.closest("#modalRoot .modal-backdrop")
+        ) {
+          if (ev.cancelable) ev.preventDefault();
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          resetDetailCurtainResistancePreviewClient();
+          return;
+        }
+        if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
+        if (!isDetailCurtainCouplingActiveClient()) {
           detailTouchActive = false;
           detailTouchDraggingZone = "";
           resetDetailCurtainResistancePreviewClient();

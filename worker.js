@@ -44784,13 +44784,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
         color: #0369a1;
       }
       body[data-theme="light"] .tv-quick-jump-elevator {
-        background: rgba(255, 255, 255, 0.97);
-        border-color: #cbd5e1;
-        box-shadow: -10px 12px 32px rgba(15, 23, 42, 0.18);
+        background: #ffffff;
+        color: #0f172a;
+        border-left-color: #cbd5e1;
+        box-shadow: -20px 0 56px rgba(15, 23, 42, 0.14);
+      }
+      body[data-theme="light"] .right-sidebar-header-title {
+        color: #0f172a;
       }
       body[data-theme="light"] .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
-        background: #f1f5f9;
-        border-left-color: #cbd5e1;
+        background: transparent;
+        border-left-color: #e2e8f0;
       }
       body[data-theme="light"] .tv-elevator-subpanel {
         background: #f8fafc;
@@ -44863,13 +44867,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-theme="light"] .tv-elevator-btn.active-tab {
         background: #e0f2fe;
         border-color: #0284c7;
-        color: #075985;
+        color: #0c4a6e;
+        box-shadow: 0 2px 10px rgba(2, 132, 199, 0.16);
       }
       body[data-theme="light"] .tv-elev-arrow {
         color: #0369a1;
       }
       body[data-theme="light"] .tv-elevator-btn.active-tab .tv-elev-arrow {
-        color: #075985;
+        color: #0369a1;
       }
       body[data-theme="light"] .tv-elev-count-badge {
         background: #e0f2fe;
@@ -44880,9 +44885,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus {
-        background: #0284c7;
-        border-color: #0369a1;
-        color: #ffffff;
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #075985;
       }
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-arrow,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-arrow,
@@ -44892,14 +44897,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
-        color: #ffffff;
+        color: #075985;
       }
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-count-badge,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
       body[data-theme="light"] .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
-        background: rgba(255, 255, 255, 0.22);
-        border-color: rgba(255, 255, 255, 0.42);
+        background: #bae6fd;
+        border-color: #38bdf8;
       }
       body[data-theme="light"] .elevator-backdrop,
       body[data-theme="light"] .sidebar-backdrop {
@@ -47138,64 +47143,85 @@ import { AsyncLocalStorage } from "node:async_hooks";
       }
       .sidebar-body,
       .sidebar-right-subpanel,
+      .tv-elevator-main-col,
+      .tv-elevator-subpanel,
       .rm-entries-scroll {
         overscroll-behavior: contain;
       }
       .tv-quick-jump-elevator {
         position: fixed;
+        top: 0;
         right: 0;
-        top: 50%;
-        transform: translate3d(calc(100% + 2px), -50%, 0);
+        bottom: 0;
+        width: min(calc(300px * var(--scale-menu)), 94vw);
         z-index: 76;
         display: flex;
-        flex-direction: row;
+        flex-direction: column;
         align-items: stretch;
         gap: 0;
         padding: 0;
-        max-height: min(86vh, 760px);
-        border-radius: 14px 0 0 14px;
+        border-radius: 0;
         background: rgba(17, 19, 24, 0.98);
         backdrop-filter: blur(20px);
         -webkit-backdrop-filter: blur(20px);
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        border-right: none;
-        box-shadow: -12px 14px 38px rgba(0, 0, 0, 0.72);
+        border: none;
+        border-left: 1px solid rgba(255, 255, 255, 0.10);
+        box-shadow: -20px 0 56px rgba(0, 0, 0, 0.72);
+        transform: translateX(104%);
         opacity: 1;
-        pointer-events: auto;
+        pointer-events: none;
         overflow: hidden;
-        transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), width 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.2s ease;
+        transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), width 0.24s cubic-bezier(0.22, 1, 0.36, 1);
       }
       .tv-quick-jump-elevator.has-subpanel {
-        width: min(calc(720px * var(--scale-menu)), 96vw);
-        height: min(84vh, 720px);
+        width: min(calc(780px * var(--scale-menu)), 96vw);
+      }
+      .right-sidebar-header-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: calc(13.5px * var(--scale-text));
+        font-weight: 800;
+        color: #f8fafc;
+        letter-spacing: -0.01em;
+      }
+      .right-sidebar-columns-wrap {
+        justify-content: flex-end;
       }
       .tv-elevator-main-col {
+        width: min(calc(300px * var(--scale-menu)), 94vw);
+        flex: 0 0 auto;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 12px 13px 28px;
+        scroll-padding-top: 16px;
+        scroll-padding-bottom: 24px;
         display: flex;
         flex-direction: column;
-        justify-content: center;
-        gap: 6px;
-        padding: 10px 9px 10px 9px;
-        min-width: 146px;
-        flex-shrink: 0;
+        justify-content: flex-start;
+        gap: 10px;
       }
       .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
         border-left: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(255, 255, 255, 0.02);
-        justify-content: flex-start;
-        padding-top: 14px;
       }
       .tv-elevator-subpanel {
         display: none;
-        flex: 1 1 auto;
+        flex: 0 0 auto;
+        width: calc(min(calc(780px * var(--scale-menu)), 96vw) - min(calc(300px * var(--scale-menu)), 94vw));
         min-width: 0;
         flex-direction: column;
-        gap: 8px;
-        padding: 12px 13px 14px;
+        gap: 10px;
+        padding: 12px 14px 20px;
         overflow: hidden;
         background: rgba(11, 12, 15, 0.64);
+        animation: rightSidebarSubFadeIn 0.18s cubic-bezier(0.22, 1, 0.36, 1);
       }
       .tv-quick-jump-elevator.has-subpanel .tv-elevator-subpanel {
         display: flex;
+      }
+      @keyframes rightSidebarSubFadeIn {
+        from { opacity: 0; transform: translateX(-10px); }
+        to { opacity: 1; transform: translateX(0); }
       }
       .rm-filter-panel {
         display: flex;
@@ -47346,15 +47372,26 @@ import { AsyncLocalStorage } from "node:async_hooks";
           transform: translate3d(-2px, 0, 0);
         }
       }
+      .tv-elev-btn-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
       .tv-elev-count-badge {
         margin-left: auto;
         padding: 1px 6px;
         border-radius: 999px;
         background: rgba(255, 255, 255, 0.10);
         border: 1px solid rgba(255, 255, 255, 0.18);
-        color: #f3f4f6;
-        font-size: 10px;
+        color: #7dd3fc;
+        font-size: calc(10.5px * var(--scale-text));
         font-weight: 800;
+        flex-shrink: 0;
       }
       .tv-elev-arrow {
         display: inline-flex;
@@ -47362,26 +47399,26 @@ import { AsyncLocalStorage } from "node:async_hooks";
         justify-content: center;
         color: #7dd3fc;
         flex-shrink: 0;
-        margin-right: -1px;
       }
       .tv-elevator-btn.active-tab {
-        background: #f3f4f6;
-        border-color: #f3f4f6;
-        color: #0b0c0f;
+        background: rgba(255, 255, 255, 0.14);
+        border-color: rgba(255, 255, 255, 0.30);
+        color: #ffffff;
+        box-shadow: none;
       }
       .tv-elevator-btn.active-tab .tv-elev-arrow {
-        color: #0b0c0f;
+        color: #7dd3fc;
       }
       .tv-elevator-btn.active-tab .tv-elev-count-badge {
-        background: rgba(11, 12, 15, 0.12);
-        border-color: rgba(11, 12, 15, 0.18);
-        color: #0b0c0f;
+        background: rgba(56, 189, 248, 0.16);
+        border-color: rgba(56, 189, 248, 0.36);
+        color: #bae6fd;
       }
       .elevator-backdrop {
         position: fixed;
         inset: 0;
         z-index: 74;
-        background: rgba(0, 0, 0, 0.56);
+        background: rgba(0, 0, 0, 0.64);
         backdrop-filter: blur(8px);
         -webkit-backdrop-filter: blur(8px);
         opacity: 0;
@@ -47430,12 +47467,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body:not([data-device="tv"]) .tv-quick-jump-elevator:not(.is-dismissed):has(.spatial-focus) {
         opacity: 1 !important;
         pointer-events: auto !important;
-        transform: translate3d(0, -50%, 0) !important;
-        border-color: rgba(255, 255, 255, 0.16);
-        box-shadow: -16px 16px 44px rgba(0, 0, 0, 0.78);
+        transform: translateX(0) !important;
       }
       .tv-quick-jump-elevator.is-dismissed {
-        transform: translate3d(calc(100% + 2px), -50%, 0) !important;
+        transform: translateX(104%) !important;
         pointer-events: none !important;
       }
       .tv-quick-jump-elevator.is-dismissed + .elevator-backdrop {
@@ -47443,67 +47478,62 @@ import { AsyncLocalStorage } from "node:async_hooks";
         pointer-events: none !important;
       }
       .tv-elevator-btn {
-        min-height: 36px;
         width: 100%;
+        min-height: calc(38px * var(--scale-menu));
         box-sizing: border-box;
-        padding: 0 10px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        background: rgba(255, 255, 255, 0.04);
-        color: #e5e7eb;
-        font-size: calc(11.5px * var(--scale-text));
-        font-weight: 800;
-        display: inline-flex;
-        align-items: center;
-        justify-content: flex-start;
-        gap: 7px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 9px;
+        color: #f1f5f9;
+        padding: calc(7px * var(--scale-menu)) calc(11px * var(--scale-menu));
+        font-size: calc(12px * var(--scale-menu));
+        font-weight: 700;
         cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        text-align: left;
         white-space: nowrap;
-        transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+        transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
       }
       .tv-quick-jump-elevator .tv-elevator-btn:hover,
       .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus {
-        background: #0284c7;
-        border-color: #38bdf8;
+        background: rgba(255, 255, 255, 0.10);
+        border-color: rgba(56, 189, 248, 0.55);
         color: #ffffff;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
-        transform: translate3d(-2px, 0, 0);
+        box-shadow: none;
+        transform: none;
       }
       .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-arrow,
       .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-arrow,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-arrow,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-arrow {
-        color: #ffffff;
+        color: #7dd3fc;
       }
       .tv-quick-jump-elevator .tv-elevator-btn:hover .tv-elev-count-badge,
       .tv-quick-jump-elevator .tv-elevator-btn.spatial-focus .tv-elev-count-badge,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab:hover .tv-elev-count-badge,
       .tv-quick-jump-elevator .tv-elevator-btn.active-tab.spatial-focus .tv-elev-count-badge {
-        background: rgba(255, 255, 255, 0.22);
-        border-color: rgba(255, 255, 255, 0.42);
-        color: #ffffff;
+        background: rgba(56, 189, 248, 0.22);
+        border-color: rgba(56, 189, 248, 0.45);
+        color: #e0f2fe;
       }
       .catalog-back-to-top-fab {
         display: none !important;
       }
-      @media (min-width: 721px) {
-        .tv-quick-jump-elevator {
-          min-width: 108px;
-        }
-      }
       @media (max-width: 720px) {
-        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elev-label,
-        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elev-arrow {
+        .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
           display: none;
         }
-        .tv-quick-jump-elevator:not(:focus-within):not(.is-visible):not(.is-hover-expanded):not(.has-subpanel) .tv-elevator-btn {
-          width: 36px;
-          height: 36px;
-          min-height: 36px;
-          padding: 0;
-          justify-content: center;
+        .tv-quick-jump-elevator.has-subpanel {
+          width: min(calc(430px * var(--scale-menu)), 96vw);
+        }
+        .tv-quick-jump-elevator.has-subpanel .tv-elevator-subpanel {
+          flex: 1 1 auto;
+          width: 100%;
         }
       }
       .recent-strip-scroll-btn {
@@ -51021,6 +51051,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
         overflow-x: hidden;
         -webkit-overflow-scrolling: touch;
         overscroll-behavior-y: contain;
+        overflow-anchor: none;
         touch-action: pan-y;
         padding: 0;
         scroll-padding-top: calc(var(--sticky-header-height, 54px) + 18px);
@@ -54843,6 +54874,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-device="tv"]:not([data-theme="light"]) .catalog-focus-info-bar,
       body[data-device="tv"]:not([data-theme="light"]) .lightbox-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator,
+      body[data-device="tv"]:not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock {
         background-color: rgba(19, 21, 26, 0.97);
       }
@@ -54855,12 +54887,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-device="tv"][data-theme="light"] .floating-filter-bar,
       body[data-device="tv"][data-theme="light"] .catalog-focus-info-bar,
       body[data-device="tv"][data-theme="light"] .tv-quick-jump-elevator,
+      body[data-device="tv"][data-theme="light"] .tv-elevator-subpanel,
       body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock {
         background-color: rgba(255, 255, 255, 0.97);
       }
       body[data-device="tv"] .tv-quick-jump-elevator,
+      body[data-device="tv"] .tv-elevator-subpanel,
       body[data-device="tv"] .elevator-backdrop {
         transition: none !important;
+        animation: none !important;
       }
       body[data-device="tv"] .rm-entry-card {
         content-visibility: visible !important;
@@ -55038,10 +55073,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar {
         background: rgba(8, 13, 24, 0.94);
       }
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer {
+      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer,
+      body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator {
         background: rgba(10, 16, 30, 0.97);
       }
       body[data-device="tv"]:not([data-theme="light"]) .sidebar-backdrop,
+      body[data-device="tv"]:not([data-theme="light"]) .elevator-backdrop,
       body[data-device="tv"]:not([data-theme="light"]) .submodal-backdrop {
         background: rgba(2, 6, 18, 0.84);
       }
@@ -55257,7 +55294,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-visible,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.has-subpanel,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-hover-expanded {
-        right: var(--tv-os-x, 0px);
+        padding-right: var(--tv-os-x, 0px);
+        padding-top: var(--tv-os-y, 0px);
+        padding-bottom: var(--tv-os-y, 0px);
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) #hudToast {
         bottom: calc(18px + var(--tv-os-y, 0px));
@@ -55360,6 +55399,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-perf="lite"]:not([data-device="tv"]) .page-jump-modal-backdrop,
       body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-backdrop,
       body[data-perf="lite"]:not([data-device="tv"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]) .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"]) #tvSofaRemoteDock,
       body[data-perf="lite"]:not([data-device="tv"]) #controllerHudBar,
       body[data-perf="lite"]:not([data-device="tv"]) #hudToast,
@@ -55393,6 +55433,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) header,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-drawer,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .floating-filter-bar,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-sticky-mini-header,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-autocomplete-box,
@@ -55407,6 +55449,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-drawer,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .floating-filter-bar,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-autocomplete-box,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
@@ -55479,6 +55523,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
         .modal,
         .modal-backdrop,
         .sidebar-drawer,
+        .sidebar-right-subpanel,
+        .tv-quick-jump-elevator,
+        .tv-elevator-subpanel,
+        .elevator-backdrop,
+        .sidebar-backdrop,
         .btn,
         .ff-tab-btn,
         .f-pill,
@@ -55899,14 +55948,37 @@ import { AsyncLocalStorage } from "node:async_hooks";
     <div id="catalogEdgeTriggerRight" class="catalog-edge-trigger-right" onclick="cancelSideMenuHoverTimersClient();openRightMenuOverlayClient(true)" onmouseenter="scheduleRightEdgeHoverOpenClient()" onmouseleave="cancelRightEdgeHoverOpenClient()" title="Schnellmenü öffnen" aria-label="Schnellmenü öffnen">
       <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 3.25L5.25 8L10 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
-    <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Katalog-Navigation">
-      <div id="rightMenuSubPanel" class="tv-elevator-subpanel" aria-live="polite"></div>
-      <div class="tv-elevator-main-col">
-        <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></button>
-        <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></button>
-        <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></button>
-        <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
-        <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+    <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Schnellmenü & Sammlungen">
+      <div class="sidebar-header right-sidebar-header">
+        <button type="button" id="rightSidebarHeaderCloseBtn" class="btn close-slate" onclick="closeRightMenuOverlayClient(event, true)" title="Schnellmenü schließen" aria-label="Schnellmenü schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <span class="right-sidebar-header-title">
+          <svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          <span>Schnellmenü</span>
+        </span>
+      </div>
+      <div class="sidebar-columns-wrap right-sidebar-columns-wrap">
+        <div id="rightMenuSubPanel" class="tv-elevator-subpanel" aria-live="polite"></div>
+        <div class="tv-elevator-main-col">
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Navigation</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></span></button>
+              <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></span></button>
+              <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></span></button>
+            </div>
+          </div>
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Sammlungen</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span></span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
+              <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span></span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+            </div>
+          </div>
+        </div>
       </div>
     </nav>
     <div id="elevatorBackdrop" class="elevator-backdrop" onclick="closeRightMenuOverlayClient(event, true)" aria-hidden="true"></div>
@@ -59632,7 +59704,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
               onUpdated: () => {
                 syncRightMenuBadgesClient();
                 if (state.rightMenuTab === "wishlist") {
-                  renderRightMenuSubPanelEntriesOnlyClient();
+                  renderRightMenuSubPanelEntriesOnlyClient(true);
                 }
               }
             });
@@ -59665,7 +59737,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
                   }
                   syncRightMenuBadgesClient();
                   if (state.rightMenuTab === "wishlist") {
-                    renderRightMenuSubPanelEntriesOnlyClient();
+                    renderRightMenuSubPanelEntriesOnlyClient(true);
                   }
                 }
               } catch (e) {}
@@ -60315,15 +60387,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
         }, { passive: true });
       }
 
-      function renderRightMenuSubPanelEntriesOnlyClient() {
+      function renderRightMenuSubPanelEntriesOnlyClient(preserveScroll = false) {
         const tabMode = state.rightMenuTab || "wishlist";
         state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw } = getRightMenuFilteredAndSortedItemsClient(tabMode);
         const listEl = document.getElementById("rmEntriesScrollMount");
         const countEl = document.getElementById("rmHeaderCountBadge");
         if (listEl) {
+          const prevScrollTop = preserveScroll ? (listEl.scrollTop || 0) : 0;
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
-          listEl.scrollTop = 0;
+          listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
         }
         if (countEl) {
@@ -60374,17 +60447,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
             );
 
         subPanel.innerHTML =
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.22);flex-shrink:0">' +
-            '<div style="display:flex;align-items:center;gap:7px">' +
-              '<span class="ui-inline" style="font-size:14px;font-weight:900;color:var(--text)">' + uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
+          '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
+            '<div class="sidebar-subpanel-title">' +
+              uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
+              '<span>' + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
               '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               (isWishlist
-                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
-              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:11px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" class="btn close-slate" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
+                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
+              '<button type="button" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
@@ -74253,6 +74327,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
       let detailSnapAnimatingUntil = 0;
       let detailMomentumDrainActive = false;
       let detailMomentumDrainDir = 0;
+      let detailMomentumDrainStartedAt = 0;
+      let detailMomentumDrainMinAbsDy = 0;
+      let detailScrollZeroLockUntil = 0;
       let detailLastWheelEventAt = 0;
       let detailBounceLockUntil = 0;
       let detailBounceLockTimer = null;
@@ -74300,6 +74377,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
         detailSnapAnimatingUntil = 0;
         detailMomentumDrainActive = false;
         detailMomentumDrainDir = 0;
+        detailMomentumDrainStartedAt = 0;
+        detailMomentumDrainMinAbsDy = 0;
+        detailScrollZeroLockUntil = 0;
         detailBounceLockUntil = 0;
         if (detailWheelDecayTimer) {
           clearTimeout(detailWheelDecayTimer);
@@ -74370,10 +74450,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
         }
 
         const nowMs = Date.now();
+        const animDurMs = isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420;
         detailMomentumDrainActive = true;
         detailMomentumDrainDir = goingToBody ? 1 : -1;
+        detailMomentumDrainStartedAt = nowMs;
+        detailMomentumDrainMinAbsDy = 0;
         detailLastWheelEventAt = nowMs;
-        detailSnapAnimatingUntil = nowMs + (isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420);
+        detailSnapAnimatingUntil = nowMs + animDurMs;
+        detailScrollZeroLockUntil = (goingToBody && scrollTargetId && scrollTargetId !== "detailContentBodyEl")
+          ? 0
+          : (nowMs + animDurMs + 40);
 
         const bodyEl = document.getElementById("detailContentBodyEl");
         if (isBounceLock) {
@@ -74419,6 +74505,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
           if (modalBackdrop.scrollTop !== 0) {
             modalBackdrop.scrollTop = 0;
           }
+          if (!scrollTargetId || scrollTargetId === "detailContentBodyEl") {
+            requestAnimationFrame(() => {
+              if (detailCurtainCollapsed && detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil) {
+                const liveBd = document.querySelector("#modalRoot .modal-backdrop");
+                if (liveBd && liveBd.scrollTop !== 0) liveBd.scrollTop = 0;
+              }
+            });
+          }
           if (typeof window._triggerDetailBelowFoldNowClient === "function") {
             window._triggerDetailBelowFoldNowClient();
           }
@@ -74434,11 +74528,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
               const liveBackdrop = document.querySelector("#modalRoot .modal-backdrop");
               const targetEl = document.getElementById(scrollTargetId);
               if (!liveBackdrop || !targetEl || !detailCurtainCollapsed) return;
+              const liveCurtain = document.getElementById("detailCurtainShell");
+              const pendingCurtainH = (
+                liveCurtain &&
+                liveCurtain.classList.contains("is-collapsed") &&
+                liveCurtain.offsetHeight > 2
+              ) ? Math.max(0, liveCurtain.offsetHeight) : 0;
               const topBarH = (document.getElementById("topUnifiedBar")?.offsetHeight) || 54;
               const miniH = (document.getElementById("detailStickyMiniHeader")?.offsetHeight) || 48;
               const backdropRect = liveBackdrop.getBoundingClientRect();
               const targetRect = targetEl.getBoundingClientRect();
-              const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - (topBarH + miniH + 14));
+              const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - pendingCurtainH - (topBarH + miniH + 14));
               if (typeof animateContainerScrollTopSmoothClient === "function") {
                 animateContainerScrollTopSmoothClient(liveBackdrop, offsetTop, 320);
               } else {
@@ -74471,7 +74571,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
       let detailModalScrollRafPending = false;
       function onDetailModalScrollClient(scrollEl) {
-        if (!scrollEl || detailModalScrollRafPending) return;
+        if (!scrollEl) return;
+        const isZeroLocked = !detailCurtainCollapsed || (detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil);
+        if (isZeroLocked && scrollEl.scrollTop > 0) {
+          scrollEl.scrollTop = 0;
+        }
+        if (detailModalScrollRafPending) return;
         detailModalScrollRafPending = true;
         requestAnimationFrame(() => {
           detailModalScrollRafPending = false;
@@ -74483,6 +74588,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
               document.body.classList.remove("detail-scrolled");
             }
             return;
+          }
+          if (detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil && scrollEl.scrollTop > 0) {
+            scrollEl.scrollTop = 0;
           }
           if (document.body && !document.body.classList.contains("detail-scrolled")) {
             document.body.classList.add("detail-scrolled");
@@ -74943,19 +75051,37 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
         const gapMs = now - detailLastWheelEventAt;
         detailLastWheelEventAt = now;
+        const absDy = Math.abs(dy);
 
         if (now < detailSnapAnimatingUntil) {
+          if (detailMomentumDrainActive && ((detailMomentumDrainDir > 0 && dy > 0) || (detailMomentumDrainDir < 0 && dy < 0)) && absDy > 0) {
+            detailMomentumDrainMinAbsDy = detailMomentumDrainMinAbsDy > 0
+              ? Math.min(detailMomentumDrainMinAbsDy, absDy)
+              : absDy;
+          }
           if (ev.cancelable) ev.preventDefault();
           return;
         }
         if (detailMomentumDrainActive) {
           const sameDir = (detailMomentumDrainDir > 0 && dy > 0) || (detailMomentumDrainDir < 0 && dy < 0);
-          if (sameDir && gapMs < 130) {
+          const drainElapsed = now - detailMomentumDrainStartedAt;
+          const isDeliberateNewBurst =
+            drainElapsed > 360 &&
+            detailMomentumDrainMinAbsDy > 0 &&
+            absDy > Math.max(24, detailMomentumDrainMinAbsDy * 2.2);
+          if (sameDir && gapMs < 230 && drainElapsed < 1600 && !isDeliberateNewBurst) {
+            if (absDy > 0) {
+              detailMomentumDrainMinAbsDy = detailMomentumDrainMinAbsDy > 0
+                ? Math.min(detailMomentumDrainMinAbsDy, absDy)
+                : absDy;
+            }
             if (ev.cancelable) ev.preventDefault();
             return;
           }
           detailMomentumDrainActive = false;
           detailMomentumDrainDir = 0;
+          detailMomentumDrainStartedAt = 0;
+          detailMomentumDrainMinAbsDy = 0;
         }
 
         if (Math.abs(dy) < 1) return;
@@ -75069,9 +75195,21 @@ import { AsyncLocalStorage } from "node:async_hooks";
           resetDetailCurtainResistancePreviewClient();
           return;
         }
-        if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
         const nowPerf = performance.now();
-        if (nowPerf < detailBounceLockUntil || !isDetailCurtainCouplingActiveClient() || Date.now() < detailSnapAnimatingUntil) {
+        const nowMsTouch = Date.now();
+        if (
+          (nowPerf < detailBounceLockUntil || nowMsTouch < detailSnapAnimatingUntil || (detailScrollZeroLockUntil > 0 && nowMsTouch < detailScrollZeroLockUntil)) &&
+          isDetailCurtainCouplingActiveClient() &&
+          ev.target && typeof ev.target.closest === "function" && ev.target.closest("#modalRoot .modal-backdrop")
+        ) {
+          if (ev.cancelable) ev.preventDefault();
+          detailTouchActive = false;
+          detailTouchDraggingZone = "";
+          resetDetailCurtainResistancePreviewClient();
+          return;
+        }
+        if (!detailTouchActive || !ev.touches || !ev.touches[0]) return;
+        if (!isDetailCurtainCouplingActiveClient()) {
           detailTouchActive = false;
           detailTouchDraggingZone = "";
           resetDetailCurtainResistancePreviewClient();

@@ -3645,7 +3645,7 @@
               onUpdated: () => {
                 syncRightMenuBadgesClient();
                 if (state.rightMenuTab === "wishlist") {
-                  renderRightMenuSubPanelEntriesOnlyClient();
+                  renderRightMenuSubPanelEntriesOnlyClient(true);
                 }
               }
             });
@@ -3678,7 +3678,7 @@
                   }
                   syncRightMenuBadgesClient();
                   if (state.rightMenuTab === "wishlist") {
-                    renderRightMenuSubPanelEntriesOnlyClient();
+                    renderRightMenuSubPanelEntriesOnlyClient(true);
                   }
                 }
               } catch (e) {}
@@ -4328,15 +4328,16 @@
         }, { passive: true });
       }
 
-      function renderRightMenuSubPanelEntriesOnlyClient() {
+      function renderRightMenuSubPanelEntriesOnlyClient(preserveScroll = false) {
         const tabMode = state.rightMenuTab || "wishlist";
         state.rmRenderLimit = getRightMenuPageSizeClient();
         const { items, totalRaw } = getRightMenuFilteredAndSortedItemsClient(tabMode);
         const listEl = document.getElementById("rmEntriesScrollMount");
         const countEl = document.getElementById("rmHeaderCountBadge");
         if (listEl) {
+          const prevScrollTop = preserveScroll ? (listEl.scrollTop || 0) : 0;
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
-          listEl.scrollTop = 0;
+          listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
         }
         if (countEl) {
@@ -4387,17 +4388,18 @@
             );
 
         subPanel.innerHTML =
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px solid rgba(56,189,248,0.22);flex-shrink:0">' +
-            '<div style="display:flex;align-items:center;gap:7px">' +
-              '<span class="ui-inline" style="font-size:14px;font-weight:900;color:var(--text)">' + uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
+          '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
+            '<div class="sidebar-subpanel-title">' +
+              uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
+              '<span>' + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
               '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               (isWishlist
-                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:11px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
-              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:11px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" class="btn close-slate" style="padding:3px 8px;font-size:11px" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
+                ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
+              '<button type="button" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
           '<div class="rm-filter-panel">' +
