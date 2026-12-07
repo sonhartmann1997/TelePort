@@ -747,6 +747,146 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
     }
   };
 
+  const CLOUD_STORAGE_MAX_VALUE_BYTES = 4096;
+  const CLOUD_STORAGE_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
+  const CLOUD_STORAGE_PREFIX = "__tma_sim_cloud_storage_" + String(PERSONA_USER ? PERSONA_USER.id : "guest") + "__";
+
+  const getUtf8ByteLength = function(str) {
+    try {
+      if (typeof TextEncoder !== "undefined") {
+        return new TextEncoder().encode(str).length;
+      }
+    } catch (e) {}
+    return str.length;
+  };
+
+  const isValidCloudStorageKey = function(key) {
+    return typeof key === "string" && CLOUD_STORAGE_KEY_RE.test(key);
+  };
+
+  const cloudStorageBridge = {
+    setItem: function(key, value, callback) {
+      if (!isValidCloudStorageKey(key)) {
+        const keyErr = new Error("CloudStorage invalid key: must be 1-128 chars [A-Za-z0-9_-]");
+        if (typeof callback === "function") {
+          callback(keyErr, false);
+          return this;
+        }
+        throw keyErr;
+      }
+      const strVal = typeof value === "string" ? value : String(value == null ? "" : value);
+      const byteLen = getUtf8ByteLength(strVal);
+      if (byteLen > CLOUD_STORAGE_MAX_VALUE_BYTES) {
+        const sizeErr = new Error("CloudStorage value exceeds 4096-byte limit (" + byteLen + " bytes)");
+        if (typeof callback === "function") {
+          callback(sizeErr, false);
+          return this;
+        }
+        throw sizeErr;
+      }
+      try {
+        localStorage.setItem(CLOUD_STORAGE_PREFIX + key, strVal);
+        if (typeof callback === "function") callback(null, true);
+      } catch (err) {
+        if (typeof callback === "function") {
+          callback(err, false);
+        } else {
+          throw err;
+        }
+      }
+      return this;
+    },
+    getItem: function(key, callback) {
+      if (!isValidCloudStorageKey(key)) {
+        const keyErr = new Error("CloudStorage invalid key: must be 1-128 chars [A-Za-z0-9_-]");
+        if (typeof callback === "function") callback(keyErr, undefined);
+        return this;
+      }
+      try {
+        const stored = localStorage.getItem(CLOUD_STORAGE_PREFIX + key);
+        if (typeof callback === "function") callback(null, stored === null ? "" : stored);
+      } catch (err) {
+        if (typeof callback === "function") callback(err, undefined);
+      }
+      return this;
+    },
+    getItems: function(keys, callback) {
+      if (!Array.isArray(keys)) {
+        const arrErr = new Error("CloudStorage keys must be an array");
+        if (typeof callback === "function") callback(arrErr, undefined);
+        return this;
+      }
+      const result = {};
+      try {
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!isValidCloudStorageKey(k)) {
+            const keyErr = new Error("CloudStorage invalid key: must be 1-128 chars [A-Za-z0-9_-]");
+            if (typeof callback === "function") callback(keyErr, undefined);
+            return this;
+          }
+          const stored = localStorage.getItem(CLOUD_STORAGE_PREFIX + k);
+          result[k] = stored === null ? "" : stored;
+        }
+        if (typeof callback === "function") callback(null, result);
+      } catch (err) {
+        if (typeof callback === "function") callback(err, undefined);
+      }
+      return this;
+    },
+    removeItem: function(key, callback) {
+      if (!isValidCloudStorageKey(key)) {
+        const keyErr = new Error("CloudStorage invalid key: must be 1-128 chars [A-Za-z0-9_-]");
+        if (typeof callback === "function") callback(keyErr, false);
+        return this;
+      }
+      try {
+        localStorage.removeItem(CLOUD_STORAGE_PREFIX + key);
+        if (typeof callback === "function") callback(null, true);
+      } catch (err) {
+        if (typeof callback === "function") callback(err, false);
+      }
+      return this;
+    },
+    removeItems: function(keys, callback) {
+      if (!Array.isArray(keys)) {
+        const arrErr = new Error("CloudStorage keys must be an array");
+        if (typeof callback === "function") callback(arrErr, false);
+        return this;
+      }
+      try {
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (!isValidCloudStorageKey(k)) {
+            const keyErr = new Error("CloudStorage invalid key: must be 1-128 chars [A-Za-z0-9_-]");
+            if (typeof callback === "function") callback(keyErr, false);
+            return this;
+          }
+          localStorage.removeItem(CLOUD_STORAGE_PREFIX + k);
+        }
+        if (typeof callback === "function") callback(null, true);
+      } catch (err) {
+        if (typeof callback === "function") callback(err, false);
+      }
+      return this;
+    },
+    getKeys: function(callback) {
+      try {
+        const keys = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const fullKey = localStorage.key(i);
+          if (fullKey && fullKey.startsWith(CLOUD_STORAGE_PREFIX)) {
+            keys.push(fullKey.slice(CLOUD_STORAGE_PREFIX.length));
+          }
+        }
+        if (typeof callback === "function") callback(null, keys);
+      } catch (err) {
+        if (typeof callback === "function") callback(err, undefined);
+      }
+      return this;
+    }
+  };
+
   // Provide simulated Telegram.WebApp object before app scripts run
   if (PERSONA_USER) {
     const webAppObj = {
@@ -776,6 +916,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
         }
       },
       HapticFeedback: hapticFeedbackBridge,
+      CloudStorage: cloudStorageBridge,
       MainButton: {
         text: "",
         isVisible: false,

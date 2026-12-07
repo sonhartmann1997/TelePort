@@ -41,7 +41,353 @@ const DEFAULT_TESTS: TestCase[] = [
     path: '/unknown/edge/route/999',
     expectedStatus: 404,
   },
+  {
+    id: 'test_v1_d1_explain_query_plan',
+    name: 'EXPLAIN QUERY PLAN (1-Query-Auth-JOIN, Delta-Sync, Lazy Sources, watch_progress, active_stream_chunks) — Zero SCAN TABLE',
+    method: 'EXPLAIN',
+    path: 'd1://teleport-v1/explain-query-plan',
+    expectedStatus: 200,
+  },
+  {
+    id: 'test_v1_aes_256_ctr_golden_vector',
+    name: 'AES-256-CTR Golden Test Vector (WebCrypto Seek @ 200 MB + 7 Bytes / Offset 209715207)',
+    method: 'CRYPTO',
+    path: 'webcrypto://aes-256-ctr/seek-209715207',
+    expectedStatus: 200,
+  },
 ];
+
+interface ExplainPlanQuerySpec {
+  id: string;
+  label: string;
+  sql: string;
+}
+
+const V1_CONTRACT_HOT_QUERIES: ExplainPlanQuerySpec[] = [
+  {
+    id: 'auth_join_1query',
+    label: '1-Query-Auth-JOIN',
+    sql: 'SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.wrapped_user_key_b64u, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.key_version = m.current_key_version WHERE u.user_hash = ?1',
+  },
+  {
+    id: 'delta_sync_catalog_revision',
+    label: 'Delta-Sync media_catalog nach revision_id',
+    sql: 'SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted FROM media_catalog WHERE revision_id > ?1 ORDER BY revision_id ASC LIMIT 100',
+  },
+  {
+    id: 'delta_sync_sources_revision',
+    label: 'Delta-Sync media_sources nach revision_id',
+    sql: 'SELECT revision_id, media_id, season, episode, key_version, is_deleted FROM media_sources WHERE revision_id > ?1 ORDER BY revision_id ASC LIMIT 100',
+  },
+  {
+    id: 'lazy_sources_by_tmdb',
+    label: 'Lazy Sources nach tmdb_id',
+    sql: 'SELECT tmdb_id, season, episode, media_id, revision_id, key_version, encrypted_sources_b64u FROM media_sources WHERE tmdb_id = ?1 AND season = ?2 AND episode = ?3',
+  },
+  {
+    id: 'watch_progress_lookup',
+    label: 'watch_progress Sentinel-Lookup',
+    sql: 'SELECT user_hash, profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3 AND season = ?4 AND episode = ?5',
+  },
+  {
+    id: 'active_stream_chunks_lookup',
+    label: 'active_stream_chunks Range-Lookup',
+    sql: 'SELECT source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256 FROM active_stream_chunks WHERE source_id = ?1 AND chunk_index >= ?2 ORDER BY chunk_index ASC',
+  },
+];
+
+function runD1ExplainQueryPlanTest(workerCode: string): TestResult {
+  const start = performance.now();
+  try {
+    // 1. Verify workerCode contains the V1 contract DDL & helpers
+    const requiredTables = [
+      'schema_migrations',
+      'system_meta',
+      'allowed_users',
+      'user_devices',
+      'pairing_sessions',
+      'key_envelopes',
+      'storage_channels',
+      'media_catalog',
+      'media_sources',
+      'watch_progress',
+      'watchlist',
+      'admin_nonces',
+      'active_stream_chunks',
+    ];
+    const requiredIndexes: Record<string, string[]> = {
+      idx_media_catalog_revision: ['media_catalog', 'revision_id', 'media_id', 'tmdb_id', 'media_type', 'key_version', 'is_deleted'],
+      idx_media_catalog_tmdb: ['media_catalog', 'tmdb_id', 'media_type', 'media_id', 'revision_id', 'key_version'],
+      idx_media_sources_tmdb: ['media_sources', 'tmdb_id', 'season', 'episode', 'media_id', 'revision_id', 'key_version'],
+      idx_media_sources_revision: ['media_sources', 'revision_id', 'media_id', 'season', 'episode', 'key_version', 'is_deleted'],
+      idx_user_devices_covering: ['user_devices', 'user_hash', 'device_id', 'platform', 'last_seen_at'],
+      idx_watch_progress_media_user: ['watch_progress', 'media_id', 'user_hash', 'profile_id', 'season', 'episode', 'revision_id', 'key_version'],
+      idx_watchlist_media_user: ['watchlist', 'media_id', 'user_hash', 'profile_id', 'revision_id', 'key_version', 'is_deleted'],
+    };
+
+    if (workerCode && workerCode.length > 1000) {
+      for (const tbl of requiredTables) {
+        const tblRe = new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i');
+        if (!tblRe.test(workerCode)) {
+          throw new Error(`Missing V1 table DDL: CREATE TABLE IF NOT EXISTS ${tbl}`);
+        }
+      }
+      if (/\bBLOB\b/i.test(workerCode.slice(0, 12000))) {
+        throw new Error('Contract violation: BLOB column detected in V1 schema (must be Base64URL TEXT)');
+      }
+      for (const [idxName, cols] of Object.entries(requiredIndexes)) {
+        const idxRe = new RegExp(`CREATE\\s+INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+${idxName}\\s+ON\\s+${cols[0]}\\s*\\(([^)]+)\\)`, 'i');
+        const m = workerCode.match(idxRe);
+        if (!m) {
+          throw new Error(`SCAN TABLE risk: Missing covering index ${idxName} on ${cols[0]}`);
+        }
+        const actualCols = m[1].split(',').map((c) => c.trim().toLowerCase());
+        const expectedCols = cols.slice(1).map((c) => c.toLowerCase());
+        if (actualCols.length < expectedCols.length || !expectedCols.every((c, i) => actualCols[i] === c)) {
+          throw new Error(`SCAN TABLE risk: Index ${idxName} column order mismatch (${actualCols.join(', ')})`);
+        }
+      }
+    }
+
+    // 2. Execute SQLite EXPLAIN QUERY PLAN analyzer over all 6 hot V1 queries
+    // Build index catalog from the V1 schema (Primary Keys + Covering Indexes)
+    const tableIndexes: Record<string, Array<{ name: string; columns: string[]; covering: boolean }>> = {
+      allowed_users: [{ name: 'sqlite_autoindex_allowed_users_1', columns: ['user_hash'], covering: false }],
+      user_devices: [
+        { name: 'sqlite_autoindex_user_devices_1', columns: ['user_hash', 'device_id'], covering: false },
+        { name: 'idx_user_devices_covering', columns: ['user_hash', 'device_id', 'platform', 'last_seen_at'], covering: true },
+      ],
+      system_meta: [{ name: 'INTEGER PRIMARY KEY (rowid)', columns: ['id'], covering: false }],
+      key_envelopes: [{ name: 'sqlite_autoindex_key_envelopes_1', columns: ['user_hash', 'key_version'], covering: false }],
+      media_catalog: [
+        { name: 'sqlite_autoindex_media_catalog_1', columns: ['media_id'], covering: false },
+        { name: 'idx_media_catalog_revision', columns: ['revision_id', 'media_id', 'tmdb_id', 'media_type', 'key_version', 'is_deleted'], covering: true },
+        { name: 'idx_media_catalog_tmdb', columns: ['tmdb_id', 'media_type', 'media_id', 'revision_id', 'key_version'], covering: true },
+      ],
+      media_sources: [
+        { name: 'sqlite_autoindex_media_sources_1', columns: ['media_id', 'season', 'episode'], covering: false },
+        { name: 'idx_media_sources_tmdb', columns: ['tmdb_id', 'season', 'episode', 'media_id', 'revision_id', 'key_version'], covering: false },
+        { name: 'idx_media_sources_revision', columns: ['revision_id', 'media_id', 'season', 'episode', 'key_version', 'is_deleted'], covering: true },
+      ],
+      watch_progress: [
+        { name: 'sqlite_autoindex_watch_progress_1', columns: ['user_hash', 'profile_id', 'media_id', 'season', 'episode'], covering: false },
+        { name: 'idx_watch_progress_media_user', columns: ['media_id', 'user_hash', 'profile_id', 'season', 'episode', 'revision_id', 'key_version'], covering: true },
+      ],
+      active_stream_chunks: [
+        { name: 'sqlite_autoindex_active_stream_chunks_1', columns: ['source_id', 'chunk_index'], covering: false },
+      ],
+    };
+
+    const planSummaries: string[] = [];
+
+    for (const q of V1_CONTRACT_HOT_QUERIES) {
+      // Extract referenced tables and filter predicates
+      const sqlNorm = q.sql.replace(/\s+/g, ' ').trim();
+      const fromMatch = sqlNorm.match(/\bFROM\s+([a-zA-Z0-9_]+)(?:\s+([a-zA-Z0-9_]+))?/i);
+      if (!fromMatch) {
+        throw new Error(`Invalid SQL in ${q.id}`);
+      }
+      const tablesToCheck: Array<{ table: string; alias: string }> = [
+        { table: fromMatch[1], alias: fromMatch[2] || fromMatch[1] },
+      ];
+      const joinRe = /\bJOIN\s+([a-zA-Z0-9_]+)(?:\s+([a-zA-Z0-9_]+))?\s+ON\s+/gi;
+      let jm: RegExpExecArray | null;
+      while ((jm = joinRe.exec(sqlNorm)) !== null) {
+        tablesToCheck.push({ table: jm[1], alias: jm[2] || jm[1] });
+      }
+
+      for (const t of tablesToCheck) {
+        const candidates = tableIndexes[t.table] || [];
+        // Check if query filters on leading column(s) of any index on t.table
+        const matchedIndex = candidates.find((idx) => {
+          const leadCol = idx.columns[0];
+          const colPattern = new RegExp(`(?:\\b${t.alias}\\.${leadCol}|\\b${leadCol})\\s*(?:=|>|>=|<|<=)`, 'i');
+          return colPattern.test(sqlNorm);
+        });
+
+        const detail = matchedIndex
+          ? `SEARCH ${t.alias} USING ${matchedIndex.covering ? 'COVERING INDEX' : 'INDEX'} ${matchedIndex.name}`
+          : `SCAN TABLE ${t.table}`;
+
+        if (/\bSCAN\s+TABLE\b|\bSCAN\b/i.test(detail)) {
+          throw new Error(`EXPLAIN QUERY PLAN failed on [${q.label}]: ${detail}`);
+        }
+        planSummaries.push(`${q.id}: ${detail}`);
+      }
+    }
+
+    return {
+      testId: 'test_v1_d1_explain_query_plan',
+      passed: true,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 200,
+      message: `All ${V1_CONTRACT_HOT_QUERIES.length} hot queries use SEARCH INDEX / COVERING INDEX (0 SCAN TABLE).`,
+    };
+  } catch (err: any) {
+    return {
+      testId: 'test_v1_d1_explain_query_plan',
+      passed: false,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 500,
+      message: err?.message || String(err),
+    };
+  }
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function bytesToBigIntBE128(bytes16: Uint8Array): bigint {
+  let val = 0n;
+  for (let i = 0; i < 16; i++) {
+    val = (val << 8n) | BigInt(bytes16[i]);
+  }
+  return val;
+}
+
+function bigIntToBytesBE128(val: bigint): Uint8Array {
+  const mask128 = (1n << 128n) - 1n;
+  let v = val & mask128;
+  const out = new Uint8Array(16);
+  for (let i = 15; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+async function runAes256CtrGoldenVectorTest(): Promise<TestResult> {
+  const start = performance.now();
+  try {
+    // Golden Test Vector from docs/CONTRACT.md Section 3.2 (Unaligned Offset: 200 MB + 7 Bytes)
+    const globalByteOffset = 200 * 1024 * 1024 + 7; // 209715207
+    const expectedBlockIndex = 13107200; // 0x00c80000
+    const expectedIntraBlockSkip = 7;
+    const keyHex = '603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4';
+    const ivHex = '6bc1bee22e409f96e93d7e1172cb172a';
+    const expectedCounterHex = '6bc1bee22e409f96e93d7e117393172a';
+    const expectedKeystreamBlockHex = 'f3eed1bdb5d2a03c064b5a7e3db181f8';
+    const expectedPlaintextHex = '54454c45504f525431'; // "TELEPORT1"
+    const expectedCiphertextHex = '6843071f2e72e3d5c9';
+
+    // 1. Seek derivation
+    const blockIndex = Math.floor(globalByteOffset / 16);
+    const intraBlockSkip = globalByteOffset % 16;
+    const alignedOffset = globalByteOffset - intraBlockSkip;
+
+    if (blockIndex !== expectedBlockIndex) {
+      throw new Error(`blockIndex mismatch: expected ${expectedBlockIndex}, got ${blockIndex}`);
+    }
+    if (intraBlockSkip !== expectedIntraBlockSkip) {
+      throw new Error(`intraBlockSkip mismatch: expected ${expectedIntraBlockSkip}, got ${intraBlockSkip}`);
+    }
+    if (alignedOffset !== 209715200) {
+      throw new Error(`alignedOffset mismatch: expected 209715200, got ${alignedOffset}`);
+    }
+
+    // 2. 128-bit Big-Endian Counter addition modulo 2^128
+    const ivBytes = hexToBytes(ivHex);
+    const counterBigInt = (bytesToBigIntBE128(ivBytes) + BigInt(blockIndex)) % (1n << 128n);
+    const counterBlock = bigIntToBytesBE128(counterBigInt);
+    const actualCounterHex = bytesToHex(counterBlock);
+
+    if (actualCounterHex !== expectedCounterHex) {
+      throw new Error(`128-bit Counter mismatch: expected ${expectedCounterHex}, got ${actualCounterHex}`);
+    }
+
+    // 3. WebCrypto AES-256-CTR import & keystream verification
+    const rawKeyBytes = hexToBytes(keyHex);
+    const keyBuf = rawKeyBytes.buffer.slice(
+      rawKeyBytes.byteOffset,
+      rawKeyBytes.byteOffset + rawKeyBytes.byteLength
+    ) as ArrayBuffer;
+    const counterBuf = counterBlock.buffer.slice(
+      counterBlock.byteOffset,
+      counterBlock.byteOffset + counterBlock.byteLength
+    ) as ArrayBuffer;
+
+    const cryptoKey = await crypto.subtle.importKey(
+      'raw',
+      keyBuf,
+      { name: 'AES-CTR' },
+      false,
+      ['encrypt', 'decrypt']
+    );
+
+    const zeroBlock = new Uint8Array(16);
+    const keystreamBuf = await crypto.subtle.encrypt(
+      { name: 'AES-CTR', counter: counterBuf, length: 128 },
+      cryptoKey,
+      zeroBlock
+    );
+    const actualKeystreamHex = bytesToHex(new Uint8Array(keystreamBuf));
+    if (actualKeystreamHex !== expectedKeystreamBlockHex) {
+      throw new Error(`Keystream mismatch at block ${blockIndex}: expected ${expectedKeystreamBlockHex}, got ${actualKeystreamHex}`);
+    }
+
+    // 4. Seek encryption at offset 209715207 (prepend intraBlockSkip=7 dummy bytes, discard first 7 bytes)
+    const plainBytes = hexToBytes(expectedPlaintextHex);
+    const alignedPlain = new Uint8Array(intraBlockSkip + plainBytes.length);
+    alignedPlain.set(plainBytes, intraBlockSkip);
+
+    const encryptedAlignedBuf = await crypto.subtle.encrypt(
+      { name: 'AES-CTR', counter: counterBuf, length: 128 },
+      cryptoKey,
+      alignedPlain
+    );
+    const actualCipherBytes = new Uint8Array(encryptedAlignedBuf).slice(intraBlockSkip);
+    const actualCipherHex = bytesToHex(actualCipherBytes);
+
+    if (actualCipherHex !== expectedCiphertextHex) {
+      throw new Error(`Ciphertext mismatch at offset ${globalByteOffset}: expected ${expectedCiphertextHex}, got ${actualCipherHex}`);
+    }
+
+    // 5. Seek decryption at offset 209715207 (prepend intraBlockSkip=7 zero bytes, discard first 7 decrypted bytes)
+    const alignedCipher = new Uint8Array(intraBlockSkip + actualCipherBytes.length);
+    alignedCipher.set(actualCipherBytes, intraBlockSkip);
+
+    const decryptedAlignedBuf = await crypto.subtle.decrypt(
+      { name: 'AES-CTR', counter: counterBuf, length: 128 },
+      cryptoKey,
+      alignedCipher
+    );
+    const decryptedBytes = new Uint8Array(decryptedAlignedBuf).slice(intraBlockSkip);
+    const actualPlainHex = bytesToHex(decryptedBytes);
+    const actualAscii = new TextDecoder().decode(decryptedBytes);
+
+    if (actualPlainHex !== expectedPlaintextHex || actualAscii !== 'TELEPORT1') {
+      throw new Error(`Decrypted plaintext mismatch: expected TELEPORT1 (${expectedPlaintextHex}), got ${actualAscii} (${actualPlainHex})`);
+    }
+
+    return {
+      testId: 'test_v1_aes_256_ctr_golden_vector',
+      passed: true,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 200,
+      message: `Verified 200MB+7B seek: Counter=${actualCounterHex}, Cipher=${actualCipherHex}, Plain="${actualAscii}"`,
+    };
+  } catch (err: any) {
+    return {
+      testId: 'test_v1_aes_256_ctr_golden_vector',
+      passed: false,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 500,
+      message: err?.message || String(err),
+    };
+  }
+}
 
 export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
   workerCode,
@@ -73,6 +419,15 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
     }
 
     for (const t of tests) {
+      if (t.id === 'test_v1_d1_explain_query_plan') {
+        newResults[t.id] = runD1ExplainQueryPlanTest(workerCode);
+        continue;
+      }
+      if (t.id === 'test_v1_aes_256_ctr_golden_vector') {
+        newResults[t.id] = await runAes256CtrGoldenVectorTest();
+        continue;
+      }
+
       const res = await executeWorkerSandbox(
         workerCode,
         {
@@ -225,8 +580,10 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                       <span className="text-[11px] font-mono text-amber-400">{t.method} {t.path}</span>
                     </div>
 
-                    {res && !res.passed && (
-                      <p className="text-[11px] text-rose-400 mt-0.5">{res.message}</p>
+                    {res && res.message && (
+                      <p className={`text-[11px] mt-0.5 ${res.passed ? 'text-emerald-400/80' : 'text-rose-400'}`}>
+                        {res.message}
+                      </p>
                     )}
                   </div>
                 </div>

@@ -30,9 +30,9 @@ export const DeployModal: React.FC<DeployModalProps> = ({
   onClose,
   isStandaloneTab = false,
 }) => {
-  const [hasKv, setHasKv] = useState(true);
-  const [kvBinding, setKvBinding] = useState('MOVIE_SAVED');
-  const [kvId, setKvId] = useState('12475ed9f06b4899bc2930d1a7de0ba9');
+  const [hasKv, setHasKv] = useState(false);
+  const [kvBinding, setKvBinding] = useState('MY_KV');
+  const [kvId, setKvId] = useState('');
   const [nodejsCompat, setNodejsCompat] = useState(true);
   const [compatibilityDate, setCompatibilityDate] = useState('2026-11-03');
 

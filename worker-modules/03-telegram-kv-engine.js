@@ -231,15 +231,8 @@
     memoryFallback.set("TG_ANTI_SPAM_STATE_JSON", snapshot);
     const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
     if (hasD1 && typeof saveEntityToD1 === "function") {
-      // D1-first schont Cloudflare KV Free-Plan Limit (1.000 Writes/Tag & max 1 Write/s pro Key!)
       await saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", snapshot);
-      return;
     }
-    await kvStageWrite(env, "TG_ANTI_SPAM_STATE_JSON", snapshot, {
-      bindingName: "MOVIE_SAVED",
-      expirationTtl: 7 * 86400,
-      periodicOnly: true
-    });
   }
 
   async function hydrateAntiSpamStateFromStorage(env, options = {}) {
@@ -259,30 +252,6 @@
         const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
         if (hasD1 && typeof getEntityFromD1 === "function") {
           parsed = await getEntityFromD1(env, "TG_ANTI_SPAM_STATE_JSON", 7 * 86400000, { ramTtlMs: 30000 }).catch(() => null);
-        }
-        if (!parsed && (!hasD1 || (!memoryFallback.has("kv_empty_TG_ANTI_SPAM_STATE_JSON") && env?.MOVIE_SAVED))) {
-          const raw = await kvCachedGetRaw(env, "TG_ANTI_SPAM_STATE_JSON", "MOVIE_SAVED");
-          if (raw) {
-            parsed = JSON.parse(raw);
-            if (hasD1 && typeof saveEntityToD1 === "function" && parsed && typeof parsed === "object") {
-              saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", parsed).catch(() => {});
-            }
-          } else if (hasD1) {
-            memoryFallback.set("kv_empty_TG_ANTI_SPAM_STATE_JSON", 1);
-            if (typeof saveEntityToD1 === "function") {
-              scheduleBackgroundWork(() => saveEntityToD1(env, "TG_ANTI_SPAM_STATE_JSON", "anti_spam", {
-                queue: [],
-                recentProcessed: [],
-                totalEvaluated: 0,
-                totalSentImmediate: 0,
-                totalQueued: 0,
-                totalDrained: 0,
-                total429Hits: 0,
-                floodWaitUntil: 0,
-                savedAt: Date.now()
-              }));
-            }
-          }
         }
         if (parsed && typeof parsed === "object") {
           if (Array.isArray(parsed.queue) && antiSpamState.queue.length === 0) {
@@ -659,25 +628,6 @@
         }
       } catch (e) {}
     }
-    if (!hasD1 || (!memoryFallback.has("kv_empty_TG_LOG_RETENTION_DAYS") && env?.MOVIE_SAVED)) {
-      try {
-        const raw = await kvCachedGetRaw(env, "TG_LOG_RETENTION_DAYS", "MOVIE_SAVED", { ttlMs: 300000 });
-        if (raw) {
-          const norm = normalizeWorkerRetentionDays(raw);
-          memoryFallback.set("TG_LOG_RETENTION_DAYS", norm);
-          memoryFallback.set("TG_LOG_RETENTION_DAYS_ts", Date.now());
-          if (hasD1 && typeof saveEntityToD1 === "function") {
-            saveEntityToD1(env, "TG_LOG_RETENTION_DAYS", "config", { days: norm, updatedAt: Date.now() }).catch(() => {});
-          }
-          return norm;
-        } else if (hasD1) {
-          memoryFallback.set("kv_empty_TG_LOG_RETENTION_DAYS", 1);
-          if (typeof saveEntityToD1 === "function") {
-            scheduleBackgroundWork(() => saveEntityToD1(env, "TG_LOG_RETENTION_DAYS", "config", { days: 30, updatedAt: Date.now() }));
-          }
-        }
-      } catch (e) {}
-    }
     memoryFallback.set("TG_LOG_RETENTION_DAYS", 30);
     memoryFallback.set("TG_LOG_RETENTION_DAYS_ts", Date.now());
     return 30;
@@ -705,17 +655,6 @@
         }
         if (Array.isArray(loaded)) {
           rawList = loaded;
-        } else if (!hasD1 || (!memoryFallback.has("kv_empty_TG_ACTIVITY_LOG_JSON") && env?.MOVIE_SAVED)) {
-          const str = await kvCachedGetRaw(env, "TG_ACTIVITY_LOG_JSON", "MOVIE_SAVED");
-          if (str) {
-            const parsed = JSON.parse(str);
-            if (Array.isArray(parsed)) rawList = parsed;
-          } else if (hasD1) {
-            memoryFallback.set("kv_empty_TG_ACTIVITY_LOG_JSON", 1);
-            if (typeof saveEntityToD1 === "function") {
-              scheduleBackgroundWork(() => saveEntityToD1(env, "TG_ACTIVITY_LOG_JSON", "activity_log", []));
-            }
-          }
         }
       } catch (e) {}
     }
@@ -744,25 +683,11 @@
 
     if (newEntry || retentionDaysOverride !== null || prunedCount > 0) {
       if (hasD1 && typeof saveEntityToD1 === "function") {
-        // D1-first: 0 KV-Writes pro Stream/Event (schont 1.000 KV-Writes/Tag Free-Plan Limit!)
         await saveEntityToD1(env, "TG_ACTIVITY_LOG_JSON", "activity_log", finalEntries);
-      } else {
-        await kvStageWrite(env, "TG_ACTIVITY_LOG_JSON", finalEntries, {
-          bindingName: "MOVIE_SAVED",
-          expirationTtl: ttlSeconds,
-          periodicOnly: retentionDaysOverride === null
-        });
       }
       if (retentionDaysOverride !== null) {
-        memoryFallback.delete("kv_empty_TG_LOG_RETENTION_DAYS");
         if (hasD1 && typeof saveEntityToD1 === "function") {
           await saveEntityToD1(env, "TG_LOG_RETENTION_DAYS", "config", { days: retentionDays, updatedAt: Date.now() });
-        } else {
-          await kvStageWrite(env, "TG_LOG_RETENTION_DAYS", String(retentionDays), {
-            bindingName: "MOVIE_SAVED",
-            periodicOnly: false,
-            flushNow: true
-          });
         }
       }
     }
@@ -1156,25 +1081,6 @@
         }
       } catch (e) {}
     }
-    if (!hasD1 || (!memoryFallback.has("kv_empty_TG_VIDEO_COVER_MODE") && env?.MOVIE_SAVED)) {
-      try {
-        const raw = await kvCachedGetRaw(env, "TG_VIDEO_COVER_MODE", "MOVIE_SAVED", { ttlMs: 300000 });
-        if (raw) {
-          const mode = normalizeVideoCoverMode(raw);
-          memoryFallback.set("TG_VIDEO_COVER_MODE", mode);
-          memoryFallback.set("TG_VIDEO_COVER_MODE_ts", Date.now());
-          if (hasD1 && typeof saveEntityToD1 === "function") {
-            saveEntityToD1(env, "TG_VIDEO_COVER_MODE", "config", { mode, updatedAt: Date.now() }).catch(() => {});
-          }
-          return mode;
-        } else if (hasD1) {
-          memoryFallback.set("kv_empty_TG_VIDEO_COVER_MODE", 1);
-          if (typeof saveEntityToD1 === "function") {
-            scheduleBackgroundWork(() => saveEntityToD1(env, "TG_VIDEO_COVER_MODE", "config", { mode: "backdrop", updatedAt: Date.now() }));
-          }
-        }
-      } catch (e) {}
-    }
     memoryFallback.set("TG_VIDEO_COVER_MODE", "backdrop");
     memoryFallback.set("TG_VIDEO_COVER_MODE_ts", Date.now());
     return "backdrop";
@@ -1184,21 +1090,12 @@
     const mode = normalizeVideoCoverMode(modeInput);
     memoryFallback.set("TG_VIDEO_COVER_MODE", mode);
     memoryFallback.set("TG_VIDEO_COVER_MODE_ts", Date.now());
-    memoryFallback.delete("kv_empty_TG_VIDEO_COVER_MODE");
     const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
     if (hasD1 && typeof saveEntityToD1 === "function") {
       try {
         await saveEntityToD1(env, "TG_VIDEO_COVER_MODE", "config", { mode, updatedAt: Date.now() });
-        return mode;
       } catch (e) {}
     }
-    try {
-      await kvStageWrite(env, "TG_VIDEO_COVER_MODE", mode, {
-        bindingName: "MOVIE_SAVED",
-        periodicOnly: false,
-        flushNow: true
-      });
-    } catch (e) {}
     return mode;
   }
 
@@ -1491,49 +1388,14 @@
       if (memCfg && typeof memCfg === "object") {
         applyStoredObj(memCfg, "memory");
       } else {
-        // D1 & KV parallel laden und per updatedAt vergleichen (D1 gewinnt bei Gleichstand):
-        // Verhindert zuverlässig, dass ein veralteter D1-Eintrag ein neueres KV-Secret überschreibt (401 nach Deploy)
-        // UND dass ein veralteter/limitierter KV-Eintrag ein neueres D1-Secret überschreibt!
-        const [d1Cfg, rawKv] = await Promise.all([
-          typeof getEntityFromD1 === "function"
-            ? getEntityFromD1(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", 365 * 86400000, {
-                bypassMemoryCache: true,
-                ramTtlMs: WEBHOOK_CONFIG_CACHE_TTL_MS
-              }).catch(() => null)
-            : Promise.resolve(null),
-          kvCachedGetRaw(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", "MOVIE_SAVED", {
-            ttlMs: WEBHOOK_CONFIG_CACHE_TTL_MS,
-            bypassMemoryCache: true
-          }).catch(() => null)
-        ]);
-        let kvCfg = null;
-        if (rawKv) {
-          try {
-            const parsed = JSON.parse(rawKv);
-            if (parsed && typeof parsed === "object") kvCfg = parsed;
-          } catch (_parseErr) {}
-        }
-        const hasD1 = Boolean(d1Cfg && typeof d1Cfg === "object");
-        const hasKv = Boolean(kvCfg && typeof kvCfg === "object");
-        if (hasD1 && hasKv) {
-          const d1Ts = Number(d1Cfg.updatedAt || d1Cfg.loadedAt || 0);
-          const kvTs = Number(kvCfg.updatedAt || kvCfg.loadedAt || 0);
-          if (kvTs > d1Ts) {
-            applyStoredObj(kvCfg, "kv");
-            // D1 still im Hintergrund auf den neueren KV-Stand nachziehen (Self-Healing)
-            if (typeof saveEntityToD1 === "function") {
-              saveEntityToD1(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", "config", kvCfg).catch(() => {});
-            }
-          } else {
-            applyStoredObj(d1Cfg, "d1");
-          }
-        } else if (hasD1) {
+        const d1Cfg = typeof getEntityFromD1 === "function"
+          ? await getEntityFromD1(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", 365 * 86400000, {
+              bypassMemoryCache: true,
+              ramTtlMs: WEBHOOK_CONFIG_CACHE_TTL_MS
+            }).catch(() => null)
+          : null;
+        if (d1Cfg && typeof d1Cfg === "object") {
           applyStoredObj(d1Cfg, "d1");
-        } else if (hasKv) {
-          applyStoredObj(kvCfg, "kv");
-          if (typeof saveEntityToD1 === "function") {
-            saveEntityToD1(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", "config", kvCfg).catch(() => {});
-          }
         }
       }
     } catch (e) {}
@@ -1699,7 +1561,6 @@
     globalThis.__WEBHOOK_SECURITY_CONFIG_CACHE = payload;
     memoryFallback.set("TG_WEBHOOK_SECURITY_CONFIG_V1", payload);
 
-    // D1 ZUERST schreiben (stark konsistent über alle Edge-Standorte, kein 1.000 Writes/Tag KV-Limit)
     let d1Ok = false;
     try {
       if (typeof saveEntityToD1 === "function") {
@@ -1708,17 +1569,7 @@
       }
     } catch (e) {}
 
-    // KV zusätzlich als Spiegel aktualisieren
-    let kvOk = false;
-    try {
-      await kvStageWrite(env, "TG_WEBHOOK_SECURITY_CONFIG_V1", JSON.stringify(payload), {
-        bindingName: "MOVIE_SAVED",
-        flushNow: true
-      });
-      kvOk = true;
-    } catch (e) {}
-
-    payload.source = d1Ok ? "d1" : (kvOk ? "kv" : "memory");
+    payload.source = d1Ok ? "d1" : "memory";
     return payload;
   }
 
@@ -1938,26 +1789,6 @@
       } catch (e) {}
     }
 
-    if (!hasD1 || (!memoryFallback.has("kv_empty_TG_WORKER_SPEED_PROFILE") && env?.MOVIE_SAVED)) {
-      try {
-        const raw = await kvCachedGetRaw(env, memKey, "MOVIE_SAVED", { ttlMs: 300000 });
-        const kvVal = normalizeKey(raw);
-        if (kvVal) {
-          memoryFallback.set(memKey, kvVal);
-          memoryFallback.set("TG_WORKER_SPEED_PROFILE_ts", Date.now());
-          if (hasD1 && typeof saveEntityToD1 === "function") {
-            saveEntityToD1(env, memKey, "config", { profile: kvVal, updatedAt: Date.now() }).catch(() => {});
-          }
-          return WORKER_SPEED_PROFILES[kvVal];
-        } else if (hasD1) {
-          memoryFallback.set("kv_empty_TG_WORKER_SPEED_PROFILE", 1);
-          if (typeof saveEntityToD1 === "function") {
-            scheduleBackgroundWork(() => saveEntityToD1(env, memKey, "config", { profile: "free_turbo", updatedAt: Date.now() }));
-          }
-        }
-      } catch (e) {}
-    }
-
     memoryFallback.set(memKey, "free_turbo");
     memoryFallback.set("TG_WORKER_SPEED_PROFILE_ts", Date.now());
     return WORKER_SPEED_PROFILES.free_turbo;
@@ -1968,16 +1799,10 @@
     const valid = (clean === "balanced" || clean === "paid_pro") ? clean : "free_turbo";
     memoryFallback.set("TG_WORKER_SPEED_PROFILE", valid);
     memoryFallback.set("TG_WORKER_SPEED_PROFILE_ts", Date.now());
-    memoryFallback.delete("kv_empty_TG_WORKER_SPEED_PROFILE");
     const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
     if (hasD1 && typeof saveEntityToD1 === "function") {
       await saveEntityToD1(env, "TG_WORKER_SPEED_PROFILE", "config", { profile: valid, updatedAt: Date.now() });
-      return WORKER_SPEED_PROFILES[valid];
     }
-    await kvStageWrite(env, "TG_WORKER_SPEED_PROFILE", valid, {
-      bindingName: "MOVIE_SAVED",
-      flushNow: true
-    });
     return WORKER_SPEED_PROFILES[valid];
   }
 
@@ -4608,17 +4433,8 @@
     };
     const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
     if (hasD1 && typeof saveEntityToD1 === "function") {
-      // D1-first für User-Bundles (100.000 Writes/Tag statt KV 1.000/Tag, 0s globale Edge-Konsistenz, kein 1-Write/s-Limit!)
       await saveEntityToD1(env, `u_bundle_${chatId}`, "user_bundle", payloadToPersist);
-      return;
     }
-    // Fallback ohne D1-Binding: KV-Write am Request-Ende via flushDirtyKvBatch
-    await kvStageWrite(env, `u_bundle_${chatId}`, payloadToPersist, {
-      bindingName: "MOVIE_SAVED",
-      periodicOnly: false,
-      forceKvWrite: forceKv,
-      flushNow: Boolean(options?.flushNow)
-    });
   }
 
   async function getUserBundle(env, chatId, options = {}) {
@@ -4690,82 +4506,17 @@
       } catch (e) {}
     }
 
-    // 2. Fallback & automatische 1x-Migration bestehender KV-User-Bundles nach D1
-    try {
-      const rawBundle = await kvCachedGetRaw(env, bundleKey, "MOVIE_SAVED");
-      if (rawBundle) {
-        const parsed = JSON.parse(rawBundle);
-        if (parsed && typeof parsed === "object") {
-          const hydrated = {
-            v: 2,
-            updatedAt: parsed.updatedAt || Date.now(),
-            savedList: normalizeSavedItems(parsed.savedList || []),
-            folders: Array.isArray(parsed.folders) ? parsed.folders : [],
-            settings: { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...(parsed.settings || {}) },
-            session: parsed.session && typeof parsed.session === "object" ? parsed.session : {}
-          };
-          syncUserBundleToMemoryMirrors(cleanId, hydrated);
-          if (hasD1 && typeof saveEntityToD1 === "function" && cleanId !== "guest") {
-            scheduleBackgroundWork(() => saveEntityToD1(env, bundleKey, "user_bundle", hydrated));
-          }
-          return hydrated;
-        }
-      }
-    } catch (e) {}
-
-    // Automatische Lazy-Migration bestehender Legacy-KV-Keys (nur 1-malig pro Chat-ID prüfen, spart 4 KV-Reads bei neuen Usern!)
-    let migratedFromLegacy = false;
-    let savedList = [];
-    let folders = [];
-    let settings = { ...DEFAULT_USER_SETTINGS_TEMPLATE };
-    let session = {};
-    const legacyCheckedKey = `u_legacy_checked_${cleanId}`;
-
-    if (!memoryFallback.has(legacyCheckedKey) && cleanId !== "guest") {
-      memoryFallback.set(legacyCheckedKey, true);
-      try {
-        const [rawUser, rawFolders, rawSettings, rawSess] = await Promise.all([
-          kvCachedGetRaw(env, `user_${cleanId}`, "MOVIE_SAVED"),
-          kvCachedGetRaw(env, `folders_${cleanId}`, "MOVIE_SAVED"),
-          kvCachedGetRaw(env, `settings_${cleanId}`, "MOVIE_SAVED"),
-          kvCachedGetRaw(env, `sess_${cleanId}`, "MOVIE_SAVED")
-        ]);
-        if (rawUser) {
-          savedList = normalizeSavedItems(JSON.parse(rawUser));
-          migratedFromLegacy = true;
-        }
-        if (rawFolders) {
-          const pf = JSON.parse(rawFolders);
-          if (Array.isArray(pf)) folders = pf;
-          migratedFromLegacy = true;
-        }
-        if (rawSettings) {
-          const ps = JSON.parse(rawSettings);
-          if (ps && typeof ps === "object") settings = { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...ps };
-          migratedFromLegacy = true;
-        }
-        if (rawSess) {
-          const pss = JSON.parse(rawSess);
-          if (pss && typeof pss === "object") session = pss;
-          migratedFromLegacy = true;
-        }
-      } catch (e) {}
-    }
-
     const bundle = {
       v: 2,
       updatedAt: Date.now(),
-      savedList,
-      folders,
-      settings,
-      session
+      savedList: [],
+      folders: [],
+      settings: { ...DEFAULT_USER_SETTINGS_TEMPLATE },
+      session: {}
     };
     syncUserBundleToMemoryMirrors(cleanId, bundle);
 
-    if (migratedFromLegacy) {
-      await stageUserBundleWrite(env, cleanId, bundle, { deferKvWrite: true });
-    } else if (hasD1 && typeof saveEntityToD1 === "function" && cleanId !== "guest") {
-      // Leeres v2-Bundle 1x asynchron in D1 ablegen -> verhindert 5 KV-Reads nach jedem Worker-Cold-Start!
+    if (hasD1 && typeof saveEntityToD1 === "function" && cleanId !== "guest") {
       scheduleBackgroundWork(() => saveEntityToD1(env, bundleKey, "user_bundle", bundle));
     }
     return bundle;
@@ -5077,24 +4828,6 @@
         }
       } catch (e) {}
     }
-    if (!hasD1 || (!memoryFallback.has(`kv_empty_${key}`) && env?.MOVIE_SAVED)) {
-      try {
-        const raw = await kvCachedGetRaw(env, key, "MOVIE_SAVED", { ttlMs: 300000 });
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            memoryFallback.set(key, parsed);
-            memoryFallback.set(`${key}_ts`, Date.now());
-            if (hasD1 && typeof saveEntityToD1 === "function") {
-              saveEntityToD1(env, key, "config", parsed).catch(() => {});
-            }
-            return new Set(parsed);
-          }
-        } else if (hasD1) {
-          memoryFallback.set(`kv_empty_${key}`, 1);
-        }
-      } catch (e) {}
-    }
     memoryFallback.set(key, []);
     memoryFallback.set(`${key}_ts`, Date.now());
     return new Set();
@@ -5105,13 +4838,10 @@
     const arr = Array.from(keySet || []);
     memoryFallback.set(key, arr);
     memoryFallback.set(`${key}_ts`, Date.now());
-    memoryFallback.delete(`kv_empty_${key}`);
     const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
     if (hasD1 && typeof saveEntityToD1 === "function") {
       await saveEntityToD1(env, key, "config", arr);
-      return;
     }
-    await kvStageWrite(env, key, arr, { bindingName: "MOVIE_SAVED" });
   }
 
   function isInvalidPosterToken(rawVal) {

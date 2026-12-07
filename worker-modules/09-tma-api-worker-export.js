@@ -2021,15 +2021,8 @@
             } catch (_d1Err) {
               return new Response(JSON.stringify({ ok: false, error: "Login-Code konnte gerade nicht gespeichert werden. Bitte kurz erneut versuchen." }), { status: 503, headers: corsHeaders });
             }
-          } else {
-            try {
-              await kvStageWrite(env, `webauth_id_${challengeId}`, challengeObj, { bindingName: "MOVIE_SAVED", expirationTtl: 300, periodicOnly: false, flushNow: true });
-              await kvStageWrite(env, `webauth_code_${code}`, challengeId, { bindingName: "MOVIE_SAVED", expirationTtl: 300, periodicOnly: false, flushNow: true });
-            } catch (_kvErr) {
-              if (!isLocalSandbox) {
-                return new Response(JSON.stringify({ ok: false, error: "Login-Code konnte gerade nicht gespeichert werden. Bitte kurz erneut versuchen." }), { status: 503, headers: corsHeaders });
-              }
-            }
+          } else if (!isLocalSandbox) {
+            return new Response(JSON.stringify({ ok: false, error: "Login-Code konnte gerade nicht gespeichert werden. Bitte kurz erneut versuchen." }), { status: 503, headers: corsHeaders });
           }
           memoryFallback.set(`webauth_id_${challengeId}`, challengeObj);
           memoryFallback.set(`webauth_code_${code}`, challengeId);
@@ -2057,11 +2050,7 @@
             }), { status: 403, headers: corsHeaders });
           }
           const challengeId = String(body.challengeId || "").trim();
-          let challengeObj = memoryFallback.get(`webauth_id_${challengeId}`);
-          if (!challengeObj) {
-            const raw = await kvCachedGetRaw(env, `webauth_id_${challengeId}`, "MOVIE_SAVED", { bypassMemoryCache: true }).catch(() => null);
-            if (raw) { try { challengeObj = JSON.parse(raw); } catch (e) {} }
-          }
+          const challengeObj = memoryFallback.get(`webauth_id_${challengeId}`);
           if (!challengeObj) {
             return new Response(JSON.stringify({ ok: false, error: "Challenge nicht gefunden." }), { status: 404, headers: corsHeaders });
           }
@@ -2072,9 +2061,6 @@
             username: "teleport_admin"
           };
           memoryFallback.set(`webauth_id_${challengeId}`, challengeObj);
-          try {
-            await kvStageWrite(env, `webauth_id_${challengeId}`, challengeObj, { bindingName: "MOVIE_SAVED", expirationTtl: 300, periodicOnly: false, flushNow: true });
-          } catch (e) {}
           return new Response(JSON.stringify({ ok: true, status: "confirmed" }), { status: 200, headers: corsHeaders });
         }
 
@@ -2087,14 +2073,11 @@
           if (!challengeId || !/^wac_[a-f0-9]{16,48}$/i.test(challengeId)) {
             return new Response(JSON.stringify({ ok: false, error: "challengeId fehlt oder ungültig" }), { status: 400, headers: corsHeaders });
           }
-          // Auf Edge-Servern IMMER frisch aus D1 (stark konsistent!) bzw. KV (nur wenn kein D1 aktiv) lesen
+          // Auf Edge-Servern IMMER frisch aus D1 (stark konsistent!) lesen
           let challengeObj = null;
           if (!isLocalSandbox) {
             if (hasD1 && typeof getEntityFromD1 === "function") {
               challengeObj = await getEntityFromD1(env, `webauth_id_${challengeId}`, 360000, { bypassMemoryCache: true }).catch(() => null);
-            } else if (!hasD1) {
-              const raw = await kvCachedGetRaw(env, `webauth_id_${challengeId}`, "MOVIE_SAVED", { bypassMemoryCache: true }).catch(() => null);
-              if (raw) { try { challengeObj = JSON.parse(raw); } catch (e) {} }
             }
           }
           if (!challengeObj && (isLocalSandbox || !hasD1)) {
@@ -2123,11 +2106,6 @@
               }
               if (challengeObj.code) {
                 await db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_code_${challengeObj.code}`).run().catch(() => {});
-              }
-            } else {
-              await kvStageDelete(env, `webauth_id_${challengeId}`, "MOVIE_SAVED").catch(() => {});
-              if (challengeObj.code) {
-                await kvStageDelete(env, `webauth_code_${challengeObj.code}`, "MOVIE_SAVED").catch(() => {});
               }
             }
             memoryFallback.delete(`d1_entity_webauth_id_${challengeId}`);
@@ -3210,8 +3188,6 @@
             const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
             if (hasD1 && typeof saveEntityToD1 === "function") {
               await saveEntityToD1(env, "tma_verified_source_channel_v1", "config", verifiedPayload);
-            } else {
-              await kvStageWrite(env, "tma_verified_source_channel_v1", verifiedPayload, { bindingName: "MOVIE_SAVED" });
             }
           }
           return new Response(JSON.stringify({
@@ -3246,14 +3222,6 @@
             let checkpoint = await getImportCheckpointFromD1(env);
             if (!checkpoint) {
               checkpoint = memoryFallback.get("tma_backup_import_checkpoint_v1") || null;
-              if (!checkpoint) {
-                const rawCp = await kvCachedGetRaw(env, "tma_backup_import_checkpoint_v1", "MOVIE_SAVED");
-                if (rawCp) {
-                  try {
-                    checkpoint = JSON.parse(rawCp);
-                  } catch (e) {}
-                }
-              }
               if (checkpoint) {
                 checkpoint = await saveImportCheckpointToD1(env, checkpoint);
               }
@@ -4572,20 +4540,6 @@
               if (fromD1 && typeof fromD1 === "object") {
                 savedCh = fromD1;
                 memoryFallback.set("tma_verified_source_channel_v1", savedCh);
-              }
-            }
-            if (!savedCh) {
-              const rawCh = await kvCachedGetRaw(env, "tma_verified_source_channel_v1", "MOVIE_SAVED");
-              if (rawCh) {
-                try {
-                  savedCh = JSON.parse(rawCh);
-                  if (savedCh) {
-                    memoryFallback.set("tma_verified_source_channel_v1", savedCh);
-                    if (hasD1 && typeof saveEntityToD1 === "function") {
-                      saveEntityToD1(env, "tma_verified_source_channel_v1", "config", savedCh).catch(() => {});
-                    }
-                  }
-                } catch (e) {}
               }
             }
             if (savedCh && savedCh.channelId) verifiedChannelId = String(savedCh.channelId);
@@ -8118,19 +8072,10 @@
           return new Response(JSON.stringify({ ok: false, error: "Ungültiges Custom-Bot-Token Format." }), { status: 400, headers: corsHeaders });
         }
         const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
-        // Globale Admin-KV-Keys (TG_CUSTOM_BOT_TOKEN / TG_DEFAULT_CHAT_ID) niemals für Nicht-Admins laden (IDOR-/Spam-Schutz)
-        const needsKvBotToken = isAdminStreamCaller && !bodyCustomToken && !savedCustomToken;
         const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
-        const wantsDefaultChatLookup = isAdminStreamCaller && !isGroupDelivery && !String(body.chatId || "").trim();
-        const [rawKvBotToken, rawKvDefaultChatIdEarly] = await Promise.all([
-          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve(""),
-          wantsDefaultChatLookup ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve("")
-        ]);
-        const kvBotToken = isAdminStreamCaller ? String(rawKvBotToken || "").trim() : "";
-        const customBotToken = String(bodyCustomToken || savedCustomToken || kvBotToken || "").trim();
+        const customBotToken = String(bodyCustomToken || savedCustomToken || "").trim();
         const effectiveCustomToken = customBotToken;
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
-        const kvDefaultChatId = isAdminStreamCaller ? String(rawKvDefaultChatIdEarly || "").trim() : "";
         let targetChat = "";
         if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
@@ -8140,7 +8085,7 @@
         } else {
           // Nicht-Admins dürfen im DM-Modus über den Haupt-Bot ausschließlich an ihren eigenen Chat senden (IDOR-/Spam-Schutz)
           targetChat = isAdminStreamCaller
-            ? String(body.chatId || kvDefaultChatId || auth.chatId || "").trim()
+            ? String(body.chatId || auth.chatId || "").trim()
             : (usingOwnCustomBot
                 ? String(body.chatId || auth.chatId || "").trim()
                 : String(auth.chatId || "").trim());
@@ -8638,18 +8583,9 @@
           return new Response(JSON.stringify({ ok: false, error: "Ungültiges Custom-Bot-Token Format." }), { status: 400, headers: corsHeaders });
         }
         const savedCustomToken = String(savedDeliv.customBotToken || "").trim();
-        // Globale Admin-KV-Keys (TG_CUSTOM_BOT_TOKEN / TG_DEFAULT_CHAT_ID) niemals für Nicht-Admins laden (IDOR-/Spam-Schutz)
-        const needsKvBotToken = isAdminStreamCaller && !bodyCustomToken && !savedCustomToken;
         const isGroupDelivery = targetMode === "group" && Boolean(targetGroupChatId);
-        const wantsDefaultChatLookup = isAdminStreamCaller && !isGroupDelivery && !String(body.chatId || "").trim();
-        const [rawKvBotToken, rawKvDefaultChatIdEarly] = await Promise.all([
-          needsKvBotToken ? kvCachedGetRaw(env, "TG_CUSTOM_BOT_TOKEN", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve(""),
-          wantsDefaultChatLookup ? kvCachedGetRaw(env, "TG_DEFAULT_CHAT_ID", "MOVIE_SAVED", { ttlMs: 300000 }) : Promise.resolve("")
-        ]);
-        const kvBotToken = isAdminStreamCaller ? String(rawKvBotToken || "").trim() : "";
-        const effectiveCustomToken = String(bodyCustomToken || savedCustomToken || kvBotToken || "").trim();
+        const effectiveCustomToken = String(bodyCustomToken || savedCustomToken || "").trim();
         const usingOwnCustomBot = Boolean(effectiveCustomToken && effectiveCustomToken !== getBotToken(env));
-        const kvDefaultChatId = isAdminStreamCaller ? String(rawKvDefaultChatIdEarly || "").trim() : "";
         let targetChat = "";
         if (isGroupDelivery) {
           if (!isAdminStreamCaller && !usingOwnCustomBot && !targetGroupChatId.startsWith("-")) {
@@ -8658,7 +8594,7 @@
           targetChat = targetGroupChatId;
         } else {
           targetChat = isAdminStreamCaller
-            ? String(body.chatId || kvDefaultChatId || auth.chatId || "").trim()
+            ? String(body.chatId || auth.chatId || "").trim()
             : (usingOwnCustomBot
                 ? String(body.chatId || auth.chatId || "").trim()
                 : String(auth.chatId || "").trim());
@@ -9192,12 +9128,6 @@
             const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
             if (hasD1 && typeof saveEntityToD1 === "function") {
               await saveEntityToD1(env, "TG_ACTIVITY_LOG_JSON", "activity_log", []);
-            } else {
-              await kvStageWrite(env, "TG_ACTIVITY_LOG_JSON", [], {
-                bindingName: "MOVIE_SAVED",
-                expirationTtl: retentionDays * 86400,
-                flushNow: true
-              });
             }
             return new Response(JSON.stringify({ ok: true, entries: [], retentionDays }), { status: 200, headers: corsHeaders });
           }
@@ -10597,7 +10527,6 @@
               TELEGRAM_BOT_TOKEN: !!getBotToken(env),
               TMDB_BEARER_TOKEN: !!env.TMDB_BEARER_TOKEN,
               WEBHOOK_URL: officialWebhookEndpoint,
-              MOVIE_SAVED: !!env.MOVIE_SAVED,
               D1_DB: !!(env.DB || env.MOVIE_DB),
             },
             help: "Sende Telegram Webhook Updates per POST an /webhook (oder /), konfiguriere das Webhook-Passwort im Admin-Tab 'Bot & Einstellungen' oder öffne /app für die Mini-App."
