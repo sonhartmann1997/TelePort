@@ -6677,8 +6677,8 @@
           hideBtn.setAttribute(
             "title",
             isCollapsed
-              ? "Hero-Slider direkt einblenden"
-              : (state.heroHidden ? "Hero-Slider wieder schließen" : "Hero-Slider dauerhaft ausblenden")
+              ? "Hero-Slider dauerhaft ausklappen"
+              : "Hero-Slider dauerhaft einklappen"
           );
           hideBtn.innerHTML = isCollapsed
             ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Ausklappen</span>'

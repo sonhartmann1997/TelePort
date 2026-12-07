@@ -2365,18 +2365,17 @@
         if (isVisuallyClosed) {
           if (!Array.isArray(state.heroSlides) || !state.heroSlides.length) return;
           if (state.isSearchMode && (!Array.isArray(state.items) || state.items.length < 2)) return;
-          if (state.heroHidden && typeof heroManualPeekOpen !== "undefined") {
-            heroManualPeekOpen = true;
+          if (typeof heroManualPeekOpen !== "undefined") {
+            heroManualPeekOpen = false;
           }
-          syncHeroExpandedBodyClass();
-          animateHeroCatalogSnapScrollClient(0);
-          updateHeroBannerDomOnly(!curtainEl);
-          return;
-        }
-        if (state.heroHidden && typeof heroManualPeekOpen !== "undefined" && heroManualPeekOpen) {
-          animateHeroCatalogSnapScrollClient(getHeroCatalogSnapScrollYClient());
-          syncHeroExpandedBodyClass();
-          syncHeroSearchPlaceholderAndToggleBtnClient();
+          if (state.heroHidden) {
+            toggleHeroSliderHidden(false);
+          } else {
+            try { localStorage.setItem("tma_hero_hidden", "0"); } catch (e) {}
+            syncHeroExpandedBodyClass();
+            animateHeroCatalogSnapScrollClient(0);
+            updateHeroBannerDomOnly(!curtainEl);
+          }
           return;
         }
         toggleHeroSliderHidden(true);
@@ -2408,12 +2407,20 @@
           curtainEl.classList.toggle("is-collapsed", Boolean(state.heroHidden || heroCurtainScrolledToCatalog));
           if (!state.heroHidden) {
             updateHeroBannerDomOnly(false);
+            requestAnimationFrame(() => {
+              if (typeof syncExpandableDescriptionsOverflowClient === "function") {
+                syncExpandableDescriptionsOverflowClient();
+              }
+            });
           }
         } else {
           updateHeroBannerDomOnly(true);
         }
         syncHeroScrollFadeAndTopBarStateClient();
         syncHeroSearchPlaceholderAndToggleBtnClient();
+        if (typeof syncSmartPageIndicatorDomClient === "function") {
+          syncSmartPageIndicatorDomClient(Boolean(state.heroHidden));
+        }
         startHeroRotationTimer();
         if (state.sidebarOpen) {
           renderFilterSidebarContent(false);
