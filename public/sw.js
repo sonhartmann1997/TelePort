@@ -72,12 +72,12 @@ function leaveActiveStream() {
 // Autarke WebCrypto AES-256-CTR 128-Bit-Big-Endian-Counter-Arithmetik (CONTRACT.md §3)
 // ============================================================================
 function decodeB64UrlOrHexToBytes(input, expectedBytes) {
-  if (input instanceof Uint8Array) {
-    return input.byteLength === expectedBytes ? input : input.slice(0, expectedBytes);
-  }
-  if (input instanceof ArrayBuffer) {
-    const view = new Uint8Array(input);
-    return view.byteLength === expectedBytes ? view : view.slice(0, expectedBytes);
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
+    const view = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (expectedBytes && view.byteLength !== expectedBytes) {
+      throw new Error("Ungültige Schlüssellänge: erwartet " + expectedBytes + ", erhalten " + view.byteLength);
+    }
+    return view;
   }
   const raw = String(input || "").trim();
   if (!raw) throw new Error("Leerer Schlüssel-/IV-Parameter für AES-256-CTR");
@@ -146,9 +146,11 @@ async function decryptAes256CtrAlignedSlice(cryptoKey, ivBytes16, alignedCipherB
     cryptoKey,
     cipherView
   );
+  const maxAvailable = Math.max(0, plainBuf.byteLength - intraBlockSkip);
   const wantLen = typeof outputByteLength === "number"
-    ? outputByteLength
-    : Math.max(0, plainBuf.byteLength - intraBlockSkip);
+    ? Math.max(0, Math.min(outputByteLength, maxAvailable))
+    : maxAvailable;
+  if (wantLen === 0) return new Uint8Array(0);
   return new Uint8Array(plainBuf, intraBlockSkip, wantLen);
 }
 
@@ -218,12 +220,12 @@ function normalizeStreamMeta(rawMeta) {
   const src = rawMeta.source && typeof rawMeta.source === "object" ? rawMeta.source : rawMeta;
   const rawChunks = Array.isArray(src.chunks) ? src.chunks : [];
   let runningOffset = 0;
-  const normalizedChunks = rawChunks.map((c, idx) => {
+  const normalizedChunks = rawChunks.map((c) => {
     const size = Number(c && c.size);
     const offset = Number.isFinite(Number(c && c.offset)) ? Number(c.offset) : runningOffset;
     runningOffset = offset + (Number.isFinite(size) && size > 0 ? size : 0);
     return {
-      index: idx,
+      index: 0,
       uri: String((c && c.uri) || ""),
       size: Number.isFinite(size) && size >= 0 ? size : 0,
       offset,
@@ -231,6 +233,9 @@ function normalizeStreamMeta(rawMeta) {
     };
   });
   normalizedChunks.sort((a, b) => a.offset - b.offset);
+  for (let i = 0; i < normalizedChunks.length; i++) {
+    normalizedChunks[i].index = i;
+  }
   const computedTotal = normalizedChunks.reduce((acc, c) => Math.max(acc, c.offset + c.size), 0);
   const declaredTotal = Number(src.total_size);
   const totalSize = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : computedTotal;
@@ -239,6 +244,13 @@ function normalizeStreamMeta(rawMeta) {
     ? "video/mp4"
     : rawMime;
   const streamEnc = src.stream_enc === "aes-256-ctr" ? "aes-256-ctr" : null;
+  let ivBytes = null;
+  if (streamEnc === "aes-256-ctr") {
+    if (!src.stream_key || !src.stream_iv) {
+      throw new Error("Fehlender stream_key oder stream_iv für aes-256-ctr");
+    }
+    ivBytes = decodeB64UrlOrHexToBytes(src.stream_iv, 16);
+  }
   return {
     source_id: String(src.source_id || rawMeta.streamId || ""),
     stream_enc: streamEnc,
@@ -248,7 +260,8 @@ function normalizeStreamMeta(rawMeta) {
     total_size: totalSize,
     chunks: normalizedChunks,
     _cryptoKeyPromise: null,
-    _ivBytes: streamEnc && src.stream_iv ? decodeB64UrlOrHexToBytes(src.stream_iv, 16) : null
+    _ivBytes: ivBytes,
+    _ownerClientId: null
   };
 }
 
@@ -281,12 +294,26 @@ self.addEventListener("message", (event) => {
 
   if (data.type === "TP_REGISTER_STREAM" || data.type === "TP_STREAM_REGISTER") {
     const streamId = String(data.streamId || (data.source && data.source.source_id) || "").trim();
-    const normalized = normalizeStreamMeta(data.source || data.meta || data);
-    if (streamId && normalized) {
-      _streamMetaMap.set(streamId, normalized);
+    let normalized = null;
+    let regError = "";
+    try {
+      normalized = normalizeStreamMeta(data.source || data.meta || data);
+      if (streamId && normalized) {
+        normalized._ownerClientId = (event.source && event.source.id) || null;
+        _streamMetaMap.set(streamId, normalized);
+      } else {
+        regError = "Ungültige Stream-Metadaten";
+      }
+    } catch (err) {
+      normalized = null;
+      regError = String((err && err.message) || err || "Stream-Registrierung fehlgeschlagen");
     }
     if (event.ports && event.ports[0]) {
-      event.ports[0].postMessage({ ok: Boolean(streamId && normalized), streamId });
+      event.ports[0].postMessage({
+        ok: Boolean(streamId && normalized),
+        streamId,
+        error: regError || undefined
+      });
     }
     return;
   }
@@ -300,22 +327,33 @@ self.addEventListener("message", (event) => {
   }
 });
 
-// WICHTIG (WebKit/Safari-Media-Fix): Safari liefert bei <video>-Range-Requests oft event.clientId === ""
-async function resolveStreamClient(event) {
-  return (event.clientId && await self.clients.get(event.clientId)) ||
-    (await self.clients.matchAll({ type: "window", includeUncontrolled: true }))[0] ||
-    null;
+// WICHTIG (WebKit/Safari-Media-Fix): Safari liefert bei <video>-Range-Requests oft event.clientId === "".
+// Daher zuerst registrierten Owner-Client des Streams nutzen, sonst fokussierten/sichtbaren Tab bevorzugen.
+async function resolveStreamClient(event, streamId) {
+  if (event && event.clientId) {
+    const exact = await self.clients.get(event.clientId);
+    if (exact) return exact;
+  }
+  if (streamId) {
+    const meta = _streamMetaMap.get(streamId);
+    if (meta && meta._ownerClientId) {
+      const owner = await self.clients.get(meta._ownerClientId);
+      if (owner) return owner;
+    }
+  }
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (!all || all.length === 0) return null;
+  return (
+    all.find((c) => c.focused) ||
+    all.find((c) => c.visibilityState === "visible") ||
+    all[0] ||
+    null
+  );
 }
 
-async function resolveStreamMetaStateless(event, streamId) {
-  const cached = _streamMetaMap.get(streamId);
-  if (cached) return cached;
-
-  const client = await resolveStreamClient(event);
-  if (!client) return null;
-
+function queryStreamMetaFromClient(client, streamId) {
   const channel = new MessageChannel();
-  const reply = await new Promise((resolve) => {
+  return new Promise((resolve) => {
     const timer = setTimeout(() => {
       try { channel.port1.close(); } catch (_e) {}
       resolve(null);
@@ -334,17 +372,45 @@ async function resolveStreamMetaStateless(event, streamId) {
       );
     } catch (_err) {
       clearTimeout(timer);
+      try { channel.port1.close(); } catch (_e) {}
       resolve(null);
     }
   });
+}
 
-  if (!reply || reply.error) return null;
-  const candidate = reply.source || reply.meta || (Array.isArray(reply.chunks) ? reply : null);
-  const normalized = normalizeStreamMeta(candidate);
-  if (normalized) {
-    _streamMetaMap.set(streamId, normalized);
+async function resolveStreamMetaStateless(event, streamId) {
+  const cached = _streamMetaMap.get(streamId);
+  if (cached) return cached;
+
+  const triedIds = new Set();
+  const candidates = [];
+  const preferred = await resolveStreamClient(event, streamId);
+  if (preferred) {
+    candidates.push(preferred);
+    if (preferred.id) triedIds.add(preferred.id);
   }
-  return normalized;
+  const allWindows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const winClient of allWindows) {
+    if (winClient && (!winClient.id || !triedIds.has(winClient.id))) {
+      candidates.push(winClient);
+      if (winClient.id) triedIds.add(winClient.id);
+    }
+  }
+
+  for (const client of candidates) {
+    const reply = await queryStreamMetaFromClient(client, streamId);
+    if (!reply || reply.error) continue;
+    const candidate = reply.source || reply.meta || (Array.isArray(reply.chunks) ? reply : null);
+    try {
+      const normalized = normalizeStreamMeta(candidate);
+      if (normalized) {
+        normalized._ownerClientId = client.id || null;
+        _streamMetaMap.set(streamId, normalized);
+        return normalized;
+      }
+    } catch (_normErr) {}
+  }
+  return null;
 }
 
 let _chunkReqSeq = 0;
@@ -353,7 +419,7 @@ async function fetchChunkSliceFromClient(event, streamId, meta, span, signal) {
   if (signal && signal.aborted) {
     throw new DOMException("Stream-Request abgebrochen", "AbortError");
   }
-  const client = await resolveStreamClient(event);
+  const client = await resolveStreamClient(event, streamId);
   if (!client) {
     throw new Error("Kein aktiver Client für MTProto-Chunk-Download gefunden");
   }
@@ -495,12 +561,7 @@ async function assembleRangeAcrossChunks(event, streamId, meta, readStart, readL
   // Zero-Copy-Fastpath wenn der Range vollständig innerhalb eines einzelnen Chunks liegt
   if (spans.length === 1 && spans[0].destOffset === 0 && spans[0].byteLength === readLength) {
     const singleSlice = await fetchChunkSliceFromClient(event, streamId, meta, spans[0], signal);
-    if (singleSlice.byteLength === readLength) {
-      return singleSlice;
-    }
-    if (singleSlice.byteLength > readLength) {
-      return singleSlice.subarray(0, readLength);
-    }
+    return singleSlice.byteLength > readLength ? singleSlice.subarray(0, readLength) : singleSlice;
   }
 
   // Nahtlose Zusammensetzung über Chunk-Grenzen (chunk k -> chunk k+1)
@@ -511,11 +572,19 @@ async function assembleRangeAcrossChunks(event, streamId, meta, readStart, readL
       throw new DOMException("Stream-Request abgebrochen", "AbortError");
     }
     const span = spans[i];
+    // Lücke zwischen Chunks niemals mit Null-Bytes füllen -> lückenlos abbrechen
+    if (span.destOffset !== coveredBytes) {
+      break;
+    }
     const part = await fetchChunkSliceFromClient(event, streamId, meta, span, signal);
     const copyLen = Math.min(span.byteLength, part.byteLength, readLength - span.destOffset);
     if (copyLen > 0) {
       stitched.set(part.subarray(0, copyLen), span.destOffset);
       coveredBytes += copyLen;
+    }
+    // Bei Short-Read / vorzeitigem Chunk-EOF abbrechen, damit kein Null-Byte-Loch vor dem nächsten Chunk entsteht
+    if (copyLen < span.byteLength) {
+      break;
     }
   }
   return coveredBytes === readLength ? stitched : stitched.subarray(0, coveredBytes);
@@ -544,16 +613,18 @@ function parseStreamByteRange(rangeHeader, totalSize) {
 
   // Suffix-Range (bytes=-N)
   if (startStr === "") {
-    const suffixLen = parseInt(endStr, 10);
-    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return { valid: false };
+    if (!/^\d+$/.test(endStr)) return { valid: false };
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { valid: false };
     const cappedSuffix = Math.min(totalSize, suffixLen, STREAM_WINDOW_CAP_BYTES);
     const start = Math.max(0, totalSize - cappedSuffix);
     const end = totalSize - 1;
     return { valid: true, start, end, length: end - start + 1 };
   }
 
-  const start = parseInt(startStr, 10);
-  if (!Number.isFinite(start) || start < 0 || start >= totalSize) {
+  if (!/^\d+$/.test(startStr)) return { valid: false };
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
     return { valid: false };
   }
 
@@ -563,8 +634,9 @@ function parseStreamByteRange(rangeHeader, totalSize) {
     return { valid: true, start, end, length: end - start + 1 };
   }
 
-  const parsedEnd = parseInt(endStr, 10);
-  if (!Number.isFinite(parsedEnd) || parsedEnd < start) {
+  if (!/^\d+$/.test(endStr)) return { valid: false };
+  const parsedEnd = Number(endStr);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
     return { valid: false };
   }
 
@@ -603,6 +675,20 @@ async function handleTeleportStreamFetch(event, url) {
 
     const totalSize = meta.total_size;
     const contentType = meta.orig_mime_type || "video/mp4";
+
+    if (req.method === "HEAD") {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(totalSize),
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff"
+        }
+      });
+    }
+
     const parsedRange = parseStreamByteRange(req.headers.get("range"), totalSize);
 
     if (!parsedRange.valid) {
@@ -620,6 +706,9 @@ async function handleTeleportStreamFetch(event, url) {
     let outputBytes;
 
     if (meta.stream_enc === "aes-256-ctr") {
+      if (!meta._ivBytes) {
+        return new Response("Missing stream IV", { status: 502, headers: noStoreHeaders });
+      }
       const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, start);
       const alignedReadLength = intraBlockSkip + length;
       const [cryptoKey, alignedCipherBytes] = await Promise.all([
@@ -639,7 +728,10 @@ async function handleTeleportStreamFetch(event, url) {
     }
 
     const actualLength = outputBytes.byteLength;
-    const actualEnd = actualLength > 0 ? (start + actualLength - 1) : start;
+    if (!(actualLength > 0)) {
+      return new Response("Empty stream range", { status: 502, headers: noStoreHeaders });
+    }
+    const actualEnd = start + actualLength - 1;
 
     return new Response(outputBytes, {
       status: 206,
@@ -751,17 +843,22 @@ function isValidStaticAssetContentType(res) {
 // ============================================================================
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  if (req.method !== "GET") return;
+  if (req.method !== "GET" && req.method !== "HEAD") return;
 
   const url = new URL(req.url);
 
   if (url.origin === self.location.origin) {
-    // 0. Virtueller 206-Partial-Content-Streaming-Endpunkt (/ __tp_stream/<streamId>)
+    // 0. Virtueller 206-Partial-Content-Streaming-Endpunkt (/__tp_stream/<streamId>, GET & HEAD)
     // Niemals in caches speichern (Cache-Control: private, no-store)!
     if (url.pathname.startsWith(STREAM_PATH_PREFIX)) {
       event.respondWith(handleTeleportStreamFetch(event, url));
       return;
     }
+  }
+
+  if (req.method !== "GET") return;
+
+  if (url.origin === self.location.origin) {
 
     // 1. App-Shell (HTML, Manifest, Icon): Network-First mit 900ms-Timeout-Fallback auf den Shell-Cache
     if (

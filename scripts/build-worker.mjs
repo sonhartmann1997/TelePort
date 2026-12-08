@@ -42,7 +42,15 @@ window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
     const s = document.createElement("script");
     s.src = window.__TMA_VAULT_ASSET_URL__;
     s.async = true;
-    s.onload = () => { window.__TMA_VAULT_LOADED__ = true; res(true); };
+    s.onload = () => {
+      if (window.TelePortVault) {
+        window.__TMA_VAULT_LOADED__ = true;
+        res(true);
+      } else {
+        window.__tmaVaultBundlePromise = null;
+        rej(new Error("MTProto-Vault-Bundle geladen, aber window.TelePortVault nicht initialisiert."));
+      }
+    };
     s.onerror = () => {
       window.__tmaVaultBundlePromise = null;
       rej(new Error("MTProto-Vault-Bundle konnte nicht geladen werden: " + window.__TMA_VAULT_ASSET_URL__));

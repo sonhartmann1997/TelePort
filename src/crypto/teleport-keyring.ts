@@ -558,11 +558,27 @@ export class TelePortClientKeyring {
   private activePairingLookup: PairingLookupResult | null = null;
   private activeTvPairingState: PairingStartState | null = null;
   private tvPairingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private initInFlight: Promise<void> | null = null;
+  private reauthInFlight: Promise<boolean> | null = null;
+  private refreshEnvelopesInFlight: Promise<boolean> | null = null;
 
   public async init(): Promise<void> {
     if (this.initialized) return;
-    await this.loadFromHardwareStorage();
-    this.initialized = true;
+    if (this.initInFlight) {
+      return this.initInFlight;
+    }
+    const task = (async () => {
+      await this.loadFromHardwareStorage();
+      this.initialized = true;
+    })();
+    this.initInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.initInFlight === task) {
+        this.initInFlight = null;
+      }
+    }
   }
 
   public getServerNowMs(): number {
@@ -795,18 +811,39 @@ export class TelePortClientKeyring {
     return this.liveAppKeys.has(serverKeyVersion);
   }
 
-  public pinAdminEd25519PubKeyTofu(serverAdminPubKeyB64u: string): void {
-    const clean = String(serverAdminPubKeyB64u || '').trim();
-    if (!clean) return;
-    const keyBytes = base64UrlToBytes(clean);
+  private normalizeEd25519PubKeyB64u(rawKey: string): string {
+    const clean = String(rawKey || '').trim();
+    if (!clean) return '';
+    let keyBytes: Uint8Array;
+    if (/^[0-9a-fA-F]{64}$/.test(clean)) {
+      keyBytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        keyBytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      }
+    } else {
+      keyBytes = base64UrlToBytes(clean);
+    }
     if (keyBytes.byteLength !== 32) {
       throw new Error('Ungültiger admin_ed25519_pubkey vom Server (nicht 32 Bytes).');
     }
+    return bytesToBase64Url(keyBytes);
+  }
+
+  public pinAdminEd25519PubKeyTofu(serverAdminPubKeyB64u: string): void {
+    const canonicalIncoming = this.normalizeEd25519PubKeyB64u(serverAdminPubKeyB64u);
+    if (!canonicalIncoming) return;
     if (!this.meta.pinned_admin_ed25519_pubkey) {
-      this.meta.pinned_admin_ed25519_pubkey = clean;
+      this.meta.pinned_admin_ed25519_pubkey = canonicalIncoming;
       return;
     }
-    if (this.meta.pinned_admin_ed25519_pubkey !== clean) {
+    let canonicalPinned = this.meta.pinned_admin_ed25519_pubkey;
+    try {
+      canonicalPinned = this.normalizeEd25519PubKeyB64u(this.meta.pinned_admin_ed25519_pubkey);
+      if (canonicalPinned !== this.meta.pinned_admin_ed25519_pubkey) {
+        this.meta.pinned_admin_ed25519_pubkey = canonicalPinned;
+      }
+    } catch (_e) {}
+    if (canonicalPinned !== canonicalIncoming) {
       throw new Error(
         'TOFU-Sicherheitsalarm: Der gepinnte Admin-Ed25519-Public-Key stimmt nicht mit dem Server-Key überein!'
       );
@@ -953,16 +990,29 @@ export class TelePortClientKeyring {
   }
 
   private async reauthenticateAutomatically(): Promise<boolean> {
-    const dev = await this.ensureDeviceKeypair();
-    const tgInitData = getTelegramWebApp()?.initData || '';
-    if (tgInitData) {
-      const res = await this.authenticateTmaSession(tgInitData, dev);
-      return res.ok;
+    if (this.reauthInFlight) {
+      return this.reauthInFlight;
     }
-    if (this.deviceKeys) {
-      return this.authenticateStandaloneChallengeResponse();
+    const task = (async (): Promise<boolean> => {
+      const dev = await this.ensureDeviceKeypair();
+      const tgInitData = getTelegramWebApp()?.initData || '';
+      if (tgInitData) {
+        const res = await this.authenticateTmaSession(tgInitData, dev);
+        return res.ok;
+      }
+      if (this.deviceKeys) {
+        return this.authenticateStandaloneChallengeResponse();
+      }
+      return false;
+    })();
+    this.reauthInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.reauthInFlight === task) {
+        this.reauthInFlight = null;
+      }
     }
-    return false;
   }
 
   public async authenticateTmaSession(
@@ -1264,35 +1314,50 @@ export class TelePortClientKeyring {
   }
 
   public async refreshSelfEnvelopes(): Promise<boolean> {
-    const dev = await this.ensureDeviceKeypair();
-    const res = await fetch(
-      `/api/v1/envelopes/self?device_id=${encodeURIComponent(dev.device_id)}`,
-      {
-        method: 'GET',
-        headers: {
-          ...(this.sessionToken
-            ? {
-                Authorization: `Bearer ${this.sessionToken}`,
-                'X-Teleport-Session': this.sessionToken,
-              }
-            : {}),
-          'X-Device-Id': dev.device_id,
-        },
-      }
-    );
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      user_hash?: string;
-      current_key_version?: number;
-      wrapped_user_key_b64u?: string;
-      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
-    } | null;
+    if (this.refreshEnvelopesInFlight) {
+      return this.refreshEnvelopesInFlight;
+    }
+    const task = (async (): Promise<boolean> => {
+      const dev = await this.ensureDeviceKeypair();
+      const tgInitData = getTelegramWebApp()?.initData || '';
+      const res = await fetch(
+        `/api/v1/envelopes/self?device_id=${encodeURIComponent(dev.device_id)}`,
+        {
+          method: 'GET',
+          headers: {
+            ...(this.sessionToken
+              ? {
+                  Authorization: `Bearer ${this.sessionToken}`,
+                  'X-Teleport-Session': this.sessionToken,
+                }
+              : {}),
+            ...(tgInitData ? { 'X-Telegram-Init-Data': tgInitData } : {}),
+            'X-Device-Id': dev.device_id,
+          },
+        }
+      );
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        user_hash?: string;
+        current_key_version?: number;
+        wrapped_user_key_b64u?: string;
+        envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+      } | null;
 
-    if (!res.ok || !data || !data.ok) return false;
-    if (data.user_hash) this.meta.user_hash = data.user_hash;
-    await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
-    await this.persistToHardwareStorage();
-    return true;
+      if (!res.ok || !data || !data.ok) return false;
+      if (data.user_hash) this.meta.user_hash = data.user_hash;
+      await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+      await this.persistToHardwareStorage();
+      return true;
+    })();
+    this.refreshEnvelopesInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.refreshEnvelopesInFlight === task) {
+        this.refreshEnvelopesInFlight = null;
+      }
+    }
   }
 
   private async unwrapReceivedEnvelopes(

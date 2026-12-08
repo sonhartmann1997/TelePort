@@ -3008,6 +3008,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const sourceChatId = String(body?.source_chat_id || "").trim();
     const sourceMessageId = Number(body?.source_message_id || 0);
     const targetChatId = String(body?.target_chat_id || "").trim();
+    const forceRedeliver = body?.force_redeliver === true;
     const deviceId = String(
       caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || "default"
     ).trim();
@@ -3083,12 +3084,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingChunk = await rawDb
       .prepare(
-        "SELECT correlation_tag, bot_username, target_chat_hash, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+        "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
       )
       .bind(caller.user_hash, deviceId, sourceId, chunkIndex)
       .first();
+    const previousDeliveredBotMsgId = Number(existingChunk?.delivered_bot_msg_id || 0);
+    const previousTargetChatHash = String(existingChunk?.target_chat_hash || "");
 
     if (
+      !forceRedeliver &&
       existingChunk &&
       String(existingChunk.target_chat_hash) === targetChatHash &&
       now - Number(existingChunk.created_at || existingChunk.last_used_at || 0) <
@@ -3269,36 +3273,55 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const allRows = allRes?.results || [];
         const cutoffMs = now - TP_V1_DELIVERY_TTL_MS;
         const rowsToEvict = [];
+        let keptCount = 1; // Slot 1 ist fest für den gerade frisch zugestellten Chunk reserviert
         for (let i = 0; i < allRows.length; i++) {
           const r = allRows[i];
+          const isCurrentChunk =
+            String(r.source_id) === sourceId && Number(r.chunk_index) === chunkIndex;
+          if (isCurrentChunk) {
+            continue;
+          }
           const rowTs = Number(r.last_used_at || r.created_at || 0);
-          if (i >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
+          if (keptCount >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
             rowsToEvict.push(r);
+          } else {
+            keptCount++;
           }
         }
-        if (rowsToEvict.length === 0) return;
 
-        const delStmts = rowsToEvict.map((r) =>
-          rawDb
-            .prepare(
-              "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+        if (rowsToEvict.length > 0) {
+          const delStmts = rowsToEvict.map((r) =>
+            rawDb
+              .prepare(
+                "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+              )
+              .bind(
+                caller.user_hash,
+                deviceId,
+                String(r.source_id),
+                Number(r.chunk_index)
+              )
+          );
+          await d1BatchChunked(rawDb, delStmts);
+        }
+
+        const msgIdSet = new Set(
+          rowsToEvict
+            .filter(
+              (r) =>
+                String(r.target_chat_hash) === targetChatHash &&
+                Number(r.delivered_bot_msg_id) > 0
             )
-            .bind(
-              caller.user_hash,
-              deviceId,
-              String(r.source_id),
-              Number(r.chunk_index)
-            )
+            .map((r) => Number(r.delivered_bot_msg_id))
         );
-        await d1BatchChunked(rawDb, delStmts);
-
-        const msgIdsToDelete = rowsToEvict
-          .filter(
-            (r) =>
-              String(r.target_chat_hash) === targetChatHash &&
-              Number(r.delivered_bot_msg_id) > 0
-          )
-          .map((r) => Number(r.delivered_bot_msg_id));
+        if (
+          previousDeliveredBotMsgId > 0 &&
+          previousDeliveredBotMsgId !== deliveredBotMsgId &&
+          previousTargetChatHash === targetChatHash
+        ) {
+          msgIdSet.add(previousDeliveredBotMsgId);
+        }
+        const msgIdsToDelete = Array.from(msgIdSet);
 
         if (msgIdsToDelete.length > 0) {
           try {

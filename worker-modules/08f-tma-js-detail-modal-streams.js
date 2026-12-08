@@ -2665,16 +2665,16 @@
             return { playable: false, reason: "dts", notice: apkNotice };
           }
         }
-        if (/\\bec-3\\b|\\beac3\\b/i.test(lowerMime + " " + rawCodec)) {
+        if (/\\bec-3\\b|\\beac3\\b|\\bdolby\\s*digital\\s*plus\\b/i.test(lowerMime + " " + rawCodec)) {
           if (!canPlay('video/mp4; codecs="ec-3"')) {
             return { playable: false, reason: "ec-3", notice: apkNotice };
           }
-        } else if (/\\bac-3\\b|\\bac3\\b/i.test(lowerMime + " " + rawCodec)) {
+        } else if (/\\bac-3\\b|\\bac3\\b|\\bdolby\\s+digital\\b(?!\\s*plus)|\\bdolby\\s+audio\\b/i.test(lowerMime + " " + rawCodec)) {
           if (!canPlay('video/mp4; codecs="ac-3"')) {
             return { playable: false, reason: "ac-3", notice: apkNotice };
           }
         }
-        if (/\\b(?:hevc|h265|x265|hev1|hvc1)\\b/i.test(lowerMime + " " + rawCodec)) {
+        if (/\\b(?:hevc|h\\.?265|x265|hev1|hvc1)\\b/i.test(lowerMime + " " + rawCodec)) {
           const hevcMime = (lowerMime.includes("hev1") || lowerMime.includes("hvc1"))
             ? rawMime
             : 'video/mp4; codecs="hev1.1.6.L93.B0, mp4a.40.2"';
@@ -2695,14 +2695,53 @@
         const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
         const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
         const tid = Number(metaObj.seriesId || state.activeDetails?.id || v1Res?.tmdb_id || 0);
-        const mediaId = String(v1Res?.media_id || ((tc === "s" ? "s_" : "m_") + tid));
+        const mediaId = String(v1Res?.media_id || ((tc === "s" ? "tv_" : "m_") + tid));
         const seasonNum = Number(metaObj.season ?? v1Res?.season ?? 0);
         const episodeNum = Number(metaObj.episode ?? v1Res?.episode ?? 0);
         const titleStr = String(state.activeDetails?.title || metaObj.title || "Stream");
         const epTitleStr = String(metaObj.epName || "");
-        const allSources = Array.isArray(v1Res?.sources) ? v1Res.sources : [preferred];
+        let selectedSource = preferred;
+        const allSources =
+          Array.isArray(v1Res?.selection?.ordered) && v1Res.selection.ordered.length > 0
+            ? v1Res.selection.ordered
+            : Array.isArray(v1Res?.manifest?.sources) && v1Res.manifest.sources.length > 0
+              ? v1Res.manifest.sources
+              : Array.isArray(v1Res?.sources) && v1Res.sources.length > 0
+                ? v1Res.sources
+                : [preferred];
+
+        // 1. Resume-Position aus TelePortCatalog laden, falls nicht explizit übergeben
+        let resumePositionSec = Number(metaObj.resumePositionSec || 0);
+        if (!(resumePositionSec > 2) && window.TelePortCatalog && typeof window.TelePortCatalog.getWatchProgress === "function") {
+          try {
+            const savedProg = window.TelePortCatalog.getWatchProgress(mediaId, seasonNum, episodeNum);
+            const savedPos = Number(savedProg?.state?.position_sec || 0);
+            if (savedPos > 2 && !savedProg?.state?.completed) {
+              resumePositionSec = savedPos;
+            }
+          } catch (_progErr) {}
+        }
 
         window.__saveFocusBeforeStreamClient();
+
+        // 2. Browser Vorab-Format-Check (mit automatischem Fallback auf erste browser-kompatible Alternativquelle)
+        if (!Boolean(window.TelePortNative)) {
+          let fmtCheck = checkTelePortBrowserCanPlaySourceClient(selectedSource);
+          if (!fmtCheck.playable && !metaObj.preferredSourceId && allSources.length > 1) {
+            const playableFallback = allSources.find(
+              (cand) => cand && cand.source_id && cand.source_id !== selectedSource.source_id && checkTelePortBrowserCanPlaySourceClient(cand).playable
+            );
+            if (playableFallback) {
+              selectedSource = playableFallback;
+              fmtCheck = { playable: true };
+            }
+          }
+          if (!fmtCheck.playable) {
+            const msg = fmtCheck.notice || "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App";
+            showHudToast("⚠️ " + msg);
+            return true;
+          }
+        }
 
         const playPayload = {
           media_id: mediaId,
@@ -2714,12 +2753,12 @@
           episode_title: epTitleStr,
           poster_url: String(state.activeDetails?.poster || state.activeDetails?.poster_path || ""),
           backdrop_url: String(state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || ""),
-          resume_position_sec: Number(metaObj.resumePositionSec || 0),
-          source: preferred,
+          resume_position_sec: resumePositionSec,
+          source: selectedSource,
           sources: allSources
         };
 
-        // 1. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
+        // 3. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
         if (Boolean(window.TelePortNative)) {
           if (typeof window.TelePortNative.playSource === "function") {
             window.TelePortNative.playSource(JSON.stringify(playPayload));
@@ -2727,26 +2766,31 @@
           }
         }
 
-        // 2. Browser Vorab-Format-Check (bevor 200 MB oder das MTProto-Bundle geladen werden!)
-        const fmtCheck = checkTelePortBrowserCanPlaySourceClient(preferred);
-        if (!fmtCheck.playable) {
-          const msg = fmtCheck.notice || "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App";
-          showHudToast("⚠️ " + msg);
-          return true;
-        }
-
         // 3. Lazy-Loader: Lädt dist/assets/tma-vault.<hash>.js erst beim ersten Web-Stream-Start nach
         if (typeof window.ensureTelePortVaultLoaded === "function") {
           setBusyState(true, "🔐 Initialisiere TelePort Web-Stream...");
           try {
             await window.ensureTelePortVaultLoaded();
+          } catch (loadErr) {
+            showHudToast("⚠️ " + String(loadErr?.message || "TelePort Web-Stream-Modul konnte nicht geladen werden."));
+            return true;
           } finally {
             setBusyState(false);
           }
         }
 
         if (window.TelePortVault && typeof window.TelePortVault.playWebStream === "function") {
-          await window.TelePortVault.playWebStream(playPayload);
+          try {
+            const playRes = await window.TelePortVault.playWebStream(playPayload);
+            if (playRes && playRes.ok === false && playRes.error && !String(playRes.error).includes("ersetzt")) {
+              showHudToast("⚠️ " + String(playRes.error));
+            }
+          } catch (playErr) {
+            const errMsg = String(playErr?.message || playErr || "Web-Stream konnte nicht gestartet werden.");
+            if (!/abgebrochen/i.test(errMsg)) {
+              showHudToast("⚠️ " + errMsg);
+            }
+          }
           return true;
         }
         return false;
@@ -2757,7 +2801,7 @@
         if (!window.TelePortCatalog || typeof window.TelePortCatalog.fetchMediaSourcesOnPlay !== "function") {
           return null;
         }
-        const mediaId = (typeCode === "s" ? "s_" : "m_") + String(tmdbId || "").trim();
+        const mediaId = (typeCode === "s" ? "tv_" : "m_") + String(tmdbId || "").trim();
         if (!tmdbId) return null;
         return window.TelePortCatalog.fetchMediaSourcesOnPlay(
           mediaId,
@@ -2809,12 +2853,22 @@
         if (!isSubtitleOnly && metaObj.seriesId && metaObj.season !== undefined && metaObj.season !== null && metaObj.episode) {
           setSeriesProgress(metaObj.seriesId, metaObj.season, metaObj.episode, metaObj.epName || "");
           if (window.TelePortCatalog && typeof window.TelePortCatalog.onEpisodeSwitch === "function") {
+            const epMediaId = "tv_" + String(metaObj.seriesId);
+            const epSeason = Number(metaObj.season || 0);
+            const epNumber = Number(metaObj.episode || 0);
+            const existingEpProg =
+              typeof window.TelePortCatalog.getWatchProgress === "function"
+                ? window.TelePortCatalog.getWatchProgress(epMediaId, epSeason, epNumber)
+                : null;
             window.TelePortCatalog.onEpisodeSwitch({
-              media_id: "s_" + String(metaObj.seriesId),
-              season: Number(metaObj.season || 0),
-              episode: Number(metaObj.episode || 0),
-              position_sec: 0,
-              duration_sec: 0,
+              media_id: epMediaId,
+              media_type: "tv",
+              tmdb_id: Number(metaObj.seriesId || 0),
+              season: epSeason,
+              episode: epNumber,
+              position_sec: Number(existingEpProg?.state?.position_sec || 0),
+              duration_sec: Number(existingEpProg?.state?.duration_sec || 0),
+              completed: Boolean(existingEpProg?.state?.completed),
               title: String(state.activeDetails?.title || cleanTitle || ""),
               episode_title: String(metaObj.epName || "")
             }).catch(function() {});

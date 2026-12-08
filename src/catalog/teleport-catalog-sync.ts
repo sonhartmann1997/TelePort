@@ -437,7 +437,11 @@ export function selectPreferredStreamSource(
     }
     if (prefRes) {
       const srcRes = String(src.resolution || '').toLowerCase();
-      if (srcRes === prefRes || (prefRes === '4k' && srcRes.includes('2160'))) {
+      const prefResScore = parseResolutionScore(prefRes);
+      if (
+        srcRes === prefRes ||
+        (prefResScore >= 50 && parseResolutionScore(srcRes) === prefResScore)
+      ) {
         score += 20_000;
       }
     }
@@ -916,6 +920,7 @@ export class TelePortCatalogSyncEngine {
   private tmdbImageObserver: MutationObserver | null = null;
   private workerReachable: boolean | null = null;
   private syncInFlight: Promise<CatalogSyncResult> | null = null;
+  private initInFlight: Promise<void> | null = null;
   private userStateSyncedOnce = false;
 
   // TV D-Pad Focus Restore State
@@ -933,10 +938,23 @@ export class TelePortCatalogSyncEngine {
 
   public async init(): Promise<void> {
     if (this.hydrated) return;
-    await this.keyring.init();
-    await this.hydrateFromIndexedDb();
-    this.bindLifecycleAndResilienceHooks();
-    this.hydrated = true;
+    if (this.initInFlight) {
+      return this.initInFlight;
+    }
+    const task = (async () => {
+      await this.keyring.init();
+      await this.hydrateFromIndexedDb();
+      this.bindLifecycleAndResilienceHooks();
+      this.hydrated = true;
+    })();
+    this.initInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.initInFlight === task) {
+        this.initInFlight = null;
+      }
+    }
   }
 
   public async hydrateFromIndexedDb(): Promise<void> {
@@ -1634,33 +1652,48 @@ export class TelePortCatalogSyncEngine {
       };
     }
 
-    let keyBytes: Uint8Array;
     try {
-      keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
-    } catch (_missingKey) {
-      await this.keyring.refreshSelfEnvelopes();
-      keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+      let keyBytes: Uint8Array;
+      try {
+        keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+      } catch (_missingKey) {
+        await this.keyring.refreshSelfEnvelopes();
+        keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+      }
+
+      const aad = buildSourcesAad(resolvedMediaId, resolvedSeason, resolvedEpisode, kv);
+      const manifest = await decryptGcmJson<DecryptedSourcesManifest>(
+        keyBytes,
+        encryptedB64u,
+        aad
+      );
+
+      const selection = selectPreferredStreamSource(manifest.sources || [], prefs);
+
+      return {
+        ok: true,
+        media_id: resolvedMediaId,
+        season: resolvedSeason,
+        episode: resolvedEpisode,
+        revision_id: revId,
+        key_version: kv,
+        manifest,
+        selection,
+      };
+    } catch (decErr) {
+      const msg = decErr instanceof Error ? decErr.message : String(decErr || 'Entschlüsselung fehlgeschlagen.');
+      return {
+        ok: false,
+        media_id: resolvedMediaId,
+        season: resolvedSeason,
+        episode: resolvedEpisode,
+        revision_id: revId,
+        key_version: kv,
+        manifest: null,
+        selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
+        error: translateDeviceErrorToGerman(msg),
+      };
     }
-
-    const aad = buildSourcesAad(resolvedMediaId, resolvedSeason, resolvedEpisode, kv);
-    const manifest = await decryptGcmJson<DecryptedSourcesManifest>(
-      keyBytes,
-      encryptedB64u,
-      aad
-    );
-
-    const selection = selectPreferredStreamSource(manifest.sources || [], prefs);
-
-    return {
-      ok: true,
-      media_id: resolvedMediaId,
-      season: resolvedSeason,
-      episode: resolvedEpisode,
-      revision_id: revId,
-      key_version: kv,
-      manifest,
-      selection,
-    };
   }
 
   // --------------------------------------------------------------------------
@@ -1818,6 +1851,8 @@ export class TelePortCatalogSyncEngine {
       duration_sec: number;
       title?: string;
       episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
     }
   ): Promise<void> {
     if (params) {
@@ -1836,6 +1871,8 @@ export class TelePortCatalogSyncEngine {
       completed?: boolean;
       title?: string;
       episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
     }
   ): Promise<void> {
     if (params) {
@@ -1854,6 +1891,8 @@ export class TelePortCatalogSyncEngine {
       completed?: boolean;
       title?: string;
       episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
     }
   ): Promise<void> {
     await this.onPlaybackStop(params);
@@ -1869,6 +1908,8 @@ export class TelePortCatalogSyncEngine {
       completed?: boolean;
       title?: string;
       episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
     },
     nextEpisode?: {
       media_id: string;
@@ -1876,6 +1917,8 @@ export class TelePortCatalogSyncEngine {
       episode: number;
       title?: string;
       episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
     }
   ): Promise<void> {
     await this.saveLocalWatchProgress(previousEpisode, true);
@@ -2079,7 +2122,16 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      record.revision_id = Number(data.revision_id ?? record.revision_id + 1);
+      const newRevisionId = Number(data.revision_id ?? record.revision_id + 1);
+      const latest = this.progressMap.get(record.progress_key);
+      if (latest && latest !== record && latest.updated_at > record.updated_at) {
+        // Während des Netzwerklaufs wurde lokal ein neuerer Fortschritt gespeichert -> niemals überschreiben!
+        latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        this.progressMap.set(latest.progress_key, latest);
+        await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latest);
+        return true;
+      }
+      record.revision_id = newRevisionId;
       record.key_version = kv;
       record.dirty = false;
       record.pending_encrypted_b64u = undefined;
