@@ -1023,6 +1023,118 @@ class TdLibManager private constructor(
         }
     }
 
+    /**
+     * Returns the latest in-memory `TdApi.File` state tracked via `UpdateFile`.
+     */
+    fun getLatestFileState(fileId: Int): TdApi.File? = fileStateById[fileId]
+
+    /**
+     * Queries TDLib for the current `TdApi.File` state and updates `fileStateById`.
+     */
+    suspend fun queryTdFile(fileId: Int): TdApi.File {
+        val file = executeTdFunction<TdApi.File>(
+            TdApi.GetFile(fileId),
+            methodKey = "getFile"
+        )
+        fileStateById[file.id] = file
+        return file
+    }
+
+    /**
+     * Removes a local chunk file from `cacheDir/tdlib_files` via `TdApi.DeleteFile(oldFileId)`
+     * once it leaves the 2-chunk local cache (`k-2`).
+     */
+    suspend fun deleteTdFile(fileId: Int) {
+        if (fileId == 0) return
+        try {
+            executeTdFunction<TdApi.Ok>(
+                TdApi.DeleteFile(fileId),
+                methodKey = "deleteFile"
+            )
+        } catch (_e: Exception) {
+        }
+    }
+
+    /**
+     * 0-Worker-Direkt-Kanal-Fallback (CONTRACT.md §6.1.2):
+     * If `POST /api/stream/request-chunk` fails because no Worker is running, and the local
+     * TDLib account has direct read access to the supergroup/channel `sourceChatId` (`-100...`),
+     * resolves the chunk serverlessly via `TdApi.GetMessage(sourceChatId, botApiMsgId.toLong() shl 20)`.
+     */
+    suspend fun resolveChunkDirectFromSourceChannel(
+        sourceChatId: Long,
+        botApiMsgId: Long
+    ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
+        val chatIdStr = sourceChatId.toString()
+        require(sourceChatId < 0L && chatIdStr.startsWith("-100")) {
+            "0-Worker-Direkt-Kanal-Fallback ist strikt auf Supergroups/Kanäle (-100...) beschränkt (sourceChatId=$sourceChatId)."
+        }
+        require(botApiMsgId > 0L) {
+            "Ungültige botApiMsgId für Kanal-Bitshift: $botApiMsgId"
+        }
+
+        val tdlibMsgId = botApiMsgId shl 20
+
+        // Ensure TDLib knows about the channel before GetMessage
+        try {
+            executeTdFunction<TdApi.Chat>(
+                TdApi.GetChat(sourceChatId),
+                methodKey = "getChatDirectFallback"
+            )
+        } catch (_e: Exception) {
+            // Proceed to GetMessage; if account lacks read access, GetMessage throws a clear TdLibRpcException
+        }
+
+        val msg = executeTdFunction<TdApi.Message>(
+            TdApi.GetMessage(sourceChatId, tdlibMsgId),
+            methodKey = "getMessageDirectFallback"
+        )
+        val extracted = extractPolymorphicMedia(msg.content)
+            ?: throw IOException(
+                "Kanal-Nachricht ($sourceChatId / botMsgId=$botApiMsgId / tdlibMsgId=$tdlibMsgId) enthält keine unterstützte Mediendatei."
+            )
+
+        fileStateById[extracted.file.id] = extracted.file
+        ResolvedChunkMessage(
+            correlationTag = "direct:$sourceChatId:$botApiMsgId",
+            chatId = sourceChatId,
+            localMsgId = msg.id,
+            file = extracted.file,
+            receivedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    /**
+     * Silently renews an expired TDLib `file_reference` (`FILE_REFERENCE_EXPIRED`) by re-fetching
+     * the underlying message via `TdApi.GetMessage(chatId, localMsgId)` (botChatId or sourceChatId).
+     */
+    suspend fun refreshExpiredFileReference(
+        chatId: Long,
+        localMsgId: Long
+    ): TdApi.File = withContext(Dispatchers.IO) {
+        val refreshedMsg = executeTdFunction<TdApi.Message>(
+            TdApi.GetMessage(chatId, localMsgId),
+            methodKey = "getMessageRefreshFileRef"
+        )
+        val extracted = extractPolymorphicMedia(refreshedMsg.content)
+            ?: throw IOException("Nachricht ($chatId / $localMsgId) bei FILE_REFERENCE_EXPIRED-Erneuerung ohne Medieninhalt.")
+
+        val freshFile = extracted.file
+        fileStateById[freshFile.id] = freshFile
+
+        // Update matching entry in 60s ring buffer if present
+        for ((tag, existing) in chunkRingBuffer) {
+            if (existing.chatId == chatId && existing.localMsgId == localMsgId) {
+                chunkRingBuffer.replace(
+                    tag,
+                    existing,
+                    existing.copy(file = freshFile, receivedAtMs = System.currentTimeMillis())
+                )
+            }
+        }
+        freshFile
+    }
+
     // =========================================================================
     // 10. Power-Loss Protection: Encrypted Auth Snapshot & `DATABASE_BROKEN` Recovery
     // =========================================================================

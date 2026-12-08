@@ -75,8 +75,12 @@ android {
     }
 }
 
+val media3Version = "1.9.0"
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.media3:media3-datasource:$media3Version")
+    implementation("androidx.media3:media3-common:$media3Version")
     implementation("com.google.zxing:core:3.5.3")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
