@@ -377,10 +377,222 @@
         } catch (e) {}
       }
 
-      if (typeof window !== "undefined" && "serviceWorker" in navigator) {
-        window.addEventListener("load", function() {
-          navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
-        });
+      const _tpActiveStreamsMap = new Map();
+      const _tpInFlightChunkAborts = new Map();
+
+      function showTelePortBrowserStreamRequiredDialogClient() {
+        const msg = "Für Browser-Streaming bitte in Safari öffnen / Zum Home-Bildschirm hinzufügen";
+        try {
+          const dialogRoot = document.getElementById("customDialogRoot") || document.body;
+          if (dialogRoot) {
+            const existing = document.getElementById("tpIosWebStreamGuardModal");
+            if (existing) existing.remove();
+            const overlay = document.createElement("div");
+            overlay.id = "tpIosWebStreamGuardModal";
+            overlay.className = "custom-dialog-overlay open";
+            overlay.setAttribute("role", "dialog");
+            overlay.setAttribute("aria-modal", "true");
+            overlay.innerHTML =
+              '<div class="custom-dialog-card" style="max-width:420px;padding:20px;border-radius:16px;background:#141824;color:#f5f7ff;border:1px solid rgba(255,255,255,0.14);box-shadow:0 18px 48px rgba(0,0,0,0.55)">' +
+                '<div style="font-size:17px;font-weight:700;margin-bottom:10px">Browser-Streaming nicht verfügbar</div>' +
+                '<div style="font-size:14px;line-height:1.5;opacity:0.92;margin-bottom:18px">' + msg + '</div>' +
+                '<div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">' +
+                  ((tg && typeof tg.addToHomeScreen === "function")
+                    ? '<button type="button" id="tpIosAddHomeBtn" style="padding:9px 14px;border-radius:10px;border:0;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer">Zum Home-Bildschirm hinzufügen</button>'
+                    : '') +
+                  '<button type="button" id="tpIosCloseDialogBtn" style="padding:9px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:transparent;color:#fff;font-weight:600;cursor:pointer">Schließen</button>' +
+                '</div>' +
+              '</div>';
+            overlay.addEventListener("click", function(ev) {
+              if (ev.target === overlay) overlay.remove();
+            });
+            dialogRoot.appendChild(overlay);
+            const closeBtn = document.getElementById("tpIosCloseDialogBtn");
+            if (closeBtn) closeBtn.addEventListener("click", function() { overlay.remove(); });
+            const addHomeBtn = document.getElementById("tpIosAddHomeBtn");
+            if (addHomeBtn && tg && typeof tg.addToHomeScreen === "function") {
+              addHomeBtn.addEventListener("click", function() {
+                try { tg.addToHomeScreen(); } catch (_e) {}
+                overlay.remove();
+              });
+            }
+          }
+        } catch (_e) {}
+        if (typeof showHudToast === "function") {
+          showHudToast(msg);
+        }
+        return false;
+      }
+
+      function ensureTelePortWebPlaySupportedClient() {
+        if (typeof window !== "undefined" && window.TelePortNative) return true;
+        if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !navigator.serviceWorker) {
+          return showTelePortBrowserStreamRequiredDialogClient();
+        }
+        return true;
+      }
+      window.ensureTelePortWebPlaySupportedClient = ensureTelePortWebPlaySupportedClient;
+      window.showTelePortBrowserStreamRequiredDialogClient = showTelePortBrowserStreamRequiredDialogClient;
+
+      if (typeof document !== "undefined" && !window._tpWebPlayClickGuardBound) {
+        window._tpWebPlayClickGuardBound = true;
+        document.addEventListener("click", function(ev) {
+          const target = ev && ev.target && typeof ev.target.closest === "function"
+            ? ev.target.closest("[data-tp-web-play], [data-action='web-play'], .tp-web-play-btn")
+            : null;
+          if (!target) return;
+          if (!ensureTelePortWebPlaySupportedClient()) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+        }, true);
+      }
+
+      window.TelePortStreamBridge = {
+        ensureWebPlaySupported: ensureTelePortWebPlaySupportedClient,
+        registerStream: function(streamId, sourceMeta) {
+          if (!ensureTelePortWebPlaySupportedClient()) return null;
+          const id = String(streamId || (sourceMeta && sourceMeta.source_id) || "").trim();
+          if (!id || !sourceMeta) return null;
+          _tpActiveStreamsMap.set(id, sourceMeta);
+          try {
+            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+              navigator.serviceWorker.controller.postMessage({
+                type: "TP_REGISTER_STREAM",
+                streamId: id,
+                source: sourceMeta
+              });
+            }
+          } catch (_e) {}
+          return "/__tp_stream/" + encodeURIComponent(id);
+        },
+        unregisterStream: function(streamId) {
+          const id = String(streamId || "").trim();
+          if (!id) return;
+          _tpActiveStreamsMap.delete(id);
+          try {
+            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+              navigator.serviceWorker.controller.postMessage({
+                type: "TP_UNREGISTER_STREAM",
+                streamId: id
+              });
+            }
+          } catch (_e) {}
+        },
+        getStreamMeta: function(streamId) {
+          return _tpActiveStreamsMap.get(String(streamId || "").trim()) || null;
+        },
+        chunkDownloader: null
+      };
+
+      if (typeof window !== "undefined" && "serviceWorker" in navigator && navigator.serviceWorker) {
+        if (window.TelePortNative) {
+          navigator.serviceWorker.getRegistrations().then(function(r) {
+            r.forEach(function(x) { x.unregister(); });
+          }).catch(function() {});
+        } else {
+          navigator.serviceWorker.addEventListener("message", function(event) {
+            const data = event && event.data;
+            if (!data || typeof data !== "object") return;
+            const replyPort = (event.ports && event.ports[0]) || null;
+
+            if (data.type === "TP_GET_STREAM_META") {
+              const streamId = String(data.streamId || "").trim();
+              const source = _tpActiveStreamsMap.get(streamId) || null;
+              if (replyPort) {
+                replyPort.postMessage(source ? { ok: true, streamId: streamId, source: source } : { ok: false, error: "STREAM_NOT_FOUND" });
+              }
+              return;
+            }
+
+            if (data.type === "TP_ABORT_CHUNK_RANGE") {
+              const reqId = String(data.requestId || "");
+              const ctrl = _tpInFlightChunkAborts.get(reqId);
+              if (ctrl) {
+                _tpInFlightChunkAborts.delete(reqId);
+                try { ctrl.abort(); } catch (_e) {}
+              }
+              return;
+            }
+
+            if (data.type === "TP_FETCH_CHUNK_RANGE" && replyPort) {
+              const reqId = String(data.requestId || "");
+              const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+              if (reqId && abortCtrl) _tpInFlightChunkAborts.set(reqId, abortCtrl);
+
+              replyPort.onmessage = function(portMsg) {
+                const pData = portMsg && portMsg.data;
+                if (pData && pData.type === "TP_ABORT_CHUNK_RANGE") {
+                  _tpInFlightChunkAborts.delete(reqId);
+                  if (abortCtrl) {
+                    try { abortCtrl.abort(); } catch (_e) {}
+                  }
+                }
+              };
+
+              const downloader = (window.TelePortStreamBridge && typeof window.TelePortStreamBridge.chunkDownloader === "function")
+                ? window.TelePortStreamBridge.chunkDownloader
+                : (window.TelePortMTProto && typeof window.TelePortMTProto.fetchChunkRange === "function"
+                  ? window.TelePortMTProto.fetchChunkRange.bind(window.TelePortMTProto)
+                  : null);
+
+              if (!downloader) {
+                _tpInFlightChunkAborts.delete(reqId);
+                replyPort.postMessage({ ok: false, error: "MTPROTO_DOWNLOADER_UNAVAILABLE" });
+                return;
+              }
+
+              Promise.resolve(downloader({
+                streamId: data.streamId,
+                sourceId: data.sourceId,
+                chunkIndex: data.chunkIndex,
+                uri: data.uri,
+                chunkOffset: data.chunkOffset,
+                chunkSize: data.chunkSize,
+                byteOffset: data.byteOffset,
+                byteLength: data.byteLength,
+                signal: abortCtrl ? abortCtrl.signal : undefined
+              })).then(function(result) {
+                _tpInFlightChunkAborts.delete(reqId);
+                if (abortCtrl && abortCtrl.signal.aborted) {
+                  replyPort.postMessage({ ok: false, aborted: true, error: "Aborted" });
+                  return;
+                }
+                let transferBuf = null;
+                if (result instanceof ArrayBuffer) {
+                  transferBuf = result;
+                } else if (ArrayBuffer.isView(result)) {
+                  transferBuf = (result.byteOffset === 0 && result.byteLength === result.buffer.byteLength)
+                    ? result.buffer
+                    : result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength);
+                }
+                if (!transferBuf) {
+                  replyPort.postMessage({ ok: false, error: "INVALID_CHUNK_ARRAYBUFFER" });
+                  return;
+                }
+                replyPort.postMessage({ ok: true, buffer: transferBuf }, [transferBuf]);
+              }).catch(function(err) {
+                _tpInFlightChunkAborts.delete(reqId);
+                const isAborted = Boolean((abortCtrl && abortCtrl.signal.aborted) || (err && err.name === "AbortError"));
+                replyPort.postMessage({
+                  ok: false,
+                  aborted: isAborted,
+                  error: String((err && err.message) || err || "CHUNK_FETCH_ERROR")
+                });
+              });
+            }
+          });
+
+          window.addEventListener("load", function() {
+            if (window.TelePortNative) {
+              navigator.serviceWorker.getRegistrations().then(function(r) {
+                r.forEach(function(x) { x.unregister(); });
+              }).catch(function() {});
+              return;
+            }
+            navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
+          });
+        }
       }
 
       window.addEventListener("offline", function() {

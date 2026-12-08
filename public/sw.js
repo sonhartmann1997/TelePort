@@ -9,6 +9,13 @@ const MAX_STORIES = 80;
 const MAX_ASSETS = 32;
 const APP_SHELL_TIMEOUT_MS = 900;
 const COLLECTION_SWR_FRESH_MS = 5 * 60 * 1000;
+const STREAM_PATH_PREFIX = "/__tp_stream/";
+const STREAM_WINDOW_CAP_BYTES = 2 * 1024 * 1024; // 2 MB harter Deckel für offene Ranges oder >4 MB
+const STREAM_MAX_EXPLICIT_WINDOW_BYTES = 4 * 1024 * 1024; // 4 MB Obergrenze für geschlossene Range-Fenster
+const STREAM_META_TIMEOUT_MS = 8000;
+const STREAM_CHUNK_TIMEOUT_MS = 30000;
+const MASK_128 = (1n << 128n) - 1n;
+
 const APP_SHELL = [
   "/app",
   "/favicon.svg",
@@ -26,9 +33,166 @@ function getSwCache(name) {
   return _swCacheHandles[name];
 }
 
+// ============================================================================
+// Aktives Stream-Gate (kein hartes skipWaiting/claim während /__tp_stream/*)
+// ============================================================================
+let _activeStreamCount = 0;
+let _skipWaitingRequested = false;
+const _zeroStreamWaiters = [];
+
+function notifyZeroActiveStreamsIfNeeded() {
+  if (_activeStreamCount > 0) return;
+  while (_zeroStreamWaiters.length > 0) {
+    const resolve = _zeroStreamWaiters.shift();
+    try { resolve(); } catch (_e) {}
+  }
+  if (_skipWaitingRequested) {
+    _skipWaitingRequested = false;
+    try { self.skipWaiting(); } catch (_e) {}
+  }
+}
+
+function waitForZeroActiveStreams() {
+  if (_activeStreamCount === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    _zeroStreamWaiters.push(resolve);
+  });
+}
+
+function enterActiveStream() {
+  _activeStreamCount += 1;
+}
+
+function leaveActiveStream() {
+  _activeStreamCount = Math.max(0, _activeStreamCount - 1);
+  notifyZeroActiveStreamsIfNeeded();
+}
+
+// ============================================================================
+// Autarke WebCrypto AES-256-CTR 128-Bit-Big-Endian-Counter-Arithmetik (CONTRACT.md §3)
+// ============================================================================
+function decodeB64UrlOrHexToBytes(input, expectedBytes) {
+  if (input instanceof Uint8Array) {
+    return input.byteLength === expectedBytes ? input : input.slice(0, expectedBytes);
+  }
+  if (input instanceof ArrayBuffer) {
+    const view = new Uint8Array(input);
+    return view.byteLength === expectedBytes ? view : view.slice(0, expectedBytes);
+  }
+  const raw = String(input || "").trim();
+  if (!raw) throw new Error("Leerer Schlüssel-/IV-Parameter für AES-256-CTR");
+  if (/^[0-9a-fA-F]+$/.test(raw) && raw.length === expectedBytes * 2) {
+    const out = new Uint8Array(expectedBytes);
+    for (let i = 0; i < expectedBytes; i++) {
+      out[i] = parseInt(raw.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (b64.length % 4)) % 4;
+  const bin = atob(b64 + "=".repeat(padLen));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i) & 0xff;
+  }
+  if (expectedBytes && out.byteLength !== expectedBytes) {
+    throw new Error("Ungültige Schlüssellänge: erwartet " + expectedBytes + ", erhalten " + out.byteLength);
+  }
+  return out;
+}
+
+function bytes16ToBigIntBE(ivBytes16) {
+  let val = 0n;
+  for (let i = 0; i < 16; i++) {
+    val = (val << 8n) | BigInt(ivBytes16[i] & 0xff);
+  }
+  return val;
+}
+
+function bigIntToBytes16BE(counterBigInt) {
+  let v = counterBigInt & MASK_128;
+  const out = new Uint8Array(16);
+  for (let i = 15; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function deriveAes256CtrSeekParams(ivBytes16, globalOffset) {
+  const offsetNum = Number(globalOffset);
+  if (!Number.isSafeInteger(offsetNum) || offsetNum < 0) {
+    throw new RangeError("Ungültiger globalOffset: " + globalOffset);
+  }
+  const intraBlockSkip = offsetNum % 16;
+  const alignedOffset = offsetNum - intraBlockSkip;
+  const blockIndex = BigInt(alignedOffset / 16);
+  const counterInt = (bytes16ToBigIntBE(ivBytes16) + blockIndex) & MASK_128;
+  return {
+    alignedOffset,
+    intraBlockSkip,
+    blockIndex,
+    counterBlock: bigIntToBytes16BE(counterInt)
+  };
+}
+
+async function decryptAes256CtrAlignedSlice(cryptoKey, ivBytes16, alignedCipherBytes, globalOffset, outputByteLength) {
+  const { intraBlockSkip, counterBlock } = deriveAes256CtrSeekParams(ivBytes16, globalOffset);
+  const cipherView = alignedCipherBytes instanceof Uint8Array
+    ? alignedCipherBytes
+    : new Uint8Array(alignedCipherBytes);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-CTR", counter: counterBlock, length: 128 },
+    cryptoKey,
+    cipherView
+  );
+  const wantLen = typeof outputByteLength === "number"
+    ? outputByteLength
+    : Math.max(0, plainBuf.byteLength - intraBlockSkip);
+  return new Uint8Array(plainBuf, intraBlockSkip, wantLen);
+}
+
+// Golden Vector Selbsttest gemäß docs/CONTRACT.md §3.2 (Offset 200 MB + 7 Bytes = 209715207)
+async function verifyAes256CtrGoldenVectorSw() {
+  const globalOffset = 209715207;
+  const keyBytes = decodeB64UrlOrHexToBytes("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", 32);
+  const ivBytes = decodeB64UrlOrHexToBytes("6bc1bee22e409f96e93d7e1172cb172a", 16);
+  const expectedCipher = decodeB64UrlOrHexToBytes("6843071f2e72e3d5c9", 9);
+  const expectedPlain = decodeB64UrlOrHexToBytes("54454c45504f525431", 9);
+  const { alignedOffset, intraBlockSkip, blockIndex, counterBlock } = deriveAes256CtrSeekParams(ivBytes, globalOffset);
+  if (alignedOffset !== 209715200 || intraBlockSkip !== 7 || blockIndex !== 13107200n) {
+    throw new Error("Golden-Vector Offset/Counter-Ableitung fehlgeschlagen");
+  }
+  const paddedAlignedCipher = new Uint8Array(intraBlockSkip + expectedCipher.byteLength);
+  paddedAlignedCipher.set(expectedCipher, intraBlockSkip);
+  const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
+  const plainSlice = await decryptAes256CtrAlignedSlice(cryptoKey, ivBytes, paddedAlignedCipher, globalOffset, 9);
+  if (plainSlice.byteLength !== expectedPlain.byteLength) {
+    throw new Error("Golden-Vector Längenfehler");
+  }
+  for (let i = 0; i < expectedPlain.byteLength; i++) {
+    if (plainSlice[i] !== expectedPlain[i]) {
+      throw new Error("Golden-Vector Byte-Mismatch an Index " + i);
+    }
+  }
+  return { ok: true, counterBlock };
+}
+
+// ============================================================================
+// Lifecycle: INSTALL & ACTIVATE mit aktivem Stream-Gate
+// ============================================================================
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    getSwCache(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting())
+    Promise.all([
+      getSwCache(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)),
+      verifyAes256CtrGoldenVectorSw()
+    ]).then(() => {
+      if (_activeStreamCount === 0) {
+        return self.skipWaiting();
+      }
+      _skipWaitingRequested = true;
+      return waitForZeroActiveStreams().then(() => self.skipWaiting());
+    })
   );
 });
 
@@ -40,10 +204,467 @@ self.addEventListener("activate", (event) => {
           .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== IMG_CACHE && k !== LOGO_CACHE && k !== STORY_CACHE)
           .map((k) => caches.delete(k))
       )
-    ).then(() => self.clients.claim())
+    ).then(() => waitForZeroActiveStreams()).then(() => self.clients.claim())
   );
 });
 
+// ============================================================================
+// Stream-Metadaten-Map & Safari-sichere Client-Auflösung über 30s-SW-Sleep
+// ============================================================================
+const _streamMetaMap = new Map();
+
+function normalizeStreamMeta(rawMeta) {
+  if (!rawMeta || typeof rawMeta !== "object") return null;
+  const src = rawMeta.source && typeof rawMeta.source === "object" ? rawMeta.source : rawMeta;
+  const rawChunks = Array.isArray(src.chunks) ? src.chunks : [];
+  let runningOffset = 0;
+  const normalizedChunks = rawChunks.map((c, idx) => {
+    const size = Number(c && c.size);
+    const offset = Number.isFinite(Number(c && c.offset)) ? Number(c.offset) : runningOffset;
+    runningOffset = offset + (Number.isFinite(size) && size > 0 ? size : 0);
+    return {
+      index: idx,
+      uri: String((c && c.uri) || ""),
+      size: Number.isFinite(size) && size >= 0 ? size : 0,
+      offset,
+      sha256: String((c && c.sha256) || "")
+    };
+  });
+  normalizedChunks.sort((a, b) => a.offset - b.offset);
+  const computedTotal = normalizedChunks.reduce((acc, c) => Math.max(acc, c.offset + c.size), 0);
+  const declaredTotal = Number(src.total_size);
+  const totalSize = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : computedTotal;
+  const rawMime = String(src.orig_mime_type || "").trim();
+  const origMimeType = (!rawMime || rawMime.toLowerCase() === "application/octet-stream")
+    ? "video/mp4"
+    : rawMime;
+  const streamEnc = src.stream_enc === "aes-256-ctr" ? "aes-256-ctr" : null;
+  return {
+    source_id: String(src.source_id || rawMeta.streamId || ""),
+    stream_enc: streamEnc,
+    stream_key: streamEnc ? src.stream_key : null,
+    stream_iv: streamEnc ? src.stream_iv : null,
+    orig_mime_type: origMimeType,
+    total_size: totalSize,
+    chunks: normalizedChunks,
+    _cryptoKeyPromise: null,
+    _ivBytes: streamEnc && src.stream_iv ? decodeB64UrlOrHexToBytes(src.stream_iv, 16) : null
+  };
+}
+
+function getOrImportStreamCryptoKey(meta) {
+  if (!meta || meta.stream_enc !== "aes-256-ctr") return Promise.resolve(null);
+  if (!meta._cryptoKeyPromise) {
+    meta._cryptoKeyPromise = Promise.resolve().then(() => {
+      const keyBytes = decodeB64UrlOrHexToBytes(meta.stream_key, 32);
+      return crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
+    }).catch((err) => {
+      meta._cryptoKeyPromise = null;
+      throw err;
+    });
+  }
+  return meta._cryptoKeyPromise;
+}
+
+self.addEventListener("message", (event) => {
+  const data = event && event.data;
+  if (!data || typeof data !== "object") return;
+
+  if (data.type === "TP_SKIP_WAITING") {
+    if (_activeStreamCount === 0) {
+      self.skipWaiting();
+    } else {
+      _skipWaitingRequested = true;
+    }
+    return;
+  }
+
+  if (data.type === "TP_REGISTER_STREAM" || data.type === "TP_STREAM_REGISTER") {
+    const streamId = String(data.streamId || (data.source && data.source.source_id) || "").trim();
+    const normalized = normalizeStreamMeta(data.source || data.meta || data);
+    if (streamId && normalized) {
+      _streamMetaMap.set(streamId, normalized);
+    }
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: Boolean(streamId && normalized), streamId });
+    }
+    return;
+  }
+
+  if (data.type === "TP_UNREGISTER_STREAM" || data.type === "TP_STREAM_UNREGISTER") {
+    const streamId = String(data.streamId || "").trim();
+    if (streamId) _streamMetaMap.delete(streamId);
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: true, streamId });
+    }
+  }
+});
+
+// WICHTIG (WebKit/Safari-Media-Fix): Safari liefert bei <video>-Range-Requests oft event.clientId === ""
+async function resolveStreamClient(event) {
+  return (event.clientId && await self.clients.get(event.clientId)) ||
+    (await self.clients.matchAll({ type: "window", includeUncontrolled: true }))[0] ||
+    null;
+}
+
+async function resolveStreamMetaStateless(event, streamId) {
+  const cached = _streamMetaMap.get(streamId);
+  if (cached) return cached;
+
+  const client = await resolveStreamClient(event);
+  if (!client) return null;
+
+  const channel = new MessageChannel();
+  const reply = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { channel.port1.close(); } catch (_e) {}
+      resolve(null);
+    }, STREAM_META_TIMEOUT_MS);
+
+    channel.port1.onmessage = (msgEvent) => {
+      clearTimeout(timer);
+      try { channel.port1.close(); } catch (_e) {}
+      resolve((msgEvent && msgEvent.data) || null);
+    };
+
+    try {
+      client.postMessage(
+        { type: "TP_GET_STREAM_META", streamId },
+        [channel.port2]
+      );
+    } catch (_err) {
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+
+  if (!reply || reply.error) return null;
+  const candidate = reply.source || reply.meta || (Array.isArray(reply.chunks) ? reply : null);
+  const normalized = normalizeStreamMeta(candidate);
+  if (normalized) {
+    _streamMetaMap.set(streamId, normalized);
+  }
+  return normalized;
+}
+
+let _chunkReqSeq = 0;
+
+async function fetchChunkSliceFromClient(event, streamId, meta, span, signal) {
+  if (signal && signal.aborted) {
+    throw new DOMException("Stream-Request abgebrochen", "AbortError");
+  }
+  const client = await resolveStreamClient(event);
+  if (!client) {
+    throw new Error("Kein aktiver Client für MTProto-Chunk-Download gefunden");
+  }
+
+  _chunkReqSeq = (_chunkReqSeq + 1) % 9007199254740990;
+  const requestId = "tp_chunk_" + Date.now() + "_" + _chunkReqSeq;
+  const channel = new MessageChannel();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      try { channel.port1.close(); } catch (_e) {}
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        channel.port1.postMessage({ type: "TP_ABORT_CHUNK_RANGE", requestId, streamId });
+      } catch (_e) {}
+      try {
+        client.postMessage({ type: "TP_ABORT_CHUNK_RANGE", requestId, streamId });
+      } catch (_e) {}
+      cleanup();
+      reject(new DOMException("Stream-Request abgebrochen", "AbortError"));
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.postMessage({ type: "TP_ABORT_CHUNK_RANGE", requestId, streamId });
+      } catch (_e) {}
+      cleanup();
+      reject(new Error("Timeout beim MTProto-Chunk-Abruf"));
+    }, STREAM_CHUNK_TIMEOUT_MS);
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    channel.port1.onmessage = (msgEvent) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+
+      const payload = msgEvent && msgEvent.data;
+      if (!payload || payload.error || payload.ok === false) {
+        const errMsg = (payload && payload.error) || "Chunk-Download fehlgeschlagen";
+        if (payload && payload.aborted) {
+          reject(new DOMException(errMsg, "AbortError"));
+        } else {
+          reject(new Error(errMsg));
+        }
+        return;
+      }
+
+      const rawBuf = payload.buffer || payload.data || payload;
+      if (rawBuf instanceof ArrayBuffer) {
+        resolve(new Uint8Array(rawBuf));
+        return;
+      }
+      if (ArrayBuffer.isView(rawBuf)) {
+        resolve(new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength));
+        return;
+      }
+      reject(new Error("Ungültiges Chunk-Buffer-Format vom Client"));
+    };
+
+    try {
+      client.postMessage(
+        {
+          type: "TP_FETCH_CHUNK_RANGE",
+          requestId,
+          streamId,
+          sourceId: meta.source_id || streamId,
+          chunkIndex: span.chunkIndex,
+          uri: span.chunk.uri,
+          chunkOffset: span.chunk.offset,
+          chunkSize: span.chunk.size,
+          byteOffset: span.chunkLocalOffset,
+          byteLength: span.byteLength
+        },
+        [channel.port2]
+      );
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(err);
+    }
+  });
+}
+
+// ============================================================================
+// Variable Chunks & Nahtstellen-Zusammensetzung (strikt über chunk.offset & chunk.size)
+// ============================================================================
+function resolveOverlappingChunkSpans(chunks, readStart, readLength) {
+  const readEndExclusive = readStart + readLength;
+  const spans = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const cStart = Number(chunk.offset);
+    const cSize = Number(chunk.size);
+    const cEnd = cStart + cSize;
+    if (!(cSize > 0)) continue;
+    if (cEnd <= readStart) continue;
+    if (cStart >= readEndExclusive) break;
+
+    const overlapStart = Math.max(readStart, cStart);
+    const overlapEnd = Math.min(readEndExclusive, cEnd);
+    if (overlapEnd > overlapStart) {
+      spans.push({
+        chunkIndex: i,
+        chunk,
+        chunkLocalOffset: overlapStart - cStart,
+        byteLength: overlapEnd - overlapStart,
+        destOffset: overlapStart - readStart
+      });
+    }
+  }
+  return spans;
+}
+
+async function assembleRangeAcrossChunks(event, streamId, meta, readStart, readLength, signal) {
+  if (readLength <= 0) return new Uint8Array(0);
+  const spans = resolveOverlappingChunkSpans(meta.chunks, readStart, readLength);
+  if (spans.length === 0) {
+    throw new RangeError("Keine passenden Chunks für Offset " + readStart + " (" + readLength + " Bytes)");
+  }
+
+  // Zero-Copy-Fastpath wenn der Range vollständig innerhalb eines einzelnen Chunks liegt
+  if (spans.length === 1 && spans[0].destOffset === 0 && spans[0].byteLength === readLength) {
+    const singleSlice = await fetchChunkSliceFromClient(event, streamId, meta, spans[0], signal);
+    if (singleSlice.byteLength === readLength) {
+      return singleSlice;
+    }
+    if (singleSlice.byteLength > readLength) {
+      return singleSlice.subarray(0, readLength);
+    }
+  }
+
+  // Nahtlose Zusammensetzung über Chunk-Grenzen (chunk k -> chunk k+1)
+  const stitched = new Uint8Array(readLength);
+  let coveredBytes = 0;
+  for (let i = 0; i < spans.length; i++) {
+    if (signal && signal.aborted) {
+      throw new DOMException("Stream-Request abgebrochen", "AbortError");
+    }
+    const span = spans[i];
+    const part = await fetchChunkSliceFromClient(event, streamId, meta, span, signal);
+    const copyLen = Math.min(span.byteLength, part.byteLength, readLength - span.destOffset);
+    if (copyLen > 0) {
+      stitched.set(part.subarray(0, copyLen), span.destOffset);
+      coveredBytes += copyLen;
+    }
+  }
+  return coveredBytes === readLength ? stitched : stitched.subarray(0, coveredBytes);
+}
+
+// ============================================================================
+// Range-Header-Parser mit 2-MB-Fenster-Deckel & Safari-bytes=0-1-Probe
+// ============================================================================
+function parseStreamByteRange(rangeHeader, totalSize) {
+  if (!(totalSize > 0)) return { valid: false };
+  const raw = String(rangeHeader || "").trim();
+
+  // Kein Range-Header -> behandle als offene Range ab Byte 0, hart gekappt auf 2 MB
+  if (!raw || !raw.toLowerCase().startsWith("bytes=")) {
+    const start = 0;
+    const end = Math.min(totalSize - 1, STREAM_WINDOW_CAP_BYTES - 1);
+    return { valid: true, start, end, length: end - start + 1 };
+  }
+
+  const spec = raw.slice(6).split(",")[0].trim();
+  const dashIdx = spec.indexOf("-");
+  if (dashIdx === -1) return { valid: false };
+
+  const startStr = spec.slice(0, dashIdx).trim();
+  const endStr = spec.slice(dashIdx + 1).trim();
+
+  // Suffix-Range (bytes=-N)
+  if (startStr === "") {
+    const suffixLen = parseInt(endStr, 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return { valid: false };
+    const cappedSuffix = Math.min(totalSize, suffixLen, STREAM_WINDOW_CAP_BYTES);
+    const start = Math.max(0, totalSize - cappedSuffix);
+    const end = totalSize - 1;
+    return { valid: true, start, end, length: end - start + 1 };
+  }
+
+  const start = parseInt(startStr, 10);
+  if (!Number.isFinite(start) || start < 0 || start >= totalSize) {
+    return { valid: false };
+  }
+
+  // Offener Range-Request (Range: bytes=N- ohne Ende) -> hart auf 2 MB kappen
+  if (endStr === "") {
+    const end = Math.min(totalSize - 1, start + STREAM_WINDOW_CAP_BYTES - 1);
+    return { valid: true, start, end, length: end - start + 1 };
+  }
+
+  const parsedEnd = parseInt(endStr, 10);
+  if (!Number.isFinite(parsedEnd) || parsedEnd < start) {
+    return { valid: false };
+  }
+
+  let end = Math.min(totalSize - 1, parsedEnd);
+  const requestedSpan = end - start + 1;
+
+  // Geschlossene Ranges > 4 MB werden ebenfalls hart auf 2 MB gekappt;
+  // Safari-Probe bytes=0-1 (2 B), Start-Probe <1 MB sowie 2–4 MB Fenster bleiben exakt erhalten
+  if (requestedSpan > STREAM_MAX_EXPLICIT_WINDOW_BYTES) {
+    end = Math.min(totalSize - 1, start + STREAM_WINDOW_CAP_BYTES - 1);
+  }
+
+  return { valid: true, start, end, length: end - start + 1 };
+}
+
+async function handleTeleportStreamFetch(event, url) {
+  const req = event.request;
+  const signal = req.signal;
+  const rawStreamId = decodeURIComponent(url.pathname.slice(STREAM_PATH_PREFIX.length).split("/")[0] || "").trim();
+  const noStoreHeaders = {
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff"
+  };
+
+  if (!rawStreamId) {
+    return new Response("Missing streamId", { status: 400, headers: noStoreHeaders });
+  }
+
+  enterActiveStream();
+  try {
+    const meta = await resolveStreamMetaStateless(event, rawStreamId);
+    if (!meta || !(meta.total_size > 0)) {
+      return new Response("Stream metadata unavailable", { status: 404, headers: noStoreHeaders });
+    }
+
+    const totalSize = meta.total_size;
+    const contentType = meta.orig_mime_type || "video/mp4";
+    const parsedRange = parseStreamByteRange(req.headers.get("range"), totalSize);
+
+    if (!parsedRange.valid) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          ...noStoreHeaders,
+          "Content-Type": contentType,
+          "Content-Range": "bytes */" + totalSize
+        }
+      });
+    }
+
+    const { start, end, length } = parsedRange;
+    let outputBytes;
+
+    if (meta.stream_enc === "aes-256-ctr") {
+      const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, start);
+      const alignedReadLength = intraBlockSkip + length;
+      const [cryptoKey, alignedCipherBytes] = await Promise.all([
+        getOrImportStreamCryptoKey(meta),
+        assembleRangeAcrossChunks(event, rawStreamId, meta, alignedOffset, alignedReadLength, signal)
+      ]);
+      outputBytes = await decryptAes256CtrAlignedSlice(
+        cryptoKey,
+        meta._ivBytes,
+        alignedCipherBytes,
+        start,
+        length
+      );
+    } else {
+      // stream_enc === null -> direkter 1:1-Passthrough ohne WebCrypto-Overhead
+      outputBytes = await assembleRangeAcrossChunks(event, rawStreamId, meta, start, length, signal);
+    }
+
+    const actualLength = outputBytes.byteLength;
+    const actualEnd = actualLength > 0 ? (start + actualLength - 1) : start;
+
+    return new Response(outputBytes, {
+      status: 206,
+      headers: {
+        "Content-Type": contentType,
+        "Accept-Ranges": "bytes",
+        "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
+        "Content-Length": String(actualLength),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      return new Response(null, { status: 499, headers: noStoreHeaders });
+    }
+    return new Response("Stream range error", { status: 502, headers: noStoreHeaders });
+  } finally {
+    leaveActiveStream();
+  }
+}
+
+// ============================================================================
+// Cache-Hilfsfunktionen & strikte Asset-Content-Type-Prüfung
+// ============================================================================
 const _swPutCounts = Object.create(null);
 const _swTrimInFlight = Object.create(null);
 const SW_TRIM_EVERY_N_PUTS = 15;
@@ -108,14 +729,41 @@ function isSwCachedApiFresh(res, fallbackMaxAgeMs) {
   return isSwResponseFresh(res, effectiveMaxAgeMs);
 }
 
+// Prüft strikt den Content-Type vor dem Cachen unter /assets/* (niemals text/html Fehlerseiten als JS cachen!)
+function isValidStaticAssetContentType(res) {
+  if (!res || !res.headers) return false;
+  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+  if (!ct || ct.includes("text/html")) return false;
+  return (
+    ct.includes("javascript") ||
+    ct.includes("ecmascript") ||
+    ct.includes("css") ||
+    ct.includes("font") ||
+    ct.includes("woff") ||
+    ct.includes("ttf") ||
+    ct.includes("otf") ||
+    ct.includes("image")
+  );
+}
+
+// ============================================================================
+// FETCH-Handler
+// ============================================================================
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
 
   const url = new URL(req.url);
 
-  // 1. App-Shell (HTML, Manifest, Icon): Network-First mit 1,8s-Timeout-Fallback auf den Shell-Cache (schneller Start bei schwachem TV-/Mobil-WLAN)
   if (url.origin === self.location.origin) {
+    // 0. Virtueller 206-Partial-Content-Streaming-Endpunkt (/ __tp_stream/<streamId>)
+    // Niemals in caches speichern (Cache-Control: private, no-store)!
+    if (url.pathname.startsWith(STREAM_PATH_PREFIX)) {
+      event.respondWith(handleTeleportStreamFetch(event, url));
+      return;
+    }
+
+    // 1. App-Shell (HTML, Manifest, Icon): Network-First mit 900ms-Timeout-Fallback auf den Shell-Cache
     if (
       url.pathname === "/" ||
       url.pathname === "/app" ||
@@ -172,14 +820,19 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Content-gehashte immutable Build- & TMA-Assets (/assets/*): Reines Cache-First ohne redundante Hintergrund-Abrufe
+    // Content-gehashte immutable Build- & TMA-Assets (/assets/*): Cache-First mit strikter Content-Type-Prüfung
     if (url.pathname.startsWith("/assets/")) {
       event.respondWith(
         getSwCache(ASSET_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
-            if (cached) return cached;
+            if (cached && isValidStaticAssetContentType(cached)) return cached;
             return fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200) {
+              if (
+                networkRes &&
+                networkRes.status === 200 &&
+                isValidStaticAssetContentType(networkRes) &&
+                !parseSwCacheControl(networkRes).noStore
+              ) {
                 event.waitUntil(putCapped(ASSET_CACHE, req, networkRes.clone(), MAX_ASSETS));
               }
               return networkRes;
@@ -190,7 +843,7 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First mit Cache-Control-Respekt (unvollständige 60s-Batches veralten sauber)
+    // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First mit Cache-Control-Respekt
     if (url.pathname === "/api/tma/logo" || url.pathname === "/api/tma/logos") {
       event.respondWith(
         getSwCache(LOGO_CACHE).then((cache) =>
@@ -208,7 +861,7 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Episoden-Handlungen, Übersetzungen & öffentliche Filmreihen-Suchen: Cache-First mit Cache-Control-TTL (0 Worker-Hits solange frisch)
+    // Episoden-Handlungen, Übersetzungen & öffentliche Filmreihen-Suchen: Cache-First mit Cache-Control-TTL
     if (
       url.pathname === "/api/tma/episode-story" ||
       url.pathname === "/api/tma/translate" ||
@@ -260,7 +913,7 @@ self.addEventListener("fetch", (event) => {
     }
   }
 
-  // 2. TMDb-Bilder: Gezielter Cache-First direkt im IMG_CACHE (kein Scan über alle Cache-Datenbanken)
+  // 2. TMDb-Bilder: Gezielter Cache-First direkt im IMG_CACHE
   if (url.hostname === "image.tmdb.org") {
     event.respondWith(
       getSwCache(IMG_CACHE).then((cache) =>
