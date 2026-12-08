@@ -336,7 +336,9 @@ class TdLibSinglePassUploader(
                     targetChannelId = obj.getString("target_channel_id").toLong(),
                     mediaId = obj.getString("media_id"),
                     tmdbId = obj.getInt("tmdb_id"),
-                    mediaType = obj.optString("media_type", "movie"),
+                    mediaType = obj.optString("media_type", "movie").trim().lowercase(Locale.ROOT).let {
+                        if (it == "tv" || it == "series") "tv" else "movie"
+                    },
                     season = obj.optInt("season", 0),
                     episode = obj.optInt("episode", 0),
                     sourceId = obj.getString("source_id"),
@@ -393,16 +395,26 @@ class TdLibSinglePassUploader(
         val maxRateKbps: Int = 0, // 0 = unlimited, > 0 = KB/s token-bucket limit
         val clientBaseRevisionId: Long = 0L
     ) {
+        val normalizedMediaType: String
+            get() = if (
+                mediaType.equals("tv", ignoreCase = true) ||
+                mediaType.equals("series", ignoreCase = true)
+            ) {
+                "tv"
+            } else {
+                "movie"
+            }
+
         val canonicalMediaId: String
             get() = mediaId.trim().ifEmpty {
-                if (mediaType.equals("tv", ignoreCase = true)) "tv_$tmdbId" else "m_$tmdbId"
+                if (normalizedMediaType == "tv") "tv_$tmdbId" else "m_$tmdbId"
             }
 
         val normalizedSeason: Int
-            get() = if (mediaType.equals("movie", ignoreCase = true)) 0 else max(0, season)
+            get() = if (normalizedMediaType == "movie") 0 else max(0, season)
 
         val normalizedEpisode: Int
-            get() = if (mediaType.equals("movie", ignoreCase = true)) 0 else max(0, episode)
+            get() = if (normalizedMediaType == "movie") 0 else max(0, episode)
     }
 
     /**
@@ -1413,12 +1425,20 @@ class TdLibSinglePassUploader(
             )
 
             // 2. Build canonical encrypted_meta_b64u for media_catalog (CONTRACT.md §4.1)
+            val normalizedBatchMediaType = if (
+                checkpoint.mediaType.equals("tv", ignoreCase = true) ||
+                checkpoint.mediaType.equals("series", ignoreCase = true)
+            ) {
+                "tv"
+            } else {
+                "movie"
+            }
             val catalogPlainJson = checkpoint.catalogMetaPlainJson.ifBlank {
                 JSONObject().apply {
                     put("schema_version", 1)
                     put("media_id", checkpoint.mediaId)
                     put("tmdb_id", checkpoint.tmdbId)
-                    put("media_type", checkpoint.mediaType)
+                    put("media_type", normalizedBatchMediaType)
                 }.toString()
             }
             val mediaCatalogAad = TeleportCrypto.buildMediaCatalogAad(
@@ -1452,7 +1472,7 @@ class TdLibSinglePassUploader(
                     put(JSONObject().apply {
                         put("media_id", checkpoint.mediaId)
                         put("tmdb_id", checkpoint.tmdbId)
-                        put("media_type", checkpoint.mediaType)
+                        put("media_type", normalizedBatchMediaType)
                         put("key_version", currentKeyVersion)
                         put("is_deleted", 0)
                         put("encrypted_meta_b64u", encryptedMetaB64u)
@@ -1604,7 +1624,7 @@ class TdLibSinglePassUploader(
             targetChannelId = spec.targetChannelId,
             mediaId = spec.canonicalMediaId,
             tmdbId = spec.tmdbId,
-            mediaType = spec.mediaType.lowercase(Locale.ROOT),
+            mediaType = spec.normalizedMediaType,
             season = spec.normalizedSeason,
             episode = spec.normalizedEpisode,
             sourceId = generatedSourceId,

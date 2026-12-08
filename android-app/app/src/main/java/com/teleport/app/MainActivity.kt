@@ -1700,8 +1700,8 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val vaultStatusView = TextView(this).apply {
-            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity)
-            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked()
+            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity)
+            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam()
             val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
             val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
             text = "Vault: ${if (prov) "Provisioniert" else "Nicht initialisiert"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN (UNMETERED)" else "AUS"} · Bremse: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
@@ -1731,15 +1731,15 @@ class MainActivity : Activity() {
             val passChars = passStr.toCharArray()
             try {
                 if (privKeyStr.isNotEmpty()) {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminPrivateKey(
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
                         context = this,
-                        privateKeyRawOrB64u = privKeyStr,
+                        rawPrivateKeyB64uOrHex = privKeyStr,
                         passphrase = passChars
                     )
                     adminPrivKeyInput.setText("")
                     Toast.makeText(this, "32-Byte Ed25519 Admin-Key initialisiert & im RAM entsperrt ✓", Toast.LENGTH_SHORT).show()
                 } else {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlock(
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
                         context = this,
                         passphrase = passChars
                     )
@@ -1750,10 +1750,12 @@ class MainActivity : Activity() {
                 openNativeAdminUploaderAndVaultDialog()
             } catch (e: Exception) {
                 Toast.makeText(this, "Vault-Fehler: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            } finally {
+                passChars.fill('\u0000')
             }
         }
         val lockVaultBtn = createCinemaButton("Vault im RAM sperren (Zeroize)", primary = false) {
-            TdLibSinglePassUploader.AdminLocalPassphraseVault.lock()
+            TdLibSinglePassUploader.AdminLocalPassphraseVault.lockAndZeroize()
             Toast.makeText(this, "Admin-Key im RAM genullt & gesperrt.", Toast.LENGTH_SHORT).show()
             dialog.dismiss()
             openNativeAdminUploaderAndVaultDialog()
@@ -1815,7 +1817,7 @@ class MainActivity : Activity() {
             launchSafVideoDocumentPicker()
         }
         val modeATmdbInput = createInputField("TMDb-ID (z. B. 550)", isNumeric = true)
-        val modeAMediaTypeInput = createInputField("Medientyp (movie oder series)", initialValue = "movie")
+        val modeAMediaTypeInput = createInputField("Medientyp (movie oder tv)", initialValue = "movie")
         val modeASeasonInput = createInputField("Staffel (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
         val modeAEpisodeInput = createInputField("Episode (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
         val modeAResolutionInput = createInputField("Auflösung (1080p, 2160p, 720p)", initialValue = "1080p")
@@ -1828,15 +1830,16 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Bitte zuerst eine lokale Videodatei über SAF auswählen.", Toast.LENGTH_SHORT).show()
                 return@createCinemaButton
             }
-            val tmdbId = modeATmdbInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-            val mediaType = modeAMediaTypeInput.text?.toString()?.trim()?.lowercase().orEmpty().ifEmpty { "movie" }
+            val tmdbId = modeATmdbInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
+            val rawMediaType = modeAMediaTypeInput.text?.toString()?.trim()?.lowercase().orEmpty().ifEmpty { "movie" }
+            val mediaType = if (rawMediaType == "tv" || rawMediaType == "series") "tv" else "movie"
             val season = modeASeasonInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             val episode = modeAEpisodeInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             val resolution = modeAResolutionInput.text?.toString()?.trim().orEmpty().ifEmpty { "1080p" }
             val title = modeATitleInput.text?.toString()?.trim().orEmpty()
             val targetChannelId = modeAChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
 
-            if (tmdbId <= 0L || targetChannelId >= -1000000000000L) {
+            if (tmdbId <= 0 || targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
                 Toast.makeText(this, "Gültige TMDb-ID (>0) und Ziel-Channel-ID (-100...) erforderlich.", Toast.LENGTH_LONG).show()
                 return@createCinemaButton
             }
@@ -1847,20 +1850,23 @@ class MainActivity : Activity() {
             }.toString()
             val jobId = "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}"
             val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-            TdLibUploadWorker.enqueueUploadJob(
-                context = this,
+            val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
                 jobId = jobId,
-                mode = TdLibUploadWorker.MODE_LOCAL_SAF,
-                safUriString = safUri.toString(),
+                sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
+                safUri = safUri,
                 targetChannelId = targetChannelId,
                 tmdbId = tmdbId,
                 mediaType = mediaType,
                 season = season,
                 episode = episode,
                 resolution = resolution,
-                is4kOr50Fps = resolution.contains("2160") || resolution.contains("4k", ignoreCase = true),
-                catalogMetaJson = catalogMetaJson,
-                wifiOnly = wifiOnly
+                catalogMetaPlainJson = catalogMetaJson,
+                maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+            )
+            TdLibUploadWorker.enqueueUploadJob(
+                context = this,
+                spec = uploadSpec,
+                requireUnmeteredWifiOverride = wifiOnly
             )
             Toast.makeText(this, "Modus A Upload-Job ($jobId) in WorkManager eingereiht ✓", Toast.LENGTH_LONG).show()
             dialog.dismiss()
@@ -1879,19 +1885,19 @@ class MainActivity : Activity() {
         // 4. Modus B (Telegram -> Telegram Crypted-Mirror-Konvertierung für bestehende media_id/source_id)
         container.addView(createSectionHeader("4. Modus B: Telegram→Telegram Crypted-Mirror"))
         val modeBMediaIdInput = createInputField("Bestehende media_id (z. B. m_550 oder tv_1399)")
-        val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste Quelle)")
-        val modeBSourceChatInput = createInputField("Alternativ: Quell-Chat-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
-        val modeBSourceMsgInput = createInputField("Alternativ: Quell-TDLib-Message-ID", isNumeric = true)
+        val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste unverschlüsselte Quelle)")
+        val modeBSourceChatInput = createInputField("Alternativ: Quell-Channel-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
+        val modeBSourceMsgInput = createInputField("Alternativ: Quell-Bot-API-Message-ID", isNumeric = true)
         val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
 
         val startModeBBtn = createCinemaButton("Modus B Crypted-Mirror starten (TdLibUploadWorker)", primary = true) {
             val mediaIdRaw = modeBMediaIdInput.text?.toString()?.trim().orEmpty()
             val sourceIdRaw = modeBSourceIdInput.text?.toString()?.trim().orEmpty()
             val fallbackChatId = modeBSourceChatInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-            val fallbackMsgId = modeBSourceMsgInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            val fallbackBotApiMsgId = modeBSourceMsgInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
             val targetChannelId = modeBTargetChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
 
-            if (targetChannelId >= -1000000000000L) {
+            if (targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
                 Toast.makeText(this, "Bitte eine gültige Ziel-Channel-ID (-100...) angeben.", Toast.LENGTH_LONG).show()
                 return@createCinemaButton
             }
@@ -1900,7 +1906,7 @@ class MainActivity : Activity() {
                 mediaId = mediaIdRaw,
                 sourceId = sourceIdRaw,
                 fallbackSourceChatId = fallbackChatId,
-                fallbackSourceTdlibMessageId = fallbackMsgId,
+                fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
                 targetChannelId = targetChannelId
             )
             if (resultJson.optBoolean("ok", false)) {
@@ -1943,8 +1949,11 @@ class MainActivity : Activity() {
             container.addView(emptyCpView)
         } else {
             for (cp in checkpoints) {
+                val totalParts = ((cp.totalSize + TdLibSinglePassUploader.CHUNK_SIZE_BYTES - 1L) / TdLibSinglePassUploader.CHUNK_SIZE_BYTES)
+                    .toInt()
+                    .coerceAtLeast(1)
                 val cpInfo = TextView(this).apply {
-                    text = "• Job: ${cp.jobId} (${cp.mode})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/${cp.totalChunks} · Ziel: ${cp.targetChannelId}"
+                    text = "• Job: ${cp.jobId} (${cp.sourceMode.wireName})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/$totalParts · Ziel: ${cp.targetChannelId}"
                     setTextColor(Color.parseColor("#E2E8F0"))
                     textSize = 12.5f
                     setPadding(0, dp(6), 0, dp(4))
@@ -2012,99 +2021,273 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun parseLegacyTelegramSourceChunk(
+        ch: JSONObject,
+        fallbackChatId: Long,
+        fallbackBotApiMsgId: Long,
+        runningOffset: Long
+    ): TdLibSinglePassUploader.UnencryptedTelegramSourceChunk? {
+        val rawUri = ch.optString("uri", "").trim()
+        if (rawUri.startsWith("tg://-100") && ch.has("size") && ch.has("offset")) {
+            return try {
+                TdLibSinglePassUploader.UnencryptedTelegramSourceChunk.fromJson(ch)
+            } catch (_e: Exception) {
+                null
+            }
+        }
+        val parsedPair = if (rawUri.startsWith("tg://-100")) {
+            try {
+                TdLibSinglePassUploader.UnencryptedTelegramSourceChunk.parseCanonicalTgChannelUri(rawUri)
+            } catch (_e: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val channelId = ch.optString("channel_id", "").trim().toLongOrNull()
+            ?: ch.optLong("channel_id", 0L).takeIf { it < 0L }
+            ?: ch.optLong("source_chat_id", 0L).takeIf { it < 0L }
+            ?: parsedPair?.first
+            ?: fallbackChatId
+        val botApiMsgId = ch.optLong("bot_api_msg_id", 0L).takeIf { it > 0L }
+            ?: ch.optLong("bot_api_message_id", 0L).takeIf { it > 0L }
+            ?: ch.optLong("source_bot_api_message_id", 0L).takeIf { it > 0L }
+            ?: ch.optLong("message_id", 0L).takeIf { it > 0L }
+            ?: parsedPair?.second
+            ?: fallbackBotApiMsgId
+        val size = ch.optLong("size", ch.optLong("expected_size", 0L)).coerceAtLeast(0L)
+        val offset = if (ch.has("offset")) ch.optLong("offset", runningOffset).coerceAtLeast(0L) else runningOffset
+        if (channelId >= 0L || !channelId.toString().startsWith("-100") || botApiMsgId <= 0L) {
+            return null
+        }
+        return TdLibSinglePassUploader.UnencryptedTelegramSourceChunk(
+            uri = "tg://$channelId/$botApiMsgId",
+            channelId = channelId,
+            botApiMsgId = botApiMsgId,
+            size = size,
+            offset = offset
+        )
+    }
+
     private fun enqueueModeBMirrorJobFromInputs(
         mediaId: String,
         sourceId: String,
         fallbackSourceChatId: Long,
-        fallbackSourceTdlibMessageId: Long,
+        fallbackSourceBotApiMessageId: Long,
         targetChannelId: Long,
-        explicitMirrorChunksJson: String? = null
+        explicitMirrorChunksJson: String? = null,
+        fallbackExpectedSize: Long = 0L,
+        wifiOnlyOverride: Boolean? = null
     ): JSONObject {
         return try {
-            var resolvedTmdbId = 0L
-            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_")) "series" else "movie"
+            if (targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
+                return JSONObject().put("ok", false).put("error", "Ungültige Ziel-Channel-ID (-100... erforderlich).")
+            }
+
+            var resolvedTmdbId = 0
+            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_")) "tv" else "movie"
             var resolvedSeason = 0
             var resolvedEpisode = 0
+            var resolvedOrigMimeType = "video/mp4"
             var resolvedResolution = "1080p"
-            var mirrorSpecArray = JSONArray()
+            var resolvedHdr = "sdr"
+            var resolvedCodec = "h264"
+            var resolvedLanguages: List<String> = listOf("de")
+            var resolvedZone = "eu-central"
+            var resolvedAccountSlot = 1
+            var resolvedDcId = 2
+            var resolvedTargetReplicas = 3
+            var resolvedCatalogMetaJson = "{}"
+            var resolvedExistingSourcesJson = "[]"
+            var resolvedLegacySourceId: String? = sourceId.ifBlank { null }
+            var resolvedTotalSize = fallbackExpectedSize.coerceAtLeast(0L)
+            val legacyChunks = ArrayList<TdLibSinglePassUploader.UnencryptedTelegramSourceChunk>()
 
             if (!explicitMirrorChunksJson.isNullOrBlank()) {
-                mirrorSpecArray = JSONArray(explicitMirrorChunksJson)
-            } else if (mediaId.isNotBlank()) {
-                val numericPart = mediaId.substringAfter("_", "").toLongOrNull()
-                if (numericPart != null && numericPart > 0L) {
-                    resolvedTmdbId = numericPart
-                }
-                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
-                val detailObj = JSONObject(detailJsonStr)
-                if (detailObj.optBoolean("ok", false)) {
-                    resolvedTmdbId = detailObj.optLong("tmdb_id", resolvedTmdbId)
-                    resolvedMediaType = detailObj.optString("media_type", resolvedMediaType)
-                    val sourcesArr = detailObj.optJSONArray("sources") ?: JSONArray()
-                    for (i in 0 until sourcesArr.length()) {
-                        val row = sourcesArr.optJSONObject(i) ?: continue
-                        resolvedSeason = row.optInt("season", resolvedSeason)
-                        resolvedEpisode = row.optInt("episode", resolvedEpisode)
-                        val innerSources = row.optJSONArray("sources") ?: continue
-                        for (j in 0 until innerSources.length()) {
-                            val src = innerSources.optJSONObject(j) ?: continue
-                            val candidateSourceId = src.optString("source_id", "")
-                            if (sourceId.isNotBlank() && candidateSourceId != sourceId) continue
-                            resolvedResolution = src.optString("resolution", resolvedResolution)
-                            val chunksArr = src.optJSONArray("chunks") ?: JSONArray()
-                            for (k in 0 until chunksArr.length()) {
-                                val ch = chunksArr.optJSONObject(k) ?: continue
-                                val srcChatId = ch.optLong("source_chat_id", ch.optLong("channel_id", fallbackSourceChatId))
-                                val tdMsgId = ch.optLong("tdlib_message_id", ch.optLong("bot_api_message_id", fallbackSourceTdlibMessageId))
-                                if (srcChatId != 0L && tdMsgId > 0L) {
-                                    mirrorSpecArray.put(JSONObject().apply {
-                                        put("source_chat_id", srcChatId)
-                                        put("source_tdlib_message_id", tdMsgId)
-                                        put("expected_size", ch.optLong("size", 0L))
-                                    })
-                                }
-                            }
-                            if (mirrorSpecArray.length() > 0) break
-                        }
-                        if (mirrorSpecArray.length() > 0) break
+                val explicitArr = JSONArray(explicitMirrorChunksJson)
+                var runningOffset = 0L
+                for (i in 0 until explicitArr.length()) {
+                    val ch = explicitArr.optJSONObject(i) ?: continue
+                    val parsedChunk = parseLegacyTelegramSourceChunk(
+                        ch = ch,
+                        fallbackChatId = fallbackSourceChatId,
+                        fallbackBotApiMsgId = fallbackSourceBotApiMessageId,
+                        runningOffset = runningOffset
+                    )
+                    if (parsedChunk != null) {
+                        legacyChunks.add(parsedChunk)
+                        runningOffset = parsedChunk.offset + parsedChunk.size
                     }
                 }
             }
 
-            if (mirrorSpecArray.length() == 0 && fallbackSourceChatId != 0L && fallbackSourceTdlibMessageId > 0L) {
-                mirrorSpecArray.put(JSONObject().apply {
-                    put("source_chat_id", fallbackSourceChatId)
-                    put("source_tdlib_message_id", fallbackSourceTdlibMessageId)
-                    put("expected_size", 0L)
-                })
+            if (mediaId.isNotBlank()) {
+                val numericPart = mediaId.substringAfter("_", "").toIntOrNull()
+                if (numericPart != null && numericPart > 0) {
+                    resolvedTmdbId = numericPart
+                }
+                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
+                val detailObj = JSONObject(detailJsonStr)
+                val detailTmdb = detailObj.optInt("tmdb_id", 0)
+                if (detailTmdb > 0) {
+                    resolvedTmdbId = detailTmdb
+                }
+                val rawType = detailObj.optString("media_type", resolvedMediaType).trim().lowercase()
+                resolvedMediaType = if (rawType == "tv" || rawType == "series") "tv" else "movie"
+                detailObj.optJSONObject("meta")?.let { metaObj ->
+                    resolvedCatalogMetaJson = metaObj.toString()
+                } ?: run {
+                    val title = detailObj.optString("title", "").trim()
+                    if (resolvedTmdbId > 0) {
+                        resolvedCatalogMetaJson = JSONObject().apply {
+                            put("schema_version", 1)
+                            put("media_id", mediaId)
+                            put("tmdb_id", resolvedTmdbId)
+                            put("media_type", resolvedMediaType)
+                            if (title.isNotEmpty()) put("title", title)
+                        }.toString()
+                    }
+                }
+
+                val episodeRowsArr = detailObj.optJSONArray("episodes_sources")
+                    ?: detailObj.optJSONArray("sources")
+                    ?: JSONArray()
+                for (i in 0 until episodeRowsArr.length()) {
+                    val row = episodeRowsArr.optJSONObject(i) ?: continue
+                    val rowSeason = row.optInt("season", 0)
+                    val rowEpisode = row.optInt("episode", 0)
+                    val innerSources = row.optJSONArray("sources") ?: continue
+                    for (j in 0 until innerSources.length()) {
+                        val src = innerSources.optJSONObject(j) ?: continue
+                        val candidateSourceId = src.optString("source_id", "").trim()
+                        if (sourceId.isNotBlank() && candidateSourceId != sourceId) continue
+                        val streamEnc = src.optString("stream_enc", "").trim()
+                        val isUnencrypted = src.isNull("stream_enc") ||
+                            streamEnc.isEmpty() ||
+                            streamEnc.equals("null", ignoreCase = true) ||
+                            streamEnc.equals("none", ignoreCase = true)
+                        if (sourceId.isBlank() && !isUnencrypted) continue
+
+                        val candidateChunks = ArrayList<TdLibSinglePassUploader.UnencryptedTelegramSourceChunk>()
+                        if (legacyChunks.isEmpty()) {
+                            val chunksArr = src.optJSONArray("chunks") ?: JSONArray()
+                            var runningOffset = 0L
+                            for (k in 0 until chunksArr.length()) {
+                                val ch = chunksArr.optJSONObject(k) ?: continue
+                                val parsedChunk = parseLegacyTelegramSourceChunk(
+                                    ch = ch,
+                                    fallbackChatId = fallbackSourceChatId,
+                                    fallbackBotApiMsgId = fallbackSourceBotApiMessageId,
+                                    runningOffset = runningOffset
+                                )
+                                if (parsedChunk != null) {
+                                    candidateChunks.add(parsedChunk)
+                                    runningOffset = parsedChunk.offset + parsedChunk.size
+                                }
+                            }
+                        }
+
+                        if (legacyChunks.isNotEmpty() || candidateChunks.isNotEmpty()) {
+                            if (legacyChunks.isEmpty()) {
+                                legacyChunks.addAll(candidateChunks)
+                            }
+                            resolvedSeason = rowSeason
+                            resolvedEpisode = rowEpisode
+                            resolvedExistingSourcesJson = innerSources.toString()
+                            resolvedLegacySourceId = candidateSourceId.ifBlank { resolvedLegacySourceId }
+                            resolvedOrigMimeType = src.optString("orig_mime_type", resolvedOrigMimeType).ifBlank { resolvedOrigMimeType }
+                            resolvedResolution = src.optString("resolution", resolvedResolution).ifBlank { resolvedResolution }
+                            resolvedHdr = src.optString("hdr", resolvedHdr).ifBlank { resolvedHdr }
+                            resolvedCodec = src.optString("codec", resolvedCodec).ifBlank { resolvedCodec }
+                            resolvedZone = src.optString("zone", resolvedZone).ifBlank { resolvedZone }
+                            resolvedAccountSlot = src.optInt("account_slot", resolvedAccountSlot).coerceAtLeast(1)
+                            resolvedDcId = src.optInt("dc_id", resolvedDcId).coerceAtLeast(1)
+                            resolvedTargetReplicas = src.optInt("target_replicas", resolvedTargetReplicas).coerceIn(1, 5)
+                            val srcTotalSize = src.optLong("total_size", 0L)
+                            if (srcTotalSize > 0L) {
+                                resolvedTotalSize = srcTotalSize
+                            }
+                            val langsArr = src.optJSONArray("languages")
+                            if (langsArr != null && langsArr.length() > 0) {
+                                val parsedLangs = ArrayList<String>(langsArr.length())
+                                for (lIdx in 0 until langsArr.length()) {
+                                    val l = langsArr.optString(lIdx, "").trim()
+                                    if (l.isNotEmpty()) parsedLangs.add(l)
+                                }
+                                if (parsedLangs.isNotEmpty()) {
+                                    resolvedLanguages = parsedLangs
+                                }
+                            }
+                            break
+                        }
+                    }
+                    if (legacyChunks.isNotEmpty() && resolvedExistingSourcesJson != "[]") break
+                }
             }
 
-            if (mirrorSpecArray.length() == 0) {
-                return JSONObject().put("ok", false).put("error", "Keine Quell-Chunks für Modus B gefunden.")
+            if (legacyChunks.isEmpty() &&
+                fallbackSourceChatId < 0L &&
+                fallbackSourceChatId.toString().startsWith("-100") &&
+                fallbackSourceBotApiMessageId > 0L
+            ) {
+                legacyChunks.add(
+                    TdLibSinglePassUploader.UnencryptedTelegramSourceChunk(
+                        uri = "tg://$fallbackSourceChatId/$fallbackSourceBotApiMessageId",
+                        channelId = fallbackSourceChatId,
+                        botApiMsgId = fallbackSourceBotApiMessageId,
+                        size = resolvedTotalSize,
+                        offset = 0L
+                    )
+                )
             }
-            if (resolvedTmdbId <= 0L) {
-                resolvedTmdbId = mediaId.filter { it.isDigit() }.toLongOrNull() ?: 1L
+
+            if (legacyChunks.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "Keine unverschlüsselten Quell-Chunks für Modus B gefunden.")
+            }
+            if (resolvedTmdbId <= 0) {
+                resolvedTmdbId = mediaId.filter { it.isDigit() }.toIntOrNull() ?: 1
+            }
+            if (resolvedTotalSize <= 0L) {
+                resolvedTotalSize = legacyChunks.sumOf { it.size }
             }
 
             val jobId = "mirror_${resolvedMediaType}_${resolvedTmdbId}_${System.currentTimeMillis()}"
-            val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-            TdLibUploadWorker.enqueueUploadJob(
-                context = this,
+            val wifiOnly = wifiOnlyOverride ?: TdLibUploadWorker.isWifiOnlyRequired(this)
+            val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
                 jobId = jobId,
-                mode = TdLibUploadWorker.MODE_TELEGRAM_MIRROR,
-                mirrorSpecJson = mirrorSpecArray.toString(),
+                sourceMode = TdLibSinglePassUploader.SourceMode.MODE_B_TELEGRAM_MIRROR,
+                safUri = null,
                 targetChannelId = targetChannelId,
+                mediaId = mediaId,
                 tmdbId = resolvedTmdbId,
                 mediaType = resolvedMediaType,
                 season = resolvedSeason,
                 episode = resolvedEpisode,
+                origMimeType = resolvedOrigMimeType,
                 resolution = resolvedResolution,
-                wifiOnly = wifiOnly
+                hdr = resolvedHdr,
+                codec = resolvedCodec,
+                languages = resolvedLanguages,
+                zone = resolvedZone,
+                accountSlot = resolvedAccountSlot,
+                dcId = resolvedDcId,
+                targetReplicas = resolvedTargetReplicas,
+                catalogMetaPlainJson = resolvedCatalogMetaJson,
+                existingSourcesArrayPlainJson = resolvedExistingSourcesJson,
+                legacySourceIdForMirror = resolvedLegacySourceId,
+                legacySourceChunks = legacyChunks,
+                legacyTotalSize = resolvedTotalSize,
+                maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+            )
+            TdLibUploadWorker.enqueueUploadJob(
+                context = this,
+                spec = uploadSpec,
+                requireUnmeteredWifiOverride = wifiOnly
             )
             JSONObject()
                 .put("ok", true)
                 .put("job_id", jobId)
-                .put("chunks_count", mirrorSpecArray.length())
+                .put("chunks_count", legacyChunks.size)
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen")
         }
@@ -2112,29 +2295,42 @@ class MainActivity : Activity() {
 
     private fun resumeUploadCheckpointById(jobId: String): Boolean {
         val uploader = TdLibSinglePassUploader(this)
-        val cp = uploader.loadCheckpoint(jobId) ?: return false
+        val cp = uploader.loadEncryptedCheckpoint(jobId) ?: return false
         val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-        TdLibUploadWorker.enqueueUploadJob(
-            context = this,
+        val resumedSpec = TdLibSinglePassUploader.UploadJobSpec(
             jobId = cp.jobId,
-            mode = cp.mode,
-            safUriString = cp.localSafUri,
-            mirrorSpecJson = cp.mirrorSourceJson,
+            sourceMode = cp.sourceMode,
+            safUri = if (cp.sourceMode == TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF) {
+                Uri.parse(cp.uri)
+            } else {
+                null
+            },
             targetChannelId = cp.targetChannelId,
+            mediaId = cp.mediaId,
             tmdbId = cp.tmdbId,
             mediaType = cp.mediaType,
             season = cp.season,
             episode = cp.episode,
+            origMimeType = cp.origMimeType,
             resolution = cp.resolution,
-            container = cp.container,
-            videoCodec = cp.videoCodec,
-            audioCodec = cp.audioCodec,
-            durationSec = cp.durationSec,
-            is4kOr50Fps = cp.is4kOr50Fps,
+            hdr = cp.hdr,
+            codec = cp.codec,
+            languages = cp.languages,
             zone = cp.zone,
             accountSlot = cp.accountSlot,
             dcId = cp.dcId,
-            wifiOnly = wifiOnly
+            targetReplicas = cp.targetReplicas,
+            catalogMetaPlainJson = cp.catalogMetaPlainJson,
+            existingSourcesArrayPlainJson = cp.existingUnencryptedSourcesJson,
+            legacySourceIdForMirror = cp.legacySourceIdForMirror,
+            legacySourceChunks = cp.legacySourceChunks,
+            legacyTotalSize = cp.totalSize,
+            maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+        )
+        TdLibUploadWorker.enqueueUploadJob(
+            context = this,
+            spec = resumedSpec,
+            requireUnmeteredWifiOverride = wifiOnly
         )
         return true
     }
@@ -2577,9 +2773,12 @@ class MainActivity : Activity() {
                 val uploader = TdLibSinglePassUploader(this@MainActivity)
                 val checkpointsArr = JSONArray()
                 for (cp in uploader.listActiveCheckpoints()) {
+                    val totalParts = ((cp.totalSize + TdLibSinglePassUploader.CHUNK_SIZE_BYTES - 1L) / TdLibSinglePassUploader.CHUNK_SIZE_BYTES)
+                        .toInt()
+                        .coerceAtLeast(1)
                     checkpointsArr.put(JSONObject().apply {
                         put("job_id", cp.jobId)
-                        put("mode", cp.mode)
+                        put("mode", cp.sourceMode.wireName)
                         put("media_id", cp.mediaId)
                         put("tmdb_id", cp.tmdbId)
                         put("media_type", cp.mediaType)
@@ -2587,13 +2786,13 @@ class MainActivity : Activity() {
                         put("episode", cp.episode)
                         put("target_channel_id", cp.targetChannelId)
                         put("confirmed_chunks", cp.confirmedChunks.size)
-                        put("total_chunks", cp.totalChunks)
+                        put("total_chunks", totalParts)
                     })
                 }
                 JSONObject().apply {
                     put("ok", true)
-                    put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity))
-                    put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked())
+                    put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity))
+                    put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam())
                     put("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
                     put("rate_limit_kbps", TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity))
                     put("selected_saf_uri", selectedSafVideoUri?.toString().orEmpty())
@@ -2611,35 +2810,37 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun provisionOrUnlockAdminVault(passphrase: String?, privateKeyRawOrB64u: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            val passChars = (passphrase ?: "").toCharArray()
             return try {
-                val passChars = (passphrase ?: "").toCharArray()
                 val privKey = (privateKeyRawOrB64u ?: "").trim()
                 if (privKey.isNotEmpty()) {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminPrivateKey(
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
                         context = this@MainActivity,
-                        privateKeyRawOrB64u = privKey,
+                        rawPrivateKeyB64uOrHex = privKey,
                         passphrase = passChars
                     )
                 } else {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlock(
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
                         context = this@MainActivity,
                         passphrase = passChars
                     )
                 }
                 JSONObject()
                     .put("ok", true)
-                    .put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity))
-                    .put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked())
+                    .put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity))
+                    .put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam())
                     .toString()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Vault-Fehler").toString()
+            } finally {
+                passChars.fill('\u0000')
             }
         }
 
         @JavascriptInterface
         fun lockAdminVault(): Boolean {
             if (!isTrustedBridgeOrigin()) return false
-            TdLibSinglePassUploader.AdminLocalPassphraseVault.lock()
+            TdLibSinglePassUploader.AdminLocalPassphraseVault.lockAndZeroize()
             return true
         }
 
@@ -2679,32 +2880,67 @@ class MainActivity : Activity() {
                 if (safUriStr.isEmpty()) {
                     return JSONObject().put("ok", false).put("error", "Keine SAF-Videodatei ausgewählt.").toString()
                 }
-                val tmdbId = spec.optLong("tmdb_id", 0L)
-                val mediaType = spec.optString("media_type", "movie").trim().ifEmpty { "movie" }
+                val tmdbId = spec.optInt("tmdb_id", 0)
+                val rawMediaType = spec.optString("media_type", "movie").trim().lowercase().ifEmpty { "movie" }
+                val mediaType = if (rawMediaType == "tv" || rawMediaType == "series") "tv" else "movie"
                 val season = spec.optInt("season", 0).coerceAtLeast(0)
                 val episode = spec.optInt("episode", 0).coerceAtLeast(0)
                 val resolution = spec.optString("resolution", "1080p").trim().ifEmpty { "1080p" }
+                val origMimeType = spec.optString("orig_mime_type", "video/mp4").trim().ifEmpty { "video/mp4" }
+                val hdr = spec.optString("hdr", "sdr").trim().ifEmpty { "sdr" }
+                val codec = spec.optString("codec", "h264").trim().ifEmpty { "h264" }
+                val zone = spec.optString("zone", "eu-central").trim().ifEmpty { "eu-central" }
+                val accountSlot = spec.optInt("account_slot", 1).coerceAtLeast(1)
+                val dcId = spec.optInt("dc_id", 2).coerceAtLeast(1)
+                val targetReplicas = spec.optInt("target_replicas", 3).coerceIn(1, 5)
+                val langsArr = spec.optJSONArray("languages")
+                val languages = ArrayList<String>()
+                if (langsArr != null) {
+                    for (i in 0 until langsArr.length()) {
+                        val l = langsArr.optString(i, "").trim()
+                        if (l.isNotEmpty()) languages.add(l)
+                    }
+                }
                 val targetChannelId = spec.optLong("target_channel_id", spec.optLong("channel_id", 0L))
+                if (tmdbId <= 0 || targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("error", "Gültige tmdb_id (>0) und target_channel_id (-100...) erforderlich.")
+                        .toString()
+                }
                 val catalogMetaJson = spec.optJSONObject("catalog_meta")?.toString()
                     ?: JSONObject().put("tmdb_id", tmdbId).put("media_type", mediaType).toString()
                 val jobId = spec.optString("job_id", "").trim()
                     .ifEmpty { "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}" }
                 val wifiOnly = spec.optBoolean("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
 
-                TdLibUploadWorker.enqueueUploadJob(
-                    context = this@MainActivity,
+                val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
                     jobId = jobId,
-                    mode = TdLibUploadWorker.MODE_LOCAL_SAF,
-                    safUriString = safUriStr,
+                    sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
+                    safUri = Uri.parse(safUriStr),
                     targetChannelId = targetChannelId,
+                    mediaId = spec.optString("media_id", "").trim(),
                     tmdbId = tmdbId,
                     mediaType = mediaType,
                     season = season,
                     episode = episode,
+                    origMimeType = origMimeType,
                     resolution = resolution,
-                    is4kOr50Fps = resolution.contains("2160") || resolution.contains("4k", ignoreCase = true),
-                    catalogMetaJson = catalogMetaJson,
-                    wifiOnly = wifiOnly
+                    hdr = hdr,
+                    codec = codec,
+                    languages = if (languages.isEmpty()) listOf("de") else languages,
+                    zone = zone,
+                    accountSlot = accountSlot,
+                    dcId = dcId,
+                    targetReplicas = targetReplicas,
+                    catalogMetaPlainJson = catalogMetaJson,
+                    maxRateKbps = spec.optInt("max_rate_kbps", TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)).coerceAtLeast(0),
+                    clientBaseRevisionId = spec.optLong("client_base_revision_id", 0L)
+                )
+                TdLibUploadWorker.enqueueUploadJob(
+                    context = this@MainActivity,
+                    spec = uploadSpec,
+                    requireUnmeteredWifiOverride = wifiOnly
                 )
                 JSONObject().put("ok", true).put("job_id", jobId).toString()
             } catch (e: Exception) {
@@ -2722,17 +2958,24 @@ class MainActivity : Activity() {
                 val spec = JSONObject((specJson ?: "{}").trim())
                 val mediaId = spec.optString("media_id", "").trim()
                 val sourceId = spec.optString("source_id", "").trim()
-                val fallbackChatId = spec.optLong("source_chat_id", 0L)
-                val fallbackMsgId = spec.optLong("source_tdlib_message_id", 0L)
+                val fallbackChatId = spec.optLong("source_chat_id", spec.optLong("source_channel_id", 0L))
+                val fallbackBotApiMsgId = spec.optLong(
+                    "source_bot_api_message_id",
+                    spec.optLong("bot_api_msg_id", spec.optLong("source_tdlib_message_id", 0L))
+                )
                 val targetChannelId = spec.optLong("target_channel_id", spec.optLong("channel_id", 0L))
                 val explicitChunks = spec.optJSONArray("chunks")?.toString()
+                val fallbackExpectedSize = spec.optLong("expected_size", spec.optLong("total_size", 0L))
+                val wifiOnlyOverride = if (spec.has("wifi_only")) spec.optBoolean("wifi_only") else null
                 enqueueModeBMirrorJobFromInputs(
                     mediaId = mediaId,
                     sourceId = sourceId,
                     fallbackSourceChatId = fallbackChatId,
-                    fallbackSourceTdlibMessageId = fallbackMsgId,
+                    fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
                     targetChannelId = targetChannelId,
-                    explicitMirrorChunksJson = explicitChunks
+                    explicitMirrorChunksJson = explicitChunks,
+                    fallbackExpectedSize = fallbackExpectedSize,
+                    wifiOnlyOverride = wifiOnlyOverride
                 ).toString()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen").toString()

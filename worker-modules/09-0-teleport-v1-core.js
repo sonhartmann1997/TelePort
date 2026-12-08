@@ -52,6 +52,25 @@ function tpV1BytesToHex(bytes) {
   return hex;
 }
 
+function tpV1NormalizeAdminPubKeyB64u(rawKey) {
+  const cleaned = String(rawKey ?? "").trim();
+  if (!cleaned) return "";
+  if (/^[0-9a-fA-F]{64}$/.test(cleaned)) {
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      bytes[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+    }
+    return tpV1BytesToB64u(bytes);
+  }
+  try {
+    const bytes = tpV1B64uToBytes(cleaned);
+    if (bytes.byteLength === 32) {
+      return tpV1BytesToB64u(bytes);
+    }
+  } catch {}
+  return "";
+}
+
 function tpV1TimingSafeEqualStr(a, b) {
   const sa = String(a ?? "");
   const sb = String(b ?? "");
@@ -614,9 +633,9 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
   if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > 60000) {
     return { ok: false, status: 401, error: "ADMIN_TIMESTAMP_OUT_OF_WINDOW" };
   }
-  const adminPubKey = String(
+  const adminPubKey = tpV1NormalizeAdminPubKeyB64u(
     env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
-  ).trim();
+  );
   if (!adminPubKey) {
     return { ok: false, status: 503, error: "ADMIN_PUBLIC_KEY_NOT_CONFIGURED" };
   }
@@ -2551,7 +2570,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         env?.TG_API_HASH || env?.TDLIB_API_HASH || env?.TELEGRAM_API_HASH || ""
       ),
       active_bot_username: activeBotUsername,
-      admin_ed25519_pubkey: String(
+      admin_ed25519_pubkey: tpV1NormalizeAdminPubKeyB64u(
         env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
       ),
       beacon_chat_id: String(env?.BEACON_CHAT_ID || meta?.beacon_chat_id || ""),
