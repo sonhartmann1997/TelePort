@@ -569,8 +569,15 @@ class TeleportAuthClient(
     }
 
     // =========================================================================
-    // 4. TOFU Vault Config Sync (`GET /api/tma/vault/config`)
+    // 4. TOFU Vault Config Sync (`GET /api/tma/vault/config`) & Delivery Target
     // =========================================================================
+
+    data class TdLibDynamicConfig(
+        val apiId: Int,
+        val apiHash: String,
+        val activeBotUsername: String?,
+        val beaconChatId: String?
+    )
 
     /**
      * Fetches `GET /api/tma/vault/config` and TOFU-pins `admin_ed25519_pubkey`, `beacon_chat_id`,
@@ -601,6 +608,95 @@ class TeleportAuthClient(
             beaconChatId = beaconChatId,
             apiId = apiId,
             apiHash = apiHash
+        )
+    }
+
+    /**
+     * Dynamically retrieves `api_id`, `api_hash`, and `active_bot_username` from `GET /api/tma/vault/config`.
+     * Never uses hardcoded credentials. Falls back to the hardware-encrypted `TeleportKeystoreVault`
+     * snapshot only if it was previously fetched from `GET /api/tma/vault/config` and the device is temporarily offline.
+     */
+    suspend fun fetchDynamicTdLibConfig(
+        serverUrl: String? = null
+    ): TdLibDynamicConfig = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        val origin = resolveOriginOrThrow(serverUrl)
+        val resp = executeAuthenticatedRequestWithAutoRetry(
+            method = "GET",
+            url = "$origin/api/tma/vault/config",
+            payload = null,
+            serverUrl = serverUrl
+        )
+        if (resp.isSuccessful && resp.json != null) {
+            val json = resp.json
+            val apiId = json.optInt("api_id", 0)
+            val apiHash = json.optString("api_hash", "").trim()
+            val adminPub = json.optString("admin_ed25519_pubkey", json.optString("ingest_pub_key", "")).trim()
+            val beaconChatId = json.optString("beacon_chat_id", "").trim()
+            val botUsername = json.optString(
+                "active_bot_username",
+                json.optString("bot_username", "")
+            ).trim().removePrefix("@").ifEmpty { null }
+
+            require(apiId > 0 && apiHash.length >= 16) {
+                "GET /api/tma/vault/config lieferte keine gültigen TDLib api_id/api_hash-Werte"
+            }
+
+            if (adminPub.isNotEmpty()) {
+                keystoreVault.pinOrVerifyTofuVaultConfig(
+                    adminEd25519PubkeyB64u = adminPub,
+                    beaconChatId = beaconChatId,
+                    apiId = apiId,
+                    apiHash = apiHash
+                )
+            }
+            return@withContext TdLibDynamicConfig(
+                apiId = apiId,
+                apiHash = apiHash,
+                activeBotUsername = botUsername,
+                beaconChatId = beaconChatId.ifEmpty { null }
+            )
+        }
+
+        // Offline fallback ONLY if previously fetched from GET /api/tma/vault/config and pinned in KeystoreVault
+        val cached = keystoreVault.getSnapshot()
+        val cachedApiId = cached.apiId ?: 0
+        val cachedApiHash = cached.apiHash.orEmpty()
+        if (cachedApiId > 0 && cachedApiHash.length >= 16) {
+            return@withContext TdLibDynamicConfig(
+                apiId = cachedApiId,
+                apiHash = cachedApiHash,
+                activeBotUsername = null,
+                beaconChatId = cached.beaconChatId
+            )
+        }
+
+        throw IOException("GET /api/tma/vault/config fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+    }
+
+    /**
+     * Registers the logged-in TDLib Telegram account ID (`GetMe().id`) with the Cloudflare Worker
+     * via `POST /api/devices/self/delivery-target`.
+     * Enables Fire TV secondary Telegram accounts to receive bot-bridge chunks while keeping 0 cleartext
+     * Telegram IDs in D1 (Worker computes HMAC-SHA256 `delivery_tg_hash` in RAM).
+     */
+    suspend fun registerSelfDeliveryTarget(
+        tgUserId: Long,
+        serverUrl: String? = null
+    ): ApiResponse = withContext(Dispatchers.IO) {
+        require(tgUserId > 0L) { "tgUserId must be positive" }
+        val origin = resolveOriginOrThrow(serverUrl)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val payload = JSONObject().apply {
+            put("tg_user_id", tgUserId.toString())
+            put("delivery_tg_user_id", tgUserId.toString())
+            put("device_id", identity.deviceId)
+        }
+        executeAuthenticatedRequestWithAutoRetry(
+            method = "POST",
+            url = "$origin/api/devices/self/delivery-target",
+            payload = payload,
+            serverUrl = serverUrl
         )
     }
 

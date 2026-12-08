@@ -1,0 +1,1604 @@
+package com.teleport.app
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.telephony.TelephonyManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.drinkless.tdlib.Client
+import org.drinkless.tdlib.TdApi
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.KeyStore
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
+import kotlin.math.ceil
+
+/**
+ * Teleport V1 – Process-Wide TDLib Singleton, Polymorphic 60s Ring Buffer & Fire TV Stability Engine.
+ *
+ * Implements strictly V1 requirements:
+ * 1. Dynamic `api_id` & `api_hash` fetched after authentication from `GET /api/tma/vault/config` (never hardcoded!).
+ * 2. Strict Fire TV path separation & lean parameters:
+ *    - `filesDirectory` strictly under `File(context.cacheDir, "tdlib_files")` (ext4/f2fs for fast sparse files, OS-reclaimable).
+ *    - `databaseDirectory` AND the encrypted minimal auth snapshot strictly under `File(context.noBackupFilesDir, "tdlib_db")`.
+ *    - `useFileDatabase = false`, `useMessageDatabase = false`, `useChatInfoDatabase = false`, `useSecretChats = false`,
+ *      real `Build.MODEL` and `Build.VERSION.RELEASE`.
+ * 3. QR-Code login (`RequestQrCodeAuthentication`) preferred on Fire TV / Android TV + fallback to Phone/Code/2FA.
+ * 4. Secondary Fire TV account registration: Once `AuthorizationStateReady` is reached, queries `GetMe().id`
+ *    and reports it once via `POST /api/devices/self/delivery-target` (0 cleartext IDs in D1).
+ * 5. `FLOOD_WAIT`-free Bot resolution: Caches `botChatId` for `active_bot_username`, verifies via `GetChat(savedBotChatId)`
+ *    first, and invokes `SearchPublicChat(active_bot_username)` ONLY on first run, bot switch, or `400 Chat not found`.
+ * 6. Polymorphic 60-second RAM ring buffer (`ConcurrentHashMap` + synchronized LRU with timestamp):
+ *    Extracts caption & `TdApi.File` from every incoming `UpdateNewMessage` across all 4 media types:
+ *    - `TdApi.MessageDocument` (`content.caption.text`, `content.document.document`) — encrypted `.bin` uploads
+ *    - `TdApi.MessageVideo` (`content.caption.text`, `content.video.video`) — imported `result.json` legacy movies
+ *    - `TdApi.MessageAnimation` (`content.caption.text`, `content.animation.animation`)
+ *    - `TdApi.MessageAudio` (`content.caption.text`, `content.audio.audio`)
+ *    Matches `"tp:"` prefix without EVER using Bot-API message IDs or `shl 20` in private 1:1 chats!
+ * 7. Power-loss protection (`DATABASE_BROKEN` auto-recovery from encrypted auth snapshot in `noBackupFilesDir/tdlib_db`),
+ *    `ConnectivityManager.NetworkCallback` (`SetNetworkType` + OkHttp `ConnectionPool.evictAll()`),
+ *    persisted `FLOOD_WAIT` cooldowns (+20% safety buffer), and Startup-Janitor (cache files sparing upload staging
+ *    + `DeleteMessages(botChatId, localMsgIds, true)` for leftover `tp:*` messages).
+ */
+class TdLibManager private constructor(
+    context: Context,
+    private val authClient: TeleportAuthClient,
+    private val keystoreVault: TeleportKeystoreVault
+) {
+
+    companion object {
+        private const val PREFS_NAME = "teleport_tdlib_singleton_prefs"
+        private const val KEY_BOT_USERNAME = "cached_active_bot_username"
+        private const val KEY_BOT_CHAT_ID = "cached_active_bot_chat_id"
+        private const val KEY_REPORTED_DELIVERY_TG_ID = "reported_delivery_tg_user_id"
+        private const val KEY_REPORTED_DELIVERY_USER_HASH = "reported_delivery_user_hash"
+        private const val KEY_DB_ENC_KEY_BLOB_B64U = "tdlib_db_enc_key_blob_b64u"
+        private const val KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
+        private const val KEY_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
+        private const val KEY_PREFER_QR_ON_LOGIN = "prefer_qr_on_login"
+
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val TDLIB_SNAPSHOT_KEY_ALIAS = "teleport_v1_tdlib_auth_snapshot_aes256gcm"
+        private const val SNAPSHOT_MAGIC_VERSION: Byte = 0x01
+        private val SNAPSHOT_AAD = "teleport_v1_tdlib_db_auth_snapshot_aad".toByteArray(Charsets.UTF_8)
+
+        const val RING_BUFFER_TTL_MS = 60_000L
+        private const val RING_BUFFER_MAX_ENTRIES = 256
+        private const val DEFAULT_TAG_AWAIT_TIMEOUT_MS = 3_500L
+        private const val STALE_CACHE_FILE_MAX_AGE_MS = 15 * 60 * 1000L // 15 minutes
+
+        private val FLOOD_WAIT_REGEX = Regex(
+            pattern = "(?:FLOOD_WAIT_|Too Many Requests:\\s*retry after\\s*)(\\d+)",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        @Volatile
+        private var instance: TdLibManager? = null
+
+        fun getInstance(
+            context: Context,
+            authClient: TeleportAuthClient? = null,
+            keystoreVault: TeleportKeystoreVault? = null
+        ): TdLibManager {
+            instance?.let { return it }
+            return synchronized(this) {
+                instance?.let { return it }
+                val appCtx = context.applicationContext
+                val vault = keystoreVault ?: TeleportKeystoreVault(appCtx)
+                val client = authClient ?: TeleportAuthClient(appCtx, vault)
+                TdLibManager(appCtx, client, vault).also { instance = it }
+            }
+        }
+    }
+
+    /**
+     * Resolved chunk entry buffered in the 60-second RAM ring buffer.
+     * Uses strictly the local TDLib `localMsgId = msg.id` (never Bot-API IDs or `shl 20` in private chat!).
+     */
+    data class ResolvedChunkMessage(
+        val correlationTag: String,
+        val chatId: Long,
+        val localMsgId: Long,
+        val file: TdApi.File,
+        val receivedAtMs: Long = System.currentTimeMillis()
+    )
+
+    /**
+     * Polymorphic media extraction result across all 4 supported TDLib message content types.
+     */
+    data class PolymorphicMediaExtract(
+        val captionText: String,
+        val file: TdApi.File,
+        val contentTypeName: String
+    )
+
+    /**
+     * Authentication state exposed to the Fire TV D-Pad / Touch TDLib Login Dialog.
+     */
+    sealed class AuthUiState {
+        object Uninitialized : AuthUiState()
+        object InitializingParameters : AuthUiState()
+        data class WaitQrCode(val qrLink: String) : AuthUiState()
+        data class WaitPhoneNumber(val errorHint: String? = null) : AuthUiState()
+        data class WaitCode(
+            val phoneNumber: String,
+            val codeLength: Int = 0,
+            val errorHint: String? = null
+        ) : AuthUiState()
+        data class WaitPassword(
+            val passwordHint: String,
+            val hasRecoveryEmail: Boolean,
+            val errorHint: String? = null
+        ) : AuthUiState()
+        data class Ready(val tgUserId: Long) : AuthUiState()
+        object LoggingOut : AuthUiState()
+        object Closed : AuthUiState()
+        data class FatalError(val message: String) : AuthUiState()
+    }
+
+    class TdLibRpcException(
+        val code: Int,
+        override val message: String
+    ) : IOException("TDLib error $code: $message")
+
+    class TdLibFloodWaitException(
+        val methodKey: String,
+        val retryAfterMs: Long,
+        val unblockAtEpochMs: Long
+    ) : IOException("TDLib FLOOD_WAIT active for $methodKey (${retryAfterMs}ms remaining)")
+
+    private val appContext: Context = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val clientMutex = Mutex()
+    private val botResolveMutex = Mutex()
+
+    @Volatile
+    private var tdClient: Client? = null
+
+    @Volatile
+    private var dynamicConfig: TeleportAuthClient.TdLibDynamicConfig? = null
+
+    private val _authUiState = MutableStateFlow<AuthUiState>(AuthUiState.Uninitialized)
+    val authUiState: StateFlow<AuthUiState> = _authUiState.asStateFlow()
+
+    private val preferQrLogin = AtomicBoolean(loadInitialPreferQrSetting())
+    private val lastSubmittedPhone = AtomicStateString("")
+    private val recoveryAttemptCount = AtomicInteger(0)
+    private val networkCallbackRegistered = AtomicBoolean(false)
+    private val lastActiveNetworkHandle = AtomicLong(0L)
+    private val loggedInTgUserId = AtomicLong(0L)
+
+    // -------------------------------------------------------------------------
+    // 1. Strict Fire-TV Path Separation
+    // -------------------------------------------------------------------------
+
+    /**
+     * ONLY `filesDirectory` resides under `File(context.cacheDir, "tdlib_files")`
+     * (`ext4`/`f2fs` for fast sparse streaming files; Android may evict when storage is low).
+     */
+    val tdlibFilesDirectory: File
+        get() = File(appContext.cacheDir, "tdlib_files").apply {
+            if (!exists()) mkdirs()
+        }
+
+    /**
+     * `databaseDirectory` resides strictly under `File(context.noBackupFilesDir, "tdlib_db")`
+     * so Android never clears the auth session during cache cleanups and never backs it up to cloud.
+     */
+    val tdlibDatabaseDirectory: File
+        get() = File(appContext.noBackupFilesDir, "tdlib_db").apply {
+            if (!exists()) mkdirs()
+        }
+
+    /**
+     * Encrypted minimal auth-session snapshot file stored strictly inside `File(context.noBackupFilesDir, "tdlib_db")`
+     * for automatic recovery if `DATABASE_BROKEN` occurs after a Fire TV power plug pull.
+     */
+    private val authSnapshotFile: File
+        get() = File(tdlibDatabaseDirectory, "tdlib_auth_snapshot_v1.enc")
+
+    private val authSnapshotTmpFile: File
+        get() = File(tdlibDatabaseDirectory, "tdlib_auth_snapshot_v1.enc.tmp")
+
+    // Active upload-staging file paths spared by the Startup-Janitor
+    private val activeUploadStagingPaths = ConcurrentHashMap.newKeySet<String>()
+
+    // -------------------------------------------------------------------------
+    // 2. 60-Second RAM Ring Buffer & File Update Tracking
+    // -------------------------------------------------------------------------
+
+    private val chunkRingBuffer = ConcurrentHashMap<String, ResolvedChunkMessage>()
+    private val ringBufferLruLock = Any()
+    private val ringBufferOrder = LinkedHashSet<String>()
+    private val pendingTagWaiters = ConcurrentHashMap<String, CompletableDeferred<ResolvedChunkMessage>>()
+    private val fileStateById = ConcurrentHashMap<Int, TdApi.File>()
+    private val fileProgressListeners = ConcurrentHashMap<Int, MutableSet<(TdApi.File) -> Unit>>()
+
+    // Persisted FLOOD_WAIT map: methodKey -> unblockEpochMs
+    private val floodWaitMap = ConcurrentHashMap<String, Long>()
+
+    init {
+        loadPersistedFloodWaits()
+    }
+
+    private fun loadInitialPreferQrSetting(): Boolean {
+        val defaultTv = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(appContext))
+        return prefs.getBoolean(KEY_PREFER_QR_ON_LOGIN, defaultTv)
+    }
+
+    fun setPreferQrAuthentication(preferQr: Boolean) {
+        preferQrLogin.set(preferQr)
+        prefs.edit().putBoolean(KEY_PREFER_QR_ON_LOGIN, preferQr).apply()
+    }
+
+    fun isPreferQrAuthentication(): Boolean = preferQrLogin.get()
+
+    // =========================================================================
+    // 3. Process-Singleton Startup & Dynamic `GET /api/tma/vault/config` Bootstrap
+    // =========================================================================
+
+    fun ensureStartedAsync(serverUrl: String? = null) {
+        scope.launch {
+            try {
+                ensureStarted(serverUrl)
+            } catch (e: Exception) {
+                if (_authUiState.value is AuthUiState.Uninitialized) {
+                    _authUiState.value = AuthUiState.FatalError(
+                        e.localizedMessage ?: "TDLib-Initialisierung fehlgeschlagen."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Fetches `api_id` and `api_hash` dynamically from `GET /api/tma/vault/config` (never hardcoded!)
+     * and creates the singleton TDLib `Client` instance if not already running.
+     */
+    suspend fun ensureStarted(serverUrl: String? = null) = clientMutex.withLock {
+        if (tdClient != null && _authUiState.value !is AuthUiState.Closed && _authUiState.value !is AuthUiState.FatalError) {
+            return@withLock
+        }
+
+        // Fetch dynamic api_id & api_hash after device authentication from GET /api/tma/vault/config
+        val config = authClient.fetchDynamicTdLibConfig(serverUrl)
+        require(config.apiId > 0 && config.apiHash.isNotBlank()) {
+            "Dynamische TDLib-Konfiguration (api_id / api_hash) fehlt."
+        }
+        dynamicConfig = config
+
+        // Update cached active_bot_username if returned by vault config
+        if (!config.activeBotUsername.isNullOrBlank()) {
+            updateActiveBotUsernameIfChanged(config.activeBotUsername)
+        }
+
+        createAndBindTdClientLocked()
+    }
+
+    private fun createAndBindTdClientLocked() {
+        try {
+            Client.execute(TdApi.SetLogVerbosityLevel(1))
+        } catch (_e: Throwable) {
+            // Native library log verbosity setting is best-effort
+        }
+
+        _authUiState.value = AuthUiState.InitializingParameters
+
+        val updatesHandler = Client.ResultHandler { obj ->
+            handleIncomingTdLibObject(obj)
+        }
+        val exceptionHandler = Client.ExceptionHandler { err ->
+            handleTdLibException(err)
+        }
+
+        tdClient = Client.create(updatesHandler, exceptionHandler, exceptionHandler)
+        applyCurrentNetworkTypeToTdLib()
+    }
+
+    // =========================================================================
+    // 4. TDLib Update & Authorization State Machine
+    // =========================================================================
+
+    private fun handleIncomingTdLibObject(obj: TdApi.Object?) {
+        when (obj) {
+            is TdApi.UpdateAuthorizationState -> {
+                handleAuthorizationState(obj.authorizationState)
+            }
+
+            is TdApi.UpdateNewMessage -> {
+                handleUpdateNewMessage(obj.message)
+            }
+
+            is TdApi.UpdateFile -> {
+                handleUpdateFile(obj.file)
+            }
+
+            is TdApi.Error -> {
+                handleGlobalTdLibError(obj)
+            }
+        }
+    }
+
+    private fun handleAuthorizationState(state: TdApi.AuthorizationState?) {
+        when (state) {
+            is TdApi.AuthorizationStateWaitTdlibParameters -> {
+                scope.launch {
+                    sendFireTvTdlibParameters()
+                }
+            }
+
+            is TdApi.AuthorizationStateWaitPhoneNumber -> {
+                if (preferQrLogin.get()) {
+                    requestQrCodeAuthentication()
+                } else {
+                    _authUiState.value = AuthUiState.WaitPhoneNumber()
+                }
+            }
+
+            is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> {
+                _authUiState.value = AuthUiState.WaitQrCode(qrLink = state.link.orEmpty())
+            }
+
+            is TdApi.AuthorizationStateWaitCode -> {
+                val phone = state.codeInfo?.phoneNumber?.ifBlank { lastSubmittedPhone.get() } ?: lastSubmittedPhone.get()
+                val len = when (val t = state.codeInfo?.type) {
+                    is TdApi.AuthenticationCodeTypeTelegramMessage -> t.length
+                    is TdApi.AuthenticationCodeTypeSms -> t.length
+                    else -> 0
+                }
+                _authUiState.value = AuthUiState.WaitCode(phoneNumber = phone, codeLength = len)
+            }
+
+            is TdApi.AuthorizationStateWaitPassword -> {
+                _authUiState.value = AuthUiState.WaitPassword(
+                    passwordHint = state.passwordHint.orEmpty(),
+                    hasRecoveryEmail = state.hasRecoveryEmailAddress
+                )
+            }
+
+            is TdApi.AuthorizationStateReady -> {
+                recoveryAttemptCount.set(0)
+                scope.launch {
+                    onAuthorizationStateReady()
+                }
+            }
+
+            is TdApi.AuthorizationStateLoggingOut -> {
+                _authUiState.value = AuthUiState.LoggingOut
+            }
+
+            is TdApi.AuthorizationStateClosing -> {
+                _authUiState.value = AuthUiState.LoggingOut
+            }
+
+            is TdApi.AuthorizationStateClosed -> {
+                _authUiState.value = AuthUiState.Closed
+                tdClient = null
+            }
+        }
+    }
+
+    /**
+     * Sends lean Fire-TV TDLib parameters with strict path separation:
+     * - `filesDirectory = File(context.cacheDir, "tdlib_files")`
+     * - `databaseDirectory = File(context.noBackupFilesDir, "tdlib_db")`
+     * - `useFileDatabase = false`, `useChatInfoDatabase = false`, `useMessageDatabase = false`, `useSecretChats = false`
+     * - real `Build.MODEL` & `Build.VERSION.RELEASE`
+     * - dynamic `apiId` & `apiHash` from `GET /api/tma/vault/config`
+     */
+    private suspend fun sendFireTvTdlibParameters() {
+        val cfg = dynamicConfig ?: try {
+            authClient.fetchDynamicTdLibConfig().also { dynamicConfig = it }
+        } catch (e: Exception) {
+            _authUiState.value = AuthUiState.FatalError(
+                "Vault-Konfiguration (/api/tma/vault/config) konnte nicht geladen werden: ${e.localizedMessage}"
+            )
+            return
+        }
+
+        val dbDir = tdlibDatabaseDirectory
+        val filesDir = tdlibFilesDirectory
+        val dbEncKey = getOrCreateDatabaseEncryptionKey()
+        val realModel = (Build.MODEL ?: "").trim().ifEmpty { "Fire TV" }
+        val realRelease = (Build.VERSION.RELEASE ?: "").trim().ifEmpty { Build.VERSION.SDK_INT.toString() }
+        val langCode = Locale.getDefault().language.trim().ifEmpty { "de" }
+
+        val params = TdApi.SetTdlibParameters().apply {
+            useTestDc = false
+            databaseDirectory = dbDir.absolutePath
+            filesDirectory = filesDir.absolutePath
+            databaseEncryptionKey = dbEncKey
+            useFileDatabase = false
+            useChatInfoDatabase = false
+            useMessageDatabase = false
+            useSecretChats = false
+            apiId = cfg.apiId
+            apiHash = cfg.apiHash
+            systemLanguageCode = langCode
+            deviceModel = realModel
+            systemVersion = realRelease
+            applicationVersion = BuildConfig.VERSION_NAME
+        }
+
+        try {
+            executeTdFunction<TdApi.Ok>(params, methodKey = "setTdlibParameters")
+        } catch (e: TdLibRpcException) {
+            if (isDatabaseBrokenError(e.code, e.message)) {
+                recoverFromBrokenDatabaseAndRestart()
+            } else {
+                _authUiState.value = AuthUiState.FatalError("TDLib-Parameter-Fehler: ${e.message}")
+            }
+        } catch (e: Exception) {
+            _authUiState.value = AuthUiState.FatalError("TDLib-Startfehler: ${e.localizedMessage}")
+        }
+    }
+
+    // =========================================================================
+    // 5. QR-Code & Phone/Code/2FA Authentication Actions (Fire TV D-Pad Ready)
+    // =========================================================================
+
+    /**
+     * Switches to QR-Code authentication (`RequestQrCodeAuthentication`), the preferred TV flow.
+     */
+    fun requestQrCodeAuthentication() {
+        setPreferQrAuthentication(true)
+        scope.launch {
+            try {
+                executeTdFunction<TdApi.Object>(
+                    TdApi.RequestQrCodeAuthentication(LongArray(0)),
+                    methodKey = "requestQrCodeAuthentication"
+                )
+            } catch (e: Exception) {
+                _authUiState.value = AuthUiState.WaitPhoneNumber(
+                    errorHint = "QR-Login nicht verfügbar (${e.localizedMessage}). Bitte Telefonnummer nutzen."
+                )
+            }
+        }
+    }
+
+    /**
+     * Switches the UI to Phone Number entry mode as a fallback on TV or primary option on mobile.
+     */
+    fun switchToPhoneNumberLogin() {
+        setPreferQrAuthentication(false)
+        _authUiState.value = AuthUiState.WaitPhoneNumber()
+    }
+
+    /**
+     * Submits the user's phone number via `SetAuthenticationPhoneNumber`.
+     */
+    fun submitPhoneNumber(rawPhoneNumber: String) {
+        val cleanPhone = rawPhoneNumber.trim()
+        if (cleanPhone.isEmpty()) {
+            _authUiState.value = AuthUiState.WaitPhoneNumber("Bitte eine gültige Telefonnummer eingeben.")
+            return
+        }
+        setPreferQrAuthentication(false)
+        lastSubmittedPhone.set(cleanPhone)
+        scope.launch {
+            try {
+                val settings = TdApi.PhoneNumberAuthenticationSettings().apply {
+                    allowFlashCall = false
+                    allowMissedCall = false
+                    isCurrentPhoneNumber = false
+                    allowSmsRetrieverApi = false
+                }
+                executeTdFunction<TdApi.Ok>(
+                    TdApi.SetAuthenticationPhoneNumber(cleanPhone, settings),
+                    methodKey = "setAuthenticationPhoneNumber"
+                )
+            } catch (e: Exception) {
+                _authUiState.value = AuthUiState.WaitPhoneNumber(
+                    errorHint = e.localizedMessage ?: "Telefonnummer abgelehnt."
+                )
+            }
+        }
+    }
+
+    /**
+     * Submits the Telegram login confirmation code via `CheckAuthenticationCode`.
+     */
+    fun submitAuthenticationCode(rawCode: String) {
+        val cleanCode = rawCode.trim()
+        if (cleanCode.isEmpty()) {
+            val current = _authUiState.value as? AuthUiState.WaitCode
+            _authUiState.value = AuthUiState.WaitCode(
+                phoneNumber = current?.phoneNumber ?: lastSubmittedPhone.get(),
+                codeLength = current?.codeLength ?: 0,
+                errorHint = "Bitte den Bestätigungscode eingeben."
+            )
+            return
+        }
+        scope.launch {
+            try {
+                executeTdFunction<TdApi.Ok>(
+                    TdApi.CheckAuthenticationCode(cleanCode),
+                    methodKey = "checkAuthenticationCode"
+                )
+            } catch (e: Exception) {
+                val current = _authUiState.value as? AuthUiState.WaitCode
+                _authUiState.value = AuthUiState.WaitCode(
+                    phoneNumber = current?.phoneNumber ?: lastSubmittedPhone.get(),
+                    codeLength = current?.codeLength ?: 0,
+                    errorHint = e.localizedMessage ?: "Ungültiger Code."
+                )
+            }
+        }
+    }
+
+    /**
+     * Submits the 2FA Cloud Password via `CheckAuthenticationPassword`.
+     */
+    fun submitTwoFactorPassword(password: String) {
+        if (password.isEmpty()) {
+            val current = _authUiState.value as? AuthUiState.WaitPassword
+            _authUiState.value = AuthUiState.WaitPassword(
+                passwordHint = current?.passwordHint.orEmpty(),
+                hasRecoveryEmail = current?.hasRecoveryEmail ?: false,
+                errorHint = "Bitte das 2FA-Passwort eingeben."
+            )
+            return
+        }
+        scope.launch {
+            try {
+                executeTdFunction<TdApi.Ok>(
+                    TdApi.CheckAuthenticationPassword(password),
+                    methodKey = "checkAuthenticationPassword"
+                )
+            } catch (e: Exception) {
+                val current = _authUiState.value as? AuthUiState.WaitPassword
+                _authUiState.value = AuthUiState.WaitPassword(
+                    passwordHint = current?.passwordHint.orEmpty(),
+                    hasRecoveryEmail = current?.hasRecoveryEmail ?: false,
+                    errorHint = e.localizedMessage ?: "2FA-Passwort falsch."
+                )
+            }
+        }
+    }
+
+    // =========================================================================
+    // 6. Post-Auth Ready Flow: Second-Account Registration, Snapshot & Janitor
+    // =========================================================================
+
+    private suspend fun onAuthorizationStateReady() {
+        try {
+            val me = executeTdFunction<TdApi.User>(TdApi.GetMe(), methodKey = "getMe")
+            loggedInTgUserId.set(me.id)
+            _authUiState.value = AuthUiState.Ready(tgUserId = me.id)
+
+            // 1. Report GetMe().id once to POST /api/devices/self/delivery-target
+            registerSecondaryAccountDeliveryTargetOnce(me.id)
+
+            // 2. Save encrypted minimal auth-session snapshot in noBackupFilesDir/tdlib_db for DATABASE_BROKEN recovery
+            saveEncryptedAuthSnapshot()
+
+            // 3. Run Bot-Chat Startup-Janitor to delete leftover tp:* messages locally
+            cleanupStaleBotChatTpMessages()
+        } catch (_e: Exception) {
+            _authUiState.value = AuthUiState.Ready(tgUserId = loggedInTgUserId.get())
+        }
+    }
+
+    /**
+     * Reports `GetMe().id` once per logged-in Telegram account & user_hash to
+     * `POST /api/devices/self/delivery-target` so Fire TV secondary accounts are authorized to receive
+     * bot-bridge chunks (0 cleartext Telegram IDs stored in D1!).
+     */
+    private suspend fun registerSecondaryAccountDeliveryTargetOnce(
+        tgUserId: Long,
+        force: Boolean = false
+    ) {
+        if (tgUserId <= 0L) return
+        val currentUserHash = keystoreVault.getUserHash().orEmpty()
+        if (currentUserHash.isBlank()) return
+
+        val lastReportedTgId = prefs.getLong(KEY_REPORTED_DELIVERY_TG_ID, 0L)
+        val lastReportedUserHash = prefs.getString(KEY_REPORTED_DELIVERY_USER_HASH, "").orEmpty()
+        if (!force && lastReportedTgId == tgUserId && lastReportedUserHash == currentUserHash) {
+            return
+        }
+
+        try {
+            val resp = authClient.registerSelfDeliveryTarget(tgUserId = tgUserId)
+            if (resp.isSuccessful) {
+                prefs.edit()
+                    .putLong(KEY_REPORTED_DELIVERY_TG_ID, tgUserId)
+                    .putString(KEY_REPORTED_DELIVERY_USER_HASH, currentUserHash)
+                    .apply()
+            }
+        } catch (_e: Exception) {
+            // Will retry on next session ready or explicit chunk delivery request
+        }
+    }
+
+    // =========================================================================
+    // 7. `FLOOD_WAIT`-Free Bot Resolution (`GetChat` -> `SearchPublicChat` Fallback)
+    // =========================================================================
+
+    private fun normalizeBotUsername(rawUsername: String?): String {
+        return (rawUsername ?: "")
+            .trim()
+            .removePrefix("@")
+            .lowercase(Locale.ROOT)
+    }
+
+    fun getCachedBotChatId(): Long = prefs.getLong(KEY_BOT_CHAT_ID, 0L)
+
+    fun getCachedBotUsername(): String = prefs.getString(KEY_BOT_USERNAME, "").orEmpty()
+
+    private fun updateActiveBotUsernameIfChanged(newBotUsername: String) {
+        val clean = normalizeBotUsername(newBotUsername)
+        if (clean.isEmpty()) return
+        val existing = getCachedBotUsername()
+        if (existing.isNotEmpty() && existing != clean) {
+            // Bot username changed: invalidate saved botChatId so SearchPublicChat runs once for new bot
+            prefs.edit()
+                .putString(KEY_BOT_USERNAME, clean)
+                .putLong(KEY_BOT_CHAT_ID, 0L)
+                .apply()
+        } else if (existing.isEmpty()) {
+            prefs.edit().putString(KEY_BOT_USERNAME, clean).apply()
+        }
+    }
+
+    /**
+     * Resolves `botChatId` for `activeBotUsername` without triggering `FLOOD_WAIT` on `contacts.resolveUsername`:
+     * 1. Checks local cache (`savedBotChatId` & `savedBotUsername`).
+     * 2. If `savedBotChatId != 0L` and username matches, verifies with local/lightweight `TdApi.GetChat(savedBotChatId)`.
+     * 3. Calls `TdApi.SearchPublicChat(cleanUsername)` ONLY on the very first run, when `active_bot_username`
+     *    changes, or when `GetChat(savedBotChatId)` returns `400 Chat not found` (or fails).
+     */
+    suspend fun resolveBotChatId(activeBotUsername: String? = null): Long = botResolveMutex.withLock {
+        val requestedUsername = normalizeBotUsername(
+            activeBotUsername
+                ?: dynamicConfig?.activeBotUsername
+                ?: getCachedBotUsername()
+        )
+        val savedUsername = getCachedBotUsername()
+        val savedChatId = getCachedBotChatId()
+        val isBotSwitch = requestedUsername.isNotEmpty() && savedUsername.isNotEmpty() && requestedUsername != savedUsername
+
+        if (savedChatId != 0L && !isBotSwitch) {
+            try {
+                val existingChat = executeTdFunction<TdApi.Chat>(
+                    TdApi.GetChat(savedChatId),
+                    methodKey = "getChat"
+                )
+                if (existingChat.id != 0L) {
+                    if (requestedUsername.isNotEmpty() && savedUsername != requestedUsername) {
+                        prefs.edit().putString(KEY_BOT_USERNAME, requestedUsername).apply()
+                    }
+                    return@withLock existingChat.id
+                }
+            } catch (e: TdLibRpcException) {
+                // Only fall through to SearchPublicChat on 400 Chat not found (or invalid chat ID)
+                if (e.code != 400 && !e.message.contains("Chat not found", ignoreCase = true)) {
+                    throw e
+                }
+            }
+        }
+
+        val targetUsername = requestedUsername.ifEmpty {
+            // Refresh dynamic config to see if active_bot_username was updated on server
+            val refreshed = authClient.fetchDynamicTdLibConfig()
+            dynamicConfig = refreshed
+            normalizeBotUsername(refreshed.activeBotUsername)
+        }
+        require(targetUsername.isNotEmpty()) {
+            "Kein active_bot_username für SearchPublicChat verfügbar."
+        }
+
+        val resolvedChat = executeTdFunction<TdApi.Chat>(
+            TdApi.SearchPublicChat(targetUsername),
+            methodKey = "searchPublicChat"
+        )
+        require(resolvedChat.id != 0L) {
+            "SearchPublicChat($targetUsername) lieferte keine gültige chat_id."
+        }
+
+        prefs.edit()
+            .putString(KEY_BOT_USERNAME, targetUsername)
+            .putLong(KEY_BOT_CHAT_ID, resolvedChat.id)
+            .apply()
+
+        return@withLock resolvedChat.id
+    }
+
+    // =========================================================================
+    // 8. Polymorphic 60s RAM Ring Buffer (`UpdateNewMessage` + `GetChatHistory`)
+    // =========================================================================
+
+    /**
+     * Polymorphically extracts `(caption, TdApi.File)` from all four V1 media message types:
+     * - `TdApi.MessageDocument` (`content.caption.text`, `content.document.document`) — encrypted `.bin` uploads!
+     * - `TdApi.MessageVideo` (`content.caption.text`, `content.video.video`) — imported `result.json` legacy movies!
+     * - `TdApi.MessageAnimation` (`content.caption.text`, `content.animation.animation`)
+     * - `TdApi.MessageAudio` (`content.caption.text`, `content.audio.audio`)
+     */
+    fun extractPolymorphicMedia(content: TdApi.MessageContent?): PolymorphicMediaExtract? {
+        return when (content) {
+            is TdApi.MessageDocument -> {
+                val file = content.document?.document ?: return null
+                val caption = content.caption?.text.orEmpty()
+                PolymorphicMediaExtract(captionText = caption, file = file, contentTypeName = "MessageDocument")
+            }
+
+            is TdApi.MessageVideo -> {
+                val file = content.video?.video ?: return null
+                val caption = content.caption?.text.orEmpty()
+                PolymorphicMediaExtract(captionText = caption, file = file, contentTypeName = "MessageVideo")
+            }
+
+            is TdApi.MessageAnimation -> {
+                val file = content.animation?.animation ?: return null
+                val caption = content.caption?.text.orEmpty()
+                PolymorphicMediaExtract(captionText = caption, file = file, contentTypeName = "MessageAnimation")
+            }
+
+            is TdApi.MessageAudio -> {
+                val file = content.audio?.audio ?: return null
+                val caption = content.caption?.text.orEmpty()
+                PolymorphicMediaExtract(captionText = caption, file = file, contentTypeName = "MessageAudio")
+            }
+
+            else -> null
+        }
+    }
+
+    private fun handleUpdateNewMessage(msg: TdApi.Message?) {
+        if (msg == null) return
+        val cachedBotChat = getCachedBotChatId()
+        // Accept messages from cached botChatId or private chats (chatId > 0) before botChatId is cached
+        if (cachedBotChat != 0L && msg.chatId != cachedBotChat) {
+            return
+        }
+
+        val extracted = extractPolymorphicMedia(msg.content) ?: return
+        fileStateById[extracted.file.id] = extracted.file
+
+        val trimmedCaption = extracted.captionText.trim()
+        if (!trimmedCaption.startsWith("tp:")) {
+            return
+        }
+
+        // If botChatId was not yet cached, bind it from this verified tp:* bot delivery
+        if (cachedBotChat == 0L && msg.chatId > 0L) {
+            prefs.edit().putLong(KEY_BOT_CHAT_ID, msg.chatId).apply()
+        }
+
+        val resolved = ResolvedChunkMessage(
+            correlationTag = trimmedCaption,
+            chatId = msg.chatId,
+            localMsgId = msg.id, // Strictly local TDLib message ID; NEVER Bot-API ID or shl 20!
+            file = extracted.file,
+            receivedAtMs = System.currentTimeMillis()
+        )
+        putInRingBuffer(trimmedCaption, resolved)
+    }
+
+    private fun putInRingBuffer(tag: String, entry: ResolvedChunkMessage) {
+        val now = System.currentTimeMillis()
+        chunkRingBuffer[tag] = entry
+        synchronized(ringBufferLruLock) {
+            ringBufferOrder.remove(tag)
+            ringBufferOrder.add(tag)
+            evictExpiredAndOverflowRingBufferLocked(now)
+        }
+        pendingTagWaiters.remove(tag)?.complete(entry)
+    }
+
+    private fun getFromRingBuffer(tag: String): ResolvedChunkMessage? {
+        val now = System.currentTimeMillis()
+        val entry = chunkRingBuffer[tag] ?: return null
+        if (now - entry.receivedAtMs > RING_BUFFER_TTL_MS) {
+            chunkRingBuffer.remove(tag, entry)
+            synchronized(ringBufferLruLock) {
+                ringBufferOrder.remove(tag)
+            }
+            return null
+        }
+        // Refresh TdApi.File state if UpdateFile updated it in the meantime
+        val latestFile = fileStateById[entry.file.id]
+        return if (latestFile != null) {
+            entry.copy(file = latestFile)
+        } else {
+            entry
+        }
+    }
+
+    private fun evictExpiredAndOverflowRingBufferLocked(nowMs: Long = System.currentTimeMillis()) {
+        val iter = ringBufferOrder.iterator()
+        while (iter.hasNext()) {
+            val key = iter.next()
+            val item = chunkRingBuffer[key]
+            if (item == null || (nowMs - item.receivedAtMs) > RING_BUFFER_TTL_MS) {
+                iter.remove()
+                chunkRingBuffer.remove(key)
+            }
+        }
+        while (ringBufferOrder.size > RING_BUFFER_MAX_ENTRIES) {
+            val eldest = ringBufferOrder.firstOrNull() ?: break
+            ringBufferOrder.remove(eldest)
+            chunkRingBuffer.remove(eldest)
+        }
+    }
+
+    /**
+     * Resolves an incoming private-chat bot-bridge chunk by its exact `correlation_tag` (`"tp:<16-hex>"`):
+     * 1. Checks the 60-second RAM ring buffer first.
+     * 2. If not yet present, awaits incoming `UpdateNewMessage` events for up to `awaitTimeoutMs`.
+     * 3. Only after timeout falls back to `GetChatHistory(botChatId, 0, 0, 10, false)` and scans
+     *    polymorphically (`MessageDocument`, `MessageVideo`, `MessageAnimation`, `MessageAudio`).
+     *
+     * Strictly uses TDLib local message IDs (`msg.id`) and NEVER uses Bot-API message IDs or `shl 20` in private chat!
+     */
+    suspend fun resolveChunkByTag(
+        correlationTag: String,
+        activeBotUsername: String? = null,
+        awaitTimeoutMs: Long = DEFAULT_TAG_AWAIT_TIMEOUT_MS
+    ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
+        val cleanTag = correlationTag.trim()
+        require(cleanTag.startsWith("tp:")) {
+            "Ungültiger correlation_tag (muss mit 'tp:' beginnen): $cleanTag"
+        }
+
+        // 1. Check 60s RAM Ring Buffer immediately
+        getFromRingBuffer(cleanTag)?.let { return@withContext it }
+
+        // 2. Register short await signal for in-flight UpdateNewMessage
+        val deferred = CompletableDeferred<ResolvedChunkMessage>()
+        val existingDeferred = pendingTagWaiters.putIfAbsent(cleanTag, deferred) ?: deferred
+
+        // Double-check ring buffer after registering waiter to prevent race condition
+        getFromRingBuffer(cleanTag)?.let { found ->
+            pendingTagWaiters.remove(cleanTag, existingDeferred)
+            existingDeferred.complete(found)
+            return@withContext found
+        }
+
+        if (awaitTimeoutMs > 0L) {
+            val awaited = withTimeoutOrNull(awaitTimeoutMs) {
+                existingDeferred.await()
+            }
+            if (awaited != null) {
+                return@withContext awaited
+            }
+        }
+        pendingTagWaiters.remove(cleanTag, existingDeferred)
+
+        // 3. Fallback after timeout: query GetChatHistory(botChatId, 0, 0, 10, false)
+        val botChatId = resolveBotChatId(activeBotUsername)
+        val history = executeTdFunction<TdApi.Messages>(
+            TdApi.GetChatHistory(botChatId, 0L, 0, 10, false),
+            methodKey = "getChatHistory"
+        )
+
+        var matched: ResolvedChunkMessage? = null
+        val messages = history.messages ?: emptyArray()
+        for (msg in messages) {
+            if (msg == null) continue
+            val extracted = extractPolymorphicMedia(msg.content) ?: continue
+            fileStateById[extracted.file.id] = extracted.file
+            val cap = extracted.captionText.trim()
+            if (cap.startsWith("tp:")) {
+                val entry = ResolvedChunkMessage(
+                    correlationTag = cap,
+                    chatId = msg.chatId,
+                    localMsgId = msg.id,
+                    file = extracted.file,
+                    receivedAtMs = System.currentTimeMillis()
+                )
+                putInRingBuffer(cap, entry)
+                if (cap == cleanTag && matched == null) {
+                    matched = entry
+                }
+            }
+        }
+
+        matched ?: getFromRingBuffer(cleanTag)
+            ?: throw IOException("Chunk mit correlation_tag '$cleanTag' weder im 60s-Ringpuffer noch in GetChatHistory gefunden.")
+    }
+
+    // =========================================================================
+    // 9. File Updates, Download Management & Local Message Cleanup
+    // =========================================================================
+
+    private fun handleUpdateFile(file: TdApi.File?) {
+        if (file == null) return
+        fileStateById[file.id] = file
+
+        // Update matching file references inside the 60s RAM ring buffer
+        for ((tag, existing) in chunkRingBuffer) {
+            if (existing.file.id == file.id) {
+                chunkRingBuffer.replace(tag, existing, existing.copy(file = file))
+            }
+        }
+
+        val listeners = fileProgressListeners[file.id] ?: return
+        val snapshot = synchronized(listeners) { listeners.toList() }
+        for (listener in snapshot) {
+            try {
+                listener(file)
+            } catch (_e: Exception) {
+            }
+        }
+    }
+
+    fun registerFileProgressListener(fileId: Int, listener: (TdApi.File) -> Unit): () -> Unit {
+        val set = fileProgressListeners.getOrPut(fileId) { linkedSetOf() }
+        synchronized(set) {
+            set.add(listener)
+        }
+        fileStateById[fileId]?.let { current ->
+            try {
+                listener(current)
+            } catch (_e: Exception) {
+            }
+        }
+        return {
+            fileProgressListeners[fileId]?.let { existingSet ->
+                synchronized(existingSet) {
+                    existingSet.remove(listener)
+                }
+            }
+        }
+    }
+
+    suspend fun downloadFileRange(
+        fileId: Int,
+        priority: Int = 32,
+        offset: Long = 0L,
+        limit: Long = 0L,
+        synchronous: Boolean = false
+    ): TdApi.File {
+        val file = executeTdFunction<TdApi.File>(
+            TdApi.DownloadFile(fileId, priority, offset, limit, synchronous),
+            methodKey = "downloadFile"
+        )
+        fileStateById[file.id] = file
+        return file
+    }
+
+    suspend fun cancelDownloadFile(fileId: Int, onlyIfPending: Boolean = false) {
+        try {
+            executeTdFunction<TdApi.Ok>(
+                TdApi.CancelDownloadFile(fileId, onlyIfPending),
+                methodKey = "cancelDownloadFile"
+            )
+        } catch (_e: Exception) {
+        }
+    }
+
+    /**
+     * Deletes delivered `tp:*` chunk messages locally in the private bot chat via
+     * `TdApi.DeleteMessages(botChatId, localMsgIds, true)`.
+     */
+    suspend fun deleteLocalBotMessages(localMsgIds: LongArray, botChatIdOverride: Long? = null) {
+        if (localMsgIds.isEmpty()) return
+        val chatId = botChatIdOverride ?: getCachedBotChatId()
+        if (chatId == 0L) return
+        try {
+            executeTdFunction<TdApi.Ok>(
+                TdApi.DeleteMessages(chatId, localMsgIds, true),
+                methodKey = "deleteMessages"
+            )
+        } catch (_e: Exception) {
+        }
+    }
+
+    // =========================================================================
+    // 10. Power-Loss Protection: Encrypted Auth Snapshot & `DATABASE_BROKEN` Recovery
+    // =========================================================================
+
+    private fun getOrCreateSnapshotSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = ks.getEntry(TDLIB_SNAPSHOT_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) {
+            return existing.secretKey
+        }
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            TDLIB_SNAPSHOT_KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .setUserAuthenticationRequired(false) // Strictly false for Fire TV / Android TV
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    private fun encryptWithSnapshotKey(plainBytes: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSnapshotSecretKey())
+        cipher.updateAAD(SNAPSHOT_AAD)
+        val iv = cipher.iv ?: throw IllegalStateException("Missing GCM IV")
+        val cipherWithTag = cipher.doFinal(plainBytes)
+        val out = ByteArray(2 + iv.size + cipherWithTag.size)
+        out[0] = SNAPSHOT_MAGIC_VERSION
+        out[1] = iv.size.toByte()
+        System.arraycopy(iv, 0, out, 2, iv.size)
+        System.arraycopy(cipherWithTag, 0, out, 2 + iv.size, cipherWithTag.size)
+        return out
+    }
+
+    private fun decryptWithSnapshotKey(blob: ByteArray): ByteArray {
+        require(blob.size > 2 + 12 + 16 && blob[0] == SNAPSHOT_MAGIC_VERSION) {
+            "Ungültiger TDLib-Auth-Snapshot-Header"
+        }
+        val ivLen = blob[1].toInt() and 0xFF
+        val iv = blob.copyOfRange(2, 2 + ivLen)
+        val cipherWithTag = blob.copyOfRange(2 + ivLen, blob.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSnapshotSecretKey(), GCMParameterSpec(128, iv))
+        cipher.updateAAD(SNAPSHOT_AAD)
+        return cipher.doFinal(cipherWithTag)
+    }
+
+    private fun getOrCreateDatabaseEncryptionKey(): ByteArray {
+        val savedB64u = prefs.getString(KEY_DB_ENC_KEY_BLOB_B64U, null)
+        if (!savedB64u.isNullOrBlank()) {
+            try {
+                val decrypted = decryptWithSnapshotKey(TeleportCrypto.decodeBase64Url(savedB64u))
+                if (decrypted.size == 32) {
+                    return decrypted
+                }
+            } catch (_e: Exception) {
+            }
+        }
+        val freshKey = TeleportCrypto.randomBytes(32)
+        try {
+            val encryptedBlob = encryptWithSnapshotKey(freshKey)
+            prefs.edit()
+                .putString(KEY_DB_ENC_KEY_BLOB_B64U, TeleportCrypto.encodeBase64Url(encryptedBlob))
+                .apply()
+        } catch (_e: Exception) {
+        }
+        return freshKey
+    }
+
+    /**
+     * Saves an AndroidKeyStore AES-256-GCM encrypted snapshot of the minimal TDLib auth state files
+     * (`td.binlog` / auth key state) inside `File(context.noBackupFilesDir, "tdlib_db")`
+     * after successful login (`AuthorizationStateReady`).
+     */
+    suspend fun saveEncryptedAuthSnapshot() = withContext(Dispatchers.IO) {
+        try {
+            val dbDir = tdlibDatabaseDirectory
+            val candidateFiles = dbDir.listFiles()?.filter { file ->
+                file.isFile &&
+                    file.name != authSnapshotFile.name &&
+                    file.name != authSnapshotTmpFile.name &&
+                    !file.name.endsWith("-journal") &&
+                    !file.name.endsWith("-wal") &&
+                    !file.name.endsWith("-shm") &&
+                    (file.name.startsWith("td.binlog") || file.name.startsWith("db.sqlite")) &&
+                    file.length() in 1L..(4 * 1024 * 1024L)
+            }.orEmpty()
+
+            if (candidateFiles.isEmpty()) return@withContext
+
+            val zipBuffer = ByteArrayOutputStream()
+            ZipOutputStream(zipBuffer).use { zos ->
+                for (file in candidateFiles) {
+                    val bytes = file.readBytes()
+                    val entry = ZipEntry(file.name)
+                    entry.time = file.lastModified()
+                    zos.putNextEntry(entry)
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+            }
+
+            val encryptedBytes = encryptWithSnapshotKey(zipBuffer.toByteArray())
+            FileOutputStream(authSnapshotTmpFile).use { fos ->
+                fos.write(encryptedBytes)
+                fos.fd.sync()
+            }
+            if (!authSnapshotTmpFile.renameTo(authSnapshotFile)) {
+                FileOutputStream(authSnapshotFile).use { fos ->
+                    fos.write(encryptedBytes)
+                    fos.fd.sync()
+                }
+                authSnapshotTmpFile.delete()
+            }
+        } catch (_e: Exception) {
+            // Non-fatal: snapshot will be updated on next clean start
+        }
+    }
+
+    private fun isDatabaseBrokenError(code: Int, message: String): Boolean {
+        val msg = message.uppercase(Locale.ROOT)
+        return msg.contains("DATABASE_BROKEN") ||
+            msg.contains("BINLOG") && (msg.contains("CORRUPT") || msg.contains("BROKEN") || msg.contains("FAILED")) ||
+            (code == 500 && msg.contains("DATABASE"))
+    }
+
+    /**
+     * Auto-Recovery when Fire TV suffers power loss (Steckerziehen) and TDLib reports `DATABASE_BROKEN`:
+     * 1. Closes the broken TDLib client instance.
+     * 2. Restores the encrypted auth snapshot from `noBackupFilesDir/tdlib_db/tdlib_auth_snapshot_v1.enc`
+     *    (or cleans corrupt SQLite/binlog journal files if no snapshot exists yet).
+     * 3. Re-initializes the TDLib singleton client seamlessly.
+     */
+    private suspend fun recoverFromBrokenDatabaseAndRestart() = clientMutex.withLock {
+        val attempt = recoveryAttemptCount.incrementAndGet()
+        if (attempt > 2) {
+            _authUiState.value = AuthUiState.FatalError(
+                "TDLib-Datenbank nach Stromausfall beschädigt (Auto-Recovery erschöpft)."
+            )
+            return@withLock
+        }
+
+        tdClient = null
+        val dbDir = tdlibDatabaseDirectory
+        val snapshotBytes = if (authSnapshotFile.exists() && authSnapshotFile.length() > 0L) {
+            try {
+                decryptWithSnapshotKey(authSnapshotFile.readBytes())
+            } catch (_e: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+
+        // Remove broken database & binlog files inside noBackupFilesDir/tdlib_db (preserving the encrypted snapshot)
+        dbDir.listFiles()?.forEach { file ->
+            if (file.name != authSnapshotFile.name) {
+                file.deleteRecursively()
+            }
+        }
+
+        if (snapshotBytes != null && attempt == 1) {
+            try {
+                ZipInputStream(ByteArrayInputStream(snapshotBytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val safeName = File(entry.name).name
+                        if (safeName.isNotEmpty() && !safeName.contains("..")) {
+                            val targetFile = File(dbDir, safeName)
+                            FileOutputStream(targetFile).use { fos ->
+                                zis.copyTo(fos)
+                                fos.fd.sync()
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            } catch (_e: Exception) {
+                // If snapshot unzip fails, start with a clean tdlib_db directory
+                dbDir.listFiles()?.forEach { file ->
+                    if (file.name != authSnapshotFile.name) {
+                        file.deleteRecursively()
+                    }
+                }
+            }
+        }
+
+        createAndBindTdClientLocked()
+    }
+
+    private fun handleGlobalTdLibError(error: TdApi.Error) {
+        RecordFloodWaitIfApplicable("global", error.code, error.message.orEmpty())
+        if (isDatabaseBrokenError(error.code, error.message.orEmpty())) {
+            scope.launch {
+                recoverFromBrokenDatabaseAndRestart()
+            }
+        }
+    }
+
+    private fun handleTdLibException(err: Throwable?) {
+        val msg = err?.message.orEmpty()
+        if (isDatabaseBrokenError(500, msg)) {
+            scope.launch {
+                recoverFromBrokenDatabaseAndRestart()
+            }
+        }
+    }
+
+    // =========================================================================
+    // 11. NetworkCallback (`SetNetworkType` + OkHttp Pool Eviction) & `FLOOD_WAIT` (+20%)
+    // =========================================================================
+
+    fun registerNetworkCallback() {
+        if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+
+            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        network.networkHandle
+                    } else {
+                        network.hashCode().toLong()
+                    }
+                    val prevHandle = lastActiveNetworkHandle.getAndSet(handle)
+                    if (prevHandle != 0L && prevHandle != handle) {
+                        // Network switched: evict stale sockets from OkHttp ConnectionPool
+                        try {
+                            authClient.httpClient.connectionPool.evictAll()
+                        } catch (_e: Exception) {
+                        }
+                    }
+                    applyCurrentNetworkTypeToTdLib()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    applyCurrentNetworkTypeToTdLib(networkCapabilities)
+                }
+
+                override fun onLost(network: Network) {
+                    try {
+                        authClient.httpClient.connectionPool.evictAll()
+                    } catch (_e: Exception) {
+                    }
+                    applyCurrentNetworkTypeToTdLib()
+                }
+            })
+        } catch (_e: Exception) {
+            networkCallbackRegistered.set(false)
+        }
+    }
+
+    private fun resolveTdNetworkType(explicitCaps: NetworkCapabilities? = null): TdApi.NetworkType {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return TdApi.NetworkTypeOther()
+        val caps = explicitCaps ?: try {
+            val activeNet = cm.activeNetwork
+            if (activeNet != null) cm.getNetworkCapabilities(activeNet) else null
+        } catch (_e: Exception) {
+            null
+        } ?: return TdApi.NetworkTypeNone()
+
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return TdApi.NetworkTypeNone()
+        }
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> TdApi.NetworkTypeWiFi()
+
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                val isRoaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                } else {
+                    val tm = appContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                    tm?.isNetworkRoaming == true
+                }
+                if (isRoaming) TdApi.NetworkTypeMobileRoaming() else TdApi.NetworkTypeMobile()
+            }
+
+            else -> TdApi.NetworkTypeOther()
+        }
+    }
+
+    private fun applyCurrentNetworkTypeToTdLib(explicitCaps: NetworkCapabilities? = null) {
+        val client = tdClient ?: return
+        val netType = resolveTdNetworkType(explicitCaps)
+        try {
+            client.send(TdApi.SetNetworkType(netType), { })
+        } catch (_e: Exception) {
+        }
+    }
+
+    /**
+     * Parses `FLOOD_WAIT_<X>` or `Too Many Requests: retry after <X>` errors,
+     * applies a **+20% safety buffer** (`ceil(seconds * 1.20)`), and persists the unlock timestamp.
+     */
+    private fun RecordFloodWaitIfApplicable(methodKey: String, code: Int, message: String): Long {
+        val match = FLOOD_WAIT_REGEX.find(message)
+        if (code != 429 && match == null) return 0L
+
+        val rawSeconds = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 5L
+        val bufferedSeconds = maxOf(1L, ceil(rawSeconds.toDouble() * 1.20).toLong())
+        val unblockAtMs = System.currentTimeMillis() + (bufferedSeconds * 1000L)
+
+        floodWaitMap[methodKey] = unblockAtMs
+        persistFloodWaits(unblockAtMs)
+        return unblockAtMs
+    }
+
+    private fun loadPersistedFloodWaits() {
+        val now = System.currentTimeMillis()
+        val globalUntil = prefs.getLong(KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L)
+        if (globalUntil > now) {
+            floodWaitMap["global"] = globalUntil
+        }
+        val rawJson = prefs.getString(KEY_FLOOD_WAIT_MAP_JSON, null) ?: return
+        try {
+            val obj = JSONObject(rawJson)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val until = obj.optLong(k, 0L)
+                if (until > now) {
+                    floodWaitMap[k] = until
+                }
+            }
+        } catch (_e: Exception) {
+        }
+    }
+
+    private fun persistFloodWaits(latestUnblockMs: Long) {
+        val now = System.currentTimeMillis()
+        val obj = JSONObject()
+        var maxUntil = latestUnblockMs
+        for ((k, until) in floodWaitMap) {
+            if (until > now) {
+                obj.put(k, until)
+                if (until > maxUntil) maxUntil = until
+            } else {
+                floodWaitMap.remove(k, until)
+            }
+        }
+        prefs.edit()
+            .putLong(KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS, maxUntil)
+            .putString(KEY_FLOOD_WAIT_MAP_JSON, obj.toString())
+            .apply()
+    }
+
+    fun getRemainingFloodWaitMs(methodKey: String): Long {
+        val now = System.currentTimeMillis()
+        val methodUntil = floodWaitMap[methodKey] ?: 0L
+        val globalUntil = floodWaitMap["global"] ?: 0L
+        val effectiveUntil = maxOf(methodUntil, globalUntil)
+        return maxOf(0L, effectiveUntil - now)
+    }
+
+    // =========================================================================
+    // 12. Startup-Janitor (Cache Files Sparing Upload-Staging + Bot-Chat `tp:*`)
+    // =========================================================================
+
+    /**
+     * Marks a file or directory inside `cacheDir/tdlib_files` as an active upload-staging path
+     * so the Startup-Janitor never deletes it.
+     */
+    fun registerUploadStagingFile(file: File) {
+        activeUploadStagingPaths.add(file.absolutePath)
+    }
+
+    fun unregisterUploadStagingFile(file: File) {
+        activeUploadStagingPaths.remove(file.absolutePath)
+    }
+
+    private fun isUploadStagingFile(file: File): Boolean {
+        val abs = file.absolutePath
+        if (activeUploadStagingPaths.any { abs == it || abs.startsWith("$it/") }) {
+            return true
+        }
+        val nameLower = file.name.lowercase(Locale.ROOT)
+        if (nameLower.startsWith("upload_staging") ||
+            nameLower.startsWith("staging_") ||
+            nameLower.endsWith(".upload_staging") ||
+            nameLower.endsWith(".staging")
+        ) {
+            return true
+        }
+        var parent = file.parentFile
+        while (parent != null && parent.absolutePath != tdlibFilesDirectory.absolutePath) {
+            val pName = parent.name.lowercase(Locale.ROOT)
+            if (pName == "upload_staging" || pName.startsWith("upload_staging_")) {
+                return true
+            }
+            parent = parent.parentFile
+        }
+        return false
+    }
+
+    /**
+     * Startup-Janitor Part 1 (Filesystem):
+     * Deletes old streaming cache files in `File(context.cacheDir, "tdlib_files")` on app start,
+     * strictly sparing active upload-staging files!
+     */
+    fun runStartupFileJanitor(deleteAllNonStagingOnStartup: Boolean = true): Int {
+        val rootDir = tdlibFilesDirectory
+        if (!rootDir.exists()) return 0
+        val now = System.currentTimeMillis()
+        var deletedCount = 0
+
+        fun sweepDirectory(dir: File) {
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (isUploadStagingFile(child)) {
+                    continue
+                }
+                if (child.isDirectory) {
+                    sweepDirectory(child)
+                    val remaining = child.listFiles()
+                    if (remaining != null && remaining.isEmpty()) {
+                        child.delete()
+                    }
+                } else if (child.isFile) {
+                    val ageMs = now - child.lastModified()
+                    if (deleteAllNonStagingOnStartup || ageMs >= STALE_CACHE_FILE_MAX_AGE_MS) {
+                        if (child.delete()) {
+                            deletedCount++
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            sweepDirectory(rootDir)
+        } catch (_e: Exception) {
+        }
+        return deletedCount
+    }
+
+    /**
+     * Startup-Janitor Part 2 (Bot-Chat):
+     * Sweeps recent messages in `botChatId` and deletes any leftover `tp:*` chunk delivery messages
+     * locally via `TdApi.DeleteMessages(botChatId, localMsgIds, true)`.
+     */
+    suspend fun cleanupStaleBotChatTpMessages(activeBotUsername: String? = null): Int = withContext(Dispatchers.IO) {
+        val botChatId = try {
+            val cached = getCachedBotChatId()
+            if (cached != 0L) cached else resolveBotChatId(activeBotUsername)
+        } catch (_e: Exception) {
+            return@withContext 0
+        }
+        if (botChatId == 0L) return@withContext 0
+
+        try {
+            val history = executeTdFunction<TdApi.Messages>(
+                TdApi.GetChatHistory(botChatId, 0L, 0, 50, false),
+                methodKey = "getChatHistoryJanitor"
+            )
+            val messages = history.messages ?: return@withContext 0
+            val staleLocalMsgIds = ArrayList<Long>()
+            val now = System.currentTimeMillis()
+
+            for (msg in messages) {
+                if (msg == null) continue
+                val extracted = extractPolymorphicMedia(msg.content) ?: continue
+                val caption = extracted.captionText.trim()
+                if (caption.startsWith("tp:")) {
+                    val buffered = chunkRingBuffer[caption]
+                    val isActivelyBuffered = buffered != null && (now - buffered.receivedAtMs) <= RING_BUFFER_TTL_MS
+                    if (!isActivelyBuffered) {
+                        staleLocalMsgIds.add(msg.id)
+                    }
+                }
+            }
+
+            if (staleLocalMsgIds.isNotEmpty()) {
+                val idsArray = staleLocalMsgIds.toLongArray()
+                executeTdFunction<TdApi.Ok>(
+                    TdApi.DeleteMessages(botChatId, idsArray, true),
+                    methodKey = "deleteMessagesJanitor"
+                )
+            }
+            return@withContext staleLocalMsgIds.size
+        } catch (_e: Exception) {
+            return@withContext 0
+        }
+    }
+
+    // =========================================================================
+    // 13. Coroutine RPC Bridge for TDLib `Client.send` with `FLOOD_WAIT` Guard
+    // =========================================================================
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun <T : TdApi.Object> executeTdFunction(
+        function: TdApi.Function<*>,
+        methodKey: String = function.javaClass.simpleName
+    ): T {
+        val waitMs = getRemainingFloodWaitMs(methodKey)
+        if (waitMs > 0L) {
+            if (waitMs <= 10_000L) {
+                delay(waitMs)
+            } else {
+                throw TdLibFloodWaitException(
+                    methodKey = methodKey,
+                    retryAfterMs = waitMs,
+                    unblockAtEpochMs = System.currentTimeMillis() + waitMs
+                )
+            }
+        }
+
+        val activeClient = tdClient
+            ?: throw IllegalStateException("TDLib-Singleton ist noch nicht gestartet.")
+
+        return suspendCoroutine { cont ->
+            activeClient.send(function) { result ->
+                when (result) {
+                    is TdApi.Error -> {
+                        val unblockAt = RecordFloodWaitIfApplicable(methodKey, result.code, result.message.orEmpty())
+                        if (isDatabaseBrokenError(result.code, result.message.orEmpty())) {
+                            scope.launch { recoverFromBrokenDatabaseAndRestart() }
+                        }
+                        if (unblockAt > 0L) {
+                            val rem = maxOf(0L, unblockAt - System.currentTimeMillis())
+                            cont.resumeWithException(
+                                TdLibFloodWaitException(
+                                    methodKey = methodKey,
+                                    retryAfterMs = rem,
+                                    unblockAtEpochMs = unblockAt
+                                )
+                            )
+                        } else {
+                            cont.resumeWithException(
+                                TdLibRpcException(
+                                    code = result.code,
+                                    message = result.message ?: "Unbekannter TDLib-Fehler"
+                                )
+                            )
+                        }
+                    }
+
+                    null -> {
+                        cont.resumeWithException(
+                            TdLibRpcException(code = -1, message = "Leere TDLib-Antwort für $methodKey")
+                        )
+                    }
+
+                    else -> {
+                        try {
+                            cont.resume(result as T)
+                        } catch (castErr: ClassCastException) {
+                            cont.resumeWithException(
+                                TdLibRpcException(
+                                    code = -2,
+                                    message = "Unerwarteter TDLib-Rückgabetyp ${result.javaClass.simpleName} für $methodKey"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private class AtomicStateString(initial: String) {
+        @Volatile
+        private var value: String = initial
+        fun get(): String = value
+        fun set(newValue: String) {
+            value = newValue
+        }
+    }
+}
