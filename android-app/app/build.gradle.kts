@@ -18,7 +18,7 @@ android {
 
     defaultConfig {
         applicationId = "com.teleport.app"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
