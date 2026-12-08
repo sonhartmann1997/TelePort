@@ -1288,25 +1288,40 @@
       async function detectAndParseClientBackupJson(parsedJson, fileName = "result.json", fileSizeBytes = 0, repairMeta = null, statusEl = null) {
         let tgMessages = null;
         let backupChatName = "";
-        let backupChatId = "";
+        let rawBackupChatId = "";
+        let backupChatType = "";
         let backupChatUsername = "";
+        let migratedFromChatId = "";
+        let migratedToChatId = "";
         if (Array.isArray(parsedJson?.messages)) {
           tgMessages = parsedJson.messages;
           backupChatName = String(parsedJson.name || parsedJson.title || ("Chat #" + (parsedJson.id || "Backup")));
-          if (parsedJson.id) backupChatId = String(parsedJson.id);
+          if (parsedJson.id !== undefined && parsedJson.id !== null) rawBackupChatId = String(parsedJson.id);
+          if (parsedJson.type) backupChatType = String(parsedJson.type);
           if (parsedJson.username) backupChatUsername = String(parsedJson.username);
         } else if (Array.isArray(parsedJson?.chats?.list)) {
           tgMessages = [];
           for (const ch of parsedJson.chats.list) {
             if (Array.isArray(ch?.messages)) {
               if (!backupChatName && ch.name) backupChatName = ch.name;
-              if (!backupChatId && ch.id) backupChatId = String(ch.id);
+              if (!rawBackupChatId && ch.id !== undefined && ch.id !== null) rawBackupChatId = String(ch.id);
+              if (!backupChatType && ch.type) backupChatType = String(ch.type);
               if (!backupChatUsername && ch.username) backupChatUsername = String(ch.username);
+              if (!migratedToChatId && ch.migrate_to_chat_id) migratedToChatId = String(ch.migrate_to_chat_id);
               for (const m of ch.messages) tgMessages.push(m);
             }
           }
           if (!backupChatName) backupChatName = "Telegram Multi-Chat Export";
         }
+
+        const detectedMigrationId = extractMigratedChatIdFromTelegramExport(parsedJson, tgMessages);
+        if (detectedMigrationId) {
+          migratedToChatId = normalizeTelegramV1ChannelId(detectedMigrationId, "supergroup");
+          if (rawBackupChatId) {
+            migratedFromChatId = normalizeTelegramV1ChannelId(rawBackupChatId, backupChatType);
+          }
+        }
+        const backupChatId = migratedToChatId || normalizeTelegramV1ChannelId(rawBackupChatId, backupChatType);
 
         if (Array.isArray(tgMessages)) {
           await new Promise(r => setTimeout(r, 0));
@@ -1692,6 +1707,11 @@
             }
 
             const rarPartObj = isRarMsg ? extractClientPartInfo(flatTextRaw, rawFileName || validFilePath, 0) : null;
+            const resolvedOrigMime = resolveClientOrigMimeType({
+              mime_type: msg.mime_type || "",
+              file_name: rawFileName || validFilePath || "",
+              isArchive: isRarMsg
+            });
             rawCandidates.push({
               filename: enrichedName,
               rawInput: rawFileName || validFilePath || firstTextLine || enrichedName,
@@ -1721,8 +1741,9 @@
               prev_messages: prevMessages,
               pre_context: { ...effectivePre },
               telegram_file_id: msg.telegram_file_id || msg.file_id || null,
-              file_size: msg.file_size || null,
-              mime_type: isRarMsg ? "application/x-rar" : (msg.mime_type || "video/mp4")
+              file_size: Number(msg.file_size || msg.video?.file_size || msg.document?.file_size || 0) || null,
+              mime_type: resolvedOrigMime,
+              orig_mime_type: resolvedOrigMime
             });
 
             // Film-Steckbrief nach dem zugehörigen Video verbrauchen (Fall 16: IDs 108709-108715)
@@ -1755,6 +1776,9 @@
             isTelegramBackup: true,
             backupChatName,
             backupChatId,
+            backupChatType,
+            migratedFromChatId,
+            migratedToChatId,
             backupChatUsername,
             rawMessageCount: tgMessages.length,
             repaired: Boolean(repairMeta?.repaired),
@@ -1796,6 +1820,8 @@
         let offset = 0;
         let backupChatName = file.name.replace(/\\.json$/i, "");
         let backupChatId = "";
+        let backupChatType = "";
+        let migratedToChatId = "";
         let rawMsgCount = 0;
         const extractedMessages = [];
         const recentWindowMsgs = [];
@@ -1827,11 +1853,15 @@
             : await sliceBlob.text();
 
           if (offset === 0) {
-            const headerSlice = chunkText.slice(0, 2048);
+            const headerSlice = chunkText.slice(0, 4096);
             const nameMatch = headerSlice.match(/"name"\\s*:\\s*"([^"]+)"/);
             if (nameMatch && nameMatch[1]) backupChatName = nameMatch[1].trim();
-            const idMatch = headerSlice.match(/"id"\\s*:\\s*(\\d+)/);
+            const typeMatch = headerSlice.match(/"type"\\s*:\\s*"([^"]+)"/);
+            if (typeMatch && typeMatch[1]) backupChatType = typeMatch[1].trim();
+            const idMatch = headerSlice.match(/"id"\\s*:\\s*"?(-?\\d+)"?/);
             if (idMatch && idMatch[1]) backupChatId = idMatch[1].trim();
+            const migMatch = headerSlice.match(/"migrate_to_chat_id"\\s*:\\s*"?(-?\\d+)"?/);
+            if (migMatch && migMatch[1]) migratedToChatId = migMatch[1].trim();
           }
 
           for (let i = 0; i < chunkText.length; i++) {
@@ -1906,6 +1936,10 @@
 
                     try {
                       const parsedMsgObj = JSON.parse(currentObjStr);
+                      if (parsedMsgObj && (parsedMsgObj.migrate_to_chat_id || parsedMsgObj.action === "migrate_to_supergroup")) {
+                        const migId = parsedMsgObj.migrate_to_chat_id || parsedMsgObj.channel_id || parsedMsgObj.chat_id || "";
+                        if (migId) migratedToChatId = String(migId).trim();
+                      }
                       if (isCandidateVideo) {
                         parsedMsgObj._prevMessages = recentWindowMsgs.slice(-2);
                         extractedMessages.push(parsedMsgObj);
@@ -1990,7 +2024,13 @@
           await new Promise(r => setTimeout(r, 4));
         }
 
-        const syntheticParsed = { id: backupChatId || undefined, name: backupChatName, messages: extractedMessages };
+        const syntheticParsed = {
+          id: backupChatId || undefined,
+          type: backupChatType || undefined,
+          migrate_to_chat_id: migratedToChatId || undefined,
+          name: backupChatName,
+          messages: extractedMessages
+        };
         const info = await detectAndParseClientBackupJson(syntheticParsed, file.name, file.size, {
           repaired: true,
           repairNotes: [
@@ -2667,4 +2707,1143 @@
           backupAdminMaintenanceInFlight = false;
           setBusyState(false);
         }
+      }
+
+      // =========================================================================
+      // TELEPORT V1 – SCHRITT 2.4: -100 NORMALISIERUNG, PASSTHROUGH SOURCES[],
+      // LOKALE TMDB-QUEUE (MAX 22 REQ/S + IDB-CACHE), E2E AES-256-GCM,
+      // 128-KB ADMIN-BATCHES & 80-KB / 100-WERTE SQL-EXPORT
+      // =========================================================================
+
+      const TP_V1_TMDB_API_KEY_STORAGE = "tp_v1_admin_tmdb_api_key";
+      const TP_V1_TMDB_CACHE_IDB_NAME = "teleport_v1_tmdb_cache_db";
+      const TP_V1_TMDB_CACHE_IDB_STORE = "tmdb_matches";
+      const TP_V1_TMDB_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+      const TP_V1_E2E_CHECKPOINT_KEY = "tp_v1_e2e_import_checkpoint_v1";
+      const TP_V1_E2E_BATCHES_IDB_KEY = "teleport_v1_e2e_prepared_batches_v1";
+      const TP_V1_ADMIN_BATCH_MAX_BYTES = 128 * 1024; // 131.072 Bytes harter Cloudflare Free-Tier Schutz
+      const TP_V1_ADMIN_BATCH_MAX_ITEMS = 32; // ca. 25-35 Titel/Zeilen pro Batch (< 10ms CPU & < D1 MAX_BATCH=50)
+      const TP_V1_SQL_MAX_STMT_BYTES = 80 * 1024; // 81.920 Bytes max pro SQL-Statement (CONTRACT.md 1.1.5)
+      const TP_V1_SQL_MAX_VALUES_PER_STMT = 100; // max 100 ?/Werte pro SQL-Statement (CONTRACT.md 1.1.5)
+      const TP_V1_TMDB_MAX_REQ_PER_SEC = 22;
+
+      const _tpV1Utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+      const _tpV1TmdbMemCache = new Map();
+      let _tpV1TmdbCacheIdbPromise = null;
+
+      function getUtf8ByteLengthClient(str) {
+        const s = String(str === undefined || str === null ? "" : str);
+        if (_tpV1Utf8Encoder) return _tpV1Utf8Encoder.encode(s).byteLength;
+        let bytes = 0;
+        for (let i = 0; i < s.length; i++) {
+          const code = s.charCodeAt(i);
+          if (code < 0x80) {
+            bytes += 1;
+          } else if (code < 0x800) {
+            bytes += 2;
+          } else if (code >= 0xd800 && code <= 0xdbff) {
+            bytes += 4;
+            i++;
+          } else {
+            bytes += 3;
+          }
+        }
+        return bytes;
+      }
+
+      // 1. Kanal-ID-Normalisierung ("-100" + cleanId) & migrate_to_chat_id Erkennung
+      function normalizeTelegramV1ChannelId(rawId, chatTypeHint) {
+        const s = String(rawId === undefined || rawId === null ? "" : rawId).trim();
+        if (!s) return "";
+        if (s.startsWith("@")) return s;
+        const linkPriv = s.match(/t\\.me\\/c\\/(\\d{5,})/i);
+        if (linkPriv && linkPriv[1]) return "-100" + linkPriv[1];
+        if (/^-100\\d{5,}$/.test(s)) return s;
+        const cleanDigits = s.replace(/^\\+/, "").replace(/^-/, "");
+        if (/^\\d{5,}$/.test(cleanDigits)) {
+          const tLow = String(chatTypeHint || "").toLowerCase();
+          if (tLow === "personal_chat" || tLow === "bot_chat") {
+            return s;
+          }
+          return "-100" + cleanDigits;
+        }
+        return s;
+      }
+
+      function extractMigratedChatIdFromTelegramExport(parsedJson, tgMessages) {
+        let migratedId = "";
+        if (parsedJson && typeof parsedJson === "object") {
+          const rootMig = parsedJson.migrate_to_chat_id || parsedJson.migrated_to_chat_id || "";
+          if (rootMig !== "" && rootMig !== null && rootMig !== undefined) {
+            migratedId = String(rootMig).trim();
+          }
+          if (!migratedId && Array.isArray(parsedJson?.chats?.list)) {
+            for (const ch of parsedJson.chats.list) {
+              if (ch && ch.migrate_to_chat_id) {
+                migratedId = String(ch.migrate_to_chat_id).trim();
+                break;
+              }
+            }
+          }
+        }
+        if (Array.isArray(tgMessages)) {
+          for (let i = 0; i < tgMessages.length; i++) {
+            const m = tgMessages[i];
+            if (!m || typeof m !== "object") continue;
+            if (m.migrate_to_chat_id !== undefined && m.migrate_to_chat_id !== null && String(m.migrate_to_chat_id).trim() !== "") {
+              migratedId = String(m.migrate_to_chat_id).trim();
+            } else if (m.action === "migrate_to_supergroup") {
+              const cand = m.channel_id || m.chat_id || m.supergroup_id || "";
+              if (cand !== "" && cand !== null && cand !== undefined) {
+                migratedId = String(cand).trim();
+              }
+            }
+          }
+        }
+        return migratedId;
+      }
+
+      function resolveClientOrigMimeType(entry) {
+        const rawMime = String(entry?.orig_mime_type || entry?.mime_type || "").trim().toLowerCase();
+        const fileName = String(entry?.raw_file_name || entry?.file_name || entry?.filename || "").trim().toLowerCase();
+        if (entry?.isArchive || /\\.(?:rar|r\\d{2})$/i.test(fileName)) return "application/x-rar-compressed";
+        if (/\\.(?:zip|z\\d{2})$/i.test(fileName)) return "application/zip";
+        if (/\\.7z$/i.test(fileName)) return "application/x-7z-compressed";
+        if (rawMime && rawMime !== "application/octet-stream" && /^video\\//i.test(rawMime)) {
+          if (rawMime === "video/mp4" && /\\.(?:mkv|mk3d)$/i.test(fileName)) {
+            return "video/x-matroska";
+          }
+          return rawMime;
+        }
+        if (/\\.(?:mkv|mk3d)$/i.test(fileName)) return "video/x-matroska";
+        if (/\\.(?:mp4|m4v)$/i.test(fileName)) return "video/mp4";
+        if (/\\.webm$/i.test(fileName)) return "video/webm";
+        if (/\\.avi$/i.test(fileName)) return "video/x-msvideo";
+        if (/\\.mov$/i.test(fileName)) return "video/quicktime";
+        if (/\\.(?:ts|m2ts)$/i.test(fileName)) return "video/mp2t";
+        if (/\\.flv$/i.test(fileName)) return "video/x-flv";
+        if (/\\.wmv$/i.test(fileName)) return "video/x-ms-wmv";
+        return rawMime || "video/mp4";
+      }
+
+      function detectClientSourceHdrTag(rawStr) {
+        const s = String(rawStr || "").toLowerCase();
+        const hasDv = /(?:^|[\\s._\\-(])(?:dv|dovi|dolby[\\s._-]*vision)(?=$|[\\s._\\-)])/i.test(s);
+        const hasHdr10Plus = /hdr10\\+|hdr10plus/i.test(s);
+        const hasHdr10 = /hdr10|hdr/i.test(s);
+        if (hasDv && hasHdr10) return "dv_hdr10";
+        if (hasDv) return "dv";
+        if (hasHdr10Plus) return "hdr10plus";
+        if (hasHdr10) return "hdr10";
+        if (/\\bhlg\\b/i.test(s)) return "hlg";
+        return null;
+      }
+
+      function normalizeClientSourceCodec(codecVal, rawStr) {
+        const combined = (String(codecVal || "") + " " + String(rawStr || "")).toLowerCase();
+        if (/\\b(?:hevc|h\\.?265|x265)\\b/.test(combined)) return "hevc";
+        if (/\\b(?:av1|av01)\\b/.test(combined)) return "av1";
+        if (/\\b(?:vp9)\\b/.test(combined)) return "vp9";
+        if (/\\b(?:xvid|divx)\\b/.test(combined)) return "mpeg4";
+        return "h264";
+      }
+
+      function detectClientSourceLanguages(rawStr) {
+        const s = String(rawStr || "").toLowerCase();
+        const langs = [];
+        const addLang = (code) => {
+          if (!langs.includes(code)) langs.push(code);
+        };
+        if (/\\b(?:german|deutsch|ger|deu|dl|dual[\\s._-]*audio)\\b|\\bde-en\\b|\\ben-de\\b/.test(s)) addLang("de");
+        if (/\\b(?:english|englisch|eng|dl|dual[\\s._-]*audio|ov|omu)\\b|\\bde-en\\b|\\ben-de\\b/.test(s)) addLang("en");
+        if (/\\b(?:french|franzoesisch|französisch|fra|vff)\\b/.test(s)) addLang("fr");
+        if (/\\b(?:spanish|spanisch|spa|esp|castellano)\\b/.test(s)) addLang("es");
+        if (/\\b(?:italian|italienisch|ita)\\b/.test(s)) addLang("it");
+        if (/\\b(?:turkish|tuerkisch|türkisch|tur)\\b/.test(s)) addLang("tr");
+        if (/\\b(?:russian|russisch|rus)\\b/.test(s)) addLang("ru");
+        if (/\\b(?:japanese|japanisch|jap|jpn)\\b/.test(s)) addLang("ja");
+        if (langs.length === 0) addLang("de");
+        return langs;
+      }
+
+      function parseClientMultiPartNumber(entry) {
+        const rawPart = String(entry?.part || "").trim();
+        if (rawPart) {
+          const pm = rawPart.match(/(\\d{1,3})/);
+          if (pm) return parseInt(pm[1], 10);
+        }
+        const pInfo = extractClientPartInfo(
+          String(entry?.raw_text || ""),
+          String(entry?.raw_file_name || entry?.filename || ""),
+          Number(entry?.duration_sec || 0)
+        );
+        if (pInfo && pInfo.isMultiPart && pInfo.partNumber) {
+          return Number(pInfo.partNumber);
+        }
+        return 0;
+      }
+
+      // Erzeugt ein verbindliches Passthrough sources[]-Manifest nach docs/CONTRACT.md Abschnitt 2
+      // Unterstützt Einzel-Dateien sowie mehrteilige CD1/CD2-Splits mit kumulierten chunks[].offset-Werten!
+      function buildTeleportV1PassthroughSourcesManifest(tmdbId, mediaType, season, episode, groupedEntries, options = {}) {
+        const normChannelId = normalizeTelegramV1ChannelId(
+          options.channelId || backupImportJob.verifiedChannelId || backupImportJob.backupChatId || "",
+          "supergroup"
+        );
+        const safeSeason = mediaType === "tv" ? Math.max(0, Number.isFinite(Number(season)) ? Number(season) : 1) : 0;
+        const safeEpisode = mediaType === "tv" ? Math.max(1, Number.isFinite(Number(episode)) ? Number(episode) : 1) : 0;
+        const zone = String(options.zone || "eu-central");
+        const accountSlot = Math.max(1, Number(options.accountSlot || 1) || 1);
+        const dcId = Math.max(1, Number(options.dcId || 2) || 2);
+        const targetReplicas = Math.max(1, Math.min(5, Number(options.targetReplicas || 3) || 3));
+
+        const list = Array.isArray(groupedEntries) ? groupedEntries : [];
+        const variantGroups = new Map();
+
+        for (let i = 0; i < list.length; i++) {
+          const ent = list[i];
+          if (!ent || typeof ent !== "object") continue;
+          const msgId = Number(ent.message_id || ent.msg_id || 0);
+          if (!msgId || !Number.isSafeInteger(msgId) || msgId <= 0) continue;
+          const entChanId = normalizeTelegramV1ChannelId(ent.chat_id || normChannelId, "supergroup") || normChannelId;
+          if (!entChanId) continue;
+
+          const partNum = mediaType === "tv" ? 0 : parseClientMultiPartNumber(ent);
+          const resolution = String(ent.quality || detectClientVideoQuality(ent, ent.raw_text || "", ent.raw_file_name || ent.filename || "") || "1080p");
+          const codec = normalizeClientSourceCodec(ent.codec, (ent.raw_file_name || "") + " " + (ent.filename || ""));
+          const origMime = resolveClientOrigMimeType(ent);
+          const editionKey = String(ent.edition || "").toLowerCase().trim();
+          const isMultiPart = partNum > 0;
+          const variantKey = isMultiPart
+            ? ("mp|" + entChanId + "|" + resolution + "|" + codec + "|" + origMime + "|" + editionKey)
+            : ("single|" + entChanId + "|" + msgId);
+
+          if (!variantGroups.has(variantKey)) {
+            variantGroups.set(variantKey, {
+              channelId: entChanId,
+              resolution,
+              codec,
+              origMime,
+              hdr: detectClientSourceHdrTag((ent.raw_file_name || "") + " " + (ent.raw_text || "") + " " + (ent.filename || "")),
+              languages: detectClientSourceLanguages((ent.raw_file_name || "") + " " + (ent.raw_text || "") + " " + (ent.filename || "")),
+              parts: []
+            });
+          }
+          variantGroups.get(variantKey).parts.push({
+            entry: ent,
+            channelId: entChanId,
+            messageId: msgId,
+            partNumber: partNum || 1,
+            size: Math.max(0, Math.floor(Number(ent.file_size || ent.fileSize || 0) || 0)),
+            sha256: String(ent.sha256 || "")
+          });
+        }
+
+        const sources = [];
+        const seenChunkUris = new Set();
+
+        for (const grp of variantGroups.values()) {
+          grp.parts.sort((a, b) => (a.partNumber - b.partNumber) || (a.messageId - b.messageId));
+          const chunks = [];
+          let cumulativeOffset = 0;
+
+          for (let pi = 0; pi < grp.parts.length; pi++) {
+            const p = grp.parts[pi];
+            const uri = "tg://" + p.channelId + "/" + String(p.messageId);
+            if (seenChunkUris.has(uri)) continue;
+            seenChunkUris.add(uri);
+            const chunkSize = Math.max(0, Number(p.size) || 0);
+            chunks.push({
+              uri: uri,
+              size: chunkSize,
+              offset: cumulativeOffset,
+              sha256: p.sha256 || ""
+            });
+            cumulativeOffset += chunkSize;
+          }
+
+          if (chunks.length === 0) continue;
+
+          const firstPart = grp.parts[0];
+          const cleanChanNum = String(firstPart.channelId).replace(/[^0-9A-Za-z]/g, "");
+          const sourceId = "src_" + cleanChanNum + "_" + String(firstPart.messageId) + (chunks.length > 1 ? ("_p" + chunks.length) : "");
+
+          sources.push({
+            source_id: sourceId,
+            zone: zone,
+            account_slot: accountSlot,
+            delivery_mode: "bot_bridge",
+            resolution: grp.resolution || "1080p",
+            hdr: grp.hdr || null,
+            codec: grp.codec || "h264",
+            languages: grp.languages && grp.languages.length ? grp.languages : ["de"],
+            dc_id: dcId,
+            target_replicas: targetReplicas,
+            stream_enc: null,
+            stream_key: null,
+            stream_iv: null,
+            orig_mime_type: grp.origMime || "video/mp4",
+            total_size: cumulativeOffset,
+            chunks: chunks
+          });
+        }
+
+        return {
+          schema_version: 1,
+          tmdb_id: Number(tmdbId),
+          season: safeSeason,
+          episode: safeEpisode,
+          sources: sources
+        };
+      }
+
+      // 2. Lokaler TMDB_API_KEY, IndexedDB Match-Cache & strikte Token-Bucket-Queue (max. 22 Req/s + Auto-Retry bei 429)
+      function getLocalAdminTmdbApiKeyClient() {
+        try {
+          return String(localStorage.getItem(TP_V1_TMDB_API_KEY_STORAGE) || "").trim();
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      function setLocalAdminTmdbApiKeyClient(rawKey) {
+        const clean = String(rawKey || "").trim();
+        try {
+          if (clean) localStorage.setItem(TP_V1_TMDB_API_KEY_STORAGE, clean);
+          else localStorage.removeItem(TP_V1_TMDB_API_KEY_STORAGE);
+        } catch (_e) {}
+        return clean;
+      }
+
+      function openTmdbCacheIdbClient() {
+        if (typeof indexedDB === "undefined") return Promise.resolve(null);
+        if (_tpV1TmdbCacheIdbPromise) return _tpV1TmdbCacheIdbPromise;
+        _tpV1TmdbCacheIdbPromise = new Promise((resolve) => {
+          try {
+            const req = indexedDB.open(TP_V1_TMDB_CACHE_IDB_NAME, 1);
+            req.onupgradeneeded = (ev) => {
+              try {
+                const db = ev.target.result;
+                if (!db.objectStoreNames.contains(TP_V1_TMDB_CACHE_IDB_STORE)) {
+                  db.createObjectStore(TP_V1_TMDB_CACHE_IDB_STORE);
+                }
+              } catch (_e) {}
+            };
+            req.onsuccess = (ev) => resolve(ev.target.result || null);
+            req.onerror = () => {
+              _tpV1TmdbCacheIdbPromise = null;
+              resolve(null);
+            };
+          } catch (_e) {
+            _tpV1TmdbCacheIdbPromise = null;
+            resolve(null);
+          }
+        });
+        return _tpV1TmdbCacheIdbPromise;
+      }
+
+      async function getTmdbMatchCacheClient(cacheKey) {
+        if (!cacheKey) return null;
+        if (_tpV1TmdbMemCache.has(cacheKey)) {
+          const memHit = _tpV1TmdbMemCache.get(cacheKey);
+          if (memHit && (Date.now() - Number(memHit.cachedAt || 0)) < TP_V1_TMDB_CACHE_TTL_MS) {
+            return memHit.value;
+          }
+        }
+        try {
+          const db = await openTmdbCacheIdbClient();
+          if (!db) return null;
+          const record = await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(TP_V1_TMDB_CACHE_IDB_STORE, "readonly");
+              const req = tx.objectStore(TP_V1_TMDB_CACHE_IDB_STORE).get(cacheKey);
+              req.onsuccess = () => resolve(req.result || null);
+              req.onerror = () => resolve(null);
+            } catch (_e) {
+              resolve(null);
+            }
+          });
+          if (record && (Date.now() - Number(record.cachedAt || 0)) < TP_V1_TMDB_CACHE_TTL_MS) {
+            _tpV1TmdbMemCache.set(cacheKey, record);
+            return record.value;
+          }
+        } catch (_e) {}
+        return null;
+      }
+
+      async function setTmdbMatchCacheClient(cacheKey, value) {
+        if (!cacheKey) return;
+        const record = { value: value, cachedAt: Date.now() };
+        _tpV1TmdbMemCache.set(cacheKey, record);
+        try {
+          const db = await openTmdbCacheIdbClient();
+          if (!db) return;
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(TP_V1_TMDB_CACHE_IDB_STORE, "readwrite");
+              tx.objectStore(TP_V1_TMDB_CACHE_IDB_STORE).put(record, cacheKey);
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+        } catch (_e) {}
+      }
+
+      async function clearTmdbMatchCacheClient() {
+        _tpV1TmdbMemCache.clear();
+        try {
+          const db = await openTmdbCacheIdbClient();
+          if (!db) return;
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(TP_V1_TMDB_CACHE_IDB_STORE, "readwrite");
+              tx.objectStore(TP_V1_TMDB_CACHE_IDB_STORE).clear();
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+        } catch (_e) {}
+      }
+
+      function createTeleportTmdbTokenBucketQueue(maxPerSec = TP_V1_TMDB_MAX_REQ_PER_SEC) {
+        const cap = Math.max(1, Math.min(22, Number(maxPerSec) || 22));
+        let tokens = cap;
+        let lastRefillMs = Date.now();
+        let cooldownUntilMs = 0;
+        const recentTimestamps = [];
+        let slotLockPromise = Promise.resolve();
+        const stats = {
+          requestsSent: 0,
+          cacheHits: 0,
+          retries429: 0,
+          errors: 0,
+          maxPerSec: cap
+        };
+
+        const refillTokens = () => {
+          const now = Date.now();
+          const elapsedSec = Math.max(0, (now - lastRefillMs) / 1000);
+          if (elapsedSec > 0) {
+            tokens = Math.min(cap, tokens + elapsedSec * cap);
+            lastRefillMs = now;
+          }
+          while (recentTimestamps.length > 0 && (now - recentTimestamps[0]) >= 1000) {
+            recentTimestamps.shift();
+          }
+        };
+
+        const acquireSlotInternal = async () => {
+          while (true) {
+            const now = Date.now();
+            if (cooldownUntilMs > now) {
+              await new Promise(r => setTimeout(r, Math.min(10000, cooldownUntilMs - now + 25)));
+              continue;
+            }
+            refillTokens();
+            if (tokens >= 1 && recentTimestamps.length < cap) {
+              tokens -= 1;
+              recentTimestamps.push(Date.now());
+              return;
+            }
+            const waitForWindow = recentTimestamps.length >= cap
+              ? Math.max(20, 1005 - (Date.now() - recentTimestamps[0]))
+              : Math.ceil(((1 - tokens) / cap) * 1000) + 15;
+            await new Promise(r => setTimeout(r, Math.min(1050, Math.max(20, waitForWindow))));
+          }
+        };
+
+        const acquireSlot = () => {
+          const next = slotLockPromise.then(acquireSlotInternal, acquireSlotInternal);
+          slotLockPromise = next.then(() => {}, () => {});
+          return next;
+        };
+
+        const fetchTmdbJson = async (endpointPath, queryParams, apiKey) => {
+          const cleanKey = String(apiKey || "").trim();
+          if (!cleanKey) {
+            throw new Error("Kein lokaler TMDB_API_KEY hinterlegt.");
+          }
+          const isBearerToken = cleanKey.length > 48 && cleanKey.includes(".");
+          const url = new URL("https://api.themoviedb.org/3" + endpointPath);
+          if (!isBearerToken) {
+            url.searchParams.set("api_key", cleanKey);
+          }
+          if (queryParams && typeof queryParams === "object") {
+            for (const k of Object.keys(queryParams)) {
+              const v = queryParams[k];
+              if (v !== undefined && v !== null && String(v) !== "") {
+                url.searchParams.set(k, String(v));
+              }
+            }
+          }
+          const headers = { "Accept": "application/json" };
+          if (isBearerToken) {
+            headers["Authorization"] = "Bearer " + cleanKey;
+          }
+
+          const MAX_ATTEMPTS = 5;
+          for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            await acquireSlot();
+            stats.requestsSent++;
+            let res;
+            try {
+              res = await fetch(url.toString(), { method: "GET", headers });
+            } catch (netErr) {
+              if (attempt < MAX_ATTEMPTS - 1) {
+                await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
+                continue;
+              }
+              stats.errors++;
+              throw netErr;
+            }
+
+            if (res.status === 429) {
+              stats.retries429++;
+              const retryAfterHdr = Number(res.headers.get("Retry-After") || 0);
+              const baseWaitMs = retryAfterHdr > 0 ? (retryAfterHdr * 1000) : (1500 * Math.pow(2, attempt));
+              const waitMs = Math.min(30000, Math.max(1000, baseWaitMs + Math.floor(Math.random() * 250)));
+              cooldownUntilMs = Math.max(cooldownUntilMs, Date.now() + waitMs);
+              tokens = 0;
+              if (attempt < MAX_ATTEMPTS - 1) {
+                await new Promise(r => setTimeout(r, waitMs));
+                continue;
+              }
+              stats.errors++;
+              throw new Error("TMDb Rate-Limit (HTTP 429) nach " + MAX_ATTEMPTS + " Versuchen.");
+            }
+
+            if (res.status === 401 || res.status === 403) {
+              stats.errors++;
+              throw new Error("TMDb API-Key ungültig oder abgelehnt (HTTP " + res.status + ").");
+            }
+
+            if (res.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
+              await new Promise(r => setTimeout(r, 750 * (attempt + 1)));
+              continue;
+            }
+
+            if (!res.ok) {
+              if (res.status === 404) return null;
+              stats.errors++;
+              throw new Error("TMDb Fehler HTTP " + res.status);
+            }
+            return await res.json();
+          }
+          return null;
+        };
+
+        return {
+          fetchTmdbJson,
+          stats,
+          markCacheHit: () => { stats.cacheHits++; }
+        };
+      }
+
+      function scoreTmdbSearchCandidateClient(cand, normQueryTitle, targetYear, mediaType) {
+        if (!cand || !cand.id) return -1;
+        const cTitle = String(mediaType === "tv" ? (cand.name || cand.original_name || "") : (cand.title || cand.original_title || ""));
+        const cOrig = String(mediaType === "tv" ? (cand.original_name || "") : (cand.original_title || ""));
+        const normCand = normalizeClientCompareTitle(cTitle);
+        const normOrig = normalizeClientCompareTitle(cOrig);
+        let score = 0;
+        if (normCand === normQueryTitle || (normOrig && normOrig === normQueryTitle)) {
+          score += 70;
+        } else if (normCand && normQueryTitle && (normCand.includes(normQueryTitle) || normQueryTitle.includes(normCand))) {
+          score += 45;
+        } else {
+          const qWords = normQueryTitle.split(" ").filter(w => w.length >= 2);
+          const cWords = new Set((normCand + " " + normOrig).split(" ").filter(Boolean));
+          let hits = 0;
+          for (const w of qWords) {
+            if (cWords.has(w)) hits++;
+          }
+          score += qWords.length > 0 ? Math.round((hits / qWords.length) * 40) : 0;
+        }
+
+        const dateStr = String(mediaType === "tv" ? (cand.first_air_date || "") : (cand.release_date || ""));
+        const candYear = dateStr.length >= 4 ? parseInt(dateStr.slice(0, 4), 10) : 0;
+        if (targetYear && candYear) {
+          const diff = Math.abs(Number(targetYear) - candYear);
+          if (diff === 0) score += 28;
+          else if (diff === 1) score += 16;
+          else if (diff === 2) score += 6;
+          else score -= Math.min(30, diff * 4);
+        }
+        const pop = Number(cand.popularity || 0);
+        if (pop > 0) score += Math.min(8, Math.log10(pop + 1) * 3);
+        if (cand.poster_path) score += 2;
+        return score;
+      }
+
+      function buildCatalogPayloadFromTmdbResultClient(tmdbObj, mediaType) {
+        const tmdbId = Number(tmdbObj.id);
+        const mType = mediaType === "tv" ? "tv" : "movie";
+        const mediaId = (mType === "tv" ? "tv_" : "m_") + String(tmdbId);
+        const relDate = String(mType === "tv" ? (tmdbObj.first_air_date || "") : (tmdbObj.release_date || ""));
+        const yearVal = relDate.length >= 4 ? parseInt(relDate.slice(0, 4), 10) : null;
+        const genreNames = Array.isArray(tmdbObj.genres)
+          ? tmdbObj.genres.map(g => String(g?.name || "")).filter(Boolean)
+          : [];
+        const genreIds = Array.isArray(tmdbObj.genre_ids)
+          ? tmdbObj.genre_ids.map(n => Number(n)).filter(Number.isFinite)
+          : (Array.isArray(tmdbObj.genres) ? tmdbObj.genres.map(g => Number(g?.id)).filter(Number.isFinite) : []);
+
+        return {
+          schema_version: 1,
+          media_id: mediaId,
+          tmdb_id: tmdbId,
+          media_type: mType,
+          title: String(mType === "tv" ? (tmdbObj.name || tmdbObj.original_name || "Unbekannt") : (tmdbObj.title || tmdbObj.original_title || "Unbekannt")),
+          original_title: String(mType === "tv" ? (tmdbObj.original_name || tmdbObj.name || "") : (tmdbObj.original_title || tmdbObj.title || "")),
+          year: Number.isFinite(yearVal) ? yearVal : null,
+          release_date: relDate,
+          overview: String(tmdbObj.overview || "").slice(0, 1200),
+          poster_path: String(tmdbObj.poster_path || ""),
+          backdrop_path: String(tmdbObj.backdrop_path || ""),
+          genres: genreNames,
+          genre_ids: genreIds,
+          vote_average: Number(tmdbObj.vote_average || 0),
+          original_language: String(tmdbObj.original_language || ""),
+          updated_at: Date.now()
+        };
+      }
+
+      async function matchEntryWithLocalTmdbClient(entry, apiKey, tmdbQueue) {
+        const isSeries = Boolean(entry?.isSeries || entry?.type === "series" || entry?.type === "tv" || (entry?.season !== undefined && entry?.season !== null));
+        const mediaType = isSeries ? "tv" : "movie";
+        const explicitTmdbId = Number(entry?.tmdb_id || entry?.pre_context?.tmdbId || 0);
+        const rawTitle = String(entry?.cleanTitle || entry?.filename || "").trim();
+        const normTitle = normalizeClientCompareTitle(rawTitle);
+        const year = Number(entry?.year || 0) || null;
+
+        if (explicitTmdbId > 0) {
+          const detailKey = "details|" + mediaType + "|" + String(explicitTmdbId);
+          const cached = await getTmdbMatchCacheClient(detailKey);
+          if (cached) {
+            tmdbQueue.markCacheHit();
+            return cached;
+          }
+          const detailObj = await tmdbQueue.fetchTmdbJson("/" + mediaType + "/" + String(explicitTmdbId), { language: "de-DE" }, apiKey);
+          if (detailObj && detailObj.id) {
+            const payload = {
+              matched: true,
+              confidence: 100,
+              catalog: buildCatalogPayloadFromTmdbResultClient(detailObj, mediaType)
+            };
+            await setTmdbMatchCacheClient(detailKey, payload);
+            return payload;
+          }
+        }
+
+        if (!normTitle || normTitle === "unbekannt") {
+          return { matched: false, reason: "EMPTY_TITLE" };
+        }
+
+        const searchKey = "search|" + mediaType + "|" + normTitle + "|" + String(year || "");
+        const cachedSearch = await getTmdbMatchCacheClient(searchKey);
+        if (cachedSearch) {
+          tmdbQueue.markCacheHit();
+          return cachedSearch;
+        }
+
+        const queryParams = { query: rawTitle, language: "de-DE", include_adult: "false" };
+        if (year) {
+          if (mediaType === "tv") queryParams.first_air_date_year = String(year);
+          else queryParams.year = String(year);
+        }
+
+        let searchRes = await tmdbQueue.fetchTmdbJson("/search/" + mediaType, queryParams, apiKey);
+        let results = Array.isArray(searchRes?.results) ? searchRes.results : [];
+
+        // Fallback ohne Jahreszahl, falls Jahr leicht abweicht
+        if (results.length === 0 && year) {
+          searchRes = await tmdbQueue.fetchTmdbJson("/search/" + mediaType, {
+            query: rawTitle,
+            language: "de-DE",
+            include_adult: "false"
+          }, apiKey);
+          results = Array.isArray(searchRes?.results) ? searchRes.results : [];
+        }
+
+        // Fallback mit alternativem Originaltitel
+        if (results.length === 0 && entry?.originalTitle) {
+          searchRes = await tmdbQueue.fetchTmdbJson("/search/" + mediaType, {
+            query: String(entry.originalTitle).trim(),
+            language: "de-DE",
+            include_adult: "false"
+          }, apiKey);
+          results = Array.isArray(searchRes?.results) ? searchRes.results : [];
+        }
+
+        if (results.length === 0) {
+          const miss = { matched: false, reason: "TMDB_NOT_FOUND" };
+          await setTmdbMatchCacheClient(searchKey, miss);
+          return miss;
+        }
+
+        let best = null;
+        let bestScore = -999;
+        for (let i = 0; i < Math.min(results.length, 10); i++) {
+          const cand = results[i];
+          const sc = scoreTmdbSearchCandidateClient(cand, normTitle, year, mediaType);
+          if (sc > bestScore) {
+            bestScore = sc;
+            best = cand;
+          }
+        }
+
+        if (!best || !best.id || bestScore < 20) {
+          const miss = { matched: false, reason: "TMDB_LOW_CONFIDENCE" };
+          await setTmdbMatchCacheClient(searchKey, miss);
+          return miss;
+        }
+
+        const matchedPayload = {
+          matched: true,
+          confidence: Math.max(30, Math.min(100, Math.round(bestScore))),
+          catalog: buildCatalogPayloadFromTmdbResultClient(best, mediaType)
+        };
+        await setTmdbMatchCacheClient(searchKey, matchedPayload);
+        return matchedPayload;
+      }
+
+      // 3. Lokale E2E-Verschlüsselung (Live-App-Key + AES-256-GCM), 128-KB Batch-Slicer & 80-KB SQL-Export
+      function getActiveLiveAppKeyForV1ImportClient() {
+        const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+        if (!kr) {
+          throw new Error("TelePortKeyring ist nicht geladen. Bitte zuerst in Teleport V1 anmelden / Keyring entsperren.");
+        }
+        let keyVersion = 0;
+        let keyBytes = null;
+        if (typeof kr.getAllLiveAppKeysMap === "function") {
+          const keysMap = kr.getAllLiveAppKeysMap();
+          if (keysMap && typeof keysMap.entries === "function") {
+            for (const [kv, kb] of keysMap.entries()) {
+              const kvNum = Number(kv);
+              if (Number.isSafeInteger(kvNum) && kvNum > keyVersion && kb && kb.byteLength === 32) {
+                keyVersion = kvNum;
+                keyBytes = kb;
+              }
+            }
+          }
+        }
+        if ((!keyBytes || keyVersion < 1) && typeof kr.getCurrentLiveAppKey === "function") {
+          const cur = kr.getCurrentLiveAppKey();
+          if (cur && cur.keyBytes && cur.keyBytes.byteLength === 32 && Number.isSafeInteger(Number(cur.keyVersion))) {
+            keyVersion = Number(cur.keyVersion);
+            keyBytes = cur.keyBytes;
+          }
+        }
+        if (!keyBytes || keyBytes.byteLength !== 32 || !Number.isSafeInteger(keyVersion) || keyVersion < 1) {
+          throw new Error("Kein aktiver 32-Byte Live-App-Key im Keyring gefunden. Bitte Keyring initialisieren oder Schlüssel empfangen.");
+        }
+        return { keyVersion, keyBytes };
+      }
+
+      async function buildEncryptedV1BatchRecordsClient(catalogMap, sourceGroupsMap, channelId, options = {}) {
+        const tpCrypto = typeof window !== "undefined" ? window.TelePortCrypto : null;
+        if (!tpCrypto || typeof tpCrypto.encryptGcmEnvelope !== "function" || typeof tpCrypto.buildCatalogAad !== "function" || typeof tpCrypto.buildSourcesAad !== "function") {
+          throw new Error("window.TelePortCrypto.encryptGcmEnvelope ist nicht verfügbar.");
+        }
+        const activeKey = options.keyBytes && options.keyVersion
+          ? { keyVersion: Number(options.keyVersion), keyBytes: options.keyBytes }
+          : getActiveLiveAppKeyForV1ImportClient();
+        const keyVersion = activeKey.keyVersion;
+        const keyBytes = activeKey.keyBytes;
+        const normChannelId = normalizeTelegramV1ChannelId(channelId, "supergroup");
+        if (!normChannelId || !normChannelId.startsWith("-100")) {
+          throw new Error("Ungültige normalisierte Kanal-ID für V1-Storage: " + String(channelId || "(leer)"));
+        }
+
+        const nowMs = Date.now();
+        const storageChannelRecord = {
+          channel_id: normChannelId,
+          role: "storage",
+          zone: String(options.zone || "eu-central"),
+          account_slot: Math.max(1, Number(options.accountSlot || 1) || 1),
+          dc_id: Math.max(1, Number(options.dcId || 2) || 2),
+          is_active: 1,
+          health_status: "healthy",
+          fail_count: 0,
+          created_at: nowMs
+        };
+
+        const catalogRecords = [];
+        const sourceRecords = [];
+        const totalToEncrypt = catalogMap.size + sourceGroupsMap.size;
+        let encryptedDone = 0;
+
+        for (const cat of catalogMap.values()) {
+          if (typeof options.shouldAbort === "function" && options.shouldAbort()) {
+            throw new Error("ENCRYPT_PAUSED");
+          }
+          const mediaId = String(cat.media_id);
+          const aad = tpCrypto.buildCatalogAad(mediaId, keyVersion);
+          const encryptedMetaB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(cat), aad);
+          catalogRecords.push({
+            media_id: mediaId,
+            tmdb_id: Number(cat.tmdb_id),
+            media_type: cat.media_type === "tv" ? "tv" : "movie",
+            key_version: keyVersion,
+            is_deleted: 0,
+            encrypted_meta_b64u: encryptedMetaB64u,
+            updated_at: nowMs
+          });
+          encryptedDone++;
+          if (typeof options.onProgress === "function" && (encryptedDone % 10 === 0 || encryptedDone === totalToEncrypt)) {
+            options.onProgress(encryptedDone, totalToEncrypt);
+            await new Promise(r => setTimeout(r, 0));
+          }
+        }
+
+        for (const sg of sourceGroupsMap.values()) {
+          if (typeof options.shouldAbort === "function" && options.shouldAbort()) {
+            throw new Error("ENCRYPT_PAUSED");
+          }
+          const manifest = buildTeleportV1PassthroughSourcesManifest(
+            sg.tmdb_id,
+            sg.media_type,
+            sg.season,
+            sg.episode,
+            sg.entries,
+            {
+              channelId: normChannelId,
+              zone: storageChannelRecord.zone,
+              accountSlot: storageChannelRecord.account_slot,
+              dcId: storageChannelRecord.dc_id,
+              targetReplicas: 3
+            }
+          );
+          if (!manifest.sources || manifest.sources.length === 0) continue;
+          const mediaId = String(sg.media_id);
+          const aad = tpCrypto.buildSourcesAad(mediaId, manifest.season, manifest.episode, keyVersion);
+          const encryptedSourcesB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(manifest), aad);
+          sourceRecords.push({
+            media_id: mediaId,
+            tmdb_id: Number(sg.tmdb_id),
+            season: manifest.season,
+            episode: manifest.episode,
+            key_version: keyVersion,
+            is_deleted: 0,
+            encrypted_sources_b64u: encryptedSourcesB64u,
+            updated_at: nowMs
+          });
+          encryptedDone++;
+          if (typeof options.onProgress === "function" && (encryptedDone % 10 === 0 || encryptedDone === totalToEncrypt)) {
+            options.onProgress(encryptedDone, totalToEncrypt);
+            await new Promise(r => setTimeout(r, 0));
+          }
+        }
+
+        return {
+          keyVersion,
+          normalizedChannelId: normChannelId,
+          storageChannelRecord,
+          catalogRecords,
+          sourceRecords,
+          createdAt: nowMs
+        };
+      }
+
+      // Harte Aufteilung auf max. 128 KB JSON-Body (ca. 25-35 Einträge pro Request) für Cloudflare Free-Tier 10ms CPU-Schutz
+      function sliceV1AdminBatchPayloadsMax128Kb(encryptedData, options = {}) {
+        const maxBytes = Math.min(TP_V1_ADMIN_BATCH_MAX_BYTES, Math.max(16 * 1024, Number(options.maxBytes || TP_V1_ADMIN_BATCH_MAX_BYTES)));
+        const maxItems = Math.min(35, Math.max(1, Number(options.maxItems || TP_V1_ADMIN_BATCH_MAX_ITEMS)));
+        const keyVersion = Number(encryptedData.keyVersion || 1);
+        const storageChannel = encryptedData.storageChannelRecord || null;
+        const catalogList = Array.isArray(encryptedData.catalogRecords) ? encryptedData.catalogRecords : [];
+        const sourcesList = Array.isArray(encryptedData.sourceRecords) ? encryptedData.sourceRecords : [];
+
+        const batches = [];
+        let curBatch = {
+          schema_version: 1,
+          key_version: keyVersion,
+          storage_channels: storageChannel ? [storageChannel] : [],
+          media_catalog: [],
+          media_sources: []
+        };
+
+        const countBatchItems = (b) => b.storage_channels.length + b.media_catalog.length + b.media_sources.length;
+        const flushBatch = () => {
+          if (countBatchItems(curBatch) > 0) {
+            const rawJson = JSON.stringify(curBatch);
+            const byteLen = getUtf8ByteLengthClient(rawJson);
+            batches.push({
+              payload: curBatch,
+              rawJson: rawJson,
+              byteLength: byteLen,
+              catalogCount: curBatch.media_catalog.length,
+              sourcesCount: curBatch.media_sources.length,
+              channelsCount: curBatch.storage_channels.length
+            });
+          }
+          curBatch = {
+            schema_version: 1,
+            key_version: keyVersion,
+            storage_channels: [],
+            media_catalog: [],
+            media_sources: []
+          };
+        };
+
+        const appendRecord = (bucketName, rec) => {
+          const singleBytes = getUtf8ByteLengthClient(JSON.stringify(rec));
+          if (singleBytes + 512 > maxBytes) {
+            throw new Error("Einzelner verschlüsselter Datensatz (" + singleBytes + " B) überschreitet das 128-KB-Batch-Limit!");
+          }
+          curBatch[bucketName].push(rec);
+          const candidateBytes = getUtf8ByteLengthClient(JSON.stringify(curBatch));
+          const candidateCount = countBatchItems(curBatch);
+          if (candidateBytes > maxBytes || candidateCount > maxItems) {
+            curBatch[bucketName].pop();
+            flushBatch();
+            curBatch[bucketName].push(rec);
+          }
+        };
+
+        for (let i = 0; i < catalogList.length; i++) {
+          appendRecord("media_catalog", catalogList[i]);
+        }
+        for (let i = 0; i < sourcesList.length; i++) {
+          appendRecord("media_sources", sourcesList[i]);
+        }
+        flushBatch();
+
+        // Batch-Metadaten final prüfen (harte Invariante <= 128 KB)
+        const totalBatches = batches.length;
+        let maxBatchBytes = 0;
+        for (let bi = 0; bi < totalBatches; bi++) {
+          const b = batches[bi];
+          b.batchIndex = bi;
+          b.totalBatches = totalBatches;
+          if (b.byteLength > maxBytes) {
+            throw new Error("Batch #" + (bi + 1) + " überschreitet 128 KB (" + b.byteLength + " Bytes)");
+          }
+          if (b.byteLength > maxBatchBytes) maxBatchBytes = b.byteLength;
+        }
+
+        return {
+          batches,
+          totalBatches,
+          maxBatchBytes
+        };
+      }
+
+      function escapeSqlLiteralClient(val) {
+        if (val === null || val === undefined) return "NULL";
+        if (typeof val === "number") return Number.isFinite(val) ? String(val) : "0";
+        return "'" + String(val).replace(/\\0/g, "").replace(/'/g, "''") + "'";
+      }
+
+      // Optionaler .sql-Export: einzelne INSERT-Statements mit hart max. 80 KB pro Statement & max. 100 ?/Werten
+      function generateV1D1SqlExportMax80Kb(encryptedData, options = {}) {
+        const maxStmtBytes = Math.min(TP_V1_SQL_MAX_STMT_BYTES, Math.max(4096, Number(options.maxStmtBytes || TP_V1_SQL_MAX_STMT_BYTES)));
+        const maxValues = Math.min(TP_V1_SQL_MAX_VALUES_PER_STMT, Math.max(10, Number(options.maxValues || TP_V1_SQL_MAX_VALUES_PER_STMT)));
+        const storageChannel = encryptedData.storageChannelRecord || null;
+        const catalogList = Array.isArray(encryptedData.catalogRecords) ? encryptedData.catalogRecords : [];
+        const sourcesList = Array.isArray(encryptedData.sourceRecords) ? encryptedData.sourceRecords : [];
+        const nowMs = Number(encryptedData.createdAt || Date.now());
+        const keyVersion = Number(encryptedData.keyVersion || 1);
+
+        const statements = [];
+        let maxObservedBytes = 0;
+        let maxObservedValues = 0;
+
+        const recordStmt = (sqlStmt, valuesCount) => {
+          const bytes = getUtf8ByteLengthClient(sqlStmt);
+          if (bytes > maxStmtBytes) {
+            throw new Error("SQL-Statement überschreitet das harte 80-KB-Limit (" + bytes + " Bytes)!");
+          }
+          if (valuesCount > maxValues) {
+            throw new Error("SQL-Statement überschreitet das harte 100-Werte-Limit (" + valuesCount + " Werte)!");
+          }
+          if (bytes > maxObservedBytes) maxObservedBytes = bytes;
+          if (valuesCount > maxObservedValues) maxObservedValues = valuesCount;
+          statements.push(sqlStmt);
+        };
+
+        if (storageChannel) {
+          const chTuple = "(" + [
+            escapeSqlLiteralClient(storageChannel.channel_id),
+            escapeSqlLiteralClient("storage"),
+            escapeSqlLiteralClient(storageChannel.zone || "eu-central"),
+            escapeSqlLiteralClient(Number(storageChannel.account_slot || 1)),
+            escapeSqlLiteralClient(Number(storageChannel.dc_id || 2)),
+            escapeSqlLiteralClient(Number(storageChannel.is_active ? 1 : 0)),
+            escapeSqlLiteralClient(storageChannel.health_status || "healthy"),
+            escapeSqlLiteralClient(Number(storageChannel.fail_count || 0)),
+            escapeSqlLiteralClient(Number(storageChannel.created_at || nowMs))
+          ].join(",") + ")";
+          const chStmt =
+            "INSERT INTO storage_channels (channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at) VALUES " +
+            chTuple +
+            " ON CONFLICT(channel_id) DO UPDATE SET role=excluded.role,zone=excluded.zone,account_slot=excluded.account_slot,dc_id=excluded.dc_id,is_active=excluded.is_active;";
+          recordStmt(chStmt, 9);
+        }
+
+        let revSeq = 0;
+
+        const buildChunkedInserts = (prefixSql, suffixSql, colsPerRow, rows, tupleBuilder) => {
+          const maxRowsByValCount = Math.max(1, Math.floor(maxValues / colsPerRow));
+          let curTuples = [];
+
+          const flush = () => {
+            if (curTuples.length === 0) return;
+            const stmt = prefixSql + curTuples.join(",") + suffixSql;
+            recordStmt(stmt, curTuples.length * colsPerRow);
+            curTuples = [];
+          };
+
+          for (let i = 0; i < rows.length; i++) {
+            revSeq++;
+            const tup = tupleBuilder(rows[i], revSeq);
+            const testSingle = prefixSql + tup + suffixSql;
+            if (getUtf8ByteLengthClient(testSingle) > maxStmtBytes) {
+              throw new Error("Einzelner SQL-Datensatz überschreitet 80 KB (" + getUtf8ByteLengthClient(testSingle) + " Bytes)!");
+            }
+            curTuples.push(tup);
+            const candidateStmt = prefixSql + curTuples.join(",") + suffixSql;
+            if (curTuples.length > maxRowsByValCount || getUtf8ByteLengthClient(candidateStmt) > maxStmtBytes) {
+              curTuples.pop();
+              flush();
+              curTuples.push(tup);
+            }
+          }
+          flush();
+        };
+
+        buildChunkedInserts(
+          "INSERT INTO media_catalog (media_id,tmdb_id,media_type,revision_id,key_version,is_deleted,encrypted_meta_b64u,updated_at) VALUES ",
+          " ON CONFLICT(media_id) DO UPDATE SET revision_id=excluded.revision_id,key_version=excluded.key_version,is_deleted=excluded.is_deleted,encrypted_meta_b64u=excluded.encrypted_meta_b64u,updated_at=excluded.updated_at;",
+          8,
+          catalogList,
+          (rec, seq) => "(" + [
+            escapeSqlLiteralClient(rec.media_id),
+            escapeSqlLiteralClient(Number(rec.tmdb_id)),
+            escapeSqlLiteralClient(rec.media_type),
+            "(SELECT COALESCE(catalog_revision_id,0) FROM system_meta WHERE id=1)+" + String(seq),
+            escapeSqlLiteralClient(Number(rec.key_version)),
+            escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
+            escapeSqlLiteralClient(rec.encrypted_meta_b64u),
+            escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
+          ].join(",") + ")"
+        );
+
+        buildChunkedInserts(
+          "INSERT INTO media_sources (media_id,tmdb_id,season,episode,revision_id,key_version,is_deleted,encrypted_sources_b64u,updated_at) VALUES ",
+          " ON CONFLICT(media_id,season,episode) DO UPDATE SET revision_id=excluded.revision_id,key_version=excluded.key_version,is_deleted=excluded.is_deleted,encrypted_sources_b64u=excluded.encrypted_sources_b64u,updated_at=excluded.updated_at;",
+          9,
+          sourcesList,
+          (rec, seq) => "(" + [
+            escapeSqlLiteralClient(rec.media_id),
+            escapeSqlLiteralClient(Number(rec.tmdb_id)),
+            escapeSqlLiteralClient(Number(rec.season || 0)),
+            escapeSqlLiteralClient(Number(rec.episode || 0)),
+            "(SELECT COALESCE(catalog_revision_id,0) FROM system_meta WHERE id=1)+" + String(seq),
+            escapeSqlLiteralClient(Number(rec.key_version)),
+            escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
+            escapeSqlLiteralClient(rec.encrypted_sources_b64u),
+            escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
+          ].join(",") + ")"
+        );
+
+        if (revSeq > 0) {
+          const revUpdateStmt =
+            "UPDATE system_meta SET catalog_revision_id=COALESCE(catalog_revision_id,0)+" + String(revSeq) +
+            ",updated_at=" + String(nowMs) + " WHERE id=1;";
+          recordStmt(revUpdateStmt, 2);
+        }
+
+        const headerLines = [
+          "-- TELEPORT V1 E2E-Verschluesselter D1 SQL-Export (CONTRACT.md konform)",
+          "-- Kanal (role='storage'): " + String(storageChannel ? storageChannel.channel_id : ""),
+          "-- key_version: " + String(keyVersion) + " | media_catalog: " + String(catalogList.length) + " | media_sources: " + String(sourcesList.length),
+          "-- Statements: " + String(statements.length) + " | Max Statement: " + String(maxObservedBytes) + " Bytes (<= 81920 B) | Max Werte/Stmt: " + String(maxObservedValues) + " (<= 100)",
+          "-- Hinweis: Kein PRAGMA user_version (D1-konform). Import per: wrangler d1 execute <DB_NAME> --remote --file=<datei.sql>",
+          ""
+        ];
+
+        const baseFile = String(options.baseFileName || backupImportJob.fileName || "teleport_v1_catalog").replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+        return {
+          sqlText: headerLines.join("\\n") + statements.join("\\n") + "\\n",
+          statementCount: statements.length,
+          maxStatementBytes: maxObservedBytes,
+          maxValuesPerStatement: maxObservedValues,
+          catalogCount: catalogList.length,
+          sourcesCount: sourcesList.length,
+          fileName: baseFile + "_v1_e2e_d1.sql"
+        };
+      }
+
+      function loadV1E2eCheckpointClient() {
+        try {
+          const raw = localStorage.getItem(TP_V1_E2E_CHECKPOINT_KEY);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      function saveV1E2eCheckpointClient(cp) {
+        try {
+          if (cp) localStorage.setItem(TP_V1_E2E_CHECKPOINT_KEY, JSON.stringify(cp));
+          else localStorage.removeItem(TP_V1_E2E_CHECKPOINT_KEY);
+        } catch (_e) {}
+      }
+
+      async function saveV1PreparedBatchesToIdbClient(dataObj) {
+        try {
+          const db = await openBackupJobIndexedDbClient();
+          if (!db) return;
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(BACKUP_IDB_STORE, "readwrite");
+              if (dataObj) tx.objectStore(BACKUP_IDB_STORE).put(dataObj, TP_V1_E2E_BATCHES_IDB_KEY);
+              else tx.objectStore(BACKUP_IDB_STORE).delete(TP_V1_E2E_BATCHES_IDB_KEY);
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+        } catch (_e) {}
+      }
+
+      async function loadV1PreparedBatchesFromIdbClient() {
+        try {
+          const db = await openBackupJobIndexedDbClient();
+          if (!db) return null;
+          return await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(BACKUP_IDB_STORE, "readonly");
+              const req = tx.objectStore(BACKUP_IDB_STORE).get(TP_V1_E2E_BATCHES_IDB_KEY);
+              req.onsuccess = () => resolve(req.result || null);
+              req.onerror = () => resolve(null);
+            } catch (_e) {
+              resolve(null);
+            }
+          });
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      if (typeof window !== "undefined") {
+        window.TelePortV1BackupTools = {
+          normalizeTelegramV1ChannelId,
+          extractMigratedChatIdFromTelegramExport,
+          resolveClientOrigMimeType,
+          buildTeleportV1PassthroughSourcesManifest,
+          createTeleportTmdbTokenBucketQueue,
+          matchEntryWithLocalTmdbClient,
+          buildEncryptedV1BatchRecordsClient,
+          sliceV1AdminBatchPayloadsMax128Kb,
+          generateV1D1SqlExportMax80Kb
+        };
       }

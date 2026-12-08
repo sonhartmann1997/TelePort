@@ -2,14 +2,7 @@
         const file = ev?.target?.files?.[0];
         if (!file) return;
 
-        const activeChannelId = backupImportJob.verifiedChannelId || getSavedVerifiedChannelIdClient();
-        if (!activeChannelId || (!activeChannelId.startsWith("-100") && !activeChannelId.startsWith("@"))) {
-          showHudToast("⛔ Gesperrt: Bitte zuerst Schritt 1 (Kanal-ID -100... oder Link) eingeben und prüfen!");
-          if (ev?.target) ev.target.value = "";
-          return;
-        }
-        backupImportJob.verifiedChannelId = activeChannelId;
-
+        const manualRawChannelId = backupImportJob.verifiedChannelId || getSavedVerifiedChannelIdClient() || "";
         const statusEl = document.getElementById("backupParseNotice");
         const sizeMb = file.size / (1024 * 1024);
         if (statusEl) {
@@ -32,11 +25,53 @@
             }
           }
 
-          // Verifizierte Kanal-ID garantiert in JEDEN Eintrag (+ gebundene Untertitel) injizieren, damit niemals tg_export_0_ entsteht!
+          // Schritt 2.4: Kanal-ID automatisch aus result.json normalisieren ("-100" + cleanId) & migrate_to_chat_id folgen
+          const normFn = typeof normalizeTelegramV1ChannelId === "function"
+            ? normalizeTelegramV1ChannelId
+            : (v => String(v || "").trim());
+          const migratedNorm = normFn(info.migratedToChatId || "", "supergroup");
+          const exportNorm = normFn(info.backupChatId || "", info.backupChatType || "supergroup");
+          const manualNorm = normFn(manualRawChannelId, "supergroup");
+          const isValidChan = (c) => Boolean(c && (c.startsWith("-100") || c.startsWith("@")));
+
+          let activeChannelId = "";
+          if (isValidChan(migratedNorm)) {
+            activeChannelId = migratedNorm;
+          } else if (isValidChan(exportNorm)) {
+            activeChannelId = exportNorm;
+          } else if (isValidChan(manualNorm)) {
+            activeChannelId = manualNorm;
+          }
+
+          if (!isValidChan(activeChannelId)) {
+            showHudToast("⛔ Keine gültige Kanal-ID erkannt: Bitte Schritt 1 (-100...) eingeben oder Telegram result.json mit Kanal-ID wählen!");
+            if (statusEl) {
+              statusEl.style.color = "#f87171";
+              statusEl.textContent = "⛔ Keine Kanal-ID (-100...) in der JSON gefunden – bitte oben in Schritt 1 eingeben.";
+            }
+            if (ev?.target) ev.target.value = "";
+            return;
+          }
+
+          backupImportJob.verifiedChannelId = activeChannelId;
+          if (typeof saveVerifiedChannelIdClient === "function") {
+            saveVerifiedChannelIdClient(activeChannelId);
+          }
+          const chanInpEl = document.getElementById("backupSourceChannelInp");
+          if (chanInpEl) {
+            chanInpEl.value = activeChannelId;
+          }
+
+          // Verifizierte & normalisierte Kanal-ID (-100...) sowie echtes orig_mime_type in JEDEN Eintrag injizieren
           if (Array.isArray(info.entries)) {
             for (const ent of info.entries) {
               if (!ent || typeof ent !== "object") continue;
               ent.chat_id = activeChannelId;
+              const resolvedMime = typeof resolveClientOrigMimeType === "function"
+                ? resolveClientOrigMimeType(ent)
+                : (ent.orig_mime_type || ent.mime_type || "video/mp4");
+              ent.orig_mime_type = resolvedMime;
+              ent.mime_type = resolvedMime;
               const mId = ent.message_id || ent.msg_id;
               if (mId && (!ent.telegram_file_id || String(ent.telegram_file_id).startsWith("tg_export_"))) {
                 ent.telegram_file_id = "tg_export_" + activeChannelId + "_" + mId;
@@ -80,6 +115,8 @@
             ...info,
             fileSignature,
             verifiedChannelId: activeChannelId,
+            normalizedChannelId: activeChannelId,
+            migratedToChatId: isValidChan(migratedNorm) ? migratedNorm : "",
             channelVerifyResult: backupImportJob.channelVerifyResult || { ok: true, readable: true, channelId: activeChannelId },
             savedCheckpoint: matchingCp,
             splitChunkSize: 250,
@@ -100,20 +137,24 @@
             startedAt: 0,
             recentLog: matchingCp
               ? ["📌 Gespeicherter Checkpoint geladen: Fortsetzung bei Eintrag #" + matchingCp.cursor + " / " + info.entries.length + " bereit."]
-              : [],
+              : (isValidChan(migratedNorm) ? ["↪️ migrate_to_chat_id automatisch gefolgt → " + activeChannelId] : []),
             livePosterFeed: [],
             reviewItems: Array.isArray(backupImportJob.reviewItems) ? backupImportJob.reviewItems : [],
             activeSubTab: "dashboard",
             reviewFilter: "needs_attention"
           };
+          if (typeof syncV1E2eImportStateForLoadedFileClient === "function") {
+            syncV1E2eImportStateForLoadedFileClient(fileSignature, activeChannelId, isValidChan(migratedNorm) ? migratedNorm : "");
+          }
           saveBackupJobToIndexedDbClient(true);
           saveBackupCheckpointClient(true);
           if (statusEl) {
             statusEl.style.color = matchingCp ? "#f59e0b" : (info.repaired ? "#0284c7" : "#10b981");
             const chunksCount = Math.max(1, Math.ceil(info.entries.length / 250));
+            const migNote = isValidChan(migratedNorm) ? " · ↪️ migrate_to_chat_id" : "";
             statusEl.textContent = matchingCp
               ? ("📌 Checkpoint erkannt: Bei #" + matchingCp.cursor.toLocaleString("de-DE") + " von " + info.entries.length.toLocaleString("de-DE") + " fortsetzen oder ab 0 neu starten!")
-              : ("✅ " + info.entries.length.toLocaleString("de-DE") + " Einträge erkannt [Kanal " + activeChannelId + "] (" + chunksCount + " Chunks bereit)!");
+              : ("✅ " + info.entries.length.toLocaleString("de-DE") + " Einträge erkannt [Kanal " + activeChannelId + migNote + "] (" + chunksCount + " Chunks bereit)!");
           }
           refreshBackupTargetControlsDom();
           renderBackupImportBoxDom();
@@ -2627,12 +2668,16 @@
         if (j.activeSubTab === "review" && Array.isArray(j.reviewItems)) {
           for (const it of j.reviewItems) syncReviewCardDomInputsToItemState(it);
         }
-        const activeChan = j.verifiedChannelId || getSavedVerifiedChannelIdClient();
+        const rawActiveChan = j.normalizedChannelId || j.verifiedChannelId || getSavedVerifiedChannelIdClient();
+        const activeChan = typeof normalizeTelegramV1ChannelId === "function"
+          ? normalizeTelegramV1ChannelId(rawActiveChan, "supergroup")
+          : rawActiveChan;
         const isChanVerified = Boolean(activeChan && (activeChan.startsWith("-100") || activeChan.startsWith("@")));
         const fileInp = document.getElementById("backupJsonFileInputEl");
         if (fileInp) {
-          fileInp.disabled = !isChanVerified;
-          fileInp.style.opacity = isChanVerified ? "1" : "0.45";
+          // Teleport V1: result.json darf immer direkt gewählt werden (auto-normalisiert -100... & migrate_to_chat_id)
+          fileInp.disabled = false;
+          fileInp.style.opacity = "1";
         }
 
         const savedCp = j.savedCheckpoint || loadBackupCheckpointClient();
@@ -2663,8 +2708,8 @@
                 '<div style="display:flex;flex-direction:column;justify-content:center;gap:10px;min-width:0">' +
                   '<div style="font-size:13px;font-weight:800;color:var(--text)">' +
                     (isChanVerified
-                      ? ('✅ Quell-Kanal <code>' + esc(activeChan) + '</code> ist verifiziert. Bitte wähle oben in Schritt 2 deine <code>result.json</code> Datei aus.')
-                      : '🔒 <b>JSON-Upload noch gesperrt:</b> Bitte gib oben in Schritt 1 die Telegram Kanal-ID (<code>-100...</code>) oder einen Nachrichten-Link ein und klicke auf <b>🔍 Kanal prüfen</b>.') +
+                      ? ('✅ Quell-Kanal <code>' + esc(activeChan) + '</code> bereit. Wähle oben in Schritt 2 deine <code>result.json</code> Datei aus.')
+                      : '📂 <b>Direktstart bereit:</b> Wähle oben in Schritt 2 eine Telegram Desktop <code>result.json</code> (Kanal-ID wird automatisch auf <code>-100...</code> inkl. <code>migrate_to_chat_id</code> normalisiert) oder prüfe optional Schritt 1.') +
                   '</div>' +
                   '<div style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
                     '<span>🎯 Aktuelles Ziel:</span>' +
@@ -2674,6 +2719,9 @@
                 '<div style="min-width:0">' +
                   (typeof renderWorkerHealthMonitorWidgetHtml === "function" ? renderWorkerHealthMonitorWidgetHtml(true) : '') +
                 '</div>' +
+              '</div>' +
+              '<div id="tpV1E2eImporterMount" style="margin-top:12px">' +
+                (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
               '</div>' +
             '</div>';
           return;
@@ -2731,6 +2779,7 @@
                     (j.isTelegramBackup ? ('📦 TELEGRAM CHAT-BACKUP: ' + esc(j.backupChatName)) : '📄 STANDARD JSON-TITELLISTE') +
                   '</span>' +
                   '<span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:6px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.32)">📡 Kanal: ' + esc(activeChan || 'Verifiziert') + '</span>' +
+                  (j.migratedToChatId ? '<span style="font-size:10.5px;font-weight:800;padding:3px 8px;border-radius:6px;background:rgba(14,165,233,0.16);color:#38bdf8;border:1px solid rgba(14,165,233,0.35)">↪️ migrate_to_chat_id</span>' : '') +
                   (!j.running && done > 0 && done < total ? '<span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:6px;background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)">⏸️ Import pausiert bei #' + done.toLocaleString('de-DE') + '</span>' : '') +
                 '</div>' +
                 '<div style="font-size:12px;color:var(--muted);margin-top:6px">' +
@@ -2763,6 +2812,9 @@
             '</div>' +
 
             (j.activeSubTab === "review" ? renderBackupReviewTabHtml(j) : j.activeSubTab === "diaglog" ? renderImportDiagnosticLogBoxHtml() : (
+              '<div id="tpV1E2eImporterMount" style="margin-bottom:12px">' +
+                (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
+              '</div>' +
               '<div class="golden-grid">' +
                 /* Linke Hauptspalte (61.8%): Fortschritt, Kern-Kennzahlen & Live-Poster-Feed */
                 '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
@@ -2830,4 +2882,729 @@
           const newScrollEl = document.getElementById("backupReviewScrollContainer");
           if (newScrollEl) newScrollEl.scrollTop = savedReviewScrollTop;
         }
+      }
+
+      // =========================================================================
+      // TELEPORT V1 – SCHRITT 2.4: E2E-ADMIN-IMPORTER CONTROLLER & UI
+      // (Lokale 22 Req/s TMDb-Queue + IDB-Cache, 100% Browser AES-256-GCM,
+      //  Ed25519-signierte <= 128 KB Batches mit Resume-Checkpoint & <= 80 KB SQL-Export)
+      // =========================================================================
+
+      const v1E2eImportState = {
+        running: false,
+        paused: false,
+        phase: "idle",
+        fileSignature: "",
+        normalizedChannelId: "",
+        migratedToChatId: "",
+        keyVersion: 0,
+        tmdbTotalEntries: 0,
+        tmdbProcessedEntries: 0,
+        tmdbMatchedEntries: 0,
+        tmdbUnmatchedEntries: 0,
+        tmdbRequestsSent: 0,
+        tmdbCacheHits: 0,
+        tmdbRetries429: 0,
+        catalogCount: 0,
+        sourcesCount: 0,
+        encryptedDone: 0,
+        encryptedTotal: 0,
+        batchCursor: 0,
+        totalBatches: 0,
+        maxBatchBytes: 0,
+        lastBatchBytes: 0,
+        uploadedCatalogCount: 0,
+        uploadedSourcesCount: 0,
+        lastSqlExport: null,
+        errorMsg: "",
+        logs: [],
+        _preparedBatches: null,
+        _encryptedData: null,
+        _preparedSignature: ""
+      };
+
+      function pushV1E2eLogClient(msg) {
+        const ts = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        v1E2eImportState.logs.push("[" + ts + "] " + String(msg || ""));
+        if (v1E2eImportState.logs.length > 16) {
+          v1E2eImportState.logs = v1E2eImportState.logs.slice(-16);
+        }
+      }
+
+      function updateV1E2eImporterCardDom() {
+        const mount = document.getElementById("tpV1E2eImporterMount");
+        if (!mount) return;
+        const j = backupImportJob;
+        const rawActiveChan = j.normalizedChannelId || j.verifiedChannelId || getSavedVerifiedChannelIdClient();
+        const activeChan = typeof normalizeTelegramV1ChannelId === "function"
+          ? normalizeTelegramV1ChannelId(rawActiveChan, "supergroup")
+          : rawActiveChan;
+        mount.innerHTML = renderTeleportV1E2eImporterCardHtml(j, activeChan);
+      }
+
+      function syncV1E2eImportStateForLoadedFileClient(fileSignature, normalizedChanId, migratedId) {
+        const s = v1E2eImportState;
+        s.fileSignature = String(fileSignature || "");
+        s.normalizedChannelId = String(normalizedChanId || "");
+        s.migratedToChatId = String(migratedId || "");
+        s.errorMsg = "";
+        if (s._preparedSignature !== s.fileSignature) {
+          s._preparedBatches = null;
+          s._encryptedData = null;
+          s._preparedSignature = "";
+        }
+        const cp = typeof loadV1E2eCheckpointClient === "function" ? loadV1E2eCheckpointClient() : null;
+        if (cp && cp.fileSignature === s.fileSignature && Number(cp.totalBatches) > 0) {
+          s.batchCursor = Math.min(Number(cp.batchCursor || 0), Number(cp.totalBatches || 0));
+          s.totalBatches = Number(cp.totalBatches || 0);
+          s.maxBatchBytes = Number(cp.maxBatchBytes || 0);
+          s.catalogCount = Number(cp.catalogCount || 0);
+          s.sourcesCount = Number(cp.sourcesCount || 0);
+          s.uploadedCatalogCount = Number(cp.uploadedCatalogCount || 0);
+          s.uploadedSourcesCount = Number(cp.uploadedSourcesCount || 0);
+          s.keyVersion = Number(cp.keyVersion || 0);
+          s.phase = s.batchCursor >= s.totalBatches ? "done" : "paused";
+          pushV1E2eLogClient("📌 V1-Checkpoint erkannt: Batch " + s.batchCursor + "/" + s.totalBatches + " bereit zur Fortsetzung.");
+        } else {
+          s.phase = "idle";
+          s.batchCursor = 0;
+          s.totalBatches = 0;
+          s.maxBatchBytes = 0;
+          s.lastBatchBytes = 0;
+          s.uploadedCatalogCount = 0;
+          s.uploadedSourcesCount = 0;
+        }
+      }
+
+      function saveV1AdminTmdbKeyFromInputClient() {
+        const inp = document.getElementById("tpV1AdminTmdbKeyInp");
+        const val = String(inp ? inp.value : "").trim();
+        if (typeof setLocalAdminTmdbApiKeyClient === "function") {
+          setLocalAdminTmdbApiKeyClient(val);
+        }
+        showHudToast(val ? "🔑 Lokaler TMDB_API_KEY im Browser gespeichert (verlässt niemals den Admin-Browser)." : "🗑️ Lokaler TMDB_API_KEY entfernt.");
+        updateV1E2eImporterCardDom();
+      }
+
+      async function clearV1TmdbCacheFromUiClient() {
+        if (typeof clearTmdbMatchCacheClient === "function") {
+          await clearTmdbMatchCacheClient();
+        }
+        v1E2eImportState.tmdbCacheHits = 0;
+        pushV1E2eLogClient("🧹 Lokaler IndexedDB TMDb-Match-Cache geleert.");
+        showHudToast("🧹 Lokaler TMDb IndexedDB-Cache geleert.");
+        updateV1E2eImporterCardDom();
+      }
+
+      async function unlockV1AdminEd25519FromUiClient() {
+        const tpAdmin = typeof window !== "undefined" ? window.TelePortAdmin : null;
+        if (!tpAdmin || typeof tpAdmin.unlockAdminEd25519KeyFromIdb !== "function") {
+          showHudToast("❌ TelePortAdmin Ed25519-Modul nicht geladen.");
+          return;
+        }
+        const passInp = document.getElementById("tpV1AdminPassphraseInp");
+        const passphrase = String(passInp ? passInp.value : "");
+        if (!passphrase) {
+          showHudToast("⚠️ Bitte Admin-Passphrase zum Entsperren des Ed25519-Schlüssels eingeben.");
+          return;
+        }
+        try {
+          await tpAdmin.unlockAdminEd25519KeyFromIdb(passphrase);
+          if (passInp) passInp.value = "";
+          v1E2eImportState.errorMsg = "";
+          pushV1E2eLogClient("🔓 Ed25519 Admin-Schlüssel erfolgreich im RAM entsperrt.");
+          showHudToast("🔓 Ed25519 Admin-Schlüssel entsperrt.");
+          updateV1E2eImporterCardDom();
+        } catch (err) {
+          v1E2eImportState.errorMsg = "Ed25519 Entsperrung fehlgeschlagen: " + String(err?.message || err);
+          showHudToast("❌ " + v1E2eImportState.errorMsg);
+          updateV1E2eImporterCardDom();
+        }
+      }
+
+      async function prepareV1E2eEncryptedDataClient(options = {}) {
+        const s = v1E2eImportState;
+        const j = backupImportJob;
+        const entries = Array.isArray(j.entries) ? j.entries : [];
+        if (entries.length === 0) {
+          throw new Error("Keine Einträge aus result.json geladen. Bitte zuerst Datei auswählen.");
+        }
+
+        const normChannelId = typeof normalizeTelegramV1ChannelId === "function"
+          ? normalizeTelegramV1ChannelId(j.normalizedChannelId || j.verifiedChannelId || getSavedVerifiedChannelIdClient() || "", "supergroup")
+          : String(j.verifiedChannelId || "");
+        if (!normChannelId || !normChannelId.startsWith("-100")) {
+          throw new Error("Keine gültige normalisierte -100 Kanal-ID vorhanden.");
+        }
+
+        const apiKey = typeof getLocalAdminTmdbApiKeyClient === "function" ? getLocalAdminTmdbApiKeyClient() : "";
+        if (!apiKey) {
+          throw new Error("Bitte zuerst deinen lokalen TMDB_API_KEY oben im V1-Importer speichern.");
+        }
+
+        const activeKey = getActiveLiveAppKeyForV1ImportClient();
+        s.keyVersion = activeKey.keyVersion;
+        s.normalizedChannelId = normChannelId;
+        s.fileSignature = j.fileSignature || (String(j.fileName || "result.json") + "::" + String(entries.length));
+
+        // Phase 1: Lokale Browser-TMDb-Queue (max. 22 Req/Sek. + IndexedDB-Cache + 429 Auto-Retry)
+        s.phase = "matching";
+        s.tmdbTotalEntries = entries.length;
+        s.tmdbProcessedEntries = 0;
+        s.tmdbMatchedEntries = 0;
+        s.tmdbUnmatchedEntries = 0;
+        s.tmdbRequestsSent = 0;
+        s.tmdbCacheHits = 0;
+        s.tmdbRetries429 = 0;
+        pushV1E2eLogClient("🔎 Phase 1/3: Lokale TMDb-Queue (max. 22 Req/s + IndexedDB-Cache) für " + entries.length + " Einträge gestartet...");
+        updateV1E2eImporterCardDom();
+
+        const tmdbQueue = createTeleportTmdbTokenBucketQueue(22);
+        const catalogMap = new Map();
+        const sourceGroupsMap = new Map();
+        let nextIdx = 0;
+        let lastUiPaintMs = 0;
+        const CONCURRENCY = Math.min(6, Math.max(1, entries.length));
+
+        const processOneIndex = async () => {
+          while (true) {
+            if (s.paused) throw new Error("V1_IMPORT_PAUSED");
+            const curIdx = nextIdx++;
+            if (curIdx >= entries.length) return;
+            const ent = entries[curIdx];
+            let matchRes = null;
+            try {
+              matchRes = await matchEntryWithLocalTmdbClient(ent, apiKey, tmdbQueue);
+            } catch (matchErr) {
+              if (String(matchErr?.message || "").includes("HTTP 401") || String(matchErr?.message || "").includes("HTTP 403")) {
+                throw matchErr;
+              }
+              matchRes = { matched: false, reason: String(matchErr?.message || "TMDB_ERR") };
+            }
+
+            s.tmdbProcessedEntries++;
+            s.tmdbRequestsSent = tmdbQueue.stats.requestsSent;
+            s.tmdbCacheHits = tmdbQueue.stats.cacheHits;
+            s.tmdbRetries429 = tmdbQueue.stats.retries429;
+
+            if (matchRes && matchRes.matched && matchRes.catalog && matchRes.catalog.media_id) {
+              s.tmdbMatchedEntries++;
+              const cat = matchRes.catalog;
+              const mediaId = cat.media_id;
+              if (!catalogMap.has(mediaId)) {
+                catalogMap.set(mediaId, cat);
+              }
+              const isTv = cat.media_type === "tv";
+              const seasonNum = isTv ? Math.max(0, Number.isFinite(Number(ent.season)) ? Number(ent.season) : 1) : 0;
+              const episodeNum = isTv ? Math.max(1, Number.isFinite(Number(ent.episode)) ? Number(ent.episode) : 1) : 0;
+              const sgKey = mediaId + ":" + String(seasonNum) + ":" + String(episodeNum);
+              if (!sourceGroupsMap.has(sgKey)) {
+                sourceGroupsMap.set(sgKey, {
+                  media_id: mediaId,
+                  tmdb_id: cat.tmdb_id,
+                  media_type: cat.media_type,
+                  season: seasonNum,
+                  episode: episodeNum,
+                  entries: []
+                });
+              }
+              sourceGroupsMap.get(sgKey).entries.push(ent);
+            } else {
+              s.tmdbUnmatchedEntries++;
+            }
+
+            const now = Date.now();
+            if (now - lastUiPaintMs > 180 || s.tmdbProcessedEntries === entries.length) {
+              lastUiPaintMs = now;
+              s.catalogCount = catalogMap.size;
+              s.sourcesCount = sourceGroupsMap.size;
+              updateV1E2eImporterCardDom();
+            }
+          }
+        };
+
+        const workers = [];
+        for (let w = 0; w < CONCURRENCY; w++) {
+          workers.push(processOneIndex());
+        }
+        await Promise.all(workers);
+
+        if (catalogMap.size === 0 || sourceGroupsMap.size === 0) {
+          throw new Error("Keine TMDb-Treffer für die Verschlüsselung gefunden (" + s.tmdbUnmatchedEntries + " nicht erkannt).");
+        }
+
+        // Phase 2: 100% Browser E2E AES-256-GCM Verschlüsselung (Live-App-Key + AAD + deflate-raw + 256B Padding)
+        s.phase = "encrypting";
+        s.catalogCount = catalogMap.size;
+        s.sourcesCount = sourceGroupsMap.size;
+        s.encryptedDone = 0;
+        s.encryptedTotal = catalogMap.size + sourceGroupsMap.size;
+        pushV1E2eLogClient("🔐 Phase 2/3: Verschlüssele " + catalogMap.size + " Katalog-Einträge & " + sourceGroupsMap.size + " Passthrough-Manifeste lokal (Key v" + activeKey.keyVersion + ")...");
+        updateV1E2eImporterCardDom();
+
+        const encryptedData = await buildEncryptedV1BatchRecordsClient(catalogMap, sourceGroupsMap, normChannelId, {
+          keyVersion: activeKey.keyVersion,
+          keyBytes: activeKey.keyBytes,
+          shouldAbort: () => Boolean(s.paused),
+          onProgress: (doneCount, totalCount) => {
+            s.encryptedDone = doneCount;
+            s.encryptedTotal = totalCount;
+            updateV1E2eImporterCardDom();
+          }
+        });
+
+        // Phase 3: Harte Aufteilung in sequenzielle <= 128 KB JSON-Batches (inkl. storage_channels role='storage')
+        const sliced = sliceV1AdminBatchPayloadsMax128Kb(encryptedData, {
+          maxBytes: 128 * 1024,
+          maxItems: 32
+        });
+
+        s._encryptedData = encryptedData;
+        s._preparedBatches = sliced.batches;
+        s._preparedSignature = s.fileSignature;
+        s.totalBatches = sliced.totalBatches;
+        s.maxBatchBytes = sliced.maxBatchBytes;
+        s.batchCursor = 0;
+        s.uploadedCatalogCount = 0;
+        s.uploadedSourcesCount = 0;
+
+        if (!options.skipPersist) {
+          await saveV1PreparedBatchesToIdbClient({
+            fileSignature: s.fileSignature,
+            normalizedChannelId: normChannelId,
+            keyVersion: activeKey.keyVersion,
+            encryptedData: encryptedData,
+            batches: sliced.batches,
+            maxBatchBytes: sliced.maxBatchBytes,
+            savedAt: Date.now()
+          });
+          saveV1E2eCheckpointClient({
+            fileSignature: s.fileSignature,
+            normalizedChannelId: normChannelId,
+            keyVersion: activeKey.keyVersion,
+            batchCursor: 0,
+            totalBatches: sliced.totalBatches,
+            maxBatchBytes: sliced.maxBatchBytes,
+            catalogCount: encryptedData.catalogRecords.length,
+            sourcesCount: encryptedData.sourceRecords.length,
+            uploadedCatalogCount: 0,
+            uploadedSourcesCount: 0,
+            updatedAt: Date.now()
+          });
+        }
+
+        pushV1E2eLogClient(
+          "📦 " + sliced.totalBatches + " Batches bereit (Max " + (sliced.maxBatchBytes / 1024).toFixed(1) + " KB <= 128 KB · Kanal " + normChannelId + " als role=storage)."
+        );
+        updateV1E2eImporterCardDom();
+        return { encryptedData, batches: sliced.batches, maxBatchBytes: sliced.maxBatchBytes };
+      }
+
+      async function startOrResumeV1E2eImportClient(restartFromZero = false) {
+        const s = v1E2eImportState;
+        if (s.running) return;
+        const tpAdmin = typeof window !== "undefined" ? window.TelePortAdmin : null;
+        if (!tpAdmin || typeof tpAdmin.fetchSignedAdminRequest !== "function") {
+          s.errorMsg = "TelePortAdmin (Ed25519 Signatur-Client) ist nicht geladen.";
+          showHudToast("❌ " + s.errorMsg);
+          updateV1E2eImporterCardDom();
+          return;
+        }
+        if (typeof tpAdmin.isAdminKeyUnlockedInRam === "function" && !tpAdmin.isAdminKeyUnlockedInRam()) {
+          s.errorMsg = "Ed25519 Admin-Schlüssel ist gesperrt. Bitte unten Passphrase eingeben & entsperren.";
+          showHudToast("🔒 " + s.errorMsg);
+          updateV1E2eImporterCardDom();
+          return;
+        }
+
+        s.running = true;
+        s.paused = false;
+        s.errorMsg = "";
+        updateV1E2eImporterCardDom();
+
+        try {
+          const curSig = backupImportJob.fileSignature || (String(backupImportJob.fileName || "result.json") + "::" + String((backupImportJob.entries || []).length));
+          let batches = null;
+
+          if (!restartFromZero) {
+            const cp = typeof loadV1E2eCheckpointClient === "function" ? loadV1E2eCheckpointClient() : null;
+            if (s._preparedBatches && s._preparedSignature === curSig && s.batchCursor < s._preparedBatches.length) {
+              batches = s._preparedBatches;
+            } else if (cp && cp.fileSignature === curSig && Number(cp.batchCursor || 0) < Number(cp.totalBatches || 0)) {
+              const idbSaved = await loadV1PreparedBatchesFromIdbClient();
+              if (idbSaved && idbSaved.fileSignature === curSig && Array.isArray(idbSaved.batches) && idbSaved.batches.length > 0) {
+                s._preparedBatches = idbSaved.batches;
+                s._encryptedData = idbSaved.encryptedData || null;
+                s._preparedSignature = curSig;
+                s.batchCursor = Math.min(Number(cp.batchCursor || 0), idbSaved.batches.length);
+                s.totalBatches = idbSaved.batches.length;
+                s.maxBatchBytes = Number(idbSaved.maxBatchBytes || cp.maxBatchBytes || 0);
+                s.catalogCount = Number(cp.catalogCount || 0);
+                s.sourcesCount = Number(cp.sourcesCount || 0);
+                s.uploadedCatalogCount = Number(cp.uploadedCatalogCount || 0);
+                s.uploadedSourcesCount = Number(cp.uploadedSourcesCount || 0);
+                s.keyVersion = Number(cp.keyVersion || idbSaved.keyVersion || 0);
+                batches = idbSaved.batches;
+                pushV1E2eLogClient("▶️ Resume-Checkpoint aus IndexedDB geladen: ab Batch " + (s.batchCursor + 1) + "/" + s.totalBatches + ".");
+              }
+            }
+          } else {
+            s.batchCursor = 0;
+            s.uploadedCatalogCount = 0;
+            s.uploadedSourcesCount = 0;
+            s._preparedBatches = null;
+            s._encryptedData = null;
+            s._preparedSignature = "";
+          }
+
+          if (!batches || batches.length === 0) {
+            const prep = await prepareV1E2eEncryptedDataClient({ skipPersist: false });
+            batches = prep.batches;
+          }
+
+          // Sequenzieller Upload an POST /api/v1/admin/batch (Ed25519-signiert, hart <= 128 KB pro Request)
+          s.phase = "uploading";
+          pushV1E2eLogClient("🚀 Phase 3/3: Starte Ed25519-signierten Upload (" + (s.batchCursor + 1) + ".." + batches.length + " Batches, max 128 KB/Req)...");
+          updateV1E2eImporterCardDom();
+
+          for (let bi = s.batchCursor; bi < batches.length; bi++) {
+            if (s.paused) {
+              s.phase = "paused";
+              pushV1E2eLogClient("⏸️ Upload pausiert bei Batch " + bi + "/" + batches.length + " (Checkpoint gespeichert).");
+              break;
+            }
+
+            const batch = batches[bi];
+            if (batch.byteLength > 128 * 1024) {
+              throw new Error("Batch #" + (bi + 1) + " überschreitet 128 KB (" + batch.byteLength + " Bytes) – Abbruch.");
+            }
+            s.lastBatchBytes = batch.byteLength;
+
+            let batchDone = false;
+            const MAX_BATCH_RETRIES = 6;
+            for (let attempt = 0; attempt < MAX_BATCH_RETRIES; attempt++) {
+              if (s.paused) break;
+              let res;
+              try {
+                res = await tpAdmin.fetchSignedAdminRequest("/api/v1/admin/batch", {
+                  method: "POST",
+                  rawBody: batch.rawJson
+                });
+              } catch (netErr) {
+                if (attempt < MAX_BATCH_RETRIES - 1) {
+                  const waitMs = Math.min(12000, 1000 * Math.pow(2, attempt));
+                  pushV1E2eLogClient("⚠️ Netzwerkfehler Batch #" + (bi + 1) + " – Retry in " + (waitMs / 1000).toFixed(1) + "s...");
+                  updateV1E2eImporterCardDom();
+                  await new Promise(r => setTimeout(r, waitMs));
+                  continue;
+                }
+                throw netErr;
+              }
+
+              if (res.ok) {
+                batchDone = true;
+                break;
+              }
+
+              let errJson = null;
+              try { errJson = await res.clone().json(); } catch (_e) {}
+              const errCode = String(errJson?.error_code || errJson?.code || "");
+
+              if (res.status === 429) {
+                const retryAfterSec = Number(res.headers.get("Retry-After") || 0);
+                const bodyRetryMs = Number(errJson?.retry_after_ms || 0);
+                const waitMs = Math.min(30000, Math.max(1200, retryAfterSec > 0 ? (retryAfterSec * 1000) : (bodyRetryMs || 2500 * (attempt + 1))));
+                pushV1E2eLogClient("⏳ HTTP 429 bei Batch #" + (bi + 1) + " – warte " + (waitMs / 1000).toFixed(1) + "s...");
+                updateV1E2eImporterCardDom();
+                await new Promise(r => setTimeout(r, waitMs));
+                continue;
+              }
+
+              if (res.status === 409) {
+                if (errCode === "KEY_VERSION_STALE") {
+                  throw new Error("HTTP 409 KEY_VERSION_STALE: Live-App-Key ist veraltet. Bitte Keyring aktualisieren und neu verschlüsseln.");
+                }
+                throw new Error("HTTP 409 " + (errCode || "VERSION_CONFLICT") + ": " + String(errJson?.error || "Konflikt bei Batch #" + (bi + 1)));
+              }
+
+              if (res.status === 401 || res.status === 403) {
+                throw new Error("HTTP " + res.status + " Admin-Signatur abgelehnt (" + (errCode || String(errJson?.error || "Unauthorized")) + ").");
+              }
+
+              if (res.status >= 500 && attempt < MAX_BATCH_RETRIES - 1) {
+                const waitMs = Math.min(15000, 1200 * (attempt + 1));
+                pushV1E2eLogClient("⚠️ Server HTTP " + res.status + " bei Batch #" + (bi + 1) + " – Retry in " + (waitMs / 1000).toFixed(1) + "s...");
+                updateV1E2eImporterCardDom();
+                await new Promise(r => setTimeout(r, waitMs));
+                continue;
+              }
+
+              throw new Error("Batch #" + (bi + 1) + " fehlgeschlagen: HTTP " + res.status + " " + String(errJson?.error || ""));
+            }
+
+            if (!batchDone) {
+              if (s.paused) {
+                s.phase = "paused";
+                break;
+              }
+              throw new Error("Batch #" + (bi + 1) + " konnte nach mehreren Versuchen nicht übertragen werden.");
+            }
+
+            s.batchCursor = bi + 1;
+            s.uploadedCatalogCount += Number(batch.catalogCount || 0);
+            s.uploadedSourcesCount += Number(batch.sourcesCount || 0);
+            saveV1E2eCheckpointClient({
+              fileSignature: s.fileSignature,
+              normalizedChannelId: s.normalizedChannelId,
+              keyVersion: s.keyVersion,
+              batchCursor: s.batchCursor,
+              totalBatches: batches.length,
+              maxBatchBytes: s.maxBatchBytes,
+              catalogCount: s.catalogCount,
+              sourcesCount: s.sourcesCount,
+              uploadedCatalogCount: s.uploadedCatalogCount,
+              uploadedSourcesCount: s.uploadedSourcesCount,
+              updatedAt: Date.now()
+            });
+            pushV1E2eLogClient(
+              "✅ Batch " + s.batchCursor + "/" + batches.length + " (" + (batch.byteLength / 1024).toFixed(1) + " KB · " + batch.catalogCount + " Kat / " + batch.sourcesCount + " Src" + (batch.channelsCount > 0 ? " / +storage" : "") + ") gespeichert."
+            );
+            updateV1E2eImporterCardDom();
+            await new Promise(r => setTimeout(r, 40));
+          }
+
+          if (!s.paused && s.batchCursor >= batches.length) {
+            s.phase = "done";
+            await saveV1PreparedBatchesToIdbClient(null);
+            pushV1E2eLogClient("🎉 Alle " + batches.length + " E2E-Batches erfolgreich in D1 gespeichert!");
+            showHudToast("🎉 Teleport V1 E2E-Import abgeschlossen (" + s.uploadedCatalogCount + " Titel, " + s.uploadedSourcesCount + " Quellen)!");
+          }
+        } catch (err) {
+          const msg = String(err?.message || err);
+          if (msg === "V1_IMPORT_PAUSED" || msg === "ENCRYPT_PAUSED") {
+            s.phase = "paused";
+            pushV1E2eLogClient("⏸️ Vorbereitung pausiert.");
+          } else {
+            s.phase = "error";
+            s.errorMsg = msg;
+            pushV1E2eLogClient("❌ " + msg);
+            showHudToast("❌ V1 E2E-Import: " + msg);
+          }
+        } finally {
+          s.running = false;
+          updateV1E2eImporterCardDom();
+        }
+      }
+
+      function pauseV1E2eImportClient() {
+        v1E2eImportState.paused = true;
+        pushV1E2eLogClient("⏸️ Pause angefordert – stoppe sauber nach dem aktuellen Schritt...");
+        updateV1E2eImporterCardDom();
+      }
+
+      async function resetV1E2eImportClient() {
+        const s = v1E2eImportState;
+        s.running = false;
+        s.paused = false;
+        s.phase = "idle";
+        s.batchCursor = 0;
+        s.totalBatches = 0;
+        s.maxBatchBytes = 0;
+        s.lastBatchBytes = 0;
+        s.uploadedCatalogCount = 0;
+        s.uploadedSourcesCount = 0;
+        s.catalogCount = 0;
+        s.sourcesCount = 0;
+        s.encryptedDone = 0;
+        s.encryptedTotal = 0;
+        s.tmdbProcessedEntries = 0;
+        s.tmdbMatchedEntries = 0;
+        s.tmdbUnmatchedEntries = 0;
+        s.errorMsg = "";
+        s.lastSqlExport = null;
+        s._preparedBatches = null;
+        s._encryptedData = null;
+        s._preparedSignature = "";
+        s.logs = [];
+        saveV1E2eCheckpointClient(null);
+        await saveV1PreparedBatchesToIdbClient(null);
+        showHudToast("↺ Teleport V1 E2E-Checkpoint zurückgesetzt.");
+        updateV1E2eImporterCardDom();
+      }
+
+      async function exportV1EncryptedSqlFileClient() {
+        const s = v1E2eImportState;
+        if (s.running) return;
+        s.running = true;
+        s.paused = false;
+        s.errorMsg = "";
+        updateV1E2eImporterCardDom();
+
+        try {
+          const curSig = backupImportJob.fileSignature || (String(backupImportJob.fileName || "result.json") + "::" + String((backupImportJob.entries || []).length));
+          let encryptedData = (s._encryptedData && s._preparedSignature === curSig) ? s._encryptedData : null;
+          if (!encryptedData) {
+            const idbSaved = await loadV1PreparedBatchesFromIdbClient();
+            if (idbSaved && idbSaved.fileSignature === curSig && idbSaved.encryptedData) {
+              encryptedData = idbSaved.encryptedData;
+              s._encryptedData = encryptedData;
+              s._preparedSignature = curSig;
+            }
+          }
+          if (!encryptedData) {
+            const prep = await prepareV1E2eEncryptedDataClient({ skipPersist: false });
+            encryptedData = prep.encryptedData;
+          }
+
+          const sqlRes = generateV1D1SqlExportMax80Kb(encryptedData, {
+            maxStmtBytes: 80 * 1024,
+            maxValues: 100,
+            baseFileName: backupImportJob.fileName || "teleport_v1_catalog"
+          });
+
+          const blob = new Blob([sqlRes.sqlText], { type: "application/sql;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = sqlRes.fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_e) {} }, 2500);
+
+          s.lastSqlExport = {
+            fileName: sqlRes.fileName,
+            statementCount: sqlRes.statementCount,
+            maxStatementBytes: sqlRes.maxStatementBytes,
+            maxValuesPerStatement: sqlRes.maxValuesPerStatement
+          };
+          pushV1E2eLogClient(
+            "💾 .sql-Export erstellt: " + sqlRes.fileName + " (" + sqlRes.statementCount + " Statements · max " + (sqlRes.maxStatementBytes / 1024).toFixed(1) + " KB <= 80 KB · max " + sqlRes.maxValuesPerStatement + " Werte <= 100)."
+          );
+          showHudToast("💾 E2E-SQL-Datei exportiert (" + sqlRes.statementCount + " Statements, max " + (sqlRes.maxStatementBytes / 1024).toFixed(1) + " KB)!");
+        } catch (err) {
+          const msg = String(err?.message || err);
+          if (msg !== "V1_IMPORT_PAUSED" && msg !== "ENCRYPT_PAUSED") {
+            s.errorMsg = msg;
+            pushV1E2eLogClient("❌ SQL-Export Fehler: " + msg);
+            showHudToast("❌ SQL-Export: " + msg);
+          }
+        } finally {
+          s.running = false;
+          updateV1E2eImporterCardDom();
+        }
+      }
+
+      function renderTeleportV1E2eImporterCardHtml(j, activeChan) {
+        const s = v1E2eImportState;
+        const savedTmdbKey = typeof getLocalAdminTmdbApiKeyClient === "function" ? getLocalAdminTmdbApiKeyClient() : "";
+        const hasEntries = Array.isArray(j.entries) && j.entries.length > 0;
+        const tpAdmin = typeof window !== "undefined" ? window.TelePortAdmin : null;
+        const isAdminUnlocked = Boolean(tpAdmin && typeof tpAdmin.isAdminKeyUnlockedInRam === "function" && tpAdmin.isAdminKeyUnlockedInRam());
+        let activeKeyVersionLabel = "kein Key";
+        try {
+          const kvObj = getActiveLiveAppKeyForV1ImportClient();
+          activeKeyVersionLabel = "Live-App-Key v" + kvObj.keyVersion;
+        } catch (_e) {}
+
+        const cp = typeof loadV1E2eCheckpointClient === "function" ? loadV1E2eCheckpointClient() : null;
+        const hasResumeCp = Boolean(
+          hasEntries &&
+          cp &&
+          cp.fileSignature === j.fileSignature &&
+          Number(cp.batchCursor || 0) > 0 &&
+          Number(cp.batchCursor || 0) < Number(cp.totalBatches || 0)
+        );
+
+        let barPct = 0;
+        let barLabel = "Bereit für 100% E2E-Import";
+        if (s.phase === "matching") {
+          barPct = s.tmdbTotalEntries > 0 ? Math.round((s.tmdbProcessedEntries / s.tmdbTotalEntries) * 100) : 0;
+          barLabel = "Phase 1/3 TMDb-Queue (≤22/s): " + s.tmdbProcessedEntries + " / " + s.tmdbTotalEntries + " (" + barPct + "%)";
+        } else if (s.phase === "encrypting") {
+          barPct = s.encryptedTotal > 0 ? Math.round((s.encryptedDone / s.encryptedTotal) * 100) : 0;
+          barLabel = "Phase 2/3 AES-256-GCM: " + s.encryptedDone + " / " + s.encryptedTotal + " (" + barPct + "%)";
+        } else if (s.phase === "uploading" || s.phase === "paused" || s.phase === "done") {
+          barPct = s.totalBatches > 0 ? Math.round((s.batchCursor / s.totalBatches) * 100) : (s.phase === "done" ? 100 : 0);
+          barLabel = (s.phase === "done" ? "✅ Abgeschlossen: " : s.phase === "paused" ? "⏸️ Pausiert: " : "Phase 3/3 Upload (≤128 KB): ") +
+            "Batch " + s.batchCursor + " / " + s.totalBatches + " (" + barPct + "%)";
+        }
+
+        const normChanDisplay = activeChan || s.normalizedChannelId || "wird aus result.json erkannt";
+
+        return '<div class="admin-surface-card" style="border:1px solid rgba(99,102,241,0.45);background:linear-gradient(180deg,rgba(30,41,59,0.72),rgba(15,23,42,0.88));padding:12px;border-radius:11px">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px">' +
+            '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
+              '<span style="font-size:12.5px;font-weight:900;color:#e0e7ff">🔐 Teleport V1 E2E-Admin-Importer</span>' +
+              '<span style="font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35)">📡 ' + esc(normChanDisplay) + ' (role=storage)</span>' +
+              (j.migratedToChatId ? '<span style="font-size:10px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(14,165,233,0.16);color:#38bdf8;border:1px solid rgba(14,165,233,0.35)">↪️ migrate_to_chat_id</span>' : '') +
+              '<span style="font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(99,102,241,0.18);color:#a5b4fc;border:1px solid rgba(99,102,241,0.35)">🔑 ' + esc(activeKeyVersionLabel) + '</span>' +
+              '<span style="font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:' + (isAdminUnlocked ? 'rgba(16,185,129,0.16);color:#34d399' : 'rgba(245,158,11,0.18);color:#fbbf24') + '">' +
+                (isAdminUnlocked ? '✍️ Ed25519 entsperrt' : '🔒 Ed25519 gesperrt') +
+              '</span>' +
+            '</div>' +
+            '<div style="font-size:10.5px;color:#94a3b8">Passthrough <code>stream_enc:null</code> · ≤22 TMDb/s · ≤128 KB Batch · ≤80 KB SQL</div>' +
+          '</div>' +
+
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-bottom:10px">' +
+            '<div style="display:flex;gap:6px;align-items:center">' +
+              '<input id="tpV1AdminTmdbKeyInp" type="password" class="backup-input" value="' + esc(savedTmdbKey) + '" placeholder="Lokaler TMDB_API_KEY (v3 oder v4 Token, nur Browser)..." style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
+              '<button type="button" class="btn blue" style="padding:6px 9px;font-size:11px;white-space:nowrap" onclick="saveV1AdminTmdbKeyFromInputClient()">💾 Key</button>' +
+              '<button type="button" class="btn" style="padding:6px 8px;font-size:11px;white-space:nowrap" onclick="clearV1TmdbCacheFromUiClient()" title="Lokalen IndexedDB TMDb-Cache leeren">🧹 Cache</button>' +
+            '</div>' +
+            (!isAdminUnlocked ? (
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                '<input id="tpV1AdminPassphraseInp" type="password" class="backup-input" placeholder="Ed25519 Admin-Passphrase zum Entsperren..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();unlockV1AdminEd25519FromUiClient()}" style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
+                '<button type="button" class="btn amber" style="padding:6px 9px;font-size:11px;white-space:nowrap" onclick="unlockV1AdminEd25519FromUiClient()">🔓 Entsperren</button>' +
+              '</div>'
+            ) : (
+              '<div style="display:flex;align-items:center;gap:8px;font-size:11px;color:#94a3b8;padding:0 4px">' +
+                '<span>⚡ TMDb-Queue: <b style="color:#e2e8f0">' + s.tmdbRequestsSent + '</b> API · <b style="color:#34d399">' + s.tmdbCacheHits + '</b> IDB-Cache · <b style="color:#fbbf24">' + s.tmdbRetries429 + '</b> × 429</span>' +
+              '</div>'
+            )) +
+          '</div>' +
+
+          (s.errorMsg ? (
+            '<div style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.45);border-radius:7px;padding:7px 10px;margin-bottom:9px;font-size:11.5px;color:#fca5a5">' +
+              '❌ ' + esc(s.errorMsg) +
+            '</div>'
+          ) : '') +
+
+          '<div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-bottom:9px">' +
+            (!s.running ? (
+              '<button type="button" class="btn green" style="padding:6px 11px;font-size:11.5px" ' + (!hasEntries ? 'disabled ' : '') + 'onclick="startOrResumeV1E2eImportClient(false)">' +
+                (hasResumeCp ? ('▶️ V1-Upload fortsetzen (Batch ' + (Number(cp.batchCursor) + 1) + '/' + Number(cp.totalBatches) + ')') : '🔐 V1 E2E-Upload starten (≤128 KB Batches)') +
+              '</button>'
+            ) : (
+              '<button type="button" class="btn amber" style="padding:6px 11px;font-size:11.5px" onclick="pauseV1E2eImportClient()">⏸️ Pausieren</button>'
+            )) +
+            (!s.running && hasResumeCp ? (
+              '<button type="button" class="btn amber" style="padding:6px 10px;font-size:11px" onclick="startOrResumeV1E2eImportClient(true)">🔄 Neu verschlüsseln</button>'
+            ) : '') +
+            '<button type="button" class="btn blue" style="padding:6px 11px;font-size:11.5px" ' + ((!hasEntries || s.running) ? 'disabled ' : '') + 'onclick="exportV1EncryptedSqlFileClient()">💾 .sql-Export (≤80 KB / ≤100 Werte)</button>' +
+            ((s.totalBatches > 0 || s.logs.length > 0 || hasResumeCp) && !s.running ? (
+              '<button type="button" class="btn danger" style="padding:6px 9px;font-size:11px" onclick="resetV1E2eImportClient()">↺ V1 Reset</button>'
+            ) : '') +
+          '</div>' +
+
+          '<div class="backup-progress-track" style="height:20px;margin-bottom:8px">' +
+            '<div style="width:' + Math.max(0, Math.min(100, Number(barPct) || 0)) + '%;height:100%;background:linear-gradient(90deg,#6366f1,#0ea5e9,#10b981);transition:width 0.2s ease"></div>' +
+            '<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,0.85)">' +
+              esc(barLabel) +
+            '</div>' +
+          '</div>' +
+
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
+            '<span>📚 Katalog: <b style="color:#34d399">' + s.catalogCount + '</b></span>' +
+            '<span>🎞️ Quellen-Manifeste: <b style="color:#38bdf8">' + s.sourcesCount + '</b></span>' +
+            '<span>📦 Max-Batch: <b style="color:#a5b4fc">' + (s.maxBatchBytes > 0 ? ((s.maxBatchBytes / 1024).toFixed(1) + ' KB') : '—') + '</b> / 128 KB</span>' +
+            (s.lastSqlExport ? ('<span>💾 SQL: <b style="color:#34d399">' + s.lastSqlExport.statementCount + ' Stmts</b> (max ' + (s.lastSqlExport.maxStatementBytes / 1024).toFixed(1) + ' KB · ≤' + s.lastSqlExport.maxValuesPerStatement + ' Werte)</span>') : '') +
+          '</div>' +
+
+          (s.logs.length > 0 ? (
+            '<div style="margin-top:7px;font-size:10.5px;color:#94a3b8;max-height:76px;overflow-y:auto;background:#060b16;padding:6px 8px;border-radius:6px;font-family:monospace;line-height:1.42">' +
+              s.logs.slice(-6).map(line => '<div>' + esc(line) + '</div>').join("") +
+            '</div>'
+          ) : '') +
+        '</div>';
       }
