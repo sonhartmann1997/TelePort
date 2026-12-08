@@ -1257,14 +1257,12 @@ class TdLibManager private constructor(
                 // Proceed to SendMessage; TDLib will return a clear RPC error if channel is inaccessible
             }
 
-            val inputDocument = TdApi.InputMessageDocument(
-                TdApi.InputDocument(
-                    TdApi.InputFileLocal(stagingFile.absolutePath),
-                    null,
-                    true // disableContentTypeDetection = true
-                ),
-                TdApi.FormattedText("", emptyArray()) // empty caption ""
-            )
+            val inputDocument = TdApi.InputMessageDocument().apply {
+                document = TdApi.InputFileLocal(stagingFile.absolutePath)
+                thumbnail = null
+                disableContentTypeDetection = true
+                caption = TdApi.FormattedText("", emptyArray())
+            }
             val sendOptions = TdApi.MessageSendOptions().apply {
                 disableNotification = true
                 fromBackground = true

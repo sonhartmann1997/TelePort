@@ -1937,23 +1937,49 @@ function openInAppWebStreamPlayerOverlay(payload: {
     );
   }
 
+  let detachTracking: (() => void) | null = null;
+  if (
+    videoEl &&
+    win.TelePortCatalog &&
+    typeof win.TelePortCatalog.attachVideoElementTracking === "function"
+  ) {
+    try {
+      detachTracking = win.TelePortCatalog.attachVideoElementTracking(videoEl, {
+        media_id: String(payload.media_id || ""),
+        season: Number(payload.season || 0),
+        episode: Number(payload.episode || 0),
+        title: String(payload.title || ""),
+        episode_title: String(payload.episode_title || "")
+      });
+    } catch (_e) {}
+  }
+
   const closeAndCleanup = () => {
     try {
+      if (detachTracking) {
+        detachTracking();
+        detachTracking = null;
+      }
       if (videoEl) {
         const pos = Math.floor(videoEl.currentTime || 0);
         const dur = Math.floor(videoEl.duration || 0);
-        if (pos > 5 && win.TelePortCatalog && typeof win.TelePortCatalog.onPlayerCloseOrPause === "function") {
-          win.TelePortCatalog
-            .onPlayerCloseOrPause({
-              media_id: String(payload.media_id || ""),
-              season: Number(payload.season || 0),
-              episode: Number(payload.episode || 0),
-              position_sec: pos,
-              duration_sec: dur,
-              title: String(payload.title || ""),
-              episode_title: String(payload.episode_title || "")
-            })
-            .catch(() => {});
+        const closeSyncFn =
+          win.TelePortCatalog &&
+          (typeof win.TelePortCatalog.onPlaybackStop === "function"
+            ? win.TelePortCatalog.onPlaybackStop.bind(win.TelePortCatalog)
+            : typeof win.TelePortCatalog.onPlayerCloseOrPause === "function"
+              ? win.TelePortCatalog.onPlayerCloseOrPause.bind(win.TelePortCatalog)
+              : null);
+        if (pos > 5 && closeSyncFn) {
+          closeSyncFn({
+            media_id: String(payload.media_id || ""),
+            season: Number(payload.season || 0),
+            episode: Number(payload.episode || 0),
+            position_sec: pos,
+            duration_sec: dur,
+            title: String(payload.title || ""),
+            episode_title: String(payload.episode_title || "")
+          }).catch(() => {});
         }
         videoEl.pause();
         videoEl.removeAttribute("src");

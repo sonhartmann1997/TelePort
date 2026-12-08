@@ -1098,6 +1098,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       pairing_code: pairingCode,
       status: "pending",
       expires_at: expiresAt,
+      ttl_seconds: 120,
       ttl_sec: 120,
     });
   }
@@ -1603,9 +1604,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       user_hash: caller.user_hash,
+      max_devices: TP_V1_MAX_ACTIVE_DEVICES,
       max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
       revocations_last_30d: recentRevocations,
       max_revocations_30d: TP_V1_MAX_REVOCATIONS_30D,
+      remaining_revocations_30d: Math.max(0, TP_V1_MAX_REVOCATIONS_30D - recentRevocations),
       devices,
     });
   }
@@ -1668,10 +1671,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         .bind(caller.user_hash, targetDeviceId),
     ]);
 
+    const updatedRevocations = Number(revRow?.cnt || 0) + 1;
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       device_id: targetDeviceId,
       revoked_at: now,
+      revocations_last_30d: updatedRevocations,
+      max_revocations_30d: TP_V1_MAX_REVOCATIONS_30D,
+      remaining_revocations_30d: Math.max(0, TP_V1_MAX_REVOCATIONS_30D - updatedRevocations),
     });
   }
 
@@ -1980,26 +1987,44 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const sourceId = String(chunk.source_id || "").trim();
         const chunkIndex = Number(chunk.chunk_index ?? -1);
         const channelId = String(chunk.channel_id || chunk.source_chat_id || "").trim();
-        const messageId = Number(
-          chunk.message_id ?? chunk.bot_api_message_id ?? chunk.source_message_id ?? 0
+        const botApiMsgId = Number(
+          chunk.bot_api_message_id ?? chunk.message_id ?? chunk.source_message_id ?? 0
         );
-        const updatedAt = Number(chunk.updated_at || now);
+        const tdlibMsgIdRaw = Number(chunk.tdlib_message_id ?? 0);
+        const tdlibMsgId =
+          Number.isInteger(tdlibMsgIdRaw) && tdlibMsgIdRaw > 0
+            ? tdlibMsgIdRaw
+            : botApiMsgId * 1048576;
+        const byteOffset = Math.max(0, Number(chunk.byte_offset ?? 0));
+        const byteSize = Math.max(0, Number(chunk.byte_size ?? 0));
+        const sha256 = String(chunk.sha256 || "").trim();
+        const createdAt = Number(chunk.created_at ?? chunk.updated_at ?? now);
         if (
           !sourceId ||
           !Number.isInteger(chunkIndex) ||
           chunkIndex < 0 ||
           !channelId.startsWith("-100") ||
-          !Number.isInteger(messageId) ||
-          messageId <= 0
+          !Number.isInteger(botApiMsgId) ||
+          botApiMsgId <= 0
         ) {
           continue;
         }
         stmts.push(
           rawDb
             .prepare(
-              "INSERT INTO active_stream_chunks (source_id, chunk_index, channel_id, message_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(source_id, chunk_index) DO UPDATE SET channel_id = excluded.channel_id, message_id = excluded.message_id, updated_at = excluded.updated_at"
+              "INSERT INTO active_stream_chunks (source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(source_id, chunk_index) DO UPDATE SET channel_id = excluded.channel_id, bot_api_message_id = excluded.bot_api_message_id, tdlib_message_id = excluded.tdlib_message_id, byte_offset = excluded.byte_offset, byte_size = excluded.byte_size, sha256 = excluded.sha256, created_at = excluded.created_at"
             )
-            .bind(sourceId, chunkIndex, channelId, messageId, updatedAt)
+            .bind(
+              sourceId,
+              chunkIndex,
+              channelId,
+              botApiMsgId,
+              tdlibMsgId,
+              byteOffset,
+              byteSize,
+              sha256,
+              createdAt
+            )
         );
         chunksUpserted += 1;
       }
@@ -2659,7 +2684,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const profileId =
       String(url.searchParams.get("profile_id") || "default").trim() || "default";
-    const sinceRevision = Math.max(0, Number(url.searchParams.get("since_revision") || 0));
+    const sinceRevision = Math.max(
+      0,
+      Number(
+        url.searchParams.get("since_revision") ||
+          url.searchParams.get("cursor_rev") ||
+          0
+      )
+    );
 
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const progressRes = await rawDb

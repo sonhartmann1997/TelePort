@@ -678,7 +678,7 @@ function makeWatchlistKey(profileId: string, mediaId: string): string {
 export function buildMediaId(mediaType: MediaType | 'm' | 's', tmdbId: number | string): string {
   const prefix = mediaType === 'tv' || mediaType === 's' ? 's' : 'm';
   const cleanId = String(tmdbId || '').trim();
-  if (/^[ms]_\d+$/.test(cleanId)) return cleanId;
+  if (/^(?:m|s|tv)_\d+$/i.test(cleanId)) return cleanId;
   return `${prefix}_${cleanId}`;
 }
 
@@ -1506,7 +1506,12 @@ export class TelePortCatalogSyncEngine {
     const mediaId = buildMediaId(mediaType, tmdbId);
     const direct = this.catalogMap.get(mediaId);
     if (direct) return direct;
-    const targetTmdb = Number(tmdbId);
+    const cleanNum = String(tmdbId || '').replace(/^(?:m|s|tv)_/i, '').trim();
+    if (mediaType === 'tv' || mediaType === 's') {
+      const altTv = this.catalogMap.get(`tv_${cleanNum}`) || this.catalogMap.get(`s_${cleanNum}`);
+      if (altTv) return altTv;
+    }
+    const targetTmdb = Number(cleanNum || tmdbId);
     const normType: MediaType = mediaType === 'tv' || mediaType === 's' ? 'tv' : 'movie';
     for (const entry of this.catalogMap.values()) {
       if (entry.tmdb_id === targetTmdb && entry.media_type === normType) {
@@ -1839,6 +1844,21 @@ export class TelePortCatalogSyncEngine {
     await this.flushDirtyWatchProgress({ keepalive: false });
   }
 
+  public async onPlayerCloseOrPause(
+    params?: {
+      media_id: string;
+      season?: number;
+      episode?: number;
+      position_sec: number;
+      duration_sec: number;
+      completed?: boolean;
+      title?: string;
+      episode_title?: string;
+    }
+  ): Promise<void> {
+    await this.onPlaybackStop(params);
+  }
+
   public async onEpisodeSwitch(
     previousEpisode: {
       media_id: string;
@@ -2142,7 +2162,10 @@ export class TelePortCatalogSyncEngine {
 
     const mergedItem: WatchlistItemPayload = {
       title: String(params.item.title || existing?.item.title || ''),
-      media_type: params.item.media_type || existing?.item.media_type || (mediaId.startsWith('s_') ? 'tv' : 'movie'),
+      media_type:
+        params.item.media_type ||
+        existing?.item.media_type ||
+        (mediaId.startsWith('s_') || mediaId.startsWith('tv_') ? 'tv' : 'movie'),
       tmdb_id: params.item.tmdb_id ?? existing?.item.tmdb_id,
       year: params.item.year ?? existing?.item.year,
       poster_path: params.item.poster_path ?? existing?.item.poster_path,
@@ -2359,7 +2382,7 @@ export class TelePortCatalogSyncEngine {
 
     const res = await executeWithExponentialBackoff(() =>
       this.keyring.fetchWithKeyringAuth(
-        `/api/user/state?cursor_rev=${encodeURIComponent(String(cursorRev))}`,
+        `/api/user/state?since_revision=${encodeURIComponent(String(cursorRev))}&cursor_rev=${encodeURIComponent(String(cursorRev))}`,
         {
           method: 'GET',
           headers: {
