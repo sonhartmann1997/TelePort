@@ -20,11 +20,11 @@ import java.io.FileOutputStream
  * configured `https://` Worker origin.
  *
  * Instead:
- * 1. Mirrors the HTML/CSS/JS App-Shell (`/`, `/app`, `/miniapp`) and `/assets/*` locally inside
+ * 1. Mirrors the HTML/CSS/JS App-Shell (`/`, `/app`, `/miniapp`) and `/assets/` files locally inside
  *    `context.noBackupFilesDir/offline_shell/`.
  * 2. When offline or on 0-Worker startup, loads the shell via:
  *    `webView.loadDataWithBaseURL(configuredServerOrigin ?: DEFAULT_OFFLINE_HTTPS_ORIGIN, html, "text/html", "UTF-8", null)`
- *    and serves `/assets/*` + local SQLite FTS5 catalog responses through `WebViewClient.shouldInterceptRequest`
+ *    and serves `/assets/` files + local SQLite FTS5 catalog responses through `WebViewClient.shouldInterceptRequest`
  *    under the exact same `https://` Secure-Context origin!
  */
 class TeleportOfflineShellManager(
@@ -159,7 +159,7 @@ class TeleportOfflineShellManager(
      * Intercepts WebView requests:
      * 1. `https://image.tmdb.org/...` -> served through `TeleportImageCache` (Referer stripped + disk-cached).
      * 2. `/assets/tma-vault*.js` -> never loaded in APK per Step 2.6 contract (`window.TelePortNative` active).
-     * 3. `/assets/*` on the configured origin -> mirrors on online fetch and serves from `noBackupFilesDir/offline_shell/assets/` when offline.
+     * 3. `/assets/` requests on the configured origin -> mirrors on online fetch and serves from `noBackupFilesDir/offline_shell/assets/` when offline.
      * 4. `/`, `/app`, `/miniapp` main-frame HTML on the configured origin -> mirrors HTML into `offline_shell/index.html` and falls back to the local offline shell if the Cloudflare Worker is unreachable.
      */
     fun shouldInterceptRequest(

@@ -1258,9 +1258,11 @@ class TdLibManager private constructor(
             }
 
             val inputDocument = TdApi.InputMessageDocument(
-                TdApi.InputFileLocal(stagingFile.absolutePath),
-                null,
-                true, // disableContentTypeDetection = true
+                TdApi.InputDocument(
+                    TdApi.InputFileLocal(stagingFile.absolutePath),
+                    null,
+                    true // disableContentTypeDetection = true
+                ),
                 TdApi.FormattedText("", emptyArray()) // empty caption ""
             )
             val sendOptions = TdApi.MessageSendOptions().apply {
