@@ -334,25 +334,37 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
   const sessionHeader = String(
     request.headers.get("X-Teleport-Session") || bearerToken || bodyObj?.session_token || ""
   ).trim();
+  const reqDeviceId = String(
+    request.headers.get("X-Device-Id") || bodyObj?.device_id || ""
+  ).trim();
+
   if (sessionHeader) {
     const tok = await tpV1VerifyToken(env, "tp1s", sessionHeader);
     if (tok && tok.uh) {
+      const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const row = await rawDb
         .prepare(
-          "SELECT u.user_hash, u.role, u.status, m.current_key_version, m.min_write_key_version, m.db_epoch_id FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+          "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
         )
-        .bind(String(tok.uh))
+        .bind(String(tok.uh), effectiveDeviceId)
         .first();
-      if (row && row.status === "active") {
+      if (
+        row &&
+        (row.status === "active" || row.status === "shadow_quarantine") &&
+        (!tok.did || !row.matched_device_id || row.device_revoked_at === null)
+      ) {
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
           status: String(row.status),
-          device_id: String(tok.did || request.headers.get("X-Device-Id") || ""),
+          shadow_quarantine: row.status === "shadow_quarantine",
+          device_id: effectiveDeviceId,
+          delivery_tg_hash: String(row.delivery_tg_hash || ""),
           current_key_version: Number(row.current_key_version || 1),
           min_write_key_version: Number(row.min_write_key_version || 1),
           db_epoch_id: String(row.db_epoch_id || ""),
+          catalog_revision_id: Number(row.catalog_revision_id || 0),
         };
       }
     }
@@ -371,24 +383,209 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const row = await rawDb
         .prepare(
-          "SELECT u.user_hash, u.role, u.status, m.current_key_version, m.min_write_key_version, m.db_epoch_id FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+          "SELECT u.user_hash, u.role, u.status, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
         )
-        .bind(userHash)
+        .bind(userHash, reqDeviceId)
         .first();
-      if (row && row.status === "active") {
+      if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
           status: String(row.status),
-          device_id: String(request.headers.get("X-Device-Id") || bodyObj?.device_id || ""),
+          shadow_quarantine: row.status === "shadow_quarantine",
+          device_id: reqDeviceId,
+          delivery_tg_hash: String(row.delivery_tg_hash || ""),
           current_key_version: Number(row.current_key_version || 1),
           min_write_key_version: Number(row.min_write_key_version || 1),
           db_epoch_id: String(row.db_epoch_id || ""),
+          catalog_revision_id: Number(row.catalog_revision_id || 0),
         };
       }
     }
   }
   return null;
+}
+
+const TP_V1_ADMIN_BATCH_MAX_BYTES = 1024 * 1024; // 1 MB
+const TP_V1_CATALOG_HEAD_TTL_MS = 60 * 1000; // 60s
+const TP_V1_CATALOG_SNAP_RAM_TTL_MS = 60 * 1000; // 60s
+const TP_V1_CATALOG_SNAP_RAM_MAX_ENTRIES = 64;
+const TP_V1_BOT_USERNAME_TTL_MS = 10 * 60 * 1000; // 10 min
+const TP_V1_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 min
+const TP_V1_DELIVERY_LRU_MAX = 3;
+const TP_V1_DELIVERY_TTL_MS = 6 * 60 * 60 * 1000; // 6h
+const TP_V1_CHANNEL_WRITE_MIN_INTERVAL_MS = 3200; // >= 3.2s channel pacing
+
+let tpV1CatalogHeadCache = {
+  expiresAt: 0,
+  db_epoch_id: "",
+  catalog_head_rev: 0,
+  current_key_version: 1,
+  min_write_key_version: 1,
+};
+const tpV1CatalogSnapRamCache = new Map();
+let tpV1BotUsernameCache = { expiresAt: 0, username: "", tokenSig: "" };
+const tpV1IdempotencyCache = new Map();
+const tpV1SourceScrapingMap = new Map();
+const tpV1ChannelWritePacingMap = new Map();
+let tpV1BotBridgeFloodUntil = 0;
+
+function tpV1InvalidateCatalogHeadCache() {
+  tpV1CatalogHeadCache.expiresAt = 0;
+  tpV1CatalogSnapRamCache.clear();
+}
+
+async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
+  const now = Date.now();
+  if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
+    return tpV1CatalogHeadCache;
+  }
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const meta = await rawDb
+    .prepare(
+      "SELECT db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1"
+    )
+    .first();
+  tpV1CatalogHeadCache = {
+    expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+    db_epoch_id: String(meta?.db_epoch_id || fallbackCaller?.db_epoch_id || "ep_default"),
+    catalog_head_rev: Number(meta?.catalog_revision_id ?? fallbackCaller?.catalog_revision_id ?? 0),
+    current_key_version: Number(meta?.current_key_version || fallbackCaller?.current_key_version || 1),
+    min_write_key_version: Number(meta?.min_write_key_version || fallbackCaller?.min_write_key_version || 1),
+  };
+  return tpV1CatalogHeadCache;
+}
+
+function tpV1PutCatalogSnapRam(cacheKey, jsonString, etag) {
+  const now = Date.now();
+  for (const [k, v] of tpV1CatalogSnapRamCache.entries()) {
+    if (v.expiresAt <= now) tpV1CatalogSnapRamCache.delete(k);
+  }
+  while (tpV1CatalogSnapRamCache.size >= TP_V1_CATALOG_SNAP_RAM_MAX_ENTRIES) {
+    const oldestKey = tpV1CatalogSnapRamCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    tpV1CatalogSnapRamCache.delete(oldestKey);
+  }
+  tpV1CatalogSnapRamCache.set(cacheKey, {
+    jsonString,
+    etag,
+    expiresAt: now + TP_V1_CATALOG_SNAP_RAM_TTL_MS,
+  });
+}
+
+function tpV1GetCatalogSnapRam(cacheKey) {
+  const entry = tpV1CatalogSnapRamCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tpV1CatalogSnapRamCache.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function tpV1RandomHex(byteLen = 8) {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return tpV1BytesToHex(buf);
+}
+
+async function tpV1ResolveActiveBotUsername(env) {
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  const envFallback = String(
+    env?.BOT_USERNAME || env?.TELEGRAM_BOT_USERNAME || env?.ACTIVE_BOT_USERNAME || ""
+  )
+    .trim()
+    .replace(/^@/, "");
+  const now = Date.now();
+  const tokenPrefix = botToken.slice(0, 12);
+  if (
+    tpV1BotUsernameCache.expiresAt > now &&
+    tpV1BotUsernameCache.username &&
+    tpV1BotUsernameCache.tokenSig === tokenPrefix
+  ) {
+    return tpV1BotUsernameCache.username;
+  }
+  if (!botToken) {
+    return envFallback;
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+      method: "GET",
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const uname = String(data?.result?.username || "")
+        .trim()
+        .replace(/^@/, "");
+      if (uname) {
+        tpV1BotUsernameCache = {
+          expiresAt: now + TP_V1_BOT_USERNAME_TTL_MS,
+          username: uname,
+          tokenSig: tokenPrefix,
+        };
+        return uname;
+      }
+    }
+  } catch {}
+  return tpV1BotUsernameCache.username || envFallback;
+}
+
+function tpV1EvaluateSeriesScrapingBudget(userHash, mediaId) {
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxDistinctMediaPerMin = 40;
+  const key = String(userHash || "anon");
+  const seriesGroupKey = String(mediaId || "").trim();
+  let state = tpV1SourceScrapingMap.get(key);
+  if (!state || now >= state.resetAt) {
+    state = {
+      resetAt: now + windowMs,
+      distinctMediaIds: new Set(),
+    };
+    tpV1SourceScrapingMap.set(key, state);
+  }
+  // Binge-watching protection: multiple episodes of the SAME media_id share 1 group key
+  if (state.distinctMediaIds.has(seriesGroupKey)) {
+    return { ok: true, retryAfterMs: 0 };
+  }
+  if (state.distinctMediaIds.size >= maxDistinctMediaPerMin) {
+    const retryAfterMs = Math.max(1000, state.resetAt - now);
+    return { ok: false, retryAfterMs };
+  }
+  state.distinctMediaIds.add(seriesGroupKey);
+  while (tpV1SourceScrapingMap.size > 500) {
+    const oldest = tpV1SourceScrapingMap.keys().next().value;
+    if (oldest === undefined) break;
+    tpV1SourceScrapingMap.delete(oldest);
+  }
+  return { ok: true, retryAfterMs: 0 };
+}
+
+function tpV1GetIdempotentResponse(cacheScopeKey) {
+  const entry = tpV1IdempotencyCache.get(cacheScopeKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tpV1IdempotencyCache.delete(cacheScopeKey);
+    return null;
+  }
+  return entry;
+}
+
+function tpV1SetIdempotentResponse(cacheScopeKey, status, payload) {
+  const now = Date.now();
+  for (const [k, v] of tpV1IdempotencyCache.entries()) {
+    if (v.expiresAt <= now) tpV1IdempotencyCache.delete(k);
+  }
+  while (tpV1IdempotencyCache.size >= 500) {
+    const oldest = tpV1IdempotencyCache.keys().next().value;
+    if (oldest === undefined) break;
+    tpV1IdempotencyCache.delete(oldest);
+  }
+  tpV1IdempotencyCache.set(cacheScopeKey, {
+    status,
+    payload,
+    expiresAt: now + TP_V1_IDEMPOTENCY_TTL_MS,
+  });
 }
 
 async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes) {
@@ -445,7 +642,6 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
 }
 
 async function handleTeleportV1CoreRequest(request, url, env, ctx) {
-  void ctx;
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
@@ -458,9 +654,18 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
     return null;
   }
 
+  const isLazySourcesRoute = /^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/.test(pathname);
   const isTeleportRoute =
     pathname === "/health" ||
     pathname === "/api/auth/tma-session" ||
+    pathname === "/api/catalog/sync" ||
+    pathname === "/api/tma/vault/config" ||
+    pathname === "/api/devices/self/delivery-target" ||
+    pathname === "/api/user/state" ||
+    pathname === "/api/user/progress" ||
+    pathname === "/api/user/watchlist" ||
+    pathname === "/api/stream/request-chunk" ||
+    isLazySourcesRoute ||
     pathname.startsWith("/api/v1/");
   if (!isTeleportRoute) {
     return null;
@@ -1472,16 +1677,35 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
     });
   }
 
-  // 9. Admin Ed25519 Gate, Member Grant & 2-Phase Key Rotation
+  // 9. Admin Ed25519 Gate, Member Grant, 2-Phase Key Rotation & Signed Batch Ingest
   if (pathname.startsWith("/api/v1/admin/")) {
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
+    const contentLengthHeader = Number(request.headers.get("Content-Length") || 0);
+    if (contentLengthHeader > TP_V1_ADMIN_BATCH_MAX_BYTES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_ADMIN_BATCH_MAX_BYTES },
+        413
+      );
+    }
     const rawBodyBuf =
       method === "GET" || method === "HEAD"
         ? new Uint8Array(0)
         : new Uint8Array(await request.arrayBuffer());
+    if (rawBodyBuf.byteLength > TP_V1_ADMIN_BATCH_MAX_BYTES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_ADMIN_BATCH_MAX_BYTES },
+        413
+      );
+    }
     const gate = await tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBuf);
     if (!gate.ok) {
       return tpV1JsonResponse(
@@ -1497,7 +1721,212 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
     if (rawBodyBuf.byteLength > 0) {
       try {
         body = JSON.parse(new TextDecoder().decode(rawBodyBuf));
-      } catch {}
+      } catch {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_JSON_BODY" },
+          400
+        );
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/batch") {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const meta = await rawDb
+        .prepare(
+          "SELECT db_epoch_id, current_key_version, min_write_key_version, catalog_revision_id FROM system_meta WHERE id = 1"
+        )
+        .first();
+      const currentKeyVer = Number(meta?.current_key_version || 1);
+      const minWriteKeyVer = Number(meta?.min_write_key_version || 1);
+      const reqKeyVersion = Number(
+        body?.key_version !== undefined ? body.key_version : currentKeyVer
+      );
+      if (!Number.isInteger(reqKeyVersion) || reqKeyVersion < minWriteKeyVer) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "KEY_VERSION_STALE",
+            current_key_version: currentKeyVer,
+            min_write_key_version: minWriteKeyVer,
+          },
+          409
+        );
+      }
+
+      const storageChannels = Array.isArray(body?.storage_channels)
+        ? body.storage_channels
+        : [];
+      const catalogItems = Array.isArray(body?.catalog_items)
+        ? body.catalog_items
+        : [];
+      const sourceItems = Array.isArray(body?.source_items)
+        ? body.source_items
+        : [];
+
+      const now = Date.now();
+      let newRev = Number(meta?.catalog_revision_id || 0) + 1;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const revRow = await rawDb
+          .prepare(
+            "UPDATE system_meta SET catalog_revision_id = catalog_revision_id + 1, updated_at = ?1 WHERE id = 1 RETURNING catalog_revision_id"
+          )
+          .bind(now)
+          .first();
+        if (revRow && Number.isFinite(Number(revRow.catalog_revision_id))) {
+          newRev = Number(revRow.catalog_revision_id);
+        }
+      } catch {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "UPDATE system_meta SET catalog_revision_id = catalog_revision_id + 1, updated_at = ?1 WHERE id = 1"
+          )
+          .bind(now)
+          .run();
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const checkMeta = await rawDb
+          .prepare("SELECT catalog_revision_id FROM system_meta WHERE id = 1")
+          .first();
+        if (checkMeta && Number.isFinite(Number(checkMeta.catalog_revision_id))) {
+          newRev = Number(checkMeta.catalog_revision_id);
+        }
+      }
+
+      const stmts = [];
+      let channelsUpserted = 0;
+      let catalogUpserted = 0;
+      let sourcesUpserted = 0;
+
+      for (const ch of storageChannels) {
+        const rawChannelId = String(
+          typeof ch === "string" || typeof ch === "number" ? ch : ch?.channel_id || ""
+        ).trim();
+        if (!rawChannelId.startsWith("-100")) continue;
+        const zone = String(ch?.zone || "eu-central").trim() || "eu-central";
+        const accountSlot = Math.max(1, Number(ch?.account_slot || 1));
+        const dcId = Math.max(1, Number(ch?.dc_id || 2));
+        const isActive = ch?.is_active === 0 || ch?.is_active === false ? 0 : 1;
+        stmts.push(
+          rawDb
+            .prepare(
+              "INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at) VALUES (?1, 'storage', ?2, ?3, ?4, ?5, 'healthy', 0, ?6) ON CONFLICT(channel_id) DO UPDATE SET role = 'storage', zone = excluded.zone, account_slot = excluded.account_slot, dc_id = excluded.dc_id, is_active = excluded.is_active"
+            )
+            .bind(rawChannelId, zone, accountSlot, dcId, isActive, now)
+        );
+        channelsUpserted += 1;
+      }
+
+      for (const item of catalogItems) {
+        if (!item || typeof item !== "object") continue;
+        const tmdbId = Number(item.tmdb_id || 0);
+        const mediaType = item.media_type === "tv" ? "tv" : "movie";
+        const mediaId = String(
+          item.media_id || (mediaType === "tv" ? `s_${tmdbId}` : `m_${tmdbId}`)
+        ).trim();
+        if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
+        const itemKeyVer = Number(item.key_version || reqKeyVersion);
+        if (itemKeyVer < minWriteKeyVer) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: false,
+              error: "KEY_VERSION_STALE",
+              current_key_version: currentKeyVer,
+              min_write_key_version: minWriteKeyVer,
+            },
+            409
+          );
+        }
+        const isDeleted = item.is_deleted === 1 || item.is_deleted === true ? 1 : 0;
+        const encryptedMeta = String(item.encrypted_meta_b64u || "").trim();
+        if (!encryptedMeta && !isDeleted) continue;
+        stmts.push(
+          rawDb
+            .prepare(
+              "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at"
+            )
+            .bind(
+              mediaId,
+              tmdbId,
+              mediaType,
+              newRev,
+              itemKeyVer,
+              isDeleted,
+              encryptedMeta,
+              now
+            )
+        );
+        catalogUpserted += 1;
+      }
+
+      for (const src of sourceItems) {
+        if (!src || typeof src !== "object") continue;
+        const tmdbId = Number(src.tmdb_id || 0);
+        const season = Math.max(0, Number(src.season || 0));
+        const episode = Math.max(0, Number(src.episode || 0));
+        const mediaId = String(
+          src.media_id || (season > 0 || episode > 0 ? `s_${tmdbId}` : `m_${tmdbId}`)
+        ).trim();
+        if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
+        const srcKeyVer = Number(src.key_version || reqKeyVersion);
+        if (srcKeyVer < minWriteKeyVer) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: false,
+              error: "KEY_VERSION_STALE",
+              current_key_version: currentKeyVer,
+              min_write_key_version: minWriteKeyVer,
+            },
+            409
+          );
+        }
+        const isDeleted = src.is_deleted === 1 || src.is_deleted === true ? 1 : 0;
+        const encryptedSources = String(src.encrypted_sources_b64u || "").trim();
+        if (!encryptedSources && !isDeleted) continue;
+        stmts.push(
+          rawDb
+            .prepare(
+              "INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at"
+            )
+            .bind(
+              mediaId,
+              tmdbId,
+              season,
+              episode,
+              newRev,
+              srcKeyVer,
+              isDeleted,
+              encryptedSources,
+              now
+            )
+        );
+        sourcesUpserted += 1;
+      }
+
+      if (stmts.length > 0) {
+        await d1BatchChunked(rawDb, stmts);
+      }
+      tpV1InvalidateCatalogHeadCache();
+
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        revision_id: newRev,
+        catalog_upserted: catalogUpserted,
+        sources_upserted: sourcesUpserted,
+        channels_upserted: channelsUpserted,
+      });
     }
 
     if (method === "GET" && pathname === "/api/v1/admin/devices-directory") {
@@ -1732,6 +2161,7 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
             )
             .bind(targetKeyVersion, minWriteVersion, now),
         ]);
+        tpV1InvalidateCatalogHeadCache();
 
         return tpV1JsonResponse(request, url, env, {
           ok: true,
@@ -1749,6 +2179,1014 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         400
       );
     }
+  }
+
+  // 10. Cursor-Paginated Delta-Sync (GET /api/catalog/sync & /api/v1/catalog/sync)
+  if (
+    method === "GET" &&
+    (pathname === "/api/catalog/sync" || pathname === "/api/v1/catalog/sync")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+
+    const sinceRevision = Math.max(0, Number(url.searchParams.get("since_revision") || 0));
+    const hasCursorRev = url.searchParams.has("cursor_rev");
+    const hasCursorId = url.searchParams.has("cursor_id");
+    const rawCursorRev = hasCursorRev
+      ? Math.max(0, Number(url.searchParams.get("cursor_rev") || 0))
+      : 0;
+    const rawCursorId = hasCursorId
+      ? String(url.searchParams.get("cursor_id") || "").trim()
+      : "";
+
+    const headMeta = await tpV1GetCatalogHeadMeta(rawDb, caller);
+    const dbEpochId = headMeta.db_epoch_id || caller.db_epoch_id || "ep_default";
+    const catalogHeadRev = Number(headMeta.catalog_head_rev || 0);
+    const currentKeyVersion = Number(headMeta.current_key_version || caller.current_key_version || 1);
+    const minWriteKeyVersion = Number(headMeta.min_write_key_version || caller.min_write_key_version || 1);
+
+    const cacheKey = `https://internal.cache/snap/${encodeURIComponent(dbEpochId)}/${catalogHeadRev}/${sinceRevision}/${rawCursorRev}/${encodeURIComponent(rawCursorId || "_")}`;
+    const canonicalEtag = `W/"tp1-${dbEpochId}-${catalogHeadRev}-${sinceRevision}-${rawCursorRev}-${rawCursorId || "_"}"`;
+
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    if (
+      ifNoneMatch &&
+      (ifNoneMatch === canonicalEtag ||
+        ifNoneMatch.replace(/^W\//, "") === canonicalEtag.replace(/^W\//, ""))
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": canonicalEtag,
+        }),
+      });
+    }
+
+    // 1. Check 60s Isolate-RAM Cache
+    const ramHit = tpV1GetCatalogSnapRam(cacheKey);
+    if (ramHit) {
+      return new Response(ramHit.jsonString, {
+        status: 200,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": ramHit.etag || canonicalEtag,
+        }),
+      });
+    }
+
+    // 2. Check Cloudflare Edge Cache (caches.default)
+    const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+    if (edgeCache) {
+      try {
+        const edgeHit = await edgeCache.match(cacheKey);
+        if (edgeHit) {
+          const cachedText = await edgeHit.text();
+          tpV1PutCatalogSnapRam(cacheKey, cachedText, canonicalEtag);
+          return new Response(cachedText, {
+            status: 200,
+            headers: tpV1BuildHeaders(request, url, env, {
+              "Cache-Control": "private, no-store",
+              "ETag": canonicalEtag,
+            }),
+          });
+        }
+      } catch {}
+    }
+
+    // 3. Covering-Index Query on idx_media_catalog_revision (revision_id, media_id, ...)
+    const boundRev =
+      rawCursorRev > 0
+        ? Math.max(sinceRevision, rawCursorRev)
+        : sinceRevision;
+    const boundId =
+      rawCursorRev > 0 || rawCursorId
+        ? rawCursorId
+        : sinceRevision > 0
+          ? "\uffff"
+          : "";
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const res = await rawDb
+      .prepare(
+        "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id > ?1) OR (revision_id = ?1 AND media_id > ?2) ORDER BY revision_id ASC, media_id ASC LIMIT 250"
+      )
+      .bind(boundRev, boundId)
+      .all();
+
+    const rows = (res?.results || []).map((r) => ({
+      media_id: String(r.media_id),
+      tmdb_id: Number(r.tmdb_id),
+      media_type: String(r.media_type),
+      revision_id: Number(r.revision_id),
+      key_version: Number(r.key_version),
+      is_deleted: Number(r.is_deleted || 0),
+      encrypted_meta_b64u: String(r.encrypted_meta_b64u || ""),
+      updated_at: Number(r.updated_at || 0),
+    }));
+
+    const hasMore = rows.length === 250;
+    const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
+    const nextCursor = lastRow
+      ? {
+          cursor_rev: Number(lastRow.revision_id),
+          cursor_id: String(lastRow.media_id),
+        }
+      : {
+          cursor_rev: catalogHeadRev,
+          cursor_id: rawCursorId,
+        };
+
+    const snapshotPayload = {
+      ok: true,
+      db_epoch_id: dbEpochId,
+      catalog_head_rev: catalogHeadRev,
+      current_key_version: currentKeyVersion,
+      min_write_key_version: minWriteKeyVersion,
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      items: rows,
+    };
+    const jsonString = JSON.stringify(snapshotPayload);
+
+    tpV1PutCatalogSnapRam(cacheKey, jsonString, canonicalEtag);
+    if (edgeCache) {
+      const putPromise = edgeCache
+        .put(
+          cacheKey,
+          new Response(jsonString, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=86400",
+              "ETag": canonicalEtag,
+            },
+          })
+        )
+        .catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(putPromise);
+      }
+    }
+
+    return new Response(jsonString, {
+      status: 200,
+      headers: tpV1BuildHeaders(request, url, env, {
+        "Cache-Control": "private, no-store",
+        "ETag": canonicalEtag,
+      }),
+    });
+  }
+
+  // 11. Lazy Sources (GET /api/media/:media_id/sources?season=0&episode=0)
+  if (method === "GET" && isLazySourcesRoute) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+
+    const match = pathname.match(/^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/);
+    const mediaId = decodeURIComponent(String(match?.[1] || "")).trim();
+    if (!mediaId) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "MEDIA_ID_REQUIRED" },
+        400
+      );
+    }
+
+    // Anti-Scraping-Budget using media_id as series group key (binge-watching safe)
+    const budget = tpV1EvaluateSeriesScrapingBudget(caller.user_hash, mediaId);
+    if (!budget.ok) {
+      const retrySec = Math.max(1, Math.ceil(budget.retryAfterMs / 1000));
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: budget.retryAfterMs },
+        429,
+        { "Retry-After": String(retrySec) }
+      );
+    }
+
+    const hasSeason = url.searchParams.has("season");
+    const seasonParam = hasSeason ? Number(url.searchParams.get("season")) : -1;
+    const episodeParam = url.searchParams.has("episode")
+      ? Number(url.searchParams.get("episode"))
+      : 0;
+
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        media_id: mediaId,
+        season: seasonParam < 0 ? 0 : seasonParam,
+        episode: episodeParam,
+        items: [],
+        sources: [],
+      });
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const res = await rawDb
+      .prepare(
+        "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND (?2 < 0 OR (season = ?2 AND episode = ?3)) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+      )
+      .bind(mediaId, seasonParam, episodeParam)
+      .all();
+
+    const rows = (res?.results || []).map((r) => ({
+      media_id: String(r.media_id),
+      tmdb_id: Number(r.tmdb_id),
+      season: Number(r.season || 0),
+      episode: Number(r.episode || 0),
+      revision_id: Number(r.revision_id),
+      key_version: Number(r.key_version),
+      encrypted_sources_b64u: String(r.encrypted_sources_b64u || ""),
+      updated_at: Number(r.updated_at || 0),
+    }));
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      media_id: mediaId,
+      season: seasonParam < 0 ? 0 : seasonParam,
+      episode: episodeParam,
+      items: rows,
+      sources: rows,
+      ...(rows.length === 1
+        ? {
+            revision_id: rows[0].revision_id,
+            key_version: rows[0].key_version,
+            encrypted_sources_b64u: rows[0].encrypted_sources_b64u,
+          }
+        : {}),
+    });
+  }
+
+  // 12. TMA Vault Config (GET /api/tma/vault/config & /api/v1/tma/vault/config)
+  if (
+    method === "GET" &&
+    (pathname === "/api/tma/vault/config" || pathname === "/api/v1/tma/vault/config")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const meta = await rawDb
+      .prepare(
+        "SELECT current_key_version, min_write_key_version, min_supported_app_version, client_api_version, ingest_pub_key, beacon_chat_id FROM system_meta WHERE id = 1"
+      )
+      .first();
+
+    const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      api_id: Number(env?.TG_API_ID || env?.TELEGRAM_API_ID || 0),
+      api_hash: String(env?.TG_API_HASH || env?.TELEGRAM_API_HASH || ""),
+      active_bot_username: activeBotUsername,
+      admin_ed25519_pubkey: String(
+        env?.ADMIN_ED25519_PUBLIC_KEY || meta?.ingest_pub_key || ""
+      ),
+      beacon_chat_id: String(env?.BEACON_CHAT_ID || meta?.beacon_chat_id || ""),
+      client_api_version: Number(meta?.client_api_version || 1),
+      min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
+      current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
+    });
+  }
+
+  // 13. Second-Account Delivery Target (POST /api/devices/self/delivery-target)
+  if (
+    method === "POST" &&
+    (pathname === "/api/devices/self/delivery-target" ||
+      pathname === "/api/v1/devices/self/delivery-target")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const deviceId = String(
+      caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || ""
+    ).trim();
+    const deliveryTgIdRaw = String(body?.delivery_tg_id ?? "").trim();
+    if (!deviceId || !deliveryTgIdRaw) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_ID_AND_DELIVERY_TG_ID_REQUIRED" },
+        400
+      );
+    }
+
+    // Zero-Knowledge: compute HMAC-SHA256(USER_ID_PEPPER, String(delivery_tg_id)) in RAM & discard plaintext
+    const deliveryTgHash = await tpV1ComputeUserHash(env, deliveryTgIdRaw);
+    const now = Date.now();
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const updRes = await rawDb
+      .prepare(
+        "UPDATE user_devices SET delivery_tg_hash = ?1, last_seen_at = ?2 WHERE user_hash = ?3 AND device_id = ?4 AND revoked_at IS NULL"
+      )
+      .bind(deliveryTgHash, now, caller.user_hash, deviceId)
+      .run();
+
+    if (Number(updRes?.meta?.changes ?? 1) === 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "ACTIVE_DEVICE_NOT_FOUND" },
+        404
+      );
+    }
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      user_hash: caller.user_hash,
+      device_id: deviceId,
+      delivery_tg_hash: deliveryTgHash,
+    });
+  }
+
+  // 14. Fine-Grained Watch Progress & Watchlist (GET /api/user/state, POST /api/user/progress, POST /api/user/watchlist)
+  if (
+    method === "GET" &&
+    (pathname === "/api/user/state" || pathname === "/api/v1/user/state")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+
+    const profileId =
+      String(url.searchParams.get("profile_id") || "default").trim() || "default";
+    const sinceRevision = Math.max(0, Number(url.searchParams.get("since_revision") || 0));
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const progressRes = await rawDb
+      .prepare(
+        "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND revision_id > ?3 ORDER BY revision_id ASC"
+      )
+      .bind(caller.user_hash, profileId, sinceRevision)
+      .all();
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const watchlistRes = await rawDb
+      .prepare(
+        "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND revision_id > ?3 ORDER BY revision_id ASC"
+      )
+      .bind(caller.user_hash, profileId, sinceRevision)
+      .all();
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      user_hash: caller.user_hash,
+      profile_id: profileId,
+      db_epoch_id: caller.db_epoch_id,
+      current_key_version: caller.current_key_version,
+      watch_progress: (progressRes?.results || []).map((r) => ({
+        profile_id: String(r.profile_id || "default"),
+        media_id: String(r.media_id),
+        season: Number(r.season || 0),
+        episode: Number(r.episode || 0),
+        revision_id: Number(r.revision_id),
+        key_version: Number(r.key_version),
+        encrypted_state_b64u: String(r.encrypted_state_b64u || ""),
+        updated_at: Number(r.updated_at || 0),
+      })),
+      watchlist: (watchlistRes?.results || []).map((r) => ({
+        profile_id: String(r.profile_id || "default"),
+        media_id: String(r.media_id),
+        revision_id: Number(r.revision_id),
+        key_version: Number(r.key_version),
+        is_deleted: Number(r.is_deleted || 0),
+        encrypted_item_b64u: String(r.encrypted_item_b64u || ""),
+        updated_at: Number(r.updated_at || 0),
+      })),
+    });
+  }
+
+  if (
+    method === "POST" &&
+    (pathname === "/api/user/progress" ||
+      pathname === "/api/v1/user/progress" ||
+      pathname === "/api/user/watchlist" ||
+      pathname === "/api/v1/user/watchlist")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+
+    const isProgress = pathname.endsWith("/progress");
+    const idemKey = String(
+      request.headers.get("X-Idempotency-Key") || body?.idempotency_key || ""
+    ).trim();
+    const idemCacheKey = idemKey
+      ? `${caller.user_hash}:${isProgress ? "progress" : "watchlist"}:${idemKey}`
+      : "";
+    if (idemCacheKey) {
+      const cached = tpV1GetIdempotentResponse(idemCacheKey);
+      if (cached) {
+        return tpV1JsonResponse(request, url, env, cached.payload, cached.status);
+      }
+    }
+
+    const profileId = String(body?.profile_id || "default").trim() || "default";
+    const mediaId = String(body?.media_id || "").trim();
+    const keyVersion = Number(body?.key_version || caller.current_key_version || 1);
+    const baseRevisionId = Number(
+      body?.base_revision_id ?? body?.client_base_revision_id ?? 0
+    );
+
+    if (!mediaId || !Number.isInteger(baseRevisionId) || baseRevisionId < 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_USER_STATE_FIELDS" },
+        400
+      );
+    }
+
+    if (keyVersion < caller.min_write_key_version) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "KEY_VERSION_STALE",
+          current_key_version: caller.current_key_version,
+          min_write_key_version: caller.min_write_key_version,
+        },
+        409
+      );
+    }
+
+    const now = Date.now();
+    const clientTsRaw = Number(body?.updated_at ?? body?.client_updated_at);
+    const clampedUpdatedAt = Math.min(
+      Number.isFinite(clientTsRaw) && clientTsRaw > 0 ? clientTsRaw : now,
+      now + 60000
+    );
+
+    if (isProgress) {
+      const season = Math.max(0, Number(body?.season || 0));
+      const episode = Math.max(0, Number(body?.episode || 0));
+      const encryptedState = String(body?.encrypted_state_b64u || "").trim();
+      if (!encryptedState) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "ENCRYPTED_STATE_REQUIRED" },
+          400
+        );
+      }
+
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const existing = await rawDb
+        .prepare(
+          "SELECT user_hash, profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3 AND season = ?4 AND episode = ?5"
+        )
+        .bind(caller.user_hash, profileId, mediaId, season, episode)
+        .first();
+
+      const serverRev = existing ? Number(existing.revision_id) : 0;
+      if (serverRev !== baseRevisionId) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "VERSION_CONFLICT",
+            db_epoch_id: caller.db_epoch_id,
+            server_revision_id: serverRev,
+            server_row: existing
+              ? {
+                  profile_id: String(existing.profile_id || "default"),
+                  media_id: String(existing.media_id),
+                  season: Number(existing.season || 0),
+                  episode: Number(existing.episode || 0),
+                  revision_id: serverRev,
+                  key_version: Number(existing.key_version),
+                  encrypted_state_b64u: String(existing.encrypted_state_b64u || ""),
+                  updated_at: Number(existing.updated_at || 0),
+                }
+              : null,
+          },
+          409
+        );
+      }
+
+      const newRev = serverRev + 1;
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "INSERT INTO watch_progress (user_hash, profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(user_hash, profile_id, media_id, season, episode) DO UPDATE SET revision_id = excluded.revision_id, key_version = excluded.key_version, encrypted_state_b64u = excluded.encrypted_state_b64u, updated_at = excluded.updated_at"
+        )
+        .bind(
+          caller.user_hash,
+          profileId,
+          mediaId,
+          season,
+          episode,
+          newRev,
+          keyVersion,
+          encryptedState,
+          clampedUpdatedAt
+        )
+        .run();
+
+      const respPayload = {
+        ok: true,
+        profile_id: profileId,
+        media_id: mediaId,
+        season,
+        episode,
+        revision_id: newRev,
+        key_version: keyVersion,
+        updated_at: clampedUpdatedAt,
+      };
+      if (idemCacheKey) {
+        tpV1SetIdempotentResponse(idemCacheKey, 200, respPayload);
+      }
+      return tpV1JsonResponse(request, url, env, respPayload);
+    } else {
+      const isDeleted = body?.is_deleted === 1 || body?.is_deleted === true ? 1 : 0;
+      const encryptedItem = String(body?.encrypted_item_b64u || "").trim();
+      if (!encryptedItem && !isDeleted) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "ENCRYPTED_ITEM_REQUIRED" },
+          400
+        );
+      }
+
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const existing = await rawDb
+        .prepare(
+          "SELECT user_hash, profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3"
+        )
+        .bind(caller.user_hash, profileId, mediaId)
+        .first();
+
+      const serverRev = existing ? Number(existing.revision_id) : 0;
+      if (serverRev !== baseRevisionId) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "VERSION_CONFLICT",
+            db_epoch_id: caller.db_epoch_id,
+            server_revision_id: serverRev,
+            server_row: existing
+              ? {
+                  profile_id: String(existing.profile_id || "default"),
+                  media_id: String(existing.media_id),
+                  revision_id: serverRev,
+                  key_version: Number(existing.key_version),
+                  is_deleted: Number(existing.is_deleted || 0),
+                  encrypted_item_b64u: String(existing.encrypted_item_b64u || ""),
+                  updated_at: Number(existing.updated_at || 0),
+                }
+              : null,
+          },
+          409
+        );
+      }
+
+      const newRev = serverRev + 1;
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "INSERT INTO watchlist (user_hash, profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(user_hash, profile_id, media_id) DO UPDATE SET revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_item_b64u = excluded.encrypted_item_b64u, updated_at = excluded.updated_at"
+        )
+        .bind(
+          caller.user_hash,
+          profileId,
+          mediaId,
+          newRev,
+          keyVersion,
+          isDeleted,
+          encryptedItem,
+          clampedUpdatedAt
+        )
+        .run();
+
+      const respPayload = {
+        ok: true,
+        profile_id: profileId,
+        media_id: mediaId,
+        revision_id: newRev,
+        key_version: keyVersion,
+        is_deleted: isDeleted,
+        updated_at: clampedUpdatedAt,
+      };
+      if (idemCacheKey) {
+        tpV1SetIdempotentResponse(idemCacheKey, 200, respPayload);
+      }
+      return tpV1JsonResponse(request, url, env, respPayload);
+    }
+  }
+
+  // 15. Hardened Bot-Chat-Bridge (POST /api/stream/request-chunk & /api/v1/stream/request-chunk)
+  if (
+    method === "POST" &&
+    (pathname === "/api/stream/request-chunk" ||
+      pathname === "/api/v1/stream/request-chunk")
+  ) {
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+
+    const sourceId = String(body?.source_id || "").trim();
+    const chunkIndex = Number(body?.chunk_index ?? -1);
+    const sourceChatId = String(body?.source_chat_id || "").trim();
+    const sourceMessageId = Number(body?.source_message_id || 0);
+    const targetChatId = String(body?.target_chat_id || "").trim();
+    const deviceId = String(
+      caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || "default"
+    ).trim();
+
+    if (
+      !sourceId ||
+      !Number.isInteger(chunkIndex) ||
+      chunkIndex < 0 ||
+      !sourceChatId ||
+      !Number.isInteger(sourceMessageId) ||
+      sourceMessageId <= 0 ||
+      !targetChatId
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "REQUEST_CHUNK_FIELDS_MISSING" },
+        400
+      );
+    }
+
+    // 1. Storage-Allowlist: source_chat_id MUST be in storage_channels with role = 'storage' AND is_active = 1
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const allowedChannel = await rawDb
+      .prepare(
+        "SELECT channel_id FROM storage_channels WHERE channel_id = ?1 AND role = 'storage' AND is_active = 1"
+      )
+      .bind(sourceChatId)
+      .first();
+    if (!allowedChannel) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "FORBIDDEN_SOURCE_CHANNEL" },
+        403
+      );
+    }
+
+    // 2. Zero-Knowledge Target Check: HMAC-SHA256(USER_ID_PEPPER, String(target_chat_id))
+    const targetChatHash = await tpV1ComputeUserHash(env, targetChatId);
+    let deviceDeliveryHash = caller.delivery_tg_hash || "";
+    if (!deviceDeliveryHash && deviceId && deviceId !== "default") {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const devRow = await rawDb
+        .prepare(
+          "SELECT delivery_tg_hash FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
+        )
+        .bind(caller.user_hash, deviceId)
+        .first();
+      deviceDeliveryHash = String(devRow?.delivery_tg_hash || "");
+    }
+
+    const matchesPrimaryUser = tpV1TimingSafeEqualStr(targetChatHash, caller.user_hash);
+    const matchesDeliveryAccount =
+      Boolean(deviceDeliveryHash) &&
+      tpV1TimingSafeEqualStr(targetChatHash, deviceDeliveryHash);
+    if (!matchesPrimaryUser && !matchesDeliveryAccount) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "TARGET_CHAT_MISMATCH" },
+        403
+      );
+    }
+
+    const now = Date.now();
+    const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
+
+    // 3. LRU-3 Idempotency on (user_hash, device_id, source_id, chunk_index)
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const existingChunk = await rawDb
+      .prepare(
+        "SELECT correlation_tag, bot_username, target_chat_hash, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+      )
+      .bind(caller.user_hash, deviceId, sourceId, chunkIndex)
+      .first();
+
+    if (
+      existingChunk &&
+      String(existingChunk.target_chat_hash) === targetChatHash &&
+      now - Number(existingChunk.created_at || existingChunk.last_used_at || 0) <
+        TP_V1_DELIVERY_TTL_MS
+    ) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = ?5"
+        )
+        .bind(now, caller.user_hash, deviceId, sourceId, chunkIndex)
+        .run();
+
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        correlation_tag: String(existingChunk.correlation_tag),
+        bot_username: String(existingChunk.bot_username || activeBotUsername),
+        reused: true,
+      });
+    }
+
+    // 4. 429 Circuit-Breaker & Pacing (>= 3.2s for channel writes + Isolate Anti-Spam slot)
+    if (tpV1BotBridgeFloodUntil > now) {
+      const retryAfterMs = Math.max(1000, tpV1BotBridgeFloodUntil - now);
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
+        429,
+        { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) }
+      );
+    }
+
+    if (targetChatId.startsWith("-")) {
+      const lastChannelWrite = tpV1ChannelWritePacingMap.get(targetChatId) || 0;
+      const elapsed = now - lastChannelWrite;
+      if (elapsed < TP_V1_CHANNEL_WRITE_MIN_INTERVAL_MS) {
+        const retryAfterMs = TP_V1_CHANNEL_WRITE_MIN_INTERVAL_MS - elapsed;
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
+          429,
+          { "Retry-After": String(Math.max(1, Math.ceil(retryAfterMs / 1000))) }
+        );
+      }
+    }
+
+    if (typeof evaluateAntiSpamSlot === "function") {
+      const slot = evaluateAntiSpamSlot(targetChatId, "copyMessage", true);
+      if (slot && !slot.canSendNow && Number(slot.waitMs || 0) > 0) {
+        const retryAfterMs = Math.max(1000, Number(slot.waitMs));
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
+          429,
+          { "Retry-After": String(Math.max(1, Math.ceil(retryAfterMs / 1000))) }
+        );
+      }
+    }
+
+    // 5. copyMessage with correlation_tag & disable_notification: true via BOT_TOKEN (NEVER ADMIN_BOT_TOKEN!)
+    const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+    if (!botToken) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "BOT_TOKEN_NOT_CONFIGURED" },
+        503
+      );
+    }
+
+    const correlationTag = `tp:${tpV1RandomHex(8)}`;
+    if (targetChatId.startsWith("-")) {
+      tpV1ChannelWritePacingMap.set(targetChatId, Date.now());
+    }
+
+    let tgHttpStatus = 0;
+    let tgData = null;
+    try {
+      const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: targetChatId,
+          from_chat_id: sourceChatId,
+          message_id: Number(sourceMessageId),
+          caption: correlationTag,
+          disable_notification: true,
+        }),
+      });
+      tgHttpStatus = tgRes.status;
+      tgData = await tgRes.json();
+    } catch (err) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "TELEGRAM_NETWORK_ERROR",
+          message: String(err?.message || err),
+        },
+        502
+      );
+    }
+
+    if (tgHttpStatus === 429 || Number(tgData?.error_code) === 429) {
+      const retryAfterSec = Math.max(
+        1,
+        Number(tgData?.parameters?.retry_after || 5)
+      );
+      const retryAfterMs = retryAfterSec * 1000;
+      tpV1BotBridgeFloodUntil = Date.now() + retryAfterMs + 1000;
+      if (typeof registerAntiSpam429FloodWait === "function") {
+        try {
+          registerAntiSpam429FloodWait(retryAfterSec, targetChatId);
+        } catch {}
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
+        429,
+        { "Retry-After": String(retryAfterSec) }
+      );
+    }
+
+    const deliveredBotMsgId = Number(tgData?.result?.message_id || 0);
+    if (!tgData?.ok || deliveredBotMsgId <= 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "TELEGRAM_COPY_MESSAGE_FAILED",
+          description: String(tgData?.description || ""),
+        },
+        502
+      );
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    await rawDb
+      .prepare(
+        "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+      )
+      .bind(
+        caller.user_hash,
+        deviceId,
+        targetChatHash,
+        sourceId,
+        chunkIndex,
+        correlationTag,
+        activeBotUsername,
+        deliveredBotMsgId,
+        now
+      )
+      .run();
+
+    // 6. Asynchronous LRU-3 Eviction & Telegram deleteMessages via ctx.waitUntil
+    const lruCleanupJob = (async () => {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const allRes = await rawDb
+          .prepare(
+            "SELECT source_id, chunk_index, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 ORDER BY last_used_at DESC"
+          )
+          .bind(caller.user_hash, deviceId)
+          .all();
+        const allRows = allRes?.results || [];
+        const cutoffMs = now - TP_V1_DELIVERY_TTL_MS;
+        const rowsToEvict = [];
+        for (let i = 0; i < allRows.length; i++) {
+          const r = allRows[i];
+          const rowTs = Number(r.last_used_at || r.created_at || 0);
+          if (i >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
+            rowsToEvict.push(r);
+          }
+        }
+        if (rowsToEvict.length === 0) return;
+
+        const delStmts = rowsToEvict.map((r) =>
+          rawDb
+            .prepare(
+              "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+            )
+            .bind(
+              caller.user_hash,
+              deviceId,
+              String(r.source_id),
+              Number(r.chunk_index)
+            )
+        );
+        await d1BatchChunked(rawDb, delStmts);
+
+        const msgIdsToDelete = rowsToEvict
+          .filter(
+            (r) =>
+              String(r.target_chat_hash) === targetChatHash &&
+              Number(r.delivered_bot_msg_id) > 0
+          )
+          .map((r) => Number(r.delivered_bot_msg_id));
+
+        if (msgIdsToDelete.length > 0) {
+          try {
+            await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: targetChatId,
+                message_ids: msgIdsToDelete,
+              }),
+            });
+          } catch {
+            // Cleanly ignore 400 Bad Request (>48h old messages) or network errors
+          }
+        }
+      } catch {}
+    })();
+
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(lruCleanupJob);
+    } else {
+      await lruCleanupJob;
+    }
+
+    // NEVER expose delivered_bot_msg_id to client
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      correlation_tag: correlationTag,
+      bot_username: activeBotUsername,
+    });
   }
 
   return null;
