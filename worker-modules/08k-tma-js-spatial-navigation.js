@@ -1379,6 +1379,12 @@
           currentSpatialEl = el;
           currentSpatialEl.classList.add("spatial-focus");
           _activeSpatialFocusEls.add(currentSpatialEl);
+          if (!el.hasAttribute("tabindex")) {
+            el.setAttribute("tabindex", "0");
+          }
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.rememberFocusedElement === "function") {
+            window.TelePortCatalog.rememberFocusedElement(el);
+          }
           if (_cachedTvElevBoxEl && !document.body.contains(_cachedTvElevBoxEl)) {
             _cachedTvElevBoxEl = null;
           }
@@ -1430,6 +1436,9 @@
         currentSpatialEl = el;
         currentSpatialEl.classList.add("spatial-focus");
         _activeSpatialFocusEls.add(currentSpatialEl);
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.rememberFocusedElement === "function") {
+          window.TelePortCatalog.rememberFocusedElement(el);
+        }
         if (el.closest && el.closest("#topUnifiedBar")) {
           invalidateSpatialTickRectCache();
         }
@@ -8663,6 +8672,17 @@
 
         // Expose globally for inline handlers & other modules
         window.handleTelePortNativeBack = handleTelePortNativeBack;
+        window.__restoreLastFocus = function() {
+          if (currentSpatialEl && document.body && document.body.contains(currentSpatialEl)) {
+            if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(currentSpatialEl, true);
+            try { currentSpatialEl.focus({ preventScroll: false }); } catch (_e) {}
+            return true;
+          }
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.restoreLastFocus === "function") {
+            return window.TelePortCatalog.restoreLastFocus();
+          }
+          return false;
+        };
         window.isRunningInTelePortApkClient = isRunningInTelePortApkClient;
         window.openNativeApkServerSettingsClient = openNativeApkServerSettingsClient;
         window.openApkUpdateDownloadClient = openApkUpdateDownloadClient;

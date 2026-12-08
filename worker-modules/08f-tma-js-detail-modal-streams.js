@@ -54,6 +54,7 @@
           } else {
             const detailBgProbe = new Image();
             detailBgProbe.decoding = "async";
+            detailBgProbe.referrerPolicy = "no-referrer";
             detailBgProbe.onerror = () => {
               const runServerDetailHeal = () => {
                 requestServerCoverHealClient(type, d.id || id, {
@@ -66,6 +67,7 @@
               if (portraitBg && portraitBg !== stageBgProbeUrl) {
                 const localPosterProbe = new Image();
                 localPosterProbe.decoding = "async";
+                localPosterProbe.referrerPolicy = "no-referrer";
                 localPosterProbe.onload = () => applyDetailStageHealedBg(portraitBg);
                 localPosterProbe.onerror = runServerDetailHeal;
                 localPosterProbe.src = portraitBg;
@@ -278,8 +280,8 @@
                   const realPhotoUrl = c.profile_path ? resolvePosterUrlClient(c.profile_path, "w185", "") : "";
                   const spotlightCall = 'openPersonSpotlightOverlayClient(' + (c.id ? Number(c.id) : 'null') + ',\\'' + escJs(cName) + '\\',\\'' + escJs(cRole) + '\\',\\'' + escJs(realPhotoUrl) + '\\')';
                   const imgHtml = realPhotoUrl
-                    ? ('<img class="detail-cast-photo lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(realPhotoUrl) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />')
-                    : ('<img class="detail-cast-photo is-loaded" src="' + esc(fbAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />');
+                    ? ('<img class="detail-cast-photo lazy-cover-img is-loading" referrerpolicy="no-referrer" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(realPhotoUrl) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />')
+                    : ('<img class="detail-cast-photo is-loaded" referrerpolicy="no-referrer" src="' + esc(fbAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" decoding="async" draggable="false" />');
                   return '<div class="detail-cast-card" tabindex="0" onclick="' + spotlightCall + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();' + spotlightCall + ';}" title="Spotlight & Filme mit ' + esc(cName) + ' anzeigen">' +
                     '<div class="detail-cast-photo-wrap">' +
                       imgHtml +
@@ -2617,15 +2619,51 @@
 
       const inFlightTelegramStreamKeys = new Set();
 
+      async function resolveTelePortV1PlaySourcesClient(typeCode, tmdbId, season, episode, prefs = {}) {
+        if (!window.TelePortCatalog || typeof window.TelePortCatalog.fetchMediaSourcesOnPlay !== "function") {
+          return null;
+        }
+        const mediaId = (typeCode === "s" ? "s_" : "m_") + String(tmdbId || "").trim();
+        if (!tmdbId) return null;
+        return window.TelePortCatalog.fetchMediaSourcesOnPlay(
+          mediaId,
+          Number(season || 0),
+          Number(episode || 0),
+          prefs || {}
+        );
+      }
+      window.resolveTelePortV1PlaySourcesClient = resolveTelePortV1PlaySourcesClient;
+
       async function requestTelegramStream(fileId, cleanTitle, quality, extraMeta = null) {
+        const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
+        const isSubtitleOnly = Boolean(metaObj.subtitleOnly);
+
+        // Anti-Scraping Play-Hook: Bei TelePort V1 E2E-Play oder manuellem Qualitätswechsel
+        // wird GET /api/media/:media_id/sources?season=S&episode=E STRIKT erst hier abgerufen
+        // (automatische Bevorzugung von stream_enc === "aes-256-ctr" mit Fallback auf null).
+        if (!isSubtitleOnly && (metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:"))) {
+          const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
+          const tid = metaObj.seriesId || state.activeDetails?.id || "";
+          const v1Res = await resolveTelePortV1PlaySourcesClient(tc, tid, metaObj.season || 0, metaObj.episode || 0, {
+            preferredResolution: quality || "",
+            preferredSourceId: metaObj.preferredSourceId || "",
+            preferredLanguage: metaObj.preferredLanguage || ""
+          }).catch(function() { return null; });
+          if (v1Res && v1Res.ok && v1Res.selection && v1Res.selection.preferred) {
+            window.__lastResolvedTelePortV1Source = v1Res.selection.preferred;
+            if (typeof window.onTelePortV1SourceSelected === "function") {
+              window.onTelePortV1SourceSelected(v1Res);
+              return;
+            }
+          }
+        }
+
         if (!isCurrentUserVip()) {
           showHudToast("🔒 Streams & Qualitäten sind exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
         const prefs = getDeliveryPreferencesClient();
         if (!validateDeliveryTargetBeforeSendClient(prefs)) return;
-        const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
-        const isSubtitleOnly = Boolean(metaObj.subtitleOnly);
         const sendLockKey = String(fileId || "") + "::" + (isSubtitleOnly ? "sub" : "vid");
         if (inFlightTelegramStreamKeys.has(sendLockKey)) {
           showHudToast("⏳ Datei wird bereits an Telegram gesendet...");
@@ -2634,6 +2672,17 @@
         inFlightTelegramStreamKeys.add(sendLockKey);
         if (!isSubtitleOnly && metaObj.seriesId && metaObj.season !== undefined && metaObj.season !== null && metaObj.episode) {
           setSeriesProgress(metaObj.seriesId, metaObj.season, metaObj.episode, metaObj.epName || "");
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.onEpisodeSwitch === "function") {
+            window.TelePortCatalog.onEpisodeSwitch({
+              media_id: "s_" + String(metaObj.seriesId),
+              season: Number(metaObj.season || 0),
+              episode: Number(metaObj.episode || 0),
+              position_sec: 0,
+              duration_sec: 0,
+              title: String(state.activeDetails?.title || cleanTitle || ""),
+              episode_title: String(metaObj.epName || "")
+            }).catch(function() {});
+          }
         }
         const sizeSuffix = metaObj.fileSize ? (" • " + metaObj.fileSize) : "";
         const destLabel = prefs.targetMode === "group"

@@ -205,6 +205,9 @@
         document.addEventListener("DOMContentLoaded", function() {
           syncTelegramSafeAreaInsetsClient(true);
           syncTelegramBackButtonClient();
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.bootstrap === "function") {
+            window.TelePortCatalog.bootstrap().catch(function() {});
+          }
         });
       }
       if (typeof window !== "undefined") {
@@ -700,6 +703,17 @@
       }
 
       function normalizeCompareString(str) {
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.searchLocalCatalog === "function" && typeof String.prototype.normalize === "function") {
+          return String(str || "")
+            .normalize("NFKD")
+            .replace(/[\\u0300-\\u036f]/g, "")
+            .toLowerCase()
+            .replace(/ß/g, "ss")
+            .replace(/&/g, " and ")
+            .replace(/[^a-z0-9\\s]/g, " ")
+            .replace(/\\s+/g, " ")
+            .trim();
+        }
         return String(str || "")
           .toLowerCase()
           .replace(/ä/g, "ae")
@@ -5024,7 +5038,12 @@
       async function quickToggleCardWishlist(ev, typeCode, id, titleText) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
-        if (!state.isAuthenticated) { openAccountModal(); return; }
+        const isLocalZeroWorker = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        );
+        if (!state.isAuthenticated && !isLocalZeroWorker) { openAccountModal(); return; }
 
         const cardKey = (typeCode === "s" ? "s" : "m") + "_" + id;
         if (wishlistTogglesInFlight.has(cardKey)) return;
@@ -5041,6 +5060,27 @@
 
         // 2. Sofortiges Haptik-Feedback (Android-APK, Telegram & Browser vereinheitlicht)
         triggerTmaHapticClient("medium");
+
+        // 2b. TelePort V1 IndexedDB + E2E/OCC Watchlist Sync (auch im lokalen 0-Worker-Modus)
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.setWatchlistItem === "function") {
+          window.TelePortCatalog.setWatchlistItem({
+            media_id: cardKey,
+            is_deleted: nextSaved ? 0 : 1,
+            item: {
+              title: resolvedTitle || (clientMeta && clientMeta.title) || "",
+              media_type: typeCode === "s" ? "tv" : "movie",
+              tmdb_id: Number(id || 0),
+              year: clientMeta ? clientMeta.year : "",
+              poster_path: clientMeta ? clientMeta.poster_path : "",
+              vote_average: clientMeta ? clientMeta.vote_average : 0,
+              genres: clientMeta ? clientMeta.genres : ""
+            }
+          }, !isLocalZeroWorker).catch(function() {});
+        }
+        if (isLocalZeroWorker && !state.isAuthenticated) {
+          setTimeout(() => wishlistTogglesInFlight.delete(cardKey), 250);
+          return;
+        }
 
         // 3. Im Hintergrund synchronisieren mit automatischem Rollback im Fehlerfall
         try {
@@ -6157,6 +6197,7 @@
           try { lazyCoverObserver.unobserve(img); } catch (_e) {}
         }
         try { img.decoding = "async"; } catch (_e) {}
+        try { img.referrerPolicy = "no-referrer"; img.setAttribute("referrerpolicy", "no-referrer"); } catch (_e) {}
         const finalizeLoaded = () => {
           img.classList.remove("is-loading", "is-poster-broken");
           img.classList.add("is-loaded");
@@ -6333,6 +6374,7 @@
           const timer = setTimeout(finish, highPriority ? 360 : 900);
           try {
             const img = new Image();
+            img.referrerPolicy = "no-referrer";
             if (highPriority && "fetchPriority" in img) {
               try { img.fetchPriority = "high"; } catch (_e) {}
             }

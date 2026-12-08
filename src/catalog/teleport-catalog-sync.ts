@@ -1,0 +1,2757 @@
+import {
+  buildCatalogAad,
+  buildProgressAad,
+  buildSourcesAad,
+  buildWatchlistAad,
+  bytesToBase64Url,
+  decryptGcmJson,
+  encryptGcmJson,
+  randomBytes,
+} from '../crypto/teleport-crypto';
+import {
+  TelePortClientKeyring,
+  TelePortKeyring,
+  translateDeviceErrorToGerman,
+} from '../crypto/teleport-keyring';
+
+// ============================================================================
+// Constants & Types
+// ============================================================================
+
+export const CATALOG_IDB_NAME = 'teleport_v1_catalog_db';
+export const CATALOG_IDB_VERSION = 1;
+
+export const CATALOG_IDB_STORES = {
+  MEDIA_CATALOG: 'media_catalog',
+  WATCH_PROGRESS: 'watch_progress',
+  WATCHLIST: 'watchlist',
+  SYNC_META: 'sync_meta',
+} as const;
+
+export const LOCAL_PROGRESS_SAVE_INTERVAL_MS = 5000;
+export const DEFAULT_CATALOG_SYNC_LIMIT = 200;
+const IOS_BANNER_DISMISSED_KEY = 'tp_v1_ios_7d_hint_dismissed';
+const LAST_FOCUS_STORAGE_KEY = 'tp_v1_last_focus_hint';
+
+export type MediaType = 'movie' | 'tv';
+
+export interface CatalogMetaPayload {
+  title: string;
+  original_title?: string;
+  alt_titles?: string[];
+  year?: string | number;
+  release_date?: string;
+  first_air_date?: string;
+  overview?: string;
+  genres?: string[] | string;
+  poster_path?: string;
+  backdrop_path?: string;
+  external_poster_url?: string;
+  vote_average?: number;
+  fsk?: string;
+  runtime?: string | number;
+  number_of_seasons?: number;
+  number_of_episodes?: number;
+  // Anti-Scraping: Quality badges strictly from media_catalog metadata
+  resolution?: string;
+  resolutions?: string[];
+  qualities?: string[];
+  hdr?: string | null;
+  hdr_formats?: string[];
+  codec?: string;
+  languages?: string[];
+  audio_languages?: string[];
+  badges?: string[];
+  is_4k?: boolean;
+  has_hdr?: boolean;
+  [extra: string]: unknown;
+}
+
+export interface DecryptedCatalogEntry {
+  media_id: string;
+  tmdb_id: number;
+  media_type: MediaType;
+  revision_id: number;
+  key_version: number;
+  updated_at: number;
+  meta: CatalogMetaPayload;
+  quality_badges: CatalogQualityBadges;
+  search_norm: string;
+  search_de_norm: string;
+}
+
+export interface CatalogQualityBadges {
+  is4k: boolean;
+  hdr: string | null;
+  resolution: string | null;
+  languages: string[];
+  badges: string[];
+}
+
+export interface CatalogSyncRow {
+  media_id: string;
+  tmdb_id: number;
+  media_type: MediaType;
+  revision_id: number;
+  key_version: number;
+  is_deleted: number | boolean;
+  encrypted_meta_b64u?: string;
+  updated_at: number;
+}
+
+export interface CatalogSyncResult {
+  ok: boolean;
+  offline: boolean;
+  notModified: boolean;
+  epochReset: boolean;
+  dbEpochId: string;
+  upserted: number;
+  deleted: number;
+  totalLocal: number;
+  cursorRev: number;
+  cursorId: string;
+  error?: string;
+}
+
+export interface StreamChunkManifest {
+  uri: string;
+  size: number;
+  offset: number;
+  sha256: string;
+}
+
+export interface StreamSourceManifestItem {
+  source_id: string;
+  zone: string;
+  account_slot: number;
+  delivery_mode: 'bot_bridge' | string;
+  resolution: string;
+  hdr?: string | null;
+  codec?: string;
+  languages?: string[];
+  dc_id?: number;
+  target_replicas?: number;
+  stream_enc: 'aes-256-ctr' | null;
+  stream_key: string | null;
+  stream_iv: string | null;
+  orig_mime_type?: string;
+  total_size: number;
+  chunks: StreamChunkManifest[];
+  [extra: string]: unknown;
+}
+
+export interface DecryptedSourcesManifest {
+  schema_version: number;
+  tmdb_id: number;
+  season: number;
+  episode: number;
+  sources: StreamSourceManifestItem[];
+}
+
+export interface PreferredSourceSelection {
+  preferred: StreamSourceManifestItem | null;
+  ordered: StreamSourceManifestItem[];
+  hasCryptedMirror: boolean;
+  fallbackToUnencrypted: boolean;
+}
+
+export interface WatchProgressPayload {
+  position_sec: number;
+  duration_sec: number;
+  completed?: boolean;
+  title?: string;
+  episode_title?: string;
+  media_type?: MediaType;
+  tmdb_id?: number;
+  updated_at: number;
+}
+
+export interface WatchProgressRecord {
+  progress_key: string; // `${profile_id}:${media_id}:${season}:${episode}`
+  profile_id: string;
+  media_id: string;
+  season: number;
+  episode: number;
+  revision_id: number;
+  key_version: number;
+  updated_at: number;
+  state: WatchProgressPayload;
+  dirty: boolean;
+  idempotency_key: string;
+  // Pre-encrypted cache for synchronous keepalive flushes on pagehide/visibilitychange
+  pending_encrypted_b64u?: string;
+  pending_key_version?: number;
+}
+
+export interface WatchlistItemPayload {
+  title: string;
+  media_type: MediaType;
+  tmdb_id?: number;
+  year?: string;
+  poster_path?: string;
+  vote_average?: number;
+  genres?: string;
+  added_at: number;
+  updated_at: number;
+}
+
+export interface WatchlistRecord {
+  watchlist_key: string; // `${profile_id}:${media_id}`
+  profile_id: string;
+  media_id: string;
+  revision_id: number;
+  key_version: number;
+  is_deleted: 0 | 1;
+  updated_at: number;
+  item: WatchlistItemPayload;
+  dirty: boolean;
+  idempotency_key: string;
+  pending_encrypted_b64u?: string;
+  pending_key_version?: number;
+}
+
+export interface SyncMetaRecord {
+  key: string;
+  value: string | number | boolean | null;
+  updated_at: number;
+}
+
+export interface FeatureDetectionReport {
+  indexedDB: boolean;
+  webCryptoSubtle: boolean;
+  webSocket: boolean;
+  isSecureContext: boolean;
+  isIos: boolean;
+  isStandalonePwa: boolean;
+  isTelegramMiniApp: boolean;
+  shouldShowIos7DayHint: boolean;
+  missingCritical: string[];
+}
+
+export interface LocalSearchOptions {
+  mediaType?: 'all' | MediaType;
+  genre?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ExponentialBackoffOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SourcePreferenceOptions {
+  preferredSourceId?: string;
+  preferredResolution?: string;
+  preferredLanguage?: string;
+  excludeSourceIds?: string[];
+}
+
+export interface BootstrapCatalogResult {
+  ok: boolean;
+  mode: 'online' | 'local_offline';
+  workerReachable: boolean;
+  features: FeatureDetectionReport;
+  catalogCount: number;
+  progressCount: number;
+  watchlistCount: number;
+  syncResult?: CatalogSyncResult;
+}
+
+interface FocusHintSnapshot {
+  id: string;
+  cardKey: string;
+  streamRowKey: string;
+  detailKey: string;
+  ts: number;
+}
+
+// ============================================================================
+// 1. 0-Request Umlaut & Diacritics Normalization + Quality Badge Extraction
+// ============================================================================
+
+/**
+ * Normalizes text for 0-request local search using canonical NFKD decomposition:
+ * `.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()`
+ * Matches "Shōgun" <-> "shogun", "Für" <-> "fur", "Ärzte" <-> "arzte".
+ */
+export function normalizeSearchText(input: string): string {
+  return String(input || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Secondary German digraph transliteration so queries like "fuer" or "aerzte"
+ * also match "Für" / "Ärzte" alongside NFKD matching.
+ */
+export function normalizeGermanTranslit(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractQualityBadgesFromCatalogMeta(
+  meta: CatalogMetaPayload | null | undefined
+): CatalogQualityBadges {
+  const badges: string[] = [];
+  const seen = new Set<string>();
+  const addBadge = (val: string) => {
+    const clean = String(val || '').trim();
+    if (!clean) return;
+    const upper = clean.toUpperCase();
+    if (seen.has(upper)) return;
+    seen.add(upper);
+    badges.push(clean);
+  };
+
+  if (!meta || typeof meta !== 'object') {
+    return { is4k: false, hdr: null, resolution: null, languages: [], badges: [] };
+  }
+
+  const resPool: string[] = [];
+  if (typeof meta.resolution === 'string') resPool.push(meta.resolution);
+  if (Array.isArray(meta.resolutions)) resPool.push(...meta.resolutions.map(String));
+  if (Array.isArray(meta.qualities)) resPool.push(...meta.qualities.map(String));
+  if (Array.isArray(meta.badges)) resPool.push(...meta.badges.map(String));
+
+  const joinedRes = resPool.join(' ');
+  const is4k = Boolean(
+    meta.is_4k ||
+      /\b(2160p|4k|uhd)\b/i.test(joinedRes)
+  );
+  let resolution: string | null = null;
+  if (is4k) {
+    resolution = '4K';
+    addBadge('4K');
+  } else if (/\b1080p\b/i.test(joinedRes)) {
+    resolution = '1080p';
+    addBadge('1080p');
+  } else if (/\b720p\b/i.test(joinedRes)) {
+    resolution = '720p';
+    addBadge('720p');
+  } else if (typeof meta.resolution === 'string' && meta.resolution.trim()) {
+    resolution = meta.resolution.trim();
+    addBadge(resolution);
+  }
+
+  let hdr: string | null = null;
+  const hdrRaw = [
+    typeof meta.hdr === 'string' ? meta.hdr : '',
+    ...(Array.isArray(meta.hdr_formats) ? meta.hdr_formats.map(String) : []),
+    joinedRes,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (meta.has_hdr || hdrRaw) {
+    if (/dv|dolby[\s._-]*vision/i.test(hdrRaw)) {
+      hdr = 'DV / HDR';
+      addBadge('HDR');
+      addBadge('DV');
+    } else if (/hdr10\+/i.test(hdrRaw)) {
+      hdr = 'HDR10+';
+      addBadge('HDR10+');
+    } else if (/hdr/i.test(hdrRaw) || meta.has_hdr) {
+      hdr = 'HDR';
+      addBadge('HDR');
+    }
+  }
+
+  const langPoolRaw = [
+    ...(Array.isArray(meta.languages) ? meta.languages : []),
+    ...(Array.isArray(meta.audio_languages) ? meta.audio_languages : []),
+  ];
+  const languages: string[] = [];
+  const seenLang = new Set<string>();
+  for (const rawLang of langPoolRaw) {
+    const code = String(rawLang || '').trim().toUpperCase();
+    if (!code || seenLang.has(code)) continue;
+    seenLang.add(code);
+    languages.push(code);
+    addBadge(code);
+  }
+
+  return { is4k, hdr, resolution, languages, badges };
+}
+
+// ============================================================================
+// 2. Crypted-Mirror Preference & Stream Source Ranking
+// ============================================================================
+
+function parseResolutionScore(res: string | undefined): number {
+  const s = String(res || '').toLowerCase();
+  if (s.includes('2160') || s.includes('4k') || s.includes('uhd')) return 400;
+  if (s.includes('1440')) return 300;
+  if (s.includes('1080')) return 200;
+  if (s.includes('720')) return 100;
+  if (s.includes('576') || s.includes('480')) return 50;
+  return 10;
+}
+
+/**
+ * Selects the optimal playback source from decrypted `sources[]`:
+ * - Automatically prefers `stream_enc === "aes-256-ctr"` over unencrypted `stream_enc === null`
+ *   whenever both exist!
+ * - Keeps `stream_enc === null` as seamless fallback when no crypted mirror exists or all crypted
+ *   mirrors are excluded after a runtime error.
+ */
+export function selectPreferredStreamSource(
+  sources: StreamSourceManifestItem[],
+  opts: SourcePreferenceOptions = {}
+): PreferredSourceSelection {
+  const list = Array.isArray(sources) ? sources.filter(Boolean) : [];
+  const excluded = new Set((opts.excludeSourceIds || []).map((id) => String(id)));
+  const candidates = list.filter((src) => !excluded.has(String(src.source_id || '')));
+
+  if (candidates.length === 0) {
+    return {
+      preferred: null,
+      ordered: [],
+      hasCryptedMirror: false,
+      fallbackToUnencrypted: false,
+    };
+  }
+
+  const hasCryptedMirror = candidates.some((s) => s.stream_enc === 'aes-256-ctr');
+  const prefId = String(opts.preferredSourceId || '').trim();
+  const prefRes = String(opts.preferredResolution || '').trim().toLowerCase();
+  const prefLang = String(opts.preferredLanguage || '').trim().toLowerCase();
+
+  const scoreSource = (src: StreamSourceManifestItem): number => {
+    let score = 0;
+    if (prefId && src.source_id === prefId) {
+      score += 100_000;
+    }
+    if (prefRes) {
+      const srcRes = String(src.resolution || '').toLowerCase();
+      if (srcRes === prefRes || (prefRes === '4k' && srcRes.includes('2160'))) {
+        score += 20_000;
+      }
+    }
+    // Strict Crypted-Mirror preference: aes-256-ctr always beats stream_enc === null
+    if (src.stream_enc === 'aes-256-ctr') {
+      score += 10_000;
+    }
+    if (prefLang && Array.isArray(src.languages)) {
+      if (src.languages.some((l) => String(l).toLowerCase() === prefLang)) {
+        score += 1_500;
+      }
+    } else if (Array.isArray(src.languages)) {
+      if (src.languages.some((l) => String(l).toLowerCase() === 'de')) {
+        score += 500;
+      }
+    }
+    score += parseResolutionScore(src.resolution);
+    if (src.hdr) score += 25;
+    if (Array.isArray(src.chunks) && src.chunks.length > 0) score += 10;
+    return score;
+  };
+
+  const ordered = [...candidates].sort((a, b) => scoreSource(b) - scoreSource(a));
+  const preferred = ordered[0] || null;
+
+  return {
+    preferred,
+    ordered,
+    hasCryptedMirror,
+    fallbackToUnencrypted: Boolean(preferred && preferred.stream_enc === null),
+  };
+}
+
+// ============================================================================
+// 3. Exponential Backoff with Jitter & Retry-After Support
+// ============================================================================
+
+export function parseRetryAfterMs(retryAfterHeader: string | null): number | null {
+  if (!retryAfterHeader) return null;
+  const trimmed = String(retryAfterHeader).trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+export async function executeWithExponentialBackoff(
+  requestFn: (attempt: number) => Promise<Response>,
+  opts: ExponentialBackoffOptions = {}
+): Promise<Response> {
+  const maxRetries = Math.max(0, opts.maxRetries ?? 4);
+  const baseDelayMs = Math.max(100, opts.baseDelayMs ?? 450);
+  const maxDelayMs = Math.max(baseDelayMs, opts.maxDelayMs ?? 20_000);
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await requestFn(attempt);
+      const isRetryableStatus =
+        res.status === 429 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
+
+      if (!isRetryableStatus || attempt >= maxRetries) {
+        return res;
+      }
+
+      let delayMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+      if (delayMs === null && res.status === 429) {
+        const cloned = res.clone();
+        const body = (await cloned.json().catch(() => null)) as {
+          retry_after_ms?: number;
+        } | null;
+        if (body && typeof body.retry_after_ms === 'number' && body.retry_after_ms >= 0) {
+          delayMs = body.retry_after_ms;
+        }
+      }
+      if (delayMs === null) {
+        const expCap = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
+        // Full jitter in [0.5 * expCap, 1.0 * expCap] + small random spread
+        const jitterFactor = 0.5 + Math.random() * 0.5;
+        delayMs = Math.round(expCap * jitterFactor);
+      } else {
+        // Respect Retry-After strictly, adding slight positive jitter (50..350ms) to avoid thundering herd
+        delayMs = Math.min(maxDelayMs * 2, delayMs + Math.round(50 + Math.random() * 300));
+      }
+
+      await sleepWithAbort(delayMs, opts.signal);
+    } catch (err) {
+      lastError = err;
+      if (opts.signal?.aborted || attempt >= maxRetries) {
+        throw err;
+      }
+      const expCap = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
+      const delayMs = Math.round(expCap * (0.5 + Math.random() * 0.5));
+      await sleepWithAbort(delayMs, opts.signal);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Request failed after retries');
+}
+
+// ============================================================================
+// 4. Feature Detection, iOS 7-Day Storage Hint, TMDb no-referrer & TV D-Pad
+// ============================================================================
+
+export function detectClientFeatures(): FeatureDetectionReport {
+  const hasWindow = typeof window !== 'undefined';
+  const hasNav = typeof navigator !== 'undefined';
+  const indexedDBAvail = typeof indexedDB !== 'undefined';
+  const webCryptoSubtle = Boolean(typeof crypto !== 'undefined' && crypto.subtle);
+  const webSocketAvail = typeof WebSocket !== 'undefined';
+  const isSecureContext = hasWindow ? Boolean(window.isSecureContext) : true;
+
+  const ua = hasNav ? String(navigator.userAgent || '') : '';
+  const maxTouchPoints = hasNav ? Number(navigator.maxTouchPoints || 0) : 0;
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (/Macintosh/i.test(ua) && maxTouchPoints > 1);
+
+  const tgWin = hasWindow
+    ? (window as unknown as { Telegram?: { WebApp?: { initData?: string; platform?: string } } })
+    : null;
+  const tgPlat = String(tgWin?.Telegram?.WebApp?.platform || '').toLowerCase();
+  const isTelegramMiniApp = Boolean(
+    tgWin?.Telegram?.WebApp &&
+      (Boolean(tgWin.Telegram.WebApp.initData) || (tgPlat && tgPlat !== 'unknown'))
+  );
+
+  const navStandalone = hasNav
+    ? Boolean((navigator as unknown as { standalone?: boolean }).standalone)
+    : false;
+  const mqlStandalone =
+    hasWindow && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(display-mode: standalone)').matches)
+      : false;
+  const isStandalonePwa = navStandalone || mqlStandalone;
+
+  const missingCritical: string[] = [];
+  if (!indexedDBAvail) missingCritical.push('IndexedDB');
+  if (!webCryptoSubtle) missingCritical.push('WebCrypto (crypto.subtle)');
+  if (!webSocketAvail) missingCritical.push('WebSocket');
+
+  let dismissed = false;
+  try {
+    dismissed = localStorage.getItem(IOS_BANNER_DISMISSED_KEY) === '1';
+  } catch (_e) {}
+
+  const shouldShowIos7DayHint = Boolean(
+    isIos && !isStandalonePwa && !isTelegramMiniApp && !dismissed
+  );
+
+  return {
+    indexedDB: indexedDBAvail,
+    webCryptoSubtle,
+    webSocket: webSocketAvail,
+    isSecureContext,
+    isIos,
+    isStandalonePwa,
+    isTelegramMiniApp,
+    shouldShowIos7DayHint,
+    missingCritical,
+  };
+}
+
+export function enforceNoReferrerOnTmdbImages(root?: ParentNode | null): number {
+  if (typeof document === 'undefined') return 0;
+  const scope: ParentNode = root || document;
+  const imgs = scope.querySelectorAll('img');
+  let patched = 0;
+  for (let i = 0; i < imgs.length; i++) {
+    const img = imgs[i];
+    const src = String(img.getAttribute('src') || '');
+    const lazySrc = String(img.getAttribute('data-lazy-src') || '');
+    const isTmdbOrPoster =
+      src.includes('image.tmdb.org') ||
+      lazySrc.includes('image.tmdb.org') ||
+      img.classList.contains('lazy-cover-img') ||
+      img.classList.contains('detail-cast-photo') ||
+      Boolean(img.closest && img.closest('.card-poster-wrap'));
+
+    if (isTmdbOrPoster && img.getAttribute('referrerpolicy') !== 'no-referrer') {
+      img.referrerPolicy = 'no-referrer';
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      patched++;
+    }
+  }
+  return patched;
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'idk_' + bytesToBase64Url(randomBytes(16));
+}
+
+function makeProgressKey(
+  profileId: string,
+  mediaId: string,
+  season: number,
+  episode: number
+): string {
+  return `${profileId}:${mediaId}:${season}:${episode}`;
+}
+
+function makeWatchlistKey(profileId: string, mediaId: string): string {
+  return `${profileId}:${mediaId}`;
+}
+
+export function buildMediaId(mediaType: MediaType | 'm' | 's', tmdbId: number | string): string {
+  const prefix = mediaType === 'tv' || mediaType === 's' ? 's' : 'm';
+  const cleanId = String(tmdbId || '').trim();
+  if (/^[ms]_\d+$/.test(cleanId)) return cleanId;
+  return `${prefix}_${cleanId}`;
+}
+
+// ============================================================================
+// 5. IndexedDB Wrapper (with safe RAM fallback if IndexedDB is unavailable)
+// ============================================================================
+
+class CatalogIdbStorage {
+  private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private ramCatalog = new Map<string, DecryptedCatalogEntry>();
+  private ramProgress = new Map<string, WatchProgressRecord>();
+  private ramWatchlist = new Map<string, WatchlistRecord>();
+  private ramMeta = new Map<string, SyncMetaRecord>();
+
+  public open(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(CATALOG_IDB_NAME, CATALOG_IDB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.MEDIA_CATALOG)) {
+            const cat = db.createObjectStore(CATALOG_IDB_STORES.MEDIA_CATALOG, {
+              keyPath: 'media_id',
+            });
+            cat.createIndex('tmdb_id', 'tmdb_id', { unique: false });
+            cat.createIndex('media_type', 'media_type', { unique: false });
+            cat.createIndex('revision_id', 'revision_id', { unique: false });
+            cat.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.WATCH_PROGRESS)) {
+            const prog = db.createObjectStore(CATALOG_IDB_STORES.WATCH_PROGRESS, {
+              keyPath: 'progress_key',
+            });
+            prog.createIndex('media_id', 'media_id', { unique: false });
+            prog.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.WATCHLIST)) {
+            const wl = db.createObjectStore(CATALOG_IDB_STORES.WATCHLIST, {
+              keyPath: 'watchlist_key',
+            });
+            wl.createIndex('media_id', 'media_id', { unique: false });
+            wl.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.SYNC_META)) {
+            db.createObjectStore(CATALOG_IDB_STORES.SYNC_META, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch (_err) {
+        resolve(null);
+      }
+    });
+    return this.dbPromise;
+  }
+
+  public async getAll<T>(storeName: string): Promise<T[]> {
+    const db = await this.open();
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        return Array.from(this.ramCatalog.values()) as unknown as T[];
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        return Array.from(this.ramProgress.values()) as unknown as T[];
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        return Array.from(this.ramWatchlist.values()) as unknown as T[];
+      }
+      return Array.from(this.ramMeta.values()) as unknown as T[];
+    }
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
+        req.onerror = () => resolve([]);
+      } catch (_err) {
+        resolve([]);
+      }
+    });
+  }
+
+  public async get<T>(storeName: string, key: string): Promise<T | null> {
+    const db = await this.open();
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        return (this.ramCatalog.get(key) as unknown as T) ?? null;
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        return (this.ramProgress.get(key) as unknown as T) ?? null;
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        return (this.ramWatchlist.get(key) as unknown as T) ?? null;
+      }
+      return (this.ramMeta.get(key) as unknown as T) ?? null;
+    }
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.get(key);
+        req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+        req.onerror = () => resolve(null);
+      } catch (_err) {
+        resolve(null);
+      }
+    });
+  }
+
+  public async put<T>(storeName: string, record: T): Promise<void> {
+    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+      const r = record as unknown as DecryptedCatalogEntry;
+      this.ramCatalog.set(r.media_id, r);
+    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+      const r = record as unknown as WatchProgressRecord;
+      this.ramProgress.set(r.progress_key, r);
+    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+      const r = record as unknown as WatchlistRecord;
+      this.ramWatchlist.set(r.watchlist_key, r);
+    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+      const r = record as unknown as SyncMetaRecord;
+      this.ramMeta.set(r.key, r);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  public async delete(storeName: string, key: string): Promise<void> {
+    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+      this.ramCatalog.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+      this.ramProgress.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+      this.ramWatchlist.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+      this.ramMeta.delete(key);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  public async applyCatalogBatch(
+    upserts: DecryptedCatalogEntry[],
+    deletes: string[]
+  ): Promise<void> {
+    for (const item of upserts) {
+      this.ramCatalog.set(item.media_id, item);
+    }
+    for (const id of deletes) {
+      this.ramCatalog.delete(id);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
+        const store = tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG);
+        for (const item of upserts) {
+          store.put(item);
+        }
+        for (const id of deletes) {
+          store.delete(id);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  /**
+   * Epoch Protection: Clears ONLY the specified store (used exclusively for `media_catalog`).
+   * Never touches `watch_progress` or `watchlist`.
+   */
+  public async clearMediaCatalogOnly(): Promise<void> {
+    this.ramCatalog.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
+        tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+}
+
+// ============================================================================
+// 6. Main TelePortCatalogSyncEngine Class
+// ============================================================================
+
+export class TelePortCatalogSyncEngine {
+  private readonly storage = new CatalogIdbStorage();
+  private readonly keyring: TelePortClientKeyring;
+
+  private catalogMap = new Map<string, DecryptedCatalogEntry>();
+  private progressMap = new Map<string, WatchProgressRecord>();
+  private watchlistMap = new Map<string, WatchlistRecord>();
+  private lastLocalProgressWriteMs = new Map<string, number>();
+
+  private hydrated = false;
+  private lifecycleBound = false;
+  private tmdbImageObserver: MutationObserver | null = null;
+  private workerReachable: boolean | null = null;
+  private syncInFlight: Promise<CatalogSyncResult> | null = null;
+  private userStateSyncedOnce = false;
+
+  // TV D-Pad Focus Restore State
+  private lastFocusedElement: HTMLElement | null = null;
+  private lastFocusHint: FocusHintSnapshot | null = null;
+  private focusTrackingBound = false;
+
+  constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
+    this.keyring = keyring;
+  }
+
+  // --------------------------------------------------------------------------
+  // Initialization, Feature Detection, Local 0-Worker Start & UI Resilience
+  // --------------------------------------------------------------------------
+
+  public async init(): Promise<void> {
+    if (this.hydrated) return;
+    await this.keyring.init();
+    await this.hydrateFromIndexedDb();
+    this.bindLifecycleAndResilienceHooks();
+    this.hydrated = true;
+  }
+
+  public async hydrateFromIndexedDb(): Promise<void> {
+    const [catalogRows, progressRows, watchlistRows] = await Promise.all([
+      this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
+      this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
+      this.storage.getAll<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST),
+    ]);
+
+    this.catalogMap.clear();
+    for (const row of catalogRows) {
+      if (!row || !row.media_id) continue;
+      if (!row.search_norm || !row.quality_badges) {
+        row.quality_badges = extractQualityBadgesFromCatalogMeta(row.meta);
+        const searchFields = this.buildSearchableStrings(row.meta);
+        row.search_norm = searchFields.norm;
+        row.search_de_norm = searchFields.deNorm;
+      }
+      this.catalogMap.set(row.media_id, row);
+    }
+
+    this.progressMap.clear();
+    for (const p of progressRows) {
+      if (p && p.progress_key) {
+        this.progressMap.set(p.progress_key, p);
+      }
+    }
+
+    this.watchlistMap.clear();
+    for (const w of watchlistRows) {
+      if (w && w.watchlist_key) {
+        this.watchlistMap.set(w.watchlist_key, w);
+      }
+    }
+  }
+
+  public getFeatureDetection(): FeatureDetectionReport {
+    return detectClientFeatures();
+  }
+
+  public isLocalZeroWorkerEnvironment(): boolean {
+    if (typeof window === 'undefined') return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    const proto = String(window.location?.protocol || '').toLowerCase();
+    if (proto === 'file:' || proto === 'capacitor:' || proto === 'app:') return true;
+    return false;
+  }
+
+  public async probeWorkerReachability(timeoutMs = 2200): Promise<boolean> {
+    if (this.isLocalZeroWorkerEnvironment()) {
+      this.workerReachable = false;
+      return false;
+    }
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => {
+      try {
+        ctrl?.abort();
+      } catch (_e) {}
+    }, timeoutMs);
+    try {
+      const res = await fetch('/health', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal: ctrl?.signal,
+      });
+      if (!res.ok) {
+        this.workerReachable = false;
+        return false;
+      }
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('json')) {
+        this.workerReachable = false;
+        return false;
+      }
+      const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+      this.workerReachable = Boolean(data && data.ok);
+      return this.workerReachable;
+    } catch (_err) {
+      this.workerReachable = false;
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Bootstraps the local keyring + IndexedDB catalog with 0-Worker support:
+   * - If no Worker is reachable (localhost/dist/offline PWA), unlocks local Keyring & IndexedDB
+   *   immediately without blocking on any login gate!
+   * - If Worker is reachable and keys are available, performs delta catalog sync + one-time user state pull.
+   */
+  public async bootstrap(): Promise<BootstrapCatalogResult> {
+    const features = detectClientFeatures();
+    await this.init();
+    this.mountResilienceUiBanners(features);
+
+    const reachable = await this.probeWorkerReachability();
+    if (!reachable) {
+      return {
+        ok: true,
+        mode: 'local_offline',
+        workerReachable: false,
+        features,
+        catalogCount: this.catalogMap.size,
+        progressCount: this.progressMap.size,
+        watchlistCount: this.getActiveWatchlist().length,
+      };
+    }
+
+    let syncResult: CatalogSyncResult | undefined;
+    try {
+      if (this.keyring.getHighestSeenKeyVersion() >= 1 || this.keyring.getSessionToken()) {
+        syncResult = await this.syncCatalogDelta();
+      }
+    } catch (_err) {
+      // Non-fatal: local IndexedDB catalog remains usable
+    }
+
+    if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
+      void this.pullUserStateOnce().catch(() => {});
+    }
+
+    return {
+      ok: true,
+      mode: 'online',
+      workerReachable: true,
+      features,
+      catalogCount: this.catalogMap.size,
+      progressCount: this.progressMap.size,
+      watchlistCount: this.getActiveWatchlist().length,
+      syncResult,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. Cursor-Paginated Delta Catalog Sync, Tombstones & Epoch Protection
+  // --------------------------------------------------------------------------
+
+  private async getMetaValue<T extends string | number | boolean>(
+    key: string,
+    fallback: T
+  ): Promise<T> {
+    const rec = await this.storage.get<SyncMetaRecord>(CATALOG_IDB_STORES.SYNC_META, key);
+    if (!rec || rec.value === null || rec.value === undefined) return fallback;
+    return rec.value as T;
+  }
+
+  private async setMetaValue(
+    key: string,
+    value: string | number | boolean | null
+  ): Promise<void> {
+    await this.storage.put<SyncMetaRecord>(CATALOG_IDB_STORES.SYNC_META, {
+      key,
+      value,
+      updated_at: Date.now(),
+    });
+  }
+
+  private buildSearchableStrings(meta: CatalogMetaPayload): {
+    norm: string;
+    deNorm: string;
+  } {
+    const parts: string[] = [];
+    if (meta.title) parts.push(String(meta.title));
+    if (meta.original_title) parts.push(String(meta.original_title));
+    if (Array.isArray(meta.alt_titles)) parts.push(...meta.alt_titles.map(String));
+    if (meta.year) parts.push(String(meta.year));
+    if (typeof meta.genres === 'string') {
+      parts.push(meta.genres);
+    } else if (Array.isArray(meta.genres)) {
+      parts.push(meta.genres.map(String).join(' '));
+    }
+    const joined = parts.join(' ');
+    return {
+      norm: normalizeSearchText(joined),
+      deNorm: normalizeGermanTranslit(joined),
+    };
+  }
+
+  /**
+   * Epoch Protection:
+   * If `db_epoch_id` changed, clears ONLY `media_catalog` in IndexedDB + RAM and resets
+   * catalog sync cursor to (0, ""). Local `watch_progress` and `watchlist` remain 100% intact!
+   */
+  public async handleEpochChangeIfNeeded(serverEpochId: string): Promise<boolean> {
+    const cleanServerEpoch = String(serverEpochId || '').trim();
+    if (!cleanServerEpoch) return false;
+    const localEpoch = await this.getMetaValue<string>('db_epoch_id', '');
+    if (localEpoch && localEpoch !== cleanServerEpoch) {
+      await this.storage.clearMediaCatalogOnly();
+      this.catalogMap.clear();
+      await Promise.all([
+        this.setMetaValue('db_epoch_id', cleanServerEpoch),
+        this.setMetaValue('catalog_cursor_rev', 0),
+        this.setMetaValue('catalog_cursor_id', ''),
+        this.setMetaValue('catalog_etag', ''),
+      ]);
+      return true;
+    }
+    if (!localEpoch) {
+      await this.setMetaValue('db_epoch_id', cleanServerEpoch);
+    }
+    return false;
+  }
+
+  public async syncCatalogDelta(opts: {
+    limit?: number;
+    signal?: AbortSignal;
+    forceFull?: boolean;
+  } = {}): Promise<CatalogSyncResult> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = this._runCatalogDeltaSync(opts, 0).finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  private async _runCatalogDeltaSync(
+    opts: { limit?: number; signal?: AbortSignal; forceFull?: boolean },
+    epochRestartDepth: number
+  ): Promise<CatalogSyncResult> {
+    await this.init();
+
+    const limit = Math.max(10, Math.min(500, Number(opts.limit || DEFAULT_CATALOG_SYNC_LIMIT)));
+    let cursorRev = opts.forceFull
+      ? 0
+      : Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
+    let cursorId = opts.forceFull
+      ? ''
+      : String(await this.getMetaValue<string>('catalog_cursor_id', ''));
+    let savedEtag = opts.forceFull
+      ? ''
+      : String(await this.getMetaValue<string>('catalog_etag', ''));
+    let dbEpochId = String(await this.getMetaValue<string>('db_epoch_id', ''));
+
+    let totalUpserted = 0;
+    let totalDeleted = 0;
+    let epochResetOccurred = epochRestartDepth > 0;
+    let envelopeRefreshAttempted = false;
+    let pageIndex = 0;
+    const MAX_PAGES = 500;
+
+    try {
+      while (pageIndex < MAX_PAGES) {
+        const qs = new URLSearchParams({
+          cursor_rev: String(cursorRev),
+          cursor_id: cursorId,
+          limit: String(limit),
+        });
+        const url = `/api/catalog/sync?${qs.toString()}`;
+
+        const res = await executeWithExponentialBackoff(
+          () => {
+            const headers: Record<string, string> = {
+              Accept: 'application/json',
+            };
+            if (pageIndex === 0 && savedEtag) {
+              headers['If-None-Match'] = savedEtag;
+            }
+            return this.keyring.fetchWithKeyringAuth(url, {
+              method: 'GET',
+              headers,
+              signal: opts.signal,
+            });
+          },
+          { signal: opts.signal }
+        );
+
+        if (res.status === 304) {
+          return {
+            ok: true,
+            offline: false,
+            notModified: true,
+            epochReset: epochResetOccurred,
+            dbEpochId,
+            upserted: totalUpserted,
+            deleted: totalDeleted,
+            totalLocal: this.catalogMap.size,
+            cursorRev,
+            cursorId,
+          };
+        }
+
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+          return {
+            ok: false,
+            offline: false,
+            notModified: false,
+            epochReset: epochResetOccurred,
+            dbEpochId,
+            upserted: totalUpserted,
+            deleted: totalDeleted,
+            totalLocal: this.catalogMap.size,
+            cursorRev,
+            cursorId,
+            error: translateDeviceErrorToGerman(errJson?.error || `HTTP ${res.status}`),
+          };
+        }
+
+        const headerEtag = res.headers.get('ETag') || '';
+        const headerEpoch = res.headers.get('X-DB-Epoch-Id') || '';
+        const payload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          db_epoch_id?: string;
+          current_key_version?: number;
+          rows?: CatalogSyncRow[];
+          items?: CatalogSyncRow[];
+          entries?: CatalogSyncRow[];
+          has_more?: boolean;
+          next_cursor_rev?: number;
+          next_cursor_id?: string;
+          next_cursor?: {
+            revision_id?: number;
+            media_id?: string;
+            cursor_rev?: number;
+            cursor_id?: string;
+          };
+          etag?: string;
+        } | null;
+
+        if (!payload) {
+          break;
+        }
+
+        const serverEpoch = String(payload.db_epoch_id || headerEpoch || '').trim();
+        if (serverEpoch) {
+          const didReset = await this.handleEpochChangeIfNeeded(serverEpoch);
+          dbEpochId = serverEpoch;
+          if (didReset && epochRestartDepth < 1) {
+            // Restart cleanly from revision 0 after clearing ONLY media_catalog
+            return this._runCatalogDeltaSync({ ...opts, forceFull: false }, epochRestartDepth + 1);
+          }
+          if (didReset) {
+            epochResetOccurred = true;
+          }
+        }
+
+        const rows = Array.isArray(payload.rows)
+          ? payload.rows
+          : Array.isArray(payload.items)
+            ? payload.items
+            : Array.isArray(payload.entries)
+              ? payload.entries
+              : [];
+
+        const upserts: DecryptedCatalogEntry[] = [];
+        const deletes: string[] = [];
+
+        for (const row of rows) {
+          if (!row || !row.media_id) continue;
+          const mediaId = String(row.media_id);
+          const revId = Number(row.revision_id || 0);
+          const kv = Number(row.key_version || 1);
+          const isDeleted = Number(row.is_deleted) === 1 || row.is_deleted === true;
+
+          if (isDeleted) {
+            // Tombstone handling: immediately purge from IndexedDB & RAM
+            deletes.push(mediaId);
+            this.catalogMap.delete(mediaId);
+            totalDeleted++;
+          } else if (typeof row.encrypted_meta_b64u === 'string' && row.encrypted_meta_b64u) {
+            let keyBytes: Uint8Array | null = null;
+            try {
+              keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+            } catch (_missingKeyErr) {
+              if (!envelopeRefreshAttempted) {
+                envelopeRefreshAttempted = true;
+                await this.keyring.refreshSelfEnvelopes().catch(() => false);
+                try {
+                  keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+                } catch (_stillMissing) {
+                  keyBytes = null;
+                }
+              }
+            }
+
+            if (keyBytes) {
+              try {
+                const aad = buildCatalogAad(mediaId, kv);
+                const meta = await decryptGcmJson<CatalogMetaPayload>(
+                  keyBytes,
+                  row.encrypted_meta_b64u,
+                  aad
+                );
+                const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
+                const searchable = this.buildSearchableStrings(meta);
+                const entry: DecryptedCatalogEntry = {
+                  media_id: mediaId,
+                  tmdb_id: Number(row.tmdb_id || 0),
+                  media_type: row.media_type === 'tv' ? 'tv' : 'movie',
+                  revision_id: revId,
+                  key_version: kv,
+                  updated_at: Number(row.updated_at || Date.now()),
+                  meta,
+                  quality_badges,
+                  search_norm: searchable.norm,
+                  search_de_norm: searchable.deNorm,
+                };
+                upserts.push(entry);
+                this.catalogMap.set(mediaId, entry);
+                totalUpserted++;
+              } catch (_decryptErr) {
+                // Skip corrupted/unauthenticated row without crashing sync
+              }
+            }
+          }
+
+          if (
+            revId > cursorRev ||
+            (revId === cursorRev && mediaId > cursorId)
+          ) {
+            cursorRev = revId;
+            cursorId = mediaId;
+          }
+        }
+
+        if (upserts.length > 0 || deletes.length > 0) {
+          await this.storage.applyCatalogBatch(upserts, deletes);
+        }
+
+        const nextRevFromServer =
+          payload.next_cursor_rev ??
+          payload.next_cursor?.revision_id ??
+          payload.next_cursor?.cursor_rev;
+        const nextIdFromServer =
+          payload.next_cursor_id ??
+          payload.next_cursor?.media_id ??
+          payload.next_cursor?.cursor_id;
+
+        if (typeof nextRevFromServer === 'number' && Number.isSafeInteger(nextRevFromServer)) {
+          cursorRev = nextRevFromServer;
+        }
+        if (typeof nextIdFromServer === 'string') {
+          cursorId = nextIdFromServer;
+        }
+
+        await Promise.all([
+          this.setMetaValue('catalog_cursor_rev', cursorRev),
+          this.setMetaValue('catalog_cursor_id', cursorId),
+        ]);
+
+        const nextEtag = String(headerEtag || payload.etag || '').trim();
+        if (nextEtag) {
+          savedEtag = nextEtag;
+        }
+
+        const hasMore =
+          typeof payload.has_more === 'boolean'
+            ? payload.has_more
+            : rows.length >= limit;
+
+        pageIndex++;
+        if (!hasMore || rows.length === 0) {
+          if (savedEtag) {
+            await this.setMetaValue('catalog_etag', savedEtag);
+          }
+          break;
+        }
+      }
+
+      return {
+        ok: true,
+        offline: false,
+        notModified: false,
+        epochReset: epochResetOccurred,
+        dbEpochId,
+        upserted: totalUpserted,
+        deleted: totalDeleted,
+        totalLocal: this.catalogMap.size,
+        cursorRev,
+        cursorId,
+      };
+    } catch (err) {
+      this.workerReachable = false;
+      return {
+        ok: true,
+        offline: true,
+        notModified: false,
+        epochReset: epochResetOccurred,
+        dbEpochId,
+        upserted: totalUpserted,
+        deleted: totalDeleted,
+        totalLocal: this.catalogMap.size,
+        cursorRev,
+        cursorId,
+        error: err instanceof Error ? err.message : 'Offline',
+      };
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. 0-Request Local Search (NFKD Diacritics / Umlaut Folding)
+  // --------------------------------------------------------------------------
+
+  public searchLocalCatalog(
+    query: string,
+    opts: LocalSearchOptions = {}
+  ): DecryptedCatalogEntry[] {
+    const mediaTypeFilter = opts.mediaType || 'all';
+    const genreFilterNorm = opts.genre ? normalizeSearchText(opts.genre) : '';
+    const limit = Math.max(1, Math.min(200, Number(opts.limit || 60)));
+    const offset = Math.max(0, Number(opts.offset || 0));
+
+    const qNorm = normalizeSearchText(query);
+    const qDeNorm = normalizeGermanTranslit(query);
+    const qTokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+    const qDeTokens = qDeNorm ? qDeNorm.split(' ').filter(Boolean) : [];
+
+    const scored: Array<{ entry: DecryptedCatalogEntry; score: number }> = [];
+
+    for (const entry of this.catalogMap.values()) {
+      if (mediaTypeFilter !== 'all' && entry.media_type !== mediaTypeFilter) {
+        continue;
+      }
+      if (genreFilterNorm) {
+        const gRaw = Array.isArray(entry.meta.genres)
+          ? entry.meta.genres.join(' ')
+          : String(entry.meta.genres || '');
+        if (!normalizeSearchText(gRaw).includes(genreFilterNorm)) {
+          continue;
+        }
+      }
+
+      if (qTokens.length === 0) {
+        scored.push({ entry, score: Number(entry.updated_at || 0) });
+        continue;
+      }
+
+      const matchesNfkd = qTokens.every((t) => entry.search_norm.includes(t));
+      const matchesDe =
+        !matchesNfkd &&
+        qDeTokens.length > 0 &&
+        qDeTokens.every((t) => entry.search_de_norm.includes(t));
+
+      if (!matchesNfkd && !matchesDe) continue;
+
+      const titleNorm = normalizeSearchText(entry.meta.title || '');
+      let score = 10;
+      if (titleNorm === qNorm) score += 1000;
+      else if (titleNorm.startsWith(qNorm)) score += 500;
+      else if (titleNorm.includes(qNorm)) score += 250;
+      else if (entry.search_norm.includes(qNorm)) score += 120;
+      else if (matchesDe) score += 80;
+      score += Math.min(10, Number(entry.meta.vote_average || 0));
+
+      scored.push({ entry, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(offset, offset + limit).map((s) => s.entry);
+  }
+
+  public getAllLocalCatalogItems(): DecryptedCatalogEntry[] {
+    return Array.from(this.catalogMap.values());
+  }
+
+  public getLocalCatalogEntry(mediaId: string): DecryptedCatalogEntry | null {
+    return this.catalogMap.get(String(mediaId)) || null;
+  }
+
+  public getLocalCatalogEntryByTmdb(
+    tmdbId: number | string,
+    mediaType: MediaType | 'm' | 's'
+  ): DecryptedCatalogEntry | null {
+    const mediaId = buildMediaId(mediaType, tmdbId);
+    const direct = this.catalogMap.get(mediaId);
+    if (direct) return direct;
+    const targetTmdb = Number(tmdbId);
+    const normType: MediaType = mediaType === 'tv' || mediaType === 's' ? 'tv' : 'movie';
+    for (const entry of this.catalogMap.values()) {
+      if (entry.tmdb_id === targetTmdb && entry.media_type === normType) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. Anti-Scraping On-Play Sources Fetch & Crypted-Mirror Preference
+  // --------------------------------------------------------------------------
+
+  /**
+   * STRICTLY called ONLY on Play click or manual quality switch (never during catalog browsing).
+   * Calls `GET /api/media/:media_id/sources?season=S&episode=E`, decrypts with `buildSourcesAad`,
+   * and prefers `stream_enc === "aes-256-ctr"` with seamless fallback to `stream_enc === null`.
+   */
+  public async fetchMediaSourcesOnPlay(
+    mediaId: string,
+    season = 0,
+    episode = 0,
+    prefs: SourcePreferenceOptions = {}
+  ): Promise<{
+    ok: boolean;
+    media_id: string;
+    season: number;
+    episode: number;
+    revision_id: number;
+    key_version: number;
+    manifest: DecryptedSourcesManifest | null;
+    selection: PreferredSourceSelection;
+    error?: string;
+  }> {
+    await this.init();
+
+    const cleanMediaId = String(mediaId || '').trim();
+    const normSeason = Number.isFinite(Number(season)) && Number(season) >= 0 ? Math.floor(Number(season)) : 0;
+    const normEpisode = Number.isFinite(Number(episode)) && Number(episode) >= 0 ? Math.floor(Number(episode)) : 0;
+
+    if (!cleanMediaId) {
+      return {
+        ok: false,
+        media_id: cleanMediaId,
+        season: normSeason,
+        episode: normEpisode,
+        revision_id: 0,
+        key_version: 0,
+        manifest: null,
+        selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
+        error: 'Ungültige media_id.',
+      };
+    }
+
+    const qs = new URLSearchParams({
+      season: String(normSeason),
+      episode: String(normEpisode),
+    });
+    const url = `/api/media/${encodeURIComponent(cleanMediaId)}/sources?${qs.toString()}`;
+
+    const res = await executeWithExponentialBackoff(() =>
+      this.keyring.fetchWithKeyringAuth(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      })
+    );
+
+    const raw = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      media_id?: string;
+      season?: number;
+      episode?: number;
+      revision_id?: number;
+      key_version?: number;
+      encrypted_sources_b64u?: string;
+      row?: {
+        media_id?: string;
+        season?: number;
+        episode?: number;
+        revision_id?: number;
+        key_version?: number;
+        encrypted_sources_b64u?: string;
+      };
+    } | null;
+
+    if (!res.ok || !raw) {
+      return {
+        ok: false,
+        media_id: cleanMediaId,
+        season: normSeason,
+        episode: normEpisode,
+        revision_id: 0,
+        key_version: 0,
+        manifest: null,
+        selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
+        error: translateDeviceErrorToGerman(raw?.error || `Quellen konnten nicht geladen werden (HTTP ${res.status}).`),
+      };
+    }
+
+    const row = raw.row || raw;
+    const encryptedB64u = String(row.encrypted_sources_b64u || '').trim();
+    const kv = Number(row.key_version || this.keyring.getHighestSeenKeyVersion() || 1);
+    const revId = Number(row.revision_id || 0);
+    const resolvedMediaId = String(row.media_id || cleanMediaId);
+    const resolvedSeason = Number(row.season ?? normSeason);
+    const resolvedEpisode = Number(row.episode ?? normEpisode);
+
+    if (!encryptedB64u) {
+      return {
+        ok: false,
+        media_id: resolvedMediaId,
+        season: resolvedSeason,
+        episode: resolvedEpisode,
+        revision_id: revId,
+        key_version: kv,
+        manifest: null,
+        selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
+        error: 'Keine verschlüsselten Stream-Quellen für diesen Titel gefunden.',
+      };
+    }
+
+    let keyBytes: Uint8Array;
+    try {
+      keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+    } catch (_missingKey) {
+      await this.keyring.refreshSelfEnvelopes();
+      keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+    }
+
+    const aad = buildSourcesAad(resolvedMediaId, resolvedSeason, resolvedEpisode, kv);
+    const manifest = await decryptGcmJson<DecryptedSourcesManifest>(
+      keyBytes,
+      encryptedB64u,
+      aad
+    );
+
+    const selection = selectPreferredStreamSource(manifest.sources || [], prefs);
+
+    return {
+      ok: true,
+      media_id: resolvedMediaId,
+      season: resolvedSeason,
+      episode: resolvedEpisode,
+      revision_id: revId,
+      key_version: kv,
+      manifest,
+      selection,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // 4. Event-Only Watch Progress & Watchlist (E2E + OCC + 409 LWW-Merge)
+  // --------------------------------------------------------------------------
+
+  private buildSyncAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...extra,
+    };
+    const token = this.keyring.getSessionToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+      headers['X-Teleport-Session'] = token;
+    }
+    const devId = this.keyring.getDeviceId();
+    if (devId) {
+      headers['X-Device-Id'] = devId;
+    }
+    if (typeof window !== 'undefined') {
+      const tgWin = window as unknown as { Telegram?: { WebApp?: { initData?: string } } };
+      const initData = tgWin.Telegram?.WebApp?.initData;
+      if (initData) {
+        headers['X-Telegram-Init-Data'] = initData;
+      }
+    }
+    return headers;
+  }
+
+  /**
+   * Saves playback position strictly LOCALLY in IndexedDB (throttled to every 5s unless forced).
+   * Performs ZERO network requests during active playback!
+   * Also pre-encrypts the E2E envelope in the background so `pagehide`/`visibilitychange`
+   * can flush synchronously via `fetch(..., { keepalive: true })`.
+   */
+  public async saveLocalWatchProgress(
+    params: {
+      media_id: string;
+      season?: number;
+      episode?: number;
+      position_sec: number;
+      duration_sec: number;
+      completed?: boolean;
+      title?: string;
+      episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
+      profile_id?: string;
+    },
+    forceImmediate = false
+  ): Promise<WatchProgressRecord | null> {
+    await this.init();
+    const profileId = String(params.profile_id || 'default');
+    const mediaId = String(params.media_id || '').trim();
+    if (!mediaId) return null;
+
+    const season = Number.isFinite(Number(params.season)) ? Math.max(0, Math.floor(Number(params.season))) : 0;
+    const episode = Number.isFinite(Number(params.episode)) ? Math.max(0, Math.floor(Number(params.episode))) : 0;
+    const progressKey = makeProgressKey(profileId, mediaId, season, episode);
+
+    const nowMs = Date.now();
+    const lastWrite = this.lastLocalProgressWriteMs.get(progressKey) || 0;
+    if (!forceImmediate && nowMs - lastWrite < LOCAL_PROGRESS_SAVE_INTERVAL_MS) {
+      return this.progressMap.get(progressKey) || null;
+    }
+    this.lastLocalProgressWriteMs.set(progressKey, nowMs);
+
+    const existing = this.progressMap.get(progressKey);
+    const updatedAt = this.keyring.getServerNowMs();
+    const durationSec = Math.max(0, Number(params.duration_sec || 0));
+    const positionSec = Math.max(0, Number(params.position_sec || 0));
+    const computedCompleted =
+      typeof params.completed === 'boolean'
+        ? params.completed
+        : durationSec > 30 && positionSec / durationSec >= 0.92;
+
+    const statePayload: WatchProgressPayload = {
+      position_sec: Math.round(positionSec * 10) / 10,
+      duration_sec: Math.round(durationSec * 10) / 10,
+      completed: computedCompleted,
+      title: params.title ?? existing?.state.title,
+      episode_title: params.episode_title ?? existing?.state.episode_title,
+      media_type: params.media_type ?? existing?.state.media_type,
+      tmdb_id: params.tmdb_id ?? existing?.state.tmdb_id,
+      updated_at: updatedAt,
+    };
+
+    const record: WatchProgressRecord = {
+      progress_key: progressKey,
+      profile_id: profileId,
+      media_id: mediaId,
+      season,
+      episode,
+      revision_id: existing?.revision_id ?? 0,
+      key_version: this.keyring.getHighestSeenKeyVersion() || existing?.key_version || 1,
+      updated_at: updatedAt,
+      state: statePayload,
+      dirty: true,
+      idempotency_key: generateIdempotencyKey(),
+    };
+
+    // Pre-encrypt envelope in background for instant keepalive flushes on pagehide/visibilitychange
+    if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
+      try {
+        const kv = this.keyring.getHighestSeenKeyVersion() || 1;
+        const aad = buildProgressAad(
+          this.keyring.getMeta().user_hash,
+          profileId,
+          mediaId,
+          season,
+          episode,
+          kv
+        );
+        record.pending_encrypted_b64u = await encryptGcmJson(
+          this.keyring.getUserPrivateKey(),
+          statePayload,
+          aad
+        );
+        record.pending_key_version = kv;
+      } catch (_encErr) {
+        // Will encrypt on demand during sync
+      }
+    }
+
+    this.progressMap.set(progressKey, record);
+    await this.storage.put<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+    return record;
+  }
+
+  public getWatchProgress(
+    mediaId: string,
+    season = 0,
+    episode = 0,
+    profileId = 'default'
+  ): WatchProgressRecord | null {
+    return this.progressMap.get(makeProgressKey(profileId, mediaId, season, episode)) || null;
+  }
+
+  public getAllWatchProgress(): WatchProgressRecord[] {
+    return Array.from(this.progressMap.values()).sort((a, b) => b.updated_at - a.updated_at);
+  }
+
+  /**
+   * Event-Only Sync Triggers for Watch Progress:
+   * Called strictly on Pause, Stop, Episode Switch, visibilitychange (hidden), and pagehide.
+   */
+  public async onPlaybackPause(
+    params?: {
+      media_id: string;
+      season?: number;
+      episode?: number;
+      position_sec: number;
+      duration_sec: number;
+      title?: string;
+      episode_title?: string;
+    }
+  ): Promise<void> {
+    if (params) {
+      await this.saveLocalWatchProgress(params, true);
+    }
+    await this.flushDirtyWatchProgress({ keepalive: false });
+  }
+
+  public async onPlaybackStop(
+    params?: {
+      media_id: string;
+      season?: number;
+      episode?: number;
+      position_sec: number;
+      duration_sec: number;
+      completed?: boolean;
+      title?: string;
+      episode_title?: string;
+    }
+  ): Promise<void> {
+    if (params) {
+      await this.saveLocalWatchProgress(params, true);
+    }
+    await this.flushDirtyWatchProgress({ keepalive: false });
+  }
+
+  public async onEpisodeSwitch(
+    previousEpisode: {
+      media_id: string;
+      season: number;
+      episode: number;
+      position_sec: number;
+      duration_sec: number;
+      completed?: boolean;
+      title?: string;
+      episode_title?: string;
+    },
+    nextEpisode?: {
+      media_id: string;
+      season: number;
+      episode: number;
+      title?: string;
+      episode_title?: string;
+    }
+  ): Promise<void> {
+    await this.saveLocalWatchProgress(previousEpisode, true);
+    if (nextEpisode) {
+      await this.saveLocalWatchProgress(
+        {
+          media_id: nextEpisode.media_id,
+          season: nextEpisode.season,
+          episode: nextEpisode.episode,
+          position_sec: 0,
+          duration_sec: 0,
+          title: nextEpisode.title,
+          episode_title: nextEpisode.episode_title,
+        },
+        true
+      );
+    }
+    await this.flushDirtyWatchProgress({ keepalive: false });
+  }
+
+  /**
+   * Attaches local 5s progress saving + Event-Only sync on `pause` & `ended` to any HTMLVideoElement.
+   */
+  public attachVideoElementTracking(
+    videoEl: HTMLMediaElement,
+    meta: {
+      media_id: string;
+      season?: number;
+      episode?: number;
+      title?: string;
+      episode_title?: string;
+      media_type?: MediaType;
+      tmdb_id?: number;
+    }
+  ): () => void {
+    const buildPayload = (completed?: boolean) => ({
+      ...meta,
+      position_sec: Number(videoEl.currentTime || 0),
+      duration_sec: Number.isFinite(videoEl.duration) ? Number(videoEl.duration) : 0,
+      completed,
+    });
+
+    const onTimeUpdate = () => {
+      if (videoEl.paused || videoEl.ended) return;
+      void this.saveLocalWatchProgress(buildPayload(), false);
+    };
+    const onPause = () => {
+      void this.onPlaybackPause(buildPayload());
+    };
+    const onEnded = () => {
+      void this.onPlaybackStop(buildPayload(true));
+    };
+
+    videoEl.addEventListener('timeupdate', onTimeUpdate);
+    videoEl.addEventListener('pause', onPause);
+    videoEl.addEventListener('ended', onEnded);
+
+    return () => {
+      videoEl.removeEventListener('timeupdate', onTimeUpdate);
+      videoEl.removeEventListener('pause', onPause);
+      videoEl.removeEventListener('ended', onEnded);
+    };
+  }
+
+  /**
+   * Synchronous-friendly keepalive flush for `visibilitychange` (hidden) and `pagehide`.
+   */
+  public flushPendingOnPageHideOrHidden(): void {
+    if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
+    if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
+
+    const headersBase = this.buildSyncAuthHeaders();
+
+    for (const rec of this.progressMap.values()) {
+      if (!rec.dirty) continue;
+      if (rec.pending_encrypted_b64u && rec.pending_key_version) {
+        const body = JSON.stringify({
+          profile_id: rec.profile_id,
+          media_id: rec.media_id,
+          season: rec.season,
+          episode: rec.episode,
+          base_revision_id: rec.revision_id,
+          key_version: rec.pending_key_version,
+          encrypted_state_b64u: rec.pending_encrypted_b64u,
+          updated_at: rec.updated_at,
+        });
+        try {
+          void fetch('/api/user/progress', {
+            method: 'POST',
+            headers: {
+              ...headersBase,
+              'X-Idempotency-Key': rec.idempotency_key || generateIdempotencyKey(),
+            },
+            body,
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_e) {}
+      } else {
+        void this.syncSingleWatchProgressRecord(rec, { keepalive: true }).catch(() => {});
+      }
+    }
+
+    for (const wl of this.watchlistMap.values()) {
+      if (!wl.dirty) continue;
+      if (wl.pending_encrypted_b64u && wl.pending_key_version) {
+        const body = JSON.stringify({
+          profile_id: wl.profile_id,
+          media_id: wl.media_id,
+          base_revision_id: wl.revision_id,
+          key_version: wl.pending_key_version,
+          is_deleted: wl.is_deleted,
+          encrypted_item_b64u: wl.pending_encrypted_b64u,
+          updated_at: wl.updated_at,
+        });
+        try {
+          void fetch('/api/user/watchlist', {
+            method: 'POST',
+            headers: {
+              ...headersBase,
+              'X-Idempotency-Key': wl.idempotency_key || generateIdempotencyKey(),
+            },
+            body,
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_e) {}
+      } else {
+        void this.syncSingleWatchlistRecord(wl, { keepalive: true }).catch(() => {});
+      }
+    }
+  }
+
+  public async flushDirtyWatchProgress(opts: { keepalive?: boolean } = {}): Promise<void> {
+    await this.init();
+    if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
+    if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
+
+    const dirtyList = Array.from(this.progressMap.values()).filter((r) => r.dirty);
+    for (const rec of dirtyList) {
+      await this.syncSingleWatchProgressRecord(rec, opts).catch(() => {});
+    }
+  }
+
+  private async syncSingleWatchProgressRecord(
+    record: WatchProgressRecord,
+    opts: { keepalive?: boolean } = {},
+    conflictDepth = 0
+  ): Promise<boolean> {
+    const userHash = this.keyring.getMeta().user_hash;
+    if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
+
+    const userKey = this.keyring.getUserPrivateKey();
+    const kv = this.keyring.getHighestSeenKeyVersion() || record.key_version || 1;
+    const aad = buildProgressAad(
+      userHash,
+      record.profile_id,
+      record.media_id,
+      record.season,
+      record.episode,
+      kv
+    );
+    const encrypted_state_b64u = await encryptGcmJson(userKey, record.state, aad);
+    const idempotencyKey = record.idempotency_key || generateIdempotencyKey();
+    record.idempotency_key = idempotencyKey;
+
+    const bodyJson = JSON.stringify({
+      profile_id: record.profile_id,
+      media_id: record.media_id,
+      season: record.season,
+      episode: record.episode,
+      base_revision_id: record.revision_id,
+      key_version: kv,
+      encrypted_state_b64u,
+      updated_at: record.updated_at,
+    });
+
+    const res = await executeWithExponentialBackoff(
+      () =>
+        this.keyring.fetchWithKeyringAuth('/api/user/progress', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: bodyJson,
+          keepalive: Boolean(opts.keepalive),
+        }),
+      { maxRetries: opts.keepalive ? 0 : 3 }
+    );
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      revision_id?: number;
+      server_revision_id?: number;
+      server_row?: {
+        revision_id: number;
+        key_version: number;
+        encrypted_state_b64u: string;
+        updated_at: number;
+      };
+    } | null;
+
+    if (res.ok && data && data.ok !== false) {
+      record.revision_id = Number(data.revision_id ?? record.revision_id + 1);
+      record.key_version = kv;
+      record.dirty = false;
+      record.pending_encrypted_b64u = undefined;
+      record.pending_key_version = undefined;
+      this.progressMap.set(record.progress_key, record);
+      await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+      return true;
+    }
+
+    // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
+    if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 2) {
+      const serverRow = data.server_row;
+      if (serverRow && serverRow.encrypted_state_b64u) {
+        try {
+          const srvAad = buildProgressAad(
+            userHash,
+            record.profile_id,
+            record.media_id,
+            record.season,
+            record.episode,
+            Number(serverRow.key_version || 1)
+          );
+          const serverState = await decryptGcmJson<WatchProgressPayload>(
+            userKey,
+            serverRow.encrypted_state_b64u,
+            srvAad
+          );
+          const serverTs = Number(serverState.updated_at || serverRow.updated_at || 0);
+          const localTs = Number(record.state.updated_at || record.updated_at || 0);
+
+          if (serverTs >= localTs) {
+            // Server wins LWW
+            record.state = serverState;
+            record.updated_at = serverTs;
+            record.revision_id = Number(serverRow.revision_id);
+            record.key_version = Number(serverRow.key_version || kv);
+            record.dirty = false;
+            record.pending_encrypted_b64u = undefined;
+            this.progressMap.set(record.progress_key, record);
+            await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+            return true;
+          }
+
+          // Local wins LWW -> rebase base_revision_id onto serverRow.revision_id and retry
+          record.revision_id = Number(serverRow.revision_id);
+          record.idempotency_key = generateIdempotencyKey();
+          return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
+        } catch (_mergeErr) {
+          return false;
+        }
+      } else if (typeof data.server_revision_id === 'number') {
+        record.revision_id = data.server_revision_id;
+        record.idempotency_key = generateIdempotencyKey();
+        return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
+      }
+    }
+
+    return false;
+  }
+
+  // --------------------------------------------------------------------------
+  // Watchlist (Local IndexedDB + E2E Sync + OCC LWW-Merge)
+  // --------------------------------------------------------------------------
+
+  public async setWatchlistItem(
+    params: {
+      media_id: string;
+      is_deleted: 0 | 1;
+      item: Partial<WatchlistItemPayload>;
+      profile_id?: string;
+    },
+    syncNow = true
+  ): Promise<WatchlistRecord> {
+    await this.init();
+    const profileId = String(params.profile_id || 'default');
+    const mediaId = String(params.media_id || '').trim();
+    const key = makeWatchlistKey(profileId, mediaId);
+    const existing = this.watchlistMap.get(key);
+    const nowMs = this.keyring.getServerNowMs();
+
+    const mergedItem: WatchlistItemPayload = {
+      title: String(params.item.title || existing?.item.title || ''),
+      media_type: params.item.media_type || existing?.item.media_type || (mediaId.startsWith('s_') ? 'tv' : 'movie'),
+      tmdb_id: params.item.tmdb_id ?? existing?.item.tmdb_id,
+      year: params.item.year ?? existing?.item.year,
+      poster_path: params.item.poster_path ?? existing?.item.poster_path,
+      vote_average: params.item.vote_average ?? existing?.item.vote_average,
+      genres: params.item.genres ?? existing?.item.genres,
+      added_at: existing?.item.added_at || nowMs,
+      updated_at: nowMs,
+    };
+
+    const record: WatchlistRecord = {
+      watchlist_key: key,
+      profile_id: profileId,
+      media_id: mediaId,
+      revision_id: existing?.revision_id ?? 0,
+      key_version: this.keyring.getHighestSeenKeyVersion() || existing?.key_version || 1,
+      is_deleted: params.is_deleted,
+      updated_at: nowMs,
+      item: mergedItem,
+      dirty: true,
+      idempotency_key: generateIdempotencyKey(),
+    };
+
+    if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
+      try {
+        const kv = this.keyring.getHighestSeenKeyVersion() || 1;
+        const aad = buildWatchlistAad(
+          this.keyring.getMeta().user_hash,
+          profileId,
+          mediaId,
+          kv
+        );
+        record.pending_encrypted_b64u = await encryptGcmJson(
+          this.keyring.getUserPrivateKey(),
+          mergedItem,
+          aad
+        );
+        record.pending_key_version = kv;
+      } catch (_encErr) {}
+    }
+
+    this.watchlistMap.set(key, record);
+    await this.storage.put<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST, record);
+
+    if (syncNow && this.workerReachable !== false && !this.isLocalZeroWorkerEnvironment()) {
+      void this.syncSingleWatchlistRecord(record).catch(() => {});
+    }
+    return record;
+  }
+
+  public async toggleWatchlistItem(
+    mediaId: string,
+    itemMeta: Partial<WatchlistItemPayload> = {},
+    profileId = 'default'
+  ): Promise<{ saved: boolean; record: WatchlistRecord }> {
+    await this.init();
+    const existing = this.watchlistMap.get(makeWatchlistKey(profileId, mediaId));
+    const currentlySaved = Boolean(existing && existing.is_deleted === 0);
+    const nextDeleted: 0 | 1 = currentlySaved ? 1 : 0;
+    const record = await this.setWatchlistItem(
+      {
+        media_id: mediaId,
+        is_deleted: nextDeleted,
+        item: itemMeta,
+        profile_id: profileId,
+      },
+      true
+    );
+    return { saved: nextDeleted === 0, record };
+  }
+
+  public isInWatchlist(mediaId: string, profileId = 'default'): boolean {
+    const rec = this.watchlistMap.get(makeWatchlistKey(profileId, mediaId));
+    return Boolean(rec && rec.is_deleted === 0);
+  }
+
+  public getActiveWatchlist(profileId = 'default'): WatchlistRecord[] {
+    return Array.from(this.watchlistMap.values())
+      .filter((w) => w.profile_id === profileId && w.is_deleted === 0)
+      .sort((a, b) => b.updated_at - a.updated_at);
+  }
+
+  private async syncSingleWatchlistRecord(
+    record: WatchlistRecord,
+    opts: { keepalive?: boolean } = {},
+    conflictDepth = 0
+  ): Promise<boolean> {
+    const userHash = this.keyring.getMeta().user_hash;
+    if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
+
+    const userKey = this.keyring.getUserPrivateKey();
+    const kv = this.keyring.getHighestSeenKeyVersion() || record.key_version || 1;
+    const aad = buildWatchlistAad(userHash, record.profile_id, record.media_id, kv);
+    const encrypted_item_b64u = await encryptGcmJson(userKey, record.item, aad);
+    const idempotencyKey = record.idempotency_key || generateIdempotencyKey();
+    record.idempotency_key = idempotencyKey;
+
+    const bodyJson = JSON.stringify({
+      profile_id: record.profile_id,
+      media_id: record.media_id,
+      base_revision_id: record.revision_id,
+      key_version: kv,
+      is_deleted: record.is_deleted,
+      encrypted_item_b64u,
+      updated_at: record.updated_at,
+    });
+
+    const res = await executeWithExponentialBackoff(
+      () =>
+        this.keyring.fetchWithKeyringAuth('/api/user/watchlist', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: bodyJson,
+          keepalive: Boolean(opts.keepalive),
+        }),
+      { maxRetries: opts.keepalive ? 0 : 3 }
+    );
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      revision_id?: number;
+      server_revision_id?: number;
+      server_row?: {
+        revision_id: number;
+        key_version: number;
+        is_deleted: number | boolean;
+        encrypted_item_b64u: string;
+        updated_at: number;
+      };
+    } | null;
+
+    if (res.ok && data && data.ok !== false) {
+      record.revision_id = Number(data.revision_id ?? record.revision_id + 1);
+      record.key_version = kv;
+      record.dirty = false;
+      record.pending_encrypted_b64u = undefined;
+      record.pending_key_version = undefined;
+      this.watchlistMap.set(record.watchlist_key, record);
+      await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
+      return true;
+    }
+
+    // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
+    if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 2) {
+      const serverRow = data.server_row;
+      if (serverRow && serverRow.encrypted_item_b64u) {
+        try {
+          const srvAad = buildWatchlistAad(
+            userHash,
+            record.profile_id,
+            record.media_id,
+            Number(serverRow.key_version || 1)
+          );
+          const serverItem = await decryptGcmJson<WatchlistItemPayload>(
+            userKey,
+            serverRow.encrypted_item_b64u,
+            srvAad
+          );
+          const serverTs = Number(serverItem.updated_at || serverRow.updated_at || 0);
+          const localTs = Number(record.item.updated_at || record.updated_at || 0);
+
+          if (serverTs >= localTs) {
+            record.item = serverItem;
+            record.is_deleted = Number(serverRow.is_deleted) === 1 || serverRow.is_deleted === true ? 1 : 0;
+            record.updated_at = serverTs;
+            record.revision_id = Number(serverRow.revision_id);
+            record.key_version = Number(serverRow.key_version || kv);
+            record.dirty = false;
+            record.pending_encrypted_b64u = undefined;
+            this.watchlistMap.set(record.watchlist_key, record);
+            await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
+            return true;
+          }
+
+          record.revision_id = Number(serverRow.revision_id);
+          record.idempotency_key = generateIdempotencyKey();
+          return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
+        } catch (_mergeErr) {
+          return false;
+        }
+      } else if (typeof data.server_revision_id === 'number') {
+        record.revision_id = data.server_revision_id;
+        record.idempotency_key = generateIdempotencyKey();
+        return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
+      }
+    }
+
+    return false;
+  }
+
+  // --------------------------------------------------------------------------
+  // Startup One-Time Delta-Pull: GET /api/user/state
+  // --------------------------------------------------------------------------
+
+  public async pullUserStateOnce(force = false): Promise<{
+    ok: boolean;
+    progressMerged: number;
+    watchlistMerged: number;
+  }> {
+    await this.init();
+    if (this.userStateSyncedOnce && !force) {
+      return { ok: true, progressMerged: 0, watchlistMerged: 0 };
+    }
+    const userHash = this.keyring.getMeta().user_hash;
+    if (!userHash || !this.keyring.hasUserPrivateKey()) {
+      return { ok: false, progressMerged: 0, watchlistMerged: 0 };
+    }
+
+    const cursorRev = Number(await this.getMetaValue<number>('user_state_cursor_rev', 0));
+    const savedEtag = String(await this.getMetaValue<string>('user_state_etag', ''));
+
+    const res = await executeWithExponentialBackoff(() =>
+      this.keyring.fetchWithKeyringAuth(
+        `/api/user/state?cursor_rev=${encodeURIComponent(String(cursorRev))}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(savedEtag ? { 'If-None-Match': savedEtag } : {}),
+          },
+        }
+      )
+    );
+
+    if (res.status === 304) {
+      this.userStateSyncedOnce = true;
+      return { ok: true, progressMerged: 0, watchlistMerged: 0 };
+    }
+    if (!res.ok) {
+      return { ok: false, progressMerged: 0, watchlistMerged: 0 };
+    }
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      latest_revision_id?: number;
+      cursor_rev?: number;
+      watch_progress?: Array<{
+        profile_id?: string;
+        media_id: string;
+        season?: number;
+        episode?: number;
+        revision_id: number;
+        key_version: number;
+        encrypted_state_b64u: string;
+        updated_at: number;
+      }>;
+      progress?: Array<{
+        profile_id?: string;
+        media_id: string;
+        season?: number;
+        episode?: number;
+        revision_id: number;
+        key_version: number;
+        encrypted_state_b64u: string;
+        updated_at: number;
+      }>;
+      watchlist?: Array<{
+        profile_id?: string;
+        media_id: string;
+        revision_id: number;
+        key_version: number;
+        is_deleted: number | boolean;
+        encrypted_item_b64u: string;
+        updated_at: number;
+      }>;
+    } | null;
+
+    if (!data) {
+      return { ok: false, progressMerged: 0, watchlistMerged: 0 };
+    }
+
+    const userKey = this.keyring.getUserPrivateKey();
+    let maxRev = cursorRev;
+    let progressMerged = 0;
+    let watchlistMerged = 0;
+
+    const progressRows = Array.isArray(data.watch_progress)
+      ? data.watch_progress
+      : Array.isArray(data.progress)
+        ? data.progress
+        : [];
+
+    for (const row of progressRows) {
+      if (!row || !row.media_id || !row.encrypted_state_b64u) continue;
+      const profileId = String(row.profile_id || 'default');
+      const season = Number(row.season || 0);
+      const episode = Number(row.episode || 0);
+      const kv = Number(row.key_version || 1);
+      const revId = Number(row.revision_id || 0);
+      if (revId > maxRev) maxRev = revId;
+
+      try {
+        const aad = buildProgressAad(userHash, profileId, row.media_id, season, episode, kv);
+        const decrypted = await decryptGcmJson<WatchProgressPayload>(
+          userKey,
+          row.encrypted_state_b64u,
+          aad
+        );
+        const key = makeProgressKey(profileId, row.media_id, season, episode);
+        const local = this.progressMap.get(key);
+        const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
+
+        if (!local || !local.dirty || srvTs >= local.updated_at) {
+          const merged: WatchProgressRecord = {
+            progress_key: key,
+            profile_id: profileId,
+            media_id: row.media_id,
+            season,
+            episode,
+            revision_id: revId,
+            key_version: kv,
+            updated_at: srvTs,
+            state: decrypted,
+            dirty: false,
+            idempotency_key: '',
+          };
+          this.progressMap.set(key, merged);
+          await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, merged);
+          progressMerged++;
+        } else {
+          // Local dirty record is newer: rebase its revision_id for next flush
+          local.revision_id = Math.max(local.revision_id, revId);
+          await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, local);
+        }
+      } catch (_decErr) {}
+    }
+
+    const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
+    for (const row of watchlistRows) {
+      if (!row || !row.media_id || !row.encrypted_item_b64u) continue;
+      const profileId = String(row.profile_id || 'default');
+      const kv = Number(row.key_version || 1);
+      const revId = Number(row.revision_id || 0);
+      if (revId > maxRev) maxRev = revId;
+
+      try {
+        const aad = buildWatchlistAad(userHash, profileId, row.media_id, kv);
+        const decrypted = await decryptGcmJson<WatchlistItemPayload>(
+          userKey,
+          row.encrypted_item_b64u,
+          aad
+        );
+        const key = makeWatchlistKey(profileId, row.media_id);
+        const local = this.watchlistMap.get(key);
+        const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
+        const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
+
+        if (!local || !local.dirty || srvTs >= local.updated_at) {
+          const merged: WatchlistRecord = {
+            watchlist_key: key,
+            profile_id: profileId,
+            media_id: row.media_id,
+            revision_id: revId,
+            key_version: kv,
+            is_deleted: isDel,
+            updated_at: srvTs,
+            item: decrypted,
+            dirty: false,
+            idempotency_key: '',
+          };
+          this.watchlistMap.set(key, merged);
+          await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, merged);
+          watchlistMerged++;
+        } else {
+          local.revision_id = Math.max(local.revision_id, revId);
+          await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, local);
+        }
+      } catch (_decErr) {}
+    }
+
+    const nextCursor = Number(data.latest_revision_id ?? data.cursor_rev ?? maxRev);
+    await this.setMetaValue('user_state_cursor_rev', Math.max(cursorRev, nextCursor));
+    const etag = res.headers.get('ETag');
+    if (etag) {
+      await this.setMetaValue('user_state_etag', etag);
+    }
+
+    this.userStateSyncedOnce = true;
+    return { ok: true, progressMerged, watchlistMerged };
+  }
+
+  // --------------------------------------------------------------------------
+  // 5. Fire-TV D-Pad Focus Tracking, :focus-visible & window.__restoreLastFocus()
+  // --------------------------------------------------------------------------
+
+  public rememberFocusedElement(el: Element | null): void {
+    if (!el || !(el instanceof HTMLElement)) return;
+    if (el === document.body || el === document.documentElement) return;
+    this.lastFocusedElement = el;
+    const hint: FocusHintSnapshot = {
+      id: el.id || '',
+      cardKey: el.getAttribute('data-card-key') || '',
+      streamRowKey: el.getAttribute('data-stream-row-key') || '',
+      detailKey: el.getAttribute('data-detail-key') || '',
+      ts: Date.now(),
+    };
+    this.lastFocusHint = hint;
+    try {
+      sessionStorage.setItem(LAST_FOCUS_STORAGE_KEY, JSON.stringify(hint));
+    } catch (_e) {}
+  }
+
+  public restoreLastFocus(): boolean {
+    if (typeof document === 'undefined') return false;
+
+    let target: HTMLElement | null =
+      this.lastFocusedElement && document.body?.contains(this.lastFocusedElement)
+        ? this.lastFocusedElement
+        : null;
+
+    if (!target) {
+      let hint = this.lastFocusHint;
+      if (!hint) {
+        try {
+          const raw = sessionStorage.getItem(LAST_FOCUS_STORAGE_KEY);
+          if (raw) hint = JSON.parse(raw) as FocusHintSnapshot;
+        } catch (_e) {}
+      }
+      if (hint) {
+        if (hint.id) {
+          const byId = document.getElementById(hint.id);
+          if (byId) target = byId;
+        }
+        if (!target && hint.cardKey) {
+          target = document.querySelector<HTMLElement>(
+            `.card[data-card-key="${CSS.escape ? CSS.escape(hint.cardKey) : hint.cardKey}"]`
+          );
+        }
+        if (!target && hint.streamRowKey) {
+          target = document.querySelector<HTMLElement>(
+            `[data-stream-row-key="${CSS.escape ? CSS.escape(hint.streamRowKey) : hint.streamRowKey}"] button`
+          );
+        }
+      }
+    }
+
+    if (!target) {
+      target =
+        document.querySelector<HTMLElement>('#modalRoot #detailPrimaryPlayBtn') ||
+        document.querySelector<HTMLElement>('#resultsGridContainer .card[tabindex="0"]') ||
+        document.querySelector<HTMLElement>('#resultsGridContainer .card') ||
+        document.querySelector<HTMLElement>('button:not([disabled]), [tabindex="0"]');
+    }
+
+    if (!target) return false;
+
+    const w = window as unknown as {
+      jumpSpatialFocus?: (el: Element, scroll?: boolean) => void;
+    };
+    if (typeof w.jumpSpatialFocus === 'function') {
+      try {
+        w.jumpSpatialFocus(target, true);
+      } catch (_e) {}
+    }
+    try {
+      if (!target.hasAttribute('tabindex') && target.tagName !== 'BUTTON' && target.tagName !== 'A' && target.tagName !== 'INPUT') {
+        target.setAttribute('tabindex', '0');
+      }
+      target.focus({ preventScroll: false });
+    } catch (_e) {}
+
+    this.lastFocusedElement = target;
+    return true;
+  }
+
+  private injectTvFocusVisibleStyles(): void {
+    if (typeof document === 'undefined') return;
+    if (document.getElementById('tp-v1-dpad-focus-style')) return;
+    const style = document.createElement('style');
+    style.id = 'tp-v1-dpad-focus-style';
+    style.textContent = [
+      '.card:focus-visible, button:focus-visible, [tabindex="0"]:focus-visible, .btn:focus-visible, .detail-btn-play-white:focus-visible, .detail-btn-glass:focus-visible {',
+      '  outline: 3px solid #38bdf8 !important;',
+      '  outline-offset: 2px !important;',
+      '  box-shadow: 0 0 0 5px rgba(56, 189, 248, 0.35) !important;',
+      '}',
+      '#tpV1ResilienceBanner {',
+      '  position: fixed; left: 12px; right: 12px; bottom: 14px; z-index: 9999;',
+      '  max-width: 560px; margin: 0 auto; padding: 11px 14px; border-radius: 12px;',
+      '  background: rgba(15, 23, 42, 0.94); color: #e2e8f0; border: 1px solid rgba(56, 189, 248, 0.42);',
+      '  box-shadow: 0 12px 32px rgba(0,0,0,0.45); display: flex; align-items: flex-start; gap: 10px;',
+      '  font-size: 12.5px; line-height: 1.45; backdrop-filter: blur(10px);',
+      '}',
+      '#tpV1ResilienceBanner button.tp-banner-close {',
+      '  margin-left: auto; flex-shrink: 0; background: rgba(148,163,184,0.18); color: #f8fafc;',
+      '  border: 1px solid rgba(148,163,184,0.35); border-radius: 8px; padding: 4px 9px; cursor: pointer; font-size: 12px;',
+      '}',
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  private mountResilienceUiBanners(features: FeatureDetectionReport): void {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (document.getElementById('tpV1ResilienceBanner')) return;
+
+    let message = '';
+    let dismissKey = '';
+
+    if (features.missingCritical.length > 0) {
+      message = `Eingeschränkter Browser-Modus: ${features.missingCritical.join(', ')} nicht verfügbar. Einige Offline- oder E2E-Funktionen können eingeschränkt sein.`;
+    } else if (features.shouldShowIos7DayHint) {
+      message =
+        'Hinweis (iOS): Safari leert lokale Browser-Daten nach 7 Tagen Inaktivität. Tippe auf Teilen → „Zum Home-Bildschirm“, um Katalog & Merkliste dauerhaft zu sichern.';
+      dismissKey = IOS_BANNER_DISMISSED_KEY;
+    }
+
+    if (!message) return;
+
+    const banner = document.createElement('aside');
+    banner.id = 'tpV1ResilienceBanner';
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+
+    const textSpan = document.createElement('span');
+    textSpan.textContent = message;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'tp-banner-close';
+    closeBtn.setAttribute('aria-label', 'Hinweis schließen');
+    closeBtn.textContent = 'OK';
+    closeBtn.addEventListener('click', () => {
+      if (dismissKey) {
+        try {
+          localStorage.setItem(dismissKey, '1');
+        } catch (_e) {}
+      }
+      banner.remove();
+    });
+
+    banner.appendChild(textSpan);
+    banner.appendChild(closeBtn);
+    document.body.appendChild(banner);
+  }
+
+  private bindLifecycleAndResilienceHooks(): void {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (this.lifecycleBound) return;
+    this.lifecycleBound = true;
+
+    this.injectTvFocusVisibleStyles();
+
+    // Event-Only Flush on visibilitychange (hidden) & pagehide with fetch(..., { keepalive: true })
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        this.flushPendingOnPageHideOrHidden();
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      this.flushPendingOnPageHideOrHidden();
+    });
+
+    // Enforce referrerpolicy="no-referrer" on all TMDb posters
+    enforceNoReferrerOnTmdbImages(document);
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      this.tmdbImageObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (let i = 0; i < m.addedNodes.length; i++) {
+            const node = m.addedNodes[i];
+            if (node instanceof Element) {
+              if (node.tagName === 'IMG') {
+                enforceNoReferrerOnTmdbImages(node.parentNode || document);
+              } else if (node.querySelector && node.querySelector('img')) {
+                enforceNoReferrerOnTmdbImages(node);
+              }
+            }
+          }
+        }
+      });
+      this.tmdbImageObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
+    // Track last focused element & ensure tabindex="0" tiles respond to Enter on Fire TV / Android TV D-Pad
+    if (!this.focusTrackingBound) {
+      this.focusTrackingBound = true;
+      document.addEventListener(
+        'focusin',
+        (ev) => {
+          if (ev.target instanceof Element) {
+            this.rememberFocusedElement(ev.target);
+          }
+        },
+        true
+      );
+      document.addEventListener('keydown', (ev) => {
+        const isDpadEnter = ev.key === 'Enter' || ev.keyCode === 23;
+        if (!isDpadEnter) return;
+        const active = document.activeElement;
+        if (!active || !(active instanceof HTMLElement)) return;
+        const tag = active.tagName.toUpperCase();
+        if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          return;
+        }
+        // Only activate non-native focusable tiles (tabindex="0") if not already handled by 08k spatial nav
+        if (active.getAttribute('tabindex') === '0' && !active.classList.contains('card')) {
+          ev.preventDefault();
+          active.click();
+        }
+      });
+    }
+
+    // Expose global window.__restoreLastFocus() for native Android / Fire TV player return
+    const w = window as unknown as { __restoreLastFocus?: () => boolean };
+    w.__restoreLastFocus = () => this.restoreLastFocus();
+  }
+}
+
+export const TelePortCatalog = new TelePortCatalogSyncEngine(TelePortKeyring);
+export default TelePortCatalog;
