@@ -2619,6 +2619,140 @@
 
       const inFlightTelegramStreamKeys = new Set();
 
+      let __tpLastFocusBeforeStreamEl = null;
+      window.__saveFocusBeforeStreamClient = function __saveFocusBeforeStreamClient(explicitEl) {
+        __tpLastFocusBeforeStreamEl =
+          explicitEl ||
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl ? currentSpatialEl : null) ||
+          (typeof document !== "undefined" ? document.activeElement : null);
+      };
+      window.__restoreLastFocus = function __restoreLastFocus() {
+        const target =
+          (__tpLastFocusBeforeStreamEl && typeof document !== "undefined" && document.contains(__tpLastFocusBeforeStreamEl))
+            ? __tpLastFocusBeforeStreamEl
+            : (typeof document !== "undefined"
+                ? (document.getElementById("detailPrimaryPlayBtn") || document.getElementById("topBarBackBtn"))
+                : null);
+        if (!target) return false;
+        if (typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(target, false);
+        } else if (typeof target.focus === "function") {
+          try { target.focus({ preventScroll: true }); } catch (_e) {}
+        }
+        return true;
+      };
+
+      function checkTelePortBrowserCanPlaySourceClient(source) {
+        const apkNotice = "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App";
+        if (!source || typeof document === "undefined") return { playable: true };
+        if (window.TelePortVault && typeof window.TelePortVault.checkBrowserCanPlaySource === "function") {
+          return window.TelePortVault.checkBrowserCanPlaySource(source);
+        }
+        const rawMime = String(source.orig_mime_type || "").trim();
+        const rawCodec = String(source.codec || "").trim().toLowerCase();
+        const lowerMime = rawMime.toLowerCase();
+        const probeEl = document.createElement("video");
+        const canPlay = (m) => {
+          try { return HTMLVideoElement.prototype.canPlayType.call(probeEl, m) || ""; } catch (_e) { return ""; }
+        };
+        if (lowerMime.includes("matroska") || /\\bmkv\\b/.test(rawCodec)) {
+          if (!canPlay(rawMime || 'video/x-matroska; codecs="avc1.42E01E, mp4a.40.2"')) {
+            return { playable: false, reason: "mkv", notice: apkNotice };
+          }
+        }
+        if (/\\bdts(?:c|e|h|l|-hd|-ma)?\\b/i.test(lowerMime + " " + rawCodec)) {
+          if (!canPlay('video/mp4; codecs="dts"') && !canPlay('video/mp4; codecs="mp4a.a9"')) {
+            return { playable: false, reason: "dts", notice: apkNotice };
+          }
+        }
+        if (/\\bec-3\\b|\\beac3\\b/i.test(lowerMime + " " + rawCodec)) {
+          if (!canPlay('video/mp4; codecs="ec-3"')) {
+            return { playable: false, reason: "ec-3", notice: apkNotice };
+          }
+        } else if (/\\bac-3\\b|\\bac3\\b/i.test(lowerMime + " " + rawCodec)) {
+          if (!canPlay('video/mp4; codecs="ac-3"')) {
+            return { playable: false, reason: "ac-3", notice: apkNotice };
+          }
+        }
+        if (/\\b(?:hevc|h265|x265|hev1|hvc1)\\b/i.test(lowerMime + " " + rawCodec)) {
+          const hevcMime = (lowerMime.includes("hev1") || lowerMime.includes("hvc1"))
+            ? rawMime
+            : 'video/mp4; codecs="hev1.1.6.L93.B0, mp4a.40.2"';
+          if (!canPlay(hevcMime) && !canPlay('video/mp4; codecs="hvc1.1.6.L93.B0, mp4a.40.2"')) {
+            return { playable: false, reason: "hevc", notice: apkNotice };
+          }
+        }
+        if (rawMime && lowerMime !== "application/octet-stream" && !canPlay(rawMime)) {
+          return { playable: false, reason: "mime", notice: apkNotice };
+        }
+        return { playable: true };
+      }
+      window.checkTelePortBrowserCanPlaySourceClient = checkTelePortBrowserCanPlaySourceClient;
+
+      async function startTelePortV1DecryptedStreamClient(v1Res, extraMeta = {}) {
+        const preferred = v1Res?.selection?.preferred || v1Res?.source || v1Res;
+        if (!preferred || !preferred.source_id) return false;
+        const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
+        const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
+        const tid = Number(metaObj.seriesId || state.activeDetails?.id || v1Res?.tmdb_id || 0);
+        const mediaId = String(v1Res?.media_id || ((tc === "s" ? "s_" : "m_") + tid));
+        const seasonNum = Number(metaObj.season ?? v1Res?.season ?? 0);
+        const episodeNum = Number(metaObj.episode ?? v1Res?.episode ?? 0);
+        const titleStr = String(state.activeDetails?.title || metaObj.title || "Stream");
+        const epTitleStr = String(metaObj.epName || "");
+        const allSources = Array.isArray(v1Res?.sources) ? v1Res.sources : [preferred];
+
+        window.__saveFocusBeforeStreamClient();
+
+        const playPayload = {
+          media_id: mediaId,
+          tmdb_id: tid,
+          media_type: tc === "s" ? "tv" : "movie",
+          season: seasonNum,
+          episode: episodeNum,
+          title: titleStr,
+          episode_title: epTitleStr,
+          poster_url: String(state.activeDetails?.poster || state.activeDetails?.poster_path || ""),
+          backdrop_url: String(state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || ""),
+          resume_position_sec: Number(metaObj.resumePositionSec || 0),
+          source: preferred,
+          sources: allSources
+        };
+
+        // 1. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
+        if (Boolean(window.TelePortNative)) {
+          if (typeof window.TelePortNative.playSource === "function") {
+            window.TelePortNative.playSource(JSON.stringify(playPayload));
+            return true;
+          }
+        }
+
+        // 2. Browser Vorab-Format-Check (bevor 200 MB oder das MTProto-Bundle geladen werden!)
+        const fmtCheck = checkTelePortBrowserCanPlaySourceClient(preferred);
+        if (!fmtCheck.playable) {
+          const msg = fmtCheck.notice || "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App";
+          showHudToast("⚠️ " + msg);
+          return true;
+        }
+
+        // 3. Lazy-Loader: Lädt dist/assets/tma-vault.<hash>.js erst beim ersten Web-Stream-Start nach
+        if (typeof window.ensureTelePortVaultLoaded === "function") {
+          setBusyState(true, "🔐 Initialisiere TelePort Web-Stream...");
+          try {
+            await window.ensureTelePortVaultLoaded();
+          } finally {
+            setBusyState(false);
+          }
+        }
+
+        if (window.TelePortVault && typeof window.TelePortVault.playWebStream === "function") {
+          await window.TelePortVault.playWebStream(playPayload);
+          return true;
+        }
+        return false;
+      }
+      window.startTelePortV1DecryptedStreamClient = startTelePortV1DecryptedStreamClient;
+
       async function resolveTelePortV1PlaySourcesClient(typeCode, tmdbId, season, episode, prefs = {}) {
         if (!window.TelePortCatalog || typeof window.TelePortCatalog.fetchMediaSourcesOnPlay !== "function") {
           return null;
@@ -2641,7 +2775,7 @@
         // Anti-Scraping Play-Hook: Bei TelePort V1 E2E-Play oder manuellem Qualitätswechsel
         // wird GET /api/media/:media_id/sources?season=S&episode=E STRIKT erst hier abgerufen
         // (automatische Bevorzugung von stream_enc === "aes-256-ctr" mit Fallback auf null).
-        if (!isSubtitleOnly && (metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:"))) {
+        if (!isSubtitleOnly && (metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:") || Boolean(window.TelePortNative))) {
           const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
           const tid = metaObj.seriesId || state.activeDetails?.id || "";
           const v1Res = await resolveTelePortV1PlaySourcesClient(tc, tid, metaObj.season || 0, metaObj.episode || 0, {
@@ -2655,6 +2789,8 @@
               window.onTelePortV1SourceSelected(v1Res);
               return;
             }
+            const handled = await startTelePortV1DecryptedStreamClient(v1Res, { ...metaObj, title: cleanTitle });
+            if (handled) return;
           }
         }
 

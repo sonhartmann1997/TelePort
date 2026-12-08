@@ -8,6 +8,7 @@ const workerPath = path.join(rootDir, 'worker.js');
 const modulesDir = path.join(rootDir, 'worker-modules');
 const tmaV1EntryPath = path.join(rootDir, 'src', 'tma-v1-entry.ts');
 const tmaAdminV1EntryPath = path.join(rootDir, 'src', 'crypto', 'teleport-admin-client.ts');
+const tmaVaultEntryPath = path.join(rootDir, 'src', 'mtproto', 'tma-vault.ts');
 
 export const TMA_STATIC_MARKERS = {
   cssStart: '<!-- @TMA_STATIC_CSS_START -->',
@@ -18,15 +19,38 @@ export const TMA_STATIC_MARKERS = {
   adminJsEnd: '/* @TMA_LAZY_ADMIN_JS_END */',
 };
 
-function buildTmaAdminLazyShim(adminPublicPath, adminV1PublicPath) {
+function buildTmaAdminLazyShim(adminPublicPath, adminV1PublicPath, vaultPublicPath) {
   const safePathJson = JSON.stringify(adminPublicPath);
   const safeAdminV1PathJson = JSON.stringify(adminV1PublicPath);
+  const safeVaultPathJson = JSON.stringify(vaultPublicPath);
   return `
 window.__TMA_ADMIN_ASSET_URL__ = ${safePathJson};
 window.__TMA_ADMIN_V1_ASSET_URL__ = ${safeAdminV1PathJson};
+window.__TMA_VAULT_ASSET_URL__ = ${safeVaultPathJson};
 window.__TMA_ADMIN_LOADED__ = false;
 window.__TMA_ADMIN_V1_LOADED__ = false;
+window.__TMA_VAULT_LOADED__ = false;
 window.__tmaAdminBundlePromise = null;
+window.__tmaVaultBundlePromise = null;
+window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
+  if (Boolean(window.TelePortNative)) return Promise.resolve(false);
+  if (window.__TMA_VAULT_LOADED__ && window.TelePortVault) return Promise.resolve(true);
+  if (window.__tmaVaultBundlePromise) return window.__tmaVaultBundlePromise;
+  window.__tmaVaultBundlePromise = new Promise((res, rej) => {
+    if (Boolean(window.TelePortNative)) { res(false); return; }
+    if (window.__TMA_VAULT_LOADED__ && window.TelePortVault) { res(true); return; }
+    const s = document.createElement("script");
+    s.src = window.__TMA_VAULT_ASSET_URL__;
+    s.async = true;
+    s.onload = () => { window.__TMA_VAULT_LOADED__ = true; res(true); };
+    s.onerror = () => {
+      window.__tmaVaultBundlePromise = null;
+      rej(new Error("MTProto-Vault-Bundle konnte nicht geladen werden: " + window.__TMA_VAULT_ASSET_URL__));
+    };
+    document.head.appendChild(s);
+  });
+  return window.__tmaVaultBundlePromise;
+};
 window.ensureTmaAdminBundleLoaded = function ensureTmaAdminBundleLoaded() {
   if (window.__TMA_ADMIN_LOADED__ && window.__TMA_ADMIN_V1_LOADED__) return Promise.resolve(true);
   if (window.__tmaAdminBundlePromise) return window.__tmaAdminBundlePromise;
@@ -186,9 +210,49 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const adminV1FileName = `tma-admin-v1.${adminV1Hash}.js`;
   const adminV1PublicPath = `/assets/${adminV1FileName}`;
 
+  if (!fs.existsSync(tmaVaultEntryPath)) {
+    throw new Error(`[extractStaticTmaAssets] Lazy-MTProto-Vault-Entry fehlt: ${tmaVaultEntryPath}`);
+  }
+  const vaultRawSource = fs.readFileSync(tmaVaultEntryPath, 'utf8');
+  const vaultBundleResult = await esbuildBuild({
+    entryPoints: [tmaVaultEntryPath],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    globalName: 'TelePortVault',
+    platform: 'browser',
+    target: 'es2020',
+    minify,
+    legalComments: 'none',
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'ignore-unused-node-builtins',
+        setup(build) {
+          build.onResolve({ filter: /^node:/ }, (args) => ({
+            path: args.path,
+            namespace: 'tp-empty-node-builtin',
+          }));
+          build.onLoad({ filter: /.*/, namespace: 'tp-empty-node-builtin' }, () => ({
+            contents: 'export default {}; export class Socket {}',
+            loader: 'js',
+          }));
+        },
+      },
+    ],
+  });
+  const vaultOutputFile = vaultBundleResult.outputFiles && vaultBundleResult.outputFiles[0];
+  if (!vaultOutputFile) {
+    throw new Error('[extractStaticTmaAssets] esbuild konnte tma-vault Bundle nicht erzeugen.');
+  }
+  const vaultOutput = vaultOutputFile.text;
+  const vaultHash = crypto.createHash('sha256').update(vaultOutput).digest('hex').slice(0, 10);
+  const vaultFileName = `tma-vault.${vaultHash}.js`;
+  const vaultPublicPath = `/assets/${vaultFileName}`;
+
   const rawJs =
     fullRawJs.slice(0, adminStartIdx) +
-    buildTmaAdminLazyShim(adminJsPublicPath, adminV1PublicPath) +
+    buildTmaAdminLazyShim(adminJsPublicPath, adminV1PublicPath, vaultPublicPath) +
     fullRawJs.slice(adminEndIdx + TMA_STATIC_MARKERS.adminJsEnd.length);
 
   const cssTransformed = await esbuildTransform(rawCss, {
@@ -287,6 +351,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const adminJsBytes = Buffer.byteLength(adminJsOutput, 'utf8');
   const adminV1RawBytes = Buffer.byteLength(adminV1RawSource, 'utf8');
   const adminV1Bytes = Buffer.byteLength(adminV1Output, 'utf8');
+  const vaultRawBytes = Buffer.byteLength(vaultRawSource, 'utf8');
+  const vaultBytes = Buffer.byteLength(vaultOutput, 'utf8');
 
   return {
     slimWorkerCode,
@@ -331,6 +397,14 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
         bytes: adminV1Bytes,
         type: 'js',
       },
+      {
+        fileName: vaultFileName,
+        publicPath: vaultPublicPath,
+        content: vaultOutput,
+        rawBytes: vaultRawBytes,
+        bytes: vaultBytes,
+        type: 'js',
+      },
     ],
     stats: {
       originalWorkerBytes,
@@ -343,6 +417,7 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       cryptoFileName,
       jsFileName,
       adminJsFileName,
+      vaultFileName,
       cssRawBytes,
       cssBytes,
       cryptoRawBytes,
@@ -351,6 +426,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       jsBytes,
       adminJsRawBytes,
       adminJsBytes,
+      vaultRawBytes,
+      vaultBytes,
     },
   };
 }
