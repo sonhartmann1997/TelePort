@@ -7,6 +7,7 @@ const rootDir = import.meta.dirname ? path.resolve(import.meta.dirname, '..') : 
 const workerPath = path.join(rootDir, 'worker.js');
 const modulesDir = path.join(rootDir, 'worker-modules');
 const tmaV1EntryPath = path.join(rootDir, 'src', 'tma-v1-entry.ts');
+const tmaAdminV1EntryPath = path.join(rootDir, 'src', 'crypto', 'teleport-admin-client.ts');
 
 export const TMA_STATIC_MARKERS = {
   cssStart: '<!-- @TMA_STATIC_CSS_START -->',
@@ -17,28 +18,33 @@ export const TMA_STATIC_MARKERS = {
   adminJsEnd: '/* @TMA_LAZY_ADMIN_JS_END */',
 };
 
-function buildTmaAdminLazyShim(adminPublicPath) {
+function buildTmaAdminLazyShim(adminPublicPath, adminV1PublicPath) {
   const safePathJson = JSON.stringify(adminPublicPath);
+  const safeAdminV1PathJson = JSON.stringify(adminV1PublicPath);
   return `
 window.__TMA_ADMIN_ASSET_URL__ = ${safePathJson};
+window.__TMA_ADMIN_V1_ASSET_URL__ = ${safeAdminV1PathJson};
 window.__TMA_ADMIN_LOADED__ = false;
+window.__TMA_ADMIN_V1_LOADED__ = false;
 window.__tmaAdminBundlePromise = null;
 window.ensureTmaAdminBundleLoaded = function ensureTmaAdminBundleLoaded() {
-  if (window.__TMA_ADMIN_LOADED__) return Promise.resolve(true);
+  if (window.__TMA_ADMIN_LOADED__ && window.__TMA_ADMIN_V1_LOADED__) return Promise.resolve(true);
   if (window.__tmaAdminBundlePromise) return window.__tmaAdminBundlePromise;
-  window.__tmaAdminBundlePromise = new Promise((resolve, reject) => {
+  const loadScript = (url, flagName) => new Promise((res, rej) => {
+    if (window[flagName]) { res(true); return; }
     const s = document.createElement("script");
-    s.src = window.__TMA_ADMIN_ASSET_URL__;
+    s.src = url;
     s.async = true;
-    s.onload = () => {
-      window.__TMA_ADMIN_LOADED__ = true;
-      resolve(true);
-    };
-    s.onerror = () => {
-      window.__tmaAdminBundlePromise = null;
-      reject(new Error("Admin-Modul konnte nicht geladen werden."));
-    };
+    s.onload = () => { window[flagName] = true; res(true); };
+    s.onerror = () => rej(new Error("Admin-Modul konnte nicht geladen werden: " + url));
     document.head.appendChild(s);
+  });
+  window.__tmaAdminBundlePromise = Promise.all([
+    loadScript(window.__TMA_ADMIN_V1_ASSET_URL__, "__TMA_ADMIN_V1_LOADED__"),
+    loadScript(window.__TMA_ADMIN_ASSET_URL__, "__TMA_ADMIN_LOADED__")
+  ]).then(() => true).catch((err) => {
+    window.__tmaAdminBundlePromise = null;
+    throw err;
   });
   return window.__tmaAdminBundlePromise;
 };
@@ -156,9 +162,33 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const adminJsFileName = `tma-admin.${adminJsHash}.js`;
   const adminJsPublicPath = `/assets/${adminJsFileName}`;
 
+  if (!fs.existsSync(tmaAdminV1EntryPath)) {
+    throw new Error(`[extractStaticTmaAssets] Lazy-Admin-V1-Entry fehlt: ${tmaAdminV1EntryPath}`);
+  }
+  const adminV1RawSource = fs.readFileSync(tmaAdminV1EntryPath, 'utf8');
+  const adminV1BundleResult = await esbuildBuild({
+    entryPoints: [tmaAdminV1EntryPath],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2020',
+    minify,
+    legalComments: 'none',
+    logLevel: 'silent',
+  });
+  const adminV1OutputFile = adminV1BundleResult.outputFiles && adminV1BundleResult.outputFiles[0];
+  if (!adminV1OutputFile) {
+    throw new Error('[extractStaticTmaAssets] esbuild konnte tma-admin-v1 Bundle nicht erzeugen.');
+  }
+  const adminV1Output = adminV1OutputFile.text;
+  const adminV1Hash = crypto.createHash('sha256').update(adminV1Output).digest('hex').slice(0, 10);
+  const adminV1FileName = `tma-admin-v1.${adminV1Hash}.js`;
+  const adminV1PublicPath = `/assets/${adminV1FileName}`;
+
   const rawJs =
     fullRawJs.slice(0, adminStartIdx) +
-    buildTmaAdminLazyShim(adminJsPublicPath) +
+    buildTmaAdminLazyShim(adminJsPublicPath, adminV1PublicPath) +
     fullRawJs.slice(adminEndIdx + TMA_STATIC_MARKERS.adminJsEnd.length);
 
   const cssTransformed = await esbuildTransform(rawCss, {
@@ -255,6 +285,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const jsBytes = Buffer.byteLength(jsOutput, 'utf8');
   const adminJsRawBytes = Buffer.byteLength(rawAdminJs, 'utf8');
   const adminJsBytes = Buffer.byteLength(adminJsOutput, 'utf8');
+  const adminV1RawBytes = Buffer.byteLength(adminV1RawSource, 'utf8');
+  const adminV1Bytes = Buffer.byteLength(adminV1Output, 'utf8');
 
   return {
     slimWorkerCode,
@@ -289,6 +321,14 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
         content: adminJsOutput,
         rawBytes: adminJsRawBytes,
         bytes: adminJsBytes,
+        type: 'js',
+      },
+      {
+        fileName: adminV1FileName,
+        publicPath: adminV1PublicPath,
+        content: adminV1Output,
+        rawBytes: adminV1RawBytes,
+        bytes: adminV1Bytes,
         type: 'js',
       },
     ],

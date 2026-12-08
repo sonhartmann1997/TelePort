@@ -4306,10 +4306,13 @@
                 '<button class="btn ' + (state.adminTab === 'gaps' ? 'active' : '') + '" onclick="state.adminTab=\\'gaps\\';loadAdminPanelView()">📉 Serien-Lücken (' + Number(seriesGaps.seriesWithGapsCount || 0) + ')</button>' +
                 '<button class="btn ' + (state.adminTab === 'crud' ? 'active' : '') + '" onclick="state.adminTab=\\'crud\\';loadAdminPanelView()">🎬 Medien CRUD (' + mediaList.length + ')</button>' +
                 '<button class="btn ' + (state.adminTab === 'diaglog' ? 'active' : '') + '" onclick="state.adminTab=\\'diaglog\\';loadAdminPanelView()">📋 Logs (' + getDiagnosticLogTotalCountClient() + ')</button>' +
+                '<button class="btn ' + (state.adminTab === 'tpv1_security' ? 'active' : 'purple') + '" onclick="state.adminTab=\\'tpv1_security\\';loadAdminPanelView()">🔐 V1 Key-Rotation & TOFU</button>' +
                 '<button class="btn" onclick="loadAdminPanelView(true)" title="Daten frisch vom Server laden">🔄</button>' +
               '</div>' +
             '</div>' +
-            (state.adminTab === "bot" ? (
+            (state.adminTab === "tpv1_security" ? (
+              renderAdminTeleportV1SecurityTabHtmlClient()
+            ) : state.adminTab === "bot" ? (
               botAndSettingsDedicatedPageHtml
             ) : state.adminTab === "inbox" ? (
               buildAdminChannelInboxTabHtmlClient()
@@ -7183,12 +7186,533 @@
         }
       }
 
+      let _adminTpV1DirReport = null;
+
+      function renderAdminTeleportV1SecurityTabHtmlClient() {
+        const adm = typeof window !== "undefined" ? window.TelePortAdmin : null;
+        const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+        const isUnlocked = Boolean(adm && adm.isAdminKeyUnlockedInRam());
+        const pubKey = isUnlocked ? adm.getUnlockedAdminPublicKeyB64u() : (kr ? kr.getPinnedAdminPubKey() : "");
+        const highestKv = kr ? kr.getHighestSeenKeyVersion() : 1;
+        const rep = _adminTpV1DirReport;
+
+        return '<div class="panel-box" style="border-color:rgba(168,85,247,0.5)">' +
+          '<div class="section-title">' +
+            '<span>🔐 Teleport V1 – Admin-Ed25519, TOFU-Geräte-Freigabe & 2-Phasen-Key-Rotation</span>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+              '<button type="button" class="btn blue" onclick="openTeleportV1KeyringModalClient(\\'devices\\')">📱 Meine Geräte & SAS-TV-Kopplung</button>' +
+              '<button type="button" class="btn amber" onclick="openTeleportV1KeyringModalClient(\\'recovery\\')">🛡️ Mein Schlüssel-Backup (Recovery-Code)</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="admin-sub-box" style="margin-bottom:12px;padding:12px;border-color:rgba(56,189,248,0.4)">' +
+            '<div style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' +
+              (isUnlocked ? '🟢 Admin-Ed25519-Key im RAM entsperrt' : '🔒 Admin-Ed25519-Key in IndexedDB (PBKDF2 600.000 Iterationen + AES-256-GCM)') +
+            '</div>' +
+            '<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">' +
+              'Dein privater Admin-Signaturschlüssel wird ausschließlich Passphrase-verschlüsselt in IndexedDB gespeichert und nach dem Entsperren nur im flüchtigen RAM gehalten. Aktuelle Live-App-Key-Version: <b style="color:#38bdf8">v' + Number(highestKv || 1) + '</b>' +
+              (pubKey ? (' • Public-Key (Base64URL): <code style="color:#10b981">' + esc(pubKey) + '</code>') : '') +
+            '</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+              '<input id="adminTpV1PassphraseInp" class="tma-input" type="password" placeholder="Admin-Passphrase (mind. 8 Zeichen)..." style="min-width:220px;padding:7px 10px;font-size:12px" />' +
+              '<input id="adminTpV1RawPrivInp" class="tma-input" type="password" placeholder="Optional: 32B Ed25519 Private-Key (Base64URL) für Import" style="flex:1;min-width:230px;padding:7px 10px;font-size:12px;font-family:monospace" />' +
+              '<button type="button" class="btn green" onclick="adminTpV1UnlockKeyClient()">🔓 Aus IndexedDB entsperren</button>' +
+              '<button type="button" class="btn purple" onclick="adminTpV1ImportOrGenerateKeyClient()">✨ Key importieren / neu erzeugen</button>' +
+              (isUnlocked ? '<button type="button" class="btn danger" onclick="adminTpV1LockKeyRamClient()">🔒 RAM sperren</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="admin-sub-box" style="padding:12px;border-color:rgba(16,185,129,0.4)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+              '<div style="font-size:13px;font-weight:800;color:var(--text)">📋 TOFU-gepinntes Geräteverzeichnis & 2-Phasen-Key-Rotation</div>' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" class="btn blue" onclick="adminTpV1LoadDirectoryClient()">🔍 Geräteverzeichnis prüfen (TP_ENC_BIND + TOFU)</button>' +
+                '<button type="button" class="btn green" onclick="adminTpV1GrantAllPendingClient()">🔑 1-Klick-Schlüsselfreigabe (alle offenen Geräte)</button>' +
+                '<button type="button" class="btn amber" onclick="adminTpV1RunTwoPhaseRotationClient()">🔄 2-Phasen-Key-Rotation (staged → commit)</button>' +
+              '</div>' +
+            '</div>' +
+            (!rep ? (
+              '<div style="font-size:12px;color:var(--muted)">Klicke auf <b>🔍 Geräteverzeichnis prüfen</b>, um alle registrierten Endgeräte kryptografisch gegen <code>TP_ENC_BIND</code> und lokales TOFU-Pinning zu verifizieren.</div>'
+            ) : (
+              '<div style="display:flex;flex-direction:column;gap:8px">' +
+                '<div style="font-size:12px;color:#10b981;font-weight:700">✅ Geprüfte aktive Geräte: ' + rep.verifiedDevices.length + ' • Offene Schlüsselfreigaben: ' + rep.pendingGrantDevices.length + ' • Server Key-Version: v' + rep.current_key_version + '</div>' +
+                (rep.invalidSignatures.length > 0 || rep.tofuMismatches.length > 0 ? (
+                  '<div style="padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.18);border:1px solid rgba(239,68,68,0.5);color:#fca5a5;font-size:12px">' +
+                    '🚨 Sicherheitswarnung: ' + rep.invalidSignatures.length + ' ungültige TP_ENC_BIND-Signaturen, ' + rep.tofuMismatches.length + ' TOFU-Key-Pinning-Konflikte!' +
+                  '</div>'
+                ) : '') +
+                rep.verifiedDevices.map(d =>
+                  '<div class="tp-v1-device-card">' +
+                    '<div>' +
+                      '<div style="font-size:12.5px;font-weight:800;color:var(--text)">📱 ' + esc(d.device_name || d.platform) + ' <code>' + esc(d.device_id) + '</code></div>' +
+                      '<div style="font-size:11px;color:var(--muted)">User-Hash: <code>' + esc(String(d.user_hash).slice(0, 16)) + '…</code> • Rolle: <b>' + esc(d.role) + '</b> • TP_ENC_BIND & TOFU: <span style="color:#10b981">✓ Verifiziert</span></div>' +
+                    '</div>' +
+                    '<button type="button" class="btn green" style="font-size:11px;padding:5px 9px" onclick="adminTpV1GrantUserClient(\\'' + escJs(d.user_hash) + '\\')">🔑 Schlüssel freigeben</button>' +
+                  '</div>'
+                ).join("") +
+              '</div>'
+            )) +
+          '</div>' +
+        '</div>';
+      }
+
+      async function adminTpV1UnlockKeyClient() {
+        try {
+          const inp = document.getElementById("adminTpV1PassphraseInp");
+          const pass = String(inp?.value || "");
+          if (!pass) {
+            showHudToast("⚠️ Bitte Admin-Passphrase eingeben.");
+            return;
+          }
+          setBusyState(true, "🔓 Entschlüssele Admin-Ed25519-Key (PBKDF2 600.000 Iter.)...");
+          const pub = await window.TelePortAdmin.unlockAdminEd25519KeyFromIdb(pass);
+          showHudToast("✅ Admin-Ed25519-Key im RAM entsperrt (" + pub.slice(0, 12) + "…)");
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Entsperren fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function adminTpV1ImportOrGenerateKeyClient() {
+        try {
+          const passInp = document.getElementById("adminTpV1PassphraseInp");
+          const rawInp = document.getElementById("adminTpV1RawPrivInp");
+          const pass = String(passInp?.value || "");
+          const rawPriv = String(rawInp?.value || "").trim();
+          if (pass.length < 8) {
+            showHudToast("⚠️ Passphrase muss mindestens 8 Zeichen lang sein.");
+            return;
+          }
+          setBusyState(true, "🔐 Verschlüssele Admin-Ed25519-Key mit 600.000 PBKDF2-Iterationen...");
+          const res = await window.TelePortAdmin.importOrGenerateAdminEd25519Key({
+            passphrase: pass,
+            rawPrivateKeyB64u: rawPriv || undefined
+          });
+          showHudToast("✅ Admin-Ed25519-Key gespeichert! Public-Key: " + res.publicKeyB64u);
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Fehler beim Erzeugen/Importieren."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      function adminTpV1LockKeyRamClient() {
+        if (window.TelePortAdmin) window.TelePortAdmin.lockAdminKeyRam();
+        showHudToast("🔒 Admin-Ed25519-Key aus dem RAM gelöscht.");
+        loadAdminPanelView(false);
+      }
+
+      async function adminTpV1LoadDirectoryClient() {
+        try {
+          setBusyState(true, "🔍 Prüfe Geräteverzeichnis (Ed25519 TP_ENC_BIND & lokales TOFU-Pinning)...");
+          _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
+          showHudToast("✅ " + _adminTpV1DirReport.verifiedDevices.length + " Geräte erfolgreich verifiziert!");
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Verzeichnisprüfung fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function adminTpV1GrantAllPendingClient() {
+        try {
+          setBusyState(true, "🔑 Verschlüssele Live-App-Keys (X25519) für verifizierte Geräte...");
+          const res = await window.TelePortAdmin.grantLiveAppKeysToVerifiedDevices();
+          showHudToast("✅ " + res.grantedEnvelopesCount + " Schlüssel-Umschläge für " + res.grantedDevicesCount + " Geräte freigegeben!");
+          _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Schlüsselfreigabe fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function adminTpV1GrantUserClient(targetUserHash) {
+        try {
+          setBusyState(true, "🔑 Gebe Live-App-Keys für Mitglied frei...");
+          const res = await window.TelePortAdmin.grantLiveAppKeysToVerifiedDevices(targetUserHash);
+          showHudToast("✅ " + res.grantedEnvelopesCount + " Schlüssel-Umschläge für Mitglied freigegeben!");
+          _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Schlüsselfreigabe fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function adminTpV1RunTwoPhaseRotationClient() {
+        try {
+          const ok = await showCustomConfirm(
+            "Neue 256-Bit Live-App-Key-Version erzeugen, für alle TOFU-verifizierten Geräte als 'staged' hinterlegen und atomar per 'commit' aktivieren?",
+            "🔄 2-Phasen-Key-Rotation"
+          );
+          if (!ok) return;
+          setBusyState(true, "🔄 Führe 2-Phasen-Key-Rotation (staged → commit) durch...");
+          const res = await window.TelePortAdmin.executeTwoPhaseKeyRotation();
+          showHudToast("✅ Key-Rotation auf v" + res.new_key_version + " abgeschlossen (" + res.devices_wrapped + " Geräte)!");
+          _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
+          loadAdminPanelView(false);
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Key-Rotation fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
       if (typeof window !== "undefined") {
         window.__tmaRealLoadAdminPanelView = loadAdminPanelView;
         window.__tmaRealRestoreBackupImportSession = restoreBackupImportSessionAfterReload;
+        window.renderAdminTeleportV1SecurityTabHtmlClient = renderAdminTeleportV1SecurityTabHtmlClient;
+        window.adminTpV1UnlockKeyClient = adminTpV1UnlockKeyClient;
+        window.adminTpV1ImportOrGenerateKeyClient = adminTpV1ImportOrGenerateKeyClient;
+        window.adminTpV1LockKeyRamClient = adminTpV1LockKeyRamClient;
+        window.adminTpV1LoadDirectoryClient = adminTpV1LoadDirectoryClient;
+        window.adminTpV1GrantAllPendingClient = adminTpV1GrantAllPendingClient;
+        window.adminTpV1GrantUserClient = adminTpV1GrantUserClient;
+        window.adminTpV1RunTwoPhaseRotationClient = adminTpV1RunTwoPhaseRotationClient;
         window.__TMA_ADMIN_LOADED__ = true;
       }
       /* @TMA_LAZY_ADMIN_JS_END */
+
+      // =========================================================================
+      // TELEPORT V1 CLIENT-KEYRING, 2-STEP-SAS PAIRING, MEINE GERÄTE & RECOVERY
+      // =========================================================================
+      let _tpV1ModalState = {
+        tab: "devices",
+        myDevices: [],
+        maxDevices: 4,
+        remainingRevocations: 2,
+        tvPairingState: null,
+        phoneLookupResult: null,
+        exportedRecoveryCode: "",
+        loading: false,
+        statusMsg: ""
+      };
+
+      async function openTeleportV1KeyringModalClient(initialTab = "devices", prefillPairCode = "") {
+        _tpV1ModalState.tab = initialTab || "devices";
+        _tpV1ModalState.statusMsg = "";
+        renderTeleportV1KeyringModalDom();
+        if (prefillPairCode) {
+          _tpV1ModalState.tab = "pair_phone";
+          renderTeleportV1KeyringModalDom();
+          await runTpV1PhoneLookupClient(prefillPairCode);
+          return;
+        }
+        if (_tpV1ModalState.tab === "devices") {
+          await refreshTpV1MyDevicesClient();
+        }
+      }
+
+      function closeTeleportV1KeyringModalClient() {
+        if (window.TelePortKeyring) {
+          window.TelePortKeyring.stopNewDevicePairingPoll();
+        }
+        const el = document.getElementById("tpV1KeyringModalOverlay");
+        if (el) el.remove();
+      }
+
+      async function refreshTpV1MyDevicesClient() {
+        if (!window.TelePortKeyring) return;
+        _tpV1ModalState.loading = true;
+        renderTeleportV1KeyringModalDom();
+        try {
+          const res = await window.TelePortKeyring.listMyDevices();
+          _tpV1ModalState.myDevices = res.devices || [];
+          _tpV1ModalState.maxDevices = res.max_devices || 4;
+          _tpV1ModalState.remainingRevocations = res.remaining_revocations_30d ?? 2;
+        } catch (err) {
+          _tpV1ModalState.statusMsg = "⚠️ " + (err?.message || "Geräte konnten nicht geladen werden.");
+        } finally {
+          _tpV1ModalState.loading = false;
+          renderTeleportV1KeyringModalDom();
+        }
+      }
+
+      async function removeTpV1DeviceClient(targetDeviceId) {
+        if (!window.TelePortKeyring || !targetDeviceId) return;
+        const ok = await showCustomConfirm(
+          "Dieses Gerät wirklich entfernen? (Maximal 4 aktive Geräte, maximal 2 Gerätewechsel pro 30 Tage)",
+          "🗑️ Gerät entfernen"
+        );
+        if (!ok) return;
+        try {
+          setBusyState(true, "🗑️ Entferne Gerät...");
+          const res = await window.TelePortKeyring.removeMyDevice(targetDeviceId);
+          showHudToast("✅ " + res.message);
+          await refreshTpV1MyDevicesClient();
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Gerät konnte nicht entfernt werden."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function startTpV1TvPairingModeClient() {
+        if (!window.TelePortKeyring) return;
+        _tpV1ModalState.tab = "pair_tv";
+        _tpV1ModalState.statusMsg = "⏳ Erzeuge 8-stelligen Kopplungscode & Ed25519-TP_ENC_BIND-Signatur...";
+        renderTeleportV1KeyringModalDom();
+        try {
+          await window.TelePortKeyring.startNewDevicePairing((st) => {
+            _tpV1ModalState.tvPairingState = st;
+            if (st.status === "approved") {
+              _tpV1ModalState.statusMsg = "✅ Gerät erfolgreich gekoppelt und Schlüssel im Hardware-Keyring gespeichert!";
+              showHudToast("🎉 Fernseher / PWA erfolgreich gekoppelt!");
+            }
+            renderTeleportV1KeyringModalDom();
+          });
+          _tpV1ModalState.statusMsg = "";
+          renderTeleportV1KeyringModalDom();
+        } catch (err) {
+          _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplung konnte nicht gestartet werden.");
+          renderTeleportV1KeyringModalDom();
+        }
+      }
+
+      async function runTpV1PhoneLookupClient(overrideInput = "") {
+        if (!window.TelePortKeyring) return;
+        const inp = document.getElementById("tpV1PhonePairCodeInp");
+        const rawVal = overrideInput || String(inp?.value || "").trim();
+        if (!rawVal) {
+          showHudToast("⚠️ Bitte 8-stelligen Code eingeben oder QR-Code scannen.");
+          return;
+        }
+        try {
+          setBusyState(true, "🔍 Prüfe Gerätesignatur (TP_ENC_BIND) & berechne 5-stelligen SAS-Code...");
+          const lookup = await window.TelePortKeyring.lookupPairingSessionFromPhone(rawVal);
+          _tpV1ModalState.phoneLookupResult = lookup;
+          _tpV1ModalState.statusMsg = "";
+          renderTeleportV1KeyringModalDom();
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Kopplungscode ungültig."));
+          _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplungscode ungültig.");
+          renderTeleportV1KeyringModalDom();
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      function scanTpV1QrWithTelegramClient() {
+        if (tg && typeof tg.showScanQrPopup === "function") {
+          tg.showScanQrPopup({ text: "Scanne den QR-Code auf deinem Fernseher" }, (scannedText) => {
+            if (scannedText) {
+              try { tg.closeScanQrPopup(); } catch (_e) {}
+              runTpV1PhoneLookupClient(scannedText);
+              return true;
+            }
+            return false;
+          });
+        } else {
+          showHudToast("ℹ️ QR-Scanner nur in der Telegram Mobile App verfügbar – bitte 8-stelligen Code eingeben.");
+        }
+      }
+
+      async function confirmTpV1SasAndCommitClient() {
+        if (!window.TelePortKeyring || !_tpV1ModalState.phoneLookupResult) return;
+        try {
+          setBusyState(true, "🔐 Verschlüssele Live-App-Keys & User-Private-Key per X25519 für deinen Fernseher...");
+          await window.TelePortKeyring.commitPairingSessionFromPhone(_tpV1ModalState.phoneLookupResult);
+          _tpV1ModalState.phoneLookupResult = null;
+          _tpV1ModalState.statusMsg = "✅ Fernseher erfolgreich freigegeben! Alle Schlüssel wurden Ende-zu-Ende-verschlüsselt übertragen.";
+          showHudToast("🎉 Fernseher erfolgreich verbunden!");
+          _tpV1ModalState.tab = "devices";
+          await refreshTpV1MyDevicesClient();
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Freigabe fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function exportTpV1RecoveryCodeClient() {
+        if (!window.TelePortKeyring) return;
+        const passInp = document.getElementById("tpV1RecoveryPassInp");
+        const cloudChk = document.getElementById("tpV1RecoveryCloudSyncChk");
+        const pass = String(passInp?.value || "");
+        const saveCloud = Boolean(cloudChk?.checked);
+        try {
+          setBusyState(true, "🔐 Verschlüssele Schlüssel-Backup (PBKDF2 600.000 Iter. + AES-256-GCM)...");
+          const code = await window.TelePortKeyring.exportEncryptedRecoveryCode(pass, saveCloud);
+          _tpV1ModalState.exportedRecoveryCode = code;
+          _tpV1ModalState.statusMsg = "✅ Recovery-Code erfolgreich erzeugt" + (saveCloud ? " & verschlüsselt in CloudStorage hinterlegt!" : "!");
+          renderTeleportV1KeyringModalDom();
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Export fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      async function importTpV1RecoveryCodeClient() {
+        if (!window.TelePortKeyring) return;
+        const codeInp = document.getElementById("tpV1RecoveryImportCodeInp");
+        const passInp = document.getElementById("tpV1RecoveryImportPassInp");
+        const code = String(codeInp?.value || "").trim();
+        const pass = String(passInp?.value || "");
+        try {
+          setBusyState(true, "🔓 Entschlüssele & importiere Recovery-Backup in Hardware-SecureStorage...");
+          const payload = await window.TelePortKeyring.importEncryptedRecoveryCode(code, pass);
+          _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ")!";
+          showHudToast("🎉 Schlüssel-Backup erfolgreich wiederhergestellt!");
+          renderTeleportV1KeyringModalDom();
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Import fehlgeschlagen."));
+        } finally {
+          setBusyState(false);
+        }
+      }
+
+      function renderTeleportV1KeyringModalDom() {
+        let overlay = document.getElementById("tpV1KeyringModalOverlay");
+        if (!overlay) {
+          overlay = document.createElement("div");
+          overlay.id = "tpV1KeyringModalOverlay";
+          overlay.className = "modal-backdrop open";
+          overlay.style.zIndex = "9999";
+          document.body.appendChild(overlay);
+        }
+        const kr = window.TelePortKeyring;
+        const hasHwSec = typeof window.isBotApi90SecureStorageAvailable === "function" && window.isBotApi90SecureStorageAvailable();
+        const meta = kr ? kr.getMeta() : { highest_seen_key_version: 0, pinned_admin_ed25519_pubkey: "" };
+        const tab = _tpV1ModalState.tab;
+        const tvSt = _tpV1ModalState.tvPairingState;
+        const lk = _tpV1ModalState.phoneLookupResult;
+
+        overlay.innerHTML =
+          '<div class="modal" style="max-width:660px;width:94%;max-height:88vh;overflow-y:auto;padding:18px">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">' +
+              '<div>' +
+                '<div style="font-size:16px;font-weight:900;color:var(--text)">🛡️ Teleport V1 Hardware-Keyring & TV-Kopplung</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">' +
+                  '<span class="tp-v1-hardware-badge">' +
+                    (hasHwSec ? '🔒 Bot API 9.0+ Hardware-SecureStorage (Keychain/Keystore)' : '💾 IndexedDB + DeviceStorage aktiv') +
+                  '</span>' +
+                  '<span style="font-size:11px;color:var(--muted)">Key-Version: <b>v' + Number(meta.highest_seen_key_version || 1) + '</b></span>' +
+                '</div>' +
+              '</div>' +
+              '<button type="button" class="btn close-slate" onclick="closeTeleportV1KeyringModalClient()">✕ Schließen</button>' +
+            '</div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">' +
+              '<button type="button" class="btn ' + (tab === 'devices' ? 'active' : '') + '" onclick="openTeleportV1KeyringModalClient(\\'devices\\')">📱 Meine Geräte (' + _tpV1ModalState.myDevices.length + '/' + _tpV1ModalState.maxDevices + ')</button>' +
+              '<button type="button" class="btn ' + (tab === 'pair_phone' ? 'active' : 'blue') + '" onclick="_tpV1ModalState.tab=\\'pair_phone\\';renderTeleportV1KeyringModalDom()">📺 Fernseher verbinden (Handy)</button>' +
+              '<button type="button" class="btn ' + (tab === 'pair_tv' ? 'active' : '') + '" onclick="startTpV1TvPairingModeClient()">🖥️ Auf diesem TV/PWA koppeln</button>' +
+              '<button type="button" class="btn ' + (tab === 'recovery' ? 'active' : 'amber') + '" onclick="_tpV1ModalState.tab=\\'recovery\\';renderTeleportV1KeyringModalDom()">🔑 Mein Schlüssel-Backup</button>' +
+            '</div>' +
+            (_tpV1ModalState.statusMsg ? (
+              '<div style="padding:9px 12px;border-radius:8px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.4);font-size:12px;color:var(--text);margin-bottom:12px">' +
+                esc(_tpV1ModalState.statusMsg) +
+              '</div>'
+            ) : '') +
+            (tab === "devices" ? (
+              '<div style="display:flex;flex-direction:column;gap:8px">' +
+                '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">' +
+                  'Bis zu <b>' + _tpV1ModalState.maxDevices + ' Geräte</b> gleichzeitig nutzbar. Verbleibende Geräte-Wechsel in diesem 30-Tage-Zeitraum: <b>' + _tpV1ModalState.remainingRevocations + '</b>.' +
+                '</div>' +
+                (_tpV1ModalState.myDevices.length === 0 ? (
+                  '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">Keine registrierten Geräte gefunden.</div>'
+                ) : (
+                  _tpV1ModalState.myDevices.map(d =>
+                    '<div class="tp-v1-device-card">' +
+                      '<div>' +
+                        '<div style="font-size:13px;font-weight:800;color:var(--text)">' +
+                          (d.platform === 'android_tv' ? '📺 ' : '📱 ') + esc(d.device_name || d.platform) +
+                          (d.is_current ? ' <span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:#10b981;margin-left:6px">Dieses Gerät</span>' : '') +
+                        '</div>' +
+                        '<div style="font-size:11px;color:var(--muted);margin-top:2px">ID: <code>' + esc(d.device_id) + '</code> • Zuletzt aktiv: ' + (d.last_seen_at ? new Date(Number(d.last_seen_at)).toLocaleString('de-DE') : '–') + '</div>' +
+                      '</div>' +
+                      (!d.is_current ? (
+                        '<button type="button" class="btn danger" style="font-size:11px;padding:5px 10px" onclick="removeTpV1DeviceClient(\\'' + escJs(d.device_id) + '\\')">🗑️ Entfernen</button>'
+                      ) : '') +
+                    '</div>'
+                  ).join("")
+                )) +
+              '</div>'
+            ) : tab === "pair_phone" ? (
+              '<div style="display:flex;flex-direction:column;gap:12px">' +
+                '<div style="font-size:12.5px;color:var(--text);line-height:1.5">' +
+                  '<b>1-Scan-Freigabe ohne Tippen:</b> Scanne den QR-Code auf deinem Fernseher oder gib den 8-stelligen Code ein. Dein Handy prüft zuerst die kryptografische Gerätesignatur (<code>TP_ENC_BIND</code>) und zeigt dir den <b>5-stelligen Sicherheitscode (SAS)</b> zum Vergleich.' +
+                '</div>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                  '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="8-stelliger TV-Code (z.B. K7M9P2X4)" maxlength="64" style="flex:1;min-width:180px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase" />' +
+                  '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">🔍 Code prüfen</button>' +
+                  '<button type="button" class="btn green" onclick="scanTpV1QrWithTelegramClient()">📷 QR-Code scannen</button>' +
+                '</div>' +
+                (lk ? (
+                  '<div style="padding:14px;border-radius:12px;background:rgba(16,185,129,0.1);border:2px solid #10b981;display:flex;flex-direction:column;gap:10px">' +
+                    '<div style="font-size:13px;font-weight:800;color:#10b981">✅ Ed25519-Gerätesignatur (TP_ENC_BIND) verifiziert: ' + esc(lk.device_name) + '</div>' +
+                    '<div style="font-size:13px;color:var(--text);font-weight:700;text-align:center">Stimmt der Sicherheitscode mit deinem Fernseher überein?</div>' +
+                    '<div class="tp-v1-sas-code-box">' + esc(lk.sas_code) + '</div>' +
+                    '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">' +
+                      '<button type="button" class="btn green" style="padding:9px 16px;font-size:13px" onclick="confirmTpV1SasAndCommitClient()">✅ Ja, stimmt überein (Jetzt Schlüssel übertragen)</button>' +
+                      '<button type="button" class="btn danger" onclick="_tpV1ModalState.phoneLookupResult=null;renderTeleportV1KeyringModalDom()">✕ Abbrechen</button>' +
+                    '</div>' +
+                  '</div>'
+                ) : '') +
+              '</div>'
+            ) : tab === "pair_tv" ? (
+              '<div style="display:flex;flex-direction:column;gap:12px;text-align:center">' +
+                (!tvSt ? (
+                  '<div style="padding:16px;font-size:12.5px;color:var(--muted)">Starte TV-/PWA-Kopplung...</div>'
+                ) : (
+                  '<div>' +
+                    '<div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">Scanne diesen Link mit deinem Handy oder gib den 8-stelligen Code unter „📺 Fernseher verbinden“ ein:</div>' +
+                    '<div class="tp-v1-sas-code-box" style="margin-bottom:10px">' + esc(tvSt.pairing_code) + '</div>' +
+                    '<div style="font-size:11.5px;font-family:monospace;color:#38bdf8;margin-bottom:12px;word-break:break-all">' + esc(tvSt.qr_url) + '</div>' +
+                    (tvSt.status === "sas_ready" && tvSt.sas_code ? (
+                      '<div style="padding:14px;border-radius:12px;background:rgba(245,158,11,0.14);border:2px solid #f59e0b;margin-top:8px">' +
+                        '<div style="font-size:13px;font-weight:800;color:#fbbf24;margin-bottom:6px">🔒 5-stelliger Sicherheitscode (SAS) – bitte auf dem Handy bestätigen:</div>' +
+                        '<div class="tp-v1-sas-code-box">' + esc(tvSt.sas_code) + '</div>' +
+                      '</div>'
+                    ) : (
+                      '<div style="font-size:12px;color:var(--muted)">⏳ Warte auf Handy-Scan (Status: <b>' + esc(tvSt.status) + '</b>)...</div>'
+                    )) +
+                  '</div>'
+                )) +
+              '</div>'
+            ) : (
+              '<div style="display:flex;flex-direction:column;gap:12px">' +
+                '<div style="font-size:12px;color:var(--muted);line-height:1.5">' +
+                  '<b>Mein Schlüssel-Backup (Recovery-Code exportieren / importieren):</b> Enthält Ende-zu-Ende-verschlüsselt (<code>AES-256-GCM</code> + <code>PBKDF2</code> 600.000 Iterationen) alle historischen & aktuellen <code>Live-App-Keys</code>, deinen <code>User-Private-Key</code>, den gepinnten <code>admin_ed25519_pubkey</code> sowie <code>beacon_chat_id</code>, <code>api_id</code> & <code>api_hash</code> für einen sofortigen 0-Worker-Kaltstart. Unverschlüsselte Schlüssel werden niemals in <code>CloudStorage</code> abgelegt!' +
+                '</div>' +
+                '<div style="padding:12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.3);display:flex;flex-direction:column;gap:8px">' +
+                  '<div style="font-size:12.5px;font-weight:800;color:#38bdf8">📤 Recovery-Code exportieren</div>' +
+                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." style="padding:8px 10px;font-size:12px" />' +
+                  '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text);cursor:pointer">' +
+                    '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" /> ☁️ Zusätzlich PBKDF2-AES-256-GCM-verschlüsselt in Telegram CloudStorage sichern' +
+                  '</label>' +
+                  '<button type="button" class="btn green" onclick="exportTpV1RecoveryCodeClient()">🔐 Recovery-Code jetzt erzeugen</button>' +
+                  (_tpV1ModalState.exportedRecoveryCode ? (
+                    '<textarea readonly class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
+                  ) : '') +
+                '</div>' +
+                '<div style="padding:12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(16,185,129,0.3);display:flex;flex-direction:column;gap:8px">' +
+                  '<div style="font-size:12.5px;font-weight:800;color:#10b981">📥 Recovery-Code importieren (0-Worker-Kaltstart)</div>' +
+                  '<textarea id="tpV1RecoveryImportCodeInp" class="tma-input" placeholder="TPR1-..." style="width:100%;height:64px;font-family:monospace;font-size:11px;padding:8px"></textarea>' +
+                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." style="padding:8px 10px;font-size:12px" />' +
+                  '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">📥 Schlüssel-Backup importieren</button>' +
+                '</div>' +
+              '</div>'
+            )) +
+          '</div>';
+      }
+
+      if (typeof window !== "undefined") {
+        window.openTeleportV1KeyringModalClient = openTeleportV1KeyringModalClient;
+        window.closeTeleportV1KeyringModalClient = closeTeleportV1KeyringModalClient;
+        window.refreshTpV1MyDevicesClient = refreshTpV1MyDevicesClient;
+        window.removeTpV1DeviceClient = removeTpV1DeviceClient;
+        window.startTpV1TvPairingModeClient = startTpV1TvPairingModeClient;
+        window.runTpV1PhoneLookupClient = runTpV1PhoneLookupClient;
+        window.scanTpV1QrWithTelegramClient = scanTpV1QrWithTelegramClient;
+        window.confirmTpV1SasAndCommitClient = confirmTpV1SasAndCommitClient;
+        window.exportTpV1RecoveryCodeClient = exportTpV1RecoveryCodeClient;
+        window.importTpV1RecoveryCodeClient = importTpV1RecoveryCodeClient;
+      }
 
       let tmdbSyncActionInFlight = false;
 
@@ -7344,6 +7868,19 @@
 
       async function initAuthSession() {
         let bgAuthMePromise = null;
+        if (typeof window !== "undefined" && window.TelePortKeyring) {
+          window.TelePortKeyring.bootstrapAndAuthenticate().then((tpBoot) => {
+            if (tpBoot && tpBoot.ok && window.TelePortKeyring.getSessionToken()) {
+              sessionToken = window.TelePortKeyring.getSessionToken();
+            }
+            try {
+              const pairParam = new URLSearchParams(window.location.search).get("pair");
+              if (pairParam && pairParam.trim().length >= 6) {
+                openTeleportV1KeyringModalClient("pair_phone", pairParam.trim());
+              }
+            } catch (_pe) {}
+          }).catch(() => {});
+        }
         try {
           if (!rawInitData && typeof extractClientTelegramInitData === "function") {
             rawInitData = extractClientTelegramInitData();

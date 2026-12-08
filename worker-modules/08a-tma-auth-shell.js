@@ -4655,3 +4655,56 @@
       body.search-active-dim #resultsGridContainer {
         opacity: 1;
       }
+
+      /* Teleport V1 Keyring, 2-Step-SAS Pairing, Recovery-Code & Admin-Ed25519 UI */
+      .tp-v1-sas-code-box {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 28px;
+        font-weight: 900;
+        letter-spacing: 6px;
+        padding: 12px 18px;
+        border-radius: 12px;
+        background: rgba(14, 165, 233, 0.16);
+        border: 2px solid #38bdf8;
+        color: #f8fafc;
+        text-align: center;
+        user-select: all;
+      }
+      body[data-theme="light"] .tp-v1-sas-code-box {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0c4a6e;
+      }
+      .tp-v1-device-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+      }
+      body[data-theme="light"] .tp-v1-device-card {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+      .tp-v1-hardware-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        font-weight: 800;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: rgba(16, 185, 129, 0.16);
+        border: 1px solid rgba(16, 185, 129, 0.45);
+        color: #34d399;
+      }
+      body[data-theme="light"] .tp-v1-hardware-badge {
+        background: #d1fae5;
+        border-color: #059669;
+        color: #065f46;
+      }
+

@@ -1,0 +1,1951 @@
+import {
+  ADMIN_PBKDF2_ITERATIONS,
+  TELEPORT_ENVELOPE_VERSION,
+  base64UrlToBytes,
+  buildDeviceChallengeString,
+  buildDeviceEncBindString,
+  bytesToBase64Url,
+  bytesToUtf8,
+  decryptGcmEnvelope,
+  decryptGcmJson,
+  derivePairingSasCode,
+  ed25519Sign,
+  ed25519Verify,
+  encryptGcmEnvelope,
+  encryptGcmJson,
+  generateEd25519Keypair,
+  generateX25519Keypair,
+  randomBytes,
+  signDeviceChallenge,
+  signDeviceEncKeyBind,
+  toExactArrayBuffer,
+  unwrapKeyForDeviceX25519,
+  utf8ToBytes,
+  verifyDeviceEncKeyBind,
+  wrapKeyForDeviceX25519,
+} from './teleport-crypto';
+
+export const KEYRING_SECURE_KEYS = {
+  KEYRING: 'tp_keyring',
+  USER_KEY: 'tp_user_key',
+  DEVICE_KEYS: 'tp_device_keys',
+} as const;
+
+export const KEYRING_META_KEY = 'tp_v1_meta';
+export const KEYRING_SESSION_KEY = 'tp_v1_session';
+export const KEYRING_CLOUD_BACKUP_KEY = 'tp_v1_encrypted_backup';
+export const KEYRING_IDB_NAME = 'teleport_v1_keyring_db';
+export const KEYRING_IDB_STORE = 'kv';
+
+export type DevicePlatform = 'web' | 'android_tv' | 'android_mobile';
+export type UserRole = 'admin' | 'trusted' | 'member';
+
+export interface TeleportDeviceKeys {
+  device_id: string;
+  platform: DevicePlatform;
+  device_name: string;
+  ed25519_priv_b64u: string;
+  ed25519_pub_b64u: string;
+  x25519_priv_b64u: string;
+  x25519_pub_b64u: string;
+  enc_key_sig_b64u: string;
+  created_at: number;
+}
+
+export interface TeleportKeyringMeta {
+  db_epoch_id: string;
+  highest_seen_key_version: number;
+  pinned_admin_ed25519_pubkey: string;
+  user_hash: string;
+  role: UserRole;
+  beacon_chat_id: string;
+  api_id: number;
+  api_hash: string;
+  active_bot_username: string;
+  origins: string[];
+  updated_at: number;
+}
+
+export interface TeleportRecoveryPayload {
+  schema: 'teleport-v1-recovery';
+  exported_at: number;
+  user_hash: string;
+  highest_seen_key_version: number;
+  admin_ed25519_pubkey: string;
+  live_app_keys: Record<string, string>;
+  user_private_key_b64u: string;
+  beacon_chat_id?: string;
+  api_id?: number;
+  api_hash?: string;
+  origins?: string[];
+}
+
+export interface PairingLookupResult {
+  ok: boolean;
+  pairing_code: string;
+  status: string;
+  device_id: string;
+  device_name: string;
+  platform: DevicePlatform;
+  device_pubkey_b64u: string;
+  device_enc_pub_key: string;
+  enc_key_sig_b64u: string;
+  user_hash: string;
+  current_key_version: number;
+  sas_code: string;
+  phone_enc_priv_b64u: string;
+  phone_enc_pub_b64u: string;
+}
+
+export interface PairingStartState {
+  pairing_code: string;
+  qr_url: string;
+  expires_at: number;
+  ttl_seconds: number;
+  device_id: string;
+  status: 'pending' | 'sas_ready' | 'approved' | 'expired';
+  sas_code?: string;
+}
+
+export interface RegisteredDeviceItem {
+  device_id: string;
+  platform: DevicePlatform;
+  device_name: string;
+  device_pubkey_b64u: string;
+  enc_pub_key: string;
+  last_seen_at: number;
+  created_at: number;
+  revoked_at: number | null;
+  is_current?: boolean;
+}
+
+interface TelegramStorageCallback {
+  (err: Error | string | null, value?: string | null): void;
+}
+
+interface TelegramRestoreCallback {
+  (err: Error | string | null, restored?: boolean): void;
+}
+
+interface TelegramWebAppSecureStorage {
+  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
+  getItem(key: string, callback: TelegramStorageCallback): void;
+  restoreItem?(key: string, callback: TelegramRestoreCallback): void;
+  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
+  clear?(callback?: (err: Error | string | null) => void): void;
+}
+
+interface TelegramWebAppDeviceStorage {
+  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
+  getItem(key: string, callback: TelegramStorageCallback): void;
+  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
+  clear?(callback?: (err: Error | string | null) => void): void;
+}
+
+interface TelegramWebAppCloudStorage {
+  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
+  getItem(key: string, callback: TelegramStorageCallback): void;
+  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
+}
+
+interface TelegramWebAppGlobal {
+  initData?: string;
+  version?: string;
+  platform?: string;
+  isVersionAtLeast?: (version: string) => boolean;
+  SecureStorage?: TelegramWebAppSecureStorage;
+  DeviceStorage?: TelegramWebAppDeviceStorage;
+  CloudStorage?: TelegramWebAppCloudStorage;
+  showScanQrPopup?: (params: { text?: string }, callback?: (text: string) => boolean | void) => void;
+  closeScanQrPopup?: () => void;
+}
+
+function getTelegramWebApp(): TelegramWebAppGlobal | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { Telegram?: { WebApp?: TelegramWebAppGlobal } };
+  return w.Telegram?.WebApp ?? null;
+}
+
+export function isBotApi90SecureStorageAvailable(): boolean {
+  const tg = getTelegramWebApp();
+  if (!tg || !tg.SecureStorage) return false;
+  if (typeof tg.isVersionAtLeast === 'function') {
+    try {
+      return Boolean(tg.isVersionAtLeast('9.0'));
+    } catch (_err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function isBotApi90DeviceStorageAvailable(): boolean {
+  const tg = getTelegramWebApp();
+  if (!tg || !tg.DeviceStorage) return false;
+  if (typeof tg.isVersionAtLeast === 'function') {
+    try {
+      return Boolean(tg.isVersionAtLeast('9.0'));
+    } catch (_err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// ============================================================================
+// 1. Hardware-backed Storage Adapters (SecureStorage + DeviceStorage + IDB)
+// ============================================================================
+
+let idbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openKeyringIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(KEYRING_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(KEYRING_IDB_STORE)) {
+          db.createObjectStore(KEYRING_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_err) {
+      resolve(null);
+    }
+  });
+  return idbPromise;
+}
+
+async function idbGet(key: string): Promise<string | null> {
+  const db = await openKeyringIdb();
+  if (!db) {
+    try {
+      return localStorage.getItem(`idb_fallback_${key}`);
+    } catch (_e) {
+      return null;
+    }
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(KEYRING_IDB_STORE, 'readonly');
+      const store = tx.objectStore(KEYRING_IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => resolve(null);
+    } catch (_err) {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSet(key: string, value: string): Promise<void> {
+  const db = await openKeyringIdb();
+  try {
+    localStorage.setItem(`idb_fallback_${key}`, value);
+  } catch (_e) {}
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(KEYRING_IDB_STORE);
+      store.put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch (_err) {
+      resolve();
+    }
+  });
+}
+
+async function idbRemove(key: string): Promise<void> {
+  const db = await openKeyringIdb();
+  try {
+    localStorage.removeItem(`idb_fallback_${key}`);
+  } catch (_e) {}
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(KEYRING_IDB_STORE);
+      store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch (_err) {
+      resolve();
+    }
+  });
+}
+
+async function secureStorageGet(key: string): Promise<string | null> {
+  if (isBotApi90SecureStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    const ss = tg.SecureStorage!;
+    const val = await new Promise<string | null>((resolve) => {
+      try {
+        ss.getItem(key, (err, res) => {
+          if (err || !res) resolve(null);
+          else resolve(String(res));
+        });
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+    if (val) return val;
+    if (typeof ss.restoreItem === 'function') {
+      const restored = await new Promise<boolean>((resolve) => {
+        try {
+          ss.restoreItem!(key, (err, ok) => resolve(!err && Boolean(ok)));
+        } catch (_e) {
+          resolve(false);
+        }
+      });
+      if (restored) {
+        const afterRestore = await new Promise<string | null>((resolve) => {
+          try {
+            ss.getItem(key, (err, res) => resolve(err || !res ? null : String(res)));
+          } catch (_e) {
+            resolve(null);
+          }
+        });
+        if (afterRestore) return afterRestore;
+      }
+    }
+  }
+  return idbGet(`sec_${key}`);
+}
+
+async function secureStorageSet(key: string, value: string): Promise<void> {
+  await idbSet(`sec_${key}`, value);
+  if (isBotApi90SecureStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    await new Promise<void>((resolve) => {
+      try {
+        tg.SecureStorage!.setItem(key, value, () => resolve());
+      } catch (_e) {
+        resolve();
+      }
+    });
+  }
+}
+
+async function secureStorageRemove(key: string): Promise<void> {
+  await idbRemove(`sec_${key}`);
+  if (isBotApi90SecureStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    await new Promise<void>((resolve) => {
+      try {
+        tg.SecureStorage!.removeItem(key, () => resolve());
+      } catch (_e) {
+        resolve();
+      }
+    });
+  }
+}
+
+async function deviceStorageGet(key: string): Promise<string | null> {
+  if (isBotApi90DeviceStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    const val = await new Promise<string | null>((resolve) => {
+      try {
+        tg.DeviceStorage!.getItem(key, (err, res) => resolve(err || !res ? null : String(res)));
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+    if (val) return val;
+  }
+  return idbGet(`dev_${key}`);
+}
+
+async function deviceStorageSet(key: string, value: string): Promise<void> {
+  await idbSet(`dev_${key}`, value);
+  if (isBotApi90DeviceStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    await new Promise<void>((resolve) => {
+      try {
+        tg.DeviceStorage!.setItem(key, value, () => resolve());
+      } catch (_e) {
+        resolve();
+      }
+    });
+  }
+}
+
+// ============================================================================
+// 2. Passphrase / Recovery-Code PBKDF2 Encryption (CloudStorage & Backup)
+// ============================================================================
+
+const RECOVERY_WRAP_AAD = utf8ToBytes('tp-v1-recovery-backup-pbkdf2-sha256-v1');
+
+async function deriveRecoveryAesGcmKey(
+  passphrase: string,
+  salt: Uint8Array,
+  usages: KeyUsage[],
+  iterations = ADMIN_PBKDF2_ITERATIONS
+): Promise<CryptoKey> {
+  const clean = String(passphrase || '').trim();
+  if (clean.length < 6) {
+    throw new Error('Recovery-Passwort/Code muss mindestens 6 Zeichen lang sein.');
+  }
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toExactArrayBuffer(utf8ToBytes(clean)),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: toExactArrayBuffer(salt),
+      iterations,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
+export async function encryptRecoveryBundleWithPassphrase(
+  payload: TeleportRecoveryPayload,
+  passphrase: string
+): Promise<string> {
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['encrypt']);
+  const plainBytes = utf8ToBytes(JSON.stringify(payload));
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
+      tagLength: 128,
+    },
+    aesKey,
+    toExactArrayBuffer(plainBytes)
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+  const env = new Uint8Array(1 + 16 + 12 + cipherBytes.byteLength);
+  env[0] = TELEPORT_ENVELOPE_VERSION;
+  env.set(salt, 1);
+  env.set(iv, 17);
+  env.set(cipherBytes, 29);
+  return 'TPR1-' + bytesToBase64Url(env);
+}
+
+export async function decryptRecoveryBundleWithPassphrase(
+  recoveryCode: string,
+  passphrase: string
+): Promise<TeleportRecoveryPayload> {
+  const raw = String(recoveryCode || '').trim().replace(/^TPR1-/i, '');
+  const env = base64UrlToBytes(raw);
+  if (env.byteLength < 1 + 16 + 12 + 16) {
+    throw new Error('Ungültiger Recovery-Code (zu kurz).');
+  }
+  if (env[0] !== TELEPORT_ENVELOPE_VERSION) {
+    throw new Error('Nicht unterstützte Recovery-Code-Version.');
+  }
+  const salt = env.subarray(1, 17);
+  const iv = env.subarray(17, 29);
+  const cipherWithTag = env.subarray(29);
+  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['decrypt']);
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
+      tagLength: 128,
+    },
+    aesKey,
+    toExactArrayBuffer(cipherWithTag)
+  );
+  const parsed = JSON.parse(bytesToUtf8(new Uint8Array(plainBuf))) as TeleportRecoveryPayload;
+  if (!parsed || parsed.schema !== 'teleport-v1-recovery') {
+    throw new Error('Ungültiges Recovery-Backup-Format.');
+  }
+  return parsed;
+}
+
+// ============================================================================
+// 3. German Error Messages & Helpers
+// ============================================================================
+
+export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string {
+  const code = String(errorCodeOrMessage || '').trim();
+  const upper = code.toUpperCase();
+  if (upper.includes('MAX_DEVICES_REACHED') || upper.includes('DEVICE_LIMIT')) {
+    return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
+  }
+  if (upper.includes('REVOCATION_LIMIT') || upper.includes('CHURN_LIMIT') || upper.includes('MAX_REVOCATIONS')) {
+    return 'Gerätewechsel-Limit erreicht (maximal 2 Geräte-Entfernungen innerhalb von 30 Tagen).';
+  }
+  if (upper.includes('KEY_VERSION_STALE')) {
+    return 'Schlüsselversion veraltet (409). Neuer Sicherheitsschlüssel wird automatisch geladen…';
+  }
+  if (upper.includes('VERSION_CONFLICT')) {
+    return 'Versionskonflikt (409). Daten wurden auf einem anderen Gerät aktualisiert.';
+  }
+  if (upper.includes('PAIRING_EXPIRED') || upper.includes('EXPIRED')) {
+    return 'Der Kopplungscode ist abgelaufen (120s). Bitte starte die Kopplung neu.';
+  }
+  if (upper.includes('ENC_BIND_INVALID') || upper.includes('SIGNATURE_INVALID')) {
+    return 'Sicherheitswarnung: Die kryptografische Gerätesignatur (TP_ENC_BIND) ist ungültig!';
+  }
+  if (upper.includes('RATE_LIMITED') || upper.includes('TOO_MANY_REQUESTS')) {
+    return 'Zu viele Anfragen (429). Bitte warte einen kurzen Moment.';
+  }
+  if (upper.includes('SHADOW_QUARANTINE') || upper.includes('REVOKED') || upper.includes('FORBIDDEN')) {
+    return 'Zugriff für dieses Konto oder Gerät nicht freigegeben.';
+  }
+  return code || 'Unbekannter Fehler bei der Geräte-Operation.';
+}
+
+function detectClientPlatform(): { platform: DevicePlatform; deviceName: string } {
+  if (typeof navigator === 'undefined') {
+    return { platform: 'web', deviceName: 'Browser' };
+  }
+  const ua = navigator.userAgent || '';
+  if (/AFT|FireTV|SmartTV|Android TV|BRAVIA|Tizen|Web0S/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'Fire TV / Smart TV' };
+  }
+  if (/Android/i.test(ua) && /Wv|Mobile/i.test(ua) && !getTelegramWebApp()?.initData) {
+    return { platform: 'android_mobile', deviceName: 'Android App / PWA' };
+  }
+  const tgPlat = getTelegramWebApp()?.platform;
+  if (tgPlat && tgPlat !== 'unknown') {
+    return { platform: 'web', deviceName: `Telegram (${tgPlat})` };
+  }
+  return { platform: 'web', deviceName: 'Web-Browser / PWA' };
+}
+
+function generateDeviceUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return 'dev_' + crypto.randomUUID().replace(/-/g, '');
+  }
+  return 'dev_' + bytesToBase64Url(randomBytes(16));
+}
+
+// ============================================================================
+// 4. TelePortClientKeyring Class
+// ============================================================================
+
+export class TelePortClientKeyring {
+  private liveAppKeys: Map<number, Uint8Array> = new Map();
+  private userPrivateKey: Uint8Array | null = null;
+  private deviceKeys: TeleportDeviceKeys | null = null;
+  private meta: TeleportKeyringMeta = {
+    db_epoch_id: '',
+    highest_seen_key_version: 0,
+    pinned_admin_ed25519_pubkey: '',
+    user_hash: '',
+    role: 'member',
+    beacon_chat_id: '',
+    api_id: 0,
+    api_hash: '',
+    active_bot_username: '',
+    origins: [],
+    updated_at: 0,
+  };
+  private sessionToken = '';
+  private serverTimeOffsetMs = 0;
+  private clockSynced = false;
+  private initialized = false;
+  private activePairingLookup: PairingLookupResult | null = null;
+  private activeTvPairingState: PairingStartState | null = null;
+  private tvPairingPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  public async init(): Promise<void> {
+    if (this.initialized) return;
+    await this.loadFromHardwareStorage();
+    this.initialized = true;
+  }
+
+  public getServerNowMs(): number {
+    return Date.now() + this.serverTimeOffsetMs;
+  }
+
+  public getServerTimeOffsetMs(): number {
+    return this.serverTimeOffsetMs;
+  }
+
+  public getSessionToken(): string {
+    return this.sessionToken;
+  }
+
+  public setSessionToken(token: string): void {
+    this.sessionToken = String(token || '').trim();
+    try {
+      if (this.sessionToken) {
+        localStorage.setItem(KEYRING_SESSION_KEY, this.sessionToken);
+        localStorage.setItem('tma_session_token', this.sessionToken);
+      } else {
+        localStorage.removeItem(KEYRING_SESSION_KEY);
+      }
+    } catch (_e) {}
+  }
+
+  public getMeta(): Readonly<TeleportKeyringMeta> {
+    return this.meta;
+  }
+
+  public getDeviceId(): string {
+    return this.deviceKeys?.device_id || '';
+  }
+
+  public getDeviceKeys(): Readonly<TeleportDeviceKeys> | null {
+    return this.deviceKeys;
+  }
+
+  public getHighestSeenKeyVersion(): number {
+    return this.meta.highest_seen_key_version;
+  }
+
+  public getPinnedAdminPubKey(): string {
+    return this.meta.pinned_admin_ed25519_pubkey;
+  }
+
+  public hasUserPrivateKey(): boolean {
+    return Boolean(this.userPrivateKey && this.userPrivateKey.byteLength === 32);
+  }
+
+  public getUserPrivateKey(): Uint8Array {
+    if (!this.userPrivateKey || this.userPrivateKey.byteLength !== 32) {
+      throw new Error('User-Private-Key ist auf diesem Gerät noch nicht entsperrt.');
+    }
+    return this.userPrivateKey;
+  }
+
+  public getLiveAppKey(keyVersion?: number): { keyVersion: number; keyBytes: Uint8Array } {
+    const targetKv = keyVersion ?? this.meta.highest_seen_key_version;
+    const keyBytes = this.liveAppKeys.get(targetKv);
+    if (!keyBytes || keyBytes.byteLength !== 32) {
+      throw new Error(`Live-App-Key v${targetKv} fehlt im lokalen Keyring.`);
+    }
+    return { keyVersion: targetKv, keyBytes };
+  }
+
+  public getAllLiveAppKeysMap(): Map<number, Uint8Array> {
+    return new Map(this.liveAppKeys);
+  }
+
+  // --------------------------------------------------------------------------
+  // Hardware Storage Load & Persist (Bot API 9.0+ SecureStorage + DeviceStorage)
+  // --------------------------------------------------------------------------
+
+  public async loadFromHardwareStorage(): Promise<void> {
+    try {
+      const savedSession = localStorage.getItem(KEYRING_SESSION_KEY) || localStorage.getItem('tma_session_token') || '';
+      if (savedSession) this.sessionToken = savedSession;
+    } catch (_e) {}
+
+    const [rawKeyringJson, rawUserKeyB64u, rawDeviceKeysJson, rawMetaJson] = await Promise.all([
+      secureStorageGet(KEYRING_SECURE_KEYS.KEYRING),
+      secureStorageGet(KEYRING_SECURE_KEYS.USER_KEY),
+      secureStorageGet(KEYRING_SECURE_KEYS.DEVICE_KEYS),
+      deviceStorageGet(KEYRING_META_KEY),
+    ]);
+
+    if (rawMetaJson) {
+      try {
+        const parsedMeta = JSON.parse(rawMetaJson) as Partial<TeleportKeyringMeta>;
+        this.meta = {
+          ...this.meta,
+          ...parsedMeta,
+          highest_seen_key_version: Math.max(
+            0,
+            Number(parsedMeta.highest_seen_key_version || 0)
+          ),
+          origins: Array.isArray(parsedMeta.origins) ? parsedMeta.origins : [],
+        };
+      } catch (_e) {}
+    }
+
+    if (rawKeyringJson) {
+      try {
+        const mapObj = JSON.parse(rawKeyringJson) as Record<string, string>;
+        for (const [kvStr, keyB64u] of Object.entries(mapObj)) {
+          const kv = Number(kvStr);
+          if (Number.isSafeInteger(kv) && kv >= 1 && typeof keyB64u === 'string') {
+            const bytes = base64UrlToBytes(keyB64u);
+            if (bytes.byteLength === 32) {
+              this.liveAppKeys.set(kv, bytes);
+              if (kv > this.meta.highest_seen_key_version) {
+                this.meta.highest_seen_key_version = kv;
+              }
+            }
+          }
+        }
+      } catch (_e) {}
+    }
+
+    if (rawUserKeyB64u) {
+      try {
+        const uBytes = base64UrlToBytes(rawUserKeyB64u);
+        if (uBytes.byteLength === 32) {
+          this.userPrivateKey = uBytes;
+        }
+      } catch (_e) {}
+    }
+
+    if (rawDeviceKeysJson) {
+      try {
+        const parsedDev = JSON.parse(rawDeviceKeysJson) as TeleportDeviceKeys;
+        if (
+          parsedDev &&
+          parsedDev.device_id &&
+          parsedDev.ed25519_priv_b64u &&
+          parsedDev.x25519_priv_b64u
+        ) {
+          this.deviceKeys = parsedDev;
+        }
+      } catch (_e) {}
+    }
+  }
+
+  public async persistToHardwareStorage(): Promise<void> {
+    const keyringObj: Record<string, string> = {};
+    for (const [kv, bytes] of this.liveAppKeys.entries()) {
+      keyringObj[String(kv)] = bytesToBase64Url(bytes);
+      if (kv > this.meta.highest_seen_key_version) {
+        this.meta.highest_seen_key_version = kv;
+      }
+    }
+
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      if (!this.meta.origins.includes(window.location.origin)) {
+        this.meta.origins.push(window.location.origin);
+      }
+    }
+    this.meta.updated_at = Date.now();
+
+    const tasks: Promise<void>[] = [
+      secureStorageSet(KEYRING_SECURE_KEYS.KEYRING, JSON.stringify(keyringObj)),
+      deviceStorageSet(KEYRING_META_KEY, JSON.stringify(this.meta)),
+    ];
+
+    if (this.userPrivateKey && this.userPrivateKey.byteLength === 32) {
+      tasks.push(
+        secureStorageSet(KEYRING_SECURE_KEYS.USER_KEY, bytesToBase64Url(this.userPrivateKey))
+      );
+    }
+    if (this.deviceKeys) {
+      tasks.push(
+        secureStorageSet(KEYRING_SECURE_KEYS.DEVICE_KEYS, JSON.stringify(this.deviceKeys))
+      );
+    }
+
+    await Promise.all(tasks);
+  }
+
+  public async ensureDeviceKeypair(): Promise<TeleportDeviceKeys> {
+    await this.init();
+    if (this.deviceKeys) {
+      return this.deviceKeys;
+    }
+    const ed = generateEd25519Keypair();
+    const x = generateX25519Keypair();
+    const device_id = generateDeviceUuid();
+    const { platform, deviceName } = detectClientPlatform();
+    const enc_key_sig_b64u = signDeviceEncKeyBind(
+      ed.privateKeyBytes,
+      device_id,
+      x.publicKeyB64u
+    );
+    this.deviceKeys = {
+      device_id,
+      platform,
+      device_name: deviceName,
+      ed25519_priv_b64u: ed.privateKeyB64u,
+      ed25519_pub_b64u: ed.publicKeyB64u,
+      x25519_priv_b64u: x.privateKeyB64u,
+      x25519_pub_b64u: x.publicKeyB64u,
+      enc_key_sig_b64u,
+      created_at: Date.now(),
+    };
+    await this.persistToHardwareStorage();
+    return this.deviceKeys;
+  }
+
+  public setMonotonicLiveAppKey(keyVersion: number, keyBytes: Uint8Array | string): void {
+    if (!Number.isSafeInteger(keyVersion) || keyVersion < 1) {
+      throw new Error(`Ungültige key_version: ${keyVersion}`);
+    }
+    const bytes = typeof keyBytes === 'string' ? base64UrlToBytes(keyBytes) : keyBytes;
+    if (bytes.byteLength !== 32) {
+      throw new Error(`Ungültige Live-App-Key-Länge (${bytes.byteLength} Bytes).`);
+    }
+    this.liveAppKeys.set(keyVersion, bytes);
+    if (keyVersion > this.meta.highest_seen_key_version) {
+      this.meta.highest_seen_key_version = keyVersion;
+    }
+  }
+
+  public verifyAndUpdateMonotonicKeyVersion(serverKeyVersion: number): boolean {
+    if (!Number.isSafeInteger(serverKeyVersion) || serverKeyVersion < 1) return false;
+    if (serverKeyVersion < this.meta.highest_seen_key_version) {
+      throw new Error(
+        `Sicherheitswarnung: Rollback-Angriff erkannt! Server meldet key_version=${serverKeyVersion}, lokal bekannt ist bereits v${this.meta.highest_seen_key_version}.`
+      );
+    }
+    return this.liveAppKeys.has(serverKeyVersion);
+  }
+
+  public pinAdminEd25519PubKeyTofu(serverAdminPubKeyB64u: string): void {
+    const clean = String(serverAdminPubKeyB64u || '').trim();
+    if (!clean) return;
+    const keyBytes = base64UrlToBytes(clean);
+    if (keyBytes.byteLength !== 32) {
+      throw new Error('Ungültiger admin_ed25519_pubkey vom Server (nicht 32 Bytes).');
+    }
+    if (!this.meta.pinned_admin_ed25519_pubkey) {
+      this.meta.pinned_admin_ed25519_pubkey = clean;
+      return;
+    }
+    if (this.meta.pinned_admin_ed25519_pubkey !== clean) {
+      throw new Error(
+        'TOFU-Sicherheitsalarm: Der gepinnte Admin-Ed25519-Public-Key stimmt nicht mit dem Server-Key überein!'
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. Health / Server-Time-Offset + Authenticated Fetch with 1x 401 Retry
+  //    & Automatic 409 KEY_VERSION_STALE Self-Envelope Refresh
+  // --------------------------------------------------------------------------
+
+  public async syncClockOffsetOnce(force = false): Promise<number> {
+    if (this.clockSynced && !force) return this.serverTimeOffsetMs;
+    try {
+      const t0 = Date.now();
+      const res = await fetch('/health', {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+      });
+      const t1 = Date.now();
+      const rttHalf = Math.round((t1 - t0) / 2);
+      const data = (await res.json().catch(() => null)) as { server_time_ms?: number } | null;
+      if (data && typeof data.server_time_ms === 'number' && Number.isFinite(data.server_time_ms)) {
+        this.serverTimeOffsetMs = Math.round(data.server_time_ms - (t1 - rttHalf));
+        this.clockSynced = true;
+      } else {
+        const dateHdr = res.headers.get('Date');
+        if (dateHdr) {
+          const parsed = Date.parse(dateHdr);
+          if (Number.isFinite(parsed)) {
+            this.serverTimeOffsetMs = Math.round(parsed - Date.now());
+            this.clockSynced = true;
+          }
+        }
+      }
+    } catch (_err) {
+      // Offline / local fallback keeps offset 0
+    }
+    return this.serverTimeOffsetMs;
+  }
+
+  public async fetchWithKeyringAuth(
+    url: string,
+    init: RequestInit = {},
+    _retryCount = 0
+  ): Promise<Response> {
+    await this.init();
+    if (!this.clockSynced) {
+      await this.syncClockOffsetOnce();
+    }
+
+    const headers = new Headers(init.headers || {});
+    if (this.sessionToken) {
+      headers.set('Authorization', `Bearer ${this.sessionToken}`);
+      headers.set('X-Teleport-Session', this.sessionToken);
+    }
+    if (this.deviceKeys?.device_id) {
+      headers.set('X-Device-Id', this.deviceKeys.device_id);
+    }
+    const tgInitData = getTelegramWebApp()?.initData;
+    if (tgInitData && !headers.has('X-Telegram-Init-Data')) {
+      headers.set('X-Telegram-Init-Data', tgInitData);
+    }
+
+    const res = await fetch(url, { ...init, headers });
+
+    // Check Date header to keep serverTimeOffsetMs accurate
+    const dateHdr = res.headers.get('Date');
+    if (dateHdr) {
+      const serverMs = Date.parse(dateHdr);
+      if (Number.isFinite(serverMs)) {
+        this.serverTimeOffsetMs = Math.round(serverMs - Date.now());
+      }
+    }
+
+    if (res.status === 401 && _retryCount < 1) {
+      await this.syncClockOffsetOnce(true);
+      const reauthed = await this.reauthenticateAutomatically();
+      if (reauthed) {
+        return this.fetchWithKeyringAuth(url, init, _retryCount + 1);
+      }
+    }
+
+    if (res.status === 409 && _retryCount < 1) {
+      const cloned = res.clone();
+      const errBody = (await cloned.json().catch(() => null)) as {
+        error?: string;
+        current_key_version?: number;
+      } | null;
+      if (errBody && errBody.error === 'KEY_VERSION_STALE') {
+        const refreshed = await this.refreshSelfEnvelopes();
+        if (refreshed) {
+          return this.fetchWithKeyringAuth(url, init, _retryCount + 1);
+        }
+      }
+    }
+
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. TMA Session Auth, Tag-0 First-Device & Admin Bootstrap, Standalone APK/PWA
+  // --------------------------------------------------------------------------
+
+  public async bootstrapAndAuthenticate(): Promise<{
+    ok: boolean;
+    mode: 'tma' | 'standalone_apk' | 'unpaired_pwa';
+    user_hash?: string;
+    role?: UserRole;
+    needs_pairing?: boolean;
+    bootstrapped_tag0?: boolean;
+  }> {
+    await this.init();
+    await this.syncClockOffsetOnce();
+    const dev = await this.ensureDeviceKeypair();
+    const tgInitData = getTelegramWebApp()?.initData || '';
+
+    if (tgInitData) {
+      return this.authenticateTmaSession(tgInitData, dev);
+    }
+
+    // Standalone-PWA (ohne Telegram.WebApp.initData):
+    // Prüfe, ob dieses Gerät bereits gepairt ist und sich per Ed25519 Challenge-Response einloggen kann
+    if (this.meta.user_hash && this.hasUserPrivateKey() && this.liveAppKeys.size > 0) {
+      const challengeOk = await this.authenticateStandaloneChallengeResponse();
+      if (challengeOk) {
+        await this.fetchVaultConfigAndPinTofu().catch(() => {});
+        await this.refreshSelfEnvelopes().catch(() => {});
+        return {
+          ok: true,
+          mode: 'standalone_apk',
+          user_hash: this.meta.user_hash,
+          role: this.meta.role,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      mode: 'unpaired_pwa',
+      needs_pairing: true,
+    };
+  }
+
+  private async reauthenticateAutomatically(): Promise<boolean> {
+    const dev = await this.ensureDeviceKeypair();
+    const tgInitData = getTelegramWebApp()?.initData || '';
+    if (tgInitData) {
+      const res = await this.authenticateTmaSession(tgInitData, dev);
+      return res.ok;
+    }
+    if (this.deviceKeys) {
+      return this.authenticateStandaloneChallengeResponse();
+    }
+    return false;
+  }
+
+  public async authenticateTmaSession(
+    initData: string,
+    dev?: TeleportDeviceKeys
+  ): Promise<{
+    ok: boolean;
+    mode: 'tma';
+    user_hash?: string;
+    role?: UserRole;
+    bootstrapped_tag0?: boolean;
+  }> {
+    const deviceKeys = dev || (await this.ensureDeviceKeypair());
+    const res = await fetch('/api/auth/tma-session', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': initData,
+        'X-Device-Id': deviceKeys.device_id,
+      },
+      body: JSON.stringify({
+        init_data: initData,
+        initData,
+        device_id: deviceKeys.device_id,
+        platform: deviceKeys.platform,
+        device_name: deviceKeys.device_name,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      session_token?: string;
+      sessionToken?: string;
+      user_hash?: string;
+      role?: UserRole;
+      db_epoch_id?: string;
+      current_key_version?: number;
+      needs_bootstrap?: boolean;
+      has_key_version_1?: boolean;
+      admin_ed25519_pubkey?: string;
+      wrapped_user_key_b64u?: string;
+      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      return { ok: false, mode: 'tma' };
+    }
+
+    const token = data.session_token || data.sessionToken || '';
+    if (token) {
+      this.setSessionToken(token);
+    }
+    if (data.user_hash) {
+      this.meta.user_hash = data.user_hash;
+    }
+    if (data.role) {
+      this.meta.role = data.role;
+    }
+    if (data.db_epoch_id) {
+      this.handleDbEpochCheck(data.db_epoch_id);
+    }
+    if (data.admin_ed25519_pubkey) {
+      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+    }
+
+    await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+
+    let bootstrappedTag0 = false;
+    if (data.needs_bootstrap) {
+      bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+        userHash: this.meta.user_hash,
+        role: this.meta.role,
+        hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+      });
+    } else {
+      await this.refreshSelfEnvelopes().catch(() => {});
+    }
+
+    await this.fetchVaultConfigAndPinTofu().catch(() => {});
+    await this.persistToHardwareStorage();
+
+    return {
+      ok: true,
+      mode: 'tma',
+      user_hash: this.meta.user_hash,
+      role: this.meta.role,
+      bootstrapped_tag0: bootstrappedTag0,
+    };
+  }
+
+  /**
+   * Tag-0-Erstgerät- & Admin-Bootstrap:
+   * Wenn /api/auth/tma-session needs_bootstrap: true meldet (0 Geräte registriert),
+   * erzeugt der Client automatisch sein Ed25519-Device-Keypair + X25519-enc_pub_key + User-Private-Key
+   * (und falls role === 'admin' ohne existierenden key_version = 1 Envelope auch den initialen
+   * 256-Bit Live-App-Key v1!), wrappt sie für sich selbst und registriert sie über POST /api/v1/auth/bootstrap-device.
+   */
+  public async runTag0DeviceBootstrap(params: {
+    userHash: string;
+    role: UserRole;
+    hasExistingKeyVersion1?: boolean;
+  }): Promise<boolean> {
+    const dev = await this.ensureDeviceKeypair();
+    const userHash = params.userHash || this.meta.user_hash;
+    if (!userHash) {
+      throw new Error('Tag-0-Bootstrap fehlgeschlagen: user_hash fehlt.');
+    }
+
+    if (!this.userPrivateKey || this.userPrivateKey.byteLength !== 32) {
+      this.userPrivateKey = randomBytes(32);
+    }
+
+    const wrapped_user_key_b64u = await wrapKeyForDeviceX25519({
+      rawKeyToWrap: this.userPrivateKey,
+      recipientEncPubKey: dev.x25519_pub_b64u,
+      userHash,
+      deviceId: dev.device_id,
+      keySlot: 'user',
+    });
+
+    let wrapped_app_key_v1_b64u: string | undefined;
+    const wrapped_app_keys: Record<string, string> = {};
+
+    if (params.role === 'admin' && !params.hasExistingKeyVersion1 && !this.liveAppKeys.has(1)) {
+      const initialLiveAppKeyV1 = randomBytes(32);
+      this.setMonotonicLiveAppKey(1, initialLiveAppKeyV1);
+    }
+
+    for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
+      const wrapped = await wrapKeyForDeviceX25519({
+        rawKeyToWrap: keyBytes,
+        recipientEncPubKey: dev.x25519_pub_b64u,
+        userHash,
+        deviceId: dev.device_id,
+        keySlot: String(kv),
+      });
+      wrapped_app_keys[String(kv)] = wrapped;
+      if (kv === 1) {
+        wrapped_app_key_v1_b64u = wrapped;
+      }
+    }
+
+    const res = await this.fetchWithKeyringAuth('/api/v1/auth/bootstrap-device', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name,
+        device_pubkey_b64u: dev.ed25519_pub_b64u,
+        enc_pub_key: dev.x25519_pub_b64u,
+        enc_key_sig_b64u: dev.enc_key_sig_b64u,
+        wrapped_user_key_b64u,
+        wrapped_app_key_b64u: wrapped_app_key_v1_b64u || '',
+        wrapped_app_keys,
+        key_version: this.meta.highest_seen_key_version || 1,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      session_token?: string;
+      user_hash?: string;
+      current_key_version?: number;
+      wrapped_user_key_b64u?: string;
+      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      return false;
+    }
+
+    if (data.session_token) {
+      this.setSessionToken(data.session_token);
+    }
+    if (data.user_hash) {
+      this.meta.user_hash = data.user_hash;
+    }
+    await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+    await this.persistToHardwareStorage();
+    return true;
+  }
+
+  /**
+   * Standalone-PWA & Android/Fire-TV APK Ed25519 Challenge-Response Flow:
+   * POST /api/v1/auth/apk/challenge -> sign("TELEPORT_V1_APK_AUTH:" + challenge_token) -> POST /api/v1/auth/apk/verify
+   */
+  public async authenticateStandaloneChallengeResponse(): Promise<boolean> {
+    const dev = await this.ensureDeviceKeypair();
+    const chalRes = await fetch('/api/v1/auth/apk/challenge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: dev.device_id,
+        user_hash: this.meta.user_hash || undefined,
+      }),
+    });
+    const chalData = (await chalRes.json().catch(() => null)) as {
+      ok?: boolean;
+      challenge_token?: string;
+    } | null;
+    if (!chalRes.ok || !chalData?.ok || !chalData.challenge_token) {
+      return false;
+    }
+
+    const signature_b64u = signDeviceChallenge(
+      dev.ed25519_priv_b64u,
+      chalData.challenge_token
+    );
+
+    const verRes = await fetch('/api/v1/auth/apk/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: dev.device_id,
+        user_hash: this.meta.user_hash || undefined,
+        challenge_token: chalData.challenge_token,
+        signature_b64u,
+      }),
+    });
+    const verData = (await verRes.json().catch(() => null)) as {
+      ok?: boolean;
+      session_token?: string;
+      user_hash?: string;
+      role?: UserRole;
+      db_epoch_id?: string;
+      wrapped_user_key_b64u?: string;
+      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+    } | null;
+
+    if (!verRes.ok || !verData?.ok || !verData.session_token) {
+      return false;
+    }
+
+    this.setSessionToken(verData.session_token);
+    if (verData.user_hash) this.meta.user_hash = verData.user_hash;
+    if (verData.role) this.meta.role = verData.role;
+    if (verData.db_epoch_id) this.handleDbEpochCheck(verData.db_epoch_id);
+    await this.unwrapReceivedEnvelopes(verData.wrapped_user_key_b64u, verData.envelopes);
+    await this.persistToHardwareStorage();
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. Vault Config (TOFU Pinning) & Self-Envelopes Refresh (409 Auto-Recovery)
+  // --------------------------------------------------------------------------
+
+  private handleDbEpochCheck(serverEpochId: string): void {
+    const clean = String(serverEpochId || '').trim();
+    if (!clean) return;
+    if (this.meta.db_epoch_id && this.meta.db_epoch_id !== clean) {
+      // Server D1 reset detected -> reset monotonic key version tracker for new epoch
+      this.meta.highest_seen_key_version = 0;
+    }
+    this.meta.db_epoch_id = clean;
+  }
+
+  public async fetchVaultConfigAndPinTofu(): Promise<TeleportKeyringMeta> {
+    const res = await this.fetchWithKeyringAuth('/api/tma/vault/config', {
+      method: 'GET',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      api_id?: number;
+      api_hash?: string;
+      active_bot_username?: string;
+      admin_ed25519_pubkey?: string;
+      beacon_chat_id?: string;
+      current_key_version?: number;
+      db_epoch_id?: string;
+    } | null;
+
+    if (res.ok && data && data.ok) {
+      if (data.db_epoch_id) this.handleDbEpochCheck(data.db_epoch_id);
+      if (data.admin_ed25519_pubkey) {
+        this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+      }
+      if (typeof data.api_id === 'number' && data.api_id > 0) {
+        this.meta.api_id = data.api_id;
+      }
+      if (typeof data.api_hash === 'string' && data.api_hash) {
+        this.meta.api_hash = data.api_hash;
+      }
+      if (typeof data.active_bot_username === 'string') {
+        this.meta.active_bot_username = data.active_bot_username;
+      }
+      if (typeof data.beacon_chat_id === 'string') {
+        this.meta.beacon_chat_id = data.beacon_chat_id;
+      }
+      if (
+        typeof data.current_key_version === 'number' &&
+        data.current_key_version > this.meta.highest_seen_key_version
+      ) {
+        await this.refreshSelfEnvelopes();
+      }
+      await this.persistToHardwareStorage();
+    }
+    return this.meta;
+  }
+
+  public async refreshSelfEnvelopes(): Promise<boolean> {
+    const dev = await this.ensureDeviceKeypair();
+    const res = await fetch(
+      `/api/v1/envelopes/self?device_id=${encodeURIComponent(dev.device_id)}`,
+      {
+        method: 'GET',
+        headers: {
+          ...(this.sessionToken
+            ? {
+                Authorization: `Bearer ${this.sessionToken}`,
+                'X-Teleport-Session': this.sessionToken,
+              }
+            : {}),
+          'X-Device-Id': dev.device_id,
+        },
+      }
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      user_hash?: string;
+      current_key_version?: number;
+      wrapped_user_key_b64u?: string;
+      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) return false;
+    if (data.user_hash) this.meta.user_hash = data.user_hash;
+    await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+    await this.persistToHardwareStorage();
+    return true;
+  }
+
+  private async unwrapReceivedEnvelopes(
+    wrappedUserKeyB64u?: string,
+    envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }> | Record<string, string>
+  ): Promise<void> {
+    const dev = await this.ensureDeviceKeypair();
+    const userHash = this.meta.user_hash;
+    if (!userHash) return;
+
+    if (wrappedUserKeyB64u && typeof wrappedUserKeyB64u === 'string') {
+      try {
+        const rawUserKey = await unwrapKeyForDeviceX25519({
+          wrappedKeyB64u: wrappedUserKeyB64u,
+          recipientEncPrivKey: dev.x25519_priv_b64u,
+          userHash,
+          deviceId: dev.device_id,
+          keySlot: 'user',
+        });
+        if (rawUserKey.byteLength === 32) {
+          this.userPrivateKey = rawUserKey;
+        }
+      } catch (_err) {}
+    }
+
+    if (Array.isArray(envelopes)) {
+      for (const envItem of envelopes) {
+        const kv = Number(envItem?.key_version);
+        const wrapped = envItem?.wrapped_app_key_b64u;
+        if (!Number.isSafeInteger(kv) || kv < 1 || !wrapped) continue;
+        try {
+          const rawAppKey = await unwrapKeyForDeviceX25519({
+            wrappedKeyB64u: wrapped,
+            recipientEncPrivKey: dev.x25519_priv_b64u,
+            userHash,
+            deviceId: dev.device_id,
+            keySlot: String(kv),
+          });
+          this.setMonotonicLiveAppKey(kv, rawAppKey);
+        } catch (_err) {}
+      }
+    } else if (envelopes && typeof envelopes === 'object') {
+      for (const [kvStr, wrapped] of Object.entries(envelopes)) {
+        const kv = Number(kvStr);
+        if (!Number.isSafeInteger(kv) || kv < 1 || typeof wrapped !== 'string') continue;
+        try {
+          const rawAppKey = await unwrapKeyForDeviceX25519({
+            wrappedKeyB64u: wrapped,
+            recipientEncPrivKey: dev.x25519_priv_b64u,
+            userHash,
+            deviceId: dev.device_id,
+            keySlot: String(kv),
+          });
+          this.setMonotonicLiveAppKey(kv, rawAppKey);
+        } catch (_err) {}
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 4. Strict 2-Step SAS Pairing (TV/PWA Start+Poll & Phone Lookup+Commit)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Step 1 on New Device (TV / Standalone PWA):
+   * Calls POST /api/v1/pairing/start, returns 8-char Base32 pairing_code + combined QR URL
+   * (<origin>/app?pair=<8-char-code>), and starts polling /api/v1/pairing/poll.
+   */
+  public async startNewDevicePairing(
+    onStatusChange?: (state: PairingStartState) => void
+  ): Promise<PairingStartState> {
+    this.stopNewDevicePairingPoll();
+    const dev = await this.ensureDeviceKeypair();
+    const res = await fetch('/api/v1/pairing/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name,
+        device_pubkey_b64u: dev.ed25519_pub_b64u,
+        device_enc_pub_key: dev.x25519_pub_b64u,
+        enc_key_sig_b64u: dev.enc_key_sig_b64u,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      pairing_code?: string;
+      expires_at?: number;
+      ttl_seconds?: number;
+      error?: string;
+    } | null;
+
+    if (!res.ok || !data || !data.ok || !data.pairing_code) {
+      throw new Error(translateDeviceErrorToGerman(data?.error || 'Kopplung konnte nicht gestartet werden.'));
+    }
+
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : '';
+    const code = String(data.pairing_code).trim().toUpperCase();
+    const stateObj: PairingStartState = {
+      pairing_code: code,
+      qr_url: `${origin}/app?pair=${encodeURIComponent(code)}`,
+      expires_at: Number(data.expires_at || Date.now() + 120_000),
+      ttl_seconds: Number(data.ttl_seconds || 120),
+      device_id: dev.device_id,
+      status: 'pending',
+    };
+    this.activeTvPairingState = stateObj;
+    if (onStatusChange) onStatusChange({ ...stateObj });
+
+    this.tvPairingPollTimer = setInterval(async () => {
+      try {
+        const pollRes = await this.pollNewDevicePairing(code);
+        if (onStatusChange) onStatusChange({ ...pollRes });
+        if (pollRes.status === 'approved' || pollRes.status === 'expired') {
+          this.stopNewDevicePairingPoll();
+        }
+      } catch (_e) {}
+    }, 2200);
+
+    return stateObj;
+  }
+
+  public stopNewDevicePairingPoll(): void {
+    if (this.tvPairingPollTimer) {
+      clearInterval(this.tvPairingPollTimer);
+      this.tvPairingPollTimer = null;
+    }
+  }
+
+  public async pollNewDevicePairing(pairingCode?: string): Promise<PairingStartState> {
+    const dev = await this.ensureDeviceKeypair();
+    const code = String(pairingCode || this.activeTvPairingState?.pairing_code || '')
+      .trim()
+      .toUpperCase();
+    if (!code) {
+      throw new Error('Kein aktiver Kopplungscode vorhanden.');
+    }
+
+    const res = await fetch('/api/v1/pairing/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pairing_code: code,
+        device_id: dev.device_id,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      status?: 'pending' | 'sas_ready' | 'approved' | 'expired';
+      phone_enc_pub_key?: string;
+      expires_at?: number;
+      user_hash?: string;
+      device_id?: string;
+      current_key_version?: number;
+      wrapped_app_keys?: Record<string, string>;
+      wrapped_app_keys_b64u?: string | Record<string, string>;
+      wrapped_user_key_b64u?: string;
+      session_token?: string;
+    } | null;
+
+    const current = this.activeTvPairingState || {
+      pairing_code: code,
+      qr_url: `/app?pair=${encodeURIComponent(code)}`,
+      expires_at: Date.now() + 120_000,
+      ttl_seconds: 120,
+      device_id: dev.device_id,
+      status: 'pending' as const,
+    };
+
+    if (!res.ok || !data || !data.ok) {
+      current.status = 'expired';
+      return current;
+    }
+
+    current.status = data.status || 'pending';
+    if (data.expires_at) current.expires_at = data.expires_at;
+
+    if (data.status === 'sas_ready' && data.phone_enc_pub_key) {
+      current.sas_code = await derivePairingSasCode({
+        myEncPrivKey: dev.x25519_priv_b64u,
+        peerEncPubKey: data.phone_enc_pub_key,
+        pairingCode: code,
+        deviceEncPubB64u: dev.x25519_pub_b64u,
+        phoneEncPubB64u: data.phone_enc_pub_key,
+      });
+    } else if (data.status === 'approved') {
+      if (data.user_hash) this.meta.user_hash = data.user_hash;
+      if (data.session_token) this.setSessionToken(data.session_token);
+
+      let appKeysMap: Record<string, string> = {};
+      if (data.wrapped_app_keys && typeof data.wrapped_app_keys === 'object') {
+        appKeysMap = data.wrapped_app_keys;
+      } else if (typeof data.wrapped_app_keys_b64u === 'string' && data.wrapped_app_keys_b64u) {
+        try {
+          appKeysMap = JSON.parse(data.wrapped_app_keys_b64u);
+        } catch (_e) {}
+      } else if (data.wrapped_app_keys_b64u && typeof data.wrapped_app_keys_b64u === 'object') {
+        appKeysMap = data.wrapped_app_keys_b64u;
+      }
+
+      await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, appKeysMap);
+      await this.persistToHardwareStorage();
+      await this.authenticateStandaloneChallengeResponse().catch(() => false);
+    }
+
+    this.activeTvPairingState = current;
+    return current;
+  }
+
+  /**
+   * Step 2a on Authenticated Phone (1-Scan-Approval without typing):
+   * Calls ONLY /api/v1/pairing/lookup, strictly verifies enc_key_sig_b64u over
+   * "TP_ENC_BIND:" + device_id + ":" + device_enc_pub_key, and derives the 5-char SAS code.
+   * Does NOT upload any keys before user confirms the SAS match!
+   */
+  public async lookupPairingSessionFromPhone(rawCodeOrUrl: string): Promise<PairingLookupResult> {
+    await this.init();
+    const cleanCode = this.extractPairingCodeFromInput(rawCodeOrUrl);
+    if (!cleanCode || cleanCode.length !== 8) {
+      throw new Error('Bitte gib einen gültigen 8-stelligen Kopplungscode ein.');
+    }
+
+    const phoneEphX25519 = generateX25519Keypair();
+    const res = await this.fetchWithKeyringAuth('/api/v1/pairing/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pairing_code: cleanCode,
+        phone_enc_pub_key: phoneEphX25519.publicKeyB64u,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      pairing_code?: string;
+      status?: string;
+      device_id?: string;
+      device_name?: string;
+      platform?: DevicePlatform;
+      device_pubkey_b64u?: string;
+      device_enc_pub_key?: string;
+      enc_key_sig_b64u?: string;
+      user_hash?: string;
+      current_key_version?: number;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      throw new Error(translateDeviceErrorToGerman(data?.error || 'Kopplungscode nicht gefunden oder abgelaufen.'));
+    }
+
+    const deviceId = String(data.device_id || '');
+    const devicePubKey = String(data.device_pubkey_b64u || '');
+    const deviceEncPubKey = String(data.device_enc_pub_key || '');
+    const encKeySig = String(data.enc_key_sig_b64u || '');
+
+    // Mandatory Ed25519 verification of TP_ENC_BIND:<device_id>:<device_enc_pub_key>
+    const sigValid = verifyDeviceEncKeyBind(
+      devicePubKey,
+      deviceId,
+      deviceEncPubKey,
+      encKeySig
+    );
+    if (!sigValid) {
+      throw new Error(
+        'Sicherheitsalarm: Die Ed25519-Gerätesignatur (TP_ENC_BIND) des neuen Geräts ist ungültig! Kopplung abgebrochen.'
+      );
+    }
+
+    const sasCode = await derivePairingSasCode({
+      myEncPrivKey: phoneEphX25519.privateKeyB64u,
+      peerEncPubKey: deviceEncPubKey,
+      pairingCode: cleanCode,
+      deviceEncPubB64u: deviceEncPubKey,
+      phoneEncPubB64u: phoneEphX25519.publicKeyB64u,
+    });
+
+    const lookupResult: PairingLookupResult = {
+      ok: true,
+      pairing_code: cleanCode,
+      status: data.status || 'sas_ready',
+      device_id: deviceId,
+      device_name: data.device_name || 'Fernseher / Gerät',
+      platform: data.platform || 'android_tv',
+      device_pubkey_b64u: devicePubKey,
+      device_enc_pub_key: deviceEncPubKey,
+      enc_key_sig_b64u: encKeySig,
+      user_hash: data.user_hash || this.meta.user_hash,
+      current_key_version: Number(data.current_key_version || this.meta.highest_seen_key_version || 1),
+      sas_code: sasCode,
+      phone_enc_priv_b64u: phoneEphX25519.privateKeyB64u,
+      phone_enc_pub_b64u: phoneEphX25519.publicKeyB64u,
+    };
+    this.activePairingLookup = lookupResult;
+    return lookupResult;
+  }
+
+  /**
+   * Step 2b on Authenticated Phone (ONLY after user clicked "Ja, stimmt überein"):
+   * Wraps all Live-App-Key versions (key_slot = String(kv)) + User-Private-Key (key_slot = "user")
+   * via wrapKeyForDeviceX25519 for device_enc_pub_key and sends POST /api/v1/pairing/commit.
+   */
+  public async commitPairingSessionFromPhone(
+    lookup?: PairingLookupResult
+  ): Promise<{ ok: boolean; device_id: string; user_hash: string }> {
+    const target = lookup || this.activePairingLookup;
+    if (!target) {
+      throw new Error('Keine geprüfte SAS-Kopplungssitzung aktiv.');
+    }
+
+    // Re-verify TP_ENC_BIND before wrapping any key
+    if (
+      !verifyDeviceEncKeyBind(
+        target.device_pubkey_b64u,
+        target.device_id,
+        target.device_enc_pub_key,
+        target.enc_key_sig_b64u
+      )
+    ) {
+      throw new Error('Sicherheitsfehler: TP_ENC_BIND-Signaturprüfung fehlgeschlagen.');
+    }
+
+    const userPrivKey = this.getUserPrivateKey();
+    const userHash = target.user_hash || this.meta.user_hash;
+    if (!userHash) {
+      throw new Error('Fehlender user_hash im lokalen Keyring.');
+    }
+
+    const wrapped_user_key_b64u = await wrapKeyForDeviceX25519({
+      rawKeyToWrap: userPrivKey,
+      recipientEncPubKey: target.device_enc_pub_key,
+      userHash,
+      deviceId: target.device_id,
+      keySlot: 'user',
+    });
+
+    const wrapped_app_keys_b64u: Record<string, string> = {};
+    for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
+      wrapped_app_keys_b64u[String(kv)] = await wrapKeyForDeviceX25519({
+        rawKeyToWrap: keyBytes,
+        recipientEncPubKey: target.device_enc_pub_key,
+        userHash,
+        deviceId: target.device_id,
+        keySlot: String(kv),
+      });
+    }
+
+    const res = await this.fetchWithKeyringAuth('/api/v1/pairing/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pairing_code: target.pairing_code,
+        wrapped_app_keys_b64u,
+        wrapped_user_key_b64u,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      device_id?: string;
+      user_hash?: string;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräte-Freigabe fehlgeschlagen.'));
+    }
+
+    this.activePairingLookup = null;
+    return {
+      ok: true,
+      device_id: data.device_id || target.device_id,
+      user_hash: data.user_hash || userHash,
+    };
+  }
+
+  public extractPairingCodeFromInput(rawInput: string): string {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return '';
+    try {
+      if (trimmed.includes('pair=')) {
+        const u = new URL(trimmed, 'https://teleport.local');
+        const p = u.searchParams.get('pair');
+        if (p) return p.trim().toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8);
+      }
+    } catch (_e) {}
+    return trimmed.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8);
+  }
+
+  // --------------------------------------------------------------------------
+  // 5. Device Management ("Meine Geräte", max 4 devices, max 2 changes / 30d)
+  // --------------------------------------------------------------------------
+
+  public async listMyDevices(): Promise<{
+    devices: RegisteredDeviceItem[];
+    max_devices: number;
+    remaining_revocations_30d: number;
+  }> {
+    const dev = await this.ensureDeviceKeypair();
+    const res = await this.fetchWithKeyringAuth('/api/v1/devices', {
+      method: 'GET',
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      devices?: RegisteredDeviceItem[];
+      max_devices?: number;
+      remaining_revocations_30d?: number;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräteliste konnte nicht geladen werden.'));
+    }
+
+    const list = (Array.isArray(data.devices) ? data.devices : []).map((d) => ({
+      ...d,
+      is_current: d.device_id === dev.device_id,
+    }));
+
+    return {
+      devices: list,
+      max_devices: Number(data.max_devices ?? 4),
+      remaining_revocations_30d: Number(data.remaining_revocations_30d ?? 2),
+    };
+  }
+
+  public async removeMyDevice(targetDeviceId: string): Promise<{
+    ok: boolean;
+    message: string;
+    remaining_revocations_30d?: number;
+  }> {
+    const cleanId = String(targetDeviceId || '').trim();
+    if (!cleanId) {
+      throw new Error('Ungültige Geräte-ID.');
+    }
+    const res = await this.fetchWithKeyringAuth('/api/v1/devices/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: cleanId }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      remaining_revocations_30d?: number;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      throw new Error(translateDeviceErrorToGerman(data?.error || 'Gerät konnte nicht entfernt werden.'));
+    }
+
+    return {
+      ok: true,
+      message: 'Gerät wurde erfolgreich entfernt und der Schlüssel-Zugriff widerrufen.',
+      remaining_revocations_30d: data.remaining_revocations_30d,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. Encrypted Recovery-Code Export / Import & Optional Encrypted CloudStorage
+  // --------------------------------------------------------------------------
+
+  public async exportEncryptedRecoveryCode(
+    passphrase: string,
+    saveToEncryptedCloudStorage = false
+  ): Promise<string> {
+    await this.init();
+    if (!this.userPrivateKey || this.userPrivateKey.byteLength !== 32) {
+      throw new Error('Kein User-Private-Key zum Exportieren vorhanden.');
+    }
+    const live_app_keys: Record<string, string> = {};
+    for (const [kv, bytes] of this.liveAppKeys.entries()) {
+      live_app_keys[String(kv)] = bytesToBase64Url(bytes);
+    }
+
+    const payload: TeleportRecoveryPayload = {
+      schema: 'teleport-v1-recovery',
+      exported_at: Date.now(),
+      user_hash: this.meta.user_hash,
+      highest_seen_key_version: this.meta.highest_seen_key_version,
+      admin_ed25519_pubkey: this.meta.pinned_admin_ed25519_pubkey,
+      live_app_keys,
+      user_private_key_b64u: bytesToBase64Url(this.userPrivateKey),
+      beacon_chat_id: this.meta.beacon_chat_id || undefined,
+      api_id: this.meta.api_id || undefined,
+      api_hash: this.meta.api_hash || undefined,
+      origins: this.meta.origins,
+    };
+
+    const recoveryCode = await encryptRecoveryBundleWithPassphrase(payload, passphrase);
+
+    // IMPORTANT rule: NEVER store unencrypted keys in Telegram.WebApp.CloudStorage!
+    // Only store the PBKDF2 + AES-256-GCM encrypted recoveryCode if user explicitly opts in.
+    if (saveToEncryptedCloudStorage) {
+      const tg = getTelegramWebApp();
+      if (tg?.CloudStorage) {
+        await new Promise<void>((resolve) => {
+          try {
+            tg.CloudStorage!.setItem(KEYRING_CLOUD_BACKUP_KEY, recoveryCode, () => resolve());
+          } catch (_e) {
+            resolve();
+          }
+        });
+      }
+    }
+
+    return recoveryCode;
+  }
+
+  public async importEncryptedRecoveryCode(
+    recoveryCode: string,
+    passphrase: string
+  ): Promise<TeleportRecoveryPayload> {
+    await this.init();
+    const payload = await decryptRecoveryBundleWithPassphrase(recoveryCode, passphrase);
+
+    const userKeyBytes = base64UrlToBytes(payload.user_private_key_b64u);
+    if (userKeyBytes.byteLength !== 32) {
+      throw new Error('Recovery-Backup enthält keinen gültigen 256-Bit User-Private-Key.');
+    }
+    this.userPrivateKey = userKeyBytes;
+
+    if (payload.user_hash) {
+      this.meta.user_hash = payload.user_hash;
+    }
+    if (payload.admin_ed25519_pubkey) {
+      this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey);
+    }
+    if (payload.beacon_chat_id) {
+      this.meta.beacon_chat_id = payload.beacon_chat_id;
+    }
+    if (typeof payload.api_id === 'number' && payload.api_id > 0) {
+      this.meta.api_id = payload.api_id;
+    }
+    if (typeof payload.api_hash === 'string' && payload.api_hash) {
+      this.meta.api_hash = payload.api_hash;
+    }
+    if (Array.isArray(payload.origins)) {
+      for (const o of payload.origins) {
+        if (o && !this.meta.origins.includes(o)) {
+          this.meta.origins.push(o);
+        }
+      }
+    }
+
+    if (payload.live_app_keys && typeof payload.live_app_keys === 'object') {
+      for (const [kvStr, keyB64u] of Object.entries(payload.live_app_keys)) {
+        const kv = Number(kvStr);
+        if (Number.isSafeInteger(kv) && kv >= 1 && typeof keyB64u === 'string') {
+          this.setMonotonicLiveAppKey(kv, keyB64u);
+        }
+      }
+    }
+
+    await this.persistToHardwareStorage();
+    return payload;
+  }
+
+  public async loadEncryptedBackupFromCloudStorage(): Promise<string | null> {
+    const tg = getTelegramWebApp();
+    if (!tg?.CloudStorage) return null;
+    return new Promise((resolve) => {
+      try {
+        tg.CloudStorage!.getItem(KEYRING_CLOUD_BACKUP_KEY, (err, val) => {
+          if (err || !val || !String(val).startsWith('TPR1-')) resolve(null);
+          else resolve(String(val));
+        });
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. Payload Helpers for D1 Encrypted Tables (Catalog, Sources, Progress, Watchlist)
+  // --------------------------------------------------------------------------
+
+  public async decryptCatalogPayload<T = unknown>(
+    mediaId: string,
+    keyVersion: number,
+    encryptedMetaB64u: string
+  ): Promise<T> {
+    const { keyBytes } = this.getLiveAppKey(keyVersion);
+    const aad = `v1|media_catalog|${mediaId}|${keyVersion}`;
+    return decryptGcmJson<T>(keyBytes, encryptedMetaB64u, aad);
+  }
+
+  public async decryptSourcesPayload<T = unknown>(
+    mediaId: string,
+    season: number,
+    episode: number,
+    keyVersion: number,
+    encryptedSourcesB64u: string
+  ): Promise<T> {
+    const { keyBytes } = this.getLiveAppKey(keyVersion);
+    const aad = `v1|media_sources|${mediaId}:${season}:${episode}|${keyVersion}`;
+    return decryptGcmJson<T>(keyBytes, encryptedSourcesB64u, aad);
+  }
+
+  public async encryptWatchProgressPayload(
+    mediaId: string,
+    season: number,
+    episode: number,
+    payload: unknown,
+    profileId = 'default'
+  ): Promise<{ encrypted_state_b64u: string; key_version: number }> {
+    const userKey = this.getUserPrivateKey();
+    const kv = this.meta.highest_seen_key_version || 1;
+    const aad = `v1|watch_progress|${this.meta.user_hash}:${profileId}:${mediaId}:${season}:${episode}|${kv}`;
+    const encrypted_state_b64u = await encryptGcmJson(userKey, payload, aad);
+    return { encrypted_state_b64u, key_version: kv };
+  }
+
+  public async decryptWatchProgressPayload<T = unknown>(
+    mediaId: string,
+    season: number,
+    episode: number,
+    keyVersion: number,
+    encryptedStateB64u: string,
+    profileId = 'default'
+  ): Promise<T> {
+    const userKey = this.getUserPrivateKey();
+    const aad = `v1|watch_progress|${this.meta.user_hash}:${profileId}:${mediaId}:${season}:${episode}|${keyVersion}`;
+    return decryptGcmJson<T>(userKey, encryptedStateB64u, aad);
+  }
+
+  public async encryptWatchlistPayload(
+    mediaId: string,
+    payload: unknown,
+    profileId = 'default'
+  ): Promise<{ encrypted_item_b64u: string; key_version: number }> {
+    const userKey = this.getUserPrivateKey();
+    const kv = this.meta.highest_seen_key_version || 1;
+    const aad = `v1|watchlist|${this.meta.user_hash}:${profileId}:${mediaId}|${kv}`;
+    const encrypted_item_b64u = await encryptGcmJson(userKey, payload, aad);
+    return { encrypted_item_b64u, key_version: kv };
+  }
+
+  public async decryptWatchlistPayload<T = unknown>(
+    mediaId: string,
+    keyVersion: number,
+    encryptedItemB64u: string,
+    profileId = 'default'
+  ): Promise<T> {
+    const userKey = this.getUserPrivateKey();
+    const aad = `v1|watchlist|${this.meta.user_hash}:${profileId}:${mediaId}|${keyVersion}`;
+    return decryptGcmJson<T>(userKey, encryptedItemB64u, aad);
+  }
+}
+
+export const TelePortKeyring = new TelePortClientKeyring();
+export default TelePortKeyring;
