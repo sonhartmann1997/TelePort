@@ -114,7 +114,14 @@ object ServerConfigStore {
 
     fun testServerReachability(httpsUrl: String, context: Context? = null): Pair<Boolean, String> {
         val origin = extractOrigin(httpsUrl) ?: return Pair(false, "Ungültige HTTPS-Adresse.")
-        val testEndpoints = listOf("$origin/health", "$origin/manifest.json", "$origin/api/apk/version", httpsUrl)
+        val testEndpoints = listOf(
+            "$origin/health",
+            "$origin/api/v1/health",
+            "$origin/",
+            "$origin/manifest.json",
+            "$origin/api/apk/version",
+            httpsUrl
+        ).distinct()
         val customSslFactory = try {
             context?.let { TeleportAuthClient.buildFireOsTlsPair(it.applicationContext).first }
         } catch (_e: Exception) {
@@ -134,9 +141,21 @@ object ServerConfigStore {
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("Accept", "application/json, text/html")
                 val code = conn.responseCode
+                val localNowMs = System.currentTimeMillis()
+                val headerDateMs = conn.date
+                var bodyPreview = ""
                 try {
-                    (if (code in 200..399) conn.inputStream else conn.errorStream)?.close()
+                    val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                    if (stream != null) {
+                        val buf = ByteArray(4096)
+                        val readLen = stream.read(buf)
+                        if (readLen > 0) {
+                            bodyPreview = String(buf, 0, readLen, Charsets.UTF_8)
+                        }
+                        stream.close()
+                    }
                 } catch (_e: Exception) {}
+
                 if (code in 300..399) {
                     val loc = (conn.getHeaderField("Location") ?: "").trim()
                     if (loc.startsWith("http://", ignoreCase = true)) {
@@ -145,6 +164,19 @@ object ServerConfigStore {
                     }
                 }
                 if (code in 200..399) {
+                    var parsedServerTimeMs = 0L
+                    if (bodyPreview.trim().startsWith("{")) {
+                        try {
+                            val json = org.json.JSONObject(bodyPreview)
+                            parsedServerTimeMs = json.optLong("server_time_ms", 0L)
+                        } catch (_e: Exception) {}
+                    }
+                    if (parsedServerTimeMs <= 0L && headerDateMs > 0L) {
+                        parsedServerTimeMs = headerDateMs
+                    }
+                    if (parsedServerTimeMs > 0L) {
+                        TeleportAuthClient.recordServerTimeMs(parsedServerTimeMs, localNowMs)
+                    }
                     return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                 }
                 lastErr = "Server antwortete mit HTTP $code."

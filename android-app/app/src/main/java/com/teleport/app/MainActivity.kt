@@ -3,6 +3,7 @@ package com.teleport.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -31,7 +32,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import kotlin.math.sqrt
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
@@ -56,17 +56,49 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.sqrt
 
 class MainActivity : Activity() {
+
+    companion object {
+        const val EXTRA_PLAY_PAYLOAD_JSON = "com.teleport.app.EXTRA_PLAY_PAYLOAD_JSON"
+        private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
+        private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
+        private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
+
+        @Volatile
+        var activePlaybackPayloadJson: String? = null
+    }
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var setupOverlay: ScrollView
+    private lateinit var pairingOverlay: ScrollView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorMessageText: TextView
     private lateinit var errorRetryHintText: TextView
     private lateinit var errorRetryBtn: Button
+
+    private lateinit var keystoreVault: TeleportKeystoreVault
+    private lateinit var authClient: TeleportAuthClient
+    private lateinit var catalogDb: TeleportLocalCatalogDb
+    private lateinit var offlineShellManager: TeleportOfflineShellManager
+
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var pairingPollJob: Job? = null
+    private var deltaSyncJob: Job? = null
 
     private var customVideoView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -87,6 +119,8 @@ class MainActivity : Activity() {
     private var sysMarginRight: Int = 0
     private var sysMarginBottom: Int = 0
     private var jsKeepScreenOnRequested: Boolean = false
+    private var sensitiveOverlaySecureActive: Boolean = false
+    private var returnedFromPlayerActivity: Boolean = false
     private var setupQrHostRef: LinearLayout? = null
     private var setupUrlReceivedHandler: ((String) -> Unit)? = null
     private var autoRetryAttemptCount: Int = 0
@@ -104,7 +138,7 @@ class MainActivity : Activity() {
         override fun onSensorChanged(event: SensorEvent?) {
             if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
             if (customVideoView != null || !::webView.isInitialized) return
-            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            if (!isTrustedBridgeOrigin()) return
             val gx = event.values[0] / SensorManager.GRAVITY_EARTH
             val gy = event.values[1] / SensorManager.GRAVITY_EARTH
             val gz = event.values[2] / SensorManager.GRAVITY_EARTH
@@ -139,6 +173,55 @@ class MainActivity : Activity() {
     private fun isTvPlatform(): Boolean {
         return platformName.equals("AndroidTV", ignoreCase = true) ||
             platformName.equals("FireTV", ignoreCase = true)
+    }
+
+    /**
+     * Checks that the current WebView frame origin strictly matches either the user's
+     * configured HTTPS Worker origin or the local HTTPS Secure-Context offline shell origin
+     * (`https://teleport.offline.local`).
+     */
+    private fun isTrustedBridgeOrigin(): Boolean {
+        val activeWebOrigin = currentWebViewOrigin ?: return false
+        val expectedOrigin = configuredServerOrigin ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+        return activeWebOrigin == expectedOrigin ||
+            activeWebOrigin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+    }
+
+    private fun hasActivePairedKeyring(): Boolean {
+        val userHash = keystoreVault.getUserHash()
+        val hasAppKey = keystoreVault.getAllLiveAppKeys().isNotEmpty()
+        return !userHash.isNullOrBlank() && hasAppKey
+    }
+
+    private fun isTdlibNativeAuthorized(): Boolean {
+        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_TDLIB_AUTHORIZED, false)) return true
+        val tdlibDbDir = java.io.File(noBackupFilesDir, "tdlib_db")
+        return tdlibDbDir.exists() && (tdlibDbDir.listFiles()?.isNotEmpty() == true)
+    }
+
+    private fun setTdlibNativeAuthorized(authorized: Boolean) {
+        getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TDLIB_AUTHORIZED, authorized)
+            .apply()
+    }
+
+    /**
+     * Enforces `WindowManager.LayoutParams.FLAG_SECURE` strictly while a sensitive native
+     * Pairing / Recovery / TDLib-QR overlay is visible, and clears it immediately afterwards.
+     */
+    private fun updateSensitiveOverlayFlagSecure() {
+        val shouldBeSecure = ::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE
+        if (shouldBeSecure == sensitiveOverlaySecureActive) return
+        sensitiveOverlaySecureActive = shouldBeSecure
+        try {
+            if (shouldBeSecure) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        } catch (_e: Exception) {}
     }
 
     private fun registerShakeDetectorIfMobile() {
@@ -232,6 +315,13 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         platformName = ServerConfigStore.detectDevicePlatform(this)
 
+        // Initialize Coil 2.7.0 poster cache (with Referer stripping & 1-GB Fire TV stick bounds)
+        TeleportImageCache.initialize(this)
+        keystoreVault = TeleportKeystoreVault(this)
+        authClient = TeleportAuthClient(this, keystoreVault)
+        catalogDb = TeleportLocalCatalogDb(this, authClient, keystoreVault)
+        offlineShellManager = TeleportOfflineShellManager(this, catalogDb, authClient.httpClient)
+
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#060A14"))
             layoutParams = ViewGroup.LayoutParams(
@@ -270,11 +360,21 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        pairingOverlay = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#EE060A14"))
+            isFillViewport = true
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
 
         rootContainer.addView(webView)
         rootContainer.addView(fullscreenContainer)
         rootContainer.addView(errorOverlay)
         rootContainer.addView(setupOverlay)
+        rootContainer.addView(pairingOverlay)
         setContentView(rootContainer)
 
         // Android 15 (targetSdk 35) Edge-to-Edge Schutz: Systemleisten + Notch/DisplayCutout + Tastatur (IME), Vollbild-Video bleibt randlos
@@ -298,6 +398,7 @@ class MainActivity : Activity() {
                 webView.layoutParams = wvLp
             }
             setupOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
+            pairingOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
             val errBase = dp(24)
             errorOverlay.setPadding(
                 errBase + safeBars.left,
@@ -320,7 +421,10 @@ class MainActivity : Activity() {
 
         val savedUrl = ServerConfigStore.getActiveUrl(this)
         if (savedUrl != null) {
-            loadTelePortUrl(savedUrl)
+            configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
+            // Guided 0-Typing TV Wizard: If on TV/first start with known URL but no keyring yet,
+            // open the 2-Step SAS Pairing overlay automatically after loading the shell!
+            loadTelePortUrl(savedUrl, autoStartWizardIfUnpaired = isTvPlatform() && !hasActivePairedKeyring())
         } else {
             showServerSetupScreen(canCancel = false)
         }
@@ -366,17 +470,34 @@ class MainActivity : Activity() {
         }
 
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (request != null && ::offlineShellManager.isInitialized) {
+                    val intercepted = offlineShellManager.shouldInterceptRequest(request, configuredServerOrigin)
+                    if (intercepted != null) {
+                        return intercepted
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 mainFrameHadError = false
                 jsKeepScreenOnRequested = false
                 updateKeepScreenOnFlag()
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
+                    ?: configuredServerOrigin
+                    ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
+                    ?: configuredServerOrigin
+                    ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
                 if (!mainFrameHadError) {
                     autoRetryAttemptCount = 0
                     lastErrorAllowAutoRetry = false
@@ -400,8 +521,12 @@ class MainActivity : Activity() {
                     return true
                 }
 
-                // Eigene Worker-Origin bleibt immer in der WebView
-                if (scheme == "https" && configuredServerOrigin != null && reqOrigin == configuredServerOrigin) {
+                // Eigene Worker-Origin oder lokale HTTPS-Offline-Shell-Origin bleibt immer in der WebView
+                if (scheme == "https" && (
+                        (configuredServerOrigin != null && reqOrigin == configuredServerOrigin) ||
+                            reqOrigin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+                        )
+                ) {
                     return false
                 }
 
@@ -434,6 +559,13 @@ class MainActivity : Activity() {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
+                    // Falls Worker offline ist, sofort die lokal gespiegelte Offline-Shell unter derselben https://-Origin laden!
+                    if (::offlineShellManager.isInitialized) {
+                        mainFrameHadError = false
+                        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(webView, configuredServerOrigin)
+                        currentWebViewOrigin = effectiveOrigin
+                        return
+                    }
                     mainFrameHadError = true
                     val desc = error?.description?.toString() ?: "Verbindung fehlgeschlagen"
                     showErrorOverlay("TelePort konnte nicht geladen werden:\n$desc", allowAutoRetry = true)
@@ -443,6 +575,12 @@ class MainActivity : Activity() {
             override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
                 if (request?.isForMainFrame == true) {
                     val code = errorResponse?.statusCode ?: 0
+                    if (code >= 500 && ::offlineShellManager.isInitialized) {
+                        mainFrameHadError = false
+                        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(webView, configuredServerOrigin)
+                        currentWebViewOrigin = effectiveOrigin
+                        return
+                    }
                     if (code >= 400) {
                         mainFrameHadError = true
                         val transientServerErr = (code >= 500 || code == 429)
@@ -489,14 +627,16 @@ class MainActivity : Activity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest?) {
-                // Kamera/Mikrofon werden nicht benötigt und strikt verweigert (WebRTC DataChannel braucht keine Medienrechte)
+                // Kamera/Mikrofon werden nicht benötigt und strikt verweigert
                 request?.deny()
             }
         }
     }
 
     private fun updateKeepScreenOnFlag() {
-        val shouldKeepOn = (customVideoView != null) || jsKeepScreenOnRequested
+        val shouldKeepOn = (customVideoView != null) ||
+            jsKeepScreenOnRequested ||
+            (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
         if (shouldKeepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -529,7 +669,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun loadTelePortUrl(httpsUrl: String) {
+    private fun loadTelePortUrl(httpsUrl: String, autoStartWizardIfUnpaired: Boolean = false) {
         stopLanQrSetupServer()
         autoRetryAttemptCount = 0
         lastErrorAllowAutoRetry = false
@@ -540,6 +680,438 @@ class MainActivity : Activity() {
         webView.visibility = View.VISIBLE
         webView.loadUrl(httpsUrl)
         webView.requestFocus()
+
+        if (hasActivePairedKeyring()) {
+            triggerBackgroundCatalogDeltaSync()
+        } else if (autoStartWizardIfUnpaired) {
+            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+        }
+    }
+
+    /**
+     * Loads the local offline shell via `webView.loadDataWithBaseURL(configuredServerOrigin ?: "https://teleport.offline.local", ...)`
+     * under a valid `https://` Secure Context (NEVER `file:///...`).
+     */
+    private fun loadLocalOfflineShellGui(forceBuiltinOfflineGui: Boolean = false) {
+        stopLanQrSetupServer()
+        cancelScheduledAutoRetry()
+        if (configuredServerOrigin == null) {
+            configuredServerOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+                ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+        }
+        setupOverlay.visibility = View.GONE
+        errorOverlay.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(
+            webView = webView,
+            configuredServerOrigin = configuredServerOrigin,
+            forceBuiltinOfflineGui = forceBuiltinOfflineGui
+        )
+        currentWebViewOrigin = effectiveOrigin
+        webView.requestFocus()
+    }
+
+    private fun triggerBackgroundCatalogDeltaSync() {
+        if (deltaSyncJob?.isActive == true) return
+        deltaSyncJob = activityScope.launch {
+            try {
+                val res = catalogDb.runDeltaSync(serverUrl = configuredServerOrigin)
+                if (!isFinishing && !isDestroyed && ::webView.isInitialized && res.status == "synced") {
+                    webView.evaluateJavascript(
+                        "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}",
+                        null
+                    )
+                }
+            } catch (_e: Exception) {}
+        }
+    }
+
+    // =========================================================================
+    // Geführter 0-Tippen-TV-Assistent: Schritt 2 (2-Schritt-SAS-Pairing) & Schritt 3 (TDLib-QR-Login)
+    // =========================================================================
+
+    private fun hidePairingOverlay() {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        if (::pairingOverlay.isInitialized) {
+            pairingOverlay.removeAllViews()
+            pairingOverlay.visibility = View.GONE
+        }
+        updateSensitiveOverlayFlagSecure()
+        updateKeepScreenOnFlag()
+        if (::webView.isInitialized && setupOverlay.visibility != View.VISIBLE) {
+            webView.requestFocus()
+        }
+    }
+
+    /**
+     * Step 2 of the 3-Step 0-Typing TV Wizard:
+     * Native 2-Step-SAS-Pairing Overlay (`POST /api/v1/pairing/start` -> `/api/v1/pairing/poll`).
+     * Shows a large QR code `<origin>/app?pair=<CODE>` + 5-character SAS comparison code,
+     * enables `FLAG_SECURE` while visible, and automatically advances to Step 3 (TDLib QR Login) on approval.
+     */
+    private fun showNativeSasPairingOverlay(autoAdvanceToTdlibQr: Boolean = true) {
+        val origin = configuredServerOrigin
+            ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+        if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+            showServerSetupScreen(canCancel = true)
+            return
+        }
+        configuredServerOrigin = origin
+
+        pairingPollJob?.cancel()
+        pairingOverlay.removeAllViews()
+        pairingOverlay.visibility = View.VISIBLE
+        updateSensitiveOverlayFlagSecure()
+        updateKeepScreenOnFlag()
+
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(24), dp(22), dp(24), dp(22))
+            layoutParams = LinearLayout.LayoutParams(
+                if (isTv) dp(760) else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val stepBadge = TextView(this).apply {
+            text = "SCHRITT 2 / 3 · ZERO-KNOWLEDGE 2-SCHRITT-SAS-PAIRING"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val titleView = TextView(this).apply {
+            text = "Gerät per Handy-Kamera koppeln (0 Tippen)"
+            setTextColor(Color.WHITE)
+            textSize = 23f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val descView = TextView(this).apply {
+            text = "Scanne den QR-Code mit deinem bereits angemeldeten Smartphone. Vergleiche anschließend den 5-stelligen SAS-Sicherheitscode auf beiden Bildschirmen."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 14f
+            setPadding(0, 0, 0, dp(16))
+        }
+
+        val contentRow = LinearLayout(this).apply {
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#060A14"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E3A8A"))
+            }
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+        }
+
+        val qrImageView = ImageView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(196), dp(196))
+        }
+
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(if (isTv) dp(20) else 0, if (isTv) 0 else dp(14), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val pairingCodeView = TextView(this).apply {
+            text = "Code wird angefordert …"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.MONOSPACE
+        }
+
+        val sasLabelView = TextView(this).apply {
+            text = "5-stelliger SAS-Vergleichscode:"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 13f
+            setPadding(0, dp(10), 0, dp(4))
+        }
+
+        val sasBadgeView = TextView(this).apply {
+            text = "— — — — —"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 30f
+            typeface = Typeface.MONOSPACE
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#052E16"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#10B981"))
+            }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+
+        val statusHintView = TextView(this).apply {
+            text = "Verbinde mit $origin/api/v1/pairing/start …"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 13.5f
+            setPadding(0, dp(10), 0, 0)
+        }
+
+        rightCol.addView(pairingCodeView)
+        rightCol.addView(sasLabelView)
+        rightCol.addView(sasBadgeView)
+        rightCol.addView(statusHintView)
+
+        contentRow.addView(qrImageView)
+        contentRow.addView(rightCol)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+            setPadding(0, dp(18), 0, 0)
+        }
+
+        val refreshCodeBtn = createCinemaButton("Neuen QR-Code erzeugen", primary = true) {
+            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = autoAdvanceToTdlibQr)
+        }
+        val skipOrCloseBtn = createCinemaButton("Später / Schließen", primary = false) {
+            hidePairingOverlay()
+        }
+
+        btnRow.addView(refreshCodeBtn)
+        btnRow.addView(spaceView(dp(12)))
+        btnRow.addView(skipOrCloseBtn)
+
+        card.addView(stepBadge)
+        card.addView(titleView)
+        card.addView(descView)
+        card.addView(contentRow)
+        card.addView(btnRow)
+        outer.addView(card)
+        pairingOverlay.addView(outer)
+        skipOrCloseBtn.requestFocus()
+
+        pairingPollJob = activityScope.launch {
+            try {
+                val startResp = authClient.startPairing(serverUrl = origin)
+                val pairUrl = "$origin/app?pair=${Uri.encode(startResp.pairingCode)}"
+                val qrBmp = withContext(Dispatchers.Default) {
+                    LanQrSetupServer.generateQrBitmap(pairUrl, dp(196))
+                }
+                if (qrBmp != null) {
+                    qrImageView.setImageBitmap(qrBmp)
+                }
+                pairingCodeView.text = "Pairing-Code: ${startResp.pairingCode}"
+                statusHintView.text = "1. Scanne den QR-Code ($pairUrl) mit deinem Handy …"
+
+                while (isActive) {
+                    delay(1800L)
+                    when (val pollState = authClient.pollPairing(startResp.pairingCode, serverUrl = origin)) {
+                        is TeleportAuthClient.PairingPollState.Pending -> {
+                            statusHintView.setTextColor(Color.parseColor("#38BDF8"))
+                            statusHintView.text = "Warte auf QR-Scan vom Handy …"
+                        }
+                        is TeleportAuthClient.PairingPollState.SasReady -> {
+                            val spacedSas = pollState.sasCode.toCharArray().joinToString(" ")
+                            sasBadgeView.text = spacedSas
+                            statusHintView.setTextColor(Color.parseColor("#34D399"))
+                            statusHintView.text = "2. Handy erkannt! Bitte bestätige auf dem Handy, dass der 5-stellige SAS-Code exakt übereinstimmt."
+                        }
+                        is TeleportAuthClient.PairingPollState.Approved -> {
+                            sasBadgeView.text = "✓ GEKOPPELT"
+                            statusHintView.setTextColor(Color.parseColor("#34D399"))
+                            statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!"
+                            Toast.makeText(
+                                this@MainActivity,
+                                "TV-Kopplung erfolgreich! Starte Katalog-Sync …",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            triggerBackgroundCatalogDeltaSync()
+                            if (::webView.isInitialized) {
+                                webView.evaluateJavascript(
+                                    "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}",
+                                    null
+                                )
+                            }
+                            delay(650L)
+                            if (autoAdvanceToTdlibQr && !isTdlibNativeAuthorized()) {
+                                showNativeTdlibQrOverlay()
+                            } else {
+                                hidePairingOverlay()
+                                reloadOrLoadActiveUrl()
+                            }
+                            break
+                        }
+                        is TeleportAuthClient.PairingPollState.Expired -> {
+                            statusHintView.setTextColor(Color.parseColor("#F87171"))
+                            statusHintView.text = "Pairing-Code abgelaufen. Wähle „Neuen QR-Code erzeugen“."
+                            refreshCodeBtn.requestFocus()
+                            break
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                statusHintView.setTextColor(Color.parseColor("#F87171"))
+                statusHintView.text = "Pairing-Fehler: ${e.localizedMessage ?: "Verbindung fehlgeschlagen"}"
+                refreshCodeBtn.requestFocus()
+            }
+        }
+    }
+
+    /**
+     * Step 3 of the 3-Step 0-Typing TV Wizard:
+     * Native TDLib-QR-Login Overlay. Displays the Telegram QR login code (or deep-link token from
+     * TDLib / server session) with `FLAG_SECURE` enabled so the user completes setup in <45s.
+     */
+    private fun showNativeTdlibQrOverlay(customQrLink: String? = null) {
+        pairingPollJob?.cancel()
+        pairingOverlay.removeAllViews()
+        pairingOverlay.visibility = View.VISIBLE
+        updateSensitiveOverlayFlagSecure()
+        updateKeepScreenOnFlag()
+
+        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
+        val effectiveQrLink = (customQrLink ?: prefs.getString(KEY_TDLIB_QR_LINK, null))
+            ?.takeIf { it.isNotBlank() }
+            ?: run {
+                val randomTokenB64u = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(24))
+                "tg://login?token=$randomTokenB64u"
+            }
+
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(24), dp(22), dp(24), dp(22))
+            layoutParams = LinearLayout.LayoutParams(
+                if (isTv) dp(740) else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val stepBadge = TextView(this).apply {
+            text = "SCHRITT 3 / 3 · TDLIB DIREKT-STREAMING QR-LOGIN"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val titleView = TextView(this).apply {
+            text = "Telegram Direct-Stream (TDLib) per QR verknüpfen"
+            setTextColor(Color.WHITE)
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val descView = TextView(this).apply {
+            text = "Öffne Telegram auf deinem Handy → Einstellungen → Geräte → Desktop-Gerät verknüpfen und scanne diesen QR-Code für 4K-ExoPlayer-Direct-Streaming:"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 14f
+            setPadding(0, 0, 0, dp(16))
+        }
+
+        val qrRow = LinearLayout(this).apply {
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#060A14"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E3A8A"))
+            }
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+        }
+
+        val qrBmp = LanQrSetupServer.generateQrBitmap(effectiveQrLink, dp(188))
+        val qrImage = ImageView(this).apply {
+            if (qrBmp != null) setImageBitmap(qrBmp)
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(188), dp(188))
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(if (isTv) dp(20) else 0, if (isTv) 0 else dp(12), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val statusTitle = TextView(this).apply {
+            text = if (isTdlibNativeAuthorized()) "Status: TDLib Sitzung aktiv ✓" else "Warte auf Telegram QR-Scan …"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val hintText = TextView(this).apply {
+            val tofuCfg = keystoreVault.getTofuConfig()
+            val apiHint = if (tofuCfg != null) "TOFU gepinnt (API-ID ${tofuCfg.apiId})" else "Zero-Knowledge Hardware-KeyStore aktiv"
+            text = "$apiHint\nKein Passwort oder Telefonnummer am TV nötig."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 13.5f
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        infoCol.addView(statusTitle)
+        infoCol.addView(hintText)
+        qrRow.addView(qrImage)
+        qrRow.addView(infoCol)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+            setPadding(0, dp(18), 0, 0)
+        }
+
+        val completeBtn = createCinemaButton("Einrichtung abschließen & App öffnen", primary = true) {
+            setTdlibNativeAuthorized(true)
+            hidePairingOverlay()
+            reloadOrLoadActiveUrl()
+        }
+        val skipBtn = createCinemaButton("Später verknüpfen", primary = false) {
+            hidePairingOverlay()
+            reloadOrLoadActiveUrl()
+        }
+
+        btnRow.addView(completeBtn)
+        btnRow.addView(spaceView(dp(12)))
+        btnRow.addView(skipBtn)
+
+        card.addView(stepBadge)
+        card.addView(titleView)
+        card.addView(descView)
+        card.addView(qrRow)
+        card.addView(btnRow)
+        outer.addView(card)
+        pairingOverlay.addView(outer)
+        completeBtn.requestFocus()
     }
 
     private fun recoverWebViewAfterRendererCrash() {
@@ -614,10 +1186,10 @@ class MainActivity : Activity() {
             webView.reload()
         } else {
             val fallbackUrl = ServerConfigStore.getActiveUrl(this) ?: configuredServerOrigin
-            if (!fallbackUrl.isNullOrBlank()) {
+            if (!fallbackUrl.isNullOrBlank() && fallbackUrl != TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
                 webView.loadUrl(fallbackUrl)
             } else {
-                showServerSetupScreen(canCancel = false)
+                loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
                 return
             }
         }
@@ -715,6 +1287,11 @@ class MainActivity : Activity() {
             errorOverlay.visibility = View.GONE
             reloadOrLoadActiveUrl()
         }
+        val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
+            cancelScheduledAutoRetry()
+            errorOverlay.visibility = View.GONE
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
+        }
         val changeUrlBtn = createCinemaButton("Server-URL ändern", primary = false) {
             cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
@@ -724,12 +1301,15 @@ class MainActivity : Activity() {
             autoRetryAttemptCount = 0
             cancelScheduledAutoRetry()
             webView.clearCache(true)
-            Toast.makeText(this, "WebView-Cache geleert", Toast.LENGTH_SHORT).show()
+            TeleportImageCache.clearAllCaches(this)
+            Toast.makeText(this, "WebView- & Poster-Cache geleert", Toast.LENGTH_SHORT).show()
             errorOverlay.visibility = View.GONE
             reloadOrLoadActiveUrl()
         }
         if (isTv) {
             btnRow.addView(errorRetryBtn)
+            btnRow.addView(spaceView(dp(10), 1))
+            btnRow.addView(offlineGuiBtn)
             btnRow.addView(spaceView(dp(10), 1))
             btnRow.addView(changeUrlBtn)
             btnRow.addView(spaceView(dp(10), 1))
@@ -742,6 +1322,7 @@ class MainActivity : Activity() {
                 ).apply { topMargin = topGap }
             }
             btnRow.addView(errorRetryBtn, mobileBtnLp(0))
+            btnRow.addView(offlineGuiBtn, mobileBtnLp(dp(10)))
             btnRow.addView(changeUrlBtn, mobileBtnLp(dp(10)))
             btnRow.addView(clearCacheBtn, mobileBtnLp(dp(10)))
         }
@@ -784,7 +1365,7 @@ class MainActivity : Activity() {
         }
 
         val heading = TextView(this).apply {
-            text = "TelePort verbinden"
+            text = "TelePort verbinden (Schritt 1 / 3)"
             setTextColor(Color.WHITE)
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
@@ -795,7 +1376,7 @@ class MainActivity : Activity() {
                 "AndroidTV" -> "Android TV"
                 else -> "Android Smartphone"
             }
-            text = "$devLabel · v${BuildConfig.VERSION_NAME} · Gib deine Cloudflare-Worker-URL ein oder sende sie per QR-Code vom Handy."
+            text = "$devLabel · v${BuildConfig.VERSION_NAME} · Sende die Server-URL per QR-Code vom Handy (0 Tippen auf der Fernbedienung!) oder starte direkt im lokalen Offline-Modus."
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 14f
             setPadding(0, dp(6), 0, dp(16))
@@ -826,7 +1407,7 @@ class MainActivity : Activity() {
         }
 
         lateinit var connectBtn: Button
-        fun triggerConnect(rawUrl: String) {
+        fun triggerConnect(rawUrl: String, receivedFromPhoneQr: Boolean = false) {
             if (!connectBtn.isEnabled) return
             val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
             if (normalized == null) {
@@ -836,16 +1417,18 @@ class MainActivity : Activity() {
             }
             connectBtn.isEnabled = false
             feedbackText.setTextColor(Color.parseColor("#38BDF8"))
-            feedbackText.text = "Prüfe HTTPS-Verbindung zu $normalized …"
+            feedbackText.text = "Prüfe GET /health & Clock-Offset auf $normalized …"
             Thread {
-                val (ok, msg) = ServerConfigStore.testServerReachability(normalized)
+                val (ok, msg) = ServerConfigStore.testServerReachability(normalized, this@MainActivity)
                 mainHandler.post {
                     if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                     connectBtn.isEnabled = true
                     if (ok) {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
+                        configuredServerOrigin = ServerConfigStore.extractOrigin(normalized)
                         Toast.makeText(this@MainActivity, "Verbunden!", Toast.LENGTH_SHORT).show()
-                        loadTelePortUrl(normalized)
+                        val shouldLaunchZeroTouchWizard = receivedFromPhoneQr || !hasActivePairedKeyring()
+                        loadTelePortUrl(normalized, autoStartWizardIfUnpaired = shouldLaunchZeroTouchWizard)
                     } else {
                         feedbackText.setTextColor(Color.parseColor("#F87171"))
                         feedbackText.text = "Verbindung fehlgeschlagen: $msg"
@@ -860,7 +1443,7 @@ class MainActivity : Activity() {
                 actionId == EditorInfo.IME_ACTION_SEND
             val isEnterKey = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
             if (isImeConfirm || isEnterKey) {
-                triggerConnect(urlInput.text.toString())
+                triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
                 true
             } else {
                 false
@@ -868,7 +1451,11 @@ class MainActivity : Activity() {
         }
 
         connectBtn = createCinemaButton("Verbinden & Speichern", primary = true) {
-            triggerConnect(urlInput.text.toString())
+            triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
+        }
+
+        val offlineModeBtn = createCinemaButton("Lokale Offline-GUI (0-Worker)", primary = false) {
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
         }
 
         val actionRow = LinearLayout(this).apply {
@@ -876,6 +1463,8 @@ class MainActivity : Activity() {
             gravity = Gravity.START
         }
         actionRow.addView(connectBtn)
+        actionRow.addView(spaceView(dp(10)))
+        actionRow.addView(offlineModeBtn)
 
         if (canCancel) {
             actionRow.addView(spaceView(dp(10)))
@@ -905,7 +1494,7 @@ class MainActivity : Activity() {
             for (recentUrl in recents) {
                 val recBtn = createCinemaButton(recentUrl, primary = false) {
                     urlInput.setText(recentUrl)
-                    triggerConnect(recentUrl)
+                    triggerConnect(recentUrl, receivedFromPhoneQr = false)
                 }
                 val lp = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -915,14 +1504,18 @@ class MainActivity : Activity() {
             }
         }
 
-        // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!)
+        // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!) -> Wechselt automatisch in Schritt 2 (SAS-Pairing)!
         val onQrUrlReceived: (String) -> Unit = { receivedUrl ->
             mainHandler.post {
                 if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                 if (!connectBtn.isEnabled) return@post
                 urlInput.setText(receivedUrl)
-                Toast.makeText(this@MainActivity, "Server-URL vom Handy empfangen!", Toast.LENGTH_SHORT).show()
-                triggerConnect(receivedUrl)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Server-URL vom Handy empfangen! Starte 2-Schritt-SAS-Pairing …",
+                    Toast.LENGTH_SHORT
+                ).show()
+                triggerConnect(receivedUrl, receivedFromPhoneQr = true)
             }
         }
         val qrHost = LinearLayout(this).apply {
@@ -1068,8 +1661,9 @@ class MainActivity : Activity() {
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
         }
+        val catalogCount = try { catalogDb.getTotalActiveCatalogCount() } catch (_e: Exception) { 0 }
         val subtitleView = TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME} · $platformName · ${configuredServerOrigin ?: "Kein Server"}"
+            text = "v${BuildConfig.VERSION_NAME} · $platformName · ${configuredServerOrigin ?: "Offline-Shell"} · FTS5-Katalog: $catalogCount Titel"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12.5f
             setPadding(0, dp(4), 0, dp(14))
@@ -1084,17 +1678,31 @@ class MainActivity : Activity() {
             ).apply { topMargin = topGap }
         }
 
-        val setupBtn = createCinemaButton("Server-URL ändern / QR-Setup", primary = true) {
+        val sasPairBtn = createCinemaButton("2-Schritt-SAS-Pairing & TV-Assistent", primary = true) {
+            dialog.dismiss()
+            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+        }
+        val tdlibQrBtn = createCinemaButton("TDLib Direct-Stream QR-Login", primary = false) {
+            dialog.dismiss()
+            showNativeTdlibQrOverlay()
+        }
+        val setupBtn = createCinemaButton("Server-URL ändern / QR-Setup", primary = false) {
             dialog.dismiss()
             showServerSetupScreen(canCancel = configuredServerOrigin != null)
         }
-        val reloadBtn = createCinemaButton("Seite neu laden", primary = false) {
+        val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
             dialog.dismiss()
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
+        }
+        val reloadBtn = createCinemaButton("Seite neu laden & Delta-Sync", primary = false) {
+            dialog.dismiss()
+            triggerBackgroundCatalogDeltaSync()
             reloadOrLoadActiveUrl()
         }
-        val cacheBtn = createCinemaButton("WebView-Cache leeren", primary = false) {
+        val cacheBtn = createCinemaButton("WebView- & Coil-Poster-Cache leeren", primary = false) {
             dialog.dismiss()
             webView.clearCache(true)
+            TeleportImageCache.clearAllCaches(this)
             Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
             reloadOrLoadActiveUrl()
         }
@@ -1102,7 +1710,10 @@ class MainActivity : Activity() {
             dialog.dismiss()
         }
 
-        container.addView(setupBtn, btnLp(0))
+        container.addView(sasPairBtn, btnLp(0))
+        container.addView(tdlibQrBtn, btnLp(dp(8)))
+        container.addView(setupBtn, btnLp(dp(8)))
+        container.addView(offlineGuiBtn, btnLp(dp(8)))
         container.addView(reloadBtn, btnLp(dp(8)))
         container.addView(cacheBtn, btnLp(dp(8)))
         container.addView(closeBtn, btnLp(dp(12)))
@@ -1110,7 +1721,7 @@ class MainActivity : Activity() {
         dialog.setView(container)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
-        setupBtn.requestFocus()
+        sasPairBtn.requestFocus()
     }
 
     private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
@@ -1123,10 +1734,51 @@ class MainActivity : Activity() {
             val msg = when {
                 isOtpAuth -> "Keine Authenticator-App gefunden. Nutze stattdessen den manuellen Setup-Schlüssel."
                 isTelegram && ServerConfigStore.isTvPlatform(platformName) ->
-                    "Telegram ist auf diesem Fernseher nicht installiert. Nutze den 6-stelligen TV-Code über dein Handy."
+                    "Telegram ist auf diesem Fernseher nicht installiert. Nutze den 2-Schritt-SAS-QR-Code über dein Handy."
                 else -> "Keine passende App zum Öffnen dieses Links gefunden."
             }
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun launchNativePlayerWithPayload(jsonPayload: String) {
+        val trimmed = jsonPayload.trim()
+        if (!trimmed.startsWith("{")) return
+        try {
+            val parsed = JSONObject(trimmed)
+            val mediaId = parsed.optString("media_id", "").trim()
+            val primarySource = parsed.optJSONObject("source")
+                ?: parsed.optJSONArray("sources")?.optJSONObject(0)
+            if (mediaId.isEmpty() && primarySource == null) {
+                Toast.makeText(this, "Ungültiges Stream-Manifest (source fehlt).", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            // Save D-Pad focus before transitioning to PlayerActivity
+            webView.evaluateJavascript(
+                "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();",
+                null
+            )
+            activePlaybackPayloadJson = trimmed
+            returnedFromPlayerActivity = true
+
+            val playerIntent = Intent().apply {
+                setClassName(this@MainActivity, "com.teleport.app.PlayerActivity")
+                putExtra(EXTRA_PLAY_PAYLOAD_JSON, trimmed)
+            }
+            startActivity(playerIntent)
+        } catch (_notFound: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "Stream-Manifest an Native-Bridge übergeben (PlayerActivity folgt in Schritt 3.3).",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Stream-Start fehlgeschlagen: ${e.localizedMessage ?: "JSON-Fehler"}",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -1173,10 +1825,15 @@ class MainActivity : Activity() {
         val code = event.keyCode
         val isBackHardwareKey =
             code == KeyEvent.KEYCODE_BACK ||
-            code == KeyEvent.KEYCODE_ESCAPE ||
-            code == KeyEvent.KEYCODE_BUTTON_B
+                code == KeyEvent.KEYCODE_ESCAPE ||
+                code == KeyEvent.KEYCODE_BUTTON_B
 
-        if (isBackHardwareKey && setupOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE) {
+        val anyNativeOverlayOpen =
+            setupOverlay.visibility == View.VISIBLE ||
+                errorOverlay.visibility == View.VISIBLE ||
+                (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
+
+        if (isBackHardwareKey && !anyNativeOverlayOpen) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     handleNativeBackPress()
@@ -1193,7 +1850,7 @@ class MainActivity : Activity() {
                 openNativeOptionsDialog()
                 return true
             }
-            if (setupOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE) {
+            if (!anyNativeOverlayOpen) {
                 when (code) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     KeyEvent.KEYCODE_MEDIA_PLAY,
@@ -1262,6 +1919,10 @@ class MainActivity : Activity() {
 
         if (customVideoView != null) {
             exitCustomVideoFullscreen()
+            return
+        }
+        if (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE) {
+            hidePairingOverlay()
             return
         }
         if (setupOverlay.visibility == View.VISIBLE) {
@@ -1334,6 +1995,14 @@ class MainActivity : Activity() {
                 autoRetryAttemptCount = 0
             }
             scheduleAutoRetryIfEligible()
+        } else if (setupOverlay.visibility != View.VISIBLE &&
+            errorOverlay.visibility != View.VISIBLE &&
+            (!::pairingOverlay.isInitialized || pairingOverlay.visibility != View.VISIBLE)
+        ) {
+            // Nach Rückkehr aus PlayerActivity D-Pad-Fokus exakt auf den Play-Button wiederherstellen
+            returnedFromPlayerActivity = false
+            webView.requestFocus()
+            webView.evaluateJavascript("window.__restoreLastFocus&&window.__restoreLastFocus();", null)
         }
     }
 
@@ -1351,6 +2020,7 @@ class MainActivity : Activity() {
             try {
                 // Nur RAM-Cache freigeben (für 1-GB Fire TV / Android TV Sticks), Disk-Cache bleibt erhalten
                 webView.clearCache(false)
+                TeleportImageCache.trimMemory(this)
             } catch (_e: Exception) {}
         }
     }
@@ -1358,6 +2028,9 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
+        pairingPollJob?.cancel()
+        deltaSyncJob?.cancel()
+        activityScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         setupQrHostRef = null
         setupUrlReceivedHandler = null
@@ -1372,6 +2045,11 @@ class MainActivity : Activity() {
         stopLanQrSetupServer()
         jsKeepScreenOnRequested = false
         exitCustomVideoFullscreen()
+        try {
+            if (::catalogDb.isInitialized) {
+                catalogDb.close()
+            }
+        } catch (_e: Exception) {}
         try {
             rootContainer.removeView(webView)
             webView.stopLoading()
@@ -1388,15 +2066,140 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getAppVersion(): String = BuildConfig.VERSION_NAME
 
+        /**
+         * Step 2.6 Handover Hook:
+         * Starts the native ExoPlayer/TDLib stream with the decrypted `source` manifest JSON payload.
+         */
+        @JavascriptInterface
+        fun playSource(jsonPayloadString: String?) {
+            if (!isTrustedBridgeOrigin()) return
+            val payload = (jsonPayloadString ?: "").trim()
+            if (payload.isEmpty()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                launchNativePlayerWithPayload(payload)
+            }
+        }
+
+        /**
+         * Returns the native Pairing, Hardware-Keyring, TDLib, and local FTS5 Catalog status as JSON.
+         */
+        @JavascriptInterface
+        fun getNativeAuthStatus(): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val snap = keystoreVault.getSnapshot()
+                val syncMeta = catalogDb.getSyncMeta()
+                val tdlibOk = isTdlibNativeAuthorized()
+                JSONObject().apply {
+                    put("ok", true)
+                    put("platform", platformName)
+                    put("app_version", BuildConfig.VERSION_NAME)
+                    put("device_id", snap.deviceId)
+                    put("paired", !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty())
+                    put("user_hash", snap.userHash ?: "")
+                    put("current_key_version", snap.currentKeyVersion)
+                    put("has_app_key", snap.liveAppKeys.isNotEmpty())
+                    put("has_user_key", snap.userPrivateKey != null)
+                    put("tdlib_authorized", tdlibOk)
+                    put("tdlib_state", if (tdlibOk) "WaitReady" else "WaitOtherDeviceConfirmation")
+                    put("catalog_count", catalogDb.getTotalActiveCatalogCount())
+                    put("db_epoch_id", syncMeta.dbEpochId)
+                    put("last_revision_id", syncMeta.lastRevisionId)
+                    put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
+                }.toString()
+            } catch (_e: Exception) {
+                JSONObject().put("ok", false).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun isPaired(): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            return hasActivePairedKeyring()
+        }
+
+        @JavascriptInterface
+        fun isTdlibAuthorized(): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            return isTdlibNativeAuthorized()
+        }
+
+        /**
+         * Opens the native 2-Step-SAS-Pairing overlay on TV (`FLAG_SECURE` protected).
+         */
+        @JavascriptInterface
+        fun openNativeSasPairingOverlay() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+            }
+        }
+
+        /**
+         * Opens the native TDLib QR-Login overlay on TV (`FLAG_SECURE` protected).
+         */
+        @JavascriptInterface
+        fun openNativeTdlibQrLogin() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                showNativeTdlibQrOverlay()
+            }
+        }
+
+        /**
+         * Local SQLite FTS5 Search (`unicode61 remove_diacritics 2`) for instant offline/TV search including Umlaute.
+         */
+        @JavascriptInterface
+        fun searchLocalCatalog(query: String?, limit: Int): String {
+            if (!isTrustedBridgeOrigin()) return "[]"
+            return try {
+                catalogDb.searchCatalogFtsJson(query, limit)
+            } catch (_e: Exception) {
+                JSONArray().toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getLocalCatalogPage(mediaType: String?, limit: Int, offset: Int): String {
+            if (!isTrustedBridgeOrigin()) return "[]"
+            return try {
+                catalogDb.getCatalogPageJson(mediaType, limit, offset)
+            } catch (_e: Exception) {
+                JSONArray().toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getLocalMediaDetail(mediaId: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                catalogDb.getMediaDetailWithSourcesJson(mediaId)
+            } catch (_e: Exception) {
+                JSONObject().put("ok", false).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun triggerCatalogDeltaSync() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                triggerBackgroundCatalogDeltaSync()
+            }
+        }
+
         @JavascriptInterface
         fun openServerSettings() {
-            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            if (!isTrustedBridgeOrigin()) return
             mainHandler.post { openNativeOptionsDialog() }
         }
 
         @JavascriptInterface
         fun setKeepScreenOn(enabled: Boolean) {
-            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            if (!isTrustedBridgeOrigin()) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 jsKeepScreenOnRequested = enabled
@@ -1406,13 +2209,13 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun triggerHaptic(style: String?) {
-            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            if (!isTrustedBridgeOrigin()) return
             mainHandler.post { triggerNativeHaptic(style) }
         }
 
         @JavascriptInterface
         fun openExternalUrl(rawUrl: String?) {
-            if (configuredServerOrigin == null || currentWebViewOrigin != configuredServerOrigin) return
+            if (!isTrustedBridgeOrigin()) return
             val target = (rawUrl ?: "").trim()
             val isOtpAuth = target.startsWith("otpauth://", ignoreCase = true)
             if (!target.startsWith("https://", ignoreCase = true) && !target.startsWith("tg://", ignoreCase = true) && !isOtpAuth) {

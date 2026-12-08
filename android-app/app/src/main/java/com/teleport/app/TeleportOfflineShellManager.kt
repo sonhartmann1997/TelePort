@@ -1,0 +1,720 @@
+package com.teleport.app
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Teleport V1 – Local Offline Shell Mirror & Secure-Context WebView Request Interceptor.
+ *
+ * CRITICAL SECURITY & WEBCRYPTO INVARIANT:
+ * NEVER load `file:///...` URLs in Android WebView! `file://` sets `window.origin === "null"`,
+ * which disables `window.crypto.subtle` and isolates `IndexedDB` / `localStorage` from the
+ * configured `https://` Worker origin.
+ *
+ * Instead:
+ * 1. Mirrors the HTML/CSS/JS App-Shell (`/`, `/app`, `/miniapp`) and `/assets/*` locally inside
+ *    `context.noBackupFilesDir/offline_shell/`.
+ * 2. When offline or on 0-Worker startup, loads the shell via:
+ *    `webView.loadDataWithBaseURL(configuredServerOrigin ?: DEFAULT_OFFLINE_HTTPS_ORIGIN, html, "text/html", "UTF-8", null)`
+ *    and serves `/assets/*` + local SQLite FTS5 catalog responses through `WebViewClient.shouldInterceptRequest`
+ *    under the exact same `https://` Secure-Context origin!
+ */
+class TeleportOfflineShellManager(
+    context: Context,
+    private val catalogDb: TeleportLocalCatalogDb,
+    private val httpClient: OkHttpClient = TeleportAuthClient.buildOkHttpClient(context)
+) {
+
+    companion object {
+        const val DEFAULT_OFFLINE_HTTPS_ORIGIN = "https://teleport.offline.local"
+        private const val OFFLINE_SHELL_DIR_NAME = "offline_shell"
+        private const val OFFLINE_ASSETS_DIR_NAME = "assets"
+        private const val MIRRORED_INDEX_FILE = "index.html"
+    }
+
+    private val appContext = context.applicationContext
+    private val fileLock = Any()
+
+    fun resolveEffectiveSecureOrigin(configuredServerOrigin: String?): String {
+        return ServerConfigStore.extractOrigin(configuredServerOrigin) ?: DEFAULT_OFFLINE_HTTPS_ORIGIN
+    }
+
+    private fun offlineShellDir(): File {
+        val dir = File(appContext.noBackupFilesDir, OFFLINE_SHELL_DIR_NAME)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun offlineAssetsDir(): File {
+        val dir = File(offlineShellDir(), OFFLINE_ASSETS_DIR_NAME)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun sanitizeAssetFileName(path: String): String? {
+        val rawName = path.substringAfter("/assets/", "").substringBefore('?').trim()
+        if (rawName.isEmpty() || rawName.contains("..") || rawName.contains('/') || rawName.contains('\\')) {
+            return null
+        }
+        val safe = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return safe.takeIf { it.isNotEmpty() && it.length <= 140 }
+    }
+
+    fun saveMirroredHtmlShell(htmlContent: String) = synchronized(fileLock) {
+        val trimmed = htmlContent.trim()
+        if (trimmed.length < 64 || !trimmed.contains("<html", ignoreCase = true)) return
+        try {
+            val target = File(offlineShellDir(), MIRRORED_INDEX_FILE)
+            val tmp = File(offlineShellDir(), "$MIRRORED_INDEX_FILE.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(trimmed.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                target.writeText(trimmed, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_e: Exception) {}
+    }
+
+    fun getMirroredHtmlShellOrNull(): String? = synchronized(fileLock) {
+        return try {
+            val file = File(offlineShellDir(), MIRRORED_INDEX_FILE)
+            if (file.exists() && file.length() > 64L) {
+                file.readText(Charsets.UTF_8)
+            } else {
+                null
+            }
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    fun saveMirroredAsset(assetPath: String, bytes: ByteArray) = synchronized(fileLock) {
+        if (bytes.isEmpty()) return
+        val fileName = sanitizeAssetFileName(assetPath) ?: return
+        try {
+            val target = File(offlineAssetsDir(), fileName)
+            val tmp = File(offlineAssetsDir(), "$fileName.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        } catch (_e: Exception) {}
+    }
+
+    fun readMirroredAssetOrNull(assetPath: String): ByteArray? = synchronized(fileLock) {
+        val fileName = sanitizeAssetFileName(assetPath) ?: return null
+        return try {
+            val file = File(offlineAssetsDir(), fileName)
+            if (file.exists() && file.length() > 0L) file.readBytes() else null
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Loads the mirrored HTML shell (or built-in D-Pad Offline-GUI shell if no remote shell was cached yet)
+     * strictly via `webView.loadDataWithBaseURL(configuredServerOrigin ?: "https://teleport.offline.local", ...)`
+     * so `window.origin` remains a valid `https://` Secure Context (`crypto.subtle` & `IndexedDB` stay unlocked!).
+     */
+    fun loadOfflineShellInWebView(
+        webView: WebView,
+        configuredServerOrigin: String?,
+        forceBuiltinOfflineGui: Boolean = false
+    ): String {
+        val baseOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
+        val html = if (forceBuiltinOfflineGui) {
+            buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+        } else {
+            getMirroredHtmlShellOrNull() ?: buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+        }
+        webView.loadDataWithBaseURL(
+            baseOrigin,
+            html,
+            "text/html",
+            "UTF-8",
+            "$baseOrigin/app"
+        )
+        return baseOrigin
+    }
+
+    /**
+     * Intercepts WebView requests:
+     * 1. `https://image.tmdb.org/...` -> served through `TeleportImageCache` (Referer stripped + disk-cached).
+     * 2. `/assets/tma-vault*.js` -> never loaded in APK per Step 2.6 contract (`window.TelePortNative` active).
+     * 3. `/assets/*` on the configured origin -> mirrors on online fetch and serves from `noBackupFilesDir/offline_shell/assets/` when offline.
+     * 4. `/`, `/app`, `/miniapp` main-frame HTML on the configured origin -> mirrors HTML into `offline_shell/index.html` and falls back to the local offline shell if the Cloudflare Worker is unreachable.
+     */
+    fun shouldInterceptRequest(
+        request: WebResourceRequest,
+        configuredServerOrigin: String?
+    ): WebResourceResponse? {
+        val uri = request.url ?: return null
+        val urlStr = uri.toString()
+        val scheme = (uri.scheme ?: "").lowercase()
+        if (scheme != "https") return null
+
+        // 1. Referrer-free Coil/OkHttp poster cache for TMDB images
+        if (urlStr.startsWith("https://image.tmdb.org/", ignoreCase = true)) {
+            return TeleportImageCache.interceptTmdbPosterForWebView(appContext, urlStr)
+        }
+
+        val effectiveOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
+        val reqOrigin = ServerConfigStore.extractOrigin(urlStr) ?: return null
+        if (reqOrigin != effectiveOrigin) return null
+
+        val path = (uri.path ?: "/").ifEmpty { "/" }
+        val method = (request.method ?: "GET").uppercase()
+        if (method != "GET") return null
+
+        // 2. Per Step 2.6 contract: tma-vault.<hash>.js is never loaded in the APK
+        if (path.startsWith("/assets/tma-vault") && path.endsWith(".js")) {
+            return buildMemoryResponse(
+                mimeType = "application/javascript",
+                bytes = "window.TelePortVault={};window.ensureTelePortVaultLoaded=function(){return Promise.resolve(false);};"
+                    .toByteArray(Charsets.UTF_8)
+            )
+        }
+
+        // 3. Local asset mirroring & offline serving (`/assets/*`)
+        if (path.startsWith("/assets/")) {
+            val mime = guessAssetMimeType(path)
+            val cachedBytes = readMirroredAssetOrNull(path)
+            if (reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN && cachedBytes != null) {
+                return buildMemoryResponse(mime, cachedBytes)
+            }
+            // Try online fetch if real worker origin is configured; mirror to offline_shell/assets/
+            if (reqOrigin != DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+                try {
+                    val netReq = Request.Builder()
+                        .url(urlStr)
+                        .get()
+                        .header("Referrer-Policy", "no-referrer")
+                        .build()
+                    httpClient.newCall(netReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val netBytes = resp.body?.bytes()
+                            if (netBytes != null && netBytes.isNotEmpty()) {
+                                saveMirroredAsset(path, netBytes)
+                                return buildMemoryResponse(mime, netBytes)
+                            }
+                        }
+                    }
+                } catch (_e: Exception) {
+                    // Worker unreachable -> serve from local offline_shell/assets/ mirror
+                }
+            }
+            if (cachedBytes != null) {
+                return buildMemoryResponse(mime, cachedBytes)
+            }
+            return null
+        }
+
+        // 4. Local offline API fallback for `/api/catalog/local` or when running on `https://teleport.offline.local`
+        if (path == "/api/catalog/local" || (reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN && path.startsWith("/api/catalog"))) {
+            val q = uri.getQueryParameter("q")?.trim()
+            val json = if (!q.isNullOrEmpty()) {
+                catalogDb.searchCatalogFtsJson(q, 60)
+            } else {
+                catalogDb.getCatalogPageJson(uri.getQueryParameter("type"), 60, 0)
+            }
+            return buildMemoryResponse("application/json", json.toByteArray(Charsets.UTF_8))
+        }
+
+        // 5. Main-frame App-Shell (`/`, `/app`, `/miniapp`) mirroring + offline fallback
+        val isAppShellPath = (path == "/" || path == "/app" || path == "/miniapp" || path == "/index.html")
+        if (request.isForMainFrame && isAppShellPath) {
+            if (reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+                val html = getMirroredHtmlShellOrNull() ?: buildEmbeddedOfflineCinemaGuiHtml(effectiveOrigin)
+                return buildMemoryResponse("text/html", html.toByteArray(Charsets.UTF_8))
+            }
+            try {
+                val netReq = Request.Builder()
+                    .url(urlStr)
+                    .get()
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .build()
+                httpClient.newCall(netReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val htmlStr = resp.body?.string().orEmpty()
+                        if (htmlStr.contains("<html", ignoreCase = true)) {
+                            saveMirroredHtmlShell(htmlStr)
+                            return buildMemoryResponse("text/html", htmlStr.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                }
+            } catch (_e: Exception) {
+                // Worker offline at launch -> serve mirrored HTML shell or built-in Offline-GUI under same https:// origin!
+                val fallbackHtml = getMirroredHtmlShellOrNull() ?: buildEmbeddedOfflineCinemaGuiHtml(effectiveOrigin)
+                return buildMemoryResponse("text/html", fallbackHtml.toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        return null
+    }
+
+    private fun guessAssetMimeType(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
+            lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".woff2") -> "font/woff2"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun buildMemoryResponse(mimeType: String, bytes: ByteArray): WebResourceResponse {
+        val headers = mapOf(
+            "Referrer-Policy" to "no-referrer",
+            "X-Content-Type-Options" to "nosniff",
+            "Cache-Control" to "no-cache"
+        )
+        return WebResourceResponse(
+            mimeType,
+            "UTF-8",
+            200,
+            "OK",
+            headers,
+            ByteArrayInputStream(bytes)
+        )
+    }
+
+    /**
+     * Self-contained D-Pad-ready Offline-GUI Shell for 0-Worker startups or when the Cloudflare Worker
+     * is unreachable. Operates under the configured `https://` Secure Context and directly invokes:
+     * - `window.TelePortNative.searchLocalCatalog(q, 60)` (SQLite FTS5 with Umlaut support)
+     * - `window.TelePortNative.getLocalCatalogPage(type, 60, 0)`
+     * - `window.TelePortNative.getLocalMediaDetail(mediaId)`
+     * - `window.TelePortNative.playSource(JSON.stringify(payload))`
+     * - `window.__saveFocusBeforeStreamClient()` & `window.__restoreLastFocus()`
+     */
+    fun buildEmbeddedOfflineCinemaGuiHtml(origin: String): String {
+        return """
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="referrer" content="no-referrer" />
+<title>TelePort – Lokale Katalog- & Offline-GUI</title>
+<style>
+  :root {
+    --bg: #060A14;
+    --card: #0F172A;
+    --border: #1E293B;
+    --accent: #38BDF8;
+    --focus: #FF7A00;
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    padding: 22px 28px;
+    overflow-x: hidden;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-title {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #fff;
+  }
+  .badge {
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid var(--accent);
+    color: var(--accent);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  .search-input {
+    background: #0B1120;
+    color: #fff;
+    border: 2px solid #334155;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 15px;
+    min-width: 260px;
+    outline: none;
+  }
+  .search-input:focus {
+    border-color: var(--focus);
+    box-shadow: 0 0 0 3px rgba(255, 122, 0, 0.35);
+  }
+  .btn {
+    background: #1E293B;
+    color: #fff;
+    border: 2px solid #475569;
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    outline: none;
+  }
+  .btn-primary {
+    background: #0284C7;
+    border-color: var(--accent);
+  }
+  .btn:focus, .card:focus {
+    border-color: var(--focus) !important;
+    box-shadow: 0 0 0 3px rgba(255, 122, 0, 0.45);
+    transform: translateY(-2px);
+  }
+  .status-bar {
+    background: #0B1324;
+    border: 1px solid #1E3A8A;
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    font-size: 13.5px;
+    color: #CBD5E1;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: var(--card);
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.12s ease;
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    color: var(--text);
+  }
+  .poster-wrap {
+    width: 100%;
+    aspect-ratio: 2 / 3;
+    background: #090E1A;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .poster-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .card-body {
+    padding: 10px 12px;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 10, 20, 0.92);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    background: #0F172A;
+    border: 2px solid var(--accent);
+    border-radius: 16px;
+    max-width: 720px;
+    width: 100%;
+    padding: 24px;
+  }
+  .modal-title { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
+  .modal-meta { font-size: 13px; color: var(--accent); margin-bottom: 12px; }
+  .modal-desc { font-size: 14.5px; color: #CBD5E1; line-height: 1.5; margin-bottom: 20px; }
+  .modal-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-title">TelePort</div>
+      <span class="badge">Lokaler FTS5-Katalog · Secure Origin ($origin)</span>
+    </div>
+    <div class="actions">
+      <input id="ftsSearchInput" class="search-input" type="search" placeholder="FTS5-Suche (inkl. ä, ö, ü) …" />
+      <button id="syncBtn" class="btn" tabindex="0">Delta-Sync</button>
+      <button id="pairBtn" class="btn btn-primary" tabindex="0">TV-Pairing / SAS</button>
+      <button id="tdlibBtn" class="btn" tabindex="0">TDLib QR-Login</button>
+      <button id="serverBtn" class="btn" tabindex="0">Server / Optionen</button>
+    </div>
+  </div>
+
+  <div id="statusBar" class="status-bar">
+    <span id="statusText">Initialisiere lokalen SQLite-FTS5-Katalog …</span>
+    <span id="originText">Origin: <strong id="originVal"></strong></span>
+  </div>
+
+  <div id="catalogGrid" class="grid"></div>
+
+  <div id="detailModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div id="modalTitle" class="modal-title"></div>
+      <div id="modalMeta" class="modal-meta"></div>
+      <div id="modalDesc" class="modal-desc"></div>
+      <div class="modal-actions">
+        <button id="modalPlayBtn" class="btn btn-primary" tabindex="0">▶ Jetzt abspielen (ExoPlayer / TDLib)</button>
+        <button id="modalCloseBtn" class="btn" tabindex="0">Schließen</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function() {
+  window.ensureTelePortVaultLoaded = function() {
+    if (Boolean(window.TelePortNative)) return Promise.resolve(false);
+    return Promise.resolve(false);
+  };
+
+  var lastFocusedElement = null;
+  var activeDetailItem = null;
+
+  window.__saveFocusBeforeStreamClient = function() {
+    lastFocusedElement = document.activeElement;
+    return true;
+  };
+
+  window.__restoreLastFocus = function() {
+    var target = lastFocusedElement || document.getElementById('modalPlayBtn') || document.getElementById('ftsSearchInput');
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+      return true;
+    }
+    return false;
+  };
+
+  window.handleTelePortNativeBack = function() {
+    var modal = document.getElementById('detailModal');
+    if (modal && modal.classList.contains('open')) {
+      closeModal();
+      return true;
+    }
+    return false;
+  };
+
+  document.getElementById('originVal').textContent = window.origin;
+
+  function refreshStatus() {
+    if (!window.TelePortNative || typeof window.TelePortNative.getNativeAuthStatus !== 'function') return;
+    try {
+      var st = JSON.parse(window.TelePortNative.getNativeAuthStatus());
+      var pairedText = st.paired ? ('Gekoppelt (' + (st.user_hash || '').slice(0, 10) + '… · Key v' + st.current_key_version + ')') : 'Nicht gekoppelt';
+      var tdText = st.tdlib_authorized ? 'TDLib bereit' : ('TDLib: ' + (st.tdlib_state || 'Login ausstehend'));
+      document.getElementById('statusText').textContent =
+        pairedText + ' · ' + tdText + ' · Lokaler FTS5-Katalog: ' + (st.catalog_count || 0) + ' Titel';
+    } catch (e) {}
+  }
+
+  function renderCatalog(items) {
+    var grid = document.getElementById('catalogGrid');
+    grid.innerHTML = '';
+    if (!items || !items.length) {
+      var empty = document.createElement('div');
+      empty.style.gridColumn = '1 / -1';
+      empty.style.padding = '32px';
+      empty.style.textAlign = 'center';
+      empty.style.color = '#94A3B8';
+      empty.textContent = 'Noch keine Einträge im lokalen Offline-Katalog oder keine FTS5-Treffer. Kopple das Gerät per TV-Pairing oder starte den Delta-Sync.';
+      grid.appendChild(empty);
+      return;
+    }
+    items.forEach(function(item) {
+      var btn = document.createElement('button');
+      btn.className = 'card';
+      btn.tabIndex = 0;
+      var posterDiv = document.createElement('div');
+      posterDiv.className = 'poster-wrap';
+      if (item.poster_url) {
+        var img = document.createElement('img');
+        img.src = item.poster_url;
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        img.alt = item.title || '';
+        posterDiv.appendChild(img);
+      } else {
+        posterDiv.textContent = (item.media_type === 'tv' ? 'SERIE' : 'FILM');
+      }
+      var body = document.createElement('div');
+      body.className = 'card-body';
+      var t = document.createElement('div');
+      t.className = 'card-title';
+      t.textContent = item.title || item.original_title || item.media_id;
+      var sub = document.createElement('div');
+      sub.className = 'card-sub';
+      sub.textContent = (item.release_year ? item.release_year + ' · ' : '') + (item.media_type === 'tv' ? 'Serie' : 'Film');
+      body.appendChild(t);
+      body.appendChild(sub);
+      btn.appendChild(posterDiv);
+      btn.appendChild(body);
+      btn.addEventListener('click', function() { openModal(item.media_id); });
+      grid.appendChild(btn);
+    });
+  }
+
+  function loadCatalog(query) {
+    if (!window.TelePortNative) return;
+    try {
+      var raw = (query && query.trim().length > 0)
+        ? window.TelePortNative.searchLocalCatalog(query.trim(), 60)
+        : window.TelePortNative.getLocalCatalogPage('', 60, 0);
+      renderCatalog(JSON.parse(raw || '[]'));
+    } catch (e) {
+      renderCatalog([]);
+    }
+  }
+
+  function openModal(mediaId) {
+    if (!window.TelePortNative) return;
+    lastFocusedElement = document.activeElement;
+    try {
+      var detail = JSON.parse(window.TelePortNative.getLocalMediaDetail(mediaId));
+      activeDetailItem = detail;
+      document.getElementById('modalTitle').textContent = detail.title || detail.original_title || detail.media_id;
+      document.getElementById('modalMeta').textContent =
+        (detail.release_year ? detail.release_year + ' · ' : '') +
+        (detail.media_type === 'tv' ? 'Serie' : 'Film') +
+        (detail.genres_text ? ' · ' + detail.genres_text : '');
+      document.getElementById('modalDesc').textContent = detail.overview || 'Keine Beschreibung im lokalen Katalog hinterlegt.';
+      var modal = document.getElementById('detailModal');
+      modal.classList.add('open');
+      document.getElementById('modalPlayBtn').focus();
+    } catch (e) {}
+  }
+
+  function closeModal() {
+    var modal = document.getElementById('detailModal');
+    modal.classList.remove('open');
+    window.__restoreLastFocus();
+  }
+
+  document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
+  document.getElementById('modalPlayBtn').addEventListener('click', function() {
+    if (!activeDetailItem || !window.TelePortNative) return;
+    window.__saveFocusBeforeStreamClient();
+    var epArr = activeDetailItem.episodes_sources || [];
+    var firstEp = epArr[0] || { season: 0, episode: 0, sources: [] };
+    var sourcesList = firstEp.sources || [];
+    var primarySource = sourcesList[0] || null;
+    var payload = {
+      media_id: activeDetailItem.media_id || '',
+      tmdb_id: activeDetailItem.tmdb_id || 0,
+      media_type: activeDetailItem.media_type || 'movie',
+      season: firstEp.season || 0,
+      episode: firstEp.episode || 0,
+      title: activeDetailItem.title || '',
+      episode_title: '',
+      poster_url: activeDetailItem.poster_url || '',
+      backdrop_url: activeDetailItem.backdrop_url || '',
+      resume_position_sec: 0,
+      source: primarySource,
+      sources: sourcesList
+    };
+    window.TelePortNative.playSource(JSON.stringify(payload));
+  });
+
+  document.getElementById('ftsSearchInput').addEventListener('input', function(e) {
+    loadCatalog(e.target.value);
+  });
+  document.getElementById('syncBtn').addEventListener('click', function() {
+    if (window.TelePortNative && window.TelePortNative.triggerCatalogDeltaSync) {
+      window.TelePortNative.triggerCatalogDeltaSync();
+    }
+  });
+  document.getElementById('pairBtn').addEventListener('click', function() {
+    if (window.TelePortNative && window.TelePortNative.openNativeSasPairingOverlay) {
+      window.TelePortNative.openNativeSasPairingOverlay();
+    }
+  });
+  document.getElementById('tdlibBtn').addEventListener('click', function() {
+    if (window.TelePortNative && window.TelePortNative.openNativeTdlibQrLogin) {
+      window.TelePortNative.openNativeTdlibQrLogin();
+    }
+  });
+  document.getElementById('serverBtn').addEventListener('click', function() {
+    if (window.TelePortNative && window.TelePortNative.openServerSettings) {
+      window.TelePortNative.openServerSettings();
+    }
+  });
+
+  window.__tpOnCatalogSynced = function() {
+    refreshStatus();
+    loadCatalog(document.getElementById('ftsSearchInput').value);
+  };
+
+  refreshStatus();
+  loadCatalog('');
+})();
+</script>
+</body>
+</html>
+        """.trimIndent()
+    }
+}

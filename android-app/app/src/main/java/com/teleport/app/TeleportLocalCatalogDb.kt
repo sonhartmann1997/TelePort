@@ -1,0 +1,1453 @@
+package com.teleport.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.net.Uri
+import android.os.StatFs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.security.SecureRandom
+
+/**
+ * Teleport V1 – Local SQLite Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Cursor-Paginated Delta-Sync.
+ *
+ * Stored in `context.noBackupFilesDir/teleport_v1_catalog.db`.
+ *
+ * Key Invariants (`docs/CONTRACT.md`):
+ * 1. `FTS5` virtual table `media_catalog_fts` with `tokenize = 'unicode61 remove_diacritics 2'` for
+ *    diacritic-insensitive (Umlaut-tolerant) prefix/token search offline and on Fire TV.
+ * 2. Cursor-paginated Delta-Sync against `GET /api/catalog/sync` using composite cursor `(revision_id, media_id)`,
+ *    `ETag` (`If-None-Match` -> `304 Not Modified`), decryption via `TeleportCrypto`, and tombstone cleanup
+ *    (`is_deleted == 1` deletes from `media_catalog` and `media_catalog_fts`).
+ * 3. `db_epoch_id` Epoch Reset: When a new `db_epoch_id` is detected, **exclusively** `media_catalog`,
+ *    `media_catalog_fts`, and `media_sources` are cleared — `watch_progress` and `watchlist` remain 100% untouched!
+ * 4. `StatFs` Emergency Brake: Checks before catalog batches that at least `300 MB` of internal storage are free
+ *    in `context.noBackupFilesDir`.
+ * 5. Exponential Backoff with Jitter (`Retry-After` HTTP header / `retry_after_ms` JSON field).
+ */
+class TeleportLocalCatalogDb(
+    context: Context,
+    private val authClient: TeleportAuthClient = TeleportAuthClient(context),
+    private val keystoreVault: TeleportKeystoreVault = authClient.keystoreVault
+) : SQLiteOpenHelper(
+    context.applicationContext,
+    File(context.applicationContext.noBackupFilesDir, DB_FILE_NAME).absolutePath,
+    null,
+    DB_SCHEMA_VERSION
+) {
+
+    companion object {
+        const val DB_FILE_NAME = "teleport_v1_catalog.db"
+        const val DB_SCHEMA_VERSION = 1
+        const val MIN_FREE_STORAGE_BYTES = 300L * 1024L * 1024L // 300 MB StatFs emergency brake
+        const val DEFAULT_SYNC_BATCH_LIMIT = 100
+        const val LARGE_BATCH_THRESHOLD = 10
+        private const val MAX_SYNC_PAGES_PER_RUN = 100
+        private const val MAX_RETRY_ATTEMPTS = 4
+        private const val BASE_BACKOFF_MS = 1200L
+        private const val MAX_BACKOFF_MS = 30_000L
+        private val jitterRandom = SecureRandom()
+    }
+
+    data class CompositeCursor(
+        val revisionId: Long,
+        val mediaId: String
+    )
+
+    data class LocalSyncMeta(
+        val dbEpochId: String,
+        val lastRevisionId: Long,
+        val lastMediaId: String,
+        val lastSourcesRevisionId: Long,
+        val lastEtag: String,
+        val updatedAt: Long
+    )
+
+    data class DeltaSyncResult(
+        val status: String, // "up_to_date_304", "synced", "paused_low_storage", "unpaired", "error"
+        val itemsUpserted: Int,
+        val itemsDeleted: Int,
+        val sourcesUpserted: Int,
+        val epochResetTriggered: Boolean,
+        val dbEpochId: String,
+        val cursor: CompositeCursor,
+        val totalCatalogCount: Int,
+        val errorMessage: String? = null
+    )
+
+    class InsufficientStorageException(val availableBytes: Long) :
+        IOException("StatFs-Notbremse ausgelöst: Nur ${availableBytes / (1024 * 1024)} MB frei (mindestens 300 MB erforderlich).")
+
+    private val appContext = context.applicationContext
+    private val dbLock = Any()
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_e: Exception) {}
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_sync_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                db_epoch_id TEXT NOT NULL DEFAULT '',
+                last_revision_id INTEGER NOT NULL DEFAULT 0,
+                last_media_id TEXT NOT NULL DEFAULT '',
+                last_sources_revision_id INTEGER NOT NULL DEFAULT 0,
+                last_etag TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            INSERT OR IGNORE INTO local_sync_meta (
+                id, db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at
+            ) VALUES (1, '', 0, '', 0, '', 0);
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS media_catalog (
+                media_id TEXT PRIMARY KEY,
+                tmdb_id INTEGER NOT NULL,
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
+                revision_id INTEGER NOT NULL,
+                key_version INTEGER NOT NULL,
+                is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+                encrypted_meta_b64u TEXT NOT NULL,
+                decrypted_meta_json TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                original_title TEXT NOT NULL DEFAULT '',
+                overview TEXT NOT NULL DEFAULT '',
+                genres_text TEXT NOT NULL DEFAULT '',
+                cast_text TEXT NOT NULL DEFAULT '',
+                release_year INTEGER NOT NULL DEFAULT 0,
+                poster_path TEXT NOT NULL DEFAULT '',
+                backdrop_path TEXT NOT NULL DEFAULT '',
+                rating REAL NOT NULL DEFAULT 0.0,
+                updated_at INTEGER NOT NULL,
+                UNIQUE (tmdb_id, media_type)
+            );
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_catalog_revision
+                ON media_catalog (revision_id, media_id, tmdb_id, media_type, key_version, is_deleted);
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_catalog_type_updated
+                ON media_catalog (media_type, updated_at DESC, revision_id DESC);
+            """.trimIndent()
+        )
+
+        // Primary FTS5 virtual table with unicode61 and remove_diacritics 2 for Umlaut-tolerant TV search
+        try {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS media_catalog_fts USING fts5(
+                    media_id UNINDEXED,
+                    title,
+                    original_title,
+                    overview,
+                    genres_text,
+                    cast_text,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                """.trimIndent()
+            )
+        } catch (_fts5Err: Exception) {
+            // Safety fallback if a vendor-modified Android ROM compiled SQLite without FTS5
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS media_catalog_fts USING fts4(
+                    media_id,
+                    title,
+                    original_title,
+                    overview,
+                    genres_text,
+                    cast_text,
+                    tokenize=unicode61 "remove_diacritics=2"
+                );
+                """.trimIndent()
+            )
+        }
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS media_sources (
+                media_id TEXT NOT NULL,
+                tmdb_id INTEGER NOT NULL,
+                season INTEGER NOT NULL DEFAULT 0,
+                episode INTEGER NOT NULL DEFAULT 0,
+                revision_id INTEGER NOT NULL,
+                key_version INTEGER NOT NULL,
+                is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+                encrypted_sources_b64u TEXT NOT NULL,
+                decrypted_sources_json TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (media_id, season, episode)
+            );
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_sources_revision
+                ON media_sources (revision_id, media_id, season, episode, key_version, is_deleted);
+            """.trimIndent()
+        )
+
+        // Local watch_progress & watchlist tables (NEVER cleared on db_epoch_id change!)
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watch_progress (
+                user_hash TEXT NOT NULL,
+                profile_id TEXT NOT NULL DEFAULT 'default',
+                media_id TEXT NOT NULL,
+                season INTEGER NOT NULL DEFAULT 0,
+                episode INTEGER NOT NULL DEFAULT 0,
+                revision_id INTEGER NOT NULL,
+                key_version INTEGER NOT NULL,
+                encrypted_state_b64u TEXT NOT NULL,
+                decrypted_state_json TEXT NOT NULL DEFAULT '',
+                position_sec INTEGER NOT NULL DEFAULT 0,
+                duration_sec INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_hash, profile_id, media_id, season, episode)
+            );
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist (
+                user_hash TEXT NOT NULL,
+                profile_id TEXT NOT NULL DEFAULT 'default',
+                media_id TEXT NOT NULL,
+                revision_id INTEGER NOT NULL,
+                key_version INTEGER NOT NULL,
+                is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+                encrypted_item_b64u TEXT NOT NULL,
+                decrypted_item_json TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_hash, profile_id, media_id)
+            );
+            """.trimIndent()
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreate(db)
+    }
+
+    // =========================================================================
+    // 1. StatFs Emergency Brake (Minimum 300 MB Free Internal Storage)
+    // =========================================================================
+
+    fun getAvailableInternalStorageBytes(): Long {
+        val dir = appContext.noBackupFilesDir
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val statFs = StatFs(dir.absolutePath)
+        return statFs.availableBytes
+    }
+
+    fun hasMinimumRequiredFreeStorage(minBytes: Long = MIN_FREE_STORAGE_BYTES): Boolean {
+        return try {
+            getAvailableInternalStorageBytes() >= minBytes
+        } catch (_e: Exception) {
+            true
+        }
+    }
+
+    @Throws(InsufficientStorageException::class)
+    fun enforceStatFsEmergencyBrake(minBytes: Long = MIN_FREE_STORAGE_BYTES) {
+        val available = getAvailableInternalStorageBytes()
+        if (available < minBytes) {
+            throw InsufficientStorageException(available)
+        }
+    }
+
+    // =========================================================================
+    // 2. Sync Metadata & Epoch Reset (`db_epoch_id` Rule)
+    // =========================================================================
+
+    fun getSyncMeta(): LocalSyncMeta = synchronized(dbLock) {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1",
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return LocalSyncMeta(
+                    dbEpochId = cursor.getString(0).orEmpty(),
+                    lastRevisionId = cursor.getLong(1),
+                    lastMediaId = cursor.getString(2).orEmpty(),
+                    lastSourcesRevisionId = cursor.getLong(3),
+                    lastEtag = cursor.getString(4).orEmpty(),
+                    updatedAt = cursor.getLong(5)
+                )
+            }
+        }
+        LocalSyncMeta("", 0L, "", 0L, "", 0L)
+    }
+
+    /**
+     * Enforces the strict `db_epoch_id` contract:
+     * When `newEpochId` differs from the stored `db_epoch_id`, ONLY `media_catalog`, `media_catalog_fts`,
+     * and `media_sources` are cleared. Local `watch_progress` and `watchlist` tables remain 100% untouched!
+     */
+    fun resetCatalogIfEpochChanged(newEpochId: String): Boolean = synchronized(dbLock) {
+        val cleanNew = newEpochId.trim()
+        if (cleanNew.isEmpty()) return false
+        val currentMeta = getSyncMeta()
+        val oldEpoch = currentMeta.dbEpochId.trim()
+        if (oldEpoch == cleanNew) return false
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
+            db.execSQL("DELETE FROM media_catalog;")
+            db.execSQL("DELETE FROM media_catalog_fts;")
+            db.execSQL("DELETE FROM media_sources;")
+
+            val cv = ContentValues().apply {
+                put("db_epoch_id", cleanNew)
+                put("last_revision_id", 0L)
+                put("last_media_id", "")
+                put("last_sources_revision_id", 0L)
+                put("last_etag", "")
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.update("local_sync_meta", cv, "id = 1", null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        true
+    }
+
+    private fun updateSyncCursorAndEtag(
+        db: SQLiteDatabase,
+        dbEpochId: String?,
+        lastRevisionId: Long,
+        lastMediaId: String,
+        lastSourcesRevisionId: Long?,
+        lastEtag: String?
+    ) {
+        val cv = ContentValues().apply {
+            if (!dbEpochId.isNullOrBlank()) {
+                put("db_epoch_id", dbEpochId.trim())
+            }
+            put("last_revision_id", lastRevisionId)
+            put("last_media_id", lastMediaId)
+            if (lastSourcesRevisionId != null && lastSourcesRevisionId >= 0L) {
+                put("last_sources_revision_id", lastSourcesRevisionId)
+            }
+            if (lastEtag != null) {
+                put("last_etag", lastEtag)
+            }
+            put("updated_at", System.currentTimeMillis())
+        }
+        db.update("local_sync_meta", cv, "id = 1", null)
+    }
+
+    // =========================================================================
+    // 3. Cursor-Paginated Delta-Sync (`GET /api/catalog/sync`)
+    // =========================================================================
+
+    /**
+     * Runs cursor-paginated Delta-Sync against `GET /api/catalog/sync` with:
+     * - Composite cursor `(revision_id, media_id)`
+     * - `ETag` (`If-None-Match`) and HTTP `304 Not Modified` support
+     * - `StatFs` 300 MB free space emergency brake before batch writes
+     * - `db_epoch_id` reset preserving `watch_progress` & `watchlist`
+     * - Decryption via `TeleportCrypto` (with automatic `refreshStaleKeyEnvelopes` if a new `key_version` appears)
+     * - Tombstone cleanup (`is_deleted == 1`)
+     * - Exponential Backoff with Jitter (`Retry-After`)
+     */
+    suspend fun runDeltaSync(
+        serverUrl: String? = null,
+        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
+    ): DeltaSyncResult = withContext(Dispatchers.IO) {
+        val userHash = keystoreVault.getUserHash()
+        if (userHash.isNullOrBlank() || keystoreVault.getAllLiveAppKeys().isEmpty()) {
+            val meta = getSyncMeta()
+            return@withContext DeltaSyncResult(
+                status = "unpaired",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = meta.dbEpochId,
+                cursor = CompositeCursor(meta.lastRevisionId, meta.lastMediaId),
+                totalCatalogCount = getTotalActiveCatalogCount(),
+                errorMessage = "Gerät ist noch nicht gekoppelt (Keyring leer)."
+            )
+        }
+
+        // Check StatFs 300 MB emergency brake before starting sync
+        if (!hasMinimumRequiredFreeStorage()) {
+            val meta = getSyncMeta()
+            val freeMb = getAvailableInternalStorageBytes() / (1024 * 1024)
+            return@withContext DeltaSyncResult(
+                status = "paused_low_storage",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = meta.dbEpochId,
+                cursor = CompositeCursor(meta.lastRevisionId, meta.lastMediaId),
+                totalCatalogCount = getTotalActiveCatalogCount(),
+                errorMessage = "Speicherplatz unter 300 MB ($freeMb MB frei) – Delta-Sync pausiert."
+            )
+        }
+
+        val rawUrl = serverUrl ?: ServerConfigStore.getActiveUrl(appContext)
+        val origin = ServerConfigStore.extractOrigin(rawUrl)
+            ?: return@withContext DeltaSyncResult(
+                status = "error",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = getSyncMeta().dbEpochId,
+                cursor = CompositeCursor(getSyncMeta().lastRevisionId, getSyncMeta().lastMediaId),
+                totalCatalogCount = getTotalActiveCatalogCount(),
+                errorMessage = "Keine gültige Server-Origin konfiguriert."
+            )
+
+        authClient.syncServerClockOffset(serverUrl = origin, force = false)
+
+        var meta = getSyncMeta()
+        var cursorRev = meta.lastRevisionId
+        var cursorMediaId = meta.lastMediaId
+        var cursorSourcesRev = meta.lastSourcesRevisionId
+        var currentEtag = meta.lastEtag
+        var totalUpserted = 0
+        var totalDeleted = 0
+        var totalSourcesUpserted = 0
+        var epochResetOccurred = false
+        var pageCount = 0
+
+        while (pageCount < MAX_SYNC_PAGES_PER_RUN) {
+            pageCount++
+
+            // Enforce StatFs emergency brake before each page batch
+            try {
+                enforceStatFsEmergencyBrake()
+            } catch (lowStorage: InsufficientStorageException) {
+                return@withContext DeltaSyncResult(
+                    status = "paused_low_storage",
+                    itemsUpserted = totalUpserted,
+                    itemsDeleted = totalDeleted,
+                    sourcesUpserted = totalSourcesUpserted,
+                    epochResetTriggered = epochResetOccurred,
+                    dbEpochId = getSyncMeta().dbEpochId,
+                    cursor = CompositeCursor(cursorRev, cursorMediaId),
+                    totalCatalogCount = getTotalActiveCatalogCount(),
+                    errorMessage = lowStorage.message
+                )
+            }
+
+            val syncUrl = Uri.parse("$origin/api/catalog/sync").buildUpon()
+                .appendQueryParameter("after_revision_id", cursorRev.toString())
+                .appendQueryParameter("after_media_id", cursorMediaId)
+                .appendQueryParameter("cursor_revision_id", cursorRev.toString())
+                .appendQueryParameter("cursor_media_id", cursorMediaId)
+                .appendQueryParameter("after_sources_revision_id", cursorSourcesRev.toString())
+                .appendQueryParameter("limit", batchLimit.coerceIn(1, 250).toString())
+                .build()
+                .toString()
+
+            val pageResp = fetchSyncPageWithExponentialBackoff(
+                url = syncUrl,
+                ifNoneMatchEtag = if (pageCount == 1 && currentEtag.isNotBlank()) currentEtag else null,
+                serverOrigin = origin
+            )
+
+            if (pageResp.statusCode == 304) {
+                return@withContext DeltaSyncResult(
+                    status = "up_to_date_304",
+                    itemsUpserted = totalUpserted,
+                    itemsDeleted = totalDeleted,
+                    sourcesUpserted = totalSourcesUpserted,
+                    epochResetTriggered = epochResetOccurred,
+                    dbEpochId = getSyncMeta().dbEpochId,
+                    cursor = CompositeCursor(cursorRev, cursorMediaId),
+                    totalCatalogCount = getTotalActiveCatalogCount()
+                )
+            }
+
+            if (pageResp.statusCode !in 200..299 || pageResp.json == null) {
+                return@withContext DeltaSyncResult(
+                    status = "error",
+                    itemsUpserted = totalUpserted,
+                    itemsDeleted = totalDeleted,
+                    sourcesUpserted = totalSourcesUpserted,
+                    epochResetTriggered = epochResetOccurred,
+                    dbEpochId = getSyncMeta().dbEpochId,
+                    cursor = CompositeCursor(cursorRev, cursorMediaId),
+                    totalCatalogCount = getTotalActiveCatalogCount(),
+                    errorMessage = "Delta-Sync HTTP ${pageResp.statusCode}: ${pageResp.bodyText.take(180)}"
+                )
+            }
+
+            val bodyJson = pageResp.json
+            val responseEtag = pageResp.etag ?: bodyJson.optString("etag", "").trim()
+            val serverEpochId = bodyJson.optString("db_epoch_id", "").trim()
+
+            // Check if db_epoch_id changed -> wipe ONLY media_catalog + FTS5 + media_sources, keep watch_progress + watchlist!
+            if (serverEpochId.isNotEmpty() && meta.dbEpochId != serverEpochId) {
+                val didReset = resetCatalogIfEpochChanged(serverEpochId)
+                if (didReset) {
+                    epochResetOccurred = true
+                    meta = getSyncMeta()
+                    if (cursorRev > 0L || cursorMediaId.isNotEmpty()) {
+                        // Restart pagination from (0, "") under the new epoch
+                        cursorRev = 0L
+                        cursorMediaId = ""
+                        cursorSourcesRev = 0L
+                        currentEtag = ""
+                        continue
+                    }
+                }
+            }
+
+            val itemsArr = bodyJson.optJSONArray("items")
+                ?: bodyJson.optJSONArray("catalog")
+                ?: JSONArray()
+            val sourcesArr = bodyJson.optJSONArray("sources")
+                ?: bodyJson.optJSONArray("media_sources")
+                ?: JSONArray()
+
+            // Before applying a larger batch (> LARGE_BATCH_THRESHOLD), re-verify StatFs 300 MB emergency brake
+            if (itemsArr.length() + sourcesArr.length() >= LARGE_BATCH_THRESHOLD) {
+                try {
+                    enforceStatFsEmergencyBrake()
+                } catch (lowStorage: InsufficientStorageException) {
+                    return@withContext DeltaSyncResult(
+                        status = "paused_low_storage",
+                        itemsUpserted = totalUpserted,
+                        itemsDeleted = totalDeleted,
+                        sourcesUpserted = totalSourcesUpserted,
+                        epochResetTriggered = epochResetOccurred,
+                        dbEpochId = serverEpochId.ifEmpty { meta.dbEpochId },
+                        cursor = CompositeCursor(cursorRev, cursorMediaId),
+                        totalCatalogCount = getTotalActiveCatalogCount(),
+                        errorMessage = lowStorage.message
+                    )
+                }
+            }
+
+            // Ensure we have all required key_version keys in TeleportKeystoreVault before batch transaction
+            ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin)
+
+            val batchOutcome = applySyncBatchTransaction(
+                itemsArr = itemsArr,
+                sourcesArr = sourcesArr,
+                serverEpochId = serverEpochId.ifEmpty { meta.dbEpochId },
+                previousCursor = CompositeCursor(cursorRev, cursorMediaId),
+                previousSourcesRev = cursorSourcesRev,
+                explicitNextCursorObj = bodyJson.optJSONObject("next_cursor") ?: bodyJson.optJSONObject("cursor"),
+                responseEtag = responseEtag
+            )
+
+            totalUpserted += batchOutcome.upsertedCount
+            totalDeleted += batchOutcome.deletedCount
+            totalSourcesUpserted += batchOutcome.sourcesUpsertedCount
+            cursorRev = batchOutcome.nextCursor.revisionId
+            cursorMediaId = batchOutcome.nextCursor.mediaId
+            cursorSourcesRev = batchOutcome.nextSourcesRev
+            if (responseEtag.isNotBlank()) {
+                currentEtag = responseEtag
+            }
+
+            val hasMore = bodyJson.optBoolean("has_more", false)
+            if (!hasMore || (itemsArr.length() == 0 && sourcesArr.length() == 0)) {
+                break
+            }
+        }
+
+        val finalMeta = getSyncMeta()
+        DeltaSyncResult(
+            status = "synced",
+            itemsUpserted = totalUpserted,
+            itemsDeleted = totalDeleted,
+            sourcesUpserted = totalSourcesUpserted,
+            epochResetTriggered = epochResetOccurred,
+            dbEpochId = finalMeta.dbEpochId,
+            cursor = CompositeCursor(finalMeta.lastRevisionId, finalMeta.lastMediaId),
+            totalCatalogCount = getTotalActiveCatalogCount()
+        )
+    }
+
+    private data class SyncHttpPageResponse(
+        val statusCode: Int,
+        val bodyText: String,
+        val json: JSONObject?,
+        val etag: String?,
+        val retryAfterMs: Long?
+    )
+
+    private suspend fun fetchSyncPageWithExponentialBackoff(
+        url: String,
+        ifNoneMatchEtag: String?,
+        serverOrigin: String
+    ): SyncHttpPageResponse {
+        var attempt = 0
+        var lastResp: SyncHttpPageResponse? = null
+
+        while (attempt < MAX_RETRY_ATTEMPTS) {
+            attempt++
+            try {
+                var token = keystoreVault.getSessionToken()
+                if (token.isNullOrBlank() && !keystoreVault.getUserHash().isNullOrBlank()) {
+                    token = authClient.authenticateWithEd25519Challenge(serverOrigin).sessionToken
+                }
+
+                val resp = executeRawSyncGet(url, token, ifNoneMatchEtag)
+                if (resp.statusCode == 304 || resp.statusCode in 200..299) {
+                    return resp
+                }
+
+                // 1x Clock re-sync + Ed25519 re-auth on 401
+                if (resp.statusCode == 401 && attempt == 1 && !keystoreVault.getUserHash().isNullOrBlank()) {
+                    authClient.syncServerClockOffset(serverUrl = serverOrigin, force = true)
+                    val freshToken = authClient.authenticateWithEd25519Challenge(serverOrigin).sessionToken
+                    val retry401 = executeRawSyncGet(url, freshToken, ifNoneMatchEtag)
+                    if (retry401.statusCode == 304 || retry401.statusCode in 200..299) {
+                        return retry401
+                    }
+                    lastResp = retry401
+                } else {
+                    lastResp = resp
+                }
+
+                // Non-retryable client errors (except 408 / 429)
+                if (resp.statusCode in 400..499 && resp.statusCode != 408 && resp.statusCode != 429) {
+                    return resp
+                }
+
+                if (attempt < MAX_RETRY_ATTEMPTS) {
+                    val backoffMs = computeBackoffWithJitterMs(attempt, resp.retryAfterMs)
+                    delay(backoffMs)
+                }
+            } catch (ioe: IOException) {
+                lastResp = SyncHttpPageResponse(
+                    statusCode = 0,
+                    bodyText = ioe.localizedMessage ?: "Netzwerkfehler",
+                    json = null,
+                    etag = null,
+                    retryAfterMs = null
+                )
+                if (attempt < MAX_RETRY_ATTEMPTS) {
+                    val backoffMs = computeBackoffWithJitterMs(attempt, null)
+                    delay(backoffMs)
+                }
+            }
+        }
+
+        return lastResp ?: SyncHttpPageResponse(0, "Sync fehlgeschlagen", null, null, null)
+    }
+
+    private fun computeBackoffWithJitterMs(attempt: Int, retryAfterMs: Long?): Long {
+        val expDelay = (BASE_BACKOFF_MS * (1L shl (attempt - 1).coerceAtLeast(0))).coerceAtMost(MAX_BACKOFF_MS)
+        val base = if (retryAfterMs != null && retryAfterMs > 0L) {
+            maxOf(retryAfterMs.coerceAtMost(MAX_BACKOFF_MS), expDelay)
+        } else {
+            expDelay
+        }
+        val jitter = (jitterRandom.nextInt(750) + 50).toLong()
+        return (base + jitter).coerceAtMost(MAX_BACKOFF_MS + 1000L)
+    }
+
+    private fun executeRawSyncGet(
+        url: String,
+        bearerToken: String?,
+        ifNoneMatchEtag: String?
+    ): SyncHttpPageResponse {
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+            .header("X-Device-Id", identity.deviceId)
+            .header("X-Client-Timestamp", authClient.adjustedCurrentTimeMillis().toString())
+
+        if (!bearerToken.isNullOrBlank()) {
+            reqBuilder.header("Authorization", "Bearer $bearerToken")
+        }
+        if (!ifNoneMatchEtag.isNullOrBlank()) {
+            reqBuilder.header("If-None-Match", ifNoneMatchEtag)
+        }
+
+        authClient.httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val code = response.code
+            val etag = response.header("ETag")?.trim()
+            val retryAfterHeader = response.header("Retry-After")?.trim()
+            val bodyStr = if (code == 304) "" else response.body?.string().orEmpty()
+            val parsedJson = if (bodyStr.trim().startsWith("{")) {
+                try {
+                    JSONObject(bodyStr)
+                } catch (_e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+
+            val retryAfterSeconds = retryAfterHeader?.toLongOrNull()
+            val retryAfterMs = when {
+                retryAfterSeconds != null && retryAfterSeconds > 0L -> retryAfterSeconds * 1000L
+                parsedJson?.has("retry_after_ms") == true -> parsedJson.optLong("retry_after_ms", 0L).takeIf { it > 0L }
+                else -> null
+            }
+
+            return SyncHttpPageResponse(
+                statusCode = code,
+                bodyText = bodyStr,
+                json = parsedJson,
+                etag = etag,
+                retryAfterMs = retryAfterMs
+            )
+        }
+    }
+
+    private suspend fun ensureKeyVersionsAvailable(
+        itemsArr: JSONArray,
+        sourcesArr: JSONArray,
+        serverOrigin: String
+    ) {
+        val currentKeys = keystoreVault.getAllLiveAppKeys()
+        var missingKeyVersion = false
+        for (i in 0 until itemsArr.length()) {
+            val item = itemsArr.optJSONObject(i) ?: continue
+            if (item.optInt("is_deleted", 0) == 1) continue
+            val kv = item.optInt("key_version", 1)
+            if (!currentKeys.containsKey(kv)) {
+                missingKeyVersion = true
+                break
+            }
+        }
+        if (!missingKeyVersion) {
+            for (i in 0 until sourcesArr.length()) {
+                val src = sourcesArr.optJSONObject(i) ?: continue
+                if (src.optInt("is_deleted", 0) == 1) continue
+                val kv = src.optInt("key_version", 1)
+                if (!currentKeys.containsKey(kv)) {
+                    missingKeyVersion = true
+                    break
+                }
+            }
+        }
+        if (missingKeyVersion) {
+            try {
+                authClient.refreshStaleKeyEnvelopes(serverOrigin)
+            } catch (_e: Exception) {}
+        }
+    }
+
+    private data class BatchApplyOutcome(
+        val upsertedCount: Int,
+        val deletedCount: Int,
+        val sourcesUpsertedCount: Int,
+        val nextCursor: CompositeCursor,
+        val nextSourcesRev: Long
+    )
+
+    private fun applySyncBatchTransaction(
+        itemsArr: JSONArray,
+        sourcesArr: JSONArray,
+        serverEpochId: String,
+        previousCursor: CompositeCursor,
+        previousSourcesRev: Long,
+        explicitNextCursorObj: JSONObject?,
+        responseEtag: String
+    ): BatchApplyOutcome = synchronized(dbLock) {
+        val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        var upserted = 0
+        var deleted = 0
+        var sourcesUpserted = 0
+        var maxRev = previousCursor.revisionId
+        var maxMediaIdAtRev = previousCursor.mediaId
+        var maxSourcesRev = previousSourcesRev
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (i in 0 until itemsArr.length()) {
+                val item = itemsArr.optJSONObject(i) ?: continue
+                val mediaId = item.optString("media_id", "").trim()
+                if (mediaId.isEmpty()) continue
+                val tmdbId = item.optInt("tmdb_id", 0)
+                val mediaType = item.optString("media_type", "movie").lowercase().let {
+                    if (it == "tv") "tv" else "movie"
+                }
+                val revisionId = item.optLong("revision_id", 0L)
+                val keyVersion = item.optInt("key_version", 1)
+                val isDeleted = if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false)) 1 else 0
+                val encryptedMetaB64u = item.optString("encrypted_meta_b64u", "").trim()
+                val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
+
+                if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
+                    maxRev = revisionId
+                    maxMediaIdAtRev = mediaId
+                }
+
+                if (isDeleted == 1) {
+                    // Tombstone: delete from local catalog + FTS5 + media_sources
+                    db.delete("media_catalog", "media_id = ?", arrayOf(mediaId))
+                    db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
+                    db.delete("media_sources", "media_id = ?", arrayOf(mediaId))
+                    deleted++
+                    continue
+                }
+
+                // Decrypt encrypted_meta_b64u via TeleportCrypto
+                val appKey = liveAppKeys[keyVersion]
+                var decryptedJsonStr = ""
+                var title = ""
+                var originalTitle = ""
+                var overview = ""
+                var genresText = ""
+                var castText = ""
+                var releaseYear = 0
+                var posterPath = ""
+                var backdropPath = ""
+                var rating = 0.0
+
+                if (appKey != null && encryptedMetaB64u.isNotEmpty()) {
+                    try {
+                        val aad = TeleportCrypto.buildMediaCatalogAad(mediaId, keyVersion)
+                        decryptedJsonStr = TeleportCrypto.decryptGcmEnvelope(encryptedMetaB64u, appKey, aad)
+                        val metaJson = JSONObject(decryptedJsonStr)
+                        title = metaJson.optString("title", metaJson.optString("name", "")).trim()
+                        originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
+                        overview = metaJson.optString("overview", "").trim()
+                        genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
+                        castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
+                        releaseYear = metaJson.optInt(
+                            "release_year",
+                            metaJson.optString("release_date", metaJson.optString("first_air_date", ""))
+                                .take(4).toIntOrNull() ?: 0
+                        )
+                        posterPath = metaJson.optString("poster_path", metaJson.optString("poster_url", "")).trim()
+                        backdropPath = metaJson.optString("backdrop_path", metaJson.optString("backdrop_url", "")).trim()
+                        rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+                    } catch (_decErr: Exception) {
+                        // Keep encrypted envelope if key rotation is in flight
+                    }
+                } else if (item.optJSONObject("meta") != null) {
+                    val metaJson = item.getJSONObject("meta")
+                    decryptedJsonStr = metaJson.toString()
+                    title = metaJson.optString("title", metaJson.optString("name", "")).trim()
+                    originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
+                    overview = metaJson.optString("overview", "").trim()
+                    genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
+                    castText = jsonArrayOrStringToSearchText(metaJson.opt("cast"))
+                    releaseYear = metaJson.optInt("release_year", 0)
+                    posterPath = metaJson.optString("poster_path", metaJson.optString("poster_url", "")).trim()
+                    backdropPath = metaJson.optString("backdrop_path", metaJson.optString("backdrop_url", "")).trim()
+                    rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+                }
+
+                upsertCatalogItemInTransaction(
+                    db = db,
+                    mediaId = mediaId,
+                    tmdbId = tmdbId,
+                    mediaType = mediaType,
+                    revisionId = revisionId,
+                    keyVersion = keyVersion,
+                    encryptedMetaB64u = encryptedMetaB64u,
+                    decryptedMetaJson = decryptedJsonStr,
+                    title = title,
+                    originalTitle = originalTitle,
+                    overview = overview,
+                    genresText = genresText,
+                    castText = castText,
+                    releaseYear = releaseYear,
+                    posterPath = posterPath,
+                    backdropPath = backdropPath,
+                    rating = rating,
+                    updatedAt = updatedAt
+                )
+                upserted++
+
+                // If item also bundles inline `sources_rows` or `encrypted_sources_b64u`, index them as well
+                val inlineSourcesB64u = item.optString("encrypted_sources_b64u", "").trim()
+                if (inlineSourcesB64u.isNotEmpty()) {
+                    val season = item.optInt("season", 0)
+                    val episode = item.optInt("episode", 0)
+                    upsertMediaSourcesInTransaction(
+                        db = db,
+                        mediaId = mediaId,
+                        tmdbId = tmdbId,
+                        season = season,
+                        episode = episode,
+                        revisionId = revisionId,
+                        keyVersion = keyVersion,
+                        isDeleted = 0,
+                        encryptedSourcesB64u = inlineSourcesB64u,
+                        liveAppKeys = liveAppKeys,
+                        updatedAt = updatedAt
+                    )
+                    sourcesUpserted++
+                }
+            }
+
+            // Process dedicated `media_sources` delta rows if included in `/api/catalog/sync`
+            for (j in 0 until sourcesArr.length()) {
+                val srcRow = sourcesArr.optJSONObject(j) ?: continue
+                val mediaId = srcRow.optString("media_id", "").trim()
+                if (mediaId.isEmpty()) continue
+                val tmdbId = srcRow.optInt("tmdb_id", 0)
+                val season = srcRow.optInt("season", 0)
+                val episode = srcRow.optInt("episode", 0)
+                val revisionId = srcRow.optLong("revision_id", 0L)
+                val keyVersion = srcRow.optInt("key_version", 1)
+                val isDeleted = if (srcRow.optInt("is_deleted", 0) != 0 || srcRow.optBoolean("is_deleted", false)) 1 else 0
+                val encryptedSourcesB64u = srcRow.optString("encrypted_sources_b64u", "").trim()
+                val updatedAt = srcRow.optLong("updated_at", System.currentTimeMillis())
+
+                if (revisionId > maxSourcesRev) {
+                    maxSourcesRev = revisionId
+                }
+
+                upsertMediaSourcesInTransaction(
+                    db = db,
+                    mediaId = mediaId,
+                    tmdbId = tmdbId,
+                    season = season,
+                    episode = episode,
+                    revisionId = revisionId,
+                    keyVersion = keyVersion,
+                    isDeleted = isDeleted,
+                    encryptedSourcesB64u = encryptedSourcesB64u,
+                    liveAppKeys = liveAppKeys,
+                    updatedAt = updatedAt
+                )
+                if (isDeleted == 0) {
+                    sourcesUpserted++
+                }
+            }
+
+            val nextRev = explicitNextCursorObj?.optLong("revision_id", maxRev) ?: maxRev
+            val nextMediaId = explicitNextCursorObj?.optString("media_id", maxMediaIdAtRev)?.ifEmpty { maxMediaIdAtRev }
+                ?: maxMediaIdAtRev
+            val nextCursor = CompositeCursor(nextRev, nextMediaId)
+
+            updateSyncCursorAndEtag(
+                db = db,
+                dbEpochId = serverEpochId,
+                lastRevisionId = nextCursor.revisionId,
+                lastMediaId = nextCursor.mediaId,
+                lastSourcesRevisionId = maxSourcesRev,
+                lastEtag = responseEtag.ifBlank { null }
+            )
+
+            db.setTransactionSuccessful()
+            return BatchApplyOutcome(
+                upsertedCount = upserted,
+                deletedCount = deleted,
+                sourcesUpsertedCount = sourcesUpserted,
+                nextCursor = nextCursor,
+                nextSourcesRev = maxSourcesRev
+            )
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun upsertCatalogItemInTransaction(
+        db: SQLiteDatabase,
+        mediaId: String,
+        tmdbId: Int,
+        mediaType: String,
+        revisionId: Long,
+        keyVersion: Int,
+        encryptedMetaB64u: String,
+        decryptedMetaJson: String,
+        title: String,
+        originalTitle: String,
+        overview: String,
+        genresText: String,
+        castText: String,
+        releaseYear: Int,
+        posterPath: String,
+        backdropPath: String,
+        rating: Double,
+        updatedAt: Long
+    ) {
+        // Remove conflicting (tmdb_id, media_type) if media_id was re-keyed
+        db.delete(
+            "media_catalog",
+            "tmdb_id = ? AND media_type = ? AND media_id != ?",
+            arrayOf(tmdbId.toString(), mediaType, mediaId)
+        )
+
+        val cv = ContentValues().apply {
+            put("media_id", mediaId)
+            put("tmdb_id", tmdbId)
+            put("media_type", mediaType)
+            put("revision_id", revisionId)
+            put("key_version", keyVersion)
+            put("is_deleted", 0)
+            put("encrypted_meta_b64u", encryptedMetaB64u)
+            put("decrypted_meta_json", decryptedMetaJson)
+            put("title", title)
+            put("original_title", originalTitle)
+            put("overview", overview)
+            put("genres_text", genresText)
+            put("cast_text", castText)
+            put("release_year", releaseYear)
+            put("poster_path", posterPath)
+            put("backdrop_path", backdropPath)
+            put("rating", rating)
+            put("updated_at", updatedAt)
+        }
+        db.insertWithOnConflict("media_catalog", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        // Update FTS5 index
+        db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
+        if (title.isNotEmpty() || originalTitle.isNotEmpty() || overview.isNotEmpty()) {
+            val ftsCv = ContentValues().apply {
+                put("media_id", mediaId)
+                put("title", title)
+                put("original_title", originalTitle)
+                put("overview", overview)
+                put("genres_text", genresText)
+                put("cast_text", castText)
+            }
+            db.insert("media_catalog_fts", null, ftsCv)
+        }
+    }
+
+    private fun upsertMediaSourcesInTransaction(
+        db: SQLiteDatabase,
+        mediaId: String,
+        tmdbId: Int,
+        season: Int,
+        episode: Int,
+        revisionId: Long,
+        keyVersion: Int,
+        isDeleted: Int,
+        encryptedSourcesB64u: String,
+        liveAppKeys: Map<Int, ByteArray>,
+        updatedAt: Long
+    ) {
+        if (isDeleted == 1) {
+            db.delete(
+                "media_sources",
+                "media_id = ? AND season = ? AND episode = ?",
+                arrayOf(mediaId, season.toString(), episode.toString())
+            )
+            return
+        }
+
+        var decryptedSourcesJson = ""
+        val appKey = liveAppKeys[keyVersion]
+        if (appKey != null && encryptedSourcesB64u.isNotEmpty()) {
+            try {
+                val aad = TeleportCrypto.buildMediaSourcesAad(mediaId, season, episode, keyVersion)
+                decryptedSourcesJson = TeleportCrypto.decryptGcmEnvelope(encryptedSourcesB64u, appKey, aad)
+            } catch (_e: Exception) {}
+        }
+
+        val cv = ContentValues().apply {
+            put("media_id", mediaId)
+            put("tmdb_id", tmdbId)
+            put("season", season)
+            put("episode", episode)
+            put("revision_id", revisionId)
+            put("key_version", keyVersion)
+            put("is_deleted", 0)
+            put("encrypted_sources_b64u", encryptedSourcesB64u)
+            put("decrypted_sources_json", decryptedSourcesJson)
+            put("updated_at", updatedAt)
+        }
+        db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun jsonArrayOrStringToSearchText(raw: Any?): String {
+        return when (raw) {
+            is JSONArray -> {
+                val sb = StringBuilder()
+                for (i in 0 until raw.length()) {
+                    val elem = raw.opt(i)
+                    val token = when (elem) {
+                        is JSONObject -> elem.optString("name", elem.optString("title", "")).trim()
+                        is String -> elem.trim()
+                        else -> elem?.toString()?.trim().orEmpty()
+                    }
+                    if (token.isNotEmpty()) {
+                        if (sb.isNotEmpty()) sb.append(' ')
+                        sb.append(token)
+                    }
+                }
+                sb.toString()
+            }
+            is String -> raw.trim()
+            else -> ""
+        }
+    }
+
+    // =========================================================================
+    // 4. Direct Local Upsert Helpers & FTS5 Diacritic-Insensitive Search
+    // =========================================================================
+
+    /**
+     * Searches the local FTS5 virtual table (`tokenize = 'unicode61 remove_diacritics 2'`).
+     * Supports prefix token matching and German Umlaute (`ä` <-> `a`, `ö` <-> `o`, `ü` <-> `u`).
+     */
+    fun searchCatalogFtsJson(rawQuery: String?, limit: Int = 40): String = synchronized(dbLock) {
+        val safeLimit = limit.coerceIn(1, 200)
+        val ftsMatchExpr = buildSafeFts5MatchExpression(rawQuery)
+        if (ftsMatchExpr.isEmpty()) {
+            return getCatalogPageJson(mediaType = null, limit = safeLimit, offset = 0)
+        }
+
+        val db = readableDatabase
+        val results = JSONArray()
+        try {
+            val sql = """
+                SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                       c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                       c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                       c.decrypted_meta_json, c.updated_at
+                FROM media_catalog_fts f
+                INNER JOIN media_catalog c ON c.media_id = f.media_id
+                WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0
+                LIMIT ?
+            """.trimIndent()
+            db.rawQuery(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
+                while (cursor.moveToNext()) {
+                    results.put(cursorRowToCatalogJson(cursor))
+                }
+            }
+        } catch (_ftsErr: Exception) {
+            // Fallback LIKE query if FTS syntax encounters an edge case
+            val likeParam = "%${(rawQuery ?: "").trim()}%"
+            val fallbackSql = """
+                SELECT media_id, tmdb_id, media_type, revision_id, key_version,
+                       title, original_title, overview, genres_text, cast_text,
+                       release_year, poster_path, backdrop_path, rating,
+                       decrypted_meta_json, updated_at
+                FROM media_catalog
+                WHERE is_deleted = 0 AND (title LIKE ? OR original_title LIKE ? OR overview LIKE ? OR cast_text LIKE ?)
+                ORDER BY updated_at DESC
+                LIMIT ?
+            """.trimIndent()
+            db.rawQuery(
+                fallbackSql,
+                arrayOf(likeParam, likeParam, likeParam, likeParam, safeLimit.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    results.put(cursorRowToCatalogJson(cursor))
+                }
+            }
+        }
+        return results.toString()
+    }
+
+    fun getCatalogPageJson(
+        mediaType: String? = null,
+        limit: Int = 60,
+        offset: Int = 0
+    ): String = synchronized(dbLock) {
+        val safeLimit = limit.coerceIn(1, 250)
+        val safeOffset = offset.coerceAtLeast(0)
+        val cleanType = mediaType?.trim()?.lowercase()?.takeIf { it == "movie" || it == "tv" }
+        val db = readableDatabase
+        val results = JSONArray()
+
+        val (sql, args) = if (cleanType != null) {
+            Pair(
+                """
+                SELECT media_id, tmdb_id, media_type, revision_id, key_version,
+                       title, original_title, overview, genres_text, cast_text,
+                       release_year, poster_path, backdrop_path, rating,
+                       decrypted_meta_json, updated_at
+                FROM media_catalog
+                WHERE is_deleted = 0 AND media_type = ?
+                ORDER BY updated_at DESC, revision_id DESC
+                LIMIT ? OFFSET ?
+                """.trimIndent(),
+                arrayOf(cleanType, safeLimit.toString(), safeOffset.toString())
+            )
+        } else {
+            Pair(
+                """
+                SELECT media_id, tmdb_id, media_type, revision_id, key_version,
+                       title, original_title, overview, genres_text, cast_text,
+                       release_year, poster_path, backdrop_path, rating,
+                       decrypted_meta_json, updated_at
+                FROM media_catalog
+                WHERE is_deleted = 0
+                ORDER BY updated_at DESC, revision_id DESC
+                LIMIT ? OFFSET ?
+                """.trimIndent(),
+                arrayOf(safeLimit.toString(), safeOffset.toString())
+            )
+        }
+
+        db.rawQuery(sql, args).use { cursor ->
+            while (cursor.moveToNext()) {
+                results.put(cursorRowToCatalogJson(cursor))
+            }
+        }
+        return results.toString()
+    }
+
+    fun getMediaDetailWithSourcesJson(mediaId: String?): String = synchronized(dbLock) {
+        val cleanId = (mediaId ?: "").trim()
+        if (cleanId.isEmpty()) return JSONObject().put("ok", false).toString()
+        val db = readableDatabase
+        var itemObj: JSONObject? = null
+
+        val sql = """
+            SELECT media_id, tmdb_id, media_type, revision_id, key_version,
+                   title, original_title, overview, genres_text, cast_text,
+                   release_year, poster_path, backdrop_path, rating,
+                   decrypted_meta_json, updated_at
+            FROM media_catalog
+            WHERE media_id = ? AND is_deleted = 0
+            LIMIT 1
+        """.trimIndent()
+        db.rawQuery(sql, arrayOf(cleanId)).use { cursor ->
+            if (cursor.moveToFirst()) {
+                itemObj = cursorRowToCatalogJson(cursor)
+            }
+        }
+
+        val root = itemObj ?: JSONObject().put("media_id", cleanId)
+        val episodesSourcesArr = JSONArray()
+        val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+
+        db.rawQuery(
+            """
+            SELECT season, episode, revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json, updated_at
+            FROM media_sources
+            WHERE media_id = ? AND is_deleted = 0
+            ORDER BY season ASC, episode ASC
+            """.trimIndent(),
+            arrayOf(cleanId)
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val season = cursor.getInt(0)
+                val episode = cursor.getInt(1)
+                val revId = cursor.getLong(2)
+                val kv = cursor.getInt(3)
+                val encB64u = cursor.getString(4).orEmpty()
+                var decJson = cursor.getString(5).orEmpty()
+                val updatedAt = cursor.getLong(6)
+
+                if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                    val appKey = liveAppKeys[kv]
+                    if (appKey != null) {
+                        try {
+                            val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season, episode, kv)
+                            decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                        } catch (_e: Exception) {}
+                    }
+                }
+
+                val entry = JSONObject().apply {
+                    put("season", season)
+                    put("episode", episode)
+                    put("revision_id", revId)
+                    put("key_version", kv)
+                    put("updated_at", updatedAt)
+                    if (decJson.isNotEmpty()) {
+                        try {
+                            val parsed = JSONObject(decJson)
+                            put("sources", parsed.optJSONArray("sources") ?: JSONArray())
+                        } catch (_e: Exception) {
+                            put("sources", JSONArray())
+                        }
+                    } else {
+                        put("sources", JSONArray())
+                    }
+                }
+                episodesSourcesArr.put(entry)
+            }
+        }
+
+        root.put("ok", itemObj != null)
+        root.put("episodes_sources", episodesSourcesArr)
+        return root.toString()
+    }
+
+    fun getTotalActiveCatalogCount(): Int = synchronized(dbLock) {
+        val db = readableDatabase
+        db.rawQuery("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0", null).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return cursor.getInt(0)
+            }
+        }
+        0
+    }
+
+    /**
+     * Upserts local watch progress (encrypted with `User-Private-Key` per §4.1).
+     * Never touched when `db_epoch_id` resets!
+     */
+    fun upsertWatchProgress(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        revisionId: Long,
+        keyVersion: Int,
+        positionSec: Int,
+        durationSec: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    ) = synchronized(dbLock) {
+        val stateJson = JSONObject().apply {
+            put("media_id", mediaId)
+            put("season", season)
+            put("episode", episode)
+            put("position_sec", positionSec)
+            put("duration_sec", durationSec)
+            put("updated_at", updatedAt)
+        }.toString()
+
+        val userKey = keystoreVault.getUserPrivateKey()
+        val encryptedB64u = if (userKey != null) {
+            val aad = TeleportCrypto.buildWatchProgressAad(userHash, profileId, mediaId, season, episode, keyVersion)
+            TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+        } else {
+            ""
+        }
+
+        val cv = ContentValues().apply {
+            put("user_hash", userHash)
+            put("profile_id", profileId)
+            put("media_id", mediaId)
+            put("season", season)
+            put("episode", episode)
+            put("revision_id", revisionId)
+            put("key_version", keyVersion)
+            put("encrypted_state_b64u", encryptedB64u)
+            put("decrypted_state_json", stateJson)
+            put("position_sec", positionSec)
+            put("duration_sec", durationSec)
+            put("updated_at", updatedAt)
+        }
+        writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getWatchProgressPositionSec(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0
+    ): Int = synchronized(dbLock) {
+        readableDatabase.rawQuery(
+            """
+            SELECT position_sec FROM watch_progress
+            WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(userHash, profileId, mediaId, season.toString(), episode.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return cursor.getInt(0)
+            }
+        }
+        0
+    }
+
+    private fun cursorRowToCatalogJson(cursor: android.database.Cursor): JSONObject {
+        val mediaId = cursor.getString(0).orEmpty()
+        val tmdbId = cursor.getInt(1)
+        val mediaType = cursor.getString(2).orEmpty()
+        val revisionId = cursor.getLong(3)
+        val keyVersion = cursor.getInt(4)
+        val title = cursor.getString(5).orEmpty()
+        val originalTitle = cursor.getString(6).orEmpty()
+        val overview = cursor.getString(7).orEmpty()
+        val genresText = cursor.getString(8).orEmpty()
+        val castText = cursor.getString(9).orEmpty()
+        val releaseYear = cursor.getInt(10)
+        val posterPath = cursor.getString(11).orEmpty()
+        val backdropPath = cursor.getString(12).orEmpty()
+        val rating = cursor.getDouble(13)
+        val decryptedMetaJson = cursor.getString(14).orEmpty()
+        val updatedAt = cursor.getLong(15)
+
+        val posterUrl = when {
+            posterPath.startsWith("https://", ignoreCase = true) -> posterPath
+            posterPath.startsWith("/") -> "https://image.tmdb.org/t/p/w342$posterPath"
+            else -> ""
+        }
+        val backdropUrl = when {
+            backdropPath.startsWith("https://", ignoreCase = true) -> backdropPath
+            backdropPath.startsWith("/") -> "https://image.tmdb.org/t/p/w780$backdropPath"
+            else -> ""
+        }
+
+        val obj = JSONObject().apply {
+            put("media_id", mediaId)
+            put("tmdb_id", tmdbId)
+            put("media_type", mediaType)
+            put("revision_id", revisionId)
+            put("key_version", keyVersion)
+            put("title", title)
+            put("original_title", originalTitle)
+            put("overview", overview)
+            put("genres_text", genresText)
+            put("cast_text", castText)
+            put("release_year", releaseYear)
+            put("poster_path", posterPath)
+            put("poster_url", posterUrl)
+            put("backdrop_path", backdropPath)
+            put("backdrop_url", backdropUrl)
+            put("rating", rating)
+            put("updated_at", updatedAt)
+        }
+        if (decryptedMetaJson.isNotEmpty()) {
+            try {
+                obj.put("meta", JSONObject(decryptedMetaJson))
+            } catch (_e: Exception) {}
+        }
+        return obj
+    }
+
+    /**
+     * Converts an arbitrary user search query into a safe FTS5 `MATCH` expression with prefix matching (`token*`).
+     */
+    private fun buildSafeFts5MatchExpression(rawQuery: String?): String {
+        val cleaned = (rawQuery ?: "").trim()
+        if (cleaned.isEmpty()) return ""
+        val tokens = cleaned
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(8)
+        if (tokens.isEmpty()) return ""
+        return tokens.joinToString(" AND ") { token -> "\"${token.replace("\"", "")}\"*" }
+    }
+}

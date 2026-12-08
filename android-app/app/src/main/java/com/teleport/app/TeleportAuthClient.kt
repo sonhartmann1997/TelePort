@@ -118,6 +118,25 @@ class TeleportAuthClient(
             }
             return builder.build()
         }
+
+        private val globalServerTimeOffsetMs = AtomicLong(0L)
+        private val globalHasSyncedClock = AtomicBoolean(false)
+
+        /**
+         * Updates the shared clock-offset store from `GET <origin>/health` (`server_time_ms`).
+         * Invoked directly by `ServerConfigStore.testServerReachability` as well as `syncServerClockOffset`.
+         */
+        fun recordServerTimeMs(serverTimeMs: Long, localNowMs: Long = System.currentTimeMillis()): Long {
+            if (serverTimeMs <= 0L) return globalServerTimeOffsetMs.get()
+            val offset = serverTimeMs - localNowMs
+            globalServerTimeOffsetMs.set(offset)
+            globalHasSyncedClock.set(true)
+            return offset
+        }
+
+        fun getGlobalServerTimeOffsetMs(): Long = globalServerTimeOffsetMs.get()
+
+        fun hasGlobalSyncedClock(): Boolean = globalHasSyncedClock.get()
     }
 
     data class PairingStartResponse(
@@ -159,13 +178,26 @@ class TeleportAuthClient(
     }
 
     private val appContext = context.applicationContext
-    private val httpClient: OkHttpClient = buildOkHttpClient(appContext)
-    private val serverTimeOffsetMs = AtomicLong(0L)
-    private val hasSyncedClock = AtomicBoolean(false)
+    val httpClient: OkHttpClient = buildOkHttpClient(appContext)
+    private val serverTimeOffsetMs = AtomicLong(globalServerTimeOffsetMs.get())
+    private val hasSyncedClock = AtomicBoolean(globalHasSyncedClock.get())
 
-    fun getServerTimeOffsetMs(): Long = serverTimeOffsetMs.get()
+    fun getServerTimeOffsetMs(): Long {
+        if (globalHasSyncedClock.get()) {
+            serverTimeOffsetMs.set(globalServerTimeOffsetMs.get())
+            hasSyncedClock.set(true)
+        }
+        return serverTimeOffsetMs.get()
+    }
 
-    fun adjustedCurrentTimeMillis(): Long = System.currentTimeMillis() + serverTimeOffsetMs.get()
+    fun updateClockOffsetFromServerTime(serverTimeMs: Long, localNowMs: Long = System.currentTimeMillis()): Long {
+        val offset = recordServerTimeMs(serverTimeMs, localNowMs)
+        serverTimeOffsetMs.set(offset)
+        hasSyncedClock.set(true)
+        return offset
+    }
+
+    fun adjustedCurrentTimeMillis(): Long = System.currentTimeMillis() + getServerTimeOffsetMs()
 
     private fun resolveOriginOrThrow(explicitServerUrl: String? = null): String {
         val raw = explicitServerUrl ?: ServerConfigStore.getActiveUrl(appContext)
@@ -197,8 +229,8 @@ class TeleportAuthClient(
         serverUrl: String? = null,
         force: Boolean = false
     ): Long = withContext(Dispatchers.IO) {
-        if (hasSyncedClock.get() && !force) {
-            return@withContext serverTimeOffsetMs.get()
+        if ((hasSyncedClock.get() || globalHasSyncedClock.get()) && !force) {
+            return@withContext getServerTimeOffsetMs()
         }
         val origin = resolveOriginOrThrow(serverUrl)
         val request = Request.Builder()
@@ -218,10 +250,7 @@ class TeleportAuthClient(
             if (serverTimeMs <= 0L) {
                 throw IOException("GET /health lieferte kein gültiges server_time_ms")
             }
-            val offset = serverTimeMs - localNowMs
-            serverTimeOffsetMs.set(offset)
-            hasSyncedClock.set(true)
-            offset
+            updateClockOffsetFromServerTime(serverTimeMs, localNowMs)
         }
     }
 
