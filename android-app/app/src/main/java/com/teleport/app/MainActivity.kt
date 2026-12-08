@@ -76,6 +76,7 @@ class MainActivity : Activity() {
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
         private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
         private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
+        private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
 
         @Volatile
         var activePlaybackPayloadJson: String? = null
@@ -99,6 +100,9 @@ class MainActivity : Activity() {
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pairingPollJob: Job? = null
     private var deltaSyncJob: Job? = null
+    private var activeTdLibLoginDialog: TdLibLoginDialog? = null
+    private var selectedSafVideoUri: Uri? = null
+    private var safSelectionCallback: ((Uri) -> Unit)? = null
 
     private var customVideoView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -193,12 +197,10 @@ class MainActivity : Activity() {
         return !userHash.isNullOrBlank() && hasAppKey
     }
 
-    private fun isTdlibNativeAuthorized(): Boolean {
-        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_TDLIB_AUTHORIZED, false)) return true
-        val tdlibDbDir = java.io.File(noBackupFilesDir, "tdlib_db")
-        return tdlibDbDir.exists() && (tdlibDbDir.listFiles()?.isNotEmpty() == true)
-    }
+    private val isTdlibSessionReady: Boolean
+        get() = TelePortApplication.tdLibManager(this).authUiState.value is TdLibManager.AuthUiState.Ready
+
+    private fun isTdlibNativeAuthorized(): Boolean = isTdlibSessionReady
 
     private fun setTdlibNativeAuthorized(authorized: Boolean) {
         getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
@@ -973,145 +975,43 @@ class MainActivity : Activity() {
 
     /**
      * Step 3 of the 3-Step 0-Typing TV Wizard:
-     * Native TDLib-QR-Login Overlay. Displays the Telegram QR login code (or deep-link token from
-     * TDLib / server session) with `FLAG_SECURE` enabled so the user completes setup in <45s.
+     * Native TDLib-QR-Login Dialog (`TdLibLoginDialog`). Connects to the real `TdLibManager`
+     * authorization state machine (`WaitOtherDeviceConfirmation` QR / Phone / Code / 2FA) with
+     * `FLAG_SECURE` and full D-Pad focus for Fire TV.
      */
     private fun showNativeTdlibQrOverlay(customQrLink: String? = null) {
         pairingPollJob?.cancel()
-        pairingOverlay.removeAllViews()
-        pairingOverlay.visibility = View.VISIBLE
-        updateSensitiveOverlayFlagSecure()
-        updateKeepScreenOnFlag()
+        hidePairingOverlay()
+        activeTdLibLoginDialog?.dismiss()
 
-        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
-        val effectiveQrLink = (customQrLink ?: prefs.getString(KEY_TDLIB_QR_LINK, null))
-            ?.takeIf { it.isNotBlank() }
-            ?: run {
-                val randomTokenB64u = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(24))
-                "tg://login?token=$randomTokenB64u"
+        val tdLibManager = TelePortApplication.tdLibManager(this)
+        val loginDialog = TdLibLoginDialog(
+            activity = this,
+            tdLibManager = tdLibManager,
+            onAuthorized = { tgUserId ->
+                setTdlibNativeAuthorized(true)
+                Toast.makeText(
+                    this,
+                    "TDLib Direct-Stream aktiv (Telegram-ID #$tgUserId)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "if(typeof window.__tpOnNativeTdlibReady==='function'){window.__tpOnNativeTdlibReady($tgUserId);}",
+                        null
+                    )
+                    webView.requestFocus()
+                }
+                reloadOrLoadActiveUrl()
+            },
+            onCancelled = {
+                if (::webView.isInitialized) {
+                    webView.requestFocus()
+                }
             }
-
-        val isTv = ServerConfigStore.isTvPlatform(platformName)
-        val outer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(24), dp(22), dp(24), dp(22))
-            layoutParams = LinearLayout.LayoutParams(
-                if (isTv) dp(740) else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val stepBadge = TextView(this).apply {
-            text = "SCHRITT 3 / 3 · TDLIB DIREKT-STREAMING QR-LOGIN"
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val titleView = TextView(this).apply {
-            text = "Telegram Direct-Stream (TDLib) per QR verknüpfen"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(6))
-        }
-        val descView = TextView(this).apply {
-            text = "Öffne Telegram auf deinem Handy → Einstellungen → Geräte → Desktop-Gerät verknüpfen und scanne diesen QR-Code für 4K-ExoPlayer-Direct-Streaming:"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 14f
-            setPadding(0, 0, 0, dp(16))
-        }
-
-        val qrRow = LinearLayout(this).apply {
-            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E3A8A"))
-            }
-            setPadding(dp(18), dp(18), dp(18), dp(18))
-        }
-
-        val qrBmp = LanQrSetupServer.generateQrBitmap(effectiveQrLink, dp(188))
-        val qrImage = ImageView(this).apply {
-            if (qrBmp != null) setImageBitmap(qrBmp)
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(188), dp(188))
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(if (isTv) dp(20) else 0, if (isTv) 0 else dp(12), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val statusTitle = TextView(this).apply {
-            text = if (isTdlibNativeAuthorized()) "Status: TDLib Sitzung aktiv ✓" else "Warte auf Telegram QR-Scan …"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val hintText = TextView(this).apply {
-            val tofuCfg = keystoreVault.getTofuConfig()
-            val apiHint = if (tofuCfg != null) "TOFU gepinnt (API-ID ${tofuCfg.apiId})" else "Zero-Knowledge Hardware-KeyStore aktiv"
-            text = "$apiHint\nKein Passwort oder Telefonnummer am TV nötig."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13.5f
-            setPadding(0, dp(8), 0, 0)
-        }
-
-        infoCol.addView(statusTitle)
-        infoCol.addView(hintText)
-        qrRow.addView(qrImage)
-        qrRow.addView(infoCol)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.START
-            setPadding(0, dp(18), 0, 0)
-        }
-
-        val completeBtn = createCinemaButton("Einrichtung abschließen & App öffnen", primary = true) {
-            setTdlibNativeAuthorized(true)
-            hidePairingOverlay()
-            reloadOrLoadActiveUrl()
-        }
-        val skipBtn = createCinemaButton("Später verknüpfen", primary = false) {
-            hidePairingOverlay()
-            reloadOrLoadActiveUrl()
-        }
-
-        btnRow.addView(completeBtn)
-        btnRow.addView(spaceView(dp(12)))
-        btnRow.addView(skipBtn)
-
-        card.addView(stepBadge)
-        card.addView(titleView)
-        card.addView(descView)
-        card.addView(qrRow)
-        card.addView(btnRow)
-        outer.addView(card)
-        pairingOverlay.addView(outer)
-        completeBtn.requestFocus()
+        )
+        activeTdLibLoginDialog = loginDialog
+        loginDialog.show()
     }
 
     private fun recoverWebViewAfterRendererCrash() {
@@ -1686,6 +1586,10 @@ class MainActivity : Activity() {
             dialog.dismiss()
             showNativeTdlibQrOverlay()
         }
+        val adminUploaderBtn = createCinemaButton("Admin-Uploader & Vault (Step 3.6)", primary = false) {
+            dialog.dismiss()
+            openNativeAdminUploaderAndVaultDialog()
+        }
         val setupBtn = createCinemaButton("Server-URL ändern / QR-Setup", primary = false) {
             dialog.dismiss()
             showServerSetupScreen(canCancel = configuredServerOrigin != null)
@@ -1712,6 +1616,7 @@ class MainActivity : Activity() {
 
         container.addView(sasPairBtn, btnLp(0))
         container.addView(tdlibQrBtn, btnLp(dp(8)))
+        container.addView(adminUploaderBtn, btnLp(dp(8)))
         container.addView(setupBtn, btnLp(dp(8)))
         container.addView(offlineGuiBtn, btnLp(dp(8)))
         container.addView(reloadBtn, btnLp(dp(8)))
@@ -1722,6 +1627,516 @@ class MainActivity : Activity() {
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
         sasPairBtn.requestFocus()
+    }
+
+    /**
+     * Step 3.6 Native Admin-Uploader & Vault Submenu (D-Pad & Touch controllable):
+     * 1. Initialize/provision or unlock/lock the local 32-Byte Ed25519 Admin Key in `AdminLocalPassphraseVault`.
+     * 2. Mode A: Select local video file via SAF (`Intent.ACTION_OPEN_DOCUMENT` + `takePersistableUriPermission`) + metadata + target `channel_id` -> start `TdLibUploadWorker`.
+     * 3. Mode B: Telegram->Telegram Crypted-Mirror conversion for existing unencrypted `media_id`/`source_id` -> start `TdLibUploadWorker`.
+     * 4. Configure Wi-Fi requirement (`NetworkType.UNMETERED`) & Upload rate-limiter (`KB/s`) and inspect/resume open checkpoints.
+     */
+    private fun openNativeAdminUploaderAndVaultDialog() {
+        val dialog = AlertDialog.Builder(this).create()
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        scroll.addView(container)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        fun createSectionHeader(title: String): TextView {
+            return TextView(this).apply {
+                text = title
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(14), 0, dp(6))
+            }
+        }
+
+        fun createInputField(hintText: String, initialValue: String = "", isPassword: Boolean = false, isNumeric: Boolean = false): EditText {
+            return EditText(this).apply {
+                hint = hintText
+                setText(initialValue)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#64748B"))
+                textSize = 14f
+                isSingleLine = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                inputType = when {
+                    isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    isNumeric -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                    else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#060A14"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#334155"))
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Admin-Uploader & Ed25519-Vault"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val vaultStatusView = TextView(this).apply {
+            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity)
+            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked()
+            val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
+            val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
+            text = "Vault: ${if (prov) "Provisioniert" else "Nicht initialisiert"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN (UNMETERED)" else "AUS"} · Bremse: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        container.addView(titleView)
+        container.addView(vaultStatusView)
+
+        // 1. AdminLocalPassphraseVault (32-Byte Ed25519 Key Initialize / Unlock / Lock)
+        container.addView(createSectionHeader("1. Admin Ed25519-Key Vault (PBKDF2 + AndroidKeyStore)"))
+        val adminPrivKeyInput = createInputField(
+            hintText = "Optional: 32-Byte Ed25519 Private-Key (Hex/Base64URL zum Initialisieren)"
+        )
+        val adminPassphraseInput = createInputField(
+            hintText = "Admin-Vault Passphrase (mind. 8 Zeichen)",
+            isPassword = true
+        )
+        val unlockOrInitVaultBtn = createCinemaButton("Vault initialisieren / entsperren", primary = true) {
+            val passStr = adminPassphraseInput.text?.toString().orEmpty()
+            val privKeyStr = adminPrivKeyInput.text?.toString()?.trim().orEmpty()
+            if (passStr.length < 8) {
+                Toast.makeText(this, "Passphrase muss mindestens 8 Zeichen lang sein.", Toast.LENGTH_SHORT).show()
+                return@createCinemaButton
+            }
+            val passChars = passStr.toCharArray()
+            try {
+                if (privKeyStr.isNotEmpty()) {
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminPrivateKey(
+                        context = this,
+                        privateKeyRawOrB64u = privKeyStr,
+                        passphrase = passChars
+                    )
+                    adminPrivKeyInput.setText("")
+                    Toast.makeText(this, "32-Byte Ed25519 Admin-Key initialisiert & im RAM entsperrt ✓", Toast.LENGTH_SHORT).show()
+                } else {
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlock(
+                        context = this,
+                        passphrase = passChars
+                    )
+                    Toast.makeText(this, "Admin-Key Vault im RAM entsperrt ✓", Toast.LENGTH_SHORT).show()
+                }
+                adminPassphraseInput.setText("")
+                dialog.dismiss()
+                openNativeAdminUploaderAndVaultDialog()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Vault-Fehler: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            }
+        }
+        val lockVaultBtn = createCinemaButton("Vault im RAM sperren (Zeroize)", primary = false) {
+            TdLibSinglePassUploader.AdminLocalPassphraseVault.lock()
+            Toast.makeText(this, "Admin-Key im RAM genullt & gesperrt.", Toast.LENGTH_SHORT).show()
+            dialog.dismiss()
+            openNativeAdminUploaderAndVaultDialog()
+        }
+        container.addView(adminPrivKeyInput, btnLp(dp(4)))
+        container.addView(adminPassphraseInput, btnLp(dp(6)))
+        container.addView(unlockOrInitVaultBtn, btnLp(dp(8)))
+        container.addView(lockVaultBtn, btnLp(dp(6)))
+
+        // 2. WLAN-Pflicht (NetworkType.UNMETERED) & Upload-Bremse (KB/s)
+        container.addView(createSectionHeader("2. WLAN-Pflicht (NetworkType.UNMETERED) & Upload-Bremse (KB/s)"))
+        val currentWifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
+        val toggleWifiBtn = createCinemaButton(
+            label = if (currentWifiOnly) "WLAN-Pflicht: AKTIV (NetworkType.UNMETERED) — Umschalten" else "WLAN-Pflicht: AUS (Mobilfunk erlaubt) — Umschalten",
+            primary = false
+        ) {
+            val next = !TdLibUploadWorker.isWifiOnlyRequired(this)
+            TdLibUploadWorker.setWifiOnlyRequired(this, next)
+            Toast.makeText(
+                this,
+                if (next) "WLAN-Pflicht (NetworkType.UNMETERED) aktiviert" else "WLAN-Pflicht deaktiviert",
+                Toast.LENGTH_SHORT
+            ).show()
+            dialog.dismiss()
+            openNativeAdminUploaderAndVaultDialog()
+        }
+        val rateLimitInput = createInputField(
+            hintText = "Upload-Bremse in KB/s (0 = unbegrenzt, z. B. 2048)",
+            initialValue = TdLibUploadWorker.getUploadRateLimitKbps(this).toString(),
+            isNumeric = true
+        )
+        val saveRateLimitBtn = createCinemaButton("Upload-Bremse (KB/s) speichern", primary = false) {
+            val kbps = rateLimitInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            TdLibUploadWorker.setUploadRateLimitKbps(this, kbps)
+            Toast.makeText(
+                this,
+                if (kbps > 0) "Upload-Bremse auf $kbps KB/s gesetzt" else "Upload-Bremse deaktiviert (Unbegrenzt)",
+                Toast.LENGTH_SHORT
+            ).show()
+            dialog.dismiss()
+            openNativeAdminUploaderAndVaultDialog()
+        }
+        container.addView(toggleWifiBtn, btnLp(dp(4)))
+        container.addView(rateLimitInput, btnLp(dp(6)))
+        container.addView(saveRateLimitBtn, btnLp(dp(6)))
+
+        // 3. Modus A (Lokale Videodatei via SAF + Metadaten + Ziel-channel_id -> TdLibUploadWorker)
+        container.addView(createSectionHeader("3. Modus A: Lokale Videodatei (SAF) → Single-Pass Upload"))
+        val safUriStatusView = TextView(this).apply {
+            text = selectedSafVideoUri?.let { "SAF-URI: $it" } ?: "Noch keine lokale Videodatei ausgewählt."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12.5f
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val pickSafBtn = createCinemaButton("Lokale Videodatei auswählen (SAF ACTION_OPEN_DOCUMENT)", primary = false) {
+            safSelectionCallback = { uri ->
+                safUriStatusView.text = "SAF-URI: $uri"
+            }
+            launchSafVideoDocumentPicker()
+        }
+        val modeATmdbInput = createInputField("TMDb-ID (z. B. 550)", isNumeric = true)
+        val modeAMediaTypeInput = createInputField("Medientyp (movie oder series)", initialValue = "movie")
+        val modeASeasonInput = createInputField("Staffel (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
+        val modeAEpisodeInput = createInputField("Episode (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
+        val modeAResolutionInput = createInputField("Auflösung (1080p, 2160p, 720p)", initialValue = "1080p")
+        val modeATitleInput = createInputField("Titel für verschlüsselten Katalog (optional)")
+        val modeAChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
+
+        val startModeABtn = createCinemaButton("Modus A Upload starten (TdLibUploadWorker)", primary = true) {
+            val safUri = selectedSafVideoUri
+            if (safUri == null) {
+                Toast.makeText(this, "Bitte zuerst eine lokale Videodatei über SAF auswählen.", Toast.LENGTH_SHORT).show()
+                return@createCinemaButton
+            }
+            val tmdbId = modeATmdbInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            val mediaType = modeAMediaTypeInput.text?.toString()?.trim()?.lowercase().orEmpty().ifEmpty { "movie" }
+            val season = modeASeasonInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val episode = modeAEpisodeInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val resolution = modeAResolutionInput.text?.toString()?.trim().orEmpty().ifEmpty { "1080p" }
+            val title = modeATitleInput.text?.toString()?.trim().orEmpty()
+            val targetChannelId = modeAChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+
+            if (tmdbId <= 0L || targetChannelId >= -1000000000000L) {
+                Toast.makeText(this, "Gültige TMDb-ID (>0) und Ziel-Channel-ID (-100...) erforderlich.", Toast.LENGTH_LONG).show()
+                return@createCinemaButton
+            }
+            val catalogMetaJson = JSONObject().apply {
+                put("tmdb_id", tmdbId)
+                put("media_type", mediaType)
+                if (title.isNotEmpty()) put("title", title)
+            }.toString()
+            val jobId = "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}"
+            val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
+            TdLibUploadWorker.enqueueUploadJob(
+                context = this,
+                jobId = jobId,
+                mode = TdLibUploadWorker.MODE_LOCAL_SAF,
+                safUriString = safUri.toString(),
+                targetChannelId = targetChannelId,
+                tmdbId = tmdbId,
+                mediaType = mediaType,
+                season = season,
+                episode = episode,
+                resolution = resolution,
+                is4kOr50Fps = resolution.contains("2160") || resolution.contains("4k", ignoreCase = true),
+                catalogMetaJson = catalogMetaJson,
+                wifiOnly = wifiOnly
+            )
+            Toast.makeText(this, "Modus A Upload-Job ($jobId) in WorkManager eingereiht ✓", Toast.LENGTH_LONG).show()
+            dialog.dismiss()
+        }
+        container.addView(safUriStatusView)
+        container.addView(pickSafBtn, btnLp(dp(4)))
+        container.addView(modeATmdbInput, btnLp(dp(6)))
+        container.addView(modeAMediaTypeInput, btnLp(dp(6)))
+        container.addView(modeASeasonInput, btnLp(dp(6)))
+        container.addView(modeAEpisodeInput, btnLp(dp(6)))
+        container.addView(modeAResolutionInput, btnLp(dp(6)))
+        container.addView(modeATitleInput, btnLp(dp(6)))
+        container.addView(modeAChannelInput, btnLp(dp(6)))
+        container.addView(startModeABtn, btnLp(dp(8)))
+
+        // 4. Modus B (Telegram -> Telegram Crypted-Mirror-Konvertierung für bestehende media_id/source_id)
+        container.addView(createSectionHeader("4. Modus B: Telegram→Telegram Crypted-Mirror"))
+        val modeBMediaIdInput = createInputField("Bestehende media_id (z. B. m_550 oder tv_1399)")
+        val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste Quelle)")
+        val modeBSourceChatInput = createInputField("Alternativ: Quell-Chat-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
+        val modeBSourceMsgInput = createInputField("Alternativ: Quell-TDLib-Message-ID", isNumeric = true)
+        val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
+
+        val startModeBBtn = createCinemaButton("Modus B Crypted-Mirror starten (TdLibUploadWorker)", primary = true) {
+            val mediaIdRaw = modeBMediaIdInput.text?.toString()?.trim().orEmpty()
+            val sourceIdRaw = modeBSourceIdInput.text?.toString()?.trim().orEmpty()
+            val fallbackChatId = modeBSourceChatInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            val fallbackMsgId = modeBSourceMsgInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            val targetChannelId = modeBTargetChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+
+            if (targetChannelId >= -1000000000000L) {
+                Toast.makeText(this, "Bitte eine gültige Ziel-Channel-ID (-100...) angeben.", Toast.LENGTH_LONG).show()
+                return@createCinemaButton
+            }
+
+            val resultJson = enqueueModeBMirrorJobFromInputs(
+                mediaId = mediaIdRaw,
+                sourceId = sourceIdRaw,
+                fallbackSourceChatId = fallbackChatId,
+                fallbackSourceTdlibMessageId = fallbackMsgId,
+                targetChannelId = targetChannelId
+            )
+            if (resultJson.optBoolean("ok", false)) {
+                Toast.makeText(
+                    this,
+                    "Modus B Crypted-Mirror (${resultJson.optString("job_id")}) gestartet ✓",
+                    Toast.LENGTH_LONG
+                ).show()
+                dialog.dismiss()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Modus B Fehler: ${resultJson.optString("error")}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        container.addView(modeBMediaIdInput, btnLp(dp(4)))
+        container.addView(modeBSourceIdInput, btnLp(dp(6)))
+        container.addView(modeBSourceChatInput, btnLp(dp(6)))
+        container.addView(modeBSourceMsgInput, btnLp(dp(6)))
+        container.addView(modeBTargetChannelInput, btnLp(dp(6)))
+        container.addView(startModeBBtn, btnLp(dp(8)))
+
+        // 5. Offene Resume-Checkpoints einsehen & fortsetzen
+        container.addView(createSectionHeader("5. Offene Upload-Resume-Checkpoints"))
+        val uploader = TdLibSinglePassUploader(this)
+        val checkpoints = try {
+            uploader.listActiveCheckpoints()
+        } catch (_e: Exception) {
+            emptyList()
+        }
+        if (checkpoints.isEmpty()) {
+            val emptyCpView = TextView(this).apply {
+                text = "Keine offenen Resume-Checkpoints vorhanden."
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 13f
+                setPadding(0, dp(2), 0, dp(8))
+            }
+            container.addView(emptyCpView)
+        } else {
+            for (cp in checkpoints) {
+                val cpInfo = TextView(this).apply {
+                    text = "• Job: ${cp.jobId} (${cp.mode})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/${cp.totalChunks} · Ziel: ${cp.targetChannelId}"
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    textSize = 12.5f
+                    setPadding(0, dp(6), 0, dp(4))
+                }
+                val resumeBtn = createCinemaButton("Checkpoint fortsetzen (${cp.jobId.take(18)})", primary = true) {
+                    resumeUploadCheckpointById(cp.jobId)
+                    Toast.makeText(this, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                }
+                val deleteBtn = createCinemaButton("Checkpoint verwerfen", primary = false) {
+                    uploader.deleteCheckpoint(cp.jobId)
+                    Toast.makeText(this, "Checkpoint ${cp.jobId} gelöscht.", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                    openNativeAdminUploaderAndVaultDialog()
+                }
+                container.addView(cpInfo)
+                container.addView(resumeBtn, btnLp(dp(4)))
+                container.addView(deleteBtn, btnLp(dp(4)))
+            }
+        }
+
+        val closeSubmenuBtn = createCinemaButton("Schließen", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(closeSubmenuBtn, btnLp(dp(14)))
+
+        dialog.setView(scroll)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        unlockOrInitVaultBtn.requestFocus()
+    }
+
+    private fun launchSafVideoDocumentPicker() {
+        try {
+            val intent = TdLibSinglePassUploader.createSafOpenDocumentIntent()
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_CODE_SAF_VIDEO_PICK)
+        } catch (e: Exception) {
+            Toast.makeText(this, "SAF-Dateiauswahl konnte nicht geöffnet werden: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CODE_SAF_VIDEO_PICK && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_e: Exception) {
+                TdLibSinglePassUploader.takePersistableReadPermission(this, uri)
+            }
+            selectedSafVideoUri = uri
+            safSelectionCallback?.invoke(uri)
+            if (::webView.isInitialized) {
+                val safeUriStr = JSONObject.quote(uri.toString())
+                webView.evaluateJavascript(
+                    "if(typeof window.__tpOnNativeSafVideoSelected==='function'){window.__tpOnNativeSafVideoSelected($safeUriStr);}",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun enqueueModeBMirrorJobFromInputs(
+        mediaId: String,
+        sourceId: String,
+        fallbackSourceChatId: Long,
+        fallbackSourceTdlibMessageId: Long,
+        targetChannelId: Long,
+        explicitMirrorChunksJson: String? = null
+    ): JSONObject {
+        return try {
+            var resolvedTmdbId = 0L
+            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_")) "series" else "movie"
+            var resolvedSeason = 0
+            var resolvedEpisode = 0
+            var resolvedResolution = "1080p"
+            var mirrorSpecArray = JSONArray()
+
+            if (!explicitMirrorChunksJson.isNullOrBlank()) {
+                mirrorSpecArray = JSONArray(explicitMirrorChunksJson)
+            } else if (mediaId.isNotBlank()) {
+                val numericPart = mediaId.substringAfter("_", "").toLongOrNull()
+                if (numericPart != null && numericPart > 0L) {
+                    resolvedTmdbId = numericPart
+                }
+                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
+                val detailObj = JSONObject(detailJsonStr)
+                if (detailObj.optBoolean("ok", false)) {
+                    resolvedTmdbId = detailObj.optLong("tmdb_id", resolvedTmdbId)
+                    resolvedMediaType = detailObj.optString("media_type", resolvedMediaType)
+                    val sourcesArr = detailObj.optJSONArray("sources") ?: JSONArray()
+                    for (i in 0 until sourcesArr.length()) {
+                        val row = sourcesArr.optJSONObject(i) ?: continue
+                        resolvedSeason = row.optInt("season", resolvedSeason)
+                        resolvedEpisode = row.optInt("episode", resolvedEpisode)
+                        val innerSources = row.optJSONArray("sources") ?: continue
+                        for (j in 0 until innerSources.length()) {
+                            val src = innerSources.optJSONObject(j) ?: continue
+                            val candidateSourceId = src.optString("source_id", "")
+                            if (sourceId.isNotBlank() && candidateSourceId != sourceId) continue
+                            resolvedResolution = src.optString("resolution", resolvedResolution)
+                            val chunksArr = src.optJSONArray("chunks") ?: JSONArray()
+                            for (k in 0 until chunksArr.length()) {
+                                val ch = chunksArr.optJSONObject(k) ?: continue
+                                val srcChatId = ch.optLong("source_chat_id", ch.optLong("channel_id", fallbackSourceChatId))
+                                val tdMsgId = ch.optLong("tdlib_message_id", ch.optLong("bot_api_message_id", fallbackSourceTdlibMessageId))
+                                if (srcChatId != 0L && tdMsgId > 0L) {
+                                    mirrorSpecArray.put(JSONObject().apply {
+                                        put("source_chat_id", srcChatId)
+                                        put("source_tdlib_message_id", tdMsgId)
+                                        put("expected_size", ch.optLong("size", 0L))
+                                    })
+                                }
+                            }
+                            if (mirrorSpecArray.length() > 0) break
+                        }
+                        if (mirrorSpecArray.length() > 0) break
+                    }
+                }
+            }
+
+            if (mirrorSpecArray.length() == 0 && fallbackSourceChatId != 0L && fallbackSourceTdlibMessageId > 0L) {
+                mirrorSpecArray.put(JSONObject().apply {
+                    put("source_chat_id", fallbackSourceChatId)
+                    put("source_tdlib_message_id", fallbackSourceTdlibMessageId)
+                    put("expected_size", 0L)
+                })
+            }
+
+            if (mirrorSpecArray.length() == 0) {
+                return JSONObject().put("ok", false).put("error", "Keine Quell-Chunks für Modus B gefunden.")
+            }
+            if (resolvedTmdbId <= 0L) {
+                resolvedTmdbId = mediaId.filter { it.isDigit() }.toLongOrNull() ?: 1L
+            }
+
+            val jobId = "mirror_${resolvedMediaType}_${resolvedTmdbId}_${System.currentTimeMillis()}"
+            val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
+            TdLibUploadWorker.enqueueUploadJob(
+                context = this,
+                jobId = jobId,
+                mode = TdLibUploadWorker.MODE_TELEGRAM_MIRROR,
+                mirrorSpecJson = mirrorSpecArray.toString(),
+                targetChannelId = targetChannelId,
+                tmdbId = resolvedTmdbId,
+                mediaType = resolvedMediaType,
+                season = resolvedSeason,
+                episode = resolvedEpisode,
+                resolution = resolvedResolution,
+                wifiOnly = wifiOnly
+            )
+            JSONObject()
+                .put("ok", true)
+                .put("job_id", jobId)
+                .put("chunks_count", mirrorSpecArray.length())
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen")
+        }
+    }
+
+    private fun resumeUploadCheckpointById(jobId: String): Boolean {
+        val uploader = TdLibSinglePassUploader(this)
+        val cp = uploader.loadCheckpoint(jobId) ?: return false
+        val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
+        TdLibUploadWorker.enqueueUploadJob(
+            context = this,
+            jobId = cp.jobId,
+            mode = cp.mode,
+            safUriString = cp.localSafUri,
+            mirrorSpecJson = cp.mirrorSourceJson,
+            targetChannelId = cp.targetChannelId,
+            tmdbId = cp.tmdbId,
+            mediaType = cp.mediaType,
+            season = cp.season,
+            episode = cp.episode,
+            resolution = cp.resolution,
+            container = cp.container,
+            videoCodec = cp.videoCodec,
+            audioCodec = cp.audioCodec,
+            durationSec = cp.durationSec,
+            is4kOr50Fps = cp.is4kOr50Fps,
+            zone = cp.zone,
+            accountSlot = cp.accountSlot,
+            dcId = cp.dcId,
+            wifiOnly = wifiOnly
+        )
+        return true
     }
 
     private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
@@ -2023,6 +2438,8 @@ class MainActivity : Activity() {
         cancelScheduledAutoRetry()
         pairingPollJob?.cancel()
         deltaSyncJob?.cancel()
+        activeTdLibLoginDialog?.dismiss()
+        activeTdLibLoginDialog = null
         activityScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         setupQrHostRef = null
@@ -2135,6 +2552,205 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) return@post
                 showNativeTdlibQrOverlay()
             }
+        }
+
+        /**
+         * Opens the native Step 3.6 Admin-Uploader & Vault dialog (D-Pad & Touch controllable).
+         */
+        @JavascriptInterface
+        fun openAdminUploaderDialog() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeAdminUploaderAndVaultDialog()
+            }
+        }
+
+        /**
+         * Returns the current Step 3.6 Admin-Vault, Upload Rate-Limiter, Wi-Fi constraint,
+         * selected SAF URI, and open resume checkpoints as JSON.
+         */
+        @JavascriptInterface
+        fun getAdminUploaderStatusJson(): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val uploader = TdLibSinglePassUploader(this@MainActivity)
+                val checkpointsArr = JSONArray()
+                for (cp in uploader.listActiveCheckpoints()) {
+                    checkpointsArr.put(JSONObject().apply {
+                        put("job_id", cp.jobId)
+                        put("mode", cp.mode)
+                        put("media_id", cp.mediaId)
+                        put("tmdb_id", cp.tmdbId)
+                        put("media_type", cp.mediaType)
+                        put("season", cp.season)
+                        put("episode", cp.episode)
+                        put("target_channel_id", cp.targetChannelId)
+                        put("confirmed_chunks", cp.confirmedChunks.size)
+                        put("total_chunks", cp.totalChunks)
+                    })
+                }
+                JSONObject().apply {
+                    put("ok", true)
+                    put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity))
+                    put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked())
+                    put("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
+                    put("rate_limit_kbps", TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity))
+                    put("selected_saf_uri", selectedSafVideoUri?.toString().orEmpty())
+                    put("checkpoints", checkpointsArr)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Statusfehler").toString()
+            }
+        }
+
+        /**
+         * Initializes/provisions (when `privateKeyRawOrB64u` is non-blank) or unlocks the local
+         * 32-Byte Ed25519 Admin Key in `AdminLocalPassphraseVault`.
+         */
+        @JavascriptInterface
+        fun provisionOrUnlockAdminVault(passphrase: String?, privateKeyRawOrB64u: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val passChars = (passphrase ?: "").toCharArray()
+                val privKey = (privateKeyRawOrB64u ?: "").trim()
+                if (privKey.isNotEmpty()) {
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminPrivateKey(
+                        context = this@MainActivity,
+                        privateKeyRawOrB64u = privKey,
+                        passphrase = passChars
+                    )
+                } else {
+                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlock(
+                        context = this@MainActivity,
+                        passphrase = passChars
+                    )
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.isProvisioned(this@MainActivity))
+                    .put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlocked())
+                    .toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Vault-Fehler").toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun lockAdminVault(): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            TdLibSinglePassUploader.AdminLocalPassphraseVault.lock()
+            return true
+        }
+
+        @JavascriptInterface
+        fun setUploadWifiOnly(wifiOnly: Boolean): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            TdLibUploadWorker.setWifiOnlyRequired(this@MainActivity, wifiOnly)
+            return TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setUploadRateLimitKbps(kbps: Int): Int {
+            if (!isTrustedBridgeOrigin()) return 0
+            TdLibUploadWorker.setUploadRateLimitKbps(this@MainActivity, kbps.coerceAtLeast(0))
+            return TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun pickSafVideoForModeA() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                launchSafVideoDocumentPicker()
+            }
+        }
+
+        /**
+         * Enqueues a Mode A (Local SAF Video -> Single-Pass AES-256-CTR Upload) job via `TdLibUploadWorker`.
+         */
+        @JavascriptInterface
+        fun startModeASafUpload(specJson: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val spec = JSONObject((specJson ?: "{}").trim())
+                val safUriStr = spec.optString("saf_uri", "").trim()
+                    .ifEmpty { selectedSafVideoUri?.toString().orEmpty() }
+                if (safUriStr.isEmpty()) {
+                    return JSONObject().put("ok", false).put("error", "Keine SAF-Videodatei ausgewählt.").toString()
+                }
+                val tmdbId = spec.optLong("tmdb_id", 0L)
+                val mediaType = spec.optString("media_type", "movie").trim().ifEmpty { "movie" }
+                val season = spec.optInt("season", 0).coerceAtLeast(0)
+                val episode = spec.optInt("episode", 0).coerceAtLeast(0)
+                val resolution = spec.optString("resolution", "1080p").trim().ifEmpty { "1080p" }
+                val targetChannelId = spec.optLong("target_channel_id", spec.optLong("channel_id", 0L))
+                val catalogMetaJson = spec.optJSONObject("catalog_meta")?.toString()
+                    ?: JSONObject().put("tmdb_id", tmdbId).put("media_type", mediaType).toString()
+                val jobId = spec.optString("job_id", "").trim()
+                    .ifEmpty { "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}" }
+                val wifiOnly = spec.optBoolean("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
+
+                TdLibUploadWorker.enqueueUploadJob(
+                    context = this@MainActivity,
+                    jobId = jobId,
+                    mode = TdLibUploadWorker.MODE_LOCAL_SAF,
+                    safUriString = safUriStr,
+                    targetChannelId = targetChannelId,
+                    tmdbId = tmdbId,
+                    mediaType = mediaType,
+                    season = season,
+                    episode = episode,
+                    resolution = resolution,
+                    is4kOr50Fps = resolution.contains("2160") || resolution.contains("4k", ignoreCase = true),
+                    catalogMetaJson = catalogMetaJson,
+                    wifiOnly = wifiOnly
+                )
+                JSONObject().put("ok", true).put("job_id", jobId).toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus A Start fehlgeschlagen").toString()
+            }
+        }
+
+        /**
+         * Enqueues a Mode B (Telegram -> Telegram Crypted-Mirror conversion) job via `TdLibUploadWorker`.
+         */
+        @JavascriptInterface
+        fun startModeBMirrorUpload(specJson: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val spec = JSONObject((specJson ?: "{}").trim())
+                val mediaId = spec.optString("media_id", "").trim()
+                val sourceId = spec.optString("source_id", "").trim()
+                val fallbackChatId = spec.optLong("source_chat_id", 0L)
+                val fallbackMsgId = spec.optLong("source_tdlib_message_id", 0L)
+                val targetChannelId = spec.optLong("target_channel_id", spec.optLong("channel_id", 0L))
+                val explicitChunks = spec.optJSONArray("chunks")?.toString()
+                enqueueModeBMirrorJobFromInputs(
+                    mediaId = mediaId,
+                    sourceId = sourceId,
+                    fallbackSourceChatId = fallbackChatId,
+                    fallbackSourceTdlibMessageId = fallbackMsgId,
+                    targetChannelId = targetChannelId,
+                    explicitMirrorChunksJson = explicitChunks
+                ).toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen").toString()
+            }
+        }
+
+        /**
+         * Resumes an open encrypted upload checkpoint by `jobId` via `TdLibUploadWorker`.
+         */
+        @JavascriptInterface
+        fun resumeUploadCheckpoint(jobId: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            val id = (jobId ?: "").trim()
+            if (id.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "job_id fehlt").toString()
+            }
+            val ok = resumeUploadCheckpointById(id)
+            return JSONObject().put("ok", ok).put("job_id", id).toString()
         }
 
         /**

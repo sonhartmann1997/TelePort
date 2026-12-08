@@ -4707,4 +4707,3 @@
         border-color: #059669;
         color: #065f46;
       }
-

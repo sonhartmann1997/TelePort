@@ -1438,6 +1438,16 @@ class TdLibSinglePassUploader(
                 if (clientBaseRevisionId > 0L) {
                     put("client_base_revision_id", clientBaseRevisionId)
                 }
+                put("storage_channels", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("channel_id", checkpoint.targetChannelId.toString())
+                        put("role", "storage")
+                        put("zone", checkpoint.zone)
+                        put("account_slot", checkpoint.accountSlot)
+                        put("dc_id", checkpoint.dcId)
+                        put("is_active", 1)
+                    })
+                })
                 put("media_catalog", JSONArray().apply {
                     put(JSONObject().apply {
                         put("media_id", checkpoint.mediaId)
@@ -1467,11 +1477,13 @@ class TdLibSinglePassUploader(
                             put("source_id", checkpoint.sourceId)
                             put("chunk_index", c.chunkIndex)
                             put("channel_id", c.channelId.toString())
+                            put("message_id", c.botApiMessageId)
                             put("bot_api_message_id", c.botApiMessageId)
                             put("tdlib_message_id", c.tdlibMessageId)
                             put("byte_offset", c.offset)
                             put("byte_size", c.size)
                             put("sha256", c.sha256)
+                            put("updated_at", nowMs)
                         })
                     }
                 })
@@ -1479,7 +1491,7 @@ class TdLibSinglePassUploader(
 
             val rawBodyBytes = batchPayload.toString().toByteArray(Charsets.UTF_8)
             val endpointPath = "/api/v1/admin/batch"
-            val timestampMs = authClient.currentAdjustedServerTimeMs()
+            val timestampMs = authClient.adjustedCurrentTimeMillis()
             val nonce = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(18))
 
             // 4. Canonical Admin Ed25519 signature (CONTRACT.md §5.1.3)
@@ -1491,7 +1503,7 @@ class TdLibSinglePassUploader(
                 nonce = nonce
             )
 
-            val baseUrl = ServerConfigStore.getServerUrl(appContext)
+            val baseUrl = ServerConfigStore.getActiveUrl(appContext)
                 ?: throw IllegalStateException("Keine Server-URL konfiguriert.")
             val fullUrl = baseUrl.trimEnd('/') + endpointPath
 

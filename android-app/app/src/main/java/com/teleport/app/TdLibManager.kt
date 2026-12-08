@@ -623,6 +623,19 @@ class TdLibManager private constructor(
     // 6. Post-Auth Ready Flow: Second-Account Registration, Snapshot & Janitor
     // =========================================================================
 
+    /**
+     * Returns the cached `loggedInTgUserId` if already known (> 0L), or queries `TdApi.GetMe()`
+     * once, caches the user ID, and ensures secondary delivery-target registration.
+     */
+    suspend fun ensureLoggedInTgUserId(): Long = withContext(Dispatchers.IO) {
+        val cached = loggedInTgUserId.get()
+        if (cached > 0L) return@withContext cached
+        val me = executeTdFunction<TdApi.User>(TdApi.GetMe(), methodKey = "getMe")
+        loggedInTgUserId.set(me.id)
+        registerSecondaryAccountDeliveryTargetOnce(me.id)
+        me.id
+    }
+
     private suspend fun onAuthorizationStateReady() {
         try {
             val me = executeTdFunction<TdApi.User>(TdApi.GetMe(), methodKey = "getMe")

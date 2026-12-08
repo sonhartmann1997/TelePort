@@ -1360,7 +1360,7 @@
     ) {
       return globalThis.__WEBHOOK_SECURITY_CONFIG_CACHE;
     }
-    const envSecret = sanitizeWebhookSecretToken(env?.TELEGRAM_WEBHOOK_SECRET || env?.WEBHOOK_SECRET || "");
+    const envSecret = sanitizeWebhookSecretToken(env?.WEBHOOK_SECRET_TOKEN || env?.WEBHOOK_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || "");
     let secretToken = envSecret;
     let previousSecretToken = "";
     let previousSecretExpiresAt = 0;
@@ -1544,7 +1544,7 @@
     }
 
     const now = Date.now();
-    const envSecret = sanitizeWebhookSecretToken(env?.TELEGRAM_WEBHOOK_SECRET || env?.WEBHOOK_SECRET || "");
+    const envSecret = sanitizeWebhookSecretToken(env?.WEBHOOK_SECRET_TOKEN || env?.WEBHOOK_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || "");
     const payload = {
       secretToken: cleanToken,
       previousSecretToken,

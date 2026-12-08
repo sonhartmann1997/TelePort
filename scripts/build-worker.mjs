@@ -618,6 +618,18 @@ export function splitWorkerIntoModules(sourceCode) {
           }
         }
       }
+    } else if (dept.id === '09-tma-api-worker-export') {
+      const splitIdx = deptLines.findIndex((l) => l.startsWith('const{_wexp,computeLightweightEtag,'));
+      if (splitIdx > 1) {
+        const coreHeader = '  // @DEPARTMENT: 09-0-teleport-v1-core | 9.0 TelePort V1 Core Engine (Zero-Knowledge Auth, Ed25519 Admin Gate, Delta-Sync & Bot-Fallback)';
+        const coreContent = [coreHeader, ...deptLines.slice(1, splitIdx)].join('\n').trimEnd() + '\n';
+        const exportContent = [header, ...deptLines.slice(splitIdx)].join('\n').trimEnd() + '\n';
+        fs.writeFileSync(path.join(modulesDir, '09-0-teleport-v1-core.js'), coreContent, 'utf8');
+        fs.writeFileSync(path.join(modulesDir, '09-tma-api-worker-export.js'), exportContent, 'utf8');
+      } else {
+        const content = deptLines.join('\n').trimEnd() + '\n';
+        fs.writeFileSync(path.join(modulesDir, `${dept.id}.js`), content, 'utf8');
+      }
     } else {
       const content = deptLines.join('\n').trimEnd() + '\n';
       fs.writeFileSync(path.join(modulesDir, `${dept.id}.js`), content, 'utf8');

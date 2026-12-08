@@ -281,8 +281,8 @@ class WatchProgressSyncWorker(
                             )
                             val decryptedServerJson = TeleportCrypto.decryptGcmEnvelope(
                                 envelopeB64u = serverEncB64u,
-                                key32 = userPrivateKey,
-                                aadString = serverAad
+                                masterKey = userPrivateKey,
+                                aad = serverAad
                             )
                             val parsedServerState = JSONObject(decryptedServerJson)
                             val stateTs = parsedServerState.optLong("updated_at", 0L)

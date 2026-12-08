@@ -199,6 +199,25 @@ class TeleportAuthClient(
 
     fun adjustedCurrentTimeMillis(): Long = System.currentTimeMillis() + getServerTimeOffsetMs()
 
+    /**
+     * Parses an HTTP `Date` header (RFC 1123 / IMF-fixdate) and updates the server clock-skew offset.
+     */
+    fun recordServerDateHeader(dateHeader: String?) {
+        val raw = dateHeader?.trim().orEmpty()
+        if (raw.isEmpty()) return
+        try {
+            val sdf = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("GMT")
+            }
+            val parsedMs = sdf.parse(raw)?.time ?: 0L
+            if (parsedMs > 0L) {
+                updateClockOffsetFromServerTime(parsedMs)
+            }
+        } catch (_e: Exception) {
+            // Ignore malformed Date headers
+        }
+    }
+
     private fun resolveOriginOrThrow(explicitServerUrl: String? = null): String {
         val raw = explicitServerUrl ?: ServerConfigStore.getActiveUrl(appContext)
         return ServerConfigStore.extractOrigin(raw)
@@ -688,6 +707,7 @@ class TeleportAuthClient(
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         val payload = JSONObject().apply {
+            put("delivery_tg_id", tgUserId.toString())
             put("tg_user_id", tgUserId.toString())
             put("delivery_tg_user_id", tgUserId.toString())
             put("device_id", identity.deviceId)
@@ -718,7 +738,7 @@ class TeleportAuthClient(
         val token = keystoreVault.getSessionToken() ?: authenticateWithEd25519Challenge(serverUrl).sessionToken
 
         val request = Request.Builder()
-            .url("$origin/api/v1/keys/envelopes?device_id=${identity.deviceId}")
+            .url("$origin/api/v1/envelopes/self?device_id=${identity.deviceId}")
             .get()
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $token")
@@ -727,22 +747,70 @@ class TeleportAuthClient(
             .build()
 
         httpClient.newCall(request).execute().use { response ->
+            recordServerDateHeader(response.header("Date"))
             val bodyStr = response.body?.string().orEmpty()
             if (response.isSuccessful && bodyStr.isNotBlank()) {
                 val json = JSONObject(bodyStr)
                 val currentKv = json.optInt("current_key_version", 1)
-                val wrappedObj = json.optJSONObject("wrapped_app_keys")
-                    ?: json.optJSONObject("wrapped_app_keys_b64u")
-                    ?: json.optJSONObject("envelopes")
-                if (wrappedObj != null) {
-                    val unwrapped = unwrapAppKeysMap(
-                        wrappedAppKeysObj = wrappedObj,
-                        myEncPrivateKey32 = identity.x25519PrivateKey,
-                        userHash = userHash,
-                        deviceId = identity.deviceId
+                val unwrapped = mutableMapOf<Int, ByteArray>()
+
+                val envelopesArray = json.optJSONArray("envelopes")
+                if (envelopesArray != null) {
+                    for (i in 0 until envelopesArray.length()) {
+                        val item = envelopesArray.optJSONObject(i) ?: continue
+                        val kv = item.optInt("key_version", 0)
+                        val wrappedB64u = item.optString("wrapped_app_key_b64u", "").trim()
+                        if (kv >= 1 && wrappedB64u.isNotEmpty()) {
+                            val keyBytes = TeleportCrypto.unwrapKeyX25519(
+                                wrappedEnvelopeB64u = wrappedB64u,
+                                myEncPrivateKey32 = identity.x25519PrivateKey,
+                                userHash = userHash,
+                                deviceId = identity.deviceId,
+                                keySlot = kv.toString()
+                            )
+                            unwrapped[kv] = keyBytes
+                        }
+                    }
+                } else {
+                    val wrappedObj = json.optJSONObject("wrapped_app_keys")
+                        ?: json.optJSONObject("wrapped_app_keys_b64u")
+                        ?: json.optJSONObject("envelopes")
+                    if (wrappedObj != null) {
+                        unwrapped.putAll(
+                            unwrapAppKeysMap(
+                                wrappedAppKeysObj = wrappedObj,
+                                myEncPrivateKey32 = identity.x25519PrivateKey,
+                                userHash = userHash,
+                                deviceId = identity.deviceId
+                            )
+                        )
+                    }
+                }
+
+                val wrappedUserKeyB64u = json.optString("wrapped_user_key_b64u", "").trim()
+                val unwrappedUserPrivateKey = if (wrappedUserKeyB64u.isNotEmpty()) {
+                    try {
+                        TeleportCrypto.unwrapKeyX25519(
+                            wrappedEnvelopeB64u = wrappedUserKeyB64u,
+                            myEncPrivateKey32 = identity.x25519PrivateKey,
+                            userHash = userHash,
+                            deviceId = identity.deviceId,
+                            keySlot = TeleportCrypto.KEY_SLOT_USER
+                        )
+                    } catch (_e: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                if (unwrapped.isNotEmpty() || unwrappedUserPrivateKey != null) {
+                    keystoreVault.saveLiveAppKeys(
+                        newAppKeys = unwrapped,
+                        currentKeyVersion = currentKv,
+                        unwrappedUserPrivateKey = unwrappedUserPrivateKey
                     )
                     if (unwrapped.isNotEmpty()) {
-                        keystoreVault.saveLiveAppKeys(unwrapped, currentKv)
                         return@withContext unwrapped
                     }
                 }
@@ -752,6 +820,36 @@ class TeleportAuthClient(
         // Fallback: re-run Ed25519 challenge-verify which refreshes session + key envelopes
         authenticateWithEd25519Challenge(serverUrl)
         keystoreVault.getAllLiveAppKeys()
+    }
+
+    /**
+     * Convenience overload accepting a relative `path` (e.g. `"/api/stream/request-chunk"`)
+     * and serialized `bodyJson` string, resolving the active server origin automatically.
+     */
+    suspend fun executeAuthenticatedRequestWithAutoRetry(
+        method: String,
+        path: String,
+        bodyJson: String? = null,
+        serverUrl: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        onKeyVersionStaleReencrypt: ((newKeyVersion: Int) -> JSONObject?)? = null
+    ): ApiResponse {
+        val origin = resolveOriginOrThrow(serverUrl)
+        val fullUrl = if (path.startsWith("http://") || path.startsWith("https://")) {
+            path
+        } else {
+            val normalizedPath = if (path.startsWith("/")) path else "/$path"
+            "$origin$normalizedPath"
+        }
+        val payloadObj = if (!bodyJson.isNullOrBlank()) JSONObject(bodyJson) else null
+        return executeAuthenticatedRequestWithAutoRetry(
+            method = method,
+            url = fullUrl,
+            payload = payloadObj,
+            serverUrl = serverUrl,
+            extraHeaders = extraHeaders,
+            onKeyVersionStaleReencrypt = onKeyVersionStaleReencrypt
+        )
     }
 
     /**
@@ -851,6 +949,7 @@ class TeleportAuthClient(
         }
 
         httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            recordServerDateHeader(response.header("Date"))
             val bodyStr = response.body?.string().orEmpty()
             val parsedJson = if (bodyStr.trim().startsWith("{")) {
                 try {

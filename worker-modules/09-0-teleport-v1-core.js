@@ -1,4 +1,4 @@
-// @DEPARTMENT: 09-tma-api-worker-export | 9. TMA Backend-API Router, Series-Health & Worker-Export
+  // @DEPARTMENT: 09-0-teleport-v1-core | 9.0 TelePort V1 Core Engine (Zero-Knowledge Auth, Ed25519 Admin Gate, Delta-Sync & Bot-Fallback)
 // @ANCHOR: TMA_BACKEND_API
 
 const TP_V1_CORS_ALLOW_HEADERS =
@@ -183,24 +183,38 @@ function tpV1JsonResponse(request, url, env, payload, status = 200, extraHeaders
   });
 }
 
-function tpV1GetSessionSecret(env) {
-  return String(
-    env?.TELEPORT_SESSION_SECRET ||
-      env?.USER_ID_PEPPER ||
-      env?.BOT_TOKEN ||
-      env?.TELEGRAM_BOT_TOKEN ||
-      "tp_v1_fallback_isolate_secret"
-  );
+function tpV1GetUserIdPepper(env) {
+  const pepper = String(env?.USER_ID_PEPPER || env?.USER_HASH_PEPPER || "").trim();
+  if (!pepper) {
+    const err = new Error("SERVER_MISCONFIGURED_PEPPER");
+    err.code = "SERVER_MISCONFIGURED_PEPPER";
+    err.status = 500;
+    throw err;
+  }
+  return pepper;
 }
 
-function tpV1GetUserIdPepper(env) {
+function tpV1GetSessionSecret(env) {
+  const secret = String(
+    env?.TELEPORT_SESSION_SECRET ||
+      env?.SESSION_HMAC_SECRET ||
+      env?.USER_ID_PEPPER ||
+      env?.USER_HASH_PEPPER ||
+      ""
+  ).trim();
+  if (!secret) {
+    return tpV1GetUserIdPepper(env);
+  }
+  return secret;
+}
+
+function tpV1GetWebhookSecret(env) {
   return String(
-    env?.USER_ID_PEPPER ||
-      env?.TELEPORT_USER_PEPPER ||
-      env?.BOT_TOKEN ||
-      env?.TELEGRAM_BOT_TOKEN ||
-      "tp_v1_default_user_pepper"
-  );
+    env?.WEBHOOK_SECRET_TOKEN ||
+      env?.WEBHOOK_SECRET ||
+      env?.TELEGRAM_WEBHOOK_SECRET ||
+      ""
+  ).trim();
 }
 
 async function tpV1ComputeUserHash(env, telegramUserId) {
@@ -600,18 +614,9 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
   if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > 60000) {
     return { ok: false, status: 401, error: "ADMIN_TIMESTAMP_OUT_OF_WINDOW" };
   }
-  let adminPubKey = String(
+  const adminPubKey = String(
     env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
   ).trim();
-  if (!adminPubKey && rawDb) {
-    try {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const meta = await rawDb
-        .prepare("SELECT ingest_pub_key FROM system_meta WHERE id = 1")
-        .first();
-      adminPubKey = String(meta?.ingest_pub_key || "").trim();
-    } catch {}
-  }
   if (!adminPubKey) {
     return { ok: false, status: 503, error: "ADMIN_PUBLIC_KEY_NOT_CONFIGURED" };
   }
@@ -642,11 +647,33 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
 }
 
 async function handleTeleportV1CoreRequest(request, url, env, ctx) {
+  try {
+    return await handleTeleportV1CoreRequestInner(request, url, env, ctx);
+  } catch (err) {
+    if (
+      err?.code === "SERVER_MISCONFIGURED_PEPPER" ||
+      err?.message === "SERVER_MISCONFIGURED_PEPPER"
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SERVER_MISCONFIGURED_PEPPER" },
+        500
+      );
+    }
+    throw err;
+  }
+}
+
+async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
   // Webhook Clone Guard: never consume the original request body on POST / or POST /webhook
-  if (method === "POST" && (pathname === "/" || pathname === "/webhook")) {
+  if (method === "POST" && (pathname === "/" || pathname === "/webhook" || pathname === "/webhook/")) {
+    const expectedWebhookSecret = tpV1GetWebhookSecret(env);
+    void expectedWebhookSecret;
     try {
       const clonedPayload = await request.clone().json();
       void clonedPayload;
@@ -1762,11 +1789,18 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
       const storageChannels = Array.isArray(body?.storage_channels)
         ? body.storage_channels
         : [];
-      const catalogItems = Array.isArray(body?.catalog_items)
-        ? body.catalog_items
-        : [];
-      const sourceItems = Array.isArray(body?.source_items)
-        ? body.source_items
+      const catalogItems = Array.isArray(body?.media_catalog)
+        ? body.media_catalog
+        : Array.isArray(body?.catalog_items)
+          ? body.catalog_items
+          : [];
+      const sourceItems = Array.isArray(body?.media_sources)
+        ? body.media_sources
+        : Array.isArray(body?.source_items)
+          ? body.source_items
+          : [];
+      const activeStreamChunks = Array.isArray(body?.active_stream_chunks)
+        ? body.active_stream_chunks
         : [];
 
       const now = Date.now();
@@ -1803,6 +1837,7 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
       let channelsUpserted = 0;
       let catalogUpserted = 0;
       let sourcesUpserted = 0;
+      let chunksUpserted = 0;
 
       for (const ch of storageChannels) {
         const rawChannelId = String(
@@ -1826,9 +1861,15 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
       for (const item of catalogItems) {
         if (!item || typeof item !== "object") continue;
         const tmdbId = Number(item.tmdb_id || 0);
-        const mediaType = item.media_type === "tv" ? "tv" : "movie";
+        const rawMediaType = String(item.media_type || "")
+          .trim()
+          .toLowerCase();
+        const mediaType =
+          rawMediaType === "tv" || rawMediaType === "series" || rawMediaType === "show"
+            ? "tv"
+            : "movie";
         const mediaId = String(
-          item.media_id || (mediaType === "tv" ? `s_${tmdbId}` : `m_${tmdbId}`)
+          item.media_id || (mediaType === "tv" ? `tv_${tmdbId}` : `m_${tmdbId}`)
         ).trim();
         if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
         const itemKeyVer = Number(item.key_version || reqKeyVersion);
@@ -1874,7 +1915,7 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         const season = Math.max(0, Number(src.season || 0));
         const episode = Math.max(0, Number(src.episode || 0));
         const mediaId = String(
-          src.media_id || (season > 0 || episode > 0 ? `s_${tmdbId}` : `m_${tmdbId}`)
+          src.media_id || (season > 0 || episode > 0 ? `tv_${tmdbId}` : `m_${tmdbId}`)
         ).trim();
         if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
         const srcKeyVer = Number(src.key_version || reqKeyVersion);
@@ -1915,6 +1956,35 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         sourcesUpserted += 1;
       }
 
+      for (const chunk of activeStreamChunks) {
+        if (!chunk || typeof chunk !== "object") continue;
+        const sourceId = String(chunk.source_id || "").trim();
+        const chunkIndex = Number(chunk.chunk_index ?? -1);
+        const channelId = String(chunk.channel_id || chunk.source_chat_id || "").trim();
+        const messageId = Number(
+          chunk.message_id ?? chunk.bot_api_message_id ?? chunk.source_message_id ?? 0
+        );
+        const updatedAt = Number(chunk.updated_at || now);
+        if (
+          !sourceId ||
+          !Number.isInteger(chunkIndex) ||
+          chunkIndex < 0 ||
+          !channelId.startsWith("-100") ||
+          !Number.isInteger(messageId) ||
+          messageId <= 0
+        ) {
+          continue;
+        }
+        stmts.push(
+          rawDb
+            .prepare(
+              "INSERT INTO active_stream_chunks (source_id, chunk_index, channel_id, message_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(source_id, chunk_index) DO UPDATE SET channel_id = excluded.channel_id, message_id = excluded.message_id, updated_at = excluded.updated_at"
+            )
+            .bind(sourceId, chunkIndex, channelId, messageId, updatedAt)
+        );
+        chunksUpserted += 1;
+      }
+
       if (stmts.length > 0) {
         await d1BatchChunked(rawDb, stmts);
       }
@@ -1923,9 +1993,11 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         revision_id: newRev,
+        catalog_revision_id: newRev,
         catalog_upserted: catalogUpserted,
         sources_upserted: sourcesUpserted,
         channels_upserted: channelsUpserted,
+        chunks_upserted: chunksUpserted,
       });
     }
 
@@ -1939,12 +2011,13 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const rowsRes = await rawDb
         .prepare(
-          "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.last_seen_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC"
+          "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC"
         )
         .bind(currentKeyVer)
         .all();
 
       const usersMap = new Map();
+      const flatDevices = [];
       for (const r of rowsRes?.results || []) {
         if (!usersMap.has(r.user_hash)) {
           usersMap.set(r.user_hash, {
@@ -1955,7 +2028,8 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
           });
         }
         if (r.device_id) {
-          usersMap.get(r.user_hash).devices.push({
+          const missingCurrentKey = Number(r.has_current_key || 0) === 0;
+          const devObj = {
             device_id: r.device_id,
             platform: r.platform,
             device_name: r.device_name || "",
@@ -1963,7 +2037,16 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
             enc_pub_key: r.enc_pub_key || "",
             enc_key_sig_b64u: r.enc_key_sig_b64u || "",
             last_seen_at: Number(r.last_seen_at || 0),
-            missing_current_key: Number(r.has_current_key || 0) === 0,
+            created_at: Number(r.created_at || r.last_seen_at || 0),
+            missing_current_key: missingCurrentKey,
+            has_current_key_envelope: !missingCurrentKey,
+          };
+          usersMap.get(r.user_hash).devices.push(devObj);
+          flatDevices.push({
+            user_hash: r.user_hash,
+            role: r.role,
+            status: r.status,
+            ...devObj,
           });
         }
       }
@@ -1974,13 +2057,15 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         min_write_key_version: Number(meta?.min_write_key_version || 1),
         db_epoch_id: meta?.db_epoch_id || "",
         users: Array.from(usersMap.values()),
+        devices: flatDevices,
       });
     }
 
     if (method === "POST" && pathname === "/api/v1/admin/users") {
       let userHash = String(body?.user_hash || "").trim();
-      if (!userHash && body?.telegram_id) {
-        userHash = await tpV1ComputeUserHash(env, String(body.telegram_id));
+      const rawTgUserId = String(body?.tg_user_id ?? body?.telegram_id ?? "").trim();
+      if (!userHash && rawTgUserId) {
+        userHash = await tpV1ComputeUserHash(env, rawTgUserId);
       }
       const roleRaw = String(body?.role || "member").trim();
       const role = ["admin", "trusted", "member"].includes(roleRaw) ? roleRaw : "member";
@@ -2459,11 +2544,15 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
 
     return tpV1JsonResponse(request, url, env, {
       ok: true,
-      api_id: Number(env?.TG_API_ID || env?.TELEGRAM_API_ID || 0),
-      api_hash: String(env?.TG_API_HASH || env?.TELEGRAM_API_HASH || ""),
+      api_id: Number(
+        env?.TG_API_ID || env?.TDLIB_API_ID || env?.TELEGRAM_API_ID || 0
+      ),
+      api_hash: String(
+        env?.TG_API_HASH || env?.TDLIB_API_HASH || env?.TELEGRAM_API_HASH || ""
+      ),
       active_bot_username: activeBotUsername,
       admin_ed25519_pubkey: String(
-        env?.ADMIN_ED25519_PUBLIC_KEY || meta?.ingest_pub_key || ""
+        env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
       ),
       beacon_chat_id: String(env?.BEACON_CHAT_ID || meta?.beacon_chat_id || ""),
       client_api_version: Number(meta?.client_api_version || 1),
@@ -2493,7 +2582,9 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
     const deviceId = String(
       caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || ""
     ).trim();
-    const deliveryTgIdRaw = String(body?.delivery_tg_id ?? "").trim();
+    const deliveryTgIdRaw = String(
+      body?.delivery_tg_id ?? body?.delivery_tg_user_id ?? body?.tg_user_id ?? ""
+    ).trim();
     if (!deviceId || !deliveryTgIdRaw) {
       return tpV1JsonResponse(
         request,

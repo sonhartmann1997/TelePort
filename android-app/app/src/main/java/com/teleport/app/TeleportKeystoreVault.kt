@@ -158,6 +158,8 @@ class TeleportKeystoreVault(context: Context) {
         getSnapshot().liveAppKeys[keyVersion]?.copyOf()
     }
 
+    fun getCurrentKeyVersion(): Int = getSnapshot().currentKeyVersion
+
     fun getAllLiveAppKeys(): Map<Int, ByteArray> = synchronized(lock) {
         getSnapshot().liveAppKeys.mapValues { it.value.copyOf() }
     }
@@ -227,7 +229,8 @@ class TeleportKeystoreVault(context: Context) {
 
     fun saveLiveAppKeys(
         newAppKeys: Map<Int, ByteArray>,
-        currentKeyVersion: Int? = null
+        currentKeyVersion: Int? = null,
+        unwrappedUserPrivateKey: ByteArray? = null
     ) = synchronized(lock) {
         val current = getSnapshot()
         val merged = current.liveAppKeys.toMutableMap()
@@ -237,10 +240,16 @@ class TeleportKeystoreVault(context: Context) {
             }
             merged[kv] = keyBytes.copyOf()
         }
+        if (unwrappedUserPrivateKey != null) {
+            require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
+                "User-Private-Key must be 32 bytes"
+            }
+        }
         val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
         val updated = current.copy(
             liveAppKeys = merged,
-            currentKeyVersion = maxOf(current.currentKeyVersion, maxKv)
+            currentKeyVersion = maxOf(current.currentKeyVersion, maxKv),
+            userPrivateKey = unwrappedUserPrivateKey?.copyOf() ?: current.userPrivateKey
         )
         persistSnapshotLocked(updated)
     }

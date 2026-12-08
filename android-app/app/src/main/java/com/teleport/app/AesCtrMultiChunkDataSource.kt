@@ -1421,50 +1421,48 @@ class AesCtrMultiChunkDataSource(
             return requester.requestChunk(source, chunk)
         }
 
-        val baseUrl = ServerConfigStore.getServerUrl(authClient.appContext)
-            ?: throw IOException("Keine Server-URL für POST /api/stream/request-chunk konfiguriert.")
+        val targetChatId = runBlockingInterruptibly {
+            tdLibManager.ensureLoggedInTgUserId()
+        }.toString()
 
-        val bodyJson = JSONObject().apply {
+        val payloadJson = JSONObject().apply {
             put("source_id", source.sourceId)
             put("chunk_index", chunk.index)
-            put("channel_id", chunk.sourceChatId.toString())
-            put("bot_api_message_id", chunk.botApiMessageId)
-            put("uri", chunk.uri)
-            put("byte_offset", chunk.offset)
-            put("byte_size", chunk.size)
+            put("source_chat_id", chunk.sourceChatId.toString())
+            put("source_message_id", chunk.botApiMessageId)
+            put("target_chat_id", targetChatId)
         }
 
-        val reqBuilder = Request.Builder()
-            .url("$baseUrl/api/stream/request-chunk")
-            .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-
-        authClient.attachAuthHeaders(reqBuilder)
-
-        authClient.httpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val rawBody = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException("POST /api/stream/request-chunk HTTP ${response.code}: $rawBody")
-            }
-            val json = try {
-                JSONObject(rawBody)
-            } catch (e: Exception) {
-                throw IOException("Ungültige JSON-Antwort von /api/stream/request-chunk: $rawBody", e)
-            }
-            val correlationTag = json.optString("correlation_tag", "").trim()
-            if (!correlationTag.startsWith("tp:")) {
-                throw IOException("Fehlender oder ungültiger correlation_tag in /api/stream/request-chunk: $rawBody")
-            }
-            val botUsername = if (json.isNull("bot_username")) {
-                null
-            } else {
-                json.optString("bot_username", "").trim().ifEmpty { null }
-            }
-            return ChunkDeliveryTicket(
-                correlationTag = correlationTag,
-                botUsername = botUsername
+        val response = runBlockingInterruptibly {
+            authClient.executeAuthenticatedRequestWithAutoRetry(
+                method = "POST",
+                path = "/api/stream/request-chunk",
+                bodyJson = payloadJson.toString()
             )
         }
+
+        val rawBody = response.bodyText
+        if (!response.isSuccessful) {
+            throw IOException("POST /api/stream/request-chunk HTTP ${response.statusCode}: $rawBody")
+        }
+        val json = response.json ?: try {
+            JSONObject(rawBody)
+        } catch (e: Exception) {
+            throw IOException("Ungültige JSON-Antwort von /api/stream/request-chunk: $rawBody", e)
+        }
+        val correlationTag = json.optString("correlation_tag", "").trim()
+        if (!correlationTag.startsWith("tp:")) {
+            throw IOException("Fehlender oder ungültiger correlation_tag in /api/stream/request-chunk: $rawBody")
+        }
+        val botUsername = if (json.isNull("bot_username")) {
+            null
+        } else {
+            json.optString("bot_username", "").trim().ifEmpty { null }
+        }
+        return ChunkDeliveryTicket(
+            correlationTag = correlationTag,
+            botUsername = botUsername
+        )
     }
 
     // =========================================================================
