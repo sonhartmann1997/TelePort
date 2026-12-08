@@ -1,0 +1,740 @@
+package com.teleport.app
+
+import android.content.Context
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Teleport V1 – TV/APK Authentication, 2-Step-SAS-Pairing, Clock-Offset & Key-Refresh Client.
+ *
+ * Implements:
+ * 1. Fire OS 6/7 TLS trust anchor bridge (System CAs + embedded ISRG Root X1 & GTS Root R1 in `res/raw/`).
+ * 2. Clock offset calculation (`GET /health` -> `serverTimeOffsetMs = server_time_ms - System.currentTimeMillis()`)
+ *    before the first signed API call, with 1x automatic clock re-sync + retry on HTTP 401.
+ * 3. Full 2-Step-SAS-Pairing (`/api/v1/pairing/start` -> `/api/v1/pairing/poll` showing exact 5-char SAS
+ *    on `sas_ready` -> unwrapping `wrapped_app_keys` with `key_slot = String(kv)` and `wrapped_user_key_b64u`
+ *    with `key_slot = "user"` using `user_hash` from the `/poll` response on `approved`).
+ * 4. Ed25519 Challenge-Response (`/api/v1/auth/apk/challenge` -> `/api/v1/auth/apk/verify` signing
+ *    `"TELEPORT_V1_APK_AUTH:" + challenge_token`).
+ * 5. Automatic key envelope refresh on HTTP `409 KEY_VERSION_STALE` + TOFU vault config pinning
+ *    (`GET /api/tma/vault/config`).
+ */
+class TeleportAuthClient(
+    context: Context,
+    val keystoreVault: TeleportKeystoreVault = TeleportKeystoreVault(context)
+) {
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Builds an SSLSocketFactory + composite X509TrustManager that trusts both the device's
+         * system CAs AND the embedded ISRG Root X1 & GTS Root R1 PEM certificates in `res/raw/`.
+         * Essential for Fire OS 6 (Android 7.1) and Fire OS 7 (Android 9) connecting to Cloudflare/Let's Encrypt.
+         */
+        fun buildFireOsTlsPair(context: Context): Pair<SSLSocketFactory, X509TrustManager> {
+            val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(null as KeyStore?)
+            }
+            val systemTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+
+            val cf = CertificateFactory.getInstance("X.509")
+            val embeddedKeyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+            }
+            context.resources.openRawResource(R.raw.isrg_root_x1).use { stream ->
+                val cert = cf.generateCertificate(stream) as X509Certificate
+                embeddedKeyStore.setCertificateEntry("isrg_root_x1", cert)
+            }
+            context.resources.openRawResource(R.raw.gts_root_r1).use { stream ->
+                val cert = cf.generateCertificate(stream) as X509Certificate
+                embeddedKeyStore.setCertificateEntry("gts_root_r1", cert)
+            }
+
+            // Merge system roots + embedded roots into a unified KeyStore so intermediary chains
+            // anchored at ISRG Root X1 or GTS Root R1 validate cleanly on API 24+.
+            for ((idx, cert) in systemTm.acceptedIssuers.withIndex()) {
+                embeddedKeyStore.setCertificateEntry("sys_$idx", cert)
+            }
+            val mergedTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(embeddedKeyStore)
+            }
+            val mergedTm = mergedTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+
+            val compositeTrustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    systemTm.checkClientTrusted(chain, authType)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    try {
+                        systemTm.checkServerTrusted(chain, authType)
+                    } catch (_sysErr: CertificateException) {
+                        mergedTm.checkServerTrusted(chain, authType)
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> {
+                    return mergedTm.acceptedIssuers
+                }
+            }
+
+            val sslContext = SSLContext.getInstance("TLS")
+            sslContext.init(null, arrayOf<TrustManager>(compositeTrustManager), null)
+            return Pair(sslContext.socketFactory, compositeTrustManager)
+        }
+
+        fun buildOkHttpClient(context: Context): OkHttpClient {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(false)
+            try {
+                val (sslSocketFactory, trustManager) = buildFireOsTlsPair(context.applicationContext)
+                builder.sslSocketFactory(sslSocketFactory, trustManager)
+            } catch (_e: Exception) {
+                // Fallback to platform default if resource stream is unavailable in unit test environment
+            }
+            return builder.build()
+        }
+    }
+
+    data class PairingStartResponse(
+        val pairingCode: String,
+        val deviceId: String,
+        val expiresAt: Long,
+        val ttlSeconds: Int
+    )
+
+    sealed class PairingPollState {
+        data class Pending(val expiresAt: Long) : PairingPollState()
+        data class SasReady(
+            val sasCode: String,
+            val phoneEncPubKeyB64u: String,
+            val expiresAt: Long
+        ) : PairingPollState()
+        data class Approved(
+            val userHash: String,
+            val deviceId: String,
+            val currentKeyVersion: Int,
+            val sessionToken: String,
+            val unwrappedAppKeyVersions: Set<Int>
+        ) : PairingPollState()
+        object Expired : PairingPollState()
+    }
+
+    data class ApkAuthVerifyResult(
+        val sessionToken: String,
+        val userHash: String,
+        val currentKeyVersion: Int
+    )
+
+    data class ApiResponse(
+        val statusCode: Int,
+        val bodyText: String,
+        val json: JSONObject?
+    ) {
+        val isSuccessful: Boolean get() = statusCode in 200..299
+    }
+
+    private val appContext = context.applicationContext
+    private val httpClient: OkHttpClient = buildOkHttpClient(appContext)
+    private val serverTimeOffsetMs = AtomicLong(0L)
+    private val hasSyncedClock = AtomicBoolean(false)
+
+    fun getServerTimeOffsetMs(): Long = serverTimeOffsetMs.get()
+
+    fun adjustedCurrentTimeMillis(): Long = System.currentTimeMillis() + serverTimeOffsetMs.get()
+
+    private fun resolveOriginOrThrow(explicitServerUrl: String? = null): String {
+        val raw = explicitServerUrl ?: ServerConfigStore.getActiveUrl(appContext)
+        return ServerConfigStore.extractOrigin(raw)
+            ?: throw IllegalStateException("Keine gültige HTTPS-Server-URL konfiguriert.")
+    }
+
+    private fun contractPlatformValue(): String {
+        val detected = ServerConfigStore.detectDevicePlatform(appContext)
+        return if (ServerConfigStore.isTvPlatform(detected)) "android_tv" else "android_mobile"
+    }
+
+    private fun defaultDeviceName(): String {
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val combined = "$manufacturer $model".trim()
+        return combined.ifEmpty { "Teleport Android Device" }.take(64)
+    }
+
+    // =========================================================================
+    // 1. Server Clock-Offset Sync (`GET /health`)
+    // =========================================================================
+
+    /**
+     * Fetches `GET /health` and computes:
+     * `serverTimeOffsetMs = server_time_ms - System.currentTimeMillis()`
+     */
+    suspend fun syncServerClockOffset(
+        serverUrl: String? = null,
+        force: Boolean = false
+    ): Long = withContext(Dispatchers.IO) {
+        if (hasSyncedClock.get() && !force) {
+            return@withContext serverTimeOffsetMs.get()
+        }
+        val origin = resolveOriginOrThrow(serverUrl)
+        val request = Request.Builder()
+            .url("$origin/health")
+            .get()
+            .header("Accept", "application/json")
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val localNowMs = System.currentTimeMillis()
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("GET /health fehlgeschlagen (HTTP ${response.code})")
+            }
+            val json = JSONObject(bodyStr)
+            val serverTimeMs = json.optLong("server_time_ms", 0L)
+            if (serverTimeMs <= 0L) {
+                throw IOException("GET /health lieferte kein gültiges server_time_ms")
+            }
+            val offset = serverTimeMs - localNowMs
+            serverTimeOffsetMs.set(offset)
+            hasSyncedClock.set(true)
+            offset
+        }
+    }
+
+    // =========================================================================
+    // 2. 2-Step-SAS-Pairing Client (`/api/v1/pairing/start` -> `/api/v1/pairing/poll`)
+    // =========================================================================
+
+    /**
+     * Step 1 of 2-Step-SAS-Pairing (`POST /api/v1/pairing/start`).
+     * Ensures clock offset is synced, signs `"TP_ENC_BIND:" + device_id + ":" + device_enc_pub_key`
+     * with the device's Ed25519 key, and registers a short-lived pairing session.
+     */
+    suspend fun startPairing(
+        deviceName: String = defaultDeviceName(),
+        serverUrl: String? = null
+    ): PairingStartResponse = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        val origin = resolveOriginOrThrow(serverUrl)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val encKeySigB64u = TeleportCrypto.signDeviceEncKeyBinding(
+            ed25519PrivateKey32 = identity.ed25519PrivateKey,
+            deviceId = identity.deviceId,
+            encPubKeyB64u = identity.deviceEncPubKeyB64u
+        )
+
+        val reqJson = JSONObject().apply {
+            put("device_id", identity.deviceId)
+            put("platform", contractPlatformValue())
+            put("device_name", deviceName.trim().ifEmpty { defaultDeviceName() })
+            put("device_pubkey_b64u", identity.devicePubkeyB64u)
+            put("device_enc_pub_key", identity.deviceEncPubKeyB64u)
+            put("enc_key_sig_b64u", encKeySigB64u)
+        }
+
+        val resp = executeJsonPostWithClockRetry(
+            url = "$origin/api/v1/pairing/start",
+            payload = reqJson,
+            bearerToken = null,
+            serverUrl = serverUrl
+        )
+        if (!resp.isSuccessful || resp.json == null) {
+            throw IOException("Pairing-Start fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+        }
+        val pairingCode = resp.json.getString("pairing_code").trim().uppercase()
+        val expiresAt = resp.json.optLong("expires_at", adjustedCurrentTimeMillis() + 120_000L)
+        val ttlSeconds = resp.json.optInt("ttl_seconds", 120)
+        PairingStartResponse(
+            pairingCode = pairingCode,
+            deviceId = identity.deviceId,
+            expiresAt = expiresAt,
+            ttlSeconds = ttlSeconds
+        )
+    }
+
+    /**
+     * Step 2 of 2-Step-SAS-Pairing (`POST /api/v1/pairing/poll`).
+     * - When `status == "pending"`: returns `PairingPollState.Pending`
+     * - When `status == "sas_ready"`: computes the canonical 5-character SAS code per `docs/CONTRACT.md` §5.3
+     *   and returns `PairingPollState.SasReady(sasCode, ...)` for display on TV
+     * - When `status == "approved"`: unwraps `wrapped_app_keys` with `key_slot = String(kv)` and
+     *   `wrapped_user_key_b64u` with `key_slot = "user"` using `user_hash` from the `/poll` response,
+     *   persists all secrets in `TeleportKeystoreVault`, and returns `PairingPollState.Approved`.
+     */
+    suspend fun pollPairing(
+        pairingCode: String,
+        serverUrl: String? = null
+    ): PairingPollState = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        val origin = resolveOriginOrThrow(serverUrl)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val cleanCode = pairingCode.trim().uppercase()
+
+        val reqJson = JSONObject().apply {
+            put("pairing_code", cleanCode)
+            put("device_id", identity.deviceId)
+        }
+
+        val resp = executeJsonPostWithClockRetry(
+            url = "$origin/api/v1/pairing/poll",
+            payload = reqJson,
+            bearerToken = null,
+            serverUrl = serverUrl
+        )
+
+        if (resp.statusCode == 404 || resp.statusCode == 410) {
+            return@withContext PairingPollState.Expired
+        }
+        if (!resp.isSuccessful || resp.json == null) {
+            throw IOException("Pairing-Poll fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+        }
+
+        val json = resp.json
+        val status = json.optString("status", "pending").lowercase()
+        val expiresAt = json.optLong("expires_at", 0L)
+
+        when (status) {
+            "pending" -> PairingPollState.Pending(expiresAt = expiresAt)
+
+            "sas_ready" -> {
+                val phoneEncPubB64u = json.getString("phone_enc_pub_key").trim()
+                val phoneEncPubBytes = TeleportCrypto.decodeBase64Url(phoneEncPubB64u)
+                val sasCode = TeleportCrypto.computeSasCode(
+                    myEncPrivateKey32 = identity.x25519PrivateKey,
+                    peerEncPublicKey32 = phoneEncPubBytes,
+                    pairingCode = cleanCode,
+                    deviceEncPubB64u = identity.deviceEncPubKeyB64u,
+                    phoneEncPubB64u = phoneEncPubB64u
+                )
+                PairingPollState.SasReady(
+                    sasCode = sasCode,
+                    phoneEncPubKeyB64u = phoneEncPubB64u,
+                    expiresAt = expiresAt
+                )
+            }
+
+            "approved" -> {
+                val userHash = json.getString("user_hash").trim()
+                val responseDeviceId = json.optString("device_id", identity.deviceId).ifBlank { identity.deviceId }
+                require(responseDeviceId == identity.deviceId) {
+                    "Device-ID mismatch in pairing poll response ($responseDeviceId != ${identity.deviceId})"
+                }
+                val currentKeyVersion = json.optInt("current_key_version", 1)
+                val sessionToken = json.optString("session_token", "").trim()
+                val wrappedUserKeyB64u = json.getString("wrapped_user_key_b64u").trim()
+
+                // Unwrap User-Private-Key with key_slot = "user"
+                val unwrappedUserPrivateKey = TeleportCrypto.unwrapKeyX25519(
+                    wrappedEnvelopeB64u = wrappedUserKeyB64u,
+                    myEncPrivateKey32 = identity.x25519PrivateKey,
+                    userHash = userHash,
+                    deviceId = identity.deviceId,
+                    keySlot = TeleportCrypto.KEY_SLOT_USER
+                )
+
+                // Unwrap all Live-App-Keys with key_slot = String(kv)
+                val wrappedAppKeysObj = when {
+                    json.optJSONObject("wrapped_app_keys") != null -> json.getJSONObject("wrapped_app_keys")
+                    json.optString("wrapped_app_keys", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys"))
+                    json.optJSONObject("wrapped_app_keys_b64u") != null -> json.getJSONObject("wrapped_app_keys_b64u")
+                    json.optString("wrapped_app_keys_b64u", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys_b64u"))
+                    else -> throw IllegalStateException("approved poll response missing wrapped_app_keys")
+                }
+
+                val unwrappedAppKeys = unwrapAppKeysMap(
+                    wrappedAppKeysObj = wrappedAppKeysObj,
+                    myEncPrivateKey32 = identity.x25519PrivateKey,
+                    userHash = userHash,
+                    deviceId = identity.deviceId
+                )
+                require(unwrappedAppKeys.isNotEmpty()) {
+                    "No valid Live-App-Keys found in approved pairing response"
+                }
+
+                keystoreVault.saveApprovedPairingMaterial(
+                    userHash = userHash,
+                    sessionToken = sessionToken.ifEmpty { null },
+                    currentKeyVersion = currentKeyVersion,
+                    unwrappedAppKeys = unwrappedAppKeys,
+                    unwrappedUserPrivateKey = unwrappedUserPrivateKey
+                )
+
+                // If session_token was not embedded in /poll, immediately obtain one via Ed25519 challenge-response
+                val finalSessionToken = if (sessionToken.isNotEmpty()) {
+                    sessionToken
+                } else {
+                    authenticateWithEd25519Challenge(serverUrl = serverUrl).sessionToken
+                }
+
+                // Best-effort TOFU config sync (`GET /api/tma/vault/config`)
+                try {
+                    fetchAndPinTofuVaultConfig(serverUrl = serverUrl)
+                } catch (_e: Exception) {
+                    // May be fetched lazily before TDLib starts
+                }
+
+                PairingPollState.Approved(
+                    userHash = userHash,
+                    deviceId = identity.deviceId,
+                    currentKeyVersion = currentKeyVersion,
+                    sessionToken = finalSessionToken,
+                    unwrappedAppKeyVersions = unwrappedAppKeys.keys
+                )
+            }
+
+            "expired" -> PairingPollState.Expired
+            else -> throw IOException("Unbekannter Pairing-Status: $status")
+        }
+    }
+
+    private fun unwrapAppKeysMap(
+        wrappedAppKeysObj: JSONObject,
+        myEncPrivateKey32: ByteArray,
+        userHash: String,
+        deviceId: String
+    ): Map<Int, ByteArray> {
+        val unwrapped = mutableMapOf<Int, ByteArray>()
+        val keysIter = wrappedAppKeysObj.keys()
+        while (keysIter.hasNext()) {
+            val keySlotStr = keysIter.next().trim()
+            val kv = keySlotStr.toIntOrNull() ?: continue
+            val wrappedB64u = wrappedAppKeysObj.optString(keySlotStr, "").trim()
+            if (wrappedB64u.isEmpty()) continue
+            val rawAppKey = TeleportCrypto.unwrapKeyX25519(
+                wrappedEnvelopeB64u = wrappedB64u,
+                myEncPrivateKey32 = myEncPrivateKey32,
+                userHash = userHash,
+                deviceId = deviceId,
+                keySlot = kv.toString()
+            )
+            require(rawAppKey.size == TeleportCrypto.KEY_BYTES_256) {
+                "Unwrapped Live-App-Key v$kv has invalid length: ${rawAppKey.size}"
+            }
+            unwrapped[kv] = rawAppKey
+        }
+        return unwrapped
+    }
+
+    // =========================================================================
+    // 3. Ed25519 Challenge-Response Auth (`/api/v1/auth/apk/challenge` -> `/verify`)
+    // =========================================================================
+
+    /**
+     * Executes Ed25519 APK Challenge-Response authentication:
+     * 1. Ensures `GET /health` clock offset is initialized.
+     * 2. Calls `POST /api/v1/auth/apk/challenge`.
+     * 3. Signs `"TELEPORT_V1_APK_AUTH:" + challenge_token` with device Ed25519 private key.
+     * 4. Calls `POST /api/v1/auth/apk/verify` (with 1x automatic clock re-sync & retry on HTTP 401).
+     */
+    suspend fun authenticateWithEd25519Challenge(
+        serverUrl: String? = null
+    ): ApkAuthVerifyResult = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        try {
+            performChallengeVerifyOnce(serverUrl)
+        } catch (e: HttpUnauthorizedException) {
+            // 1x Auto-Retry on 401 after re-syncing clock offset via GET /health
+            syncServerClockOffset(serverUrl = serverUrl, force = true)
+            performChallengeVerifyOnce(serverUrl)
+        }
+    }
+
+    private suspend fun performChallengeVerifyOnce(serverUrl: String?): ApkAuthVerifyResult {
+        val origin = resolveOriginOrThrow(serverUrl)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val userHash = keystoreVault.getUserHash()
+            ?: throw IllegalStateException("Gerät ist noch nicht gekoppelt (user_hash fehlt).")
+
+        val challengeReq = JSONObject().apply {
+            put("device_id", identity.deviceId)
+            put("user_hash", userHash)
+            put("timestamp_ms", adjustedCurrentTimeMillis())
+        }
+        val challengeResp = executeRawJsonPost(
+            url = "$origin/api/v1/auth/apk/challenge",
+            payload = challengeReq,
+            bearerToken = null
+        )
+        if (challengeResp.statusCode == 401) {
+            throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/challenge")
+        }
+        if (!challengeResp.isSuccessful || challengeResp.json == null) {
+            throw IOException("Challenge-Anfrage fehlgeschlagen (HTTP ${challengeResp.statusCode}): ${challengeResp.bodyText}")
+        }
+
+        val challengeToken = challengeResp.json.getString("challenge_token").trim()
+        val signatureB64u = TeleportCrypto.signApkChallenge(
+            ed25519PrivateKey32 = identity.ed25519PrivateKey,
+            challengeToken = challengeToken
+        )
+
+        val verifyReq = JSONObject().apply {
+            put("device_id", identity.deviceId)
+            put("user_hash", userHash)
+            put("challenge_token", challengeToken)
+            put("signature_b64u", signatureB64u)
+            put("timestamp_ms", adjustedCurrentTimeMillis())
+        }
+        val verifyResp = executeRawJsonPost(
+            url = "$origin/api/v1/auth/apk/verify",
+            payload = verifyReq,
+            bearerToken = null
+        )
+        if (verifyResp.statusCode == 401) {
+            throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/verify")
+        }
+        if (!verifyResp.isSuccessful || verifyResp.json == null) {
+            throw IOException("Challenge-Verify fehlgeschlagen (HTTP ${verifyResp.statusCode}): ${verifyResp.bodyText}")
+        }
+
+        val vJson = verifyResp.json
+        val sessionToken = vJson.getString("session_token").trim()
+        val currentKv = vJson.optInt("current_key_version", keystoreVault.getSnapshot().currentKeyVersion)
+        val dbEpochId = vJson.optString("db_epoch_id", "").ifBlank { null }
+
+        // If /verify also includes updated wrapped_app_keys, unwrap and store them immediately
+        val wrappedAppKeysObj = vJson.optJSONObject("wrapped_app_keys")
+            ?: vJson.optJSONObject("wrapped_app_keys_b64u")
+        if (wrappedAppKeysObj != null) {
+            val unwrapped = unwrapAppKeysMap(
+                wrappedAppKeysObj = wrappedAppKeysObj,
+                myEncPrivateKey32 = identity.x25519PrivateKey,
+                userHash = userHash,
+                deviceId = identity.deviceId
+            )
+            if (unwrapped.isNotEmpty()) {
+                keystoreVault.saveLiveAppKeys(unwrapped, currentKv)
+            }
+        }
+
+        keystoreVault.updateSessionToken(sessionToken, dbEpochId)
+        return ApkAuthVerifyResult(
+            sessionToken = sessionToken,
+            userHash = userHash,
+            currentKeyVersion = currentKv
+        )
+    }
+
+    // =========================================================================
+    // 4. TOFU Vault Config Sync (`GET /api/tma/vault/config`)
+    // =========================================================================
+
+    /**
+     * Fetches `GET /api/tma/vault/config` and TOFU-pins `admin_ed25519_pubkey`, `beacon_chat_id`,
+     * `api_id`, and `api_hash` in the hardware-encrypted `TeleportKeystoreVault`.
+     */
+    suspend fun fetchAndPinTofuVaultConfig(
+        serverUrl: String? = null
+    ): TeleportKeystoreVault.TofuVaultConfig = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        val origin = resolveOriginOrThrow(serverUrl)
+        val resp = executeAuthenticatedRequestWithAutoRetry(
+            method = "GET",
+            url = "$origin/api/tma/vault/config",
+            payload = null,
+            serverUrl = serverUrl
+        )
+        if (!resp.isSuccessful || resp.json == null) {
+            throw IOException("GET /api/tma/vault/config fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+        }
+        val json = resp.json
+        val adminPub = json.optString("admin_ed25519_pubkey", json.optString("ingest_pub_key", "")).trim()
+        val beaconChatId = json.optString("beacon_chat_id", "").trim()
+        val apiId = json.optInt("api_id", 0)
+        val apiHash = json.optString("api_hash", "").trim()
+
+        keystoreVault.pinOrVerifyTofuVaultConfig(
+            adminEd25519PubkeyB64u = adminPub,
+            beaconChatId = beaconChatId,
+            apiId = apiId,
+            apiHash = apiHash
+        )
+    }
+
+    // =========================================================================
+    // 5. Auto-Refresh on `409 KEY_VERSION_STALE` & Signed/Authenticated Calls
+    // =========================================================================
+
+    /**
+     * Refreshes `Live-App-Key` envelopes when `409 KEY_VERSION_STALE` occurs or when a newer
+     * `key_version` is encountered in catalog/sources records.
+     */
+    suspend fun refreshStaleKeyEnvelopes(
+        serverUrl: String? = null
+    ): Map<Int, ByteArray> = withContext(Dispatchers.IO) {
+        val origin = resolveOriginOrThrow(serverUrl)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val userHash = keystoreVault.getUserHash()
+            ?: throw IllegalStateException("user_hash fehlt für Key-Envelope-Refresh")
+        val token = keystoreVault.getSessionToken() ?: authenticateWithEd25519Challenge(serverUrl).sessionToken
+
+        val request = Request.Builder()
+            .url("$origin/api/v1/keys/envelopes?device_id=${identity.deviceId}")
+            .get()
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer $token")
+            .header("X-Device-Id", identity.deviceId)
+            .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (response.isSuccessful && bodyStr.isNotBlank()) {
+                val json = JSONObject(bodyStr)
+                val currentKv = json.optInt("current_key_version", 1)
+                val wrappedObj = json.optJSONObject("wrapped_app_keys")
+                    ?: json.optJSONObject("wrapped_app_keys_b64u")
+                    ?: json.optJSONObject("envelopes")
+                if (wrappedObj != null) {
+                    val unwrapped = unwrapAppKeysMap(
+                        wrappedAppKeysObj = wrappedObj,
+                        myEncPrivateKey32 = identity.x25519PrivateKey,
+                        userHash = userHash,
+                        deviceId = identity.deviceId
+                    )
+                    if (unwrapped.isNotEmpty()) {
+                        keystoreVault.saveLiveAppKeys(unwrapped, currentKv)
+                        return@withContext unwrapped
+                    }
+                }
+            }
+        }
+
+        // Fallback: re-run Ed25519 challenge-verify which refreshes session + key envelopes
+        authenticateWithEd25519Challenge(serverUrl)
+        keystoreVault.getAllLiveAppKeys()
+    }
+
+    /**
+     * Executes an authenticated HTTP request with:
+     * - Guaranteed `GET /health` clock-offset initialization prior to the first signed/authenticated call
+     * - 1x Auto-Retry on HTTP `401` (re-syncs `GET /health` clock offset + refreshes session via Ed25519 challenge)
+     * - 1x Auto-Refresh on HTTP `409 KEY_VERSION_STALE` (fetches & unwraps latest `Live-App-Key` envelopes)
+     */
+    suspend fun executeAuthenticatedRequestWithAutoRetry(
+        method: String,
+        url: String,
+        payload: JSONObject? = null,
+        serverUrl: String? = null,
+        onKeyVersionStaleReencrypt: ((newKeyVersion: Int) -> JSONObject?)? = null
+    ): ApiResponse = withContext(Dispatchers.IO) {
+        syncServerClockOffset(serverUrl = serverUrl, force = false)
+        var token = keystoreVault.getSessionToken()
+        if (token.isNullOrBlank() && !keystoreVault.getUserHash().isNullOrBlank()) {
+            token = authenticateWithEd25519Challenge(serverUrl).sessionToken
+        }
+
+        var resp = executeRawRequest(method, url, payload, token)
+
+        // 1x Auto-Retry on HTTP 401 (re-sync clock offset + re-authenticate if paired)
+        if (resp.statusCode == 401) {
+            syncServerClockOffset(serverUrl = serverUrl, force = true)
+            if (!keystoreVault.getUserHash().isNullOrBlank()) {
+                token = authenticateWithEd25519Challenge(serverUrl).sessionToken
+            }
+            resp = executeRawRequest(method, url, payload, token)
+        }
+
+        // 1x Auto-Refresh on HTTP 409 KEY_VERSION_STALE
+        if (resp.statusCode == 409 && resp.json?.optString("error") == "KEY_VERSION_STALE") {
+            val serverCurrentKv = resp.json.optInt("current_key_version", 1)
+            refreshStaleKeyEnvelopes(serverUrl)
+            val updatedPayload = onKeyVersionStaleReencrypt?.invoke(serverCurrentKv) ?: payload
+            resp = executeRawRequest(method, url, updatedPayload, keystoreVault.getSessionToken())
+        }
+
+        resp
+    }
+
+    private suspend fun executeJsonPostWithClockRetry(
+        url: String,
+        payload: JSONObject,
+        bearerToken: String?,
+        serverUrl: String?
+    ): ApiResponse {
+        val first = executeRawJsonPost(url, payload, bearerToken)
+        if (first.statusCode == 401) {
+            syncServerClockOffset(serverUrl = serverUrl, force = true)
+            return executeRawJsonPost(url, payload, bearerToken)
+        }
+        return first
+    }
+
+    private fun executeRawJsonPost(
+        url: String,
+        payload: JSONObject,
+        bearerToken: String?
+    ): ApiResponse {
+        return executeRawRequest("POST", url, payload, bearerToken)
+    }
+
+    private fun executeRawRequest(
+        method: String,
+        url: String,
+        payload: JSONObject?,
+        bearerToken: String?
+    ): ApiResponse {
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("X-Device-Id", identity.deviceId)
+            .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
+
+        if (!bearerToken.isNullOrBlank()) {
+            reqBuilder.header("Authorization", "Bearer $bearerToken")
+        }
+
+        val upperMethod = method.uppercase()
+        if (upperMethod == "GET" || upperMethod == "HEAD") {
+            reqBuilder.method(upperMethod, null)
+        } else {
+            val bodyBytes = (payload?.toString() ?: "{}").toByteArray(Charsets.UTF_8)
+            reqBuilder.method(upperMethod, bodyBytes.toRequestBody(JSON_MEDIA_TYPE))
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            val parsedJson = if (bodyStr.trim().startsWith("{")) {
+                try {
+                    JSONObject(bodyStr)
+                } catch (_e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            return ApiResponse(
+                statusCode = response.code,
+                bodyText = bodyStr,
+                json = parsedJson
+            )
+        }
+    }
+
+    private class HttpUnauthorizedException(message: String) : IOException(message)
+}

@@ -112,14 +112,22 @@ object ServerConfigStore {
             .take(MAX_RECENT)
     }
 
-    fun testServerReachability(httpsUrl: String): Pair<Boolean, String> {
+    fun testServerReachability(httpsUrl: String, context: Context? = null): Pair<Boolean, String> {
         val origin = extractOrigin(httpsUrl) ?: return Pair(false, "Ungültige HTTPS-Adresse.")
-        val testEndpoints = listOf("$origin/manifest.json", "$origin/api/apk/version", httpsUrl)
+        val testEndpoints = listOf("$origin/health", "$origin/manifest.json", "$origin/api/apk/version", httpsUrl)
+        val customSslFactory = try {
+            context?.let { TeleportAuthClient.buildFireOsTlsPair(it.applicationContext).first }
+        } catch (_e: Exception) {
+            null
+        }
         var lastErr = "Server nicht erreichbar."
         for (endpoint in testEndpoints) {
             var conn: HttpsURLConnection? = null
             try {
                 conn = (URL(endpoint).openConnection() as? HttpsURLConnection) ?: continue
+                if (customSslFactory != null) {
+                    conn.sslSocketFactory = customSslFactory
+                }
                 conn.requestMethod = "GET"
                 conn.connectTimeout = 6000
                 conn.readTimeout = 6000
