@@ -40,12 +40,23 @@ function cleanAiStudioAttachments(baseDir: string) {
   }
 }
 
+function isAiStudioWorkspace(): boolean {
+  if (process.env.WORKERS_CI || process.env.CF_PAGES || process.env.GITHUB_ACTIONS) {
+    return false;
+  }
+  return (
+    process.env.DISABLE_HMR === 'true' ||
+    fs.existsSync('/.aistudio') ||
+    fs.existsSync(path.join(rootDir, '.aistudio'))
+  );
+}
+
 function cloudflareStudioPlugin(): Plugin {
   return {
     name: 'cloudflare-studio-plugin',
     buildStart() {
       cleanAiStudioAttachments(path.resolve(rootDir, 'public'));
-      if (process.env.DISABLE_HMR === 'true') {
+      if (isAiStudioWorkspace()) {
         // Inside AI Studio VFS, keep worker.js as a tiny <1KB stub so GitHub Sync never hits the 2MB single-file limit
         fs.writeFileSync(workerFile, WORKER_REPO_STUB, 'utf8');
       }
@@ -73,7 +84,7 @@ function cloudflareStudioPlugin(): Plugin {
     },
     async closeBundle() {
       const distDir = path.resolve(rootDir, 'dist');
-      if (process.env.DISABLE_HMR === 'true') {
+      if (isAiStudioWorkspace()) {
         // Keep AI Studio VFS clean of /dist so GitHub Sync only uploads source files (< 400 KB each)
         if (fs.existsSync(distDir)) {
           fs.rmSync(distDir, {recursive: true, force: true});

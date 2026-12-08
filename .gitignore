@@ -20,4 +20,4 @@ android-app/local.properties
 *.jks
 *.keystore
 TelePort-Universal.apk
-
+.aistudio/
