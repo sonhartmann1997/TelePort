@@ -1,0 +1,991 @@
+import { ed25519, x25519 } from '@noble/curves/ed25519';
+import { deflateSync, inflateSync } from 'fflate';
+
+export const TELEPORT_ENVELOPE_VERSION = 0x01;
+export const GCM_BLOCK_PAD_MULTIPLE = 256;
+export const STREAM_CHUNK_SIZE_BYTES = 200 * 1024 * 1024; // 209715200 (200 MB)
+export const ADMIN_PBKDF2_ITERATIONS = 600_000;
+export const SAS_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+// ============================================================================
+// 1. Base64URL (ohne '='), Hex, UTF-8 & ArrayBuffer Helpers
+// ============================================================================
+
+export function utf8ToBytes(str: string): Uint8Array {
+  return textEncoder.encode(String(str));
+}
+
+export function bytesToUtf8(bytes: Uint8Array): string {
+  return textDecoder.decode(bytes);
+}
+
+export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+export function randomBytes(length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  crypto.getRandomValues(out);
+  return out;
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = String(hex).trim().replace(/^0x/i, '');
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error('Invalid hex string');
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function base64UrlToBytes(b64u: string): Uint8Array {
+  const clean = String(b64u).trim().replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (clean.length % 4)) % 4;
+  const padded = clean + '='.repeat(padLen);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function normalizeKeyBytes(key: Uint8Array | string, expectedLength?: number, label = 'key'): Uint8Array {
+  const bytes = typeof key === 'string' ? base64UrlToBytes(key) : key;
+  if (expectedLength !== undefined && bytes.byteLength !== expectedLength) {
+    throw new Error(`Invalid ${label} length: expected ${expectedLength} bytes, got ${bytes.byteLength}`);
+  }
+  return bytes;
+}
+
+export async function sha256Bytes(data: Uint8Array | string): Promise<Uint8Array> {
+  const input = typeof data === 'string' ? utf8ToBytes(data) : data;
+  const digest = await crypto.subtle.digest('SHA-256', toExactArrayBuffer(input));
+  return new Uint8Array(digest);
+}
+
+export async function sha256Hex(data: Uint8Array | string): Promise<string> {
+  return bytesToHex(await sha256Bytes(data));
+}
+
+// ============================================================================
+// 2. deflate-raw (RFC 1951) mit Auto-Fallback auf fflate (Fire-OS 6/7 & iOS)
+// ============================================================================
+
+export function deflateRawSync(input: Uint8Array): Uint8Array {
+  return deflateSync(input);
+}
+
+export function inflateRawSync(input: Uint8Array): Uint8Array {
+  return inflateSync(input);
+}
+
+async function runStreamTransform(
+  input: Uint8Array,
+  streamInstance: CompressionStream | DecompressionStream
+): Promise<Uint8Array> {
+  const blob = new Blob([toExactArrayBuffer(input)]);
+  const transformedStream = blob.stream().pipeThrough(streamInstance);
+  const ab = await new Response(transformedStream).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+export async function deflateRaw(input: Uint8Array): Promise<Uint8Array> {
+  if (typeof CompressionStream === 'function') {
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      return await runStreamTransform(input, cs);
+    } catch (_err) {
+      // Fallback for older WebViews (e.g. Fire OS 6/7 or older iOS without 'deflate-raw')
+    }
+  }
+  return deflateSync(input);
+}
+
+export async function inflateRaw(input: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'function') {
+    try {
+      const ds = new DecompressionStream('deflate-raw');
+      return await runStreamTransform(input, ds);
+    } catch (_err) {
+      // Fallback for older WebViews (e.g. Fire OS 6/7 or older iOS without 'deflate-raw')
+    }
+  }
+  return inflateSync(input);
+}
+
+// ============================================================================
+// 3. Kanonische AAD-Builder (docs/CONTRACT.md Abschnitt 4.1)
+// ============================================================================
+
+export function buildCatalogAad(mediaId: string, keyVersion: number): string {
+  return `v1|media_catalog|${mediaId}|${keyVersion}`;
+}
+
+export function buildSourcesAad(
+  mediaId: string,
+  season: number,
+  episode: number,
+  keyVersion: number
+): string {
+  return `v1|media_sources|${mediaId}:${season}:${episode}|${keyVersion}`;
+}
+
+export function buildProgressAad(
+  userHash: string,
+  profileId: string,
+  mediaId: string,
+  season: number,
+  episode: number,
+  keyVersion: number
+): string {
+  return `v1|watch_progress|${userHash}:${profileId}:${mediaId}:${season}:${episode}|${keyVersion}`;
+}
+
+export function buildWatchlistAad(
+  userHash: string,
+  profileId: string,
+  mediaId: string,
+  keyVersion: number
+): string {
+  return `v1|watchlist|${userHash}:${profileId}:${mediaId}|${keyVersion}`;
+}
+
+// ============================================================================
+// 4. HKDF-SHA256 & AES-256-GCM-Envelope (256-Byte-Block-Padding)
+// ============================================================================
+
+export async function hkdfSha256Bytes(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: Uint8Array,
+  byteLength: number
+): Promise<Uint8Array> {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toExactArrayBuffer(ikm),
+    'HKDF',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toExactArrayBuffer(salt),
+      info: toExactArrayBuffer(info),
+    },
+    baseKey,
+    byteLength * 8
+  );
+  return new Uint8Array(bits);
+}
+
+async function deriveHkdfAesGcmKey(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: Uint8Array,
+  usages: KeyUsage[]
+): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toExactArrayBuffer(ikm),
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toExactArrayBuffer(salt),
+      info: toExactArrayBuffer(info),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
+export function padDeflatedBlock256(deflatedBytes: Uint8Array): Uint8Array {
+  const deflateLen = deflatedBytes.byteLength;
+  const rawTotal = 4 + deflateLen;
+  const paddedLen = Math.max(
+    GCM_BLOCK_PAD_MULTIPLE,
+    Math.ceil(rawTotal / GCM_BLOCK_PAD_MULTIPLE) * GCM_BLOCK_PAD_MULTIPLE
+  );
+  const padded = new Uint8Array(paddedLen); // zero-filled by default
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+  view.setUint32(0, deflateLen, false); // uint32_be(deflateLen)
+  padded.set(deflatedBytes, 4);
+  return padded;
+}
+
+export function unpadDeflatedBlock256(padded: Uint8Array): Uint8Array {
+  if (padded.byteLength < GCM_BLOCK_PAD_MULTIPLE || padded.byteLength % GCM_BLOCK_PAD_MULTIPLE !== 0) {
+    throw new Error(
+      `Invalid AES-GCM padded block length: ${padded.byteLength} (must be multiple of ${GCM_BLOCK_PAD_MULTIPLE})`
+    );
+  }
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+  const deflateLen = view.getUint32(0, false);
+  if (deflateLen > padded.byteLength - 4) {
+    throw new Error(`Corrupted AES-GCM envelope: deflateLen (${deflateLen}) exceeds padded buffer (${padded.byteLength - 4})`);
+  }
+  return padded.subarray(4, 4 + deflateLen);
+}
+
+/**
+ * Encrypts plaintext according to docs/CONTRACT.md Section 4.2:
+ * [4-Byte uint32_be(deflateLen)][deflate-raw][0x00-Padding to multiple of 256]
+ * -> HKDF-SHA256 (16B random salt, info = UTF8(aad))
+ * -> fresh 12B random IV -> AES-256-GCM (128-bit tag, AAD = UTF8(aad))
+ * -> [0x01 || salt(16B) || iv(12B) || cipher+tag] as Base64URL without '='.
+ */
+export async function encryptGcmEnvelope(
+  masterKey: Uint8Array | string,
+  plaintext: Uint8Array | string,
+  aad: string
+): Promise<string> {
+  const keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
+  const plainBytes = typeof plaintext === 'string' ? utf8ToBytes(plaintext) : plaintext;
+  const aadBytes = utf8ToBytes(aad);
+
+  const deflated = await deflateRaw(plainBytes);
+  const padded = padDeflatedBlock256(deflated);
+
+  const salt = randomBytes(16);
+  const iv = randomBytes(12); // Mandatory fresh 12-byte random IV per write
+  const subKey = await deriveHkdfAesGcmKey(keyBytes, salt, aadBytes, ['encrypt']);
+
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(aadBytes),
+      tagLength: 128,
+    },
+    subKey,
+    toExactArrayBuffer(padded)
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+
+  const envelope = new Uint8Array(1 + 16 + 12 + cipherBytes.byteLength);
+  envelope[0] = TELEPORT_ENVELOPE_VERSION;
+  envelope.set(salt, 1);
+  envelope.set(iv, 17);
+  envelope.set(cipherBytes, 29);
+
+  return bytesToBase64Url(envelope);
+}
+
+/**
+ * Decrypts a Base64URL AES-256-GCM envelope from docs/CONTRACT.md Section 4.2.
+ * Verifies version byte 0x01, authenticates AAD, verifies 256-byte block alignment,
+ * slices exact padded.subarray(4, 4 + deflateLen) and inflates via deflate-raw.
+ */
+export async function decryptGcmEnvelope(
+  masterKey: Uint8Array | string,
+  envelopeB64u: string,
+  aad: string
+): Promise<Uint8Array> {
+  const keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
+  const envelope = base64UrlToBytes(envelopeB64u);
+
+  if (envelope.byteLength < 1 + 16 + 12 + 16 + GCM_BLOCK_PAD_MULTIPLE) {
+    throw new Error(`AES-GCM envelope too short (${envelope.byteLength} bytes)`);
+  }
+  if (envelope[0] !== TELEPORT_ENVELOPE_VERSION) {
+    throw new Error(`Unsupported AES-GCM envelope version: 0x${envelope[0].toString(16).padStart(2, '0')}`);
+  }
+
+  const salt = envelope.subarray(1, 17);
+  const iv = envelope.subarray(17, 29);
+  const cipherWithTag = envelope.subarray(29);
+  const aadBytes = utf8ToBytes(aad);
+
+  const subKey = await deriveHkdfAesGcmKey(keyBytes, salt, aadBytes, ['decrypt']);
+  const paddedBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(aadBytes),
+      tagLength: 128,
+    },
+    subKey,
+    toExactArrayBuffer(cipherWithTag)
+  );
+
+  const padded = new Uint8Array(paddedBuf);
+  const deflatedSlice = unpadDeflatedBlock256(padded);
+  return inflateRaw(deflatedSlice);
+}
+
+export async function decryptGcmEnvelopeUtf8(
+  masterKey: Uint8Array | string,
+  envelopeB64u: string,
+  aad: string
+): Promise<string> {
+  const plainBytes = await decryptGcmEnvelope(masterKey, envelopeB64u, aad);
+  return bytesToUtf8(plainBytes);
+}
+
+export async function encryptGcmJson(
+  masterKey: Uint8Array | string,
+  payload: unknown,
+  aad: string
+): Promise<string> {
+  return encryptGcmEnvelope(masterKey, JSON.stringify(payload), aad);
+}
+
+export async function decryptGcmJson<T = unknown>(
+  masterKey: Uint8Array | string,
+  envelopeB64u: string,
+  aad: string
+): Promise<T> {
+  const text = await decryptGcmEnvelopeUtf8(masterKey, envelopeB64u, aad);
+  return JSON.parse(text) as T;
+}
+
+// ============================================================================
+// 5. AES-256-CTR-Stream (128-Bit Big-Endian Counter & Arbitrary Byte-Offset Seek)
+// ============================================================================
+
+const TWO_POW_128 = 1n << 128n;
+const MASK_128 = TWO_POW_128 - 1n;
+
+export function bytesToBigIntBE128(bytes16: Uint8Array): bigint {
+  if (bytes16.byteLength !== 16) {
+    throw new Error(`Expected 16 bytes for 128-bit BigInt, got ${bytes16.byteLength}`);
+  }
+  let val = 0n;
+  for (let i = 0; i < 16; i++) {
+    val = (val << 8n) | BigInt(bytes16[i]);
+  }
+  return val;
+}
+
+export function bigIntToBytesBE128(val: bigint): Uint8Array {
+  let v = ((val % TWO_POW_128) + TWO_POW_128) & MASK_128;
+  const out = new Uint8Array(16);
+  for (let i = 15; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+/**
+ * Generates a fresh 32-byte AES-256-CTR key and 16-byte stream_iv ([8B random || 8B 0x00])
+ * per docs/CONTRACT.md Section 2 & 3.1.
+ */
+export function generateStreamKeyIv(): {
+  keyBytes: Uint8Array;
+  ivBytes: Uint8Array;
+  stream_key: string;
+  stream_iv: string;
+} {
+  const keyBytes = randomBytes(32);
+  const ivBytes = new Uint8Array(16); // last 8 bytes remain 0x00
+  ivBytes.set(randomBytes(8), 0);
+  return {
+    keyBytes,
+    ivBytes,
+    stream_key: bytesToBase64Url(keyBytes),
+    stream_iv: bytesToBase64Url(ivBytes),
+  };
+}
+
+/**
+ * Computes the 128-bit Big-Endian AES-CTR counter block for an arbitrary global byte offset:
+ * counterBlock = (BigInt(iv_be128) + BigInt(Math.floor(globalOffset / 16))) mod 2^128.
+ */
+export function computeCtrCounterBlock(
+  streamIv: Uint8Array | string,
+  globalOffset: number
+): Uint8Array {
+  if (!Number.isFinite(globalOffset) || globalOffset < 0) {
+    throw new Error(`Invalid globalOffset: ${globalOffset}`);
+  }
+  const ivBytes = normalizeKeyBytes(streamIv, 16, 'stream_iv');
+  const blockIndex = BigInt(Math.floor(globalOffset / 16));
+  const ivBigInt = bytesToBigIntBE128(ivBytes);
+  const counterBigInt = (ivBigInt + blockIndex) % TWO_POW_128;
+  return bigIntToBytesBE128(counterBigInt);
+}
+
+/**
+ * Encrypts or decrypts a chunk at any arbitrary (even unaligned) global byte offset
+ * using AES-256-CTR with full 128-bit counter addition (length: 128).
+ * Rounds down to alignedOffset = globalOffset - (globalOffset % 16) and discards
+ * the first (globalOffset % 16) bytes.
+ */
+export async function xcryptCtrChunkAtOffset(
+  streamKey: Uint8Array | string,
+  streamIv: Uint8Array | string,
+  chunkBytes: Uint8Array,
+  globalOffset: number
+): Promise<Uint8Array> {
+  if (!Number.isFinite(globalOffset) || globalOffset < 0) {
+    throw new Error(`Invalid globalOffset: ${globalOffset}`);
+  }
+  if (chunkBytes.byteLength === 0) {
+    return new Uint8Array(0);
+  }
+
+  const keyBytes = normalizeKeyBytes(streamKey, 32, 'stream_key');
+  const intraBlockSkip = globalOffset % 16;
+  const alignedOffset = globalOffset - intraBlockSkip;
+  const counterBlock = computeCtrCounterBlock(streamIv, alignedOffset);
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    toExactArrayBuffer(keyBytes),
+    { name: 'AES-CTR' },
+    false,
+    ['encrypt']
+  );
+
+  const alignedInput =
+    intraBlockSkip === 0
+      ? chunkBytes
+      : (() => {
+          const buf = new Uint8Array(intraBlockSkip + chunkBytes.byteLength);
+          buf.set(chunkBytes, intraBlockSkip);
+          return buf;
+        })();
+
+  const processedBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-CTR',
+      counter: toExactArrayBuffer(counterBlock),
+      length: 128,
+    },
+    cryptoKey,
+    toExactArrayBuffer(alignedInput)
+  );
+
+  const processedBytes = new Uint8Array(processedBuf);
+  return intraBlockSkip === 0 ? processedBytes : processedBytes.slice(intraBlockSkip);
+}
+
+// ============================================================================
+// 6. Pure-JS Ed25519 & X25519 (@noble/curves/ed25519) + SAS + Admin PBKDF2
+// ============================================================================
+
+export interface KeypairResult {
+  privateKeyBytes: Uint8Array;
+  publicKeyBytes: Uint8Array;
+  privateKeyB64u: string;
+  publicKeyB64u: string;
+}
+
+/**
+ * Generates an RFC 8032 Ed25519 keypair using crypto.getRandomValues(new Uint8Array(32)).
+ */
+export function generateEd25519Keypair(): KeypairResult {
+  const privateKeyBytes = randomBytes(32);
+  const publicKeyBytes = ed25519.getPublicKey(privateKeyBytes);
+  return {
+    privateKeyBytes,
+    publicKeyBytes,
+    privateKeyB64u: bytesToBase64Url(privateKeyBytes),
+    publicKeyB64u: bytesToBase64Url(publicKeyBytes),
+  };
+}
+
+/**
+ * Generates an RFC 7748 X25519 keypair using crypto.getRandomValues(new Uint8Array(32)).
+ */
+export function generateX25519Keypair(): KeypairResult {
+  const privateKeyBytes = randomBytes(32);
+  const publicKeyBytes = x25519.getPublicKey(privateKeyBytes);
+  return {
+    privateKeyBytes,
+    publicKeyBytes,
+    privateKeyB64u: bytesToBase64Url(privateKeyBytes),
+    publicKeyB64u: bytesToBase64Url(publicKeyBytes),
+  };
+}
+
+export function deriveEd25519PublicKey(privateKey: Uint8Array | string): Uint8Array {
+  return ed25519.getPublicKey(normalizeKeyBytes(privateKey, 32, 'Ed25519 private key'));
+}
+
+export function deriveX25519PublicKey(privateKey: Uint8Array | string): Uint8Array {
+  return x25519.getPublicKey(normalizeKeyBytes(privateKey, 32, 'X25519 private key'));
+}
+
+export function ed25519Sign(
+  privateKey: Uint8Array | string,
+  message: Uint8Array | string
+): string {
+  const privBytes = normalizeKeyBytes(privateKey, 32, 'Ed25519 private key');
+  const msgBytes = typeof message === 'string' ? utf8ToBytes(message) : message;
+  const sigBytes = ed25519.sign(msgBytes, privBytes);
+  return bytesToBase64Url(sigBytes);
+}
+
+export function ed25519Verify(
+  publicKey: Uint8Array | string,
+  message: Uint8Array | string,
+  signature: Uint8Array | string
+): boolean {
+  try {
+    const pubBytes = normalizeKeyBytes(publicKey, 32, 'Ed25519 public key');
+    const msgBytes = typeof message === 'string' ? utf8ToBytes(message) : message;
+    const sigBytes = normalizeKeyBytes(signature, 64, 'Ed25519 signature');
+    return ed25519.verify(sigBytes, msgBytes, pubBytes);
+  } catch (_err) {
+    return false;
+  }
+}
+
+/**
+ * Section 5.1.1: Device X25519 Key Binding ("TP_ENC_BIND:<device_id>:<enc_pub_key>")
+ */
+export function buildDeviceEncBindString(deviceId: string, encPubKeyB64u: string): string {
+  return `TP_ENC_BIND:${deviceId}:${encPubKeyB64u}`;
+}
+
+export function signDeviceEncKeyBind(
+  deviceEd25519PrivateKey: Uint8Array | string,
+  deviceId: string,
+  encPubKeyB64u: string
+): string {
+  return ed25519Sign(deviceEd25519PrivateKey, buildDeviceEncBindString(deviceId, encPubKeyB64u));
+}
+
+export function verifyDeviceEncKeyBind(
+  deviceEd25519PublicKey: Uint8Array | string,
+  deviceId: string,
+  encPubKeyB64u: string,
+  sigB64u: string
+): boolean {
+  return ed25519Verify(
+    deviceEd25519PublicKey,
+    buildDeviceEncBindString(deviceId, encPubKeyB64u),
+    sigB64u
+  );
+}
+
+/**
+ * Section 5.1.2: APK/PWA Device Challenge Verify ("TELEPORT_V1_APK_AUTH:<challenge_token>")
+ */
+export function buildDeviceChallengeString(challengeToken: string): string {
+  return `TELEPORT_V1_APK_AUTH:${challengeToken}`;
+}
+
+export function signDeviceChallenge(
+  deviceEd25519PrivateKey: Uint8Array | string,
+  challengeToken: string
+): string {
+  return ed25519Sign(deviceEd25519PrivateKey, buildDeviceChallengeString(challengeToken));
+}
+
+export function verifyDeviceChallenge(
+  deviceEd25519PublicKey: Uint8Array | string,
+  challengeToken: string,
+  sigB64u: string
+): boolean {
+  return ed25519Verify(
+    deviceEd25519PublicKey,
+    buildDeviceChallengeString(challengeToken),
+    sigB64u
+  );
+}
+
+/**
+ * Section 5.1.3: Canonical Admin Ed25519 Request
+ * UTF8([METHOD.toUpperCase(), pathname + search, sha256Hex(rawBodyBytes), timestamp, nonce].join("\n"))
+ */
+export function buildCanonicalAdminRequestString(
+  method: string,
+  pathnameWithSearch: string,
+  bodySha256Hex: string,
+  timestamp: number | string,
+  nonce: string
+): string {
+  return [
+    String(method).toUpperCase(),
+    String(pathnameWithSearch),
+    String(bodySha256Hex).toLowerCase(),
+    String(timestamp),
+    String(nonce),
+  ].join('\n');
+}
+
+export async function signCanonicalAdminRequest(
+  adminEd25519PrivateKey: Uint8Array | string,
+  params: {
+    method: string;
+    pathnameWithSearch: string;
+    rawBody?: Uint8Array | string;
+    timestamp?: number;
+    nonce?: string;
+  }
+): Promise<{
+  signatureB64u: string;
+  timestamp: number;
+  nonce: string;
+  bodySha256Hex: string;
+  canonicalString: string;
+}> {
+  const timestamp = params.timestamp ?? Date.now();
+  const nonce = params.nonce ?? bytesToBase64Url(randomBytes(16));
+  const rawBody = params.rawBody ?? '';
+  const bodySha256Hex = await sha256Hex(rawBody);
+  const canonicalString = buildCanonicalAdminRequestString(
+    params.method,
+    params.pathnameWithSearch,
+    bodySha256Hex,
+    timestamp,
+    nonce
+  );
+  const signatureB64u = ed25519Sign(adminEd25519PrivateKey, canonicalString);
+  return {
+    signatureB64u,
+    timestamp,
+    nonce,
+    bodySha256Hex,
+    canonicalString,
+  };
+}
+
+export async function verifyCanonicalAdminRequest(
+  adminEd25519PublicKey: Uint8Array | string,
+  params: {
+    method: string;
+    pathnameWithSearch: string;
+    rawBody?: Uint8Array | string;
+    bodySha256Hex?: string;
+    timestamp: number | string;
+    nonce: string;
+    signatureB64u: string;
+  }
+): Promise<boolean> {
+  const bodyHash =
+    params.bodySha256Hex !== undefined
+      ? params.bodySha256Hex
+      : await sha256Hex(params.rawBody ?? '');
+  const canonicalString = buildCanonicalAdminRequestString(
+    params.method,
+    params.pathnameWithSearch,
+    bodyHash,
+    params.timestamp,
+    params.nonce
+  );
+  return ed25519Verify(adminEd25519PublicKey, canonicalString, params.signatureB64u);
+}
+
+/**
+ * Section 5.2: Canonical X25519 Key Wrapping (ECIES-HKDF-AES256GCM)
+ * Envelope: [0x01] || ephemeral_x25519_pub (32 B) || hkdf_salt (16 B) || gcm_nonce (12 B) || aes_256_gcm_cipher_with_tag
+ * info & GCM-AAD: UTF8("tp-v1-wrap|" + user_hash + "|" + device_id + "|" + key_slot)
+ */
+export function buildX25519WrapInfo(
+  userHash: string,
+  deviceId: string,
+  keySlot: string | number
+): string {
+  return `tp-v1-wrap|${userHash}|${deviceId}|${String(keySlot)}`;
+}
+
+export async function wrapKeyForDeviceX25519(params: {
+  rawKeyToWrap: Uint8Array | string;
+  recipientEncPubKey: Uint8Array | string;
+  userHash: string;
+  deviceId: string;
+  keySlot: string | number;
+}): Promise<string> {
+  const keyToWrapBytes = normalizeKeyBytes(params.rawKeyToWrap, 32, 'rawKeyToWrap');
+  const recipientPubBytes = normalizeKeyBytes(params.recipientEncPubKey, 32, 'recipientEncPubKey');
+
+  const ephPriv = randomBytes(32);
+  const ephPub = x25519.getPublicKey(ephPriv);
+  const sharedSecret = x25519.getSharedSecret(ephPriv, recipientPubBytes);
+
+  const hkdfSalt = randomBytes(16);
+  const gcmNonce = randomBytes(12);
+  const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
+
+  const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['encrypt']);
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(gcmNonce),
+      additionalData: toExactArrayBuffer(infoBytes),
+      tagLength: 128,
+    },
+    wrapKey,
+    toExactArrayBuffer(keyToWrapBytes)
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+
+  const envelope = new Uint8Array(1 + 32 + 16 + 12 + cipherBytes.byteLength);
+  envelope[0] = TELEPORT_ENVELOPE_VERSION;
+  envelope.set(ephPub, 1);
+  envelope.set(hkdfSalt, 33);
+  envelope.set(gcmNonce, 49);
+  envelope.set(cipherBytes, 61);
+
+  return bytesToBase64Url(envelope);
+}
+
+export async function unwrapKeyForDeviceX25519(params: {
+  wrappedKeyB64u: string;
+  recipientEncPrivKey: Uint8Array | string;
+  userHash: string;
+  deviceId: string;
+  keySlot: string | number;
+}): Promise<Uint8Array> {
+  const envelope = base64UrlToBytes(params.wrappedKeyB64u);
+  if (envelope.byteLength < 1 + 32 + 16 + 12 + 32 + 16) {
+    throw new Error(`Invalid X25519 wrapped key envelope length (${envelope.byteLength} bytes)`);
+  }
+  if (envelope[0] !== TELEPORT_ENVELOPE_VERSION) {
+    throw new Error(`Unsupported X25519 wrapped key version: 0x${envelope[0].toString(16).padStart(2, '0')}`);
+  }
+
+  const ephPub = envelope.subarray(1, 33);
+  const hkdfSalt = envelope.subarray(33, 49);
+  const gcmNonce = envelope.subarray(49, 61);
+  const cipherWithTag = envelope.subarray(61);
+
+  const recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
+  const sharedSecret = x25519.getSharedSecret(recipientPrivBytes, ephPub);
+  const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
+
+  const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['decrypt']);
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(gcmNonce),
+      additionalData: toExactArrayBuffer(infoBytes),
+      tagLength: 128,
+    },
+    wrapKey,
+    toExactArrayBuffer(cipherWithTag)
+  );
+  return new Uint8Array(plainBuf);
+}
+
+/**
+ * Section 5.3: Canonical 5-Character SAS (Short Authentication String) Formula
+ * ikm = X25519(my_enc_priv, peer_enc_pub)
+ * salt = UTF8(pairing_code) (8-char uppercase Base32 pairing code)
+ * info = UTF8("tp-v1-sas-v1|" + device_enc_pub_b64u + "|" + phone_enc_pub_b64u)
+ * hkdfBytes = HKDF-SHA256(ikm, salt, info, 5)
+ * SAS = hkdfBytes[0..4].map(b => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b & 31]).join("")
+ */
+export async function derivePairingSasCode(params: {
+  myEncPrivKey: Uint8Array | string;
+  peerEncPubKey: Uint8Array | string;
+  pairingCode: string;
+  deviceEncPubB64u: string;
+  phoneEncPubB64u: string;
+}): Promise<string> {
+  const myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
+  const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
+  const ikm = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
+
+  const salt = utf8ToBytes(String(params.pairingCode).trim().toUpperCase());
+  const info = utf8ToBytes(`tp-v1-sas-v1|${params.deviceEncPubB64u}|${params.phoneEncPubB64u}`);
+  const hkdfBytes = await hkdfSha256Bytes(ikm, salt, info, 5);
+
+  let sas = '';
+  for (let i = 0; i < 5; i++) {
+    sas += SAS_ALPHABET[hkdfBytes[i] & 31];
+  }
+  return sas;
+}
+
+// ============================================================================
+// 7. Admin-Key Passphrase Protection (WebCrypto PBKDF2-SHA256, 600.000 Iter.)
+// ============================================================================
+
+const ADMIN_KEY_WRAP_AAD = utf8ToBytes('tp-v1-admin-ed25519-pbkdf2-sha256-v1');
+
+async function derivePbkdf2AesGcmKey(
+  passphrase: string,
+  salt: Uint8Array,
+  iterations: number,
+  usages: KeyUsage[]
+): Promise<CryptoKey> {
+  if (!passphrase || passphrase.length < 1) {
+    throw new Error('Passphrase must not be empty');
+  }
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toExactArrayBuffer(utf8ToBytes(passphrase)),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: toExactArrayBuffer(salt),
+      iterations,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
+/**
+ * Protects the 32-byte Admin Ed25519 private key using native WebCrypto PBKDF2-SHA256
+ * (600,000 iterations, 16-byte random salt, 12-byte random IV, AES-256-GCM, no WASM).
+ * Envelope format: [0x01 || salt(16B) || iv(12B) || cipher+tag] as Base64URL without '='.
+ */
+export async function encryptAdminPrivateKeyWithPassphrase(
+  adminEd25519PrivateKey: Uint8Array | string,
+  passphrase: string,
+  iterations: number = ADMIN_PBKDF2_ITERATIONS
+): Promise<string> {
+  const privBytes = normalizeKeyBytes(adminEd25519PrivateKey, 32, 'Admin Ed25519 private key');
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const aesKey = await derivePbkdf2AesGcmKey(passphrase, salt, iterations, ['encrypt']);
+
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(ADMIN_KEY_WRAP_AAD),
+      tagLength: 128,
+    },
+    aesKey,
+    toExactArrayBuffer(privBytes)
+  );
+  const cipherBytes = new Uint8Array(cipherBuf);
+
+  const envelope = new Uint8Array(1 + 16 + 12 + cipherBytes.byteLength);
+  envelope[0] = TELEPORT_ENVELOPE_VERSION;
+  envelope.set(salt, 1);
+  envelope.set(iv, 17);
+  envelope.set(cipherBytes, 29);
+
+  return bytesToBase64Url(envelope);
+}
+
+export async function decryptAdminPrivateKeyWithPassphrase(
+  encryptedAdminKeyB64u: string,
+  passphrase: string,
+  iterations: number = ADMIN_PBKDF2_ITERATIONS
+): Promise<Uint8Array> {
+  const envelope = base64UrlToBytes(encryptedAdminKeyB64u);
+  if (envelope.byteLength < 1 + 16 + 12 + 32 + 16) {
+    throw new Error('Invalid encrypted Admin private key envelope');
+  }
+  if (envelope[0] !== TELEPORT_ENVELOPE_VERSION) {
+    throw new Error(`Unsupported Admin key envelope version: 0x${envelope[0].toString(16).padStart(2, '0')}`);
+  }
+
+  const salt = envelope.subarray(1, 17);
+  const iv = envelope.subarray(17, 29);
+  const cipherWithTag = envelope.subarray(29);
+  const aesKey = await derivePbkdf2AesGcmKey(passphrase, salt, iterations, ['decrypt']);
+
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(ADMIN_KEY_WRAP_AAD),
+      tagLength: 128,
+    },
+    aesKey,
+    toExactArrayBuffer(cipherWithTag)
+  );
+  return new Uint8Array(plainBuf);
+}
+
+export const TelePortCrypto = {
+  TELEPORT_ENVELOPE_VERSION,
+  GCM_BLOCK_PAD_MULTIPLE,
+  STREAM_CHUNK_SIZE_BYTES,
+  ADMIN_PBKDF2_ITERATIONS,
+  SAS_ALPHABET,
+  utf8ToBytes,
+  bytesToUtf8,
+  toExactArrayBuffer,
+  randomBytes,
+  bytesToHex,
+  hexToBytes,
+  bytesToBase64Url,
+  base64UrlToBytes,
+  sha256Bytes,
+  sha256Hex,
+  deflateRawSync,
+  inflateRawSync,
+  deflateRaw,
+  inflateRaw,
+  buildCatalogAad,
+  buildSourcesAad,
+  buildProgressAad,
+  buildWatchlistAad,
+  hkdfSha256Bytes,
+  padDeflatedBlock256,
+  unpadDeflatedBlock256,
+  encryptGcmEnvelope,
+  decryptGcmEnvelope,
+  decryptGcmEnvelopeUtf8,
+  encryptGcmJson,
+  decryptGcmJson,
+  bytesToBigIntBE128,
+  bigIntToBytesBE128,
+  generateStreamKeyIv,
+  computeCtrCounterBlock,
+  xcryptCtrChunkAtOffset,
+  generateEd25519Keypair,
+  generateX25519Keypair,
+  deriveEd25519PublicKey,
+  deriveX25519PublicKey,
+  ed25519Sign,
+  ed25519Verify,
+  buildDeviceEncBindString,
+  signDeviceEncKeyBind,
+  verifyDeviceEncKeyBind,
+  buildDeviceChallengeString,
+  signDeviceChallenge,
+  verifyDeviceChallenge,
+  buildCanonicalAdminRequestString,
+  signCanonicalAdminRequest,
+  verifyCanonicalAdminRequest,
+  buildX25519WrapInfo,
+  wrapKeyForDeviceX25519,
+  unwrapKeyForDeviceX25519,
+  derivePairingSasCode,
+  encryptAdminPrivateKeyWithPassphrase,
+  decryptAdminPrivateKeyWithPassphrase,
+};
+
+export default TelePortCrypto;

@@ -2,6 +2,26 @@ import React, { useState } from 'react';
 import { CheckCircle2, XCircle, Play, Plus, Trash2, X, Clock } from 'lucide-react';
 import { TestCase, TestResult, WorkerEnvVar } from '../types/worker';
 import { executeWorkerSandbox, SimulatedKVNamespace } from '../utils/workerSandbox';
+import {
+  base64UrlToBytes,
+  buildCatalogAad,
+  bytesToHex,
+  bytesToUtf8,
+  computeCtrCounterBlock,
+  decryptGcmEnvelopeUtf8,
+  derivePairingSasCode,
+  encryptGcmEnvelope,
+  generateEd25519Keypair,
+  generateX25519Keypair,
+  GCM_BLOCK_PAD_MULTIPLE,
+  hexToBytes,
+  randomBytes,
+  signDeviceEncKeyBind,
+  unwrapKeyForDeviceX25519,
+  verifyDeviceEncKeyBind,
+  wrapKeyForDeviceX25519,
+  xcryptCtrChunkAtOffset,
+} from '../crypto/teleport-crypto';
 
 interface TestRunnerModalProps {
   workerCode: string;
@@ -53,6 +73,13 @@ const DEFAULT_TESTS: TestCase[] = [
     name: 'AES-256-CTR Golden Test Vector (WebCrypto Seek @ 200 MB + 7 Bytes / Offset 209715207)',
     method: 'CRYPTO',
     path: 'webcrypto://aes-256-ctr/seek-209715207',
+    expectedStatus: 200,
+  },
+  {
+    id: 'test_v1_crypto_gcm_x25519_sas_selftest',
+    name: 'Teleport V1 Crypto Self-Test (AES-256-GCM 256B-Padding + X25519-Wrap/Unwrap + 5-Char SAS)',
+    method: 'CRYPTO',
+    path: 'webcrypto://teleport-v1/gcm-x25519-sas',
     expectedStatus: 200,
   },
 ];
@@ -234,153 +261,179 @@ function runD1ExplainQueryPlanTest(workerCode: string): TestResult {
   }
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim();
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
+async function verifyGcmX25519SasSelfTest(): Promise<{
+  paddedCipherPayloadBytes: number;
+  sasCode: string;
+}> {
+  // 1. AES-256-GCM Envelope + 256B Padding verification
+  const masterKey = randomBytes(32);
+  const catalogAad = buildCatalogAad('m_603', 1);
+  const sampleJson = JSON.stringify({ tmdb_id: 603, title: 'The Matrix', year: 1999 });
+  const gcmEnvelopeB64u = await encryptGcmEnvelope(masterKey, sampleJson, catalogAad);
 
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-function bytesToBigIntBE128(bytes16: Uint8Array): bigint {
-  let val = 0n;
-  for (let i = 0; i < 16; i++) {
-    val = (val << 8n) | BigInt(bytes16[i]);
+  const rawEnvelope = base64UrlToBytes(gcmEnvelopeB64u);
+  if (rawEnvelope[0] !== 0x01) {
+    throw new Error(`GCM envelope version byte mismatch: 0x${rawEnvelope[0].toString(16)}`);
   }
-  return val;
-}
-
-function bigIntToBytesBE128(val: bigint): Uint8Array {
-  const mask128 = (1n << 128n) - 1n;
-  let v = val & mask128;
-  const out = new Uint8Array(16);
-  for (let i = 15; i >= 0; i--) {
-    out[i] = Number(v & 0xffn);
-    v >>= 8n;
+  // rawEnvelope = 1B version + 16B salt + 12B iv + paddedCiphertext + 16B GCM tag
+  const paddedPlainLen = rawEnvelope.byteLength - (1 + 16 + 12 + 16);
+  if (paddedPlainLen < GCM_BLOCK_PAD_MULTIPLE || paddedPlainLen % GCM_BLOCK_PAD_MULTIPLE !== 0) {
+    throw new Error(`GCM 256B padding violation: padded length ${paddedPlainLen} is not a multiple of 256`);
   }
-  return out;
+
+  const decryptedJson = await decryptGcmEnvelopeUtf8(masterKey, gcmEnvelopeB64u, catalogAad);
+  if (decryptedJson !== sampleJson) {
+    throw new Error('GCM envelope roundtrip plaintext mismatch');
+  }
+
+  // 2. Ed25519 Device Enc-Key Bind + X25519 ECIES-HKDF-AES256GCM Wrap/Unwrap
+  const tvEd = generateEd25519Keypair();
+  const tvEnc = generateX25519Keypair();
+  const phoneEnc = generateX25519Keypair();
+  const deviceId = 'dev_firetv_livingroom';
+  const userHash = 'uh_9f8e7d6c5b4a3210';
+
+  const bindSigB64u = signDeviceEncKeyBind(tvEd.privateKeyBytes, deviceId, tvEnc.publicKeyB64u);
+  if (!verifyDeviceEncKeyBind(tvEd.publicKeyB64u, deviceId, tvEnc.publicKeyB64u, bindSigB64u)) {
+    throw new Error('Ed25519 TP_ENC_BIND signature verification failed');
+  }
+
+  const wrappedAppKeyB64u = await wrapKeyForDeviceX25519({
+    rawKeyToWrap: masterKey,
+    recipientEncPubKey: tvEnc.publicKeyB64u,
+    userHash,
+    deviceId,
+    keySlot: 1,
+  });
+  const unwrappedAppKey = await unwrapKeyForDeviceX25519({
+    wrappedKeyB64u: wrappedAppKeyB64u,
+    recipientEncPrivKey: tvEnc.privateKeyBytes,
+    userHash,
+    deviceId,
+    keySlot: 1,
+  });
+  if (bytesToHex(unwrappedAppKey) !== bytesToHex(masterKey)) {
+    throw new Error('X25519 key wrap/unwrap roundtrip mismatch');
+  }
+
+  // 3. Canonical 5-Character SAS derivation symmetry (TV <-> Phone)
+  const pairingCode = 'K7M9P2X4';
+  const sasTv = await derivePairingSasCode({
+    myEncPrivKey: tvEnc.privateKeyBytes,
+    peerEncPubKey: phoneEnc.publicKeyB64u,
+    pairingCode,
+    deviceEncPubB64u: tvEnc.publicKeyB64u,
+    phoneEncPubB64u: phoneEnc.publicKeyB64u,
+  });
+  const sasPhone = await derivePairingSasCode({
+    myEncPrivKey: phoneEnc.privateKeyBytes,
+    peerEncPubKey: tvEnc.publicKeyB64u,
+    pairingCode,
+    deviceEncPubB64u: tvEnc.publicKeyB64u,
+    phoneEncPubB64u: phoneEnc.publicKeyB64u,
+  });
+  if (sasTv.length !== 5 || sasTv !== sasPhone) {
+    throw new Error(`SAS mismatch between TV (${sasTv}) and Phone (${sasPhone})`);
+  }
+
+  return {
+    paddedCipherPayloadBytes: paddedPlainLen,
+    sasCode: sasTv,
+  };
 }
 
 async function runAes256CtrGoldenVectorTest(): Promise<TestResult> {
   const start = performance.now();
   try {
-    // Golden Test Vector from docs/CONTRACT.md Section 3.2 (Unaligned Offset: 200 MB + 7 Bytes)
+    // Golden Test Vector from docs/CONTRACT.md Section 3.2 (Unaligned Offset: 200 MB + 7 Bytes / 209715207)
     const globalByteOffset = 200 * 1024 * 1024 + 7; // 209715207
-    const expectedBlockIndex = 13107200; // 0x00c80000
-    const expectedIntraBlockSkip = 7;
-    const keyHex = '603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4';
-    const ivHex = '6bc1bee22e409f96e93d7e1172cb172a';
+    const keyBytes = hexToBytes('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4');
+    const ivBytes = hexToBytes('6bc1bee22e409f96e93d7e1172cb172a');
     const expectedCounterHex = '6bc1bee22e409f96e93d7e117393172a';
     const expectedKeystreamBlockHex = 'f3eed1bdb5d2a03c064b5a7e3db181f8';
     const expectedPlaintextHex = '54454c45504f525431'; // "TELEPORT1"
     const expectedCiphertextHex = '6843071f2e72e3d5c9';
 
-    // 1. Seek derivation
-    const blockIndex = Math.floor(globalByteOffset / 16);
-    const intraBlockSkip = globalByteOffset % 16;
-    const alignedOffset = globalByteOffset - intraBlockSkip;
-
-    if (blockIndex !== expectedBlockIndex) {
-      throw new Error(`blockIndex mismatch: expected ${expectedBlockIndex}, got ${blockIndex}`);
-    }
-    if (intraBlockSkip !== expectedIntraBlockSkip) {
-      throw new Error(`intraBlockSkip mismatch: expected ${expectedIntraBlockSkip}, got ${intraBlockSkip}`);
-    }
-    if (alignedOffset !== 209715200) {
-      throw new Error(`alignedOffset mismatch: expected 209715200, got ${alignedOffset}`);
-    }
-
-    // 2. 128-bit Big-Endian Counter addition modulo 2^128
-    const ivBytes = hexToBytes(ivHex);
-    const counterBigInt = (bytesToBigIntBE128(ivBytes) + BigInt(blockIndex)) % (1n << 128n);
-    const counterBlock = bigIntToBytesBE128(counterBigInt);
+    // 1. 128-bit Big-Endian Counter check via computeCtrCounterBlock from teleport-crypto.ts
+    const counterBlock = computeCtrCounterBlock(ivBytes, globalByteOffset);
     const actualCounterHex = bytesToHex(counterBlock);
-
     if (actualCounterHex !== expectedCounterHex) {
       throw new Error(`128-bit Counter mismatch: expected ${expectedCounterHex}, got ${actualCounterHex}`);
     }
 
-    // 3. WebCrypto AES-256-CTR import & keystream verification
-    const rawKeyBytes = hexToBytes(keyHex);
-    const keyBuf = rawKeyBytes.buffer.slice(
-      rawKeyBytes.byteOffset,
-      rawKeyBytes.byteOffset + rawKeyBytes.byteLength
-    ) as ArrayBuffer;
-    const counterBuf = counterBlock.buffer.slice(
-      counterBlock.byteOffset,
-      counterBlock.byteOffset + counterBlock.byteLength
-    ) as ArrayBuffer;
-
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw',
-      keyBuf,
-      { name: 'AES-CTR' },
-      false,
-      ['encrypt', 'decrypt']
+    // 2. Verify full 16-byte aligned keystream block at blockIndex 13107200 (offset 209715200)
+    const keystreamBlock = await xcryptCtrChunkAtOffset(
+      keyBytes,
+      ivBytes,
+      new Uint8Array(16),
+      200 * 1024 * 1024
     );
-
-    const zeroBlock = new Uint8Array(16);
-    const keystreamBuf = await crypto.subtle.encrypt(
-      { name: 'AES-CTR', counter: counterBuf, length: 128 },
-      cryptoKey,
-      zeroBlock
-    );
-    const actualKeystreamHex = bytesToHex(new Uint8Array(keystreamBuf));
+    const actualKeystreamHex = bytesToHex(keystreamBlock);
     if (actualKeystreamHex !== expectedKeystreamBlockHex) {
-      throw new Error(`Keystream mismatch at block ${blockIndex}: expected ${expectedKeystreamBlockHex}, got ${actualKeystreamHex}`);
+      throw new Error(`Keystream mismatch at block 13107200: expected ${expectedKeystreamBlockHex}, got ${actualKeystreamHex}`);
     }
 
-    // 4. Seek encryption at offset 209715207 (prepend intraBlockSkip=7 dummy bytes, discard first 7 bytes)
+    // 3. Encrypt at unaligned offset 209715207 directly via xcryptCtrChunkAtOffset
     const plainBytes = hexToBytes(expectedPlaintextHex);
-    const alignedPlain = new Uint8Array(intraBlockSkip + plainBytes.length);
-    alignedPlain.set(plainBytes, intraBlockSkip);
-
-    const encryptedAlignedBuf = await crypto.subtle.encrypt(
-      { name: 'AES-CTR', counter: counterBuf, length: 128 },
-      cryptoKey,
-      alignedPlain
+    const actualCipherBytes = await xcryptCtrChunkAtOffset(
+      keyBytes,
+      ivBytes,
+      plainBytes,
+      globalByteOffset
     );
-    const actualCipherBytes = new Uint8Array(encryptedAlignedBuf).slice(intraBlockSkip);
     const actualCipherHex = bytesToHex(actualCipherBytes);
-
     if (actualCipherHex !== expectedCiphertextHex) {
       throw new Error(`Ciphertext mismatch at offset ${globalByteOffset}: expected ${expectedCiphertextHex}, got ${actualCipherHex}`);
     }
 
-    // 5. Seek decryption at offset 209715207 (prepend intraBlockSkip=7 zero bytes, discard first 7 decrypted bytes)
-    const alignedCipher = new Uint8Array(intraBlockSkip + actualCipherBytes.length);
-    alignedCipher.set(actualCipherBytes, intraBlockSkip);
-
-    const decryptedAlignedBuf = await crypto.subtle.decrypt(
-      { name: 'AES-CTR', counter: counterBuf, length: 128 },
-      cryptoKey,
-      alignedCipher
+    // 4. Decrypt at unaligned offset 209715207 directly via xcryptCtrChunkAtOffset
+    const decryptedBytes = await xcryptCtrChunkAtOffset(
+      keyBytes,
+      ivBytes,
+      actualCipherBytes,
+      globalByteOffset
     );
-    const decryptedBytes = new Uint8Array(decryptedAlignedBuf).slice(intraBlockSkip);
     const actualPlainHex = bytesToHex(decryptedBytes);
-    const actualAscii = new TextDecoder().decode(decryptedBytes);
-
+    const actualAscii = bytesToUtf8(decryptedBytes);
     if (actualPlainHex !== expectedPlaintextHex || actualAscii !== 'TELEPORT1') {
       throw new Error(`Decrypted plaintext mismatch: expected TELEPORT1 (${expectedPlaintextHex}), got ${actualAscii} (${actualPlainHex})`);
     }
+
+    // 5. Run fast self-test for AES-256-GCM 256B-padding + X25519 Wrap/Unwrap + SAS derivation
+    const selfTest = await verifyGcmX25519SasSelfTest();
 
     return {
       testId: 'test_v1_aes_256_ctr_golden_vector',
       passed: true,
       durationMs: Math.max(1, Math.round(performance.now() - start)),
       actualStatus: 200,
-      message: `Verified 200MB+7B seek: Counter=${actualCounterHex}, Cipher=${actualCipherHex}, Plain="${actualAscii}"`,
+      message: `Verified 200MB+7B seek: Counter=${actualCounterHex}, Cipher=${actualCipherHex}, Plain="${actualAscii}" | GCM-Pad=${selfTest.paddedCipherPayloadBytes}B, X25519=OK, SAS=${selfTest.sasCode}`,
     };
   } catch (err: any) {
     return {
       testId: 'test_v1_aes_256_ctr_golden_vector',
+      passed: false,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 500,
+      message: err?.message || String(err),
+    };
+  }
+}
+
+async function runCryptoGcmX25519SasSelfTest(): Promise<TestResult> {
+  const start = performance.now();
+  try {
+    const res = await verifyGcmX25519SasSelfTest();
+    return {
+      testId: 'test_v1_crypto_gcm_x25519_sas_selftest',
+      passed: true,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      actualStatus: 200,
+      message: `AES-256-GCM 256B-padded (${res.paddedCipherPayloadBytes} B), X25519 ECIES wrap/unwrap & Ed25519 bind verified, 5-char SAS="${res.sasCode}".`,
+    };
+  } catch (err: any) {
+    return {
+      testId: 'test_v1_crypto_gcm_x25519_sas_selftest',
       passed: false,
       durationMs: Math.max(1, Math.round(performance.now() - start)),
       actualStatus: 500,
@@ -425,6 +478,10 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
       }
       if (t.id === 'test_v1_aes_256_ctr_golden_vector') {
         newResults[t.id] = await runAes256CtrGoldenVectorTest();
+        continue;
+      }
+      if (t.id === 'test_v1_crypto_gcm_x25519_sas_selftest') {
+        newResults[t.id] = await runCryptoGcmX25519SasSelfTest();
         continue;
       }
 

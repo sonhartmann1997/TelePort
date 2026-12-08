@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
-import { transform as esbuildTransform } from 'esbuild';
+import { build as esbuildBuild, transform as esbuildTransform } from 'esbuild';
 
 const rootDir = import.meta.dirname ? path.resolve(import.meta.dirname, '..') : process.cwd();
 const workerPath = path.join(rootDir, 'worker.js');
 const modulesDir = path.join(rootDir, 'worker-modules');
+const tmaV1EntryPath = path.join(rootDir, 'src', 'tma-v1-entry.ts');
 
 export const TMA_STATIC_MARKERS = {
   cssStart: '<!-- @TMA_STATIC_CSS_START -->',
@@ -177,14 +178,37 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const cssOutput = cssTransformed.code;
   const jsOutput = jsTransformed.code;
 
+  if (!fs.existsSync(tmaV1EntryPath)) {
+    throw new Error(`[extractStaticTmaAssets] Client-Krypto-Entry fehlt: ${tmaV1EntryPath}`);
+  }
+  const cryptoRawSource = fs.readFileSync(tmaV1EntryPath, 'utf8');
+  const cryptoBundleResult = await esbuildBuild({
+    entryPoints: [tmaV1EntryPath],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2020',
+    minify,
+    legalComments: 'none',
+    logLevel: 'silent',
+  });
+  const cryptoOutputFile = cryptoBundleResult.outputFiles && cryptoBundleResult.outputFiles[0];
+  if (!cryptoOutputFile) {
+    throw new Error('[extractStaticTmaAssets] esbuild konnte tma-crypto Bundle nicht erzeugen.');
+  }
+  const cryptoOutput = cryptoOutputFile.text;
+
   const cssHash = crypto.createHash('sha256').update(cssOutput).digest('hex').slice(0, 10);
+  const cryptoHash = crypto.createHash('sha256').update(cryptoOutput).digest('hex').slice(0, 10);
   const jsHash = crypto.createHash('sha256').update(jsOutput).digest('hex').slice(0, 10);
 
   const cssFileName = `tma-style.${cssHash}.css`;
+  const cryptoFileName = `tma-crypto.${cryptoHash}.js`;
   const jsFileName = `tma-app.${jsHash}.js`;
 
-  const cssReplacement = `<link rel="stylesheet" href="/assets/${cssFileName}" /><link rel="preload" as="script" href="/assets/${jsFileName}" />`;
-  const jsReplacement = `<script defer src="/assets/${jsFileName}"></script>`;
+  const cssReplacement = `<link rel="stylesheet" href="/assets/${cssFileName}" /><link rel="preload" as="script" href="/assets/${cryptoFileName}" /><link rel="preload" as="script" href="/assets/${jsFileName}" />`;
+  const jsReplacement = `<script defer src="/assets/${cryptoFileName}"></script><script defer src="/assets/${jsFileName}"></script>`;
 
   // Splice from end to start so indices remain exact
   let unminifiedSlimWorkerCode =
@@ -225,6 +249,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
 
   const cssRawBytes = Buffer.byteLength(rawCss, 'utf8');
   const cssBytes = Buffer.byteLength(cssOutput, 'utf8');
+  const cryptoRawBytes = Buffer.byteLength(cryptoRawSource, 'utf8');
+  const cryptoBytes = Buffer.byteLength(cryptoOutput, 'utf8');
   const jsRawBytes = Buffer.byteLength(rawJs, 'utf8');
   const jsBytes = Buffer.byteLength(jsOutput, 'utf8');
   const adminJsRawBytes = Buffer.byteLength(rawAdminJs, 'utf8');
@@ -240,6 +266,14 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
         rawBytes: cssRawBytes,
         bytes: cssBytes,
         type: 'css',
+      },
+      {
+        fileName: cryptoFileName,
+        publicPath: `/assets/${cryptoFileName}`,
+        content: cryptoOutput,
+        rawBytes: cryptoRawBytes,
+        bytes: cryptoBytes,
+        type: 'js',
       },
       {
         fileName: jsFileName,
@@ -266,10 +300,13 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       savedPercent,
       workerMinified: Boolean(minifyWorker),
       cssFileName,
+      cryptoFileName,
       jsFileName,
       adminJsFileName,
       cssRawBytes,
       cssBytes,
+      cryptoRawBytes,
+      cryptoBytes,
       jsRawBytes,
       jsBytes,
       adminJsRawBytes,
