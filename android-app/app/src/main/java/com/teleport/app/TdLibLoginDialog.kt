@@ -14,6 +14,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -84,6 +85,7 @@ class TdLibLoginDialog(
 
         val dlg = Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dlg.setCancelable(true)
         dlg.setContentView(buildRootLayout(activity))
         dlg.setOnDismissListener {

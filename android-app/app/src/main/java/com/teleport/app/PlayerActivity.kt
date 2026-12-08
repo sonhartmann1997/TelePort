@@ -45,9 +45,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.audio.AudioCapabilities
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -447,28 +444,9 @@ class PlayerActivity : Activity() {
             .build()
 
         // 2. Mandatory DefaultRenderersFactory with EXTENSION_RENDERER_MODE_ON & Decoder Fallback (Rule 1)
-        //    plus HDMI Audio Passthrough when supported by the TV (with automatic FFmpeg PCM fallback, Rule 3)
-        val renderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink {
-                val audioCaps = AudioCapabilities.getCapabilities(
-                    context,
-                    AudioAttributes.Builder()
-                        .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                        .build(),
-                    null
-                )
-                return DefaultAudioSink.Builder(context)
-                    .setAudioCapabilities(audioCaps)
-                    .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .build()
-            }
-        }
+        //    Media3 1.9.0's default AudioSink automatically manages HDMI passthrough via AudioCapabilitiesReceiver
+        //    with automatic Jellyfin FFmpeg PCM fallback (Rule 3)
+        val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
@@ -476,11 +454,10 @@ class PlayerActivity : Activity() {
         //    and forced subtitles (Rule 3)
         val selector = DefaultTrackSelector(this).apply {
             val paramsBuilder = buildUponParameters()
-                .setPreferredAudioLanguages(*PREFERRED_GERMAN_LANGUAGES)
-                .setPreferredTextLanguages(*PREFERRED_GERMAN_LANGUAGES)
-                .setPreferredTextRoleFlags(C.ROLE_FLAG_FORCED)
-                .setSelectUndeterminedTextLanguage(false)
-                .setIgnoredTextSelectionFlags(0)
+            paramsBuilder.setPreferredAudioLanguages(*PREFERRED_GERMAN_LANGUAGES)
+            paramsBuilder.setPreferredTextLanguages(*PREFERRED_GERMAN_LANGUAGES)
+            paramsBuilder.setSelectUndeterminedTextLanguage(false)
+            paramsBuilder.setIgnoredTextSelectionFlags(0)
             // If display does not support HDR, cap or prefer SDR / compatible codecs automatically
             if (!hdrCodecReport.hasHardwareHevc10Bit && !hdrCodecReport.isHdrDisplayCapable) {
                 paramsBuilder.setExceedRendererCapabilitiesIfNecessary(false)
@@ -848,7 +825,6 @@ class PlayerActivity : Activity() {
                     if (!group.isTrackSupported(i)) continue
                     val format = group.getTrackFormat(i)
                     val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
-                        (format.roleFlags and C.ROLE_FLAG_FORCED) != 0 ||
                         (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
                     if (isForced && isGermanLanguageTag(format.language)) {
                         forcedGermanTextOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
@@ -1475,7 +1451,7 @@ class PlayerActivity : Activity() {
         val lang = (format.language ?: "und").uppercase(Locale.ROOT)
         val langTag = if (isGermanLanguageTag(format.language)) "$lang (Deutsch)" else lang
         val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
-            (format.roleFlags and C.ROLE_FLAG_FORCED) != 0
+            (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
         val forcedBadge = if (isForced) "FORCED" else ""
         val labelPart = format.label?.takeIf { it.isNotBlank() } ?: "Untertitel #$index"
         return listOf(prefix + labelPart, langTag, forcedBadge)

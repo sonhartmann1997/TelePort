@@ -984,11 +984,9 @@ class MainActivity : Activity() {
         hidePairingOverlay()
         activeTdLibLoginDialog?.dismiss()
 
-        val tdLibManager = TelePortApplication.tdLibManager(this)
         val loginDialog = TdLibLoginDialog(
             activity = this,
-            tdLibManager = tdLibManager,
-            onAuthorized = { tgUserId ->
+            onAuthenticated = { tgUserId ->
                 setTdlibNativeAuthorized(true)
                 Toast.makeText(
                     this,
@@ -1004,7 +1002,7 @@ class MainActivity : Activity() {
                 }
                 reloadOrLoadActiveUrl()
             },
-            onCancelled = {
+            onDismissed = {
                 if (::webView.isInitialized) {
                     webView.requestFocus()
                 }

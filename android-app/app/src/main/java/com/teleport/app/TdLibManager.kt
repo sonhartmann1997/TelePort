@@ -1269,14 +1269,11 @@ class TdLibManager private constructor(
             }
 
             val tempMessage = executeTdFunction<TdApi.Message>(
-                TdApi.SendMessage(
-                    channelId,
-                    0L,
-                    null,
-                    sendOptions,
-                    null,
-                    inputDocument
-                ),
+                TdApi.SendMessage().apply {
+                    chatId = channelId
+                    options = sendOptions
+                    inputMessageContent = inputDocument
+                },
                 methodKey = "sendMessageDocument"
             )
 

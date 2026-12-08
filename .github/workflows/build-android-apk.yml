@@ -29,12 +29,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Regex Secret & Hardcoded Key Guard (No Bot-Tokens or ADMIN_ED25519_PRIVATE_KEY in Repo)
         shell: bash
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Detect Android App Changes & Resolve Version
         id: apkver
@@ -138,14 +138,14 @@ jobs:
 
       - name: Setup JDK 17
         if: steps.apkver.outputs.should_build == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
         if: steps.apkver.outputs.should_build == 'true'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.10.2"
 
@@ -265,8 +265,8 @@ jobs:
             fi
 
             for align_val in $LOAD_ALIGNS; do
-              if [[ "$align_val" == 2** ]]; then
-                exp="${align_val#2**}"
+              if [[ "$align_val" == 2\*\** ]]; then
+                exp="${align_val#2\*\*}"
                 if [ "$exp" -lt 14 ]; then
                   echo "::error::lib/arm64-v8a/${so_name} verletzt 16-KB-Alignment: gefunden ${align_val} (erfordert >= 2**14 / 0x4000)!"
                   FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -289,7 +289,7 @@ jobs:
 
       - name: Upload APK Workflow Artifact
         if: steps.apkver.outputs.should_build == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: TelePort-Universal-APK
           path: |
@@ -299,7 +299,7 @@ jobs:
 
       - name: Publish Rolling GitHub Release (latest-apk)
         if: steps.apkver.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: latest-apk
           target_commitish: ${{ github.sha }}
