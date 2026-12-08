@@ -317,9 +317,9 @@ class MainActivity : Activity() {
 
         // Initialize Coil 2.7.0 poster cache (with Referer stripping & 1-GB Fire TV stick bounds)
         TeleportImageCache.initialize(this)
-        keystoreVault = TeleportKeystoreVault(this)
-        authClient = TeleportAuthClient(this, keystoreVault)
-        catalogDb = TeleportLocalCatalogDb(this, authClient, keystoreVault)
+        keystoreVault = TelePortApplication.from(this).keystoreVault
+        authClient = TelePortApplication.from(this).authClient
+        catalogDb = TelePortApplication.from(this).catalogDb
         offlineShellManager = TeleportOfflineShellManager(this, catalogDb, authClient.httpClient)
 
         rootContainer = FrameLayout(this).apply {
@@ -1762,17 +1762,10 @@ class MainActivity : Activity() {
             activePlaybackPayloadJson = trimmed
             returnedFromPlayerActivity = true
 
-            val playerIntent = Intent().apply {
-                setClassName(this@MainActivity, "com.teleport.app.PlayerActivity")
+            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_PLAY_PAYLOAD_JSON, trimmed)
             }
             startActivity(playerIntent)
-        } catch (_notFound: ActivityNotFoundException) {
-            Toast.makeText(
-                this,
-                "Stream-Manifest an Native-Bridge übergeben (PlayerActivity folgt in Schritt 3.3).",
-                Toast.LENGTH_SHORT
-            ).show()
         } catch (e: Exception) {
             Toast.makeText(
                 this,
@@ -2045,11 +2038,6 @@ class MainActivity : Activity() {
         stopLanQrSetupServer()
         jsKeepScreenOnRequested = false
         exitCustomVideoFullscreen()
-        try {
-            if (::catalogDb.isInitialized) {
-                catalogDb.close()
-            }
-        } catch (_e: Exception) {}
         try {
             rootContainer.removeView(webView)
             webView.stopLoading()

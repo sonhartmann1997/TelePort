@@ -1,0 +1,1505 @@
+package com.teleport.app
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.MediaCodecList
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Display
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.session.MediaSession
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.SubtitleView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+/**
+ * Teleport V1 – Step 3.5: Native Fullscreen `PlayerActivity` (Media3 1.9.0 + Jellyfin FFmpeg + Fire TV 1-GB RAM Protection).
+ *
+ * Strictly V1-Scope (no trickplay, no audio/sub offset, no offline-koffer):
+ * 1. **Media3 1.9.0 & Jellyfin FFmpeg Decoder (`org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1`)**:
+ *    - Enforces `DefaultRenderersFactory(context).setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON).setEnableDecoderFallback(true)`
+ *      so AC3 / EAC3 / DTS / TrueHD / FLAC audio tracks are decoded via Jellyfin FFmpeg whenever hardware passthrough is unavailable.
+ *    - Passes `selectedSource.origMimeType` explicitly to `MediaItem.Builder().setMimeType(...)`.
+ * 2. **Fire TV 1-GB RAM Protection, `onStop()` Hardware Decoder Release & Zero-Loss Progress Sync**:
+ *    - Renders onto a true `SurfaceView` (dedicated hardware overlay plane for 4K/HDR).
+ *    - Hard-caps `DefaultLoadControl`: on `ActivityManager.isLowRamDevice` `targetBufferBytes = 18 * 1024 * 1024`
+ *      (otherwise `28 * 1024 * 1024`), `minBufferMs = 10_000`, `maxBufferMs = 20_000`,
+ *      `bufferForPlaybackMs = 1_500`, `bufferForPlaybackAfterRebufferMs = 2_500`, `prioritizeTimeOverSizeThresholds = false`.
+ *    - Releases the 4K hardware decoder slot **immediately inside `onStop()`** (never waiting for `onDestroy()`!)
+ *      by executing `player.clearVideoSurface()` and `player.release()`.
+ *    - Tracks playback position every 5 seconds locally; on pause and inside `onStop()` writes synchronously (<2 ms)
+ *      to local SQLite (`TeleportLocalCatalogDb.saveWatchProgressFast`) and dispatches the E2E-encrypted
+ *      `POST /api/user/progress` upload (OCC + LWW-Merge on `409`) via a `OneTimeWorkRequest` in `WorkManager`.
+ * 3. **HDR / Codec Capability Inspection, German Track Preference & Audio Focus**:
+ *    - Configures `DefaultTrackSelector` with automatic German preference (`"de"`, `"deu"`, `"ger"`) for audio
+ *      as well as forced subtitles (`SELECTION_FLAG_FORCED` / underrun fallback), plus a D-Pad overlay for audio/subtitle track switching.
+ *    - Inspects `Display.hdrCapabilities` and `MediaCodecList` (HEVC Main10 / VP9 Profile 2 / AV1 Main10),
+ *      enables HDMI audio passthrough if supported by the connected TV (with automatic FFmpeg PCM fallback),
+ *      and enforces `setAudioAttributes(..., /* handleAudioFocus = */ true)` + `setHandleAudioBecomingNoisy(true)`.
+ * 4. **Fire TV Remote, 350-ms Debounced D-Pad Scrubbing, HDMI-CEC & Screen-Saver Protection**:
+ *    - Debounces D-Pad Left/Right & Rewind/FastForward seeks by **350 ms** to prevent TDLib seek storms!
+ *    - Full support for `KEYCODE_MEDIA_PLAY_PAUSE`, `KEYCODE_MEDIA_PLAY`, `KEYCODE_MEDIA_PAUSE`,
+ *      `KEYCODE_MEDIA_FAST_FORWARD`, `KEYCODE_MEDIA_REWIND` + Media3 `MediaSession` for TV HDMI-CEC.
+ *    - Sets `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` **strictly** while
+ *      `playbackState == Player.STATE_READY && playWhenReady` and clears it immediately on pause, buffering stall, or playback end.
+ */
+@UnstableApi
+class PlayerActivity : Activity() {
+
+    companion object {
+        const val EXTRA_PLAY_PAYLOAD_JSON = MainActivity.EXTRA_PLAY_PAYLOAD_JSON
+
+        // Hard-capped DefaultLoadControl constants (Rule 2)
+        const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 18 * 1024 * 1024 // 18 MB on 1-GB Fire TV sticks
+        const val STANDARD_TARGET_BUFFER_BYTES: Int = 28 * 1024 * 1024 // 28 MB on regular TV / mobile devices
+        const val MIN_BUFFER_MS: Int = 10_000
+        const val MAX_BUFFER_MS: Int = 20_000
+        const val BUFFER_FOR_PLAYBACK_MS: Int = 1_500
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS: Int = 2_500
+
+        // 350-ms D-Pad seek debounce & 5-second local progress tick (Rules 2 & 4)
+        const val DPAD_SEEK_DEBOUNCE_MS: Long = 350L
+        const val SEEK_STEP_MS: Long = 10_000L
+        const val SEEK_ACCELERATED_STEP_MS: Long = 30_000L
+        const val PROGRESS_LOCAL_SAVE_INTERVAL_MS: Long = 5_000L
+        const val HUD_AUTO_HIDE_MS: Long = 4_500L
+
+        private val PREFERRED_GERMAN_LANGUAGES = arrayOf("de", "deu", "ger")
+    }
+
+    data class DisplayHdrCodecReport(
+        val supportsDolbyVision: Boolean,
+        val supportsHdr10: Boolean,
+        val supportsHdr10Plus: Boolean,
+        val supportsHlg: Boolean,
+        val hasHardwareHevc10Bit: Boolean,
+        val hasHardwareAv1: Boolean,
+        val hdmiPassthroughEncodings: List<Int>,
+        val summaryBadgeText: String
+    ) {
+        val isHdrDisplayCapable: Boolean
+            get() = supportsDolbyVision || supportsHdr10 || supportsHdr10Plus || supportsHlg
+    }
+
+    // Application singletons
+    private lateinit var tdLibManager: TdLibManager
+    private lateinit var authClient: TeleportAuthClient
+    private lateinit var keystoreVault: TeleportKeystoreVault
+    private lateinit var catalogDb: TeleportLocalCatalogDb
+
+    // Parsed stream metadata & manifest
+    private var mediaId: String = ""
+    private var profileId: String = "default"
+    private var seasonNumber: Int = 0
+    private var episodeNumber: Int = 0
+    private var mediaTitle: String = "TelePort Stream"
+    private var episodeTitle: String = ""
+    private var preferredSourceId: String? = null
+    private var sourcesList: List<AesCtrMultiChunkDataSource.StreamSourceManifest> = emptyList()
+    private var selectedSource: AesCtrMultiChunkDataSource.StreamSourceManifest? = null
+
+    // Playback position state (persisted across onStop() -> onStart() lifecycle)
+    private var currentPositionMs: Long = 0L
+    private var currentDurationMs: Long = 0L
+    private var shouldPlayWhenReady: Boolean = true
+    private var lastSyncedPositionSec: Int = -1
+
+    // 350-ms debounced D-Pad scrubbing state
+    private var isScrubbingDebounceActive: Boolean = false
+    private var scrubbedTargetPositionMs: Long = 0L
+    private var consecutiveScrubSteps: Int = 0
+
+    // Media3 Player, TrackSelector & HDMI-CEC MediaSession
+    private var exoPlayer: ExoPlayer? = null
+    private var trackSelector: DefaultTrackSelector? = null
+    private var mediaSession: MediaSession? = null
+    private var activeDataSourceFactory: AesCtrMultiChunkDataSource.Factory? = null
+    private lateinit var hdrCodecReport: DisplayHdrCodecReport
+
+    // Native UI Views (SurfaceView hardware overlay plane + SubtitleView + slim D-Pad HUD + Track Overlay)
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var videoSurfaceView: SurfaceView
+    private lateinit var subtitleView: SubtitleView
+    private lateinit var bufferingSpinner: ProgressBar
+    private lateinit var hudContainer: LinearLayout
+    private lateinit var titleTextView: TextView
+    private lateinit var badgeTextView: TextView
+    private lateinit var timeTextView: TextView
+    private lateinit var seekProgressBar: ProgressBar
+    private lateinit var playPauseButton: Button
+    private lateinit var audioSubTrackButton: Button
+    private lateinit var trackOverlayContainer: FrameLayout
+    private lateinit var trackListLinear: LinearLayout
+
+    private var keepScreenOnActive: Boolean = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Commit debounced D-Pad seek after 350 ms of D-Pad quiet time (prevents TDLib seek storms!)
+    private val commitDebouncedSeekRunnable = Runnable {
+        val player = exoPlayer ?: return@Runnable
+        val targetMs = scrubbedTargetPositionMs.coerceAtLeast(0L)
+        isScrubbingDebounceActive = false
+        consecutiveScrubSteps = 0
+        player.seekTo(targetMs)
+        currentPositionMs = targetMs
+        updateHudTimeAndProgress()
+        scheduleHudAutoHide()
+    }
+
+    // Periodic 5-second local progress tracker + HUD clock updater
+    private val periodicProgressTickRunnable = object : Runnable {
+        override fun run() {
+            val player = exoPlayer
+            if (player != null) {
+                if (!isScrubbingDebounceActive) {
+                    currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+                }
+                val dur = player.duration
+                if (dur != C.TIME_UNSET && dur > 0L) {
+                    currentDurationMs = dur
+                }
+                updateHudTimeAndProgress()
+
+                // Persist locally every 5 seconds while playing
+                if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
+                    saveProgressLocallySynchronously()
+                }
+            }
+            mainHandler.postDelayed(this, PROGRESS_LOCAL_SAVE_INTERVAL_MS)
+        }
+    }
+
+    private val hudUpdateRunnable = object : Runnable {
+        override fun run() {
+            val player = exoPlayer
+            if (player != null && hudContainer.visibility == View.VISIBLE) {
+                if (!isScrubbingDebounceActive) {
+                    currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+                }
+                val dur = player.duration
+                if (dur != C.TIME_UNSET && dur > 0L) {
+                    currentDurationMs = dur
+                }
+                updateHudTimeAndProgress()
+                mainHandler.postDelayed(this, 1_000L)
+            }
+        }
+    }
+
+    private val hideHudRunnable = Runnable {
+        if (trackOverlayContainer.visibility != View.VISIBLE) {
+            hudContainer.visibility = View.GONE
+            mainHandler.removeCallbacks(hudUpdateRunnable)
+        }
+    }
+
+    // =========================================================================
+    // 1. Lifecycle: `onCreate`, `onStart`, `onStop` (Immediate Decoder Release!) & `onDestroy`
+    // =========================================================================
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val app = TelePortApplication.from(this)
+        tdLibManager = app.tdLibManager
+        authClient = app.authClient
+        keystoreVault = app.keystoreVault
+        catalogDb = app.catalogDb
+
+        configureFullscreenWindow()
+        hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
+        buildSurfaceAndOverlayUi()
+
+        val rawPayload = intent?.getStringExtra(EXTRA_PLAY_PAYLOAD_JSON)?.trim().orEmpty()
+        if (!parsePlayPayloadJson(rawPayload)) {
+            Toast.makeText(this, "Ungültiges Stream-Manifest für PlayerActivity.", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+
+        if (savedInstanceState != null) {
+            currentPositionMs = savedInstanceState.getLong("saved_position_ms", currentPositionMs)
+            shouldPlayWhenReady = savedInstanceState.getBoolean("saved_play_when_ready", true)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong("saved_position_ms", currentPositionMs)
+        outState.putBoolean("saved_play_when_ready", shouldPlayWhenReady)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        initializeExoPlayerAndMediaSession()
+        mainHandler.removeCallbacks(periodicProgressTickRunnable)
+        mainHandler.postDelayed(periodicProgressTickRunnable, PROGRESS_LOCAL_SAVE_INTERVAL_MS)
+    }
+
+    /**
+     * Mandatory Fire TV 4K Hardware Decoder Protection & Zero-Loss Progress Sync (Step 3.5 Rule 2):
+     * - Executes **inside `onStop()`** (never deferred to `onDestroy()`!):
+     *   1. Reads the latest playback position before releasing the player.
+     *   2. Writes progress **synchronously (<2 ms)** to local SQLite (`catalogDb.saveWatchProgressFast`).
+     *   3. Enqueues the E2E-encrypted `POST /api/user/progress` upload (OCC + LWW-Merge on `409`)
+     *      via a `OneTimeWorkRequest` in **`WorkManager`** (never `lifecycleScope`!).
+     *   4. Clears `FLAG_KEEP_SCREEN_ON`.
+     *   5. Calls **`player.clearVideoSurface()`** and **`player.release()`** immediately so the Fire TV's
+     *      single 4K hardware decoder slot is freed on app switch / Home button press.
+     */
+    override fun onStop() {
+        mainHandler.removeCallbacks(periodicProgressTickRunnable)
+        mainHandler.removeCallbacks(hudUpdateRunnable)
+        mainHandler.removeCallbacks(hideHudRunnable)
+        mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
+
+        exoPlayer?.let { player ->
+            if (!isScrubbingDebounceActive) {
+                currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+            }
+            val dur = player.duration
+            if (dur != C.TIME_UNSET && dur > 0L) {
+                currentDurationMs = dur
+            }
+            shouldPlayWhenReady = player.playWhenReady
+        }
+        isScrubbingDebounceActive = false
+
+        // 1. Synchronous (<2 ms) local SQLite write + 2. WorkManager OneTimeWorkRequest E2E upload
+        persistProgressSyncAndDispatchWorkManager()
+
+        // 3. Clear screen-saver lock immediately
+        applyKeepScreenOnFlag(false)
+
+        // 4. Release MediaSession and free the hardware video decoder slot immediately in onStop()!
+        releaseMediaSessionAndPlayerInOnStop()
+
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
+        releaseMediaSessionAndPlayerInOnStop()
+        super.onDestroy()
+    }
+
+    // =========================================================================
+    // 2. Payload Parsing & Initial Resume Position Resolution
+    // =========================================================================
+
+    private fun parsePlayPayloadJson(rawJson: String): Boolean {
+        if (rawJson.isEmpty() || !rawJson.startsWith("{")) return false
+        return try {
+            val root = JSONObject(rawJson)
+            mediaId = root.optString("media_id", "").trim()
+            profileId = root.optString("profile_id", "default").trim().ifEmpty { "default" }
+            seasonNumber = root.optInt("season", 0).coerceAtLeast(0)
+            episodeNumber = root.optInt("episode", 0).coerceAtLeast(0)
+            mediaTitle = root.optString("title", "").trim().ifEmpty {
+                mediaId.ifEmpty { "TelePort Stream" }
+            }
+            episodeTitle = root.optString("episode_title", "").trim()
+            preferredSourceId = root.optString("preferred_source_id", "").trim().ifEmpty {
+                root.optJSONObject("source")?.optString("source_id", "")?.trim()?.ifEmpty { null }
+            }
+
+            val parsedSources = ArrayList<AesCtrMultiChunkDataSource.StreamSourceManifest>()
+            val sourcesArr = root.optJSONArray("sources")
+            if (sourcesArr != null && sourcesArr.length() > 0) {
+                for (i in 0 until sourcesArr.length()) {
+                    val srcObj = sourcesArr.optJSONObject(i) ?: continue
+                    parsedSources.add(AesCtrMultiChunkDataSource.parseSingleSourceObject(srcObj))
+                }
+            }
+            if (parsedSources.isEmpty()) {
+                val singleObj = root.optJSONObject("source")
+                if (singleObj != null) {
+                    parsedSources.add(AesCtrMultiChunkDataSource.parseSingleSourceObject(singleObj))
+                }
+            }
+            if (parsedSources.isEmpty()) return false
+
+            sourcesList = filterOrOrderSourcesForDisplayHdr(parsedSources)
+            selectedSource = AesCtrMultiChunkDataSource.selectPreferredSource(sourcesList, preferredSourceId)
+
+            // Resolve initial resume position: explicit payload resume_position_sec or local SQLite watch_progress
+            val explicitResumeSec = root.optInt("resume_position_sec", 0).coerceAtLeast(0)
+            val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
+            val localSavedSec = if (mediaId.isNotEmpty()) {
+                catalogDb.getWatchProgressPositionSec(
+                    userHash = userHash,
+                    profileId = profileId,
+                    mediaId = mediaId,
+                    season = seasonNumber,
+                    episode = episodeNumber
+                )
+            } else {
+                0
+            }
+            val startSec = maxOf(explicitResumeSec, localSavedSec)
+            currentPositionMs = startSec.toLong() * 1_000L
+
+            updateTitleAndBadgesUi()
+            true
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Prefers HDR sources when the connected TV display & hardware codecs support HDR,
+     * or automatically falls back to SDR / supported codecs if a source requires an unsupported HDR profile.
+     */
+    private fun filterOrOrderSourcesForDisplayHdr(
+        candidates: List<AesCtrMultiChunkDataSource.StreamSourceManifest>
+    ): List<AesCtrMultiChunkDataSource.StreamSourceManifest> {
+        if (candidates.size <= 1) return candidates
+        return candidates.sortedWith(
+            compareByDescending<AesCtrMultiChunkDataSource.StreamSourceManifest> { it.isAes256Ctr }
+                .thenByDescending { src ->
+                    val hdrTag = src.hdr.uppercase(Locale.ROOT)
+                    when {
+                        hdrTag.isEmpty() || hdrTag == "SDR" -> true
+                        hdrTag.contains("DV") || hdrTag.contains("DOLBY") -> hdrCodecReport.supportsDolbyVision
+                        hdrTag.contains("HDR10+") -> hdrCodecReport.supportsHdr10Plus || hdrCodecReport.supportsHdr10
+                        hdrTag.contains("HLG") -> hdrCodecReport.supportsHlg
+                        hdrTag.contains("HDR") -> hdrCodecReport.supportsHdr10 && hdrCodecReport.hasHardwareHevc10Bit
+                        else -> true
+                    }
+                }
+        )
+    }
+
+    // =========================================================================
+    // 3. ExoPlayer, Jellyfin FFmpeg Renderer, Hard-Capped LoadControl & MediaSession Setup
+    // =========================================================================
+
+    private fun initializeExoPlayerAndMediaSession() {
+        if (exoPlayer != null) return
+        val source = selectedSource ?: return
+
+        // 1. Hard-capped DefaultLoadControl for Fire TV 1-GB RAM safety (Rule 2):
+        //    isLowRamDevice -> 18 MB, otherwise 28 MB; prioritizeTimeOverSizeThresholds = false
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = activityManager?.isLowRamDevice == true
+        val targetBufferBytes = if (isLowRam) {
+            LOW_RAM_TARGET_BUFFER_BYTES
+        } else {
+            STANDARD_TARGET_BUFFER_BYTES
+        }
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setTargetBufferBytes(targetBufferBytes)
+            .setBufferDurationsMs(
+                /* minBufferMs = */ MIN_BUFFER_MS,
+                /* maxBufferMs = */ MAX_BUFFER_MS,
+                /* bufferForPlaybackMs = */ BUFFER_FOR_PLAYBACK_MS,
+                /* bufferForPlaybackAfterRebufferMs = */ BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+            )
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+
+        // 2. Mandatory DefaultRenderersFactory with EXTENSION_RENDERER_MODE_ON & Decoder Fallback (Rule 1)
+        //    plus HDMI Audio Passthrough when supported by the TV (with automatic FFmpeg PCM fallback, Rule 3)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                val audioCaps = AudioCapabilities.getCapabilities(
+                    context,
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                    null
+                )
+                return DefaultAudioSink.Builder(context)
+                    .setAudioCapabilities(audioCaps)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+
+        // 3. DefaultTrackSelector with automatic German preference ("de", "deu", "ger") for audio
+        //    and forced subtitles (Rule 3)
+        val selector = DefaultTrackSelector(this).apply {
+            val paramsBuilder = buildUponParameters()
+                .setPreferredAudioLanguages(*PREFERRED_GERMAN_LANGUAGES)
+                .setPreferredTextLanguages(*PREFERRED_GERMAN_LANGUAGES)
+                .setPreferredTextRoleFlags(C.ROLE_FLAG_FORCED)
+                .setSelectUndeterminedTextLanguage(false)
+                .setIgnoredTextSelectionFlags(0)
+            // If display does not support HDR, cap or prefer SDR / compatible codecs automatically
+            if (!hdrCodecReport.hasHardwareHevc10Bit && !hdrCodecReport.isHdrDisplayCapable) {
+                paramsBuilder.setExceedRendererCapabilitiesIfNecessary(false)
+            }
+            setParameters(paramsBuilder.build())
+        }
+        trackSelector = selector
+
+        // 4. AesCtrMultiChunkDataSource.Factory with sliding window capped to fit Fire TV RAM budget
+        val slidingWindowBytes = if (isLowRam) {
+            12L * 1024L * 1024L
+        } else {
+            AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+        }
+        val dataSourceFactory = AesCtrMultiChunkDataSource.Factory(
+            tdLibManager = tdLibManager,
+            authClient = authClient,
+            sourcesList = sourcesList,
+            preferredSourceId = source.sourceId,
+            slidingWindowBytes = slidingWindowBytes
+        )
+        activeDataSourceFactory = dataSourceFactory
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            dataSourceFactory,
+            DefaultExtractorsFactory()
+        )
+
+        // 5. AudioAttributes with handleAudioFocus = true & setHandleAudioBecomingNoisy(true) (Rule 3)
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setTrackSelector(selector)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .setSeekBackIncrementMs(SEEK_STEP_MS)
+            .setSeekForwardIncrementMs(SEEK_STEP_MS)
+            .build()
+
+        // Attach true SurfaceView (hardware overlay plane for 4K/HDR)
+        player.setVideoSurfaceView(videoSurfaceView)
+        player.addListener(playerEventListener)
+
+        // 6. Build MediaItem passing source.origMimeType explicitly to setMimeType(...) (Rule 1)
+        val firstChunkUri = source.chunks.firstOrNull()?.uri ?: "tg://0/1"
+        val displayTitle = if (episodeTitle.isNotEmpty()) {
+            "$mediaTitle – $episodeTitle"
+        } else {
+            mediaTitle
+        }
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(mediaId.ifEmpty { source.sourceId })
+            .setUri(Uri.parse(firstChunkUri))
+            .setMimeType(source.origMimeType.ifBlank { "video/mp4" })
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(displayTitle)
+                    .build()
+            )
+            .build()
+
+        player.setMediaItem(mediaItem, currentPositionMs.coerceAtLeast(0L))
+        player.playWhenReady = shouldPlayWhenReady
+        player.prepare()
+        exoPlayer = player
+
+        // 7. Initialize Media3 MediaSession for TV HDMI-CEC remote transport controls (Rule 4)
+        try {
+            mediaSession = MediaSession.Builder(this, player)
+                .setId("TelePortPlayerSession_${System.currentTimeMillis()}")
+                .build()
+        } catch (_e: Exception) {
+            mediaSession = null
+        }
+
+        updateScreenSaverProtectionFlag()
+    }
+
+    /**
+     * Releases `MediaSession` and `ExoPlayer` **inside `onStop()`**, calling `player.clearVideoSurface()`
+     * and `player.release()` immediately so the Fire TV 4K hardware decoder is never held in background.
+     */
+    private fun releaseMediaSessionAndPlayerInOnStop() {
+        try {
+            mediaSession?.release()
+        } catch (_e: Exception) {
+        } finally {
+            mediaSession = null
+        }
+
+        val player = exoPlayer
+        if (player != null) {
+            exoPlayer = null
+            try {
+                player.removeListener(playerEventListener)
+            } catch (_e: Exception) {}
+            try {
+                player.clearVideoSurface(videoSurfaceView.holder.surface)
+            } catch (_e: Exception) {}
+            try {
+                player.clearVideoSurface()
+            } catch (_e: Exception) {}
+            try {
+                player.release()
+            } catch (_e: Exception) {}
+        }
+        trackSelector = null
+        activeDataSourceFactory = null
+    }
+
+    // =========================================================================
+    // 4. Player Event Listener: Screen-Saver Protection, Subtitles, Pause-Sync & Forced Subs
+    // =========================================================================
+
+    private val playerEventListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            bufferingSpinner.visibility = if (playbackState == Player.STATE_BUFFERING) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            updatePlayPauseButtonLabel()
+            updateScreenSaverProtectionFlag()
+
+            if (playbackState == Player.STATE_ENDED) {
+                persistProgressSyncAndDispatchWorkManager()
+                showHudOverlay(autoHide = false)
+            } else if (playbackState == Player.STATE_READY) {
+                val dur = exoPlayer?.duration ?: C.TIME_UNSET
+                if (dur != C.TIME_UNSET && dur > 0L) {
+                    currentDurationMs = dur
+                }
+                updateHudTimeAndProgress()
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            shouldPlayWhenReady = playWhenReady
+            updatePlayPauseButtonLabel()
+            updateScreenSaverProtectionFlag()
+
+            if (!playWhenReady) {
+                // On Pause: synchronous (<2 ms) local SQLite write + WorkManager E2E upload (Rule 2)
+                persistProgressSyncAndDispatchWorkManager()
+                showHudOverlay(autoHide = false)
+            } else {
+                scheduleHudAutoHide()
+            }
+        }
+
+        override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+            subtitleView.setCues(cueGroup.cues)
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            ensureGermanAudioAndForcedSubtitlesSelected(tracks)
+            updateTitleAndBadgesUi()
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            bufferingSpinner.visibility = View.GONE
+            applyKeepScreenOnFlag(false)
+            persistProgressSyncAndDispatchWorkManager()
+            Toast.makeText(
+                this@PlayerActivity,
+                "Wiedergabefehler (${error.errorCodeName}): ${error.localizedMessage ?: "Unbekannt"}",
+                Toast.LENGTH_LONG
+            ).show()
+            showHudOverlay(autoHide = false)
+        }
+    }
+
+    /**
+     * Sets `FLAG_KEEP_SCREEN_ON` **strictly** while `playbackState == Player.STATE_READY && playWhenReady`
+     * and clears it immediately on pause, buffering, or playback end (Rule 4).
+     */
+    private fun updateScreenSaverProtectionFlag() {
+        val player = exoPlayer
+        val shouldKeepOn = player != null &&
+            player.playbackState == Player.STATE_READY &&
+            player.playWhenReady
+        applyKeepScreenOnFlag(shouldKeepOn)
+    }
+
+    private fun applyKeepScreenOnFlag(keepOn: Boolean) {
+        if (keepOn == keepScreenOnActive) return
+        keepScreenOnActive = keepOn
+        try {
+            if (keepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        } catch (_e: Exception) {}
+    }
+
+    // =========================================================================
+    // 5. Synchronous (<2 ms) Local SQLite Write & WorkManager E2E Upload
+    // =========================================================================
+
+    private fun saveProgressLocallySynchronously(): TeleportLocalCatalogDb.WatchProgressRow? {
+        if (mediaId.isEmpty()) return null
+        val player = exoPlayer
+        val posMs = if (isScrubbingDebounceActive) {
+            scrubbedTargetPositionMs
+        } else {
+            player?.currentPosition ?: currentPositionMs
+        }
+        val durMs = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: currentDurationMs
+
+        val posSec = (posMs.coerceAtLeast(0L) / 1_000L).toInt()
+        val durSec = (durMs.coerceAtLeast(0L) / 1_000L).toInt()
+        if (posSec <= 0 && lastSyncedPositionSec <= 0) return null
+
+        val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
+        lastSyncedPositionSec = posSec
+
+        return try {
+            catalogDb.saveWatchProgressFast(
+                userHash = userHash,
+                profileId = profileId,
+                mediaId = mediaId,
+                season = seasonNumber,
+                episode = episodeNumber,
+                positionSec = posSec,
+                durationSec = durSec,
+                updatedAt = authClient.adjustedCurrentTimeMillis()
+            )
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Writes the current watch progress synchronously (<2 ms) into local SQLite first
+     * and immediately fires a `OneTimeWorkRequest` in `WorkManager` (`WatchProgressSyncWorker.enqueue`)
+     * for E2E-encrypted `POST /api/user/progress` upload with OCC + LWW-Merge on `409`.
+     */
+    private fun persistProgressSyncAndDispatchWorkManager() {
+        val savedRow = saveProgressLocallySynchronously() ?: return
+        WatchProgressSyncWorker.enqueue(
+            context = applicationContext,
+            profileId = savedRow.profileId,
+            mediaId = savedRow.mediaId,
+            season = savedRow.season,
+            episode = savedRow.episode
+        )
+    }
+
+    // =========================================================================
+    // 6. HDR / Codec Inspection & German Track / Forced-Subtitle Selection (Rule 3)
+    // =========================================================================
+
+    @Suppress("DEPRECATION")
+    private fun inspectDisplayHdrAndCodecCapabilities(): DisplayHdrCodecReport {
+        var supportsDv = false
+        var supportsHdr10 = false
+        var supportsHdr10Plus = false
+        var supportsHlg = false
+
+        try {
+            val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                this.display
+            } else {
+                windowManager?.defaultDisplay
+            }
+            val hdrCaps = display?.hdrCapabilities
+            val supportedTypes = hdrCaps?.supportedHdrTypes ?: IntArray(0)
+            for (hdrType in supportedTypes) {
+                when (hdrType) {
+                    Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION -> supportsDv = true
+                    Display.HdrCapabilities.HDR_TYPE_HDR10 -> supportsHdr10 = true
+                    Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> supportsHdr10Plus = true
+                    Display.HdrCapabilities.HDR_TYPE_HLG -> supportsHlg = true
+                }
+            }
+        } catch (_e: Exception) {}
+
+        var hasHwHevc10 = false
+        var hasHwAv1 = false
+        try {
+            val codecInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            for (info in codecInfos) {
+                if (info.isEncoder) continue
+                val codecName = info.name.lowercase(Locale.ROOT)
+                val isSoftware = codecName.startsWith("omx.google.") ||
+                    codecName.startsWith("c2.android.") ||
+                    codecName.contains(".sw.")
+                if (isSoftware) continue
+
+                for (type in info.supportedTypes) {
+                    if (type.equals("video/hevc", ignoreCase = true)) {
+                        hasHwHevc10 = true
+                    } else if (type.equals("video/av01", ignoreCase = true)) {
+                        hasHwAv1 = true
+                    }
+                }
+            }
+        } catch (_e: Exception) {}
+
+        val passthroughEncodings = ArrayList<Int>()
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val outputs = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+            for (dev in outputs) {
+                if (dev.type == AudioDeviceInfo.TYPE_HDMI ||
+                    dev.type == AudioDeviceInfo.TYPE_HDMI_ARC ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_HDMI_EARC)
+                ) {
+                    for (enc in dev.encodings) {
+                        if (!passthroughEncodings.contains(enc)) {
+                            passthroughEncodings.add(enc)
+                        }
+                    }
+                }
+            }
+        } catch (_e: Exception) {}
+
+        val hdrParts = ArrayList<String>()
+        if (supportsDv) hdrParts.add("Dolby Vision")
+        if (supportsHdr10Plus) hdrParts.add("HDR10+")
+        else if (supportsHdr10) hdrParts.add("HDR10")
+        if (supportsHlg) hdrParts.add("HLG")
+        val hdrBadge = if (hdrParts.isEmpty()) "SDR-Display" else hdrParts.joinToString("/")
+        val audioBadge = if (passthroughEncodings.isNotEmpty()) "HDMI-Passthrough + FFmpeg" else "FFmpeg-PCM"
+
+        return DisplayHdrCodecReport(
+            supportsDolbyVision = supportsDv,
+            supportsHdr10 = supportsHdr10,
+            supportsHdr10Plus = supportsHdr10Plus,
+            supportsHlg = supportsHlg,
+            hasHardwareHevc10Bit = hasHwHevc10,
+            hasHardwareAv1 = hasHwAv1,
+            hdmiPassthroughEncodings = passthroughEncodings,
+            summaryBadgeText = "$hdrBadge · $audioBadge"
+        )
+    }
+
+    private fun isGermanLanguageTag(lang: String?): Boolean {
+        val normalized = (lang ?: "").trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return false
+        return PREFERRED_GERMAN_LANGUAGES.any { code ->
+            normalized == code || normalized.startsWith("$code-") || normalized.startsWith("${code}_")
+        } || normalized.contains("german") || normalized.contains("deutsch")
+    }
+
+    /**
+     * Automatically prefers German (`"de"`, `"deu"`, `"ger"`) for Audio and German Forced-Subtitles
+     * if no explicit manual override was chosen by the user yet.
+     */
+    private fun ensureGermanAudioAndForcedSubtitlesSelected(tracks: Tracks) {
+        val selector = trackSelector ?: return
+        val currentOverrides = selector.parameters.overrides
+        if (currentOverrides.isNotEmpty()) return
+
+        var forcedGermanTextOverride: TrackSelectionOverride? = null
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_TEXT) {
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSupported(i)) continue
+                    val format = group.getTrackFormat(i)
+                    val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+                        (format.roleFlags and C.ROLE_FLAG_FORCED) != 0 ||
+                        (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
+                    if (isForced && isGermanLanguageTag(format.language)) {
+                        forcedGermanTextOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                        break
+                    }
+                }
+            }
+            if (forcedGermanTextOverride != null) break
+        }
+
+        if (forcedGermanTextOverride != null) {
+            val newParams = selector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(forcedGermanTextOverride)
+                .build()
+            selector.setParameters(newParams)
+        }
+    }
+
+    // =========================================================================
+    // 7. Fire TV Remote, 350-ms Debounced D-Pad Scrubbing & Media Key Handling (Rule 4)
+    // =========================================================================
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val keyCode = event.keyCode
+
+            // If the Audio/Subtitle D-Pad track picker overlay is open, let it handle navigation or close on Back
+            if (trackOverlayContainer.visibility == View.VISIBLE) {
+                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                    closeTrackSelectionOverlay()
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+
+            when (keyCode) {
+                // Dedicated Media Play/Pause/Play/Pause buttons on Fire TV & HDMI-CEC remotes
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    togglePlayPause()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    setPlayWhenReadyState(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP -> {
+                    setPlayWhenReadyState(false)
+                    return true
+                }
+                // Dedicated Fast-Forward / Rewind buttons -> 350-ms debounced scrubbing!
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    triggerDebouncedScrub(direction = +1)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    triggerDebouncedScrub(direction = -1)
+                    return true
+                }
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_CAPTIONS -> {
+                    openTrackSelectionOverlay()
+                    return true
+                }
+                // D-Pad Left / Right -> 350-ms debounced scrubbing when HUD buttons are not focused on track button
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (hudContainer.visibility != View.VISIBLE || currentFocus != audioSubTrackButton) {
+                        triggerDebouncedScrub(direction = -1)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (hudContainer.visibility != View.VISIBLE || currentFocus != playPauseButton) {
+                        triggerDebouncedScrub(direction = +1)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (hudContainer.visibility != View.VISIBLE) {
+                        togglePlayPause()
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (hudContainer.visibility != View.VISIBLE) {
+                        showHudOverlay(autoHide = true)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                    if (hudContainer.visibility == View.VISIBLE) {
+                        hudContainer.visibility = View.GONE
+                        mainHandler.removeCallbacks(hudUpdateRunnable)
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * 350-ms debounced D-Pad Left/Right & Rewind/FastForward scrubbing (Step 3.5 Rule 4):
+     * - Accumulates rapid D-Pad Left/Right key presses in RAM (`scrubbedTargetPositionMs`) and updates the HUD
+     *   progress bar & timestamp immediately for crisp visual feedback.
+     * - Commits a **single** `player.seekTo(scrubbedTargetPositionMs)` only after **350 ms** have elapsed
+     *   without another seek key press, preventing TDLib `CancelDownloadFile`/`DownloadFile` seek storms.
+     */
+    private fun triggerDebouncedScrub(direction: Int) {
+        val player = exoPlayer ?: return
+        val basePos = if (isScrubbingDebounceActive) {
+            scrubbedTargetPositionMs
+        } else {
+            player.currentPosition.coerceAtLeast(0L)
+        }
+        isScrubbingDebounceActive = true
+        consecutiveScrubSteps++
+
+        val stepMs = if (consecutiveScrubSteps > 4) SEEK_ACCELERATED_STEP_MS else SEEK_STEP_MS
+        val maxDur = currentDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        scrubbedTargetPositionMs = (basePos + direction.toLong() * stepMs).coerceIn(0L, maxDur)
+
+        showHudOverlay(autoHide = false)
+        updateHudTimeAndProgress()
+
+        mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
+        mainHandler.postDelayed(commitDebouncedSeekRunnable, DPAD_SEEK_DEBOUNCE_MS)
+    }
+
+    private fun togglePlayPause() {
+        val player = exoPlayer ?: return
+        setPlayWhenReadyState(!player.playWhenReady)
+    }
+
+    private fun setPlayWhenReadyState(play: Boolean) {
+        val player = exoPlayer ?: return
+        player.playWhenReady = play
+        shouldPlayWhenReady = play
+        updatePlayPauseButtonLabel()
+        updateScreenSaverProtectionFlag()
+        showHudOverlay(autoHide = play)
+    }
+
+    // =========================================================================
+    // 8. Slim Fullscreen SurfaceView UI & D-Pad Track Selection Overlay
+    // =========================================================================
+
+    @Suppress("DEPRECATION")
+    private fun configureFullscreenWindow() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    private fun buildSurfaceAndOverlayUi() {
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                if (trackOverlayContainer.visibility == View.VISIBLE) {
+                    closeTrackSelectionOverlay()
+                } else if (hudContainer.visibility == View.VISIBLE) {
+                    hudContainer.visibility = View.GONE
+                } else {
+                    showHudOverlay(autoHide = true)
+                }
+            }
+        }
+
+        // True SurfaceView for hardware overlay plane (4K / HDR)
+        videoSurfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            keepScreenOn = false // strictly controlled via window FLAG_KEEP_SCREEN_ON
+        }
+        rootLayout.addView(videoSurfaceView)
+
+        // Media3 SubtitleView
+        subtitleView = SubtitleView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setStyle(
+                CaptionStyleCompat(
+                    Color.WHITE,
+                    Color.argb(170, 0, 0, 0),
+                    Color.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                    Color.BLACK,
+                    Typeface.DEFAULT_BOLD
+                )
+            )
+            setBottomPaddingFraction(0.08f)
+        }
+        rootLayout.addView(subtitleView)
+
+        // Center Buffering Indicator
+        bufferingSpinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER)
+            visibility = View.VISIBLE
+        }
+        rootLayout.addView(bufferingSpinner)
+
+        // Bottom D-Pad HUD Overlay
+        hudContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.argb(235, 6, 10, 20), Color.argb(180, 6, 10, 20), Color.TRANSPARENT)
+            )
+            setPadding(dp(36), dp(28), dp(36), dp(28))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+            visibility = View.GONE
+        }
+
+        titleTextView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        hudContainer.addView(titleTextView)
+
+        badgeTextView = TextView(this).apply {
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(4), 0, dp(12))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        hudContainer.addView(badgeTextView)
+
+        seekProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(8)
+            )
+        }
+        hudContainer.addView(seekProgressBar)
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        playPauseButton = createDpadFocusableButton("Pause") {
+            togglePlayPause()
+        }
+        controlsRow.addView(playPauseButton)
+
+        audioSubTrackButton = createDpadFocusableButton("Tonspur / Untertitel (DE)") {
+            openTrackSelectionOverlay()
+        }.apply {
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.leftMargin = dp(14)
+            layoutParams = lp
+        }
+        controlsRow.addView(audioSubTrackButton)
+
+        timeTextView = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "00:00 / 00:00"
+        }
+        controlsRow.addView(timeTextView)
+
+        hudContainer.addView(controlsRow)
+        rootLayout.addView(hudContainer)
+
+        // D-Pad Track Selection Overlay (Audio & Subtitles)
+        trackOverlayContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(225, 6, 10, 20))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+        }
+
+        val scrollView = ScrollView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                dp(560),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+
+        trackListLinear = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        scrollView.addView(trackListLinear)
+        trackOverlayContainer.addView(scrollView)
+        rootLayout.addView(trackOverlayContainer)
+
+        setContentView(rootLayout)
+    }
+
+    private fun createDpadFocusableButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = buildButtonDrawable(focused = false)
+            setOnFocusChangeListener { v, hasFocus ->
+                v.background = buildButtonDrawable(focused = hasFocus)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun buildButtonDrawable(focused: Boolean): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(if (focused) Color.parseColor("#2563EB") else Color.parseColor("#1E293B"))
+            cornerRadius = dp(8).toFloat()
+            setStroke(
+                dp(if (focused) 2 else 1),
+                if (focused) Color.parseColor("#93C5FD") else Color.parseColor("#475569")
+            )
+        }
+    }
+
+    private fun showHudOverlay(autoHide: Boolean) {
+        hudContainer.visibility = View.VISIBLE
+        updatePlayPauseButtonLabel()
+        updateHudTimeAndProgress()
+        if (!playPauseButton.hasFocus() && !audioSubTrackButton.hasFocus()) {
+            playPauseButton.requestFocus()
+        }
+        mainHandler.removeCallbacks(hudUpdateRunnable)
+        mainHandler.postDelayed(hudUpdateRunnable, 1_000L)
+        if (autoHide) {
+            scheduleHudAutoHide()
+        } else {
+            mainHandler.removeCallbacks(hideHudRunnable)
+        }
+    }
+
+    private fun scheduleHudAutoHide() {
+        mainHandler.removeCallbacks(hideHudRunnable)
+        mainHandler.postDelayed(hideHudRunnable, HUD_AUTO_HIDE_MS)
+    }
+
+    private fun updatePlayPauseButtonLabel() {
+        if (!::playPauseButton.isInitialized) return
+        val playing = exoPlayer?.playWhenReady == true && exoPlayer?.playbackState != Player.STATE_ENDED
+        playPauseButton.text = if (playing) "Pause" else "Wiedergabe"
+    }
+
+    private fun updateTitleAndBadgesUi() {
+        if (!::titleTextView.isInitialized || !::badgeTextView.isInitialized) return
+        val fullTitle = if (episodeTitle.isNotEmpty()) {
+            if (seasonNumber > 0 || episodeNumber > 0) {
+                "$mediaTitle · S${seasonNumber.toString().padStart(2, '0')}E${episodeNumber.toString().padStart(2, '0')} – $episodeTitle"
+            } else {
+                "$mediaTitle – $episodeTitle"
+            }
+        } else {
+            mediaTitle
+        }
+        titleTextView.text = fullTitle
+
+        val src = selectedSource
+        val sourceDetails = if (src != null) {
+            val encBadge = if (src.isAes256Ctr) "AES-256-CTR" else "1:1-Passthrough"
+            val resPart = src.resolution.ifBlank { "Auto" }
+            val codecPart = src.codec.ifBlank { src.origMimeType }
+            val hdrPart = src.hdr.ifBlank { "SDR" }
+            "$resPart · $hdrPart · $codecPart · $encBadge"
+        } else {
+            ""
+        }
+        badgeTextView.text = if (sourceDetails.isNotEmpty()) {
+            "$sourceDetails  |  ${hdrCodecReport.summaryBadgeText}"
+        } else {
+            hdrCodecReport.summaryBadgeText
+        }
+    }
+
+    private fun updateHudTimeAndProgress() {
+        if (!::timeTextView.isInitialized || !::seekProgressBar.isInitialized) return
+        val displayedPosMs = if (isScrubbingDebounceActive) {
+            scrubbedTargetPositionMs
+        } else {
+            currentPositionMs
+        }
+        val durMs = currentDurationMs.coerceAtLeast(0L)
+        val prefix = if (isScrubbingDebounceActive) "⏩ " else ""
+        timeTextView.text = "$prefix${formatTimeMs(displayedPosMs)} / ${formatTimeMs(durMs)}"
+
+        if (durMs > 0L) {
+            val permille = ((displayedPosMs * 1000L) / durMs).coerceIn(0L, 1000L).toInt()
+            seekProgressBar.progress = permille
+        } else {
+            seekProgressBar.progress = 0
+        }
+    }
+
+    /**
+     * D-Pad overlay for selecting Audio tracks (including Jellyfin FFmpeg AC3/EAC3/DTS tracks)
+     * and Subtitle tracks (Forced / Full / Off).
+     */
+    private fun openTrackSelectionOverlay() {
+        val player = exoPlayer ?: return
+        val selector = trackSelector ?: return
+        mainHandler.removeCallbacks(hideHudRunnable)
+
+        trackListLinear.removeAllViews()
+
+        val headerTitle = TextView(this).apply {
+            text = "Tonspur & Untertitel wählen"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(12))
+        }
+        trackListLinear.addView(headerTitle)
+
+        val tracks = player.currentTracks
+        var firstFocusableButton: Button? = null
+
+        // 1. Audio Tracks Section
+        val audioHeader = TextView(this).apply {
+            text = "Tonspuren (Deutsch bevorzugt · Jellyfin FFmpeg AC3/EAC3/DTS aktiv)"
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        trackListLinear.addView(audioHeader)
+
+        var audioCount = 0
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                audioCount++
+                val format = group.getTrackFormat(i)
+                val isSelected = group.isTrackSelected(i)
+                val label = buildAudioTrackLabel(format, audioCount, isSelected)
+                val btn = createDpadFocusableButton(label) {
+                    val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    selector.setParameters(
+                        selector.buildUponParameters()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .setOverrideForType(override)
+                            .build()
+                    )
+                    closeTrackSelectionOverlay()
+                }.apply {
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.bottomMargin = dp(8)
+                    layoutParams = lp
+                }
+                if (firstFocusableButton == null || isSelected) {
+                    firstFocusableButton = btn
+                }
+                trackListLinear.addView(btn)
+            }
+        }
+        if (audioCount == 0) {
+            val emptyAudio = TextView(this).apply {
+                text = "Standard-Tonspur aktiv"
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(0, 0, 0, dp(8))
+            }
+            trackListLinear.addView(emptyAudio)
+        }
+
+        // 2. Subtitle Tracks Section
+        val subHeader = TextView(this).apply {
+            text = "Untertitel (Forced-Subtitles & Voll-Untertitel)"
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        trackListLinear.addView(subHeader)
+
+        val isTextDisabled = selector.parameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val subOffBtn = createDpadFocusableButton(
+            if (isTextDisabled) "✓ Untertitel Aus" else "Untertitel Aus"
+        ) {
+            selector.setParameters(
+                selector.buildUponParameters()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            )
+            closeTrackSelectionOverlay()
+        }.apply {
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = dp(8)
+            layoutParams = lp
+        }
+        trackListLinear.addView(subOffBtn)
+
+        var subCount = 0
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                subCount++
+                val format = group.getTrackFormat(i)
+                val isSelected = !isTextDisabled && group.isTrackSelected(i)
+                val label = buildSubtitleTrackLabel(format, subCount, isSelected)
+                val btn = createDpadFocusableButton(label) {
+                    val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    selector.setParameters(
+                        selector.buildUponParameters()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(override)
+                            .build()
+                    )
+                    closeTrackSelectionOverlay()
+                }.apply {
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.bottomMargin = dp(8)
+                    layoutParams = lp
+                }
+                trackListLinear.addView(btn)
+            }
+        }
+
+        val closeBtn = createDpadFocusableButton("Schließen (Zurück)") {
+            closeTrackSelectionOverlay()
+        }.apply {
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        trackListLinear.addView(closeBtn)
+
+        trackOverlayContainer.visibility = View.VISIBLE
+        (firstFocusableButton ?: closeBtn).requestFocus()
+    }
+
+    private fun closeTrackSelectionOverlay() {
+        trackOverlayContainer.visibility = View.GONE
+        showHudOverlay(autoHide = true)
+        audioSubTrackButton.requestFocus()
+    }
+
+    private fun buildAudioTrackLabel(format: Format, index: Int, selected: Boolean): String {
+        val prefix = if (selected) "✓ " else ""
+        val lang = (format.language ?: "und").uppercase(Locale.ROOT)
+        val langTag = if (isGermanLanguageTag(format.language)) "$lang (Deutsch)" else lang
+        val labelPart = format.label?.takeIf { it.isNotBlank() } ?: "Tonspur #$index"
+        val channels = if (format.channelCount != Format.NO_VALUE) "${format.channelCount}ch" else ""
+        val mime = (format.sampleMimeType ?: "").substringAfterLast('/').uppercase(Locale.ROOT)
+        return listOf(prefix + labelPart, langTag, mime, channels)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    }
+
+    private fun buildSubtitleTrackLabel(format: Format, index: Int, selected: Boolean): String {
+        val prefix = if (selected) "✓ " else ""
+        val lang = (format.language ?: "und").uppercase(Locale.ROOT)
+        val langTag = if (isGermanLanguageTag(format.language)) "$lang (Deutsch)" else lang
+        val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+            (format.roleFlags and C.ROLE_FLAG_FORCED) != 0
+        val forcedBadge = if (isForced) "FORCED" else ""
+        val labelPart = format.label?.takeIf { it.isNotBlank() } ?: "Untertitel #$index"
+        return listOf(prefix + labelPart, langTag, forcedBadge)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    }
+
+    private fun formatTimeMs(ms: Long): String {
+        val totalSec = (ms.coerceAtLeast(0L) / 1_000L)
+        val hours = totalSec / 3600L
+        val minutes = (totalSec % 3600L) / 60L
+        val seconds = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+}

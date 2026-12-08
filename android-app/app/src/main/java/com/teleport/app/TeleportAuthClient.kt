@@ -765,15 +765,17 @@ class TeleportAuthClient(
         url: String,
         payload: JSONObject? = null,
         serverUrl: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
         onKeyVersionStaleReencrypt: ((newKeyVersion: Int) -> JSONObject?)? = null
     ): ApiResponse = withContext(Dispatchers.IO) {
         syncServerClockOffset(serverUrl = serverUrl, force = false)
+
         var token = keystoreVault.getSessionToken()
         if (token.isNullOrBlank() && !keystoreVault.getUserHash().isNullOrBlank()) {
             token = authenticateWithEd25519Challenge(serverUrl).sessionToken
         }
 
-        var resp = executeRawRequest(method, url, payload, token)
+        var resp = executeRawRequest(method, url, payload, token, extraHeaders)
 
         // 1x Auto-Retry on HTTP 401 (re-sync clock offset + re-authenticate if paired)
         if (resp.statusCode == 401) {
@@ -781,7 +783,7 @@ class TeleportAuthClient(
             if (!keystoreVault.getUserHash().isNullOrBlank()) {
                 token = authenticateWithEd25519Challenge(serverUrl).sessionToken
             }
-            resp = executeRawRequest(method, url, payload, token)
+            resp = executeRawRequest(method, url, payload, token, extraHeaders)
         }
 
         // 1x Auto-Refresh on HTTP 409 KEY_VERSION_STALE
@@ -789,7 +791,7 @@ class TeleportAuthClient(
             val serverCurrentKv = resp.json.optInt("current_key_version", 1)
             refreshStaleKeyEnvelopes(serverUrl)
             val updatedPayload = onKeyVersionStaleReencrypt?.invoke(serverCurrentKv) ?: payload
-            resp = executeRawRequest(method, url, updatedPayload, keystoreVault.getSessionToken())
+            resp = executeRawRequest(method, url, updatedPayload, keystoreVault.getSessionToken(), extraHeaders)
         }
 
         resp
@@ -821,7 +823,8 @@ class TeleportAuthClient(
         method: String,
         url: String,
         payload: JSONObject?,
-        bearerToken: String?
+        bearerToken: String?,
+        extraHeaders: Map<String, String> = emptyMap()
     ): ApiResponse {
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         val reqBuilder = Request.Builder()
@@ -832,6 +835,11 @@ class TeleportAuthClient(
 
         if (!bearerToken.isNullOrBlank()) {
             reqBuilder.header("Authorization", "Bearer $bearerToken")
+        }
+        for ((k, v) in extraHeaders) {
+            if (k.isNotBlank() && v.isNotBlank()) {
+                reqBuilder.header(k, v)
+            }
         }
 
         val upperMethod = method.uppercase()

@@ -28,6 +28,14 @@ class TelePortApplication : Application() {
         )
     }
 
+    val catalogDb: TeleportLocalCatalogDb by lazy {
+        TeleportLocalCatalogDb(
+            context = applicationContext,
+            authClient = authClient,
+            keystoreVault = keystoreVault
+        )
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -60,6 +68,10 @@ class TelePortApplication : Application() {
 
         fun tdLibManager(context: Context): TdLibManager {
             return from(context).tdLibManager
+        }
+
+        fun catalogDb(context: Context): TeleportLocalCatalogDb {
+            return from(context).catalogDb
         }
     }
 }

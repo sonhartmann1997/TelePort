@@ -1308,6 +1308,141 @@ class TeleportLocalCatalogDb(
         0
     }
 
+    data class WatchProgressRow(
+        val userHash: String,
+        val profileId: String,
+        val mediaId: String,
+        val season: Int,
+        val episode: Int,
+        val revisionId: Long,
+        val keyVersion: Int,
+        val encryptedStateB64u: String,
+        val decryptedStateJson: String,
+        val positionSec: Int,
+        val durationSec: Int,
+        val updatedAt: Long
+    )
+
+    /**
+     * Ultra-fast synchronous (<2 ms) local SQLite write for `PlayerActivity` (every 5s, on pause, and in `onStop()`).
+     * Writes `position_sec`, `duration_sec`, `decrypted_state_json`, and `updated_at` directly to the local
+     * WAL-enabled SQLite `watch_progress` table while preserving the existing `revision_id` for OCC.
+     * E2E AES-256-GCM encryption + network upload (`POST /api/user/progress`) is then executed asynchronously
+     * by `WatchProgressSyncWorker` via Android `WorkManager`.
+     */
+    fun saveWatchProgressFast(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        positionSec: Int,
+        durationSec: Int,
+        updatedAt: Long = System.currentTimeMillis()
+    ): WatchProgressRow = synchronized(dbLock) {
+        val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+        val cleanProfileId = profileId.trim().ifEmpty { "default" }
+        val existing = getWatchProgressRowLocked(
+            userHash = cleanUserHash,
+            profileId = cleanProfileId,
+            mediaId = mediaId,
+            season = season,
+            episode = episode
+        )
+        val baseRevisionId = existing?.revisionId ?: 0L
+        val currentKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(existing?.keyVersion ?: 1)
+
+        val stateJson = JSONObject().apply {
+            put("media_id", mediaId)
+            put("season", season)
+            put("episode", episode)
+            put("position_sec", positionSec)
+            put("duration_sec", durationSec)
+            put("updated_at", updatedAt)
+        }.toString()
+
+        val cv = ContentValues().apply {
+            put("user_hash", cleanUserHash)
+            put("profile_id", cleanProfileId)
+            put("media_id", mediaId)
+            put("season", season)
+            put("episode", episode)
+            put("revision_id", baseRevisionId)
+            put("key_version", currentKv)
+            put("encrypted_state_b64u", existing?.encryptedStateB64u ?: "")
+            put("decrypted_state_json", stateJson)
+            put("position_sec", positionSec)
+            put("duration_sec", durationSec)
+            put("updated_at", updatedAt)
+        }
+        writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        WatchProgressRow(
+            userHash = cleanUserHash,
+            profileId = cleanProfileId,
+            mediaId = mediaId,
+            season = season,
+            episode = episode,
+            revisionId = baseRevisionId,
+            keyVersion = currentKv,
+            encryptedStateB64u = existing?.encryptedStateB64u ?: "",
+            decryptedStateJson = stateJson,
+            positionSec = positionSec,
+            durationSec = durationSec,
+            updatedAt = updatedAt
+        )
+    }
+
+    fun getWatchProgressRow(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0
+    ): WatchProgressRow? = synchronized(dbLock) {
+        val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+        val cleanProfileId = profileId.trim().ifEmpty { "default" }
+        getWatchProgressRowLocked(cleanUserHash, cleanProfileId, mediaId, season, episode)
+    }
+
+    private fun getWatchProgressRowLocked(
+        userHash: String,
+        profileId: String,
+        mediaId: String,
+        season: Int,
+        episode: Int
+    ): WatchProgressRow? {
+        readableDatabase.rawQuery(
+            """
+            SELECT user_hash, profile_id, media_id, season, episode,
+                   revision_id, key_version, encrypted_state_b64u,
+                   decrypted_state_json, position_sec, duration_sec, updated_at
+            FROM watch_progress
+            WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(userHash, profileId, mediaId, season.toString(), episode.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return WatchProgressRow(
+                    userHash = cursor.getString(0).orEmpty(),
+                    profileId = cursor.getString(1).orEmpty(),
+                    mediaId = cursor.getString(2).orEmpty(),
+                    season = cursor.getInt(3),
+                    episode = cursor.getInt(4),
+                    revisionId = cursor.getLong(5),
+                    keyVersion = cursor.getInt(6),
+                    encryptedStateB64u = cursor.getString(7).orEmpty(),
+                    decryptedStateJson = cursor.getString(8).orEmpty(),
+                    positionSec = cursor.getInt(9),
+                    durationSec = cursor.getInt(10),
+                    updatedAt = cursor.getLong(11)
+                )
+            }
+        }
+        return null
+    }
+
     /**
      * Upserts local watch progress (encrypted with `User-Private-Key` per §4.1).
      * Never touched when `db_epoch_id` resets!
@@ -1322,8 +1457,11 @@ class TeleportLocalCatalogDb(
         keyVersion: Int,
         positionSec: Int,
         durationSec: Int,
-        updatedAt: Long = System.currentTimeMillis()
+        updatedAt: Long = System.currentTimeMillis(),
+        explicitEncryptedB64u: String? = null
     ) = synchronized(dbLock) {
+        val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+        val cleanProfileId = profileId.trim().ifEmpty { "default" }
         val stateJson = JSONObject().apply {
             put("media_id", mediaId)
             put("season", season)
@@ -1334,16 +1472,16 @@ class TeleportLocalCatalogDb(
         }.toString()
 
         val userKey = keystoreVault.getUserPrivateKey()
-        val encryptedB64u = if (userKey != null) {
-            val aad = TeleportCrypto.buildWatchProgressAad(userHash, profileId, mediaId, season, episode, keyVersion)
+        val encryptedB64u = explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
+            val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
             TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
         } else {
             ""
         }
 
         val cv = ContentValues().apply {
-            put("user_hash", userHash)
-            put("profile_id", profileId)
+            put("user_hash", cleanUserHash)
+            put("profile_id", cleanProfileId)
             put("media_id", mediaId)
             put("season", season)
             put("episode", episode)
@@ -1365,13 +1503,15 @@ class TeleportLocalCatalogDb(
         season: Int = 0,
         episode: Int = 0
     ): Int = synchronized(dbLock) {
+        val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+        val cleanProfileId = profileId.trim().ifEmpty { "default" }
         readableDatabase.rawQuery(
             """
             SELECT position_sec FROM watch_progress
             WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
             LIMIT 1
             """.trimIndent(),
-            arrayOf(userHash, profileId, mediaId, season.toString(), episode.toString())
+            arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
         ).use { cursor ->
             if (cursor.moveToFirst()) {
                 return cursor.getInt(0)
