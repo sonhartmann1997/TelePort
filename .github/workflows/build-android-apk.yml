@@ -16,12 +16,67 @@ on:
       - "android-app/build.gradle.kts"
       - "android-app/settings.gradle.kts"
       - "android-app/gradle.properties"
+      - "src/**"
+      - "scripts/**"
+      - ".github/workflows/build-android-apk.yml"
 
 permissions:
   contents: write
 
 jobs:
+  guard:
+    name: V1 Security, Secret-Scan & Contract Prebuild Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Regex Secret & Hardcoded Key Guard (No Bot-Tokens or ADMIN_ED25519_PRIVATE_KEY in Repo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Prüfe Repository auf versehentlich eingecheckte Bot-Tokens oder Private-Keys..."
+
+          # 1. Verbot echter Telegram Bot-Tokens (Format: 8-10 Ziffern : 35 Base64URL-Zeichen)
+          if grep -rnE '[0-9]{8,10}:[A-Za-z0-9_-]{35}' src/ scripts/ android-app/ 2>/dev/null; then
+            echo "::error::SICHERHEITSVERSTOSS: Echter Telegram-Bot-Token im Quellcode gefunden!"
+            exit 1
+          fi
+
+          # 2. Verbot von PEM Private-Keys im Repo
+          if grep -rnE '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----' src/ scripts/ android-app/ 2>/dev/null; then
+            echo "::error::SICHERHEITSVERSTOSS: PEM Private-Key im Quellcode gefunden!"
+            exit 1
+          fi
+
+          # 3. Verbot von ADMIN_ED25519_PRIVATE_KEY in der Android-APK oder GitHub-Workflows
+          if grep -rnE 'ADMIN_ED25519_PRIVATE_KEY\s*=\s*["'\''][A-Za-z0-9_-]{32,}["'\'']' src/ scripts/ android-app/ 2>/dev/null; then
+            echo "::error::SICHERHEITSVERSTOSS: Hardcodierter ADMIN_ED25519_PRIVATE_KEY gefunden!"
+            exit 1
+          fi
+          if grep -rnE '[s]ecrets\.ADMIN_ED25519_PRIVATE_KEY' .github/workflows/ 2>/dev/null; then
+            echo "::error::SICHERHEITSVERSTOSS: ADMIN_ED25519_PRIVATE_KEY darf NIEMALS in GitHub Secrets/Workflows verwendet werden!"
+            exit 1
+          fi
+
+          echo "Secret-Guard erfolgreich bestanden (0 Tokens / 0 Private-Keys im Repo)."
+
+      - name: Install Dependencies, Run Prebuild & Lint
+        shell: bash
+        run: |
+          npm ci
+          npm run prebuild --if-present
+          npm run lint
+
   build-apk:
+    name: Unit-Tests, Universal APK Build & 16-KB Alignment Check
+    needs: guard
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -104,6 +159,17 @@ jobs:
             yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
+      - name: Run Kotlin Golden-Vector & Crypto Unit Tests (testDebugUnitTest)
+        if: steps.apkver.outputs.should_build == 'true'
+        working-directory: android-app
+        shell: bash
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew testDebugUnitTest --no-daemon
+          else
+            gradle testDebugUnitTest --no-daemon
+          fi
+
       - name: Prepare optional Release Keystore
         if: steps.apkver.outputs.should_build == 'true'
         id: keystore
@@ -136,17 +202,91 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          GRADLE_CMD="gradle"
+          if [ -x "./gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          fi
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
-            gradle assembleRelease --no-daemon
+            $GRADLE_CMD assembleRelease --no-daemon
             cp app/build/outputs/apk/release/app-release.apk ../TelePort-Universal.apk
           else
-            gradle assembleDebug --no-daemon
+            $GRADLE_CMD assembleDebug --no-daemon
             cp app/build/outputs/apk/debug/app-debug.apk ../TelePort-Universal.apk
           fi
           printf '{"version":"%s","versionCode":%s,"sourceHash":"%s","builtAt":"%s"}\n' \
             "${APK_VERSION_NAME}" "${APK_VERSION_CODE}" "${APK_SOURCE_HASH}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             > ../apk-version.json
           ls -lh ../TelePort-Universal.apk ../apk-version.json
+
+      - name: Verify 16-KB ELF LOAD-Segment Alignment (0x4000) Strictly on lib/arm64-v8a/*.so
+        if: steps.apkver.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_FILE="TelePort-Universal.apk"
+          EXTRACT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXTRACT_DIR"' EXIT
+
+          # Strikt NUR 64-Bit lib/arm64-v8a/*.so prüfen (niemals 32-Bit armeabi-v7a!)
+          unzip -q "$APK_FILE" "lib/arm64-v8a/*.so" -d "$EXTRACT_DIR" || true
+
+          shopt -s nullglob
+          ARM64_SO_FILES=("$EXTRACT_DIR"/lib/arm64-v8a/*.so)
+          if [ "${#ARM64_SO_FILES[@]}" -eq 0 ]; then
+            echo "::error::Keine 64-Bit Native Libraries (lib/arm64-v8a/*.so) in $APK_FILE gefunden!"
+            exit 1
+          fi
+
+          OBJDUMP_BIN=""
+          if command -v llvm-objdump >/dev/null 2>&1; then
+            OBJDUMP_BIN="llvm-objdump"
+          else
+            SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+            if [ -n "$SDK_DIR" ] && [ -d "$SDK_DIR/ndk" ]; then
+              FOUND_LLVM="$(find "$SDK_DIR/ndk" -name "llvm-objdump" -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+              [ -n "$FOUND_LLVM" ] && OBJDUMP_BIN="$FOUND_LLVM"
+            fi
+          fi
+
+          FAIL_COUNT=0
+          for so_file in "${ARM64_SO_FILES[@]}"; do
+            so_name="$(basename "$so_file")"
+            echo "Prüfe 16-KB LOAD-Segment-Alignment für lib/arm64-v8a/${so_name}..."
+
+            if [ -n "$OBJDUMP_BIN" ]; then
+              LOAD_ALIGNS="$("$OBJDUMP_BIN" -p "$so_file" | awk '/^[[:space:]]*LOAD[[:space:]]/{for(i=1;i<=NF;i++) if($i=="align") print $(i+1)}')"
+            else
+              LOAD_ALIGNS="$(readelf -lW "$so_file" | awk '/^[[:space:]]*LOAD[[:space:]]/{print $NF}')"
+            fi
+
+            if [ -z "$LOAD_ALIGNS" ]; then
+              echo "::error::Konnte ELF LOAD-Segmente für lib/arm64-v8a/${so_name} nicht auslesen!"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            for align_val in $LOAD_ALIGNS; do
+              if [[ "$align_val" == 2** ]]; then
+                exp="${align_val#2**}"
+                if [ "$exp" -lt 14 ]; then
+                  echo "::error::lib/arm64-v8a/${so_name} verletzt 16-KB-Alignment: gefunden ${align_val} (erfordert >= 2**14 / 0x4000)!"
+                  FAIL_COUNT=$((FAIL_COUNT + 1))
+                fi
+              else
+                align_dec=$((align_val))
+                if [ "$align_dec" -lt 16384 ]; then
+                  echo "::error::lib/arm64-v8a/${so_name} verletzt 16-KB-Alignment: gefunden ${align_val} (${align_dec} < 16384 / 0x4000)!"
+                  FAIL_COUNT=$((FAIL_COUNT + 1))
+                fi
+              fi
+            done
+          done
+
+          if [ "$FAIL_COUNT" -gt 0 ]; then
+            echo "::error::16-KB ELF LOAD-Alignment-Check für lib/arm64-v8a/*.so fehlgeschlagen ($FAIL_COUNT Fehler)."
+            exit 1
+          fi
+          echo "Alle ${#ARM64_SO_FILES[@]} Libraries unter lib/arm64-v8a/*.so erfüllen das 16-KB-Alignment (>= 0x4000 / 2**14)."
 
       - name: Upload APK Workflow Artifact
         if: steps.apkver.outputs.should_build == 'true'

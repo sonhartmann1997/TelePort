@@ -149,6 +149,19 @@ class TdLibManager private constructor(
     )
 
     /**
+     * Confirmed channel document upload result after `TdApi.UpdateMessageSendSucceeded(message, oldMessageId)`.
+     * Canonical Bot-API channel message ID is strictly `botApiMsgId = (tdlibServerMsgId ushr 20)`.
+     */
+    data class ConfirmedChannelUpload(
+        val channelId: Long,
+        val oldLocalMsgId: Long,
+        val tdlibServerMsgId: Long,
+        val botApiMsgId: Long,
+        val canonicalTgUri: String,
+        val uploadedFileId: Int
+    )
+
+    /**
      * Authentication state exposed to the Fire TV D-Pad / Touch TDLib Login Dialog.
      */
     sealed class AuthUiState {
@@ -251,6 +264,11 @@ class TdLibManager private constructor(
     private val fileStateById = ConcurrentHashMap<Int, TdApi.File>()
     private val fileProgressListeners = ConcurrentHashMap<Int, MutableSet<(TdApi.File) -> Unit>>()
 
+    // Tracking for SendMessage -> UpdateMessageSendSucceeded(message, oldMessageId)
+    private val pendingMessageSendWaiters = ConcurrentHashMap<Long, CompletableDeferred<TdApi.Message>>()
+    private val recentSucceededMessagesByOldId = ConcurrentHashMap<Long, Pair<TdApi.Message, Long>>()
+    private val recentFailedMessagesByOldId = ConcurrentHashMap<Long, Pair<TdLibRpcException, Long>>()
+
     // Persisted FLOOD_WAIT map: methodKey -> unblockEpochMs
     private val floodWaitMap = ConcurrentHashMap<String, Long>()
 
@@ -348,6 +366,14 @@ class TdLibManager private constructor(
 
             is TdApi.UpdateFile -> {
                 handleUpdateFile(obj.file)
+            }
+
+            is TdApi.UpdateMessageSendSucceeded -> {
+                handleUpdateMessageSendSucceeded(obj.message, obj.oldMessageId)
+            }
+
+            is TdApi.UpdateMessageSendFailed -> {
+                handleUpdateMessageSendFailed(obj.message, obj.oldMessageId, obj.error)
             }
 
             is TdApi.Error -> {
@@ -1133,6 +1159,251 @@ class TdLibManager private constructor(
             }
         }
         freshFile
+    }
+
+    // =========================================================================
+    // 9b. Channel Upload (`UpdateMessageSendSucceeded` + `ushr 20`) & Windowed Range Download
+    // =========================================================================
+
+    private fun handleUpdateMessageSendSucceeded(message: TdApi.Message?, oldMessageId: Long) {
+        if (message == null || oldMessageId == 0L) return
+        val now = System.currentTimeMillis()
+        extractPolymorphicMedia(message.content)?.let { extracted ->
+            fileStateById[extracted.file.id] = extracted.file
+        }
+        recentSucceededMessagesByOldId[oldMessageId] = Pair(message, now)
+        evictStaleMessageSendCaches(now)
+        pendingMessageSendWaiters.remove(oldMessageId)?.complete(message)
+    }
+
+    private fun handleUpdateMessageSendFailed(
+        message: TdApi.Message?,
+        oldMessageId: Long,
+        error: TdApi.Error?
+    ) {
+        if (oldMessageId == 0L) return
+        val now = System.currentTimeMillis()
+        val errCode = error?.code ?: 500
+        val errMsg = error?.message ?: "UpdateMessageSendFailed (chatId=${message?.chatId ?: 0L})"
+        RecordFloodWaitIfApplicable("sendMessage", errCode, errMsg)
+        val rpcErr = TdLibRpcException(code = errCode, message = errMsg)
+        recentFailedMessagesByOldId[oldMessageId] = Pair(rpcErr, now)
+        evictStaleMessageSendCaches(now)
+        pendingMessageSendWaiters.remove(oldMessageId)?.completeExceptionally(rpcErr)
+    }
+
+    private fun evictStaleMessageSendCaches(nowMs: Long = System.currentTimeMillis()) {
+        val ttlMs = 5 * 60 * 1000L
+        for ((oldId, pair) in recentSucceededMessagesByOldId) {
+            if (nowMs - pair.second > ttlMs) {
+                recentSucceededMessagesByOldId.remove(oldId, pair)
+            }
+        }
+        for ((oldId, pair) in recentFailedMessagesByOldId) {
+            if (nowMs - pair.second > ttlMs) {
+                recentFailedMessagesByOldId.remove(oldId, pair)
+            }
+        }
+    }
+
+    /**
+     * Uploads a local staging `.bin` file into a private Telegram storage/mirror channel (`-100...`)
+     * strictly via the logged-in TDLib user account (never Bot-API!):
+     * 1. Sends `TdApi.InputMessageDocument` with `disableContentTypeDetection = true` and empty caption `""`.
+     * 2. Receives temporary local TDLib message ID (`oldMessageId = tempMessage.id`).
+     * 3. Strictly awaits `TdApi.UpdateMessageSendSucceeded(message, oldMessageId)` for that exact `oldMessageId`.
+     * 4. Computes the canonical Bot-API channel message ID via `val botApiMsgId = (message.id ushr 20)`
+     *    and formats `"tg://$channelId/$botApiMsgId"`.
+     */
+    suspend fun sendChannelDocumentAndAwaitServerMessage(
+        channelId: Long,
+        stagingFile: File,
+        uploadTimeoutMs: Long = 45 * 60 * 1000L,
+        onUploadProgress: ((uploadedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): ConfirmedChannelUpload = withContext(Dispatchers.IO) {
+        val channelIdStr = channelId.toString()
+        require(channelId < 0L && channelIdStr.startsWith("-100")) {
+            "TDLib-Kanal-Upload erfordert zwingend eine Supergroup-/Kanal-ID (-100...), erhalten: $channelId"
+        }
+        require(stagingFile.exists() && stagingFile.isFile && stagingFile.length() > 0L) {
+            "Staging-Datei existiert nicht oder ist leer: ${stagingFile.absolutePath}"
+        }
+
+        registerUploadStagingFile(stagingFile)
+        var unregisterProgress: (() -> Unit)? = null
+        var oldMessageId = 0L
+
+        try {
+            // Ensure TDLib has loaded the target storage channel into its local chat cache
+            try {
+                executeTdFunction<TdApi.Chat>(
+                    TdApi.GetChat(channelId),
+                    methodKey = "getChatUploadTarget"
+                )
+            } catch (_e: Exception) {
+                // Proceed to SendMessage; TDLib will return a clear RPC error if channel is inaccessible
+            }
+
+            val inputDocument = TdApi.InputMessageDocument(
+                TdApi.InputFileLocal(stagingFile.absolutePath),
+                null,
+                true, // disableContentTypeDetection = true
+                TdApi.FormattedText("", emptyArray()) // empty caption ""
+            )
+            val sendOptions = TdApi.MessageSendOptions().apply {
+                disableNotification = true
+                fromBackground = true
+            }
+
+            val tempMessage = executeTdFunction<TdApi.Message>(
+                TdApi.SendMessage(
+                    channelId,
+                    0L,
+                    null,
+                    sendOptions,
+                    null,
+                    inputDocument
+                ),
+                methodKey = "sendMessageDocument"
+            )
+
+            oldMessageId = tempMessage.id
+            require(oldMessageId != 0L) {
+                "SendMessage lieferte keine gültige temporäre oldMessageId."
+            }
+
+            val deferred = CompletableDeferred<TdApi.Message>()
+            val waiter = pendingMessageSendWaiters.putIfAbsent(oldMessageId, deferred) ?: deferred
+
+            // Check if UpdateMessageSendSucceeded or UpdateMessageSendFailed already arrived before waiter registration
+            recentSucceededMessagesByOldId.remove(oldMessageId)?.let { (succeededMsg, _) ->
+                pendingMessageSendWaiters.remove(oldMessageId, waiter)
+                waiter.complete(succeededMsg)
+            }
+            recentFailedMessagesByOldId.remove(oldMessageId)?.let { (failedErr, _) ->
+                pendingMessageSendWaiters.remove(oldMessageId, waiter)
+                waiter.completeExceptionally(failedErr)
+            }
+
+            val tempExtracted = extractPolymorphicMedia(tempMessage.content)
+            val totalSize = stagingFile.length()
+            if (tempExtracted != null && onUploadProgress != null) {
+                val fileId = tempExtracted.file.id
+                unregisterProgress = registerFileProgressListener(fileId) { updatedFile ->
+                    val remoteUploaded = updatedFile.remote?.uploadedSize ?: 0L
+                    onUploadProgress(minOf(totalSize, maxOf(0L, remoteUploaded)), totalSize)
+                }
+            }
+
+            val confirmedMessage = withTimeoutOrNull(uploadTimeoutMs) {
+                waiter.await()
+            } ?: throw IOException(
+                "Timeout (${uploadTimeoutMs}ms) beim Warten auf UpdateMessageSendSucceeded für oldMessageId=$oldMessageId."
+            )
+
+            val serverTdlibMsgId = confirmedMessage.id
+            val botApiMsgId = serverTdlibMsgId ushr 20
+            require(botApiMsgId > 0L) {
+                "Ungültige berechnete botApiMsgId ($botApiMsgId) aus serverTdlibMsgId=$serverTdlibMsgId (oldMessageId=$oldMessageId)."
+            }
+
+            val confirmedMedia = extractPolymorphicMedia(confirmedMessage.content)
+            val uploadedFileId = confirmedMedia?.file?.id ?: tempExtracted?.file?.id ?: 0
+
+            onUploadProgress?.invoke(totalSize, totalSize)
+
+            ConfirmedChannelUpload(
+                channelId = channelId,
+                oldLocalMsgId = oldMessageId,
+                tdlibServerMsgId = serverTdlibMsgId,
+                botApiMsgId = botApiMsgId,
+                canonicalTgUri = "tg://$channelId/$botApiMsgId",
+                uploadedFileId = uploadedFileId
+            )
+        } finally {
+            unregisterProgress?.invoke()
+            if (oldMessageId != 0L) {
+                pendingMessageSendWaiters.remove(oldMessageId)
+            }
+            unregisterUploadStagingFile(stagingFile)
+        }
+    }
+
+    /**
+     * Downloads an exact byte window `[offset, offset + limit)` of a TDLib `fileId` and suspends
+     * until the requested range is available on disk in `file.local.path`.
+     */
+    suspend fun awaitFileRangeDownloaded(
+        fileId: Int,
+        offset: Long,
+        limit: Long,
+        priority: Int = 32,
+        timeoutMs: Long = 30 * 60 * 1000L,
+        onDownloadProgress: ((downloadedInWindow: Long, windowBytes: Long) -> Unit)? = null
+    ): TdApi.File = withContext(Dispatchers.IO) {
+        require(fileId != 0) { "Ungültige TDLib fileId: 0" }
+        require(offset >= 0L) { "offset muss >= 0 sein: $offset" }
+        require(limit > 0L) { "limit muss > 0 sein: $limit" }
+
+        fun isRangeSatisfied(f: TdApi.File): Boolean {
+            val local = f.local ?: return false
+            val path = local.path.orEmpty()
+            if (path.isBlank() || !File(path).exists()) return false
+            if (local.isDownloadingCompleted) return true
+            val dlOffset = local.downloadOffset
+            val dlPrefix = local.downloadedPrefixSize
+            val knownTotal = when {
+                f.expectedSize > 0L -> f.expectedSize
+                f.size > 0L -> f.size
+                else -> Long.MAX_VALUE
+            }
+            val effectiveTargetEnd = minOf(offset + limit, knownTotal)
+            val requiredLenFromOffset = maxOf(0L, effectiveTargetEnd - offset)
+            return dlOffset <= offset && (dlOffset + dlPrefix) >= (offset + requiredLenFromOffset)
+        }
+
+        val readyDeferred = CompletableDeferred<TdApi.File>()
+        val unregister = registerFileProgressListener(fileId) { updated ->
+            val local = updated.local
+            if (local != null && onDownloadProgress != null) {
+                val availableFromOffset = if (local.isDownloadingCompleted) {
+                    limit
+                } else if (local.downloadOffset <= offset) {
+                    maxOf(0L, minOf(limit, (local.downloadOffset + local.downloadedPrefixSize) - offset))
+                } else {
+                    0L
+                }
+                onDownloadProgress(availableFromOffset, limit)
+            }
+            if (isRangeSatisfied(updated)) {
+                readyDeferred.complete(updated)
+            }
+        }
+
+        try {
+            val initial = downloadFileRange(
+                fileId = fileId,
+                priority = priority,
+                offset = offset,
+                limit = limit,
+                synchronous = false
+            )
+            if (isRangeSatisfied(initial)) {
+                onDownloadProgress?.invoke(limit, limit)
+                return@withContext initial
+            }
+
+            val completedFile = withTimeoutOrNull(timeoutMs) {
+                readyDeferred.await()
+            } ?: throw IOException(
+                "Timeout (${timeoutMs}ms) beim fensterweisen TDLib-Download (fileId=$fileId, offset=$offset, limit=$limit)."
+            )
+
+            onDownloadProgress?.invoke(limit, limit)
+            completedFile
+        } finally {
+            unregister()
+        }
     }
 
     // =========================================================================
