@@ -213,7 +213,7 @@ class TeleportCryptoTest {
 
         // RFC 7748 §6.1 test vector public keys & shared secret
         assertEquals(
-            "8520f0098930a754748b7dddc43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
             TeleportCrypto.bytesToHex(devicePub)
         )
         assertEquals(
