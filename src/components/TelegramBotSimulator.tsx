@@ -21,6 +21,9 @@ import {
   RotateCcw,
   Radio,
   ExternalLink,
+  CheckCircle2,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
 import {
   ConsoleLogEntry,
@@ -61,12 +64,130 @@ interface UserChatMessage {
   timestamp: string;
 }
 
+type StreamPipelineStage =
+  | 'idle'
+  | 'bot_sending'
+  | 'preparing_player'
+  | 'playing'
+  | 'playing_muted'
+  | 'fallback_playing'
+  | 'paused'
+  | 'blocked'
+  | 'ready_manual';
+
 const AUTOPLAY_STORAGE_KEY = 'tp_bot_sim_autoplay_v1';
 const SIMULATED_STREAM_DEFAULT_DURATION_SEC = 180;
 const FRESH_MEDIA_AUTOPLAY_WINDOW_MS = 30_000;
+const PLAYER_PREPARE_HANDOFF_MS = 320;
 
 // Persists across tab switches so older chat history is never replayed unexpectedly
 let lastAutoPlayedGlobalMsgId = 0;
+
+function isLikelyMediaDeliveryButton(btn: { text: string; callback_data?: string }): boolean {
+  const combined = `${btn.text || ''} ${btn.callback_data || ''}`.toLowerCase();
+  return /(▶|abspielen|stream|watch|play|deliver|send_vid|send_ep|copy|chunk|film senden|folge senden|jetzt schauen|starten|dl_|vid_|ep_)/.test(
+    combined
+  );
+}
+
+function getPipelinePresentation(
+  stage: StreamPipelineStage,
+  opts: { autoTriggered: boolean; method?: string; customHint?: string }
+): {
+  headline: string;
+  subline: string;
+  step1: 'pending' | 'active' | 'done';
+  step2: 'pending' | 'active' | 'done';
+  step3: 'pending' | 'active' | 'done' | 'warn';
+  tone: 'sky' | 'emerald' | 'amber' | 'slate';
+} {
+  const methodTag = opts.method ? ` (${opts.method})` : '';
+  switch (stage) {
+    case 'bot_sending':
+      return {
+        headline: 'Bot sendet Medium…',
+        subline: opts.customHint
+          ? `Anfrage „${opts.customHint.slice(0, 42)}“ läuft über Telegram Bot API`
+          : 'Warte auf Zustellung über Telegram Bot API…',
+        step1: 'active',
+        step2: 'pending',
+        step3: 'pending',
+        tone: 'sky',
+      };
+    case 'preparing_player':
+      return {
+        headline: 'Bereite Media3 ExoPlayer vor…',
+        subline: `Bot-Medium empfangen${methodTag} · Initialisiere Stream-Decoder`,
+        step1: 'done',
+        step2: 'active',
+        step3: 'pending',
+        tone: 'sky',
+      };
+    case 'playing':
+      return {
+        headline: 'Wiedergabe gestartet',
+        subline: `${opts.autoTriggered ? 'Auto-Play aktiv' : 'Direktstart'}${methodTag} · Stream läuft`,
+        step1: 'done',
+        step2: 'done',
+        step3: 'done',
+        tone: 'emerald',
+      };
+    case 'playing_muted':
+      return {
+        headline: 'Wiedergabe gestartet (stumm)',
+        subline: `Browser-Autoplay-Schutz aktiv${methodTag} · Ton per Klick aktivierbar`,
+        step1: 'done',
+        step2: 'done',
+        step3: 'warn',
+        tone: 'amber',
+      };
+    case 'fallback_playing':
+      return {
+        headline: 'Wiedergabe gestartet (Stream-Fallback)',
+        subline: `TelePort-Stream-Fallback übernommen${methodTag} · Stream läuft`,
+        step1: 'done',
+        step2: 'done',
+        step3: 'done',
+        tone: 'emerald',
+      };
+    case 'paused':
+      return {
+        headline: 'Wiedergabe pausiert',
+        subline: `Player bereit${methodTag} · Klicke auf „Abspielen“ zum Fortsetzen`,
+        step1: 'done',
+        step2: 'done',
+        step3: 'warn',
+        tone: 'slate',
+      };
+    case 'blocked':
+      return {
+        headline: 'Autoplay blockiert – Klick zum Starten',
+        subline: 'Browser erfordert direkte Benutzerinteraktion für diesen Stream',
+        step1: 'done',
+        step2: 'done',
+        step3: 'warn',
+        tone: 'amber',
+      };
+    case 'ready_manual':
+      return {
+        headline: 'Bot-Medium empfangen · Auto-Play aus',
+        subline: `Bereit zur Wiedergabe${methodTag} · manueller Start erforderlich`,
+        step1: 'done',
+        step2: 'pending',
+        step3: 'pending',
+        tone: 'amber',
+      };
+    default:
+      return {
+        headline: '',
+        subline: '',
+        step1: 'pending',
+        step2: 'pending',
+        step3: 'pending',
+        tone: 'slate',
+      };
+  }
+}
 
 function isSafeExternalUrl(rawUrl?: string): boolean {
   if (!rawUrl) return false;
@@ -251,12 +372,31 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
   const [lastTriggerWasAuto, setLastTriggerWasAuto] = useState<boolean>(false);
   const [simCurrentTime, setSimCurrentTime] = useState<number>(0);
   const [simDuration, setSimDuration] = useState<number>(SIMULATED_STREAM_DEFAULT_DURATION_SEC);
+  const [pipelineStage, setPipelineStage] = useState<StreamPipelineStage>('idle');
+  const [pipelineHint, setPipelineHint] = useState<string>('');
+  const [pendingManualMedia, setPendingManualMedia] = useState<SimulatedTelegramBotMessage | null>(
+    null
+  );
 
   const mediaElRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const pendingAutoStartRef = useRef<boolean>(false);
   const pendingUserGestureRef = useRef<boolean>(false);
   const appliedStartTimestampMsgIdRef = useRef<number | null>(null);
   const initializedMountRef = useRef<boolean>(false);
+  const prepareTimerRef = useRef<number | null>(null);
+
+  const clearPrepareTimer = useCallback(() => {
+    if (prepareTimerRef.current !== null) {
+      window.clearTimeout(prepareTimerRef.current);
+      prepareTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearPrepareTimer();
+    };
+  }, [clearPrepareTimer]);
 
   const playableBotMessages = useMemo(
     () => botMessages.filter((m) => isPlayableBotMedia(m)),
@@ -292,6 +432,7 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
         pendingAutoStartRef.current = false;
         setNeedsUserGesture(false);
         setIsPlaying(true);
+        setPipelineStage(el.muted && !fromUserGesture ? 'playing_muted' : 'playing');
       } catch (err: any) {
         const errName = String(err?.name || '');
         if (errName === 'AbortError') return;
@@ -304,10 +445,12 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
           pendingAutoStartRef.current = false;
           setNeedsUserGesture(false);
           setIsPlaying(true);
+          setPipelineStage('playing_muted');
         } catch {
           pendingAutoStartRef.current = false;
           setNeedsUserGesture(true);
           setIsPlaying(false);
+          setPipelineStage('blocked');
         }
       }
     },
@@ -324,8 +467,10 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       const initialStart = Math.max(0, Number(msg.startTimestamp || 0));
       const hasDirectUrl = Boolean(getDirectPlayableUrl(msg));
 
+      clearPrepareTimer();
       lastAutoPlayedGlobalMsgId = Math.max(lastAutoPlayedGlobalMsgId, msg.id);
       appliedStartTimestampMsgIdRef.current = null;
+      setPendingManualMedia(null);
       setActiveMedia(msg);
       setIsPlayerMinimized(false);
       setUrlFallbackActive(false);
@@ -334,6 +479,8 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       setLastTriggerWasAuto(autoTriggered);
       setSimCurrentTime(initialStart);
       setSimDuration(Math.max(SIMULATED_STREAM_DEFAULT_DURATION_SEC, initialStart + 120));
+      setPipelineHint(extractMediaTitle(msg));
+      setPipelineStage('preparing_player');
 
       if (hasDirectUrl) {
         pendingAutoStartRef.current = true;
@@ -345,13 +492,19 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       } else {
         pendingAutoStartRef.current = false;
         pendingUserGestureRef.current = false;
-        setIsPlaying(true);
+        setIsPlaying(false);
+        prepareTimerRef.current = window.setTimeout(() => {
+          prepareTimerRef.current = null;
+          setIsPlaying(true);
+          setPipelineStage('playing');
+        }, PLAYER_PREPARE_HANDOFF_MS);
       }
     },
-    []
+    [clearPrepareTimer]
   );
 
   const stopAndClosePlayer = useCallback(() => {
+    clearPrepareTimer();
     const el = mediaElRef.current;
     if (el) {
       try {
@@ -362,11 +515,14 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
     }
     pendingAutoStartRef.current = false;
     setActiveMedia(null);
+    setPendingManualMedia(null);
     setIsPlaying(false);
     setNeedsUserGesture(false);
     setAutoplayMutedFallback(false);
     setUrlFallbackActive(false);
-  }, []);
+    setPipelineStage('idle');
+    setPipelineHint('');
+  }, [clearPrepareTimer]);
 
   useEffect(() => {
     const unsub = subscribeSimulatedTelegramOutbox((msgs) => {
@@ -425,6 +581,10 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       if (autoPlayEnabled) {
         // Play the first item in a newly arrived burst so multi-chunk / batch deliveries start from #1
         startMediaPlayback(unseenPlayable[0], { autoTriggered: true });
+      } else {
+        setPendingManualMedia(unseenPlayable[0]);
+        setPipelineHint(extractMediaTitle(unseenPlayable[0]));
+        setPipelineStage('ready_manual');
       }
       lastAutoPlayedGlobalMsgId = maxId;
     }
@@ -463,6 +623,7 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       startMediaPlayback(playableBotMessages[activeMediaIndex + 1], { autoTriggered: true });
     } else {
       setIsPlaying(false);
+      setPipelineStage('paused');
     }
   }, [
     simCurrentTime,
@@ -478,6 +639,7 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
 
   const handleTogglePlayPause = useCallback(() => {
     if (!activeMedia) return;
+    clearPrepareTimer();
     if (useHtml5MediaEngine) {
       const el = mediaElRef.current;
       if (!el) return;
@@ -486,28 +648,42 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       } else {
         el.pause();
         setIsPlaying(false);
+        setPipelineStage('paused');
       }
       return;
     }
     setIsPlaying((prev) => {
-      if (!prev && simCurrentTime >= simDuration) {
+      const next = !prev;
+      if (next && simCurrentTime >= simDuration) {
         setSimCurrentTime(Math.max(0, Number(activeMedia.startTimestamp || 0)));
       }
-      return !prev;
+      setPipelineStage(next ? (urlFallbackActive ? 'fallback_playing' : 'playing') : 'paused');
+      return next;
     });
-  }, [activeMedia, useHtml5MediaEngine, attemptHtml5Play, simCurrentTime, simDuration]);
+  }, [
+    activeMedia,
+    clearPrepareTimer,
+    useHtml5MediaEngine,
+    attemptHtml5Play,
+    simCurrentTime,
+    simDuration,
+    urlFallbackActive,
+  ]);
 
   const handleToggleMute = useCallback(() => {
     if (useHtml5MediaEngine && mediaElRef.current) {
       const nextMuted = !mediaElRef.current.muted;
       mediaElRef.current.muted = nextMuted;
       setIsMuted(nextMuted);
-      if (!nextMuted) setAutoplayMutedFallback(false);
+      if (!nextMuted) {
+        setAutoplayMutedFallback(false);
+        if (isPlaying) setPipelineStage('playing');
+      }
       return;
     }
     setIsMuted((prev) => !prev);
     setAutoplayMutedFallback(false);
-  }, [useHtml5MediaEngine]);
+  }, [useHtml5MediaEngine, isPlaying]);
 
   const handleSeekRelative = useCallback(
     (deltaSec: number) => {
@@ -697,7 +873,16 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
       return;
     }
     if (btn.callback_data) {
-      sendWebhookUpdate({
+      const expectMedia = isLikelyMediaDeliveryButton(btn);
+      const prevMaxPlayableId = getSimulatedTelegramOutbox().reduce(
+        (max, m) => (isPlayableBotMedia(m) && m.id > max ? m.id : max),
+        0
+      );
+      if (expectMedia) {
+        setPipelineHint(btn.text || btn.callback_data);
+        setPipelineStage('bot_sending');
+      }
+      void sendWebhookUpdate({
         update_id: Date.now(),
         callback_query: {
           id: `cbq_${Date.now()}`,
@@ -710,6 +895,14 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
           chat_instance: 'sim_chat_inst_1',
           data: btn.callback_data,
         },
+      }).finally(() => {
+        if (!expectMedia) return;
+        const deliveredNewMedia = getSimulatedTelegramOutbox().some(
+          (m) => isPlayableBotMedia(m) && m.id > prevMaxPlayableId
+        );
+        if (!deliveredNewMedia) {
+          setPipelineStage((curr) => (curr === 'bot_sending' ? 'idle' : curr));
+        }
       });
     }
   };
@@ -757,14 +950,26 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => setAutoPlayEnabled((prev) => !prev)}
-              className={`flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-all duration-300 ease-out ${
                 autoPlayEnabled
-                  ? 'bg-emerald-950/80 border-emerald-600/50 text-emerald-300 hover:bg-emerald-900/80'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:bg-slate-700'
+                  ? 'bg-[#13151a] border-emerald-500/45 text-[#6ee7b7] shadow-[0_0_12px_rgba(16,185,129,0.20)] hover:border-emerald-400/70'
+                  : 'bg-[#1a1d24] border-white/[0.09] text-[#9ca3af] hover:border-white/20 hover:text-slate-200'
               }`}
               title="Empfangene Bot-Medien automatisch direkt im Player starten"
             >
-              <Radio className={`w-3 h-3 ${autoPlayEnabled ? 'animate-pulse' : ''}`} />
+              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                {autoPlayEnabled && (
+                  <span className="tp-live-dot-ring absolute inset-0 rounded-full bg-emerald-400/70" />
+                )}
+                <span
+                  className={`relative h-2 w-2 rounded-full transition-all duration-300 ${
+                    autoPlayEnabled
+                      ? 'tp-live-dot-breathe bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.85)]'
+                      : 'bg-slate-500'
+                  }`}
+                />
+              </span>
+              <Radio className="w-3 h-3 opacity-80" />
               <span>Auto-Play: {autoPlayEnabled ? 'An' : 'Aus'}</span>
             </button>
             <button
@@ -844,36 +1049,265 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
           </button>
         </div>
 
+        {/* Live Auto-Play Stream Pipeline Status Indicator (TelePort Design) */}
+        {pipelineStage !== 'idle' &&
+          (() => {
+            const info = getPipelinePresentation(pipelineStage, {
+              autoTriggered: lastTriggerWasAuto,
+              method: activeMedia?.method || pendingManualMedia?.method,
+              customHint: pipelineHint,
+            });
+            const isActiveFlow =
+              pipelineStage === 'bot_sending' || pipelineStage === 'preparing_player';
+            const isLiveStreaming =
+              pipelineStage === 'playing' || pipelineStage === 'fallback_playing';
+            const isAttention =
+              pipelineStage === 'playing_muted' ||
+              pipelineStage === 'blocked' ||
+              pipelineStage === 'ready_manual';
+
+            const progressWidthClass =
+              pipelineStage === 'bot_sending'
+                ? 'w-[28%]'
+                : pipelineStage === 'preparing_player'
+                  ? 'w-[66%]'
+                  : pipelineStage === 'ready_manual'
+                    ? 'w-[34%]'
+                    : 'w-full';
+
+            const topBarColor = isLiveStreaming
+              ? 'bg-gradient-to-r from-[#0ea5e9] via-[#38bdf8] to-[#10b981]'
+              : isActiveFlow
+                ? 'tp-connector-active'
+                : isAttention
+                  ? 'bg-gradient-to-r from-amber-500 to-amber-300'
+                  : 'bg-slate-500/70';
+
+            const headlineDotColor = isLiveStreaming
+              ? 'bg-[#10b981] shadow-[0_0_10px_rgba(16,185,129,0.9)]'
+              : isActiveFlow
+                ? 'bg-[#38bdf8] shadow-[0_0_10px_rgba(56,189,248,0.9)]'
+                : isAttention
+                  ? 'bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.8)]'
+                  : 'bg-slate-400';
+
+            const headlineRingColor = isLiveStreaming
+              ? 'bg-[#10b981]/65'
+              : isActiveFlow
+                ? 'bg-[#38bdf8]/75'
+                : isAttention
+                  ? 'bg-amber-400/65'
+                  : '';
+
+            const connector1State =
+              info.step1 === 'done'
+                ? info.step2 === 'active'
+                  ? 'active'
+                  : info.step2 === 'done'
+                    ? 'done'
+                    : 'idle'
+                : info.step1 === 'active'
+                  ? 'active'
+                  : 'idle';
+
+            const connector2State =
+              info.step2 === 'done'
+                ? info.step3 === 'done'
+                  ? 'done'
+                  : info.step3 === 'warn'
+                    ? 'warn'
+                    : 'active'
+                : info.step2 === 'active'
+                  ? 'active'
+                  : 'idle';
+
+            const renderConnector = (state: 'idle' | 'active' | 'done' | 'warn') => (
+              <div className="flex-1 h-[2px] rounded-full bg-white/[0.08] overflow-hidden self-center">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ease-out ${
+                    state === 'done'
+                      ? 'w-full bg-gradient-to-r from-[#10b981] to-[#34d399]'
+                      : state === 'active'
+                        ? 'w-full tp-connector-active'
+                        : state === 'warn'
+                          ? 'w-full bg-gradient-to-r from-amber-500/80 to-amber-300/80'
+                          : 'w-0 bg-transparent'
+                  }`}
+                />
+              </div>
+            );
+
+            const renderStepNode = (
+              label: string,
+              state: 'pending' | 'active' | 'done' | 'warn',
+              pulseWhenDone = false
+            ) => {
+              const showRipple =
+                state === 'active' ||
+                (pulseWhenDone && state === 'done' && isLiveStreaming) ||
+                (state === 'warn' && isAttention);
+              const dotCoreClass =
+                state === 'done'
+                  ? 'bg-[#10b981] shadow-[0_0_8px_rgba(16,185,129,0.85)]'
+                  : state === 'active'
+                    ? 'tp-live-dot-breathe bg-[#38bdf8] shadow-[0_0_9px_rgba(56,189,248,0.9)]'
+                    : state === 'warn'
+                      ? 'bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.75)]'
+                      : 'bg-[#22262f] border border-white/20';
+              const ringClass =
+                state === 'active'
+                  ? 'bg-[#38bdf8]/75'
+                  : state === 'done'
+                    ? 'bg-[#10b981]/65'
+                    : 'bg-amber-400/65';
+              const pillClass =
+                state === 'active'
+                  ? 'bg-[#1a1d24] border-[#38bdf8]/40 text-[#f3f4f6] shadow-[0_0_0_1px_rgba(56,189,248,0.18)]'
+                  : state === 'done'
+                    ? 'bg-[#10b981]/[0.10] border-[#10b981]/35 text-[#6ee7b7]'
+                    : state === 'warn'
+                      ? 'bg-amber-500/[0.10] border-amber-400/35 text-amber-200'
+                      : 'bg-[#1a1d24]/50 border-white/[0.06] text-[#9ca3af]';
+
+              return (
+                <div
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10px] font-medium transition-all duration-300 ease-out min-w-0 ${pillClass}`}
+                >
+                  <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                    {showRipple && (
+                      <span className={`tp-live-dot-ring absolute inset-0 rounded-full ${ringClass}`} />
+                    )}
+                    <span
+                      className={`relative h-2 w-2 rounded-full transition-all duration-300 ease-out ${dotCoreClass}`}
+                    />
+                  </span>
+                  <span className="truncate">{label}</span>
+                  {state === 'done' && (
+                    <CheckCircle2 className="w-2.5 h-2.5 shrink-0 text-[#6ee7b7] opacity-90" />
+                  )}
+                  {state === 'active' && (
+                    <Loader2 className="w-2.5 h-2.5 shrink-0 text-[#38bdf8] animate-spin" />
+                  )}
+                  {state === 'warn' && (
+                    <AlertCircle className="w-2.5 h-2.5 shrink-0 text-amber-300" />
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <div
+                role="status"
+                aria-live="polite"
+                className="tp-status-panel-enter shrink-0 relative bg-[#13151a]/95 backdrop-blur-md border-b border-white/[0.09] transition-all duration-300 ease-out"
+              >
+                {/* Animated Top Progress Hairline */}
+                <div className="h-[2px] w-full bg-white/[0.05] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-500 ease-out ${progressWidthClass} ${topBarColor}`}
+                  />
+                </div>
+
+                <div className="px-3 py-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {/* Dual-Layer Pulsing TelePort Live Status Dot */}
+                      <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center">
+                        {headlineRingColor && (
+                          <span
+                            className={`tp-live-dot-ring absolute inset-0 rounded-full ${headlineRingColor}`}
+                          />
+                        )}
+                        <span
+                          className={`relative h-2.5 w-2.5 rounded-full transition-all duration-300 ease-out ${
+                            isActiveFlow || isLiveStreaming ? 'tp-live-dot-breathe' : ''
+                          } ${headlineDotColor}`}
+                        />
+                      </span>
+
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-[#f3f4f6] leading-tight truncate transition-colors duration-300">
+                          {info.headline}
+                        </div>
+                        <div className="text-[10px] text-[#9ca3af] truncate transition-colors duration-300">
+                          {info.subline}
+                        </div>
+                      </div>
+                    </div>
+
+                    {pipelineStage === 'ready_manual' && pendingManualMedia && (
+                      <button
+                        onClick={() =>
+                          startMediaPlayback(pendingManualMedia, { fromUserGesture: true })
+                        }
+                        className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0ea5e9] hover:bg-[#38bdf8] text-[#0b0c0f] text-[10px] font-semibold shadow-[0_0_12px_rgba(14,165,233,0.35)] transition-all duration-200 active:scale-95"
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" />
+                        <span>Jetzt starten</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Connected 3-Step TelePort Pipeline Stepper */}
+                  <div className="flex items-center gap-1.5">
+                    {renderStepNode('Bot sendet', info.step1)}
+                    {renderConnector(connector1State)}
+                    {renderStepNode('Media3 Init', info.step2)}
+                    {renderConnector(connector2State)}
+                    {renderStepNode('Wiedergabe', info.step3, true)}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
         {/* Docked Automatic In-UI Bot Media Player */}
         {activeMedia && (
-          <div className="shrink-0 bg-[#0b111a] border-b border-slate-800/90 shadow-lg">
+          <div className="shrink-0 bg-[#0b0c0f] border-b border-white/[0.09] shadow-lg">
             {/* Player Top Bar */}
-            <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#121c29] border-b border-slate-800/70">
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#13151a] border-b border-white/[0.08]">
               <div className="flex items-center gap-2 min-w-0">
                 <span
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[10px] font-semibold shrink-0 border transition-all duration-300 ease-out ${
                     isPlaying
-                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      ? 'bg-[#10b981]/15 text-[#6ee7b7] border-[#10b981]/45'
+                      : pipelineStage === 'preparing_player'
+                        ? 'bg-[#0ea5e9]/15 text-[#38bdf8] border-[#38bdf8]/40'
+                        : 'bg-amber-500/15 text-amber-300 border-amber-400/35'
                   }`}
                 >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      isPlaying ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
-                    }`}
-                  />
+                  <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
+                    {(isPlaying || pipelineStage === 'preparing_player') && (
+                      <span
+                        className={`tp-live-dot-ring absolute inset-0 rounded-full ${
+                          isPlaying ? 'bg-[#10b981]/75' : 'bg-[#38bdf8]/80'
+                        }`}
+                      />
+                    )}
+                    <span
+                      className={`relative h-1.5 w-1.5 rounded-full transition-colors duration-300 ${
+                        isPlaying
+                          ? 'bg-[#10b981] shadow-[0_0_6px_rgba(16,185,129,0.9)]'
+                          : pipelineStage === 'preparing_player'
+                            ? 'bg-[#38bdf8] shadow-[0_0_6px_rgba(56,189,248,0.9)]'
+                            : 'bg-amber-400'
+                      }`}
+                    />
+                  </span>
                   {isPlaying
                     ? lastTriggerWasAuto
                       ? 'Auto-Play läuft'
                       : 'Wiedergabe'
-                    : needsUserGesture
-                      ? 'Klick zum Start'
-                      : 'Pausiert'}
+                    : pipelineStage === 'preparing_player'
+                      ? 'Bereite vor…'
+                      : needsUserGesture
+                        ? 'Klick zum Start'
+                        : 'Pausiert'}
                 </span>
-                <span className="text-[11px] font-semibold text-slate-100 truncate">
+                <span className="text-[11px] font-semibold text-[#f3f4f6] truncate">
                   {extractMediaTitle(activeMedia)}
                 </span>
-                <span className="hidden sm:inline-block text-[10px] font-mono text-slate-400 shrink-0">
+                <span className="hidden sm:inline-block text-[10px] font-mono text-[#9ca3af] shrink-0">
                   {activeMedia.method}
                 </span>
               </div>
@@ -973,11 +1407,21 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                               void attemptHtml5Play(e.currentTarget, pendingUserGestureRef.current);
                             }
                           }}
-                          onPlay={() => {
+                          onPlay={(e) => {
                             setIsPlaying(true);
                             setNeedsUserGesture(false);
+                            setPipelineStage(
+                              e.currentTarget.muted && autoplayMutedFallback
+                                ? 'playing_muted'
+                                : 'playing'
+                            );
                           }}
-                          onPause={() => setIsPlaying(false)}
+                          onPause={() => {
+                            setIsPlaying(false);
+                            setPipelineStage((curr) =>
+                              curr === 'blocked' || curr === 'preparing_player' ? curr : 'paused'
+                            );
+                          }}
                           onEnded={() => {
                             if (
                               autoPlayEnabled &&
@@ -989,11 +1433,13 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                               });
                             } else {
                               setIsPlaying(false);
+                              setPipelineStage('paused');
                             }
                           }}
                           onError={() => {
                             setUrlFallbackActive(true);
                             setIsPlaying(true);
+                            setPipelineStage('fallback_playing');
                           }}
                         />
                       </div>
@@ -1030,11 +1476,21 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                             void attemptHtml5Play(e.currentTarget, pendingUserGestureRef.current);
                           }
                         }}
-                        onPlay={() => {
+                        onPlay={(e) => {
                           setIsPlaying(true);
                           setNeedsUserGesture(false);
+                          setPipelineStage(
+                            e.currentTarget.muted && autoplayMutedFallback
+                              ? 'playing_muted'
+                              : 'playing'
+                          );
                         }}
-                        onPause={() => setIsPlaying(false)}
+                        onPause={() => {
+                          setIsPlaying(false);
+                          setPipelineStage((curr) =>
+                            curr === 'blocked' || curr === 'preparing_player' ? curr : 'paused'
+                          );
+                        }}
                         onEnded={() => {
                           if (
                             autoPlayEnabled &&
@@ -1046,11 +1502,13 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                             });
                           } else {
                             setIsPlaying(false);
+                            setPipelineStage('paused');
                           }
                         }}
                         onError={() => {
                           setUrlFallbackActive(true);
                           setIsPlaying(true);
+                          setPipelineStage('fallback_playing');
                         }}
                       />
                     )}
@@ -1183,8 +1641,10 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
                             </button>
                             <button
                               onClick={() => {
+                                clearPrepareTimer();
                                 setSimCurrentTime(Math.max(0, Number(activeMedia.startTimestamp || 0)));
                                 setIsPlaying(true);
+                                setPipelineStage(urlFallbackActive ? 'fallback_playing' : 'playing');
                               }}
                               className="p-1 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-300"
                               title="Von vorn starten"

@@ -28,3 +28,84 @@ body {
   background: rgba(148, 163, 184, 0.4);
 }
 
+/* TelePort Live Stream Pipeline Animations */
+@keyframes tp-dot-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+}
+
+@keyframes tp-dot-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 0.85;
+  }
+}
+
+@keyframes tp-connector-flow {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes tp-status-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tp-live-dot-ring {
+  animation: tp-dot-ripple 1.65s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.tp-live-dot-breathe {
+  animation: tp-dot-breathe 2s ease-in-out infinite;
+}
+
+.tp-connector-active {
+  background: linear-gradient(
+    90deg,
+    rgba(14, 165, 233, 0.25) 0%,
+    rgba(56, 189, 248, 0.95) 50%,
+    rgba(14, 165, 233, 0.25) 100%
+  );
+  background-size: 200% 100%;
+  animation: tp-connector-flow 1.4s linear infinite;
+}
+
+.tp-status-panel-enter {
+  animation: tp-status-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-live-dot-ring,
+  .tp-live-dot-breathe,
+  .tp-connector-active,
+  .tp-status-panel-enter {
+    animation: none !important;
+  }
+}
+
+
