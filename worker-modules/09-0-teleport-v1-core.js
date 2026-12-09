@@ -52,6 +52,42 @@ function tpV1BytesToHex(bytes) {
   return hex;
 }
 
+function tpV1NormalizeStorageChannelId(rawId) {
+  const s = String(rawId ?? "").trim();
+  if (!s) return "";
+  if (/^-100\d+$/.test(s)) return s;
+  if (/^\d{5,}$/.test(s)) return `-100${s}`;
+  if (/^-\d{5,}$/.test(s) && !s.startsWith("-100")) {
+    return `-100${s.slice(1)}`;
+  }
+  return s;
+}
+
+function tpV1GetConfiguredStorageChannelAllowlist(env) {
+  const allowSet = new Set();
+  const rawSources = [env?.STORAGE_CHANNEL_IDS, env?.STORAGE_CHANNEL_ID];
+  for (const raw of rawSources) {
+    const str = String(raw ?? "").trim();
+    if (!str) continue;
+    const parts = str.split(/[\s,;]+/);
+    for (const part of parts) {
+      const normalized = tpV1NormalizeStorageChannelId(part);
+      if (normalized.startsWith("-100")) {
+        allowSet.add(normalized);
+      }
+    }
+  }
+  return allowSet;
+}
+
+function tpV1NormalizeBotUsername(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^@+/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .toLowerCase();
+}
+
 function tpV1NormalizeAdminPubKeyB64u(rawKey) {
   const cleaned = String(rawKey ?? "").trim();
   if (!cleaned) return "";
@@ -1830,7 +1866,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         : [];
 
       const now = Date.now();
-      let newRev = Number(meta?.catalog_revision_id || 0) + 1;
+      let newRev = 0;
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const revRow = await rawDb
@@ -1858,6 +1894,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           newRev = Number(checkMeta.catalog_revision_id);
         }
       }
+      if (!(newRev > 0)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "ATOMIC_REVISION_INCREMENT_FAILED" },
+          500
+        );
+      }
 
       const stmts = [];
       let channelsUpserted = 0;
@@ -1866,9 +1911,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       let chunksUpserted = 0;
 
       for (const ch of storageChannels) {
-        const rawChannelId = String(
+        const rawChannelId = tpV1NormalizeStorageChannelId(
           typeof ch === "string" || typeof ch === "number" ? ch : ch?.channel_id || ""
-        ).trim();
+        );
         if (!rawChannelId.startsWith("-100")) continue;
         const zone = String(ch?.zone || "eu-central").trim() || "eu-central";
         const accountSlot = Math.max(1, Number(ch?.account_slot || 1));
@@ -1913,13 +1958,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             409
           );
         }
-        const isDeleted = item.is_deleted === 1 || item.is_deleted === true ? 1 : 0;
-        const encryptedMeta = String(item.encrypted_meta_b64u || "").trim();
+        const isDeleted =
+          item.is_deleted === 1 || item.is_deleted === true || Number(item.deleted_at || 0) > 0
+            ? 1
+            : 0;
+        const deletedAt = isDeleted ? Math.max(1, Number(item.deleted_at || now)) : 0;
+        const encryptedMeta = isDeleted ? "" : String(item.encrypted_meta_b64u || "").trim();
         if (!encryptedMeta && !isDeleted) continue;
         stmts.push(
           rawDb
             .prepare(
-              "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at"
+              "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at"
             )
             .bind(
               mediaId,
@@ -1928,6 +1977,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               newRev,
               itemKeyVer,
               isDeleted,
+              deletedAt,
               encryptedMeta,
               now
             )
@@ -1959,13 +2009,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             409
           );
         }
-        const isDeleted = src.is_deleted === 1 || src.is_deleted === true ? 1 : 0;
-        const encryptedSources = String(src.encrypted_sources_b64u || "").trim();
+        const isDeleted =
+          src.is_deleted === 1 || src.is_deleted === true || Number(src.deleted_at || 0) > 0
+            ? 1
+            : 0;
+        const deletedAt = isDeleted ? Math.max(1, Number(src.deleted_at || now)) : 0;
+        const encryptedSources = isDeleted ? "" : String(src.encrypted_sources_b64u || "").trim();
         if (!encryptedSources && !isDeleted) continue;
         stmts.push(
           rawDb
             .prepare(
-              "INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at"
+              "INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at"
             )
             .bind(
               mediaId,
@@ -1975,6 +2029,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               newRev,
               srcKeyVer,
               isDeleted,
+              deletedAt,
               encryptedSources,
               now
             )
@@ -1986,13 +2041,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         if (!chunk || typeof chunk !== "object") continue;
         const sourceId = String(chunk.source_id || "").trim();
         const chunkIndex = Number(chunk.chunk_index ?? -1);
-        const channelId = String(chunk.channel_id || chunk.source_chat_id || "").trim();
+        const channelId = tpV1NormalizeStorageChannelId(
+          chunk.channel_id || chunk.source_chat_id || ""
+        );
         const botApiMsgId = Number(
           chunk.bot_api_message_id ?? chunk.message_id ?? chunk.source_message_id ?? 0
         );
         const tdlibMsgIdRaw = Number(chunk.tdlib_message_id ?? 0);
         const tdlibMsgId =
-          Number.isInteger(tdlibMsgIdRaw) && tdlibMsgIdRaw > 0
+          Number.isInteger(tdlibMsgIdRaw) &&
+          tdlibMsgIdRaw > 0 &&
+          tdlibMsgIdRaw % 1048576 === 0
             ? tdlibMsgIdRaw
             : botApiMsgId * 1048576;
         const byteOffset = Math.max(0, Number(chunk.byte_offset ?? 0));
@@ -2325,14 +2384,32 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const sinceRevision = Math.max(0, Number(url.searchParams.get("since_revision") || 0));
-    const hasCursorRev = url.searchParams.has("cursor_rev");
-    const hasCursorId = url.searchParams.has("cursor_id");
+    const cursorRevParam =
+      url.searchParams.get("cursor_rev") ??
+      url.searchParams.get("cursor_revision_id") ??
+      url.searchParams.get("after_revision_id");
+    const hasCursorRev = cursorRevParam !== null && String(cursorRevParam).trim() !== "";
     const rawCursorRev = hasCursorRev
-      ? Math.max(0, Number(url.searchParams.get("cursor_rev") || 0))
+      ? Math.max(0, Number(cursorRevParam || 0))
       : 0;
+
+    const cursorIdParam =
+      url.searchParams.get("cursor_id") ??
+      url.searchParams.get("cursor_media_id") ??
+      url.searchParams.get("after_media_id");
+    const hasCursorId = cursorIdParam !== null && String(cursorIdParam).trim() !== "";
     const rawCursorId = hasCursorId
-      ? String(url.searchParams.get("cursor_id") || "").trim()
+      ? String(cursorIdParam || "").trim()
       : "";
+
+    const rawLimitParam = url.searchParams.get("limit");
+    const parsedLimit =
+      rawLimitParam !== null && String(rawLimitParam).trim() !== ""
+        ? Number(rawLimitParam)
+        : 250;
+    const effectiveLimit = Number.isFinite(parsedLimit)
+      ? Math.min(250, Math.max(1, Math.floor(parsedLimit)))
+      : 250;
 
     const headMeta = await tpV1GetCatalogHeadMeta(rawDb, caller);
     const dbEpochId = headMeta.db_epoch_id || caller.db_epoch_id || "ep_default";
@@ -2340,20 +2417,40 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const currentKeyVersion = Number(headMeta.current_key_version || caller.current_key_version || 1);
     const minWriteKeyVersion = Number(headMeta.min_write_key_version || caller.min_write_key_version || 1);
 
-    const cacheKey = `https://internal.cache/snap/${encodeURIComponent(dbEpochId)}/${catalogHeadRev}/${sinceRevision}/${rawCursorRev}/${encodeURIComponent(rawCursorId || "_")}`;
-    const canonicalEtag = `W/"tp1-${dbEpochId}-${catalogHeadRev}-${sinceRevision}-${rawCursorRev}-${rawCursorId || "_"}"`;
+    const headEtag = `W/"tp1-${dbEpochId}-${catalogHeadRev}-head"`;
+    const cacheKey = `https://internal.cache/snap/${encodeURIComponent(dbEpochId)}/${catalogHeadRev}/${sinceRevision}/${rawCursorRev}/${encodeURIComponent(rawCursorId || "_")}/${effectiveLimit}`;
+    const canonicalEtag = `W/"tp1-${dbEpochId}-${catalogHeadRev}-${sinceRevision}-${rawCursorRev}-${rawCursorId || "_"}-${effectiveLimit}"`;
 
+    const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
     const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
-    if (
-      ifNoneMatch &&
-      (ifNoneMatch === canonicalEtag ||
-        ifNoneMatch.replace(/^W\//, "") === canonicalEtag.replace(/^W\//, ""))
-    ) {
+    const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
+    const epochMismatchFromParam = Boolean(clientEpochParam && clientEpochParam !== dbEpochId);
+    const epochMismatchFromEtag = Boolean(
+      ifNoneMatch && !ifNoneMatch.includes(`tp1-${dbEpochId}-`)
+    );
+    const epochMatchesClient = !epochMismatchFromParam && !epochMismatchFromEtag;
+
+    const matchesHeadOrPageEtag =
+      epochMatchesClient &&
+      Boolean(ifNoneMatch) &&
+      (ifNoneMatch === headEtag ||
+        normIfNoneMatch === headEtag.replace(/^W\//, "") ||
+        ifNoneMatch === canonicalEtag ||
+        normIfNoneMatch === canonicalEtag.replace(/^W\//, ""));
+
+    const clientAlreadyOnHead =
+      epochMatchesClient &&
+      catalogHeadRev > 0 &&
+      (sinceRevision >= catalogHeadRev ||
+        (rawCursorRev >= catalogHeadRev && (!rawCursorId || rawCursorRev > catalogHeadRev)));
+
+    if (matchesHeadOrPageEtag || clientAlreadyOnHead) {
       return new Response(null, {
         status: 304,
         headers: tpV1BuildHeaders(request, url, env, {
           "Cache-Control": "private, no-store",
-          "ETag": canonicalEtag,
+          "ETag": headEtag,
+          "X-DB-Epoch-Id": dbEpochId,
         }),
       });
     }
@@ -2366,6 +2463,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         headers: tpV1BuildHeaders(request, url, env, {
           "Cache-Control": "private, no-store",
           "ETag": ramHit.etag || canonicalEtag,
+          "X-DB-Epoch-Id": dbEpochId,
         }),
       });
     }
@@ -2377,12 +2475,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const edgeHit = await edgeCache.match(cacheKey);
         if (edgeHit) {
           const cachedText = await edgeHit.text();
-          tpV1PutCatalogSnapRam(cacheKey, cachedText, canonicalEtag);
+          const edgeEtag = edgeHit.headers.get("ETag") || canonicalEtag;
+          tpV1PutCatalogSnapRam(cacheKey, cachedText, edgeEtag);
           return new Response(cachedText, {
             status: 200,
             headers: tpV1BuildHeaders(request, url, env, {
               "Cache-Control": "private, no-store",
-              "ETag": canonicalEtag,
+              "ETag": edgeEtag,
+              "X-DB-Epoch-Id": dbEpochId,
             }),
           });
         }
@@ -2404,9 +2504,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id > ?1) OR (revision_id = ?1 AND media_id > ?2) ORDER BY revision_id ASC, media_id ASC LIMIT 250"
+        "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id > ?1) OR (revision_id = ?1 AND media_id > ?2) ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
       )
-      .bind(boundRev, boundId)
+      .bind(boundRev, boundId, effectiveLimit)
       .all();
 
     const rows = (res?.results || []).map((r) => ({
@@ -2416,35 +2516,43 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       revision_id: Number(r.revision_id),
       key_version: Number(r.key_version),
       is_deleted: Number(r.is_deleted || 0),
+      deleted_at: Number(r.deleted_at || 0),
       encrypted_meta_b64u: String(r.encrypted_meta_b64u || ""),
       updated_at: Number(r.updated_at || 0),
     }));
 
-    const hasMore = rows.length === 250;
+    const hasMore = rows.length === effectiveLimit;
     const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
     const nextCursor = lastRow
       ? {
           cursor_rev: Number(lastRow.revision_id),
           cursor_id: String(lastRow.media_id),
+          cursor_revision_id: Number(lastRow.revision_id),
+          cursor_media_id: String(lastRow.media_id),
         }
       : {
           cursor_rev: catalogHeadRev,
           cursor_id: rawCursorId,
+          cursor_revision_id: catalogHeadRev,
+          cursor_media_id: rawCursorId,
         };
 
+    const responseEtag = hasMore ? canonicalEtag : headEtag;
     const snapshotPayload = {
       ok: true,
       db_epoch_id: dbEpochId,
       catalog_head_rev: catalogHeadRev,
+      head_etag: headEtag,
       current_key_version: currentKeyVersion,
       min_write_key_version: minWriteKeyVersion,
+      limit: effectiveLimit,
       has_more: hasMore,
       next_cursor: nextCursor,
       items: rows,
     };
     const jsonString = JSON.stringify(snapshotPayload);
 
-    tpV1PutCatalogSnapRam(cacheKey, jsonString, canonicalEtag);
+    tpV1PutCatalogSnapRam(cacheKey, jsonString, responseEtag);
     if (edgeCache) {
       const putPromise = edgeCache
         .put(
@@ -2454,7 +2562,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             headers: {
               "Content-Type": "application/json; charset=utf-8",
               "Cache-Control": "public, max-age=86400",
-              "ETag": canonicalEtag,
+              "ETag": responseEtag,
             },
           })
         )
@@ -2468,7 +2576,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       status: 200,
       headers: tpV1BuildHeaders(request, url, env, {
         "Cache-Control": "private, no-store",
-        "ETag": canonicalEtag,
+        "ETag": responseEtag,
+        "X-DB-Epoch-Id": dbEpochId,
       }),
     });
   }
@@ -2527,12 +2636,18 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       });
     }
 
+    const altMediaId = mediaId.startsWith("tv_")
+      ? `s_${mediaId.slice(3)}`
+      : mediaId.startsWith("s_")
+        ? `tv_${mediaId.slice(2)}`
+        : mediaId;
+
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND (?2 < 0 OR (season = ?2 AND episode = ?3)) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+        "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE (media_id = ?1 OR media_id = ?4) AND (?2 < 0 OR (season = ?2 AND episode = ?3)) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
       )
-      .bind(mediaId, seasonParam, episodeParam)
+      .bind(mediaId, seasonParam, episodeParam, altMediaId)
       .all();
 
     const rows = (res?.results || []).map((r) => ({
@@ -2585,15 +2700,23 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .first();
 
     const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
+    const rawApiIdStr = String(
+      env?.TG_API_ID || env?.TDLIB_API_ID || env?.TELEGRAM_API_ID || ""
+    ).trim();
+    const rawApiHash = String(
+      env?.TG_API_HASH || env?.TDLIB_API_HASH || env?.TELEGRAM_API_HASH || ""
+    ).trim();
+    const parsedApiId = /^\d{4,12}$/.test(rawApiIdStr) ? Number(rawApiIdStr) : 0;
+    const tgApiConfigured =
+      Number.isSafeInteger(parsedApiId) &&
+      parsedApiId > 0 &&
+      /^[a-fA-F0-9]{32}$/.test(rawApiHash);
 
     return tpV1JsonResponse(request, url, env, {
       ok: true,
-      api_id: Number(
-        env?.TG_API_ID || env?.TDLIB_API_ID || env?.TELEGRAM_API_ID || 0
-      ),
-      api_hash: String(
-        env?.TG_API_HASH || env?.TDLIB_API_HASH || env?.TELEGRAM_API_HASH || ""
-      ),
+      tg_api_configured: tgApiConfigured,
+      api_id: tgApiConfigured ? parsedApiId : null,
+      api_hash: tgApiConfigured ? rawApiHash : null,
       active_bot_username: activeBotUsername,
       admin_ed25519_pubkey: tpV1NormalizeAdminPubKeyB64u(
         env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
@@ -2814,7 +2937,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       const season = Math.max(0, Number(body?.season || 0));
       const episode = Math.max(0, Number(body?.episode || 0));
       const encryptedState = String(body?.encrypted_state_b64u || "").trim();
-      if (!encryptedState) {
+      if (!encryptedState || !/^[A-Za-z0-9_-]{24,}$/.test(encryptedState)) {
         return tpV1JsonResponse(
           request,
           url,
@@ -2833,7 +2956,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         .first();
 
       const serverRev = existing ? Number(existing.revision_id) : 0;
-      if (serverRev !== baseRevisionId) {
+      const existingUpdatedAt = existing ? Number(existing.updated_at || 0) : 0;
+      const isStaleLwwTimestamp = existing && clampedUpdatedAt < existingUpdatedAt;
+      if (serverRev !== baseRevisionId || isStaleLwwTimestamp) {
         return tpV1JsonResponse(
           request,
           url,
@@ -2841,6 +2966,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           {
             ok: false,
             error: "VERSION_CONFLICT",
+            reason: isStaleLwwTimestamp ? "STALE_UPDATED_AT" : "REVISION_MISMATCH",
             db_epoch_id: caller.db_epoch_id,
             server_revision_id: serverRev,
             server_row: existing
@@ -2852,7 +2978,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
                   revision_id: serverRev,
                   key_version: Number(existing.key_version),
                   encrypted_state_b64u: String(existing.encrypted_state_b64u || ""),
-                  updated_at: Number(existing.updated_at || 0),
+                  updated_at: existingUpdatedAt,
                 }
               : null,
           },
@@ -3005,7 +3131,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const sourceId = String(body?.source_id || "").trim();
     const chunkIndex = Number(body?.chunk_index ?? -1);
-    const sourceChatId = String(body?.source_chat_id || "").trim();
+    const sourceChatId = tpV1NormalizeStorageChannelId(body?.source_chat_id || "");
     const sourceMessageId = Number(body?.source_message_id || 0);
     const targetChatId = String(body?.target_chat_id || "").trim();
     const forceRedeliver = body?.force_redeliver === true;
@@ -3018,6 +3144,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       !Number.isInteger(chunkIndex) ||
       chunkIndex < 0 ||
       !sourceChatId ||
+      !sourceChatId.startsWith("-100") ||
       !Number.isInteger(sourceMessageId) ||
       sourceMessageId <= 0 ||
       !targetChatId
@@ -3031,20 +3158,58 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    // 1. Storage-Allowlist: source_chat_id MUST be in storage_channels with role = 'storage' AND is_active = 1
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const allowedChannel = await rawDb
-      .prepare(
-        "SELECT channel_id FROM storage_channels WHERE channel_id = ?1 AND role = 'storage' AND is_active = 1"
-      )
-      .bind(sourceChatId)
-      .first();
-    if (!allowedChannel) {
+    // 1a. Storage-Allowlist: verify against configured STORAGE_CHANNEL_IDS / STORAGE_CHANNEL_ID AND storage_channels
+    const configuredChannelAllowlist = tpV1GetConfiguredStorageChannelAllowlist(env);
+    if (configuredChannelAllowlist.size > 0 && !configuredChannelAllowlist.has(sourceChatId)) {
       return tpV1JsonResponse(
         request,
         url,
         env,
         { ok: false, error: "FORBIDDEN_SOURCE_CHANNEL" },
+        403
+      );
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const storageChannelRow = await rawDb
+      .prepare(
+        "SELECT channel_id, is_active FROM storage_channels WHERE channel_id = ?1 AND role = 'storage'"
+      )
+      .bind(sourceChatId)
+      .first();
+    const isDbChannelActive = Boolean(storageChannelRow && Number(storageChannelRow.is_active) === 1);
+    const isDbChannelExplicitlyDisabled = Boolean(
+      storageChannelRow && Number(storageChannelRow.is_active) === 0
+    );
+    const isEnvAllowlisted = configuredChannelAllowlist.has(sourceChatId);
+    if (isDbChannelExplicitlyDisabled || (!isDbChannelActive && !isEnvAllowlisted)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "FORBIDDEN_SOURCE_CHANNEL" },
+        403
+      );
+    }
+
+    // 1b. Strict active_stream_chunks Whitelist: prevent arbitrary copyMessage oracle on unindexed message IDs
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const whitelistedChunk = await rawDb
+      .prepare(
+        "SELECT channel_id, bot_api_message_id FROM active_stream_chunks WHERE source_id = ?1 AND chunk_index = ?2"
+      )
+      .bind(sourceId, chunkIndex)
+      .first();
+    if (
+      !whitelistedChunk ||
+      tpV1NormalizeStorageChannelId(whitelistedChunk.channel_id) !== sourceChatId ||
+      Number(whitelistedChunk.bot_api_message_id) !== sourceMessageId
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "FORBIDDEN_STREAM_CHUNK" },
         403
       );
     }
@@ -3079,8 +3244,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const now = Date.now();
     const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
+    const activeBotNorm = tpV1NormalizeBotUsername(activeBotUsername);
 
-    // 3. LRU-3 Idempotency on (user_hash, device_id, source_id, chunk_index)
+    // 3. LRU-3 Idempotency on (user_hash, device_id, source_id, chunk_index) — strictly bound to activeBotUsername
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingChunk = await rawDb
       .prepare(
@@ -3090,10 +3256,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .first();
     const previousDeliveredBotMsgId = Number(existingChunk?.delivered_bot_msg_id || 0);
     const previousTargetChatHash = String(existingChunk?.target_chat_hash || "");
+    const previousBotNorm = tpV1NormalizeBotUsername(existingChunk?.bot_username || "");
+    const matchesActiveBot =
+      Boolean(activeBotNorm) && Boolean(previousBotNorm) && previousBotNorm === activeBotNorm;
 
     if (
       !forceRedeliver &&
       existingChunk &&
+      matchesActiveBot &&
       String(existingChunk.target_chat_hash) === targetChatHash &&
       now - Number(existingChunk.created_at || existingChunk.last_used_at || 0) <
         TP_V1_DELIVERY_TTL_MS
@@ -3227,6 +3397,35 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
+    const tgDescription = String(tgData?.description || "");
+    const isBotChatNotStarted =
+      tgHttpStatus === 403 ||
+      Number(tgData?.error_code) === 403 ||
+      /bot can't initiate conversation|bot was blocked by the user|forbidden/i.test(tgDescription);
+
+    if (isBotChatNotStarted) {
+      const cleanBotUsername = String(activeBotUsername || "")
+        .replace(/^@/, "")
+        .replace(/[^A-Za-z0-9_]/g, "")
+        .trim();
+      const botStartUrl = cleanBotUsername
+        ? `https://t.me/${cleanBotUsername}?start=play`
+        : "";
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "BOT_CHAT_NOT_STARTED",
+          bot_username: cleanBotUsername,
+          bot_start_url: botStartUrl,
+          description: tgDescription,
+        },
+        403
+      );
+    }
+
     const deliveredBotMsgId = Number(tgData?.result?.message_id || 0);
     if (!tgData?.ok || deliveredBotMsgId <= 0) {
       return tpV1JsonResponse(
@@ -3236,7 +3435,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         {
           ok: false,
           error: "TELEGRAM_COPY_MESSAGE_FAILED",
-          description: String(tgData?.description || ""),
+          description: tgDescription,
         },
         502
       );
@@ -3266,7 +3465,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const allRes = await rawDb
           .prepare(
-            "SELECT source_id, chunk_index, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 ORDER BY last_used_at DESC"
+            "SELECT source_id, chunk_index, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 ORDER BY last_used_at DESC"
           )
           .bind(caller.user_hash, deviceId)
           .all();
@@ -3282,7 +3481,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             continue;
           }
           const rowTs = Number(r.last_used_at || r.created_at || 0);
-          if (keptCount >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
+          const rowBotNorm = tpV1NormalizeBotUsername(r.bot_username || "");
+          const isStaleBotRow = Boolean(activeBotNorm) && rowBotNorm !== activeBotNorm;
+          if (isStaleBotRow || keptCount >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
             rowsToEvict.push(r);
           } else {
             keptCount++;
@@ -3310,14 +3511,16 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             .filter(
               (r) =>
                 String(r.target_chat_hash) === targetChatHash &&
-                Number(r.delivered_bot_msg_id) > 0
+                Number(r.delivered_bot_msg_id) > 0 &&
+                (!activeBotNorm || tpV1NormalizeBotUsername(r.bot_username || "") === activeBotNorm)
             )
             .map((r) => Number(r.delivered_bot_msg_id))
         );
         if (
           previousDeliveredBotMsgId > 0 &&
           previousDeliveredBotMsgId !== deliveredBotMsgId &&
-          previousTargetChatHash === targetChatHash
+          previousTargetChatHash === targetChatHash &&
+          matchesActiveBot
         ) {
           msgIdSet.add(previousDeliveredBotMsgId);
         }

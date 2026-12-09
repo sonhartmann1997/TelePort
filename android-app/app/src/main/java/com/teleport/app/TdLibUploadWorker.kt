@@ -7,7 +7,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -32,7 +31,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONArray
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -123,6 +121,11 @@ class TdLibUploadWorker(
         /**
          * Enqueues a single-pass TDLib upload (Mode A SAF or Mode B Telegram->Telegram Crypted-Mirror)
          * via WorkManager with default `NetworkType.UNMETERED` (switchable to `NetworkType.CONNECTED`).
+         *
+         * Security & 10-KB Data Safety:
+         * Persists the AndroidKeyStore-encrypted checkpoint inside `context.noBackupFilesDir` BEFORE
+         * scheduling WorkManager and passes ONLY `KEY_JOB_ID` in WorkManager `Data` (never plaintext
+         * `catalogMetaPlainJson`, `existingSourcesArrayPlainJson`, `legacyChunksArr`, or `stream_key`/`stream_iv`).
          */
         fun enqueueUploadJob(
             context: Context,
@@ -138,55 +141,34 @@ class TdLibUploadWorker(
             }
             sharedRateLimiter.setRateLimitKbps(effectiveRateKbps)
 
+            // Persist all job metadata & keys inside the AndroidKeyStore-encrypted checkpoint in noBackupFilesDir first
+            val uploader = TdLibSinglePassUploader(appCtx)
+            val persistedCheckpoint = uploader.prepareAndSaveInitialCheckpoint(
+                spec.copy(maxRateKbps = effectiveRateKbps)
+            )
+
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
 
-            val legacyChunksArr = JSONArray().apply {
-                spec.legacySourceChunks.forEach { put(it.toJson()) }
-            }
-
+            // Pass strictly ONLY KEY_JOB_ID to WorkManager Data (zero 10-KB crash risk, zero plaintext secret leak in workdb)
             val inputData = Data.Builder()
-                .putString(KEY_JOB_ID, spec.jobId)
-                .putString(KEY_SOURCE_MODE, spec.sourceMode.wireName)
-                .putString(KEY_SAF_URI, spec.safUri?.toString().orEmpty())
-                .putLong(KEY_TARGET_CHANNEL_ID, spec.targetChannelId)
-                .putString(KEY_MEDIA_ID, spec.canonicalMediaId)
-                .putInt(KEY_TMDB_ID, spec.tmdbId)
-                .putString(KEY_MEDIA_TYPE, spec.mediaType)
-                .putInt(KEY_SEASON, spec.normalizedSeason)
-                .putInt(KEY_EPISODE, spec.normalizedEpisode)
-                .putString(KEY_ORIG_MIME_TYPE, spec.origMimeType)
-                .putString(KEY_RESOLUTION, spec.resolution)
-                .putString(KEY_HDR, spec.hdr)
-                .putString(KEY_CODEC, spec.codec)
-                .putString(KEY_LANGUAGES_JSON, JSONArray(spec.languages).toString())
-                .putString(KEY_ZONE, spec.zone)
-                .putInt(KEY_ACCOUNT_SLOT, spec.accountSlot)
-                .putInt(KEY_DC_ID, spec.dcId)
-                .putInt(KEY_TARGET_REPLICAS, spec.targetReplicas)
-                .putString(KEY_CATALOG_META_JSON, spec.catalogMetaPlainJson)
-                .putString(KEY_EXISTING_SOURCES_JSON, spec.existingSourcesArrayPlainJson)
-                .putString(KEY_LEGACY_SOURCE_ID, spec.legacySourceIdForMirror.orEmpty())
-                .putString(KEY_LEGACY_CHUNKS_JSON, legacyChunksArr.toString())
-                .putLong(KEY_LEGACY_TOTAL_SIZE, spec.legacyTotalSize)
-                .putInt(KEY_MAX_RATE_KBPS, effectiveRateKbps)
-                .putLong(KEY_CLIENT_BASE_REVISION_ID, spec.clientBaseRevisionId)
+                .putString(KEY_JOB_ID, persistedCheckpoint.jobId)
                 .build()
 
             val workRequest = OneTimeWorkRequestBuilder<TdLibUploadWorker>()
                 .setConstraints(constraints)
                 .setInputData(inputData)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .addTag("tdlib_upload_${spec.jobId}")
+                .addTag("tdlib_upload_${persistedCheckpoint.jobId}")
                 .build()
 
             WorkManager.getInstance(appCtx).enqueueUniqueWork(
-                "teleport_v1_upload_${spec.jobId}",
-                ExistingWorkPolicy.KEEP,
+                "teleport_v1_upload_${persistedCheckpoint.jobId}",
+                ExistingWorkPolicy.REPLACE,
                 workRequest
             )
-            return spec.jobId
+            return persistedCheckpoint.jobId
         }
 
         /**
@@ -251,6 +233,32 @@ class TdLibUploadWorker(
                 .setProgress(100, progressPercent.coerceIn(0, 100), progressPercent <= 0)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build()
+        }
+
+        fun postVaultUnlockRequiredNotification(
+            context: Context,
+            jobId: String,
+            mediaId: String
+        ) {
+            try {
+                ensureNotificationChannel(context)
+                val notifId = NOTIFICATION_ID_BASE + 0x1000 + (jobId.hashCode() and 0x0FFF)
+                val message = "Alle Telegram-Parts hochgeladen – bitte Admin-Tresor entsperren für Katalog-Commit"
+                val notification = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                    .setContentTitle("TelePort Upload bereit zum Commit ($mediaId)")
+                    .setContentText(message)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                    .setOngoing(false)
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .build()
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(notifId, notification)
+            } catch (_e: SecurityException) {
+                // Android 13+ POST_NOTIFICATIONS not granted
+            } catch (_e: Exception) {
+            }
         }
 
         /**
@@ -322,11 +330,26 @@ class TdLibUploadWorker(
     }
 
     override suspend fun doWork(): Result {
-        val spec = parseSpecFromInputData(inputData)
-            ?: return Result.failure()
+        val jobId = inputData.getString(KEY_JOB_ID)?.trim().orEmpty()
+        if (jobId.isEmpty()) {
+            return Result.failure(
+                Data.Builder().putString("error", "KEY_JOB_ID fehlt in WorkManager Data.").build()
+            )
+        }
 
+        val uploader = TdLibSinglePassUploader(applicationContext)
+        val checkpoint = uploader.loadEncryptedCheckpoint(jobId)
+            ?: return Result.failure(
+                Data.Builder().putString("error", "Verschlüsselter Upload-Checkpoint für Job '$jobId' nicht gefunden.").build()
+            )
+
+        val initialRate = if (checkpoint.maxRateKbps > 0) {
+            checkpoint.maxRateKbps
+        } else {
+            getUploadRateLimitKbps(applicationContext)
+        }
+        val spec = checkpoint.toUploadJobSpec(rateLimitOverrideKbps = initialRate)
         val notifId = NOTIFICATION_ID_BASE + (spec.jobId.hashCode() and 0x0FFF)
-        val initialRate = if (spec.maxRateKbps > 0) spec.maxRateKbps else getUploadRateLimitKbps(applicationContext)
         sharedRateLimiter.setRateLimitKbps(initialRate)
 
         try {
@@ -348,7 +371,6 @@ class TdLibUploadWorker(
         }
 
         val (wakeLock, wifiLock) = acquireUploadWakeAndWifiLocks(applicationContext, spec.jobId)
-        val uploader = TdLibSinglePassUploader(applicationContext)
 
         return try {
             val commitResult = uploader.executeUploadOrMirrorJob(
@@ -383,6 +405,31 @@ class TdLibUploadWorker(
                 .build()
 
             Result.success(output)
+        } catch (vaultLocked: TdLibSinglePassUploader.AdminVaultLockedPendingCommitException) {
+            // All Telegram parts are uploaded and persisted in the encrypted checkpoint!
+            // Notify the admin and terminate cleanly without endless Result.retry() loops.
+            _liveProgressFlow.value = TdLibSinglePassUploader.UploadProgressStatus(
+                jobId = spec.jobId,
+                sourceMode = spec.sourceMode,
+                currentPartIndex = vaultLocked.totalParts,
+                totalParts = vaultLocked.totalParts,
+                bytesProcessedGlobal = checkpoint.totalSize,
+                totalBytesGlobal = checkpoint.totalSize,
+                phase = "Alle Telegram-Parts hochgeladen – bitte Admin-Tresor entsperren für Katalog-Commit",
+                rateLimitKbps = sharedRateLimiter.getRateLimitKbps()
+            )
+            postVaultUnlockRequiredNotification(
+                context = applicationContext,
+                jobId = vaultLocked.jobId,
+                mediaId = vaultLocked.mediaId
+            )
+            Result.success(
+                Data.Builder()
+                    .putString(KEY_JOB_ID, vaultLocked.jobId)
+                    .putString(KEY_MEDIA_ID, vaultLocked.mediaId)
+                    .putBoolean("pending_admin_commit", true)
+                    .build()
+            )
         } catch (cancelErr: CancellationException) {
             // Android 15 (API 35) dataSync FGS timeout or network constraint change:
             // Encrypted resume checkpoint in context.noBackupFilesDir is already persisted after each 200-MB part,
@@ -405,76 +452,6 @@ class TdLibUploadWorker(
         } finally {
             releaseWakeAndWifiLocks(wakeLock, wifiLock)
         }
-    }
-
-    private fun parseSpecFromInputData(data: Data): TdLibSinglePassUploader.UploadJobSpec? {
-        val jobId = data.getString(KEY_JOB_ID)?.trim().orEmpty()
-        val targetChannelId = data.getLong(KEY_TARGET_CHANNEL_ID, 0L)
-        val tmdbId = data.getInt(KEY_TMDB_ID, 0)
-        if (jobId.isEmpty() || targetChannelId == 0L || tmdbId <= 0) {
-            return null
-        }
-
-        val sourceMode = TdLibSinglePassUploader.SourceMode.fromWireName(
-            data.getString(KEY_SOURCE_MODE).orEmpty()
-        )
-        val safUriStr = data.getString(KEY_SAF_URI)?.trim().orEmpty()
-        val safUri = if (safUriStr.isNotEmpty()) Uri.parse(safUriStr) else null
-
-        val langsJson = data.getString(KEY_LANGUAGES_JSON).orEmpty()
-        val langs = ArrayList<String>()
-        if (langsJson.isNotEmpty()) {
-            try {
-                val arr = JSONArray(langsJson)
-                for (i in 0 until arr.length()) {
-                    val l = arr.optString(i, "").trim()
-                    if (l.isNotEmpty()) langs.add(l)
-                }
-            } catch (_e: Exception) {
-            }
-        }
-
-        val legacyChunksJson = data.getString(KEY_LEGACY_CHUNKS_JSON).orEmpty()
-        val legacyChunks = ArrayList<TdLibSinglePassUploader.UnencryptedTelegramSourceChunk>()
-        if (legacyChunksJson.isNotEmpty()) {
-            try {
-                val arr = JSONArray(legacyChunksJson)
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let {
-                        legacyChunks.add(TdLibSinglePassUploader.UnencryptedTelegramSourceChunk.fromJson(it))
-                    }
-                }
-            } catch (_e: Exception) {
-            }
-        }
-
-        return TdLibSinglePassUploader.UploadJobSpec(
-            jobId = jobId,
-            sourceMode = sourceMode,
-            safUri = safUri,
-            targetChannelId = targetChannelId,
-            mediaId = data.getString(KEY_MEDIA_ID).orEmpty(),
-            tmdbId = tmdbId,
-            mediaType = data.getString(KEY_MEDIA_TYPE).orEmpty().ifEmpty { "movie" },
-            season = data.getInt(KEY_SEASON, 0),
-            episode = data.getInt(KEY_EPISODE, 0),
-            origMimeType = data.getString(KEY_ORIG_MIME_TYPE).orEmpty().ifEmpty { "video/mp4" },
-            resolution = data.getString(KEY_RESOLUTION).orEmpty().ifEmpty { "1080p" },
-            hdr = data.getString(KEY_HDR).orEmpty().ifEmpty { "sdr" },
-            codec = data.getString(KEY_CODEC).orEmpty().ifEmpty { "h264" },
-            languages = if (langs.isEmpty()) listOf("de") else langs,
-            zone = data.getString(KEY_ZONE).orEmpty().ifEmpty { "eu-central" },
-            accountSlot = data.getInt(KEY_ACCOUNT_SLOT, 1),
-            dcId = data.getInt(KEY_DC_ID, 2),
-            targetReplicas = data.getInt(KEY_TARGET_REPLICAS, 3),
-            catalogMetaPlainJson = data.getString(KEY_CATALOG_META_JSON).orEmpty().ifEmpty { "{}" },
-            existingSourcesArrayPlainJson = data.getString(KEY_EXISTING_SOURCES_JSON).orEmpty().ifEmpty { "[]" },
-            legacySourceIdForMirror = data.getString(KEY_LEGACY_SOURCE_ID).orEmpty().ifBlank { null },
-            legacySourceChunks = legacyChunks,
-            legacyTotalSize = data.getLong(KEY_LEGACY_TOTAL_SIZE, 0L),
-            maxRateKbps = data.getInt(KEY_MAX_RATE_KBPS, 0),
-            clientBaseRevisionId = data.getLong(KEY_CLIENT_BASE_REVISION_ID, 0L)
-        )
     }
 }
 
@@ -526,35 +503,8 @@ class TeleportUploadForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val resumedSpec = TdLibSinglePassUploader.UploadJobSpec(
-            jobId = existingCp.jobId,
-            sourceMode = existingCp.sourceMode,
-            safUri = if (existingCp.sourceMode == TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF) {
-                Uri.parse(existingCp.uri)
-            } else {
-                null
-            },
-            targetChannelId = existingCp.targetChannelId,
-            mediaId = existingCp.mediaId,
-            tmdbId = existingCp.tmdbId,
-            mediaType = existingCp.mediaType,
-            season = existingCp.season,
-            episode = existingCp.episode,
-            origMimeType = existingCp.origMimeType,
-            resolution = existingCp.resolution,
-            hdr = existingCp.hdr,
-            codec = existingCp.codec,
-            languages = existingCp.languages,
-            zone = existingCp.zone,
-            accountSlot = existingCp.accountSlot,
-            dcId = existingCp.dcId,
-            targetReplicas = existingCp.targetReplicas,
-            catalogMetaPlainJson = existingCp.catalogMetaPlainJson,
-            existingSourcesArrayPlainJson = existingCp.existingUnencryptedSourcesJson,
-            legacySourceIdForMirror = existingCp.legacySourceIdForMirror,
-            legacySourceChunks = existingCp.legacySourceChunks,
-            legacyTotalSize = existingCp.totalSize,
-            maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+        val resumedSpec = existingCp.toUploadJobSpec(
+            rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
         )
         activeJobSpec = resumedSpec
 
@@ -583,6 +533,12 @@ class TeleportUploadForegroundService : Service() {
                         )
                     )
                 }
+            } catch (vaultLocked: TdLibSinglePassUploader.AdminVaultLockedPendingCommitException) {
+                TdLibUploadWorker.postVaultUnlockRequiredNotification(
+                    context = this@TeleportUploadForegroundService,
+                    jobId = vaultLocked.jobId,
+                    mediaId = vaultLocked.mediaId
+                )
             } catch (_e: Exception) {
                 // Checkpoint remains safely encrypted in noBackupFilesDir
             } finally {

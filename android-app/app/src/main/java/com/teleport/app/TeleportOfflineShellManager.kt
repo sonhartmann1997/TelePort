@@ -106,8 +106,9 @@ class TeleportOfflineShellManager(
         if (bytes.isEmpty()) return
         val fileName = sanitizeAssetFileName(assetPath) ?: return
         try {
-            val target = File(offlineAssetsDir(), fileName)
-            val tmp = File(offlineAssetsDir(), "$fileName.tmp")
+            val assetsDir = offlineAssetsDir()
+            val target = File(assetsDir, fileName)
+            val tmp = File(assetsDir, "$fileName.tmp")
             FileOutputStream(tmp).use { fos ->
                 fos.write(bytes)
                 fos.fd.sync()
@@ -115,6 +116,22 @@ class TeleportOfflineShellManager(
             if (!tmp.renameTo(target)) {
                 target.writeBytes(bytes)
                 tmp.delete()
+            }
+            // Prune outdated content-hashed versions sharing the same prefix (tma-app.*, tma-style.*, tma-crypto.*)
+            val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.")
+            val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
+            if (matchedPrefix != null) {
+                assetsDir.listFiles()?.forEach { existing ->
+                    if (existing.isFile &&
+                        existing.name.startsWith(matchedPrefix) &&
+                        existing.name != fileName &&
+                        existing.name != "$fileName.tmp"
+                    ) {
+                        try {
+                            existing.delete()
+                        } catch (_e: Exception) {}
+                    }
+                }
             }
         } catch (_e: Exception) {}
     }
@@ -171,11 +188,7 @@ class TeleportOfflineShellManager(
         val scheme = (uri.scheme ?: "").lowercase()
         if (scheme != "https") return null
 
-        // 1. Referrer-free Coil/OkHttp poster cache for TMDB images
-        if (urlStr.startsWith("https://image.tmdb.org/", ignoreCase = true)) {
-            return TeleportImageCache.interceptTmdbPosterForWebView(appContext, urlStr)
-        }
-
+        // 1. NEVER intercept or block external image origins (https://image.tmdb.org, https://i.ytimg.com)
         val effectiveOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
         val reqOrigin = ServerConfigStore.extractOrigin(urlStr) ?: return null
         if (reqOrigin != effectiveOrigin) return null
@@ -193,14 +206,14 @@ class TeleportOfflineShellManager(
             )
         }
 
-        // 3. Local asset mirroring & offline serving (`/assets/*`)
+        // 3. Strict Cache-First for content-hashed `/assets/*` (`readMirroredAssetOrNull` before network!)
         if (path.startsWith("/assets/")) {
             val mime = guessAssetMimeType(path)
             val cachedBytes = readMirroredAssetOrNull(path)
-            if (reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN && cachedBytes != null) {
+            if (cachedBytes != null) {
                 return buildMemoryResponse(mime, cachedBytes)
             }
-            // Try online fetch if real worker origin is configured; mirror to offline_shell/assets/
+            // Cache miss -> fetch online if real worker origin is configured & mirror to offline_shell/assets/
             if (reqOrigin != DEFAULT_OFFLINE_HTTPS_ORIGIN) {
                 try {
                     val netReq = Request.Builder()
@@ -218,11 +231,8 @@ class TeleportOfflineShellManager(
                         }
                     }
                 } catch (_e: Exception) {
-                    // Worker unreachable -> serve from local offline_shell/assets/ mirror
+                    // Worker unreachable and asset not cached locally
                 }
-            }
-            if (cachedBytes != null) {
-                return buildMemoryResponse(mime, cachedBytes)
             }
             return null
         }
@@ -483,13 +493,46 @@ class TeleportOfflineShellManager(
     background: #0F172A;
     border: 2px solid var(--accent);
     border-radius: 16px;
-    max-width: 720px;
+    max-width: 780px;
     width: 100%;
-    padding: 24px;
+    max-height: 90vh;
+    overflow-y: auto;
+    padding: 0;
   }
+  .modal-hero {
+    position: relative;
+    height: 190px;
+    background: #090E1A;
+    overflow: hidden;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-hero-bg {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center 25%;
+    background-repeat: no-repeat;
+  }
+  .modal-hero-bg.is-blur-fallback {
+    filter: blur(20px) saturate(1.18) brightness(0.6);
+    transform: scale(1.12);
+  }
+  .modal-hero-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(15,23,42,0.18) 0%, rgba(15,23,42,0.96) 100%);
+  }
+  .modal-body-pad { padding: 20px 24px 24px; }
   .modal-title { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
   .modal-meta { font-size: 13px; color: var(--accent); margin-bottom: 12px; }
-  .modal-desc { font-size: 14.5px; color: #CBD5E1; line-height: 1.5; margin-bottom: 20px; }
+  .modal-desc { font-size: 14.5px; color: #CBD5E1; line-height: 1.5; margin-bottom: 16px; }
+  .ep-picker-box { margin-bottom: 16px; padding: 12px; border-radius: 12px; background: rgba(15,23,42,0.75); border: 1px solid var(--border); }
+  .season-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .season-tab { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: #1E293B; color: var(--text); font-size: 12.5px; font-weight: 700; cursor: pointer; }
+  .season-tab.active { background: var(--accent); color: #04101A; border-color: var(--accent); }
+  .ep-grid { display: flex; gap: 6px; flex-wrap: wrap; max-height: 150px; overflow-y: auto; }
+  .ep-btn { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: #111827; color: #E2E8F0; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .ep-btn.active { background: #1D4ED8; border-color: #60A5FA; color: #FFFFFF; }
   .modal-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 </style>
 </head>
@@ -517,12 +560,23 @@ class TeleportOfflineShellManager(
 
   <div id="detailModal" class="modal-backdrop">
     <div class="modal-card">
-      <div id="modalTitle" class="modal-title"></div>
-      <div id="modalMeta" class="modal-meta"></div>
-      <div id="modalDesc" class="modal-desc"></div>
-      <div class="modal-actions">
-        <button id="modalPlayBtn" class="btn btn-primary" tabindex="0">▶ Jetzt abspielen (ExoPlayer / TDLib)</button>
-        <button id="modalCloseBtn" class="btn" tabindex="0">Schließen</button>
+      <div id="modalHero" class="modal-hero">
+        <div id="modalHeroBg" class="modal-hero-bg"></div>
+        <div class="modal-hero-scrim"></div>
+      </div>
+      <div class="modal-body-pad">
+        <div id="modalTitle" class="modal-title"></div>
+        <div id="modalMeta" class="modal-meta"></div>
+        <div id="modalDesc" class="modal-desc"></div>
+        <div id="modalSeriesPicker" class="ep-picker-box" style="display:none">
+          <select id="modalEpisodeSelect" class="ep-select" tabindex="0" style="display:none;width:100%;margin-bottom:10px;padding:10px 12px;border-radius:10px;background:#1E293B;color:#F8FAFC;border:1px solid rgba(148,163,184,0.35);font-size:14px;"></select>
+          <div id="modalSeasonTabs" class="season-tabs"></div>
+          <div id="modalEpisodeGrid" class="ep-grid"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="modalPlayBtn" class="btn btn-primary" tabindex="0">▶ Jetzt abspielen (ExoPlayer / TDLib)</button>
+          <button id="modalCloseBtn" class="btn" tabindex="0">Schließen</button>
+        </div>
       </div>
     </div>
   </div>
@@ -534,8 +588,27 @@ class TeleportOfflineShellManager(
     return Promise.resolve(false);
   };
 
+  function resolveTmdbImageUrl(raw, size) {
+    var sz = size || 'w342';
+    var val = String(raw || '').trim();
+    if (!val) return '';
+    var low = val.toLowerCase();
+    if (low === 'null' || low === 'undefined' || low === 'none' || low === 'n/a') return '';
+    var m = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#]+)/i);
+    if (m) return 'https://image.tmdb.org/t/p/' + sz + m[1];
+    if (val.indexOf('https://') === 0) return val;
+    if (val.indexOf('http://') === 0) return 'https://' + val.slice(7);
+    if (val.indexOf('//') === 0) return 'https:' + val;
+    var stripped = val.replace(/^\/?t\/p\/(?:w\d+|h\d+|original)\/?/i, '');
+    if (!stripped || /^[a-z]+:/i.test(stripped)) return '';
+    var cleanPath = stripped.charAt(0) === '/' ? stripped : ('/' + stripped);
+    return 'https://image.tmdb.org/t/p/' + sz + cleanPath;
+  }
+
   var lastFocusedElement = null;
   var activeDetailItem = null;
+  var selectedSeasonNum = 0;
+  var selectedEpisodeNum = 0;
 
   window.__saveFocusBeforeStreamClient = function() {
     lastFocusedElement = document.activeElement;
@@ -559,6 +632,7 @@ class TeleportOfflineShellManager(
     }
     return false;
   };
+  window.__tpHandleBackPress = window.handleTelePortNativeBack;
 
   document.getElementById('originVal').textContent = window.origin;
 
@@ -566,10 +640,10 @@ class TeleportOfflineShellManager(
     if (!window.TelePortNative || typeof window.TelePortNative.getNativeAuthStatus !== 'function') return;
     try {
       var st = JSON.parse(window.TelePortNative.getNativeAuthStatus());
-      var pairedText = st.paired ? ('Gekoppelt (' + (st.user_hash || '').slice(0, 10) + '… · Key v' + st.current_key_version + ')') : 'Nicht gekoppelt';
-      var tdText = st.tdlib_authorized ? 'TDLib bereit' : ('TDLib: ' + (st.tdlib_state || 'Login ausstehend'));
+      var pairedText = st.paired ? ('🟢 Schlüssel bereit (' + (st.catalog_count || 0) + ' Titel · v' + st.current_key_version + ')') : '🔴 Schlüssel fehlt';
+      var tdText = st.tdlib_authorized ? '🟢 Telegram verbunden' : '🔴 Telegram-Login nötig';
       document.getElementById('statusText').textContent =
-        pairedText + ' · ' + tdText + ' · Lokaler FTS5-Katalog: ' + (st.catalog_count || 0) + ' Titel';
+        '🟠 Offline-Modus · ' + tdText + ' · ' + pairedText;
     } catch (e) {}
   }
 
@@ -592,12 +666,19 @@ class TeleportOfflineShellManager(
       btn.tabIndex = 0;
       var posterDiv = document.createElement('div');
       posterDiv.className = 'poster-wrap';
-      if (item.poster_url) {
+      var meta = item.meta || {};
+      var posterSrc = resolveTmdbImageUrl(item.poster_path || item.poster_url || meta.poster_path || meta.poster || meta.poster_url || '', 'w342');
+      if (posterSrc) {
         var img = document.createElement('img');
-        img.src = item.poster_url;
+        img.src = posterSrc;
         img.loading = 'lazy';
+        img.decoding = 'async';
         img.referrerPolicy = 'no-referrer';
         img.alt = item.title || '';
+        img.onerror = function() {
+          this.style.display = 'none';
+          posterDiv.textContent = (item.media_type === 'tv' ? 'SERIE' : 'FILM');
+        };
         posterDiv.appendChild(img);
       } else {
         posterDiv.textContent = (item.media_type === 'tv' ? 'SERIE' : 'FILM');
@@ -631,18 +712,207 @@ class TeleportOfflineShellManager(
     }
   }
 
+  function buildCombinedEpisodesIndex(detail) {
+    var map = {};
+    var addEp = function(s, e) {
+      var sn = Number(s);
+      var en = Number(e);
+      if (!isFinite(sn) || sn < 0 || !isFinite(en) || en <= 0) return;
+      var k = String(sn);
+      if (!map[k]) map[k] = [];
+      if (map[k].indexOf(en) === -1) map[k].push(en);
+    };
+    var metaIdx = (detail && detail.meta && detail.meta.episodes_index) ? detail.meta.episodes_index : null;
+    if (metaIdx && typeof metaIdx === 'object') {
+      Object.keys(metaIdx).forEach(function(k) {
+        var arr = metaIdx[k];
+        if (Array.isArray(arr)) {
+          arr.forEach(function(epNum) { addEp(k, epNum); });
+        }
+      });
+    }
+    var srcList = (detail && Array.isArray(detail.episodes_sources)) ? detail.episodes_sources : [];
+    srcList.forEach(function(row) {
+      if (row && Number(row.episode || 0) > 0) {
+        addEp(row.season || 1, row.episode);
+      }
+    });
+    Object.keys(map).forEach(function(k) {
+      map[k].sort(function(a, b) { return a - b; });
+    });
+    return map;
+  }
+
+  var selectedEpisodeSourceIndex = 0;
+
+  function renderOfflineSeriesPicker(detail) {
+    var picker = document.getElementById('modalSeriesPicker');
+    var epSelectEl = document.getElementById('modalEpisodeSelect');
+    var seasonTabsEl = document.getElementById('modalSeasonTabs');
+    var epGridEl = document.getElementById('modalEpisodeGrid');
+    var playBtn = document.getElementById('modalPlayBtn');
+    if (!picker || !seasonTabsEl || !epGridEl) return;
+
+    var epSources = (detail && Array.isArray(detail.episodes_sources)) ? detail.episodes_sources : [];
+    var hasMultiSources = epSources.length > 1;
+    var isTv = Boolean(detail && detail.media_type === 'tv');
+
+    if (epSelectEl) {
+      if (hasMultiSources) {
+        epSelectEl.style.display = 'block';
+        epSelectEl.innerHTML = '';
+        epSources.forEach(function(row, idx) {
+          var sn = Number(row && row.season || 0);
+          var en = Number(row && row.episode || 0);
+          var opt = document.createElement('option');
+          opt.value = String(idx);
+          var label = (sn > 0 || en > 0)
+            ? ('S' + String(sn).padStart(2, '0') + 'E' + String(en).padStart(2, '0'))
+            : ('Eintrag ' + (idx + 1));
+          var firstSrc = (row && Array.isArray(row.sources) && row.sources[0]) ? row.sources[0] : null;
+          if (firstSrc && firstSrc.resolution) {
+            label += ' · ' + firstSrc.resolution;
+          }
+          opt.textContent = label;
+          epSelectEl.appendChild(opt);
+        });
+        if (selectedEpisodeSourceIndex < 0 || selectedEpisodeSourceIndex >= epSources.length) {
+          selectedEpisodeSourceIndex = 0;
+        }
+        epSelectEl.onchange = function() {
+          var idx = Number(epSelectEl.value || 0);
+          if (isFinite(idx) && idx >= 0 && idx < epSources.length) {
+            selectedEpisodeSourceIndex = idx;
+            selectedSeasonNum = Number(epSources[idx].season || 0);
+            selectedEpisodeNum = Number(epSources[idx].episode || 0);
+            renderOfflineSeriesPicker(detail);
+          }
+        };
+      } else {
+        epSelectEl.style.display = 'none';
+        epSelectEl.innerHTML = '';
+        epSelectEl.onchange = null;
+      }
+    }
+
+    if (!isTv) {
+      if (hasMultiSources) {
+        picker.style.display = 'block';
+        seasonTabsEl.style.display = 'none';
+        epGridEl.style.display = 'none';
+        var chosenRow = epSources[selectedEpisodeSourceIndex] || epSources[0];
+        selectedSeasonNum = Number(chosenRow && chosenRow.season || 0);
+        selectedEpisodeNum = Number(chosenRow && chosenRow.episode || 0);
+        if (epSelectEl) epSelectEl.value = String(selectedEpisodeSourceIndex);
+        if (playBtn) {
+          playBtn.textContent = (selectedSeasonNum > 0 || selectedEpisodeNum > 0)
+            ? ('▶ S' + String(selectedSeasonNum).padStart(2, '0') + 'E' + String(selectedEpisodeNum).padStart(2, '0') + ' abspielen (ExoPlayer / TDLib)')
+            : '▶ Jetzt abspielen (ExoPlayer / TDLib)';
+        }
+      } else {
+        picker.style.display = 'none';
+        selectedSeasonNum = 0;
+        selectedEpisodeNum = 0;
+        if (playBtn) playBtn.textContent = '▶ Jetzt abspielen (ExoPlayer / TDLib)';
+      }
+      return;
+    }
+
+    seasonTabsEl.style.display = '';
+    epGridEl.style.display = '';
+
+    var idxMap = buildCombinedEpisodesIndex(detail);
+    var seasonKeys = Object.keys(idxMap).map(Number).filter(function(n) { return isFinite(n) && n >= 0; }).sort(function(a, b) { return a - b; });
+    if (seasonKeys.length === 0) {
+      picker.style.display = hasMultiSources ? 'block' : 'none';
+      selectedSeasonNum = 1;
+      selectedEpisodeNum = 1;
+      if (playBtn) playBtn.textContent = '▶ S01E01 abspielen (ExoPlayer / TDLib)';
+      return;
+    }
+
+    if (seasonKeys.indexOf(selectedSeasonNum) === -1) {
+      selectedSeasonNum = seasonKeys[0];
+    }
+    var epsForSeason = idxMap[String(selectedSeasonNum)] || [1];
+    if (epsForSeason.indexOf(selectedEpisodeNum) === -1) {
+      selectedEpisodeNum = epsForSeason[0];
+    }
+
+    if (hasMultiSources && epSelectEl) {
+      for (var k = 0; k < epSources.length; k++) {
+        if (Number(epSources[k].season || 0) === Number(selectedSeasonNum) &&
+            Number(epSources[k].episode || 0) === Number(selectedEpisodeNum)) {
+          selectedEpisodeSourceIndex = k;
+          epSelectEl.value = String(k);
+          break;
+        }
+      }
+    }
+
+    picker.style.display = 'block';
+    seasonTabsEl.innerHTML = '';
+    seasonKeys.forEach(function(sn) {
+      var tabBtn = document.createElement('button');
+      tabBtn.className = 'season-tab' + (sn === selectedSeasonNum ? ' active' : '');
+      tabBtn.textContent = sn === 0 ? 'Specials' : ('Staffel ' + sn);
+      tabBtn.addEventListener('click', function() {
+        selectedSeasonNum = sn;
+        selectedEpisodeNum = (idxMap[String(sn)] && idxMap[String(sn)][0]) || 1;
+        renderOfflineSeriesPicker(detail);
+      });
+      seasonTabsEl.appendChild(tabBtn);
+    });
+
+    epGridEl.innerHTML = '';
+    epsForSeason.forEach(function(en) {
+      var epBtn = document.createElement('button');
+      epBtn.className = 'ep-btn' + (en === selectedEpisodeNum ? ' active' : '');
+      epBtn.textContent = 'Folge ' + en;
+      epBtn.addEventListener('click', function() {
+        selectedEpisodeNum = en;
+        renderOfflineSeriesPicker(detail);
+      });
+      epGridEl.appendChild(epBtn);
+    });
+
+    var sPad = String(selectedSeasonNum).padStart(2, '0');
+    var ePad = String(selectedEpisodeNum).padStart(2, '0');
+    if (playBtn) playBtn.textContent = '▶ S' + sPad + 'E' + ePad + ' abspielen (ExoPlayer / TDLib)';
+  }
+
   function openModal(mediaId) {
     if (!window.TelePortNative) return;
     lastFocusedElement = document.activeElement;
     try {
       var detail = JSON.parse(window.TelePortNative.getLocalMediaDetail(mediaId));
       activeDetailItem = detail;
+      selectedSeasonNum = 0;
+      selectedEpisodeNum = 0;
+      selectedEpisodeSourceIndex = 0;
+      var meta = detail.meta || {};
+      var backdropUrl = resolveTmdbImageUrl(detail.backdrop_path || detail.backdrop_url || meta.backdrop_path || meta.backdrop || meta.backdrop_url || '', 'w780');
+      var posterUrl = resolveTmdbImageUrl(detail.poster_path || detail.poster_url || meta.poster_path || meta.poster || meta.poster_url || '', 'w500');
+      var heroBg = document.getElementById('modalHeroBg');
+      if (heroBg) {
+        if (backdropUrl) {
+          heroBg.style.backgroundImage = 'url("' + backdropUrl + '")';
+          heroBg.classList.remove('is-blur-fallback');
+        } else if (posterUrl) {
+          heroBg.style.backgroundImage = 'url("' + posterUrl + '")';
+          heroBg.classList.add('is-blur-fallback');
+        } else {
+          heroBg.style.backgroundImage = 'none';
+          heroBg.classList.remove('is-blur-fallback');
+        }
+      }
       document.getElementById('modalTitle').textContent = detail.title || detail.original_title || detail.media_id;
       document.getElementById('modalMeta').textContent =
         (detail.release_year ? detail.release_year + ' · ' : '') +
         (detail.media_type === 'tv' ? 'Serie' : 'Film') +
         (detail.genres_text ? ' · ' + detail.genres_text : '');
       document.getElementById('modalDesc').textContent = detail.overview || 'Keine Beschreibung im lokalen Katalog hinterlegt.';
+      renderOfflineSeriesPicker(detail);
       var modal = document.getElementById('detailModal');
       modal.classList.add('open');
       document.getElementById('modalPlayBtn').focus();
@@ -660,17 +930,29 @@ class TeleportOfflineShellManager(
     if (!activeDetailItem || !window.TelePortNative) return;
     window.__saveFocusBeforeStreamClient();
     var epArr = activeDetailItem.episodes_sources || [];
-    var firstEp = epArr[0] || { season: 0, episode: 0, sources: [] };
-    var sourcesList = firstEp.sources || [];
+    var targetEp = null;
+    if (activeDetailItem.media_type === 'tv' || epArr.length > 1) {
+      for (var i = 0; i < epArr.length; i++) {
+        if (Number(epArr[i].season) === Number(selectedSeasonNum) && Number(epArr[i].episode) === Number(selectedEpisodeNum)) {
+          targetEp = epArr[i];
+          break;
+        }
+      }
+      if (!targetEp && selectedEpisodeSourceIndex >= 0 && selectedEpisodeSourceIndex < epArr.length) {
+        targetEp = epArr[selectedEpisodeSourceIndex];
+      }
+    }
+    var chosenEp = targetEp || epArr[0] || { season: selectedSeasonNum || 0, episode: selectedEpisodeNum || 0, sources: [] };
+    var sourcesList = chosenEp.sources || [];
     var primarySource = sourcesList[0] || null;
     var payload = {
       media_id: activeDetailItem.media_id || '',
       tmdb_id: activeDetailItem.tmdb_id || 0,
       media_type: activeDetailItem.media_type || 'movie',
-      season: firstEp.season || 0,
-      episode: firstEp.episode || 0,
+      season: activeDetailItem.media_type === 'tv' ? (selectedSeasonNum || chosenEp.season || 1) : (chosenEp.season || 0),
+      episode: activeDetailItem.media_type === 'tv' ? (selectedEpisodeNum || chosenEp.episode || 1) : (chosenEp.episode || 0),
       title: activeDetailItem.title || '',
-      episode_title: '',
+      episode_title: activeDetailItem.media_type === 'tv' ? ('Folge ' + (selectedEpisodeNum || chosenEp.episode || 1)) : '',
       poster_url: activeDetailItem.poster_url || '',
       backdrop_url: activeDetailItem.backdrop_url || '',
       resume_position_sec: 0,

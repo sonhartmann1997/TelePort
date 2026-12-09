@@ -8465,6 +8465,34 @@
               (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
             );
 
+            // 0. In-App-Web-Player & MTProto-/Notfall-Overlays (höchste z-index-Ebene 999995-999998)
+            const emergencyCfgOverlay = document.getElementById("tpEmergencyVaultConfigOverlay");
+            if (emergencyCfgOverlay) {
+              const cancelBtn = emergencyCfgOverlay.querySelector("#tpEmergCancelBtn");
+              if (cancelBtn && typeof cancelBtn.click === "function") cancelBtn.click();
+              else emergencyCfgOverlay.remove();
+              return markHandled();
+            }
+            const mtprotoLoginOverlay = document.getElementById("tpMtprotoLoginModalOverlay");
+            if (mtprotoLoginOverlay) {
+              const closeLoginBtn = mtprotoLoginOverlay.querySelector("#tpLoginCloseBtn");
+              if (closeLoginBtn && typeof closeLoginBtn.click === "function") closeLoginBtn.click();
+              else mtprotoLoginOverlay.remove();
+              return markHandled();
+            }
+            const webCodecHintOverlay = document.getElementById("tpWebCodecHintOverlay");
+            if (webCodecHintOverlay) {
+              webCodecHintOverlay.remove();
+              return markHandled();
+            }
+            const webPlayerOverlay = document.getElementById("tpWebStreamPlayerOverlay");
+            if (webPlayerOverlay) {
+              const closePlayerBtn = webPlayerOverlay.querySelector("#tpWebStreamCloseBtn");
+              if (closePlayerBtn && typeof closePlayerBtn.click === "function") closePlayerBtn.click();
+              else webPlayerOverlay.remove();
+              return markHandled();
+            }
+
             // 1. Vordergrund-Kino-Trailer (höchste visuelle Ebene)
             const cinemaCtx = typeof getActiveForegroundCinemaContextClient === "function" ? getActiveForegroundCinemaContextClient() : null;
             if (cinemaCtx) {
@@ -8672,6 +8700,7 @@
 
         // Expose globally for inline handlers & other modules
         window.handleTelePortNativeBack = handleTelePortNativeBack;
+        window.__tpHandleBackPress = handleTelePortNativeBack;
         window.__restoreLastFocus = function() {
           if (currentSpatialEl && document.body && document.body.contains(currentSpatialEl)) {
             if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(currentSpatialEl, true);

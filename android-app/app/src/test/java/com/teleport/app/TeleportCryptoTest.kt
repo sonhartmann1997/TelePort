@@ -84,10 +84,92 @@ class TeleportCryptoTest {
             assertEquals(0.toByte(), generated.streamIv[i])
         }
 
+        // Verify 64-bit WebCrypto (length: 64) and 128-bit JCE CTR counter parity for large media offsets
+        val testOffsets = longArrayOf(0L, 209_715_207L, 100L * 1024L * 1024L * 1024L + 13L)
+        for (offset in testOffsets) {
+            val seek = TeleportCrypto.computeCtrSeekParams(generated.streamIv, offset)
+            // Upper 8 bytes (nonce prefix) must NEVER mutate for any realistic media file offset
+            assertArrayEquals(
+                generated.streamIv.copyOfRange(0, 8),
+                seek.counterBlock.copyOfRange(0, 8)
+            )
+            // Lower 8 bytes must equal exact 64-bit Big-Endian blockIndex
+            var decodedLow64 = 0L
+            for (b in 8 until 16) {
+                decodedLow64 = (decodedLow64 shl 8) or (seek.counterBlock[b].toLong() and 0xFFL)
+            }
+            assertEquals(offset ushr 4, decodedLow64)
+        }
+
         // Verify full 128-bit Big-Endian addition carry from lower 64 bits into upper 64 bits
         val ivNear64BitBoundary = TeleportCrypto.hexToBytes("0000000000000001fffffffffffffffe")
         val counterAfterCarry = TeleportCrypto.computeCtrCounterBlock(ivNear64BitBoundary, 5L)
         assertEquals("00000000000000020000000000000003", TeleportCrypto.bytesToHex(counterAfterCarry))
+    }
+
+    @Test
+    fun testUploadCheckpointFingerprintBindingPreventsNonceReuse() {
+        val validHash = TeleportCrypto.sha256Hex("sample-first-64kb-bytes".toByteArray(Charsets.UTF_8))
+        val otherHash = TeleportCrypto.sha256Hex("modified-first-64kb-bytes".toByteArray(Charsets.UTF_8))
+        val checkpoint = TdLibSinglePassUploader.UploadResumeCheckpoint(
+            jobId = "job_test_1",
+            sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
+            uri = "content://example/video.mp4",
+            targetChannelId = -1001234567890L,
+            mediaId = "m_603",
+            tmdbId = 603,
+            mediaType = "movie",
+            season = 0,
+            episode = 0,
+            sourceId = "src_test_1",
+            totalSize = 1_500_000_000L,
+            first64KbSha256 = validHash,
+            streamKeyB64u = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            streamIvB64u = "BBBBBBBBBBBAAAAAAAAAAA",
+            origMimeType = "video/mp4",
+            resolution = "1080p",
+            hdr = "sdr",
+            codec = "h264",
+            languages = listOf("de"),
+            zone = "eu-central",
+            accountSlot = 1,
+            dcId = 2,
+            targetReplicas = 3,
+            catalogMetaPlainJson = "{}",
+            existingUnencryptedSourcesJson = "[]",
+            legacySourceIdForMirror = null,
+            legacySourceChunks = emptyList(),
+            confirmedChunks = emptyList()
+        )
+
+        assertTrue(
+            TdLibSinglePassUploader.isCheckpointCompatibleWithSource(
+                checkpoint = checkpoint,
+                sourceSize = 1_500_000_000L,
+                first64KbSha256 = validHash.uppercase()
+            )
+        )
+        assertFalse(
+            TdLibSinglePassUploader.isCheckpointCompatibleWithSource(
+                checkpoint = checkpoint,
+                sourceSize = 1_500_000_001L,
+                first64KbSha256 = validHash
+            )
+        )
+        assertFalse(
+            TdLibSinglePassUploader.isCheckpointCompatibleWithSource(
+                checkpoint = checkpoint,
+                sourceSize = 1_500_000_000L,
+                first64KbSha256 = otherHash
+            )
+        )
+        assertFalse(
+            TdLibSinglePassUploader.isCheckpointCompatibleWithSource(
+                checkpoint = checkpoint.copy(first64KbSha256 = ""),
+                sourceSize = 1_500_000_000L,
+                first64KbSha256 = validHash
+            )
+        )
     }
 
     @Test
@@ -258,5 +340,196 @@ class TeleportCryptoTest {
         )
         val expectedSas = expectedHkdf.map { b -> TeleportCrypto.SAS_ALPHABET[b.toInt() and 31] }.joinToString("")
         assertEquals(expectedSas, tvSas)
+    }
+
+    @Test
+    fun testCrossChunkAes256CtrSeamlessBoundary200Mb() {
+        val key = TeleportCrypto.hexToBytes("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+        val iv = TeleportCrypto.hexToBytes("6bc1bee22e409f96e93d7e1172cb172a")
+        val chunk0Size = TdLibSinglePassUploader.CHUNK_SIZE_BYTES // 209_715_200L (200 MB)
+        val chunk1Start = chunk0Size
+        val readStart = chunk0Size - 37L
+        val totalSpan = 37 + 91 // chunk0.end - 37 .. chunk1.start + 91 (128 bytes across chunk boundary)
+
+        val expectedPlain = ByteArray(totalSpan) { idx -> ((idx * 37 + 19) and 0xFF).toByte() }
+        val chunk0TailPlain = expectedPlain.copyOfRange(0, 37)
+        val chunk1HeadPlain = expectedPlain.copyOfRange(37, totalSpan)
+
+        // Encrypt each chunk independently at its exact continuous global offset (as uploader does per 200-MB part)
+        val chunk0TailCipher = xcryptCtrAtGlobalOffset(key, iv, readStart, chunk0TailPlain)
+        val chunk1HeadCipher = xcryptCtrAtGlobalOffset(key, iv, chunk1Start, chunk1HeadPlain)
+
+        // Stitch ciphertext across the 200-MB boundary and decrypt via a single continuous AES-CTR seek at chunk0.end - 37
+        val stitchedCipher = ByteArray(totalSpan)
+        System.arraycopy(chunk0TailCipher, 0, stitchedCipher, 0, 37)
+        System.arraycopy(chunk1HeadCipher, 0, stitchedCipher, 37, 91)
+
+        val decryptedContinuous = xcryptCtrAtGlobalOffset(key, iv, readStart, stitchedCipher)
+        assertArrayEquals(expectedPlain, decryptedContinuous)
+
+        // Also verify splitting decryption strictly at chunk boundary (as AesCtrMultiChunkDataSource transitions k -> k+1)
+        val decryptedPart0 = xcryptCtrAtGlobalOffset(key, iv, readStart, chunk0TailCipher)
+        val decryptedPart1 = xcryptCtrAtGlobalOffset(key, iv, chunk1Start, chunk1HeadCipher)
+        val combinedDecrypted = ByteArray(totalSpan)
+        System.arraycopy(decryptedPart0, 0, combinedDecrypted, 0, 37)
+        System.arraycopy(decryptedPart1, 0, combinedDecrypted, 37, 91)
+        assertArrayEquals(expectedPlain, combinedDecrypted)
+    }
+
+    @Test
+    fun testCrossChunkAes256CtrAbove2GbNo32BitOverflow() {
+        val key = TeleportCrypto.hexToBytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+        val iv = TeleportCrypto.hexToBytes("0102030405060708090a0b0cffffffff") // forces carry across low 32 bits!
+        // Boundary at 11 * 200 MB = 2_306_867_200L (> Int.MAX_VALUE = 2_147_483_647)
+        val boundaryAbove2Gb = 11L * TdLibSinglePassUploader.CHUNK_SIZE_BYTES
+        assertTrue(boundaryAbove2Gb > Int.MAX_VALUE.toLong())
+
+        val readStart = boundaryAbove2Gb - 37L
+        val totalSpan = 37 + 91
+
+        val seekBefore = TeleportCrypto.computeCtrSeekParams(iv, readStart)
+        assertEquals(readStart / 16L, seekBefore.blockIndex)
+        assertEquals((readStart % 16L).toInt(), seekBefore.intraBlockSkip)
+
+        val expectedPlain = ByteArray(totalSpan) { idx -> ((idx * 53 + 7) and 0xFF).toByte() }
+        val leftCipher = xcryptCtrAtGlobalOffset(key, iv, readStart, expectedPlain.copyOfRange(0, 37))
+        val rightCipher = xcryptCtrAtGlobalOffset(key, iv, boundaryAbove2Gb, expectedPlain.copyOfRange(37, totalSpan))
+
+        val stitchedCipher = ByteArray(totalSpan)
+        System.arraycopy(leftCipher, 0, stitchedCipher, 0, 37)
+        System.arraycopy(rightCipher, 0, stitchedCipher, 37, 91)
+
+        val decrypted = xcryptCtrAtGlobalOffset(key, iv, readStart, stitchedCipher)
+        assertArrayEquals(expectedPlain, decrypted)
+    }
+
+    @Test
+    fun testZeroKnowledgeStagingFilenameFormat() {
+        val pattern = Regex("^tp_[0-9a-f]{16}\\.bin$")
+        val generated = HashSet<String>()
+        repeat(16) {
+            val name = TdLibSinglePassUploader.generateZeroKnowledgeStagingFilename()
+            assertTrue("Staging filename '$name' must match tp_<16_random_hex>.bin", pattern.matches(name))
+            generated.add(name)
+        }
+        assertEquals("Random staging filenames should be unique", 16, generated.size)
+    }
+
+    @Test
+    fun testBotApiMessageIdBitshiftAndTailProbeDownloadLimit() {
+        assertEquals(12345L shl 20, TdLibManager.botApiMessageIdToTdLib(12345L))
+        assertEquals(1L shl 20, TdLibManager.botApiMessageIdToTdLib(1L))
+
+        val chunkSize = TdLibSinglePassUploader.CHUNK_SIZE_BYTES // 209_715_200L
+        val tailOffset = chunkSize - 65_536L // MP4 moov read at tail of 200-MB chunk
+        val tailLimit = AesCtrMultiChunkDataSource.computeDownloadWindowLimit(
+            localAlignedOffset = tailOffset,
+            chunkSize = chunkSize,
+            requestedLength = 65_536L,
+            slidingWindowBytes = AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+        )
+        assertEquals(65_536L, tailLimit)
+
+        // Small bounded probe mid-chunk must stay tight (~256 KB) instead of pulling 16 MB
+        val midProbeLimit = AesCtrMultiChunkDataSource.computeDownloadWindowLimit(
+            localAlignedOffset = 100_000_000L,
+            chunkSize = chunkSize,
+            requestedLength = 32_768L,
+            slidingWindowBytes = AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+        )
+        assertEquals(AesCtrMultiChunkDataSource.SMALL_PROBE_TAIL_MIN_LIMIT_BYTES, midProbeLimit)
+    }
+
+    @Test
+    fun testTdLibBitShiftInvariantRejectsTemporaryIds() {
+        val validFinalId = 987654L shl 20
+        assertEquals(987654L, TdLibManager.validateAndExtractBotApiMessageId(validFinalId))
+
+        val invalidIds = listOf(
+            0L,
+            -1048576L,
+            1L,
+            1048575L,
+            (987654L shl 20) or 1L,
+            (987654L shl 20) or 0x1234L
+        )
+        for (badId in invalidIds) {
+            try {
+                TdLibManager.validateAndExtractBotApiMessageId(badId)
+                fail("Expected IllegalArgumentException for non-shifted/invalid TDLib message id=$badId")
+            } catch (_expected: IllegalArgumentException) {
+                // Expected: lower 20 bits must be 0 and id > 0
+            }
+        }
+    }
+
+    @Test
+    fun testSelectPreferredSourcePrioritizesEncryptedV1AndSupportsLegacyPassthrough() {
+        val legacyChunk = AesCtrMultiChunkDataSource.StreamChunkSpec(
+            index = 0,
+            uri = "tg://-1001987654321/42",
+            sourceChatId = -1001987654321L,
+            botApiMessageId = 42L,
+            offset = 0L,
+            size = 10_000_000L
+        )
+        val legacySource = AesCtrMultiChunkDataSource.StreamSourceManifest(
+            sourceId = "src_legacy_42",
+            streamEnc = null,
+            streamKey = null,
+            streamIv = null,
+            origMimeType = "video/mp4",
+            totalSize = 10_000_000L,
+            chunks = listOf(legacyChunk)
+        )
+        assertTrue(legacySource.isPassthrough)
+        assertFalse(legacySource.isAes256Ctr)
+
+        val v1Key = ByteArray(32) { (it + 1).toByte() }
+        val v1Iv = ByteArray(16) { (it + 11).toByte() }
+        val encryptedSource = AesCtrMultiChunkDataSource.StreamSourceManifest(
+            sourceId = "src_v1_enc_99",
+            streamEnc = "aes-256-ctr",
+            streamKey = v1Key,
+            streamIv = v1Iv,
+            origMimeType = "video/mp4",
+            totalSize = 10_000_000L,
+            chunks = listOf(legacyChunk.copy(uri = "tg://-1001987654321/99", botApiMessageId = 99L))
+        )
+        assertTrue(encryptedSource.isAes256Ctr)
+        assertFalse(encryptedSource.isPassthrough)
+
+        // Encrypted V1 source must be prioritized even when legacy source comes first
+        val picked = AesCtrMultiChunkDataSource.selectPreferredSource(listOf(legacySource, encryptedSource))
+        assertEquals("src_v1_enc_99", picked.sourceId)
+
+        // Legacy passthrough source must work cleanly as fallback when no encrypted V1 source exists
+        val fallbackPicked = AesCtrMultiChunkDataSource.selectPreferredSource(listOf(legacySource))
+        assertEquals("src_legacy_42", fallbackPicked.sourceId)
+        assertTrue(fallbackPicked.isPassthrough)
+    }
+
+    private fun xcryptCtrAtGlobalOffset(
+        key: ByteArray,
+        iv: ByteArray,
+        globalOffset: Long,
+        input: ByteArray
+    ): ByteArray {
+        val seek = TeleportCrypto.computeCtrSeekParams(iv, globalOffset)
+        val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.DECRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.IvParameterSpec(seek.counterBlock)
+        )
+        if (seek.intraBlockSkip > 0) {
+            val skipIn = ByteArray(seek.intraBlockSkip)
+            val skipOut = ByteArray(seek.intraBlockSkip)
+            cipher.update(skipIn, 0, seek.intraBlockSkip, skipOut, 0)
+        }
+        val out = ByteArray(input.size)
+        val produced = cipher.update(input, 0, input.size, out, 0)
+        assertEquals(input.size, produced)
+        return out
     }
 }

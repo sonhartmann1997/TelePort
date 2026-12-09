@@ -4199,6 +4199,9 @@
           randBtn.innerHTML = '🎲 <span class="rand-short-txt">' + (isMovie ? 'Zufalls-Film' : 'Zufalls-Serie') + '</span><span class="rand-long-txt"> (mit Filtern)</span>';
         }
         syncSearchGenreSelectDom();
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }
       }
 
       function pushHistory(fn) { state.history.push(fn); }

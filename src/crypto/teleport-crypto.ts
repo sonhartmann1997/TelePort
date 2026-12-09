@@ -429,11 +429,11 @@ export function computeCtrCounterBlock(
   streamIv: Uint8Array | string,
   globalOffset: number
 ): Uint8Array {
-  if (!Number.isFinite(globalOffset) || globalOffset < 0) {
+  if (!Number.isSafeInteger(globalOffset) || globalOffset < 0) {
     throw new Error(`Invalid globalOffset: ${globalOffset}`);
   }
   const ivBytes = normalizeKeyBytes(streamIv, 16, 'stream_iv');
-  const blockIndex = BigInt(Math.floor(globalOffset / 16));
+  const blockIndex = BigInt(globalOffset) / 16n;
   const ivBigInt = bytesToBigIntBE128(ivBytes);
   const counterBigInt = (ivBigInt + blockIndex) % TWO_POW_128;
   return bigIntToBytesBE128(counterBigInt);
@@ -451,7 +451,7 @@ export async function xcryptCtrChunkAtOffset(
   chunkBytes: Uint8Array,
   globalOffset: number
 ): Promise<Uint8Array> {
-  if (!Number.isFinite(globalOffset) || globalOffset < 0) {
+  if (!Number.isSafeInteger(globalOffset) || globalOffset < 0) {
     throw new Error(`Invalid globalOffset: ${globalOffset}`);
   }
   if (chunkBytes.byteLength === 0) {
@@ -459,7 +459,8 @@ export async function xcryptCtrChunkAtOffset(
   }
 
   const keyBytes = normalizeKeyBytes(streamKey, 32, 'stream_key');
-  const intraBlockSkip = globalOffset % 16;
+  const offsetBig = BigInt(globalOffset);
+  const intraBlockSkip = Number(offsetBig % 16n);
   const alignedOffset = globalOffset - intraBlockSkip;
   const counterBlock = computeCtrCounterBlock(streamIv, alignedOffset);
 
@@ -729,6 +730,9 @@ export async function wrapKeyForDeviceX25519(params: {
   const ephPriv = randomBytes(32);
   const ephPub = x25519.getPublicKey(ephPriv);
   const sharedSecret = x25519.getSharedSecret(ephPriv, recipientPubBytes);
+  if (sharedSecret.every((b) => b === 0)) {
+    throw new Error("X25519 all-zero shared secret rejected");
+  }
 
   const hkdfSalt = randomBytes(16);
   const gcmNonce = randomBytes(12);
@@ -779,6 +783,9 @@ export async function unwrapKeyForDeviceX25519(params: {
 
   const recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
   const sharedSecret = x25519.getSharedSecret(recipientPrivBytes, ephPub);
+  if (sharedSecret.every((b) => b === 0)) {
+    throw new Error("X25519 all-zero shared secret rejected");
+  }
   const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
 
   const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['decrypt']);
@@ -813,6 +820,9 @@ export async function derivePairingSasCode(params: {
   const myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
   const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
   const ikm = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
+  if (ikm.every((b) => b === 0)) {
+    throw new Error("X25519 all-zero shared secret rejected");
+  }
 
   const salt = utf8ToBytes(String(params.pairingCode).trim().toUpperCase());
   const info = utf8ToBytes(`tp-v1-sas-v1|${params.deviceEncPubB64u}|${params.phoneEncPubB64u}`);

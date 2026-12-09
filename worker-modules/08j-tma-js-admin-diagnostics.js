@@ -4278,6 +4278,13 @@
               /* Rechte Begleitspalte (38.2%): Echtzeit Worker-Health-Monitor + Anti-Spam Cockpit + Schnell-Aktionen */
               '<div style="display:flex;flex-direction:column;gap:12px;min-width:0">' +
                 renderWorkerHealthMonitorWidgetHtml(false) +
+                '<div class="panel-box" style="border-color:rgba(56,189,248,0.4)">' +
+                  '<div class="section-title" style="margin-bottom:6px"><span>🔄 Cache &amp; Katalog-Synchronisierung</span></div>' +
+                  '<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">Leert ausschließlich UI- und Service-Worker-Caches und stößt einen frischen Delta-Sync an. Anmeldung und kryptografische Schlüssel bleiben unangetastet.</div>' +
+                  '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    '<button type="button" class="btn blue" onclick="reloadTeleportUiCacheAndCatalogClient(this)">🔄 Cache &amp; Katalog neu laden</button>' +
+                  '</div>' +
+                '</div>' +
                 buildAntiSpamCockpitBoxHtmlClient() +
                 '<div class="panel-box" style="border-color:rgba(244,63,94,0.35)">' +
                   '<div class="section-title" style="margin-bottom:6px"><span>🧰 Datenbank-Wartung & Komplett-Reset</span></div>' +
@@ -4289,27 +4296,68 @@
               '</div>' +
             '</div>';
 
+          const adminContentTabs = ["backup", "inbox", "history", "crud", "gaps", "playlists", "reports"];
+          const adminSecurityTabs = ["tpv1_security", "users"];
+          const adminSystemTabs = ["bot", "diaglog"];
+          const activeAdminPrimaryGroup = adminSecurityTabs.includes(state.adminTab)
+            ? "security"
+            : (adminSystemTabs.includes(state.adminTab) ? "system" : "content");
+          const inboxPendingCount = Number(window._adminChannelInboxData?.totals?.pending || 0);
+          const historyRunningCount = Array.isArray(window._adminHistoryData?.jobs)
+            ? window._adminHistoryData.jobs.filter(j => j.status === "running" || j.status === "queued" || j.status === "flood_wait").length
+            : 0;
+          const diagLogCount = getDiagnosticLogTotalCountClient();
+          const hasNativeUploader = Boolean(window.TelePortNative && typeof window.TelePortNative.openAdminUploaderDialog === "function");
+
+          const adminSubTabsHtml = activeAdminPrimaryGroup === "content" ? (
+            '<div class="tp-admin-subtabs">' +
+              '<button type="button" class="btn ' + (state.adminTab === 'backup' ? 'active' : '') + '" onclick="state.adminTab=\\'backup\\';loadAdminPanelView()">📦 Backup-Parser &amp; Import</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'inbox' ? 'active' : (inboxPendingCount > 0 ? 'amber' : '')) + '" onclick="state.adminTab=\\'inbox\\';loadAdminPanelView()">📥 Kanal-Inbox' + (inboxPendingCount > 0 ? (' (' + inboxPendingCount + ')') : '') + '</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'history' ? 'active' : ((window._historyTurboState?.running || window._archiveTurboState?.running || historyRunningCount > 0) ? 'amber' : '')) + '" onclick="state.adminTab=\\'history\\';loadAdminPanelView()">📜 Verlaufs-Scan' + (historyRunningCount > 0 ? (' (' + historyRunningCount + ')') : '') + '</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'crud' ? 'active' : '') + '" onclick="state.adminTab=\\'crud\\';loadAdminPanelView()">🎬 Medien CRUD (' + mediaList.length + ')</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'gaps' ? 'active' : '') + '" onclick="state.adminTab=\\'gaps\\';loadAdminPanelView()">📉 Serien-Lücken (' + Number(seriesGaps.seriesWithGapsCount || 0) + ')</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'playlists' ? 'active' : '') + '" onclick="state.adminTab=\\'playlists\\';loadAdminPanelView()">🎵 Playlisten (' + adminPlaylists.length + ')</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'reports' ? 'active' : (openReportsCount > 0 ? 'amber' : '')) + '" onclick="state.adminTab=\\'reports\\';loadAdminPanelView()">🚨 Meldungen (' + openReportsCount + ')</button>' +
+              (hasNativeUploader ? '<button type="button" class="btn green" onclick="try{window.TelePortNative.openAdminUploaderDialog();}catch(e){showHudToast(\\'⚠️ Uploader konnte nicht geöffnet werden: \\'+(e?.message||\\'unbekannt\\'));}">⬆️ Android TDLib-Uploader</button>' : '') +
+            '</div>'
+          ) : activeAdminPrimaryGroup === "security" ? (
+            '<div class="tp-admin-subtabs">' +
+              '<button type="button" class="btn ' + (state.adminTab === 'tpv1_security' ? 'active' : 'purple') + '" onclick="state.adminTab=\\'tpv1_security\\';loadAdminPanelView()">🔐 Key-Rotation, Envelopes &amp; TOFU</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'users' ? 'active' : '') + '" onclick="state.adminTab=\\'users\\';loadAdminPanelView()">👥 User &amp; VIP (' + users.length + ')</button>' +
+            '</div>'
+          ) : (
+            '<div class="tp-admin-subtabs">' +
+              '<button type="button" class="btn ' + (state.adminTab === 'bot' ? 'active' : 'blue') + '" onclick="state.adminTab=\\'bot\\';loadAdminPanelView()">🤖 Bot, System &amp; Cache</button>' +
+              '<button type="button" class="btn ' + (state.adminTab === 'diaglog' ? 'active' : '') + '" onclick="state.adminTab=\\'diaglog\\';loadAdminPanelView()">📋 Diagnose-Logs (' + diagLogCount + ')</button>' +
+            '</div>'
+          );
+
           root.innerHTML = '<div class="section">' +
             '<div class="section-title">' +
               '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                 '<button type="button" class="btn" onclick="goHome()" title="Zurück zum Katalog">⬅️ Katalog</button>' +
-                '<span>👑 Admin-Cockpit & Bot-Zentrale</span>' +
+                '<span>👑 Admin-Werkzeuge</span>' +
               '</div>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn ' + (state.adminTab === 'bot' ? 'active' : 'blue') + '" onclick="state.adminTab=\\'bot\\';loadAdminPanelView()">🤖 Bot & Einstellungen</button>' +
-                '<button class="btn ' + (state.adminTab === 'inbox' ? 'active' : (Number(window._adminChannelInboxData?.totals?.pending || 0) > 0 ? 'amber' : '')) + '" onclick="state.adminTab=\\'inbox\\';loadAdminPanelView()">📥 Kanal-Inbox' + (Number(window._adminChannelInboxData?.totals?.pending || 0) > 0 ? (' (' + Number(window._adminChannelInboxData.totals.pending) + ')') : '') + '</button>' +
-                '<button class="btn ' + (state.adminTab === 'history' ? 'active' : ((window._historyTurboState?.running || window._archiveTurboState?.running || (Array.isArray(window._adminHistoryData?.jobs) && window._adminHistoryData.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'flood_wait'))) ? 'amber' : '')) + '" onclick="state.adminTab=\\'history\\';loadAdminPanelView()">📜 Verlaufs-Scan' + (Array.isArray(window._adminHistoryData?.jobs) && window._adminHistoryData.jobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'flood_wait').length > 0 ? (' (' + window._adminHistoryData.jobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'flood_wait').length + ')') : '') + '</button>' +
-                '<button class="btn ' + (state.adminTab === 'backup' ? 'active' : '') + '" onclick="state.adminTab=\\'backup\\';loadAdminPanelView()">📦 JSON-Import</button>' +
-                '<button class="btn ' + (state.adminTab === 'playlists' ? 'active' : '') + '" onclick="state.adminTab=\\'playlists\\';loadAdminPanelView()">🎵 Playlisten (' + adminPlaylists.length + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'users' ? 'active' : '') + '" onclick="state.adminTab=\\'users\\';loadAdminPanelView()">👥 User & VIP (' + users.length + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'reports' ? 'active' : (openReportsCount > 0 ? 'amber' : '')) + '" onclick="state.adminTab=\\'reports\\';loadAdminPanelView()">🚨 Meldungen (' + openReportsCount + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'gaps' ? 'active' : '') + '" onclick="state.adminTab=\\'gaps\\';loadAdminPanelView()">📉 Serien-Lücken (' + Number(seriesGaps.seriesWithGapsCount || 0) + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'crud' ? 'active' : '') + '" onclick="state.adminTab=\\'crud\\';loadAdminPanelView()">🎬 Medien CRUD (' + mediaList.length + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'diaglog' ? 'active' : '') + '" onclick="state.adminTab=\\'diaglog\\';loadAdminPanelView()">📋 Logs (' + getDiagnosticLogTotalCountClient() + ')</button>' +
-                '<button class="btn ' + (state.adminTab === 'tpv1_security' ? 'active' : 'purple') + '" onclick="state.adminTab=\\'tpv1_security\\';loadAdminPanelView()">🔐 V1 Key-Rotation & TOFU</button>' +
-                '<button class="btn" onclick="loadAdminPanelView(true)" title="Daten frisch vom Server laden">🔄</button>' +
+                '<button type="button" class="btn blue" onclick="reloadTeleportUiCacheAndCatalogClient(this)">🔄 Cache &amp; Katalog neu laden</button>' +
+                '<button type="button" class="btn" onclick="loadAdminPanelView(true)" title="Admin-Daten frisch vom Server laden">↻ Server-Daten</button>' +
               '</div>' +
             '</div>' +
+            '<div class="tp-admin-primary-tabs" role="tablist" aria-label="Admin-Werkzeuge Bereiche">' +
+              '<button type="button" role="tab" aria-selected="' + (activeAdminPrimaryGroup === 'content' ? 'true' : 'false') + '" class="tp-admin-primary-tab ' + (activeAdminPrimaryGroup === 'content' ? 'is-active' : '') + '" onclick="state.adminTab=(state.adminTab&&[\\'backup\\',\\'inbox\\',\\'history\\',\\'crud\\',\\'gaps\\',\\'playlists\\',\\'reports\\'].includes(state.adminTab))?state.adminTab:\\'backup\\';loadAdminPanelView()">' +
+                '<span>1. Inhalte &amp; Upload</span>' +
+                '<span style="font-size:11px;opacity:0.8">' + (inboxPendingCount + openReportsCount > 0 ? ((inboxPendingCount + openReportsCount) + ' offen') : (mediaList.length + ' Titel')) + '</span>' +
+              '</button>' +
+              '<button type="button" role="tab" aria-selected="' + (activeAdminPrimaryGroup === 'security' ? 'true' : 'false') + '" class="tp-admin-primary-tab ' + (activeAdminPrimaryGroup === 'security' ? 'is-active' : '') + '" onclick="state.adminTab=(state.adminTab&&[\\'tpv1_security\\',\\'users\\'].includes(state.adminTab))?state.adminTab:\\'tpv1_security\\';loadAdminPanelView()">' +
+                '<span>2. Geräte &amp; Schlüssel</span>' +
+                '<span style="font-size:11px;opacity:0.8">' + users.length + ' Nutzer</span>' +
+              '</button>' +
+              '<button type="button" role="tab" aria-selected="' + (activeAdminPrimaryGroup === 'system' ? 'true' : 'false') + '" class="tp-admin-primary-tab ' + (activeAdminPrimaryGroup === 'system' ? 'is-active' : '') + '" onclick="state.adminTab=(state.adminTab&&[\\'bot\\',\\'diaglog\\'].includes(state.adminTab))?state.adminTab:\\'bot\\';loadAdminPanelView()">' +
+                '<span>3. System &amp; Cache</span>' +
+                '<span style="font-size:11px;opacity:0.8">' + diagLogCount + ' Logs</span>' +
+              '</button>' +
+            '</div>' +
+            adminSubTabsHtml +
             (state.adminTab === "tpv1_security" ? (
               renderAdminTeleportV1SecurityTabHtmlClient()
             ) : state.adminTab === "bot" ? (
@@ -7264,6 +7312,14 @@
           }
           setBusyState(true, "🔓 Entschlüssele Admin-Ed25519-Key (PBKDF2 600.000 Iter.)...");
           const pub = await window.TelePortAdmin.unlockAdminEd25519KeyFromIdb(pass);
+          if (window.TelePortAdmin.isAdminKeyUnlockedInRam() && typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function") {
+            try {
+              const gen = await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+              if (gen && gen.bootstrapped) {
+                showHudToast("🔑 Genesis Live-App-Key v1 erzeugt & für " + gen.grantedDevicesCount + " Gerät(e) freigegeben!");
+              }
+            } catch (_genErr) {}
+          }
           showHudToast("✅ Admin-Ed25519-Key im RAM entsperrt (" + pub.slice(0, 12) + "…)");
           loadAdminPanelView(false);
         } catch (err) {
@@ -7288,6 +7344,11 @@
             passphrase: pass,
             rawPrivateKeyB64u: rawPriv || undefined
           });
+          if (window.TelePortAdmin.isAdminKeyUnlockedInRam() && typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function") {
+            try {
+              await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+            } catch (_genErr) {}
+          }
           showHudToast("✅ Admin-Ed25519-Key gespeichert! Public-Key: " + res.publicKeyB64u);
           loadAdminPanelView(false);
         } catch (err) {
@@ -7306,6 +7367,11 @@
       async function adminTpV1LoadDirectoryClient() {
         try {
           setBusyState(true, "🔍 Prüfe Geräteverzeichnis (Ed25519 TP_ENC_BIND & lokales TOFU-Pinning)...");
+          if (window.TelePortAdmin && window.TelePortAdmin.isAdminKeyUnlockedInRam() && typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function") {
+            try {
+              await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+            } catch (_genErr) {}
+          }
           _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
           showHudToast("✅ " + _adminTpV1DirReport.verifiedDevices.length + " Geräte erfolgreich verifiziert!");
           loadAdminPanelView(false);
@@ -7319,6 +7385,9 @@
       async function adminTpV1GrantAllPendingClient() {
         try {
           setBusyState(true, "🔑 Verschlüssele Live-App-Keys (X25519) für verifizierte Geräte...");
+          if (window.TelePortAdmin && window.TelePortAdmin.isAdminKeyUnlockedInRam() && typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function") {
+            await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+          }
           const res = await window.TelePortAdmin.grantLiveAppKeysToVerifiedDevices();
           showHudToast("✅ " + res.grantedEnvelopesCount + " Schlüssel-Umschläge für " + res.grantedDevicesCount + " Geräte freigegeben!");
           _adminTpV1DirReport = await window.TelePortAdmin.fetchAndVerifyDevicesDirectory();
@@ -7902,6 +7971,11 @@
                 saveCachedAuthUserSnapshot(sessionToken, r.user, true);
                 window._tmaDeadInitData = "";
                 window._tmaDeadLaunchToken = "";
+                // initData wurde beim Boot erfolgreich in eine langlebige Session getauscht -> nicht mehr bei späteren Requests mitsenden (verhindert 401 bei langen Film-Sessions)
+                if (sessionToken) {
+                  rawInitData = "";
+                  rawLaunchToken = "";
+                }
                 state.isAuthenticated = true;
                 state.hasInitData = true;
                 state.authUser = r.user;

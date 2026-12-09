@@ -448,6 +448,7 @@ class TeleportLocalCatalogDb(
         var totalDeleted = 0
         var totalSourcesUpserted = 0
         var epochResetOccurred = false
+        var envelopeRefreshAttempted = false
         var pageCount = 0
 
         while (pageCount < MAX_SYNC_PAGES_PER_RUN) {
@@ -470,15 +471,19 @@ class TeleportLocalCatalogDb(
                 )
             }
 
-            val syncUrl = Uri.parse("$origin/api/catalog/sync").buildUpon()
+            val syncUrlBuilder = Uri.parse("$origin/api/catalog/sync").buildUpon()
+                .appendQueryParameter("cursor_rev", cursorRev.toString())
+                .appendQueryParameter("cursor_id", cursorMediaId)
                 .appendQueryParameter("after_revision_id", cursorRev.toString())
                 .appendQueryParameter("after_media_id", cursorMediaId)
                 .appendQueryParameter("cursor_revision_id", cursorRev.toString())
                 .appendQueryParameter("cursor_media_id", cursorMediaId)
                 .appendQueryParameter("after_sources_revision_id", cursorSourcesRev.toString())
                 .appendQueryParameter("limit", batchLimit.coerceIn(1, 250).toString())
-                .build()
-                .toString()
+            if (meta.dbEpochId.isNotBlank()) {
+                syncUrlBuilder.appendQueryParameter("db_epoch_id", meta.dbEpochId)
+            }
+            val syncUrl = syncUrlBuilder.build().toString()
 
             val pageResp = fetchSyncPageWithExponentialBackoff(
                 url = syncUrl,
@@ -487,6 +492,19 @@ class TeleportLocalCatalogDb(
             )
 
             if (pageResp.statusCode == 304) {
+                val headerEpoch304 = pageResp.dbEpochHeader?.trim().orEmpty()
+                if (headerEpoch304.isNotEmpty() && meta.dbEpochId.isNotEmpty() && meta.dbEpochId != headerEpoch304) {
+                    val didReset = resetCatalogIfEpochChanged(headerEpoch304)
+                    if (didReset) {
+                        epochResetOccurred = true
+                        meta = getSyncMeta()
+                        cursorRev = 0L
+                        cursorMediaId = ""
+                        cursorSourcesRev = 0L
+                        currentEtag = ""
+                        continue
+                    }
+                }
                 return@withContext DeltaSyncResult(
                     status = "up_to_date_304",
                     itemsUpserted = totalUpserted,
@@ -534,7 +552,8 @@ class TeleportLocalCatalogDb(
                 }
             }
 
-            val itemsArr = bodyJson.optJSONArray("items")
+            val itemsArr = bodyJson.optJSONArray("rows")
+                ?: bodyJson.optJSONArray("items")
                 ?: bodyJson.optJSONArray("catalog")
                 ?: JSONArray()
             val sourcesArr = bodyJson.optJSONArray("sources")
@@ -560,17 +579,54 @@ class TeleportLocalCatalogDb(
                 }
             }
 
-            // Ensure we have all required key_version keys in TeleportKeystoreVault before batch transaction
-            ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin)
+            // Ensure we have all required key_version keys in TeleportKeystoreVault (1x refresh per sync run)
+            if (!envelopeRefreshAttempted) {
+                val refreshed = ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin)
+                if (refreshed) {
+                    envelopeRefreshAttempted = true
+                }
+            }
+
+            val rawNextCursorObj = bodyJson.optJSONObject("next_cursor") ?: bodyJson.optJSONObject("cursor")
+            val explicitNextCursorObj = JSONObject().apply {
+                val parsedNextRev = when {
+                    bodyJson.has("next_cursor_rev") && !bodyJson.isNull("next_cursor_rev") ->
+                        bodyJson.optLong("next_cursor_rev", -1L)
+                    rawNextCursorObj != null && rawNextCursorObj.has("revision_id") ->
+                        rawNextCursorObj.optLong("revision_id", -1L)
+                    rawNextCursorObj != null && rawNextCursorObj.has("cursor_rev") ->
+                        rawNextCursorObj.optLong("cursor_rev", -1L)
+                    else -> -1L
+                }
+                val parsedNextId = when {
+                    bodyJson.has("next_cursor_id") && !bodyJson.isNull("next_cursor_id") ->
+                        bodyJson.optString("next_cursor_id", "")
+                    rawNextCursorObj != null && rawNextCursorObj.has("media_id") ->
+                        rawNextCursorObj.optString("media_id", "")
+                    rawNextCursorObj != null && rawNextCursorObj.has("cursor_id") ->
+                        rawNextCursorObj.optString("cursor_id", "")
+                    else -> ""
+                }
+                if (parsedNextRev >= 0L) put("revision_id", parsedNextRev)
+                if (parsedNextId.isNotEmpty()) put("media_id", parsedNextId)
+            }.takeIf { it.length() > 0 }
+
+            val hasMore = bodyJson.optBoolean("has_more", false)
+            val effectiveEpochId = serverEpochId.ifEmpty { pageResp.dbEpochHeader?.trim().orEmpty() }.ifEmpty { meta.dbEpochId }
+            val serverCatalogHeadRev = bodyJson.optLong("catalog_head_rev", 0L).takeIf { it > 0L }
+                ?: bodyJson.optLong("head_rev", 0L).takeIf { it > 0L }
+                ?: 0L
 
             val batchOutcome = applySyncBatchTransaction(
                 itemsArr = itemsArr,
                 sourcesArr = sourcesArr,
-                serverEpochId = serverEpochId.ifEmpty { meta.dbEpochId },
+                serverEpochId = effectiveEpochId,
                 previousCursor = CompositeCursor(cursorRev, cursorMediaId),
                 previousSourcesRev = cursorSourcesRev,
-                explicitNextCursorObj = bodyJson.optJSONObject("next_cursor") ?: bodyJson.optJSONObject("cursor"),
-                responseEtag = responseEtag
+                explicitNextCursorObj = explicitNextCursorObj,
+                responseEtag = responseEtag,
+                hasMore = hasMore,
+                serverCatalogHeadRev = serverCatalogHeadRev
             )
 
             totalUpserted += batchOutcome.upsertedCount
@@ -579,11 +635,26 @@ class TeleportLocalCatalogDb(
             cursorRev = batchOutcome.nextCursor.revisionId
             cursorMediaId = batchOutcome.nextCursor.mediaId
             cursorSourcesRev = batchOutcome.nextSourcesRev
-            if (responseEtag.isNotBlank()) {
-                currentEtag = responseEtag
+            if (batchOutcome.blockedByMissingKey) {
+                // Stop without advancing cursor past the missing key_version row!
+                currentEtag = ""
+                val heldMeta = getSyncMeta()
+                return@withContext DeltaSyncResult(
+                    status = "pending_key_envelope",
+                    itemsUpserted = totalUpserted,
+                    itemsDeleted = totalDeleted,
+                    sourcesUpserted = totalSourcesUpserted,
+                    epochResetTriggered = epochResetOccurred,
+                    dbEpochId = heldMeta.dbEpochId,
+                    cursor = CompositeCursor(heldMeta.lastRevisionId, heldMeta.lastMediaId),
+                    totalCatalogCount = getTotalActiveCatalogCount(),
+                    errorMessage = "Warte auf neuen Katalog-Schlüssel (key_version) – Cursor pausiert vor unentschlüsselbarer Zeile."
+                )
+            }
+            if (batchOutcome.savedEtag.isNotBlank()) {
+                currentEtag = batchOutcome.savedEtag
             }
 
-            val hasMore = bodyJson.optBoolean("has_more", false)
             if (!hasMore || (itemsArr.length() == 0 && sourcesArr.length() == 0)) {
                 break
             }
@@ -607,7 +678,8 @@ class TeleportLocalCatalogDb(
         val bodyText: String,
         val json: JSONObject?,
         val etag: String?,
-        val retryAfterMs: Long?
+        val retryAfterMs: Long?,
+        val dbEpochHeader: String? = null
     )
 
     private suspend fun fetchSyncPageWithExponentialBackoff(
@@ -705,6 +777,7 @@ class TeleportLocalCatalogDb(
         authClient.httpClient.newCall(reqBuilder.build()).execute().use { response ->
             val code = response.code
             val etag = response.header("ETag")?.trim()
+            val dbEpochHeader = response.header("X-DB-Epoch-Id")?.trim()
             val retryAfterHeader = response.header("Retry-After")?.trim()
             val bodyStr = if (code == 304) "" else response.body?.string().orEmpty()
             val parsedJson = if (bodyStr.trim().startsWith("{")) {
@@ -729,7 +802,8 @@ class TeleportLocalCatalogDb(
                 bodyText = bodyStr,
                 json = parsedJson,
                 etag = etag,
-                retryAfterMs = retryAfterMs
+                retryAfterMs = retryAfterMs,
+                dbEpochHeader = dbEpochHeader
             )
         }
     }
@@ -738,12 +812,12 @@ class TeleportLocalCatalogDb(
         itemsArr: JSONArray,
         sourcesArr: JSONArray,
         serverOrigin: String
-    ) {
+    ): Boolean {
         val currentKeys = keystoreVault.getAllLiveAppKeys()
         var missingKeyVersion = false
         for (i in 0 until itemsArr.length()) {
             val item = itemsArr.optJSONObject(i) ?: continue
-            if (item.optInt("is_deleted", 0) == 1) continue
+            if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false) || item.optLong("deleted_at", 0L) > 0L) continue
             val kv = item.optInt("key_version", 1)
             if (!currentKeys.containsKey(kv)) {
                 missingKeyVersion = true
@@ -753,7 +827,7 @@ class TeleportLocalCatalogDb(
         if (!missingKeyVersion) {
             for (i in 0 until sourcesArr.length()) {
                 val src = sourcesArr.optJSONObject(i) ?: continue
-                if (src.optInt("is_deleted", 0) == 1) continue
+                if (src.optInt("is_deleted", 0) != 0 || src.optBoolean("is_deleted", false) || src.optLong("deleted_at", 0L) > 0L) continue
                 val kv = src.optInt("key_version", 1)
                 if (!currentKeys.containsKey(kv)) {
                     missingKeyVersion = true
@@ -765,7 +839,9 @@ class TeleportLocalCatalogDb(
             try {
                 authClient.refreshStaleKeyEnvelopes(serverOrigin)
             } catch (_e: Exception) {}
+            return true
         }
+        return false
     }
 
     private data class BatchApplyOutcome(
@@ -773,7 +849,9 @@ class TeleportLocalCatalogDb(
         val deletedCount: Int,
         val sourcesUpsertedCount: Int,
         val nextCursor: CompositeCursor,
-        val nextSourcesRev: Long
+        val nextSourcesRev: Long,
+        val savedEtag: String,
+        val blockedByMissingKey: Boolean = false
     )
 
     private fun applySyncBatchTransaction(
@@ -783,7 +861,9 @@ class TeleportLocalCatalogDb(
         previousCursor: CompositeCursor,
         previousSourcesRev: Long,
         explicitNextCursorObj: JSONObject?,
-        responseEtag: String
+        responseEtag: String,
+        hasMore: Boolean = false,
+        serverCatalogHeadRev: Long = 0L
     ): BatchApplyOutcome = synchronized(dbLock) {
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         var upserted = 0
@@ -792,6 +872,7 @@ class TeleportLocalCatalogDb(
         var maxRev = previousCursor.revisionId
         var maxMediaIdAtRev = previousCursor.mediaId
         var maxSourcesRev = previousSourcesRev
+        var blockedByMissingKey = false
 
         val db = writableDatabase
         db.beginTransaction()
@@ -806,26 +887,35 @@ class TeleportLocalCatalogDb(
                 }
                 val revisionId = item.optLong("revision_id", 0L)
                 val keyVersion = item.optInt("key_version", 1)
-                val isDeleted = if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false)) 1 else 0
+                val isDeleted = if (
+                    item.optInt("is_deleted", 0) != 0 ||
+                    item.optBoolean("is_deleted", false) ||
+                    item.optLong("deleted_at", 0L) > 0L
+                ) 1 else 0
                 val encryptedMetaB64u = item.optString("encrypted_meta_b64u", "").trim()
                 val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
 
-                if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
-                    maxRev = revisionId
-                    maxMediaIdAtRev = mediaId
-                }
-
                 if (isDeleted == 1) {
-                    // Tombstone: delete from local catalog + FTS5 + media_sources
+                    // Tombstone (is_deleted / deleted_at): delete from local catalog + FTS5 + media_sources
                     db.delete("media_catalog", "media_id = ?", arrayOf(mediaId))
                     db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
                     db.delete("media_sources", "media_id = ?", arrayOf(mediaId))
                     deleted++
+                    if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
+                        maxRev = revisionId
+                        maxMediaIdAtRev = mediaId
+                    }
                     continue
                 }
 
                 // Decrypt encrypted_meta_b64u via TeleportCrypto
                 val appKey = liveAppKeys[keyVersion]
+                if (appKey == null && encryptedMetaB64u.isNotEmpty() && item.optJSONObject("meta") == null) {
+                    // Key-Rotation-Schutz: Cursor NIEMALS über eine Zeile mit unbekannter key_version vorrücken!
+                    blockedByMissingKey = true
+                    break
+                }
+
                 var decryptedJsonStr = ""
                 var title = ""
                 var originalTitle = ""
@@ -847,16 +937,17 @@ class TeleportLocalCatalogDb(
                         overview = metaJson.optString("overview", "").trim()
                         genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
                         castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
-                        releaseYear = metaJson.optInt(
-                            "release_year",
-                            metaJson.optString("release_date", metaJson.optString("first_air_date", ""))
-                                .take(4).toIntOrNull() ?: 0
-                        )
-                        posterPath = metaJson.optString("poster_path", metaJson.optString("poster_url", "")).trim()
-                        backdropPath = metaJson.optString("backdrop_path", metaJson.optString("backdrop_url", "")).trim()
+                        releaseYear = sequenceOf(
+                            metaJson.optInt("year", 0),
+                            metaJson.optInt("release_year", 0),
+                            metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
+                            metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+                        ).firstOrNull { it > 1800 } ?: 0
+                        posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
+                        backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
                         rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
                     } catch (_decErr: Exception) {
-                        // Keep encrypted envelope if key rotation is in flight
+                        // Skip corrupted/unauthenticated row without crashing sync
                     }
                 } else if (item.optJSONObject("meta") != null) {
                     val metaJson = item.getJSONObject("meta")
@@ -866,9 +957,14 @@ class TeleportLocalCatalogDb(
                     overview = metaJson.optString("overview", "").trim()
                     genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
                     castText = jsonArrayOrStringToSearchText(metaJson.opt("cast"))
-                    releaseYear = metaJson.optInt("release_year", 0)
-                    posterPath = metaJson.optString("poster_path", metaJson.optString("poster_url", "")).trim()
-                    backdropPath = metaJson.optString("backdrop_path", metaJson.optString("backdrop_url", "")).trim()
+                    releaseYear = sequenceOf(
+                        metaJson.optInt("year", 0),
+                        metaJson.optInt("release_year", 0),
+                        metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
+                        metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+                    ).firstOrNull { it > 1800 } ?: 0
+                    posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
+                    backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
                     rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
                 }
 
@@ -894,6 +990,11 @@ class TeleportLocalCatalogDb(
                 )
                 upserted++
 
+                if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
+                    maxRev = revisionId
+                    maxMediaIdAtRev = mediaId
+                }
+
                 // If item also bundles inline `sources_rows` or `encrypted_sources_b64u`, index them as well
                 val inlineSourcesB64u = item.optString("encrypted_sources_b64u", "").trim()
                 if (inlineSourcesB64u.isNotEmpty()) {
@@ -917,45 +1018,80 @@ class TeleportLocalCatalogDb(
             }
 
             // Process dedicated `media_sources` delta rows if included in `/api/catalog/sync`
-            for (j in 0 until sourcesArr.length()) {
-                val srcRow = sourcesArr.optJSONObject(j) ?: continue
-                val mediaId = srcRow.optString("media_id", "").trim()
-                if (mediaId.isEmpty()) continue
-                val tmdbId = srcRow.optInt("tmdb_id", 0)
-                val season = srcRow.optInt("season", 0)
-                val episode = srcRow.optInt("episode", 0)
-                val revisionId = srcRow.optLong("revision_id", 0L)
-                val keyVersion = srcRow.optInt("key_version", 1)
-                val isDeleted = if (srcRow.optInt("is_deleted", 0) != 0 || srcRow.optBoolean("is_deleted", false)) 1 else 0
-                val encryptedSourcesB64u = srcRow.optString("encrypted_sources_b64u", "").trim()
-                val updatedAt = srcRow.optLong("updated_at", System.currentTimeMillis())
+            if (!blockedByMissingKey) {
+                for (j in 0 until sourcesArr.length()) {
+                    val srcRow = sourcesArr.optJSONObject(j) ?: continue
+                    val mediaId = srcRow.optString("media_id", "").trim()
+                    if (mediaId.isEmpty()) continue
+                    val tmdbId = srcRow.optInt("tmdb_id", 0)
+                    val season = srcRow.optInt("season", 0)
+                    val episode = srcRow.optInt("episode", 0)
+                    val revisionId = srcRow.optLong("revision_id", 0L)
+                    val keyVersion = srcRow.optInt("key_version", 1)
+                    val isDeleted = if (
+                        srcRow.optInt("is_deleted", 0) != 0 ||
+                        srcRow.optBoolean("is_deleted", false) ||
+                        srcRow.optLong("deleted_at", 0L) > 0L
+                    ) 1 else 0
+                    val encryptedSourcesB64u = srcRow.optString("encrypted_sources_b64u", "").trim()
+                    val updatedAt = srcRow.optLong("updated_at", System.currentTimeMillis())
 
-                if (revisionId > maxSourcesRev) {
-                    maxSourcesRev = revisionId
-                }
+                    if (isDeleted == 0 && encryptedSourcesB64u.isNotEmpty() && liveAppKeys[keyVersion] == null) {
+                        blockedByMissingKey = true
+                        break
+                    }
 
-                upsertMediaSourcesInTransaction(
-                    db = db,
-                    mediaId = mediaId,
-                    tmdbId = tmdbId,
-                    season = season,
-                    episode = episode,
-                    revisionId = revisionId,
-                    keyVersion = keyVersion,
-                    isDeleted = isDeleted,
-                    encryptedSourcesB64u = encryptedSourcesB64u,
-                    liveAppKeys = liveAppKeys,
-                    updatedAt = updatedAt
-                )
-                if (isDeleted == 0) {
-                    sourcesUpserted++
+                    if (revisionId > maxSourcesRev) {
+                        maxSourcesRev = revisionId
+                    }
+
+                    upsertMediaSourcesInTransaction(
+                        db = db,
+                        mediaId = mediaId,
+                        tmdbId = tmdbId,
+                        season = season,
+                        episode = episode,
+                        revisionId = revisionId,
+                        keyVersion = keyVersion,
+                        isDeleted = isDeleted,
+                        encryptedSourcesB64u = encryptedSourcesB64u,
+                        liveAppKeys = liveAppKeys,
+                        updatedAt = updatedAt
+                    )
+                    if (isDeleted == 0) {
+                        sourcesUpserted++
+                    }
                 }
             }
 
-            val nextRev = explicitNextCursorObj?.optLong("revision_id", maxRev) ?: maxRev
-            val nextMediaId = explicitNextCursorObj?.optString("media_id", maxMediaIdAtRev)?.ifEmpty { maxMediaIdAtRev }
-                ?: maxMediaIdAtRev
-            val nextCursor = CompositeCursor(nextRev, nextMediaId)
+            val nextCursor = if (blockedByMissingKey) {
+                CompositeCursor(maxRev, maxMediaIdAtRev)
+            } else {
+                val nextRev = if (explicitNextCursorObj != null && explicitNextCursorObj.has("revision_id")) {
+                    explicitNextCursorObj.optLong("revision_id", maxRev)
+                } else {
+                    maxRev
+                }
+                val nextMediaId = if (explicitNextCursorObj != null && explicitNextCursorObj.has("media_id")) {
+                    explicitNextCursorObj.optString("media_id", maxMediaIdAtRev).ifEmpty { maxMediaIdAtRev }
+                } else {
+                    maxMediaIdAtRev
+                }
+                CompositeCursor(nextRev, nextMediaId)
+            }
+
+            val catalogHeadRev = if (serverCatalogHeadRev > 0L) {
+                maxOf(serverCatalogHeadRev, nextCursor.revisionId)
+            } else {
+                nextCursor.revisionId
+            }
+            val effectiveEtag = if (blockedByMissingKey) {
+                ""
+            } else if (!hasMore && serverEpochId.isNotEmpty()) {
+                "W/\"tp1-$serverEpochId-$catalogHeadRev-head\""
+            } else {
+                responseEtag
+            }
 
             updateSyncCursorAndEtag(
                 db = db,
@@ -963,7 +1099,7 @@ class TeleportLocalCatalogDb(
                 lastRevisionId = nextCursor.revisionId,
                 lastMediaId = nextCursor.mediaId,
                 lastSourcesRevisionId = maxSourcesRev,
-                lastEtag = responseEtag.ifBlank { null }
+                lastEtag = if (blockedByMissingKey) "" else effectiveEtag.ifBlank { null }
             )
 
             db.setTransactionSuccessful()
@@ -972,7 +1108,9 @@ class TeleportLocalCatalogDb(
                 deletedCount = deleted,
                 sourcesUpsertedCount = sourcesUpserted,
                 nextCursor = nextCursor,
-                nextSourcesRev = maxSourcesRev
+                nextSourcesRev = maxSourcesRev,
+                savedEtag = effectiveEtag,
+                blockedByMissingKey = blockedByMissingKey
             )
         } finally {
             db.endTransaction()
@@ -1122,48 +1260,126 @@ class TeleportLocalCatalogDb(
      */
     fun searchCatalogFtsJson(rawQuery: String?, limit: Int = 40): String = synchronized(dbLock) {
         val safeLimit = limit.coerceIn(1, 200)
-        val ftsMatchExpr = buildSafeFts5MatchExpression(rawQuery)
+        val trimmedQuery = (rawQuery ?: "").trim()
+        val ftsMatchExpr = buildSafeFts5MatchExpression(trimmedQuery)
         if (ftsMatchExpr.isEmpty()) {
             return getCatalogPageJson(mediaType = null, limit = safeLimit, offset = 0)
         }
 
         val db = readableDatabase
         val results = JSONArray()
+        val seenMediaIds = HashSet<String>()
+        val yearMatch = Regex("""\b(19\d{2}|20\d{2}|21\d{2})\b""").find(trimmedQuery)
+        val extractedYear = yearMatch?.value?.toIntOrNull() ?: 0
+        val nonYearQuery = if (extractedYear > 0) {
+            trimmedQuery.replace(Regex("""\b${extractedYear}\b"""), " ").trim()
+        } else {
+            trimmedQuery
+        }
+        val textFtsExpr = buildSafeFts5MatchExpression(nonYearQuery)
+        val likeParam = "%$trimmedQuery%"
+
         try {
-            val sql = """
-                SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
-                       c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
-                       c.release_year, c.poster_path, c.backdrop_path, c.rating,
-                       c.decrypted_meta_json, c.updated_at
-                FROM media_catalog_fts f
-                INNER JOIN media_catalog c ON c.media_id = f.media_id
-                WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0
-                LIMIT ?
-            """.trimIndent()
-            db.rawQuery(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
-                while (cursor.moveToNext()) {
-                    results.put(cursorRowToCatalogJson(cursor))
+            if (extractedYear > 0 && textFtsExpr.isEmpty()) {
+                // Pure year query (e.g. "1999" or "2024") -> match release_year directly OR FTS title/original_title
+                val yearSql = """
+                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                           c.decrypted_meta_json, c.updated_at
+                    FROM media_catalog c
+                    WHERE c.is_deleted = 0
+                      AND (
+                        c.release_year = ?
+                        OR c.media_id IN (SELECT media_id FROM media_catalog_fts WHERE media_catalog_fts MATCH ?)
+                      )
+                    ORDER BY (CASE WHEN c.release_year = ? THEN 1 ELSE 0 END) DESC, c.updated_at DESC
+                    LIMIT ?
+                """.trimIndent()
+                db.rawQuery(
+                    yearSql,
+                    arrayOf(extractedYear.toString(), ftsMatchExpr, extractedYear.toString(), safeLimit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val rowJson = cursorRowToCatalogJson(cursor)
+                        if (seenMediaIds.add(rowJson.optString("media_id"))) {
+                            results.put(rowJson)
+                        }
+                    }
+                }
+            } else if (extractedYear > 0 && textFtsExpr.isNotEmpty()) {
+                // Combined title + year query (e.g. "Matrix 1999"): prioritize FTS match on title/original_title AND release_year
+                val combinedSql = """
+                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                           c.decrypted_meta_json, c.updated_at
+                    FROM media_catalog_fts f
+                    INNER JOIN media_catalog c ON c.media_id = f.media_id
+                    WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0 AND c.release_year = ?
+                    LIMIT ?
+                """.trimIndent()
+                db.rawQuery(
+                    combinedSql,
+                    arrayOf(textFtsExpr, extractedYear.toString(), safeLimit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val rowJson = cursorRowToCatalogJson(cursor)
+                        if (seenMediaIds.add(rowJson.optString("media_id"))) {
+                            results.put(rowJson)
+                        }
+                    }
+                }
+            }
+
+            if (results.length() < safeLimit && (extractedYear == 0 || textFtsExpr.isNotEmpty())) {
+                val sql = """
+                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                           c.decrypted_meta_json, c.updated_at
+                    FROM media_catalog_fts f
+                    INNER JOIN media_catalog c ON c.media_id = f.media_id
+                    WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0
+                    LIMIT ?
+                """.trimIndent()
+                db.rawQuery(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
+                    while (cursor.moveToNext() && results.length() < safeLimit) {
+                        val rowJson = cursorRowToCatalogJson(cursor)
+                        if (seenMediaIds.add(rowJson.optString("media_id"))) {
+                            results.put(rowJson)
+                        }
+                    }
                 }
             }
         } catch (_ftsErr: Exception) {
-            // Fallback LIKE query if FTS syntax encounters an edge case
-            val likeParam = "%${(rawQuery ?: "").trim()}%"
+            // Fallback LIKE query across title, original_title, year (release_year), overview, and cast
             val fallbackSql = """
                 SELECT media_id, tmdb_id, media_type, revision_id, key_version,
                        title, original_title, overview, genres_text, cast_text,
                        release_year, poster_path, backdrop_path, rating,
                        decrypted_meta_json, updated_at
                 FROM media_catalog
-                WHERE is_deleted = 0 AND (title LIKE ? OR original_title LIKE ? OR overview LIKE ? OR cast_text LIKE ?)
+                WHERE is_deleted = 0
+                  AND (
+                    title LIKE ?
+                    OR original_title LIKE ?
+                    OR CAST(release_year AS TEXT) LIKE ?
+                    OR overview LIKE ?
+                    OR cast_text LIKE ?
+                  )
                 ORDER BY updated_at DESC
                 LIMIT ?
             """.trimIndent()
             db.rawQuery(
                 fallbackSql,
-                arrayOf(likeParam, likeParam, likeParam, likeParam, safeLimit.toString())
+                arrayOf(likeParam, likeParam, likeParam, likeParam, likeParam, safeLimit.toString())
             ).use { cursor ->
-                while (cursor.moveToNext()) {
-                    results.put(cursorRowToCatalogJson(cursor))
+                while (cursor.moveToNext() && results.length() < safeLimit) {
+                    val rowJson = cursorRowToCatalogJson(cursor)
+                    if (seenMediaIds.add(rowJson.optString("media_id"))) {
+                        results.put(rowJson)
+                    }
                 }
             }
         }
@@ -1296,6 +1512,173 @@ class TeleportLocalCatalogDb(
         root.put("ok", itemObj != null)
         root.put("episodes_sources", episodesSourcesArr)
         return root.toString()
+    }
+
+    /**
+     * Direct decrypted `media_sources` lookup for a specific `(media_id, season, episode)` so WebView
+     * can play streams via the native Keystore/SQLite bridge without duplicate pairing.
+     */
+    fun getMediaSourcesJson(mediaId: String?, season: Int = 0, episode: Int = 0): String = synchronized(dbLock) {
+        val cleanId = (mediaId ?: "").trim()
+        if (cleanId.isEmpty()) {
+            return JSONObject().put("ok", false).put("sources", JSONArray()).toString()
+        }
+        val db = readableDatabase
+        val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        var sourcesArr = JSONArray()
+        var found = false
+        var revId = 0L
+        var keyVersion = 1
+
+        db.rawQuery(
+            """
+            SELECT revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json
+            FROM media_sources
+            WHERE media_id = ? AND season = ? AND episode = ? AND is_deleted = 0
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(cleanId, season.coerceAtLeast(0).toString(), episode.coerceAtLeast(0).toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                found = true
+                revId = cursor.getLong(0)
+                keyVersion = cursor.getInt(1)
+                val encB64u = cursor.getString(2).orEmpty()
+                var decJson = cursor.getString(3).orEmpty()
+                if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                    val appKey = liveAppKeys[keyVersion]
+                    if (appKey != null) {
+                        try {
+                            val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season.coerceAtLeast(0), episode.coerceAtLeast(0), keyVersion)
+                            decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                        } catch (_e: Exception) {}
+                    }
+                }
+                if (decJson.isNotEmpty()) {
+                    try {
+                        val parsed = JSONObject(decJson)
+                        sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
+                    } catch (_e: Exception) {}
+                }
+            }
+        }
+
+        return JSONObject().apply {
+            put("ok", found)
+            put("media_id", cleanId)
+            put("season", season.coerceAtLeast(0))
+            put("episode", episode.coerceAtLeast(0))
+            put("revision_id", revId)
+            put("key_version", keyVersion)
+            put("sources", sourcesArr)
+        }.toString()
+    }
+
+    /**
+     * Persists decrypted playback sources locally in `media_sources` whenever `TelePortNative.playSource(...)`
+     * is called, enabling subsequent 0-Worker offline playback without any Worker roundtrip.
+     */
+    fun cacheDecryptedSourcesLocally(
+        mediaId: String,
+        tmdbId: Int,
+        season: Int,
+        episode: Int,
+        sourcesArray: JSONArray
+    ) = synchronized(dbLock) {
+        val cleanId = mediaId.trim()
+        if (cleanId.isEmpty() || sourcesArray.length() == 0) return
+        val safeSeason = season.coerceAtLeast(0)
+        val safeEpisode = episode.coerceAtLeast(0)
+        val db = writableDatabase
+
+        var resolvedTmdbId = tmdbId
+        var existingRev = 0L
+        var existingKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(1)
+        var existingEncryptedB64u = ""
+
+        db.rawQuery(
+            """
+            SELECT tmdb_id, revision_id, key_version, encrypted_sources_b64u
+            FROM media_sources
+            WHERE media_id = ? AND season = ? AND episode = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(cleanId, safeSeason.toString(), safeEpisode.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                if (resolvedTmdbId <= 0) resolvedTmdbId = cursor.getInt(0)
+                existingRev = cursor.getLong(1)
+                existingKv = cursor.getInt(2).coerceAtLeast(1)
+                existingEncryptedB64u = cursor.getString(3).orEmpty()
+            }
+        }
+
+        if (resolvedTmdbId <= 0) {
+            resolvedTmdbId = cleanId.filter { it.isDigit() }.toIntOrNull() ?: 0
+        }
+
+        val manifestJson = JSONObject().apply {
+            put("schema_version", 1)
+            put("tmdb_id", resolvedTmdbId)
+            put("season", safeSeason)
+            put("episode", safeEpisode)
+            put("sources", sourcesArray)
+        }.toString()
+
+        var encryptedB64u = existingEncryptedB64u
+        if (encryptedB64u.isEmpty()) {
+            val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+            val liveAppKey = liveAppKeys[existingKv]
+            try {
+                if (liveAppKey != null) {
+                    val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, existingKv)
+                    encryptedB64u = TeleportCrypto.encryptGcmEnvelope(manifestJson, liveAppKey, aad)
+                }
+            } catch (_e: Exception) {
+                // Keep decrypted cache even if Live-App-Key is not yet provisioned
+            } finally {
+                liveAppKeys.values.forEach { it.fill(0) }
+            }
+        }
+
+        val cv = ContentValues().apply {
+            put("media_id", cleanId)
+            put("tmdb_id", resolvedTmdbId)
+            put("season", safeSeason)
+            put("episode", safeEpisode)
+            put("revision_id", existingRev)
+            put("key_version", existingKv)
+            put("is_deleted", 0)
+            put("encrypted_sources_b64u", encryptedB64u)
+            put("decrypted_sources_json", manifestJson)
+            put("updated_at", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Reads decrypted `meta` JSON for a single `media_id` (used by Android uploader to merge `episodes_index`).
+     */
+    fun getDecryptedMetaJsonObject(mediaId: String?): JSONObject? = synchronized(dbLock) {
+        val cleanId = (mediaId ?: "").trim()
+        if (cleanId.isEmpty()) return null
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
+            arrayOf(cleanId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val raw = cursor.getString(0).orEmpty().trim()
+                if (raw.startsWith("{")) {
+                    return try {
+                        JSONObject(raw)
+                    } catch (_e: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+        return null
     }
 
     fun getTotalActiveCatalogCount(): Int = synchronized(dbLock) {
@@ -1538,16 +1921,15 @@ class TeleportLocalCatalogDb(
         val decryptedMetaJson = cursor.getString(14).orEmpty()
         val updatedAt = cursor.getLong(15)
 
-        val posterUrl = when {
-            posterPath.startsWith("https://", ignoreCase = true) -> posterPath
-            posterPath.startsWith("/") -> "https://image.tmdb.org/t/p/w342$posterPath"
-            else -> ""
+        val metaObj = if (decryptedMetaJson.isNotEmpty()) {
+            try { JSONObject(decryptedMetaJson) } catch (_e: Exception) { null }
+        } else {
+            null
         }
-        val backdropUrl = when {
-            backdropPath.startsWith("https://", ignoreCase = true) -> backdropPath
-            backdropPath.startsWith("/") -> "https://image.tmdb.org/t/p/w780$backdropPath"
-            else -> ""
-        }
+        val effectivePosterRaw = posterPath.ifBlank { TeleportImageCache.pickRawPosterFromJson(metaObj) }
+        val effectiveBackdropRaw = backdropPath.ifBlank { TeleportImageCache.pickRawBackdropFromJson(metaObj) }
+        val posterUrl = TeleportImageCache.resolveTmdbImageUrl(effectivePosterRaw, "w342")
+        val backdropUrl = TeleportImageCache.resolveTmdbImageUrl(effectiveBackdropRaw, "w780")
 
         val obj = JSONObject().apply {
             put("media_id", mediaId)
@@ -1561,17 +1943,15 @@ class TeleportLocalCatalogDb(
             put("genres_text", genresText)
             put("cast_text", castText)
             put("release_year", releaseYear)
-            put("poster_path", posterPath)
+            put("poster_path", effectivePosterRaw)
             put("poster_url", posterUrl)
-            put("backdrop_path", backdropPath)
+            put("backdrop_path", effectiveBackdropRaw)
             put("backdrop_url", backdropUrl)
             put("rating", rating)
             put("updated_at", updatedAt)
         }
-        if (decryptedMetaJson.isNotEmpty()) {
-            try {
-                obj.put("meta", JSONObject(decryptedMetaJson))
-            } catch (_e: Exception) {}
+        if (metaObj != null) {
+            obj.put("meta", metaObj)
         }
         return obj
     }

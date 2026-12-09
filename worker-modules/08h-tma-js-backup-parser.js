@@ -1303,12 +1303,21 @@
           tgMessages = [];
           for (const ch of parsedJson.chats.list) {
             if (Array.isArray(ch?.messages)) {
+              const chNormId =
+                ch.id !== undefined && ch.id !== null
+                  ? normalizeTelegramV1ChannelId(ch.id, ch.type)
+                  : "";
               if (!backupChatName && ch.name) backupChatName = ch.name;
               if (!rawBackupChatId && ch.id !== undefined && ch.id !== null) rawBackupChatId = String(ch.id);
               if (!backupChatType && ch.type) backupChatType = String(ch.type);
               if (!backupChatUsername && ch.username) backupChatUsername = String(ch.username);
               if (!migratedToChatId && ch.migrate_to_chat_id) migratedToChatId = String(ch.migrate_to_chat_id);
-              for (const m of ch.messages) tgMessages.push(m);
+              for (const m of ch.messages) {
+                if (m && typeof m === "object" && chNormId && !m.chat_id) {
+                  m.chat_id = chNormId;
+                }
+                tgMessages.push(m);
+              }
             }
           }
           if (!backupChatName) backupChatName = "Telegram Multi-Chat Export";
@@ -3279,18 +3288,51 @@
         return score;
       }
 
+      const TP_TMDB_GENRE_ID_MAP_DE = {
+        28: "Action",
+        12: "Abenteuer",
+        16: "Animation",
+        35: "Komödie",
+        80: "Krimi",
+        99: "Dokumentarfilm",
+        18: "Drama",
+        10751: "Familie",
+        14: "Fantasy",
+        36: "Historie",
+        27: "Horror",
+        10402: "Musik",
+        9648: "Mystery",
+        10749: "Liebesfilm",
+        878: "Science Fiction",
+        10770: "TV-Film",
+        53: "Thriller",
+        10752: "Kriegsfilm",
+        37: "Western",
+        10759: "Action & Adventure",
+        10762: "Kids",
+        10763: "News",
+        10764: "Reality",
+        10765: "Sci-Fi & Fantasy",
+        10766: "Soap",
+        10767: "Talk",
+        10768: "War & Politics"
+      };
+
       function buildCatalogPayloadFromTmdbResultClient(tmdbObj, mediaType) {
         const tmdbId = Number(tmdbObj.id);
         const mType = mediaType === "tv" ? "tv" : "movie";
         const mediaId = (mType === "tv" ? "tv_" : "m_") + String(tmdbId);
         const relDate = String(mType === "tv" ? (tmdbObj.first_air_date || "") : (tmdbObj.release_date || ""));
         const yearVal = relDate.length >= 4 ? parseInt(relDate.slice(0, 4), 10) : null;
-        const genreNames = Array.isArray(tmdbObj.genres)
-          ? tmdbObj.genres.map(g => String(g?.name || "")).filter(Boolean)
-          : [];
         const genreIds = Array.isArray(tmdbObj.genre_ids)
           ? tmdbObj.genre_ids.map(n => Number(n)).filter(Number.isFinite)
           : (Array.isArray(tmdbObj.genres) ? tmdbObj.genres.map(g => Number(g?.id)).filter(Number.isFinite) : []);
+        let genreNames = Array.isArray(tmdbObj.genres)
+          ? tmdbObj.genres.map(g => String(typeof g === "string" ? g : (g?.name || ""))).filter(Boolean)
+          : [];
+        if (genreNames.length === 0 && genreIds.length > 0) {
+          genreNames = genreIds.map(id => TP_TMDB_GENRE_ID_MAP_DE[id] || "").filter(Boolean);
+        }
 
         return {
           schema_version: 1,
@@ -3308,6 +3350,7 @@
           genre_ids: genreIds,
           vote_average: Number(tmdbObj.vote_average || 0),
           original_language: String(tmdbObj.original_language || ""),
+          episodes_index: {},
           updated_at: Date.now()
         };
       }
@@ -3449,6 +3492,16 @@
         if (!tpCrypto || typeof tpCrypto.encryptGcmEnvelope !== "function" || typeof tpCrypto.buildCatalogAad !== "function" || typeof tpCrypto.buildSourcesAad !== "function") {
           throw new Error("window.TelePortCrypto.encryptGcmEnvelope ist nicht verfügbar.");
         }
+        if (
+          !(options.keyBytes && options.keyVersion) &&
+          typeof window !== "undefined" &&
+          window.TelePortAdmin &&
+          typeof window.TelePortAdmin.isAdminKeyUnlockedInRam === "function" &&
+          window.TelePortAdmin.isAdminKeyUnlockedInRam() &&
+          typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function"
+        ) {
+          await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+        }
         const activeKey = options.keyBytes && options.keyVersion
           ? { keyVersion: Number(options.keyVersion), keyBytes: options.keyBytes }
           : getActiveLiveAppKeyForV1ImportClient();
@@ -3474,20 +3527,127 @@
 
         const catalogRecords = [];
         const sourceRecords = [];
+        const activeStreamChunks = [];
+        const storageChannelMap = new Map();
+        storageChannelMap.set(normChannelId, storageChannelRecord);
+        const seenActiveChunkKeys = new Set();
         const totalToEncrypt = catalogMap.size + sourceGroupsMap.size;
         let encryptedDone = 0;
+
+        // Serien-Episoden-Index (z. B. { "1": [1, 2, 3] }) aus allen sourceGroupsMap-Einträgen voraggregieren
+        const importedSeriesEpisodesMap = new Map();
+        for (const sg of sourceGroupsMap.values()) {
+          if (!sg || sg.media_type !== "tv") continue;
+          const sgMid = String(sg.media_id || ("tv_" + sg.tmdb_id)).trim();
+          const sNum = Number(sg.season);
+          const eNum = Number(sg.episode);
+          if (!sgMid || !Number.isFinite(sNum) || sNum < 0 || !Number.isFinite(eNum) || eNum <= 0) continue;
+          let seasonMap = importedSeriesEpisodesMap.get(sgMid);
+          if (!seasonMap) {
+            seasonMap = new Map();
+            importedSeriesEpisodesMap.set(sgMid, seasonMap);
+          }
+          const sKey = String(Math.floor(sNum));
+          let epSet = seasonMap.get(sKey);
+          if (!epSet) {
+            epSet = new Set();
+            seasonMap.set(sKey, epSet);
+          }
+          epSet.add(Math.floor(eNum));
+        }
+
+        const mergeEpisodesIndexClient = (existingIdxA, existingIdxB, importedSeasonMap) => {
+          const acc = new Map();
+          const absorbObj = (obj) => {
+            if (!obj || typeof obj !== "object") return;
+            for (const [k, list] of Object.entries(obj)) {
+              const sn = Number(k);
+              if (!Number.isFinite(sn) || sn < 0 || !Array.isArray(list)) continue;
+              const sKey = String(Math.floor(sn));
+              let set = acc.get(sKey);
+              if (!set) {
+                set = new Set();
+                acc.set(sKey, set);
+              }
+              for (const ep of list) {
+                const en = Number(ep);
+                if (Number.isFinite(en) && en > 0) set.add(Math.floor(en));
+              }
+            }
+          };
+          absorbObj(existingIdxA);
+          absorbObj(existingIdxB);
+          if (importedSeasonMap) {
+            for (const [sKey, epSet] of importedSeasonMap.entries()) {
+              let set = acc.get(sKey);
+              if (!set) {
+                set = new Set();
+                acc.set(sKey, set);
+              }
+              for (const en of epSet) set.add(en);
+            }
+          }
+          const out = {};
+          const sortedKeys = Array.from(acc.keys()).sort((a, b) => Number(a) - Number(b));
+          for (const k of sortedKeys) {
+            const arr = Array.from(acc.get(k)).sort((a, b) => a - b);
+            if (arr.length > 0) out[k] = arr;
+          }
+          return out;
+        };
 
         for (const cat of catalogMap.values()) {
           if (typeof options.shouldAbort === "function" && options.shouldAbort()) {
             throw new Error("ENCRYPT_PAUSED");
           }
           const mediaId = String(cat.media_id);
+          const isTv = cat.media_type === "tv";
+          const existingCatEntry =
+            (typeof window !== "undefined" && window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function")
+              ? (window.TelePortCatalog.getCatalogItem(mediaId) || (isTv ? window.TelePortCatalog.getCatalogItem("s_" + Number(cat.tmdb_id || 0)) : null))
+              : null;
+          const existingMeta = existingCatEntry && existingCatEntry.meta && typeof existingCatEntry.meta === "object"
+            ? existingCatEntry.meta
+            : {};
+          const resolvedYearRaw = Number(cat.year || existingMeta.year || existingMeta.release_year || 0);
+          const resolvedGenres = (Array.isArray(cat.genres) && cat.genres.length > 0)
+            ? cat.genres
+            : (Array.isArray(existingMeta.genres) && existingMeta.genres.length > 0
+                ? existingMeta.genres
+                : (Array.isArray(cat.genre_ids) ? cat.genre_ids.map(id => TP_TMDB_GENRE_ID_MAP_DE[Number(id)] || "").filter(Boolean) : []));
+          const mergedEpIdx = isTv
+            ? mergeEpisodesIndexClient(existingMeta.episodes_index, cat.episodes_index, importedSeriesEpisodesMap.get(mediaId))
+            : {};
+          const catPayload = {
+            ...existingMeta,
+            ...cat,
+            schema_version: 1,
+            media_id: mediaId,
+            tmdb_id: Number(cat.tmdb_id),
+            media_type: isTv ? "tv" : "movie",
+            title: String(cat.title || existingMeta.title || "Unbekannt").trim() || "Unbekannt",
+            original_title: String(cat.original_title || existingMeta.original_title || cat.title || existingMeta.title || "").trim(),
+            year: resolvedYearRaw > 1800 ? resolvedYearRaw : null,
+            overview: String(cat.overview || existingMeta.overview || "").slice(0, 1200),
+            genres: resolvedGenres,
+            vote_average: Number(cat.vote_average || existingMeta.vote_average || 0) || 0,
+            poster_path: String(cat.poster_path || existingMeta.poster_path || "").trim(),
+            backdrop_path: String(cat.backdrop_path || existingMeta.backdrop_path || "").trim(),
+            episodes_index: mergedEpIdx,
+            updated_at: nowMs
+          };
+          if (isTv && Object.keys(mergedEpIdx).length > 0) {
+            const seasonCount = Object.keys(mergedEpIdx).filter(k => Number(k) > 0).length;
+            const epCount = Object.values(mergedEpIdx).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0);
+            if (seasonCount > 0) catPayload.number_of_seasons = Math.max(Number(catPayload.number_of_seasons || 0), seasonCount);
+            if (epCount > 0) catPayload.number_of_episodes = Math.max(Number(catPayload.number_of_episodes || 0), epCount);
+          }
           const aad = tpCrypto.buildCatalogAad(mediaId, keyVersion);
-          const encryptedMetaB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(cat), aad);
+          const encryptedMetaB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(catPayload), aad);
           catalogRecords.push({
             media_id: mediaId,
             tmdb_id: Number(cat.tmdb_id),
-            media_type: cat.media_type === "tv" ? "tv" : "movie",
+            media_type: isTv ? "tv" : "movie",
             key_version: keyVersion,
             is_deleted: 0,
             encrypted_meta_b64u: encryptedMetaB64u,
@@ -3519,6 +3679,43 @@
             }
           );
           if (!manifest.sources || manifest.sources.length === 0) continue;
+
+          // Alle Chunks inkl. normalisierter channel_id (-100...) & bot_api_message_id konsistent für active_stream_chunks sammeln
+          for (let si = 0; si < manifest.sources.length; si++) {
+            const srcObj = manifest.sources[si];
+            const srcId = String(srcObj?.source_id || "").trim();
+            const srcChunks = Array.isArray(srcObj?.chunks) ? srcObj.chunks : [];
+            if (!srcId || srcChunks.length === 0) continue;
+            for (let ci = 0; ci < srcChunks.length; ci++) {
+              const ch = srcChunks[ci];
+              const uriMatch = String(ch?.uri || "").trim().match(/^tg:\\/\\/([^/]+)\\/(\\d+)$/);
+              if (!uriMatch) continue;
+              const chunkChanId = normalizeTelegramV1ChannelId(uriMatch[1], "supergroup");
+              const botApiMsgId = Number(uriMatch[2]);
+              if (!chunkChanId.startsWith("-100") || !Number.isSafeInteger(botApiMsgId) || botApiMsgId <= 0) continue;
+              if (!storageChannelMap.has(chunkChanId)) {
+                storageChannelMap.set(chunkChanId, {
+                  ...storageChannelRecord,
+                  channel_id: chunkChanId
+                });
+              }
+              const chunkKey = srcId + "::" + String(ci);
+              if (seenActiveChunkKeys.has(chunkKey)) continue;
+              seenActiveChunkKeys.add(chunkKey);
+              activeStreamChunks.push({
+                source_id: srcId,
+                chunk_index: ci,
+                channel_id: chunkChanId,
+                bot_api_message_id: botApiMsgId,
+                tdlib_message_id: botApiMsgId * 1048576,
+                byte_offset: Math.max(0, Number(ch?.offset || 0)),
+                byte_size: Math.max(0, Number(ch?.size || 0)),
+                sha256: String(ch?.sha256 || ""),
+                created_at: nowMs
+              });
+            }
+          }
+
           const mediaId = String(sg.media_id);
           const aad = tpCrypto.buildSourcesAad(mediaId, manifest.season, manifest.episode, keyVersion);
           const encryptedSourcesB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(manifest), aad);
@@ -3539,12 +3736,15 @@
           }
         }
 
+        const storageChannelRecords = Array.from(storageChannelMap.values());
         return {
           keyVersion,
           normalizedChannelId: normChannelId,
           storageChannelRecord,
+          storageChannelRecords,
           catalogRecords,
           sourceRecords,
+          activeStreamChunks,
           createdAt: nowMs
         };
       }
@@ -3554,20 +3754,28 @@
         const maxBytes = Math.min(TP_V1_ADMIN_BATCH_MAX_BYTES, Math.max(16 * 1024, Number(options.maxBytes || TP_V1_ADMIN_BATCH_MAX_BYTES)));
         const maxItems = Math.min(35, Math.max(1, Number(options.maxItems || TP_V1_ADMIN_BATCH_MAX_ITEMS)));
         const keyVersion = Number(encryptedData.keyVersion || 1);
-        const storageChannel = encryptedData.storageChannelRecord || null;
+        const storageChannelsList = Array.isArray(encryptedData.storageChannelRecords) && encryptedData.storageChannelRecords.length > 0
+          ? encryptedData.storageChannelRecords
+          : (encryptedData.storageChannelRecord ? [encryptedData.storageChannelRecord] : []);
         const catalogList = Array.isArray(encryptedData.catalogRecords) ? encryptedData.catalogRecords : [];
         const sourcesList = Array.isArray(encryptedData.sourceRecords) ? encryptedData.sourceRecords : [];
+        const activeChunksList = Array.isArray(encryptedData.activeStreamChunks) ? encryptedData.activeStreamChunks : [];
 
         const batches = [];
         let curBatch = {
           schema_version: 1,
           key_version: keyVersion,
-          storage_channels: storageChannel ? [storageChannel] : [],
+          storage_channels: [],
           media_catalog: [],
-          media_sources: []
+          media_sources: [],
+          active_stream_chunks: []
         };
 
-        const countBatchItems = (b) => b.storage_channels.length + b.media_catalog.length + b.media_sources.length;
+        const countBatchItems = (b) =>
+          b.storage_channels.length +
+          b.media_catalog.length +
+          b.media_sources.length +
+          b.active_stream_chunks.length;
         const flushBatch = () => {
           if (countBatchItems(curBatch) > 0) {
             const rawJson = JSON.stringify(curBatch);
@@ -3578,7 +3786,8 @@
               byteLength: byteLen,
               catalogCount: curBatch.media_catalog.length,
               sourcesCount: curBatch.media_sources.length,
-              channelsCount: curBatch.storage_channels.length
+              channelsCount: curBatch.storage_channels.length,
+              chunksCount: curBatch.active_stream_chunks.length
             });
           }
           curBatch = {
@@ -3586,7 +3795,8 @@
             key_version: keyVersion,
             storage_channels: [],
             media_catalog: [],
-            media_sources: []
+            media_sources: [],
+            active_stream_chunks: []
           };
         };
 
@@ -3605,11 +3815,17 @@
           }
         };
 
+        for (let i = 0; i < storageChannelsList.length; i++) {
+          appendRecord("storage_channels", storageChannelsList[i]);
+        }
         for (let i = 0; i < catalogList.length; i++) {
           appendRecord("media_catalog", catalogList[i]);
         }
         for (let i = 0; i < sourcesList.length; i++) {
           appendRecord("media_sources", sourcesList[i]);
+        }
+        for (let i = 0; i < activeChunksList.length; i++) {
+          appendRecord("active_stream_chunks", activeChunksList[i]);
         }
         flushBatch();
 
@@ -3644,8 +3860,12 @@
         const maxStmtBytes = Math.min(TP_V1_SQL_MAX_STMT_BYTES, Math.max(4096, Number(options.maxStmtBytes || TP_V1_SQL_MAX_STMT_BYTES)));
         const maxValues = Math.min(TP_V1_SQL_MAX_VALUES_PER_STMT, Math.max(10, Number(options.maxValues || TP_V1_SQL_MAX_VALUES_PER_STMT)));
         const storageChannel = encryptedData.storageChannelRecord || null;
+        const storageChannelsList = Array.isArray(encryptedData.storageChannelRecords) && encryptedData.storageChannelRecords.length > 0
+          ? encryptedData.storageChannelRecords
+          : (storageChannel ? [storageChannel] : []);
         const catalogList = Array.isArray(encryptedData.catalogRecords) ? encryptedData.catalogRecords : [];
         const sourcesList = Array.isArray(encryptedData.sourceRecords) ? encryptedData.sourceRecords : [];
+        const activeChunksList = Array.isArray(encryptedData.activeStreamChunks) ? encryptedData.activeStreamChunks : [];
         const nowMs = Number(encryptedData.createdAt || Date.now());
         const keyVersion = Number(encryptedData.keyVersion || 1);
 
@@ -3666,17 +3886,19 @@
           statements.push(sqlStmt);
         };
 
-        if (storageChannel) {
+        for (let ci = 0; ci < storageChannelsList.length; ci++) {
+          const chRec = storageChannelsList[ci];
+          if (!chRec || !chRec.channel_id) continue;
           const chTuple = "(" + [
-            escapeSqlLiteralClient(storageChannel.channel_id),
+            escapeSqlLiteralClient(chRec.channel_id),
             escapeSqlLiteralClient("storage"),
-            escapeSqlLiteralClient(storageChannel.zone || "eu-central"),
-            escapeSqlLiteralClient(Number(storageChannel.account_slot || 1)),
-            escapeSqlLiteralClient(Number(storageChannel.dc_id || 2)),
-            escapeSqlLiteralClient(Number(storageChannel.is_active ? 1 : 0)),
-            escapeSqlLiteralClient(storageChannel.health_status || "healthy"),
-            escapeSqlLiteralClient(Number(storageChannel.fail_count || 0)),
-            escapeSqlLiteralClient(Number(storageChannel.created_at || nowMs))
+            escapeSqlLiteralClient(chRec.zone || "eu-central"),
+            escapeSqlLiteralClient(Number(chRec.account_slot || 1)),
+            escapeSqlLiteralClient(Number(chRec.dc_id || 2)),
+            escapeSqlLiteralClient(Number(chRec.is_active ? 1 : 0)),
+            escapeSqlLiteralClient(chRec.health_status || "healthy"),
+            escapeSqlLiteralClient(Number(chRec.fail_count || 0)),
+            escapeSqlLiteralClient(Number(chRec.created_at || nowMs))
           ].join(",") + ")";
           const chStmt =
             "INSERT INTO storage_channels (channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at) VALUES " +
@@ -3687,7 +3909,7 @@
 
         let revSeq = 0;
 
-        const buildChunkedInserts = (prefixSql, suffixSql, colsPerRow, rows, tupleBuilder) => {
+        const buildChunkedInserts = (prefixSql, suffixSql, colsPerRow, rows, tupleBuilder, advanceRevSeq = true) => {
           const maxRowsByValCount = Math.max(1, Math.floor(maxValues / colsPerRow));
           let curTuples = [];
 
@@ -3699,7 +3921,7 @@
           };
 
           for (let i = 0; i < rows.length; i++) {
-            revSeq++;
+            if (advanceRevSeq) revSeq++;
             const tup = tupleBuilder(rows[i], revSeq);
             const testSingle = prefixSql + tup + suffixSql;
             if (getUtf8ByteLengthClient(testSingle) > maxStmtBytes) {
@@ -3730,7 +3952,8 @@
             escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
             escapeSqlLiteralClient(rec.encrypted_meta_b64u),
             escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
-          ].join(",") + ")"
+          ].join(",") + ")",
+          true
         );
 
         buildChunkedInserts(
@@ -3748,7 +3971,27 @@
             escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
             escapeSqlLiteralClient(rec.encrypted_sources_b64u),
             escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
-          ].join(",") + ")"
+          ].join(",") + ")",
+          true
+        );
+
+        buildChunkedInserts(
+          "INSERT INTO active_stream_chunks (source_id,chunk_index,channel_id,bot_api_message_id,tdlib_message_id,byte_offset,byte_size,sha256,created_at) VALUES ",
+          " ON CONFLICT(source_id,chunk_index) DO UPDATE SET channel_id=excluded.channel_id,bot_api_message_id=excluded.bot_api_message_id,tdlib_message_id=excluded.tdlib_message_id,byte_offset=excluded.byte_offset,byte_size=excluded.byte_size,sha256=excluded.sha256,created_at=excluded.created_at;",
+          9,
+          activeChunksList,
+          (rec) => "(" + [
+            escapeSqlLiteralClient(rec.source_id),
+            escapeSqlLiteralClient(Number(rec.chunk_index || 0)),
+            escapeSqlLiteralClient(rec.channel_id),
+            escapeSqlLiteralClient(Number(rec.bot_api_message_id || 0)),
+            escapeSqlLiteralClient(Number(rec.tdlib_message_id || (Number(rec.bot_api_message_id || 0) * 1048576))),
+            escapeSqlLiteralClient(Number(rec.byte_offset || 0)),
+            escapeSqlLiteralClient(Number(rec.byte_size || 0)),
+            escapeSqlLiteralClient(String(rec.sha256 || "")),
+            escapeSqlLiteralClient(Number(rec.created_at || nowMs))
+          ].join(",") + ")",
+          false
         );
 
         if (revSeq > 0) {
@@ -3760,8 +4003,8 @@
 
         const headerLines = [
           "-- TELEPORT V1 E2E-Verschluesselter D1 SQL-Export (CONTRACT.md konform)",
-          "-- Kanal (role='storage'): " + String(storageChannel ? storageChannel.channel_id : ""),
-          "-- key_version: " + String(keyVersion) + " | media_catalog: " + String(catalogList.length) + " | media_sources: " + String(sourcesList.length),
+          "-- Kanaele (role='storage'): " + storageChannelsList.map(c => c.channel_id).join(", "),
+          "-- key_version: " + String(keyVersion) + " | media_catalog: " + String(catalogList.length) + " | media_sources: " + String(sourcesList.length) + " | active_stream_chunks: " + String(activeChunksList.length),
           "-- Statements: " + String(statements.length) + " | Max Statement: " + String(maxObservedBytes) + " Bytes (<= 81920 B) | Max Werte/Stmt: " + String(maxObservedValues) + " (<= 100)",
           "-- Hinweis: Kein PRAGMA user_version (D1-konform). Import per: wrangler d1 execute <DB_NAME> --remote --file=<datei.sql>",
           ""
@@ -3775,6 +4018,7 @@
           maxValuesPerStatement: maxObservedValues,
           catalogCount: catalogList.length,
           sourcesCount: sourcesList.length,
+          chunksCount: activeChunksList.length,
           fileName: baseFile + "_v1_e2e_d1.sql"
         };
       }

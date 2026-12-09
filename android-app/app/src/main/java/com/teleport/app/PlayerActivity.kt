@@ -2,7 +2,10 @@ package com.teleport.app
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -41,6 +44,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -49,6 +53,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
@@ -140,6 +145,7 @@ class PlayerActivity : Activity() {
     private var preferredSourceId: String? = null
     private var sourcesList: List<AesCtrMultiChunkDataSource.StreamSourceManifest> = emptyList()
     private var selectedSource: AesCtrMultiChunkDataSource.StreamSourceManifest? = null
+    private val failedSourceIds: MutableSet<String> = LinkedHashSet()
 
     // Playback position state (persisted across onStop() -> onStart() lifecycle)
     private var currentPositionMs: Long = 0L
@@ -159,8 +165,9 @@ class PlayerActivity : Activity() {
     private var activeDataSourceFactory: AesCtrMultiChunkDataSource.Factory? = null
     private lateinit var hdrCodecReport: DisplayHdrCodecReport
 
-    // Native UI Views (SurfaceView hardware overlay plane + SubtitleView + slim D-Pad HUD + Track Overlay)
+    // Native UI Views (AspectRatioFrameLayout + SurfaceView hardware overlay plane + SubtitleView + slim D-Pad HUD + Track Overlay)
     private lateinit var rootLayout: FrameLayout
+    private lateinit var aspectRatioFrameLayout: AspectRatioFrameLayout
     private lateinit var videoSurfaceView: SurfaceView
     private lateinit var subtitleView: SubtitleView
     private lateinit var bufferingSpinner: ProgressBar
@@ -175,6 +182,7 @@ class PlayerActivity : Activity() {
     private lateinit var trackListLinear: LinearLayout
 
     private var keepScreenOnActive: Boolean = false
+    private var userChangedTextTrackManually: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -321,6 +329,13 @@ class PlayerActivity : Activity() {
         super.onStop()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Re-apply immersive fullscreen flags without destroying the active ExoPlayer / MediaSession stream
+        configureFullscreenWindow()
+        updateScreenSaverProtectionFlag()
+    }
+
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         releaseMediaSessionAndPlayerInOnStop()
@@ -450,12 +465,12 @@ class PlayerActivity : Activity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        // 3. DefaultTrackSelector with automatic German preference ("de", "deu", "ger") for audio
-        //    and forced subtitles (Rule 3)
+        // 3. DefaultTrackSelector with automatic German preference ("de", "deu", "ger") for audio.
+        //    Do NOT set global preferred text languages here; forced/fallback German subtitles are
+        //    controlled explicitly in ensureGermanAudioAndForcedSubtitlesSelected().
         val selector = DefaultTrackSelector(this).apply {
             val paramsBuilder = buildUponParameters()
             paramsBuilder.setPreferredAudioLanguages(*PREFERRED_GERMAN_LANGUAGES)
-            paramsBuilder.setPreferredTextLanguages(*PREFERRED_GERMAN_LANGUAGES)
             paramsBuilder.setSelectUndeterminedTextLanguage(false)
             paramsBuilder.setIgnoredTextSelectionFlags(0)
             // If display does not support HDR, cap or prefer SDR / compatible codecs automatically
@@ -486,17 +501,12 @@ class PlayerActivity : Activity() {
             DefaultExtractorsFactory()
         )
 
-        // 5. AudioAttributes with handleAudioFocus = true & setHandleAudioBecomingNoisy(true) (Rule 3)
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-
+        // 5. AudioAttributes.DEFAULT with handleAudioFocus = true & setHandleAudioBecomingNoisy(true)
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(SEEK_STEP_MS)
             .setSeekForwardIncrementMs(SEEK_STEP_MS)
@@ -513,10 +523,11 @@ class PlayerActivity : Activity() {
         } else {
             mediaTitle
         }
+        val normalizedMimeType = source.origMimeType.substringBefore(';').trim().ifBlank { "video/mp4" }
         val mediaItem = MediaItem.Builder()
             .setMediaId(mediaId.ifEmpty { source.sourceId })
             .setUri(Uri.parse(firstChunkUri))
-            .setMimeType(source.origMimeType.ifBlank { "video/mp4" })
+            .setMimeType(normalizedMimeType)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(displayTitle)
@@ -529,10 +540,11 @@ class PlayerActivity : Activity() {
         player.prepare()
         exoPlayer = player
 
-        // 7. Initialize Media3 MediaSession for TV HDMI-CEC remote transport controls (Rule 4)
+        // 7. Initialize Media3 MediaSession for Fire TV HDMI-CEC remotes & Bluetooth headset media keys (Rule 4)
         try {
             mediaSession = MediaSession.Builder(this, player)
                 .setId("TelePortPlayerSession_${System.currentTimeMillis()}")
+                .setCallback(object : MediaSession.Callback {})
                 .build()
         } catch (_e: Exception) {
             mediaSession = null
@@ -569,6 +581,9 @@ class PlayerActivity : Activity() {
                 player.release()
             } catch (_e: Exception) {}
         }
+        try {
+            activeDataSourceFactory?.releaseAll()
+        } catch (_e: Exception) {}
         trackSelector = null
         activeDataSourceFactory = null
     }
@@ -613,6 +628,20 @@ class PlayerActivity : Activity() {
             }
         }
 
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            applyKeepScreenOnFlag(isPlaying)
+            updatePlayPauseButtonLabel()
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.height > 0 && videoSize.width > 0) {
+                val aspectRatio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                if (aspectRatio.isFinite() && aspectRatio > 0f) {
+                    aspectRatioFrameLayout.setAspectRatio(aspectRatio)
+                }
+            }
+        }
+
         override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
             subtitleView.setCues(cueGroup.cues)
         }
@@ -626,24 +655,105 @@ class PlayerActivity : Activity() {
             bufferingSpinner.visibility = View.GONE
             applyKeepScreenOnFlag(false)
             persistProgressSyncAndDispatchWorkManager()
+
+            // 403 Forbidden: Bot-Chat wurde noch nicht mit /start geöffnet -> kein Quellen-Failover, sondern 1-Klick-Dialog!
+            val botNotStarted = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<BotChatNotStartedException>()
+                .firstOrNull()
+            if (botNotStarted != null) {
+                showBotChatNotStartedDialog(botNotStarted)
+                showHudOverlay(autoHide = false)
+                return
+            }
+
+            val failedSource = selectedSource
+            if (failedSource != null) {
+                failedSourceIds.add(failedSource.sourceId)
+            }
+            val nextCandidate = sourcesList.firstOrNull { cand ->
+                cand.sourceId.isNotEmpty() && !failedSourceIds.contains(cand.sourceId)
+            }
+            if (nextCandidate != null) {
+                exoPlayer?.let { p ->
+                    val pos = p.currentPosition
+                    if (pos > 0L) currentPositionMs = pos
+                }
+                selectedSource = nextCandidate
+                preferredSourceId = nextCandidate.sourceId
+                shouldPlayWhenReady = true
+                Toast.makeText(
+                    this@PlayerActivity,
+                    "Quelle/Chunk fehlerhaft – wechsle automatisch auf Ersatzquelle (${nextCandidate.resolution.ifEmpty { "Backup" }})…",
+                    Toast.LENGTH_SHORT
+                ).show()
+                updateTitleAndBadgesUi()
+                releaseMediaSessionAndPlayerInOnStop()
+                initializeExoPlayerAndMediaSession()
+                return
+            }
+
+            val rootCauseMsg = generateSequence<Throwable>(error) { it.cause }
+                .mapNotNull { it.message?.trim()?.takeIf { msg -> msg.isNotEmpty() } }
+                .firstOrNull { msg -> msg.contains("CHANNEL_PRIVATE", ignoreCase = true) || msg.contains("Speicherkanal", ignoreCase = true) }
+                ?: error.localizedMessage
+                ?: "Unbekannt"
+
             Toast.makeText(
                 this@PlayerActivity,
-                "Wiedergabefehler (${error.errorCodeName}): ${error.localizedMessage ?: "Unbekannt"}",
+                "Wiedergabefehler (${error.errorCodeName}): $rootCauseMsg",
                 Toast.LENGTH_LONG
             ).show()
             showHudOverlay(autoHide = false)
         }
     }
 
+    private fun showBotChatNotStartedDialog(err: BotChatNotStartedException) {
+        if (isFinishing || isDestroyed) return
+        val safeUrl = err.botStartUrl.trim().takeIf {
+            Regex("^https://t\\.me/[A-Za-z0-9_]{3,64}(?:\\?start=[A-Za-z0-9_-]{1,64})?$").matches(it)
+        }.orEmpty()
+        val cleanBotUser = err.botUsername.removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
+        val messageText = if (cleanBotUser.isNotEmpty()) {
+            "Telegram erlaubt dem Bot @$cleanBotUser die sichere Stream-Zustellung erst, nachdem du den Bot-Chat einmalig geöffnet und auf „Starten“ (/start) getippt hast."
+        } else {
+            "Telegram erlaubt dem TelePort-Bot die sichere Stream-Zustellung erst, nachdem du den Bot-Chat einmalig geöffnet und /start gesendet hast."
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Bot-Chat muss gestartet werden")
+            .setMessage(messageText)
+            .setNegativeButton("Schließen") { dialog, _ -> dialog.dismiss() }
+            .setNeutralButton("Erneut versuchen") { dialog, _ ->
+                dialog.dismiss()
+                shouldPlayWhenReady = true
+                releaseMediaSessionAndPlayerInOnStop()
+                initializeExoPlayerAndMediaSession()
+            }
+
+        if (safeUrl.isNotEmpty()) {
+            builder.setPositiveButton("Bot öffnen & /start") { dialog, _ ->
+                dialog.dismiss()
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+                } catch (_e: Exception) {
+                    Toast.makeText(
+                        this,
+                        "Bitte öffne $safeUrl manuell in Telegram und tippe auf /start.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+        builder.show()
+    }
+
     /**
-     * Sets `FLAG_KEEP_SCREEN_ON` **strictly** while `playbackState == Player.STATE_READY && playWhenReady`
-     * and clears it immediately on pause, buffering, or playback end (Rule 4).
+     * Sets `FLAG_KEEP_SCREEN_ON` **strictly** while `player.isPlaying == true`
+     * and clears it immediately on pause, buffering, idle, or playback end.
      */
     private fun updateScreenSaverProtectionFlag() {
         val player = exoPlayer
-        val shouldKeepOn = player != null &&
-            player.playbackState == Player.STATE_READY &&
-            player.playWhenReady
+        val shouldKeepOn = player != null && player.isPlaying
         applyKeepScreenOnFlag(shouldKeepOn)
     }
 
@@ -814,33 +924,73 @@ class PlayerActivity : Activity() {
      * if no explicit manual override was chosen by the user yet.
      */
     private fun ensureGermanAudioAndForcedSubtitlesSelected(tracks: Tracks) {
+        if (userChangedTextTrackManually) return
         val selector = trackSelector ?: return
-        val currentOverrides = selector.parameters.overrides
-        if (currentOverrides.isNotEmpty()) return
 
+        var hasGermanAudio = false
         var forcedGermanTextOverride: TrackSelectionOverride? = null
+        var fullGermanTextOverride: TrackSelectionOverride? = null
+        var anyGermanTextOverride: TrackSelectionOverride? = null
+
         for (group in tracks.groups) {
-            if (group.type == C.TRACK_TYPE_TEXT) {
+            if (group.type == C.TRACK_TYPE_AUDIO) {
                 for (i in 0 until group.length) {
                     if (!group.isTrackSupported(i)) continue
                     val format = group.getTrackFormat(i)
-                    val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
-                        (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
-                    if (isForced && isGermanLanguageTag(format.language)) {
-                        forcedGermanTextOverride = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    if (isGermanLanguageTag(format.language)) {
+                        hasGermanAudio = true
                         break
                     }
                 }
+            } else if (group.type == C.TRACK_TYPE_TEXT) {
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSupported(i)) continue
+                    val format = group.getTrackFormat(i)
+                    if (!isGermanLanguageTag(format.language)) continue
+
+                    val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+                        (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
+                    val candidate = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
+                    if (isForced) {
+                        if (forcedGermanTextOverride == null) forcedGermanTextOverride = candidate
+                    } else {
+                        if (fullGermanTextOverride == null) fullGermanTextOverride = candidate
+                    }
+                    if (anyGermanTextOverride == null) anyGermanTextOverride = candidate
+                }
             }
-            if (forcedGermanTextOverride != null) break
         }
 
-        if (forcedGermanTextOverride != null) {
-            val newParams = selector.buildUponParameters()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .setOverrideForType(forcedGermanTextOverride)
-                .build()
-            selector.setParameters(newParams)
+        // Auto-select German subtitles ONLY when:
+        // (1) a German forced subtitle exists (C.SELECTION_FLAG_FORCED or label contains "forced"), OR
+        // (2) no German audio track exists in this stream.
+        val targetTextOverride: TrackSelectionOverride? = when {
+            forcedGermanTextOverride != null -> forcedGermanTextOverride
+            !hasGermanAudio -> fullGermanTextOverride ?: anyGermanTextOverride
+            else -> null
+        }
+
+        val currentParams = selector.parameters
+        val isTextCurrentlyDisabled = currentParams.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        if (targetTextOverride != null) {
+            val alreadyApplied = !isTextCurrentlyDisabled &&
+                currentParams.overrides[targetTextOverride.mediaTrackGroup] == targetTextOverride
+            if (!alreadyApplied) {
+                val newParams = selector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(targetTextOverride)
+                    .build()
+                selector.setParameters(newParams)
+            }
+        } else {
+            val hasAnyTextOverride = currentParams.overrides.values.any { it.type == C.TRACK_TYPE_TEXT }
+            if (!isTextCurrentlyDisabled || hasAnyTextOverride) {
+                val newParams = selector.buildUponParameters()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                selector.setParameters(newParams)
+            }
         }
     }
 
@@ -1013,7 +1163,15 @@ class PlayerActivity : Activity() {
             }
         }
 
-        // True SurfaceView for hardware overlay plane (4K / HDR)
+        // AspectRatioFrameLayout (RESIZE_MODE_FIT) wrapping true SurfaceView for exact aspect ratio on 4K / HDR
+        aspectRatioFrameLayout = AspectRatioFrameLayout(this).apply {
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        }
         videoSurfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1022,7 +1180,8 @@ class PlayerActivity : Activity() {
             )
             keepScreenOn = false // strictly controlled via window FLAG_KEEP_SCREEN_ON
         }
-        rootLayout.addView(videoSurfaceView)
+        aspectRatioFrameLayout.addView(videoSurfaceView)
+        rootLayout.addView(aspectRatioFrameLayout)
 
         // Media3 SubtitleView
         subtitleView = SubtitleView(this).apply {
@@ -1365,6 +1524,7 @@ class PlayerActivity : Activity() {
         val subOffBtn = createDpadFocusableButton(
             if (isTextDisabled) "✓ Untertitel Aus" else "Untertitel Aus"
         ) {
+            userChangedTextTrackManually = true
             selector.setParameters(
                 selector.buildUponParameters()
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
@@ -1392,6 +1552,7 @@ class PlayerActivity : Activity() {
                 val isSelected = !isTextDisabled && group.isTrackSelected(i)
                 val label = buildSubtitleTrackLabel(format, subCount, isSelected)
                 val btn = createDpadFocusableButton(label) {
+                    userChangedTextTrackManually = true
                     val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
                     selector.setParameters(
                         selector.buildUponParameters()

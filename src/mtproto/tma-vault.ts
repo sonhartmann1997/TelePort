@@ -37,6 +37,25 @@ export interface TelePortVaultConfig {
   api_hash: string;
   active_bot_username: string;
   serverless_direct_mode?: boolean;
+  credential_source?: "custom" | "server" | "emergency";
+  server_tg_api_configured?: boolean;
+}
+
+export interface CustomTgApiCredentials {
+  custom_tg_api_id: number;
+  custom_tg_api_hash: string;
+  updated_at?: number;
+}
+
+export interface TgApiCredentialStatus {
+  source: "custom" | "server" | "none";
+  has_custom: boolean;
+  custom_tg_api_id: number | null;
+  server_configured: boolean;
+  server_api_id: number | null;
+  active_api_id: number | null;
+  active_bot_username: string;
+  mtproto_logged_in: boolean;
 }
 
 export interface RingBufferEntry {
@@ -65,6 +84,8 @@ interface ResolvedChunkHandle {
   sourceChatId: string;
   sourceMessageId: number;
   mode: "bot_bridge" | "direct_mtproto";
+  botUsername: string;
+  botUserId: string;
   correlationTag: string | null;
   localMsgId: number;
   peerChatId: string | number;
@@ -80,11 +101,132 @@ const ALLOWED_GETFILE_LIMITS = [524288, 262144, 131072, 65536, 32768, 16384, 819
 const DEFAULT_SLICE_LIMIT = 524288; // 512 KB (Teiler von 1048576)
 const BLOCK_CACHE_MAX_ENTRIES = 24; // ~12 MB RAM-Block-Cache für nahtlose SW-Range-Probes
 const EMERGENCY_PROFILE_STORAGE_KEY = "tp_v1_emergency_vault_profile_enc";
+const CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY = "tp_v1_custom_tg_api_credentials_v1";
+const LAST_MTPROTO_API_ID_STORAGE_KEY = "tp_v1_mtproto_session_api_id";
 const BOT_PEER_CACHE_STORAGE_KEY = "tp_v1_delivery_bot_peer_cache";
+const LAST_ACTIVE_BOT_USERNAME_STORAGE_KEY = "tp_v1_last_active_bot_username";
+const MTPROTO_LOCK_NAME = "teleport-mtproto-lock";
+const MTPROTO_BROADCAST_CHANNEL_NAME = "teleport-mtproto-session";
+const TG_API_ID_REGEX = /^\d{4,12}$/;
+const TG_API_HASH_REGEX = /^[a-fA-F0-9]{32}$/;
+
+let _lastActiveBotUsername = "";
+let _mtprotoTabId = "";
+let _mtprotoBroadcastChannel: BroadcastChannel | null = null;
+
+function normalizeBotUsernameKey(raw: string | null | undefined): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^@+/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .toLowerCase();
+}
+
+function getOrCreateMtprotoTabId(): string {
+  if (_mtprotoTabId) return _mtprotoTabId;
+  _mtprotoTabId = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return _mtprotoTabId;
+}
+
+function ensureMtprotoBroadcastChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === "undefined") return null;
+  if (_mtprotoBroadcastChannel) return _mtprotoBroadcastChannel;
+  try {
+    const ch = new BroadcastChannel(MTPROTO_BROADCAST_CHANNEL_NAME);
+    const myId = getOrCreateMtprotoTabId();
+    ch.onmessage = (ev: MessageEvent) => {
+      const msg = ev?.data;
+      if (!msg || typeof msg !== "object" || msg.tabId === myId) return;
+      if (msg.type === "PING" && _activeTabLockHeld) {
+        try {
+          ch.postMessage({ type: "LOCK_HELD", tabId: myId });
+        } catch (_e) {}
+      }
+    };
+    _mtprotoBroadcastChannel = ch;
+    return ch;
+  } catch (_e) {
+    return null;
+  }
+}
+
+export function invalidateDeliveryCacheOnBotSwitch(
+  nextBotUsername: string | null | undefined,
+  nextBotUserId?: string | number | null
+): boolean {
+  const nextNorm = normalizeBotUsernameKey(nextBotUsername);
+  if (!nextNorm) return false;
+
+  if (!_lastActiveBotUsername) {
+    try {
+      _lastActiveBotUsername = normalizeBotUsernameKey(
+        localStorage.getItem(LAST_ACTIVE_BOT_USERNAME_STORAGE_KEY)
+      );
+    } catch (_e) {}
+  }
+
+  const cachedPeerUserNorm = _cachedBotPeer ? normalizeBotUsernameKey(_cachedBotPeer.username) : "";
+  const nextUserIdStr =
+    nextBotUserId !== undefined && nextBotUserId !== null && String(nextBotUserId).trim() !== ""
+      ? String(nextBotUserId).trim()
+      : "";
+  const cachedPeerIdStr =
+    _cachedBotPeer && _cachedBotPeer.id !== undefined && _cachedBotPeer.id !== null
+      ? String(_cachedBotPeer.id).trim()
+      : "";
+
+  const botUsernameChanged =
+    (Boolean(_lastActiveBotUsername) && _lastActiveBotUsername !== nextNorm) ||
+    (Boolean(cachedPeerUserNorm) && cachedPeerUserNorm !== nextNorm);
+  const botUserIdChanged =
+    Boolean(nextUserIdStr) && Boolean(cachedPeerIdStr) && cachedPeerIdStr !== nextUserIdStr;
+
+  _lastActiveBotUsername = nextNorm;
+  try {
+    localStorage.setItem(LAST_ACTIVE_BOT_USERNAME_STORAGE_KEY, nextNorm);
+  } catch (_e) {}
+
+  if (!botUsernameChanged && !botUserIdChanged) {
+    return false;
+  }
+
+  _resolvedChunksMap.clear();
+  _resolvedChunksSync.clear();
+  _chunkRefreshInFlight.clear();
+  _botMessageRingBuffer.clear();
+  _cachedBotPeer = null;
+  try {
+    localStorage.removeItem(BOT_PEER_CACHE_STORAGE_KEY);
+  } catch (_e) {}
+  return true;
+}
+
+function requestPersistentStorageBestEffort(): void {
+  try {
+    if (typeof navigator !== "undefined" && navigator.storage && typeof navigator.storage.persist === "function") {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch (_e) {}
+}
 
 // RAM-Zustand
 let _vaultConfig: TelePortVaultConfig | null = null;
 let _vaultConfigLoadedAt = 0;
+let _serverVaultConfigSnapshot: {
+  loaded: boolean;
+  tg_api_configured: boolean;
+  api_id: number | null;
+  api_hash: string | null;
+  active_bot_username: string;
+  loadedAt: number;
+} = {
+  loaded: false,
+  tg_api_configured: false,
+  api_id: null,
+  api_hash: null,
+  active_bot_username: "",
+  loadedAt: 0
+};
 let _mtClient: any = null;
 let _mtClientApiSig: string = "";
 let _myMtprotoUserId: string = "";
@@ -163,7 +305,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   notice?: string;
 } {
   const REQUIRED_APK_NOTICE =
-    "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App";
+    "Dieses Audio-/Video-Format (MKV / HEVC / Dolby AC3 / DTS) wird vom Browser nicht direkt unterstützt. Bitte öffne den Titel in der TelePort Android- oder Fire-TV-App.";
 
   if (!source || typeof document === "undefined") {
     return { playable: true };
@@ -171,6 +313,8 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
 
   const rawMime = String(source.orig_mime_type || "").trim();
   const rawCodec = String(source.codec || "").trim().toLowerCase();
+  const extraHint = String((source as any)?.filename || (source as any)?.label || "").trim().toLowerCase();
+  const combinedCodecHint = `${rawMime.toLowerCase()} ${rawCodec} ${extraHint}`;
   const lowerMime = rawMime.toLowerCase();
 
   const probeVideo = document.createElement("video");
@@ -186,7 +330,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   const hasMkv =
     lowerMime.includes("video/x-matroska") ||
     lowerMime.includes("application/x-matroska") ||
-    /\bmkv\b/.test(rawCodec);
+    /\bmkv\b|\.mkv\b/.test(combinedCodecHint);
   if (hasMkv) {
     const mkvSupport = canPlay(rawMime || 'video/x-matroska; codecs="avc1.42E01E, mp4a.40.2"');
     if (!mkvSupport) {
@@ -194,7 +338,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
     }
   }
 
-  const hasDts = /\bdts(?:c|e|h|l|-hd|-ma)?\b/i.test( lowerMime + " " + rawCodec );
+  const hasDts = /\bdts(?:c|e|h|l|-hd|-ma)?\b/i.test(combinedCodecHint);
   if (hasDts) {
     const dtsSupport = canPlay('video/mp4; codecs="dts"') || canPlay('video/mp4; codecs="mp4a.a9"');
     if (!dtsSupport) {
@@ -202,7 +346,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
     }
   }
 
-  const hasEc3 = /\bec-3\b|\beac3\b|\bdolby\s*digital\s*plus\b/i.test(lowerMime + " " + rawCodec);
+  const hasEc3 = /\bec-3\b|\beac3\b|\bdolby\s*digital\s*plus\b/i.test(combinedCodecHint);
   if (hasEc3) {
     const ec3Support = canPlay('video/mp4; codecs="ec-3"');
     if (!ec3Support) {
@@ -211,7 +355,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   }
 
   const hasAc3 =
-    !hasEc3 && /\bac-3\b|\bac3\b|\bdolby\s+digital\b(?!\s*plus)|\bdolby\s+audio\b/i.test(lowerMime + " " + rawCodec);
+    !hasEc3 && /\bac-3\b|\bac3\b|\bdolby\s+digital\b(?!\s*plus)|\bdolby\s+audio\b/i.test(combinedCodecHint);
   if (hasAc3) {
     const ac3Support = canPlay('video/mp4; codecs="ac-3"');
     if (!ac3Support) {
@@ -219,7 +363,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
     }
   }
 
-  const hasHevc = /\b(?:hevc|h\.?265|x265|hev1|hvc1)\b/i.test(lowerMime + " " + rawCodec);
+  const hasHevc = /\b(?:hevc|h\.?265|x265|hev1|hvc1)\b/i.test(combinedCodecHint);
   if (hasHevc) {
     const hevcMimeToTest =
       lowerMime.includes("hev1") || lowerMime.includes("hvc1")
@@ -242,16 +386,50 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
 }
 
 // ============================================================================
-// 2. 2-TAB-SPERRE (`navigator.locks`) & PERSISTENT STORAGE
+// 2. 2-TAB-SPERRE (`navigator.locks` + `BroadcastChannel`) & PERSISTENT STORAGE
 // ============================================================================
-export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notice?: string }> {
-  const TAB_CONFLICT_BANNER = "TelePort streamt bereits in einem anderen Browser-Tab";
-
-  try {
-    if (typeof navigator !== "undefined" && navigator.storage && typeof navigator.storage.persist === "function") {
-      navigator.storage.persist().catch(() => {});
+async function probeOtherTabViaBroadcastChannel(timeoutMs = 180): Promise<boolean> {
+  const ch = ensureMtprotoBroadcastChannel();
+  if (!ch) return false;
+  const myId = getOrCreateMtprotoTabId();
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onMessage = (ev: MessageEvent) => {
+      const msg = ev?.data;
+      if (!msg || typeof msg !== "object" || msg.tabId === myId) return;
+      if (msg.type === "LOCK_HELD" || msg.type === "LOCK_ACQUIRED") {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          ch.removeEventListener("message", onMessage);
+          resolve(true);
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        ch.removeEventListener("message", onMessage);
+        resolve(false);
+      }
+    }, timeoutMs);
+    ch.addEventListener("message", onMessage);
+    try {
+      ch.postMessage({ type: "PING", tabId: myId });
+    } catch (_e) {
+      clearTimeout(timer);
+      ch.removeEventListener("message", onMessage);
+      resolve(false);
     }
-  } catch (_e) {}
+  });
+}
+
+export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notice?: string }> {
+  const TAB_CONFLICT_BANNER =
+    "TelePort ist bereits in einem anderen Browser-Tab aktiv. Bitte schließe den anderen Tab, um deine Telegram-Sitzung (AUTH_KEY_DUPLICATED) zu schützen.";
+
+  requestPersistentStorageBestEffort();
+  const bc = ensureMtprotoBroadcastChannel();
 
   if (_activeTabLockHeld) {
     return { ok: true };
@@ -262,14 +440,22 @@ export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notic
   }
 
   if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
+    const otherTabActive = await probeOtherTabViaBroadcastChannel(180);
+    if (otherTabActive) {
+      showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
+      return { ok: false, notice: TAB_CONFLICT_BANNER };
+    }
     _activeTabLockHeld = true;
+    try {
+      bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
+    } catch (_e) {}
     return { ok: true };
   }
 
   const acquirePromise = new Promise<{ ok: boolean; notice?: string }>((resolve) => {
     let resolved = false;
     navigator.locks
-      .request("teleport-mtproto-active", { ifAvailable: true }, async (lock) => {
+      .request(MTPROTO_LOCK_NAME, { ifAvailable: true }, async (lock) => {
         if (lock === null) {
           if (!resolved) {
             resolved = true;
@@ -279,10 +465,16 @@ export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notic
           return;
         }
         _activeTabLockHeld = true;
+        try {
+          bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
+        } catch (_e) {}
         await new Promise<void>((releaseResolve) => {
           _releaseTabLockFn = () => {
             _activeTabLockHeld = false;
             _releaseTabLockFn = null;
+            try {
+              bc?.postMessage({ type: "LOCK_RELEASED", tabId: getOrCreateMtprotoTabId() });
+            } catch (_e) {}
             releaseResolve();
           };
           if (!resolved) {
@@ -291,9 +483,15 @@ export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notic
           }
         });
       })
-      .catch(() => {
+      .catch(async () => {
         if (!resolved) {
           resolved = true;
+          const otherTabActive = await probeOtherTabViaBroadcastChannel(180);
+          if (otherTabActive) {
+            showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
+            resolve({ ok: false, notice: TAB_CONFLICT_BANNER });
+            return;
+          }
           _activeTabLockHeld = true;
           resolve({ ok: true });
         }
@@ -528,19 +726,252 @@ async function fetchWorkerJsonWithAuth(
   return await normalizeWorkerHttpResponse(httpRes);
 }
 
-export async function fetchTelePortVaultConfig(): Promise<TelePortVaultConfig> {
-  const EMERGENCY_CONFIG_RETRY_TTL_MS = 30_000;
-  if (_vaultConfig && _vaultConfig.api_id > 0 && _vaultConfig.api_hash) {
-    if (
-      !_vaultConfig.serverless_direct_mode ||
-      Date.now() - _vaultConfigLoadedAt < EMERGENCY_CONFIG_RETRY_TTL_MS
-    ) {
-      return _vaultConfig;
-    }
+export function validateCustomTgApiCredentials(
+  rawApiId: string | number | null | undefined,
+  rawApiHash: string | null | undefined
+): { ok: boolean; apiId?: number; apiHash?: string; error?: string } {
+  const idStr = String(rawApiId ?? "").trim();
+  const hashStr = String(rawApiHash ?? "").trim();
+  if (!TG_API_ID_REGEX.test(idStr)) {
+    return {
+      ok: false,
+      error: "Bitte eine gültige numerische API-ID (4–12 Ziffern) eingeben."
+    };
+  }
+  const parsedId = Number(idStr);
+  if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
+    return {
+      ok: false,
+      error: "API-ID muss eine gültige positive Ganzzahl sein."
+    };
+  }
+  if (!TG_API_HASH_REGEX.test(hashStr)) {
+    return {
+      ok: false,
+      error: "Bitte einen gültigen API-Hash (exakt 32 Hex-Zeichen 0–9, a–f) eingeben."
+    };
+  }
+  return { ok: true, apiId: parsedId, apiHash: hashStr };
+}
+
+export function getCustomTgApiCredentials(): CustomTgApiCredentials | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id, parsed?.custom_tg_api_hash);
+    if (!v.ok || !v.apiId || !v.apiHash) return null;
+    return {
+      custom_tg_api_id: v.apiId,
+      custom_tg_api_hash: v.apiHash,
+      updated_at: Number(parsed?.updated_at || 0) || undefined
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function deleteMtkrutoIndexedDbDatabases(): Promise<void> {
+  if (typeof indexedDB === "undefined" || typeof indexedDB.deleteDatabase !== "function") return;
+  const dbNames = [
+    "teleport_mtproto_v1_main",
+    "teleport_mtproto_v1_dc1",
+    "teleport_mtproto_v1_dc2",
+    "teleport_mtproto_v1_dc3",
+    "teleport_mtproto_v1_dc4",
+    "teleport_mtproto_v1_dc5"
+  ];
+  await Promise.all(
+    dbNames.map(
+      (name) =>
+        new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          const timer = setTimeout(done, 1200);
+          try {
+            const req = indexedDB.deleteDatabase(name);
+            req.onsuccess = () => {
+              clearTimeout(timer);
+              done();
+            };
+            req.onerror = () => {
+              clearTimeout(timer);
+              done();
+            };
+            req.onblocked = () => {
+              clearTimeout(timer);
+              done();
+            };
+          } catch (_e) {
+            clearTimeout(timer);
+            done();
+          }
+        })
+    )
+  );
+}
+
+export async function resetMtprotoSessionForApiCredentialChange(): Promise<void> {
+  const activeClient = _mtClient;
+  _mtClient = null;
+  _mtClientApiSig = "";
+  _myMtprotoUserId = "";
+  _cachedBotPeer = null;
+  _vaultConfig = null;
+  _vaultConfigLoadedAt = 0;
+
+  if (activeClient) {
+    try {
+      if (typeof activeClient.invoke === "function") {
+        await Promise.race([
+          activeClient.invoke({ _: "auth.logOut" }).catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500))
+        ]);
+      }
+    } catch (_e) {}
+    try {
+      if (typeof activeClient.disconnect === "function") {
+        await Promise.race([
+          activeClient.disconnect().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500))
+        ]);
+      }
+    } catch (_e) {}
   }
 
-  // 1. Primär: Nach Auth dynamisch von GET /api/tma/vault/config abrufen
-  let authRejectionMsg = "";
+  try {
+    localStorage.removeItem(BOT_PEER_CACHE_STORAGE_KEY);
+    localStorage.removeItem(LAST_MTPROTO_API_ID_STORAGE_KEY);
+  } catch (_e) {}
+
+  await deleteMtkrutoIndexedDbDatabases();
+}
+
+function getLastUsedOrActiveApiId(): number {
+  if (_vaultConfig && _vaultConfig.api_id > 0) return _vaultConfig.api_id;
+  if (_mtClientApiSig) {
+    const idPart = Number(_mtClientApiSig.split(":")[0] || 0);
+    if (idPart > 0) return idPart;
+  }
+  try {
+    const saved = Number(localStorage.getItem(LAST_MTPROTO_API_ID_STORAGE_KEY) || 0);
+    if (saved > 0) return saved;
+  } catch (_e) {}
+  const custom = getCustomTgApiCredentials();
+  if (custom) return custom.custom_tg_api_id;
+  if (_serverVaultConfigSnapshot.api_id && _serverVaultConfigSnapshot.api_id > 0) {
+    return _serverVaultConfigSnapshot.api_id;
+  }
+  return 0;
+}
+
+export async function setCustomTgApiCredentials(
+  rawApiId: string | number,
+  rawApiHash: string
+): Promise<{ ok: boolean; error?: string; sessionReset?: boolean; custom_tg_api_id?: number }> {
+  const valid = validateCustomTgApiCredentials(rawApiId, rawApiHash);
+  if (!valid.ok || !valid.apiId || !valid.apiHash) {
+    return { ok: false, error: valid.error || "Ungültige Telegram API-Zugangsdaten." };
+  }
+
+  const prevApiId = getLastUsedOrActiveApiId();
+  const sessionReset = prevApiId > 0 && prevApiId !== valid.apiId;
+
+  if (sessionReset) {
+    await resetMtprotoSessionForApiCredentialChange();
+  } else {
+    _vaultConfig = null;
+    _vaultConfigLoadedAt = 0;
+  }
+
+  try {
+    localStorage.setItem(
+      CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY,
+      JSON.stringify({
+        custom_tg_api_id: valid.apiId,
+        custom_tg_api_hash: valid.apiHash,
+        updated_at: Date.now()
+      })
+    );
+  } catch (_e) {
+    return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
+  }
+
+  return { ok: true, sessionReset, custom_tg_api_id: valid.apiId };
+}
+
+export async function clearCustomTgApiCredentials(): Promise<{
+  ok: boolean;
+  sessionReset?: boolean;
+}> {
+  const prevApiId = getLastUsedOrActiveApiId();
+  try {
+    localStorage.removeItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+  } catch (_e) {}
+
+  const nextServerApiId = _serverVaultConfigSnapshot.tg_api_configured
+    ? Number(_serverVaultConfigSnapshot.api_id || 0)
+    : 0;
+  const sessionReset = prevApiId > 0 && prevApiId !== nextServerApiId;
+
+  if (sessionReset) {
+    await resetMtprotoSessionForApiCredentialChange();
+  } else {
+    _vaultConfig = null;
+    _vaultConfigLoadedAt = 0;
+  }
+
+  return { ok: true, sessionReset };
+}
+
+export function getTgApiCredentialStatus(): TgApiCredentialStatus {
+  const custom = getCustomTgApiCredentials();
+  const serverConfigured = Boolean(
+    _serverVaultConfigSnapshot.tg_api_configured &&
+      _serverVaultConfigSnapshot.api_id &&
+      _serverVaultConfigSnapshot.api_hash
+  );
+  const source: "custom" | "server" | "none" = custom
+    ? "custom"
+    : serverConfigured
+      ? "server"
+      : "none";
+  const activeApiId = custom
+    ? custom.custom_tg_api_id
+    : serverConfigured
+      ? _serverVaultConfigSnapshot.api_id
+      : null;
+
+  return {
+    source,
+    has_custom: Boolean(custom),
+    custom_tg_api_id: custom ? custom.custom_tg_api_id : null,
+    server_configured: serverConfigured,
+    server_api_id: serverConfigured ? _serverVaultConfigSnapshot.api_id : null,
+    active_api_id: activeApiId,
+    active_bot_username: _serverVaultConfigSnapshot.active_bot_username || _vaultConfig?.active_bot_username || "",
+    mtproto_logged_in: Boolean(_myMtprotoUserId && /^\d+$/.test(_myMtprotoUserId))
+  };
+}
+
+async function refreshServerVaultConfigSnapshot(force = false): Promise<{
+  reachable: boolean;
+  authRejectionMsg: string;
+}> {
+  const SERVER_CONFIG_TTL_MS = 60_000;
+  if (
+    !force &&
+    _serverVaultConfigSnapshot.loaded &&
+    Date.now() - _serverVaultConfigSnapshot.loadedAt < SERVER_CONFIG_TTL_MS
+  ) {
+    return { reachable: true, authRejectionMsg: "" };
+  }
+
   try {
     const res = await fetchWorkerJsonWithAuth("/api/tma/vault/config", { method: "GET" });
 
@@ -550,53 +981,148 @@ export async function fetchTelePortVaultConfig(): Promise<TelePortVaultConfig> {
       res?.error === "UNAUTHORIZED" ||
       res?.error === "FORBIDDEN"
     ) {
-      authRejectionMsg = "Sitzung abgelaufen oder nicht angemeldet – bitte Mini-App kurz neu laden.";
-    } else {
-      const apiId = Number(res?.api_id || res?.apiId || 0);
-      const apiHash = String(res?.api_hash || res?.apiHash || "").trim();
+      return {
+        reachable: true,
+        authRejectionMsg: "Sitzung abgelaufen oder nicht angemeldet – bitte Mini-App kurz neu laden."
+      };
+    }
+
+    if (res && (res.ok === true || res._httpStatus === 200)) {
       const botUser = String(res?.active_bot_username || res?.activeBotUsername || res?.bot_username || "")
         .replace(/^@/, "")
         .trim();
+      const rawId = res?.api_id ?? res?.apiId ?? null;
+      const rawHash = res?.api_hash ?? res?.apiHash ?? null;
+      const validServer =
+        res?.tg_api_configured !== false && rawId != null && rawHash != null
+          ? validateCustomTgApiCredentials(rawId, rawHash)
+          : { ok: false as const };
 
-      if (apiId > 0 && apiHash.length >= 16) {
-        _vaultConfig = {
-          api_id: apiId,
-          api_hash: apiHash,
+      const serverConfigured = Boolean(validServer.ok && validServer.apiId && validServer.apiHash);
+      _serverVaultConfigSnapshot = {
+        loaded: true,
+        tg_api_configured: serverConfigured,
+        api_id: serverConfigured ? validServer.apiId! : null,
+        api_hash: serverConfigured ? validServer.apiHash! : null,
+        active_bot_username: botUser || _serverVaultConfigSnapshot.active_bot_username,
+        loadedAt: Date.now()
+      };
+
+      if (serverConfigured) {
+        await saveEmergencyVaultProfileEncrypted({
+          api_id: validServer.apiId!,
+          api_hash: validServer.apiHash!,
           active_bot_username: botUser,
-          serverless_direct_mode: false
-        };
-        _vaultConfigLoadedAt = Date.now();
-        await saveEmergencyVaultProfileEncrypted(_vaultConfig);
-        return _vaultConfig;
+          serverless_direct_mode: false,
+          credential_source: "server",
+          server_tg_api_configured: true
+        });
+      } else {
+        // Server meldet explizit tg_api_configured: false -> keinen veralteten Server-Cache vorziehen
+        try {
+          localStorage.removeItem(EMERGENCY_PROFILE_STORAGE_KEY);
+        } catch (_e) {}
       }
+      return { reachable: true, authRejectionMsg: "" };
     }
   } catch (_netErr) {
-    // Worker offline oder lokaler 0-Worker-Betrieb -> Weiter zu Notfall-Profil
+    // Worker offline oder lokaler 0-Worker-Betrieb
   }
 
-  if (authRejectionMsg) {
-    showTelePortBanner(authRejectionMsg, "warn");
-    throw new Error(authRejectionMsg);
+  return { reachable: false, authRejectionMsg: "" };
+}
+
+export async function fetchTelePortVaultConfig(options?: {
+  interactive?: boolean;
+  forceRefreshServer?: boolean;
+}): Promise<TelePortVaultConfig> {
+  const interactive = options?.interactive !== false;
+  const EMERGENCY_CONFIG_RETRY_TTL_MS = 30_000;
+
+  // Prüfe vorab, ob lokal eigene BYO-Zugangsdaten gesetzt wurden (Priorität 1)
+  const customCredsNow = getCustomTgApiCredentials();
+  if (
+    !options?.forceRefreshServer &&
+    _vaultConfig &&
+    _vaultConfig.api_id > 0 &&
+    _vaultConfig.api_hash &&
+    (!customCredsNow || _vaultConfig.api_id === customCredsNow.custom_tg_api_id) &&
+    (customCredsNow || _vaultConfig.credential_source !== "custom") &&
+    (!_vaultConfig.serverless_direct_mode || Date.now() - _vaultConfigLoadedAt < EMERGENCY_CONFIG_RETRY_TTL_MS)
+  ) {
+    return _vaultConfig;
   }
 
-  // 2. Fallback: Lokal verschlüsselt hinterlegtes Notfall-Profil (0-Worker-Direktmodus)
-  const emergencyCfg = await loadEmergencyVaultProfileDecrypted();
-  if (emergencyCfg && emergencyCfg.api_id > 0 && emergencyCfg.api_hash) {
-    _vaultConfig = emergencyCfg;
+  // Server-Config (für active_bot_username & Server-api_id/api_hash) abrufen — überschreibt NIEMALS custom!
+  const serverFetch = await refreshServerVaultConfigSnapshot(Boolean(options?.forceRefreshServer));
+  const botUsername = _serverVaultConfigSnapshot.active_bot_username || "";
+
+  // Priorität 1: Nutzer-eigene lokal gespeicherte custom_tg_api_id & custom_tg_api_hash
+  const customCreds = getCustomTgApiCredentials();
+  if (customCreds) {
+    _vaultConfig = {
+      api_id: customCreds.custom_tg_api_id,
+      api_hash: customCreds.custom_tg_api_hash,
+      active_bot_username: botUsername,
+      serverless_direct_mode: !serverFetch.reachable,
+      credential_source: "custom",
+      server_tg_api_configured: _serverVaultConfigSnapshot.tg_api_configured
+    };
     _vaultConfigLoadedAt = Date.now();
     return _vaultConfig;
   }
 
-  // 3. Interaktive Notfall-Eingabe falls GUI komplett lokal ohne Worker & ohne gespeichertes Profil gestartet wird
-  const manualCfg = await promptEmergencyVaultConfigModalIfNeeded();
-  if (manualCfg) {
-    _vaultConfig = manualCfg;
+  if (serverFetch.authRejectionMsg) {
+    showTelePortBanner(serverFetch.authRejectionMsg, "warn");
+    throw new Error(serverFetch.authRejectionMsg);
+  }
+
+  // Priorität 2: Server-api_id & Server-api_hash (falls tg_api_configured === true)
+  if (
+    _serverVaultConfigSnapshot.tg_api_configured &&
+    _serverVaultConfigSnapshot.api_id &&
+    _serverVaultConfigSnapshot.api_hash
+  ) {
+    _vaultConfig = {
+      api_id: _serverVaultConfigSnapshot.api_id,
+      api_hash: _serverVaultConfigSnapshot.api_hash,
+      active_bot_username: botUsername,
+      serverless_direct_mode: false,
+      credential_source: "server",
+      server_tg_api_configured: true
+    };
     _vaultConfigLoadedAt = Date.now();
-    await saveEmergencyVaultProfileEncrypted(manualCfg);
     return _vaultConfig;
   }
 
-  throw new Error("MTProto Vault-Konfiguration (/api/tma/vault/config) nicht erreichbar.");
+  // Offline-Fallback (nur wenn Worker nicht erreichbar war und zuvor Server-Config verschlüsselt gecacht wurde)
+  if (!serverFetch.reachable) {
+    const emergencyCfg = await loadEmergencyVaultProfileDecrypted();
+    if (emergencyCfg && emergencyCfg.api_id > 0 && emergencyCfg.api_hash) {
+      _vaultConfig = {
+        ...emergencyCfg,
+        credential_source: "emergency",
+        server_tg_api_configured: false
+      };
+      _vaultConfigLoadedAt = Date.now();
+      return _vaultConfig;
+    }
+  }
+
+  // Priorität 3: Beides fehlt -> keinen harten Fehler werfen, sondern direkt Eingabemaske für eigene API-Daten zeigen
+  if (interactive) {
+    const manualCfg = await promptCustomTgApiCredentialsModal({
+      botUsernameHint: botUsername,
+      workerReachable: serverFetch.reachable
+    });
+    if (manualCfg) {
+      _vaultConfig = manualCfg;
+      _vaultConfigLoadedAt = Date.now();
+      return _vaultConfig;
+    }
+  }
+
+  throw new Error("Eigene Telegram API-ID & API-Hash erforderlich (vom Nutzer abgebrochen).");
 }
 
 // ============================================================================
@@ -1018,23 +1544,41 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
   }
 
   const task = (async () => {
-    const cfg = await fetchTelePortVaultConfig();
+    // Multi-Tab-Schutz gegen AUTH_KEY_DUPLICATED VOR dem Verbinden der MTProto-Session erzwingen!
+    const tabLock = await acquireSingleTabStreamLock();
+    if (!tabLock.ok) {
+      throw new Error(
+        tabLock.notice ||
+          "TelePort ist bereits in einem anderen Browser-Tab aktiv. Bitte schließe den anderen Tab zuerst."
+      );
+    }
+
+    const cfg = await fetchTelePortVaultConfig({ interactive: true });
+    if (cfg.active_bot_username) {
+      invalidateDeliveryCacheOnBotSwitch(cfg.active_bot_username);
+    }
     const apiSig = `${cfg.api_id}:${cfg.api_hash}`;
 
-    if (_mtClient && _mtClientApiSig && _mtClientApiSig !== apiSig) {
-      try {
-        if (typeof _mtClient.disconnect === "function") {
-          await _mtClient.disconnect();
-        }
-      } catch (_e) {}
-      _mtClient = null;
-      _myMtprotoUserId = "";
-      _cachedBotPeer = null;
+    let persistedSessionApiId = 0;
+    try {
+      persistedSessionApiId = Number(localStorage.getItem(LAST_MTPROTO_API_ID_STORAGE_KEY) || 0);
+    } catch (_e) {}
+
+    if (
+      (_mtClient && _mtClientApiSig && _mtClientApiSig !== apiSig) ||
+      (persistedSessionApiId > 0 && persistedSessionApiId !== cfg.api_id)
+    ) {
+      await resetMtprotoSessionForApiCredentialChange();
+      _vaultConfig = cfg;
+      _vaultConfigLoadedAt = Date.now();
     }
 
     if (!_mtClient) {
       _mtClient = createMtkrutoClientInstance(cfg.api_id, cfg.api_hash, "main");
       _mtClientApiSig = apiSig;
+      try {
+        localStorage.setItem(LAST_MTPROTO_API_ID_STORAGE_KEY, String(cfg.api_id));
+      } catch (_e) {}
       bindRingBufferListenersToClient(_mtClient);
     }
 
@@ -1053,15 +1597,23 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
         _cachedBotPeer = null;
       }
       _myMtprotoUserId = authState.userId;
+      requestPersistentStorageBestEffort();
       return { client: _mtClient, myMtprotoUserId: _myMtprotoUserId, config: cfg };
     }
 
     // Noch nicht eingeloggt -> Schlanken, einmaligen MTProto-User-Login-Dialog öffnen
-    const loggedInUserId = await runInteractiveMtprotoLoginDialog(_mtClient, cfg);
-    if (_myMtprotoUserId && _myMtprotoUserId !== loggedInUserId) {
+    const loggedInResult = await runInteractiveMtprotoLoginDialog(_mtClient, cfg);
+    if (loggedInResult === "__TP_REINIT_API_CREDENTIALS__") {
+      // Nutzer hat im Login-Dialog seine API-Credentials gewechselt -> sauber neu verbinden
+      _connectAuthInFlight = null;
+      return await ensureMtprotoClientConnectedAndAuthorized();
+    }
+    if (_myMtprotoUserId && _myMtprotoUserId !== loggedInResult) {
       _cachedBotPeer = null;
     }
-    _myMtprotoUserId = loggedInUserId;
+    _myMtprotoUserId = loggedInResult;
+    // PWA-IndexedDB direkt nach erfolgreichem Login vor Browser-Eviction schützen
+    requestPersistentStorageBestEffort();
     return { client: _mtClient, myMtprotoUserId: _myMtprotoUserId, config: cfg };
   })();
 
@@ -1256,7 +1808,246 @@ async function scanLast10BotMessagesForTag(
   return ringBufferEntryMatchesExpectedBot(fallback, normalizedBotChatId) ? fallback : null;
 }
 
-async function reloadMessageByLocalMsgId(
+const PROPAGATION_RETRY_DELAYS_MS = [250, 600, 1200] as const;
+const MAX_CONCURRENT_FETCHES_PER_DC = 3;
+const DC_AUTH_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const _dcAuthCache = new Map<number, { dcId: number; authorizedAt: number }>();
+const _dcAuthInFlight = new Map<number, Promise<void>>();
+const _dcDownloadInFlightCount = new Map<number, number>();
+const _dcDownloadWaitQueues = new Map<number, Array<() => void>>();
+
+function isTelegramMessageNotFoundError(err: any): boolean {
+  const msg = String(err?.errorMessage || err?.error_message || err?.message || err || "").toUpperCase();
+  return (
+    msg.includes("MESSAGE_NOT_FOUND") ||
+    msg.includes("MESSAGE_ID_INVALID") ||
+    msg.includes("MSG_ID_INVALID") ||
+    msg.includes("MESSAGE_EMPTY") ||
+    msg.includes("404") ||
+    msg.includes("NICHT FRISCH GELADEN")
+  );
+}
+
+function sanitizeTelegramBotStartUrl(rawUrl: string | undefined, botUsername?: string): string {
+  const candidate = String(rawUrl || "").trim();
+  if (/^https:\/\/t\.me\/[A-Za-z0-9_]{3,64}(?:\?start=[A-Za-z0-9_-]{1,64})?$/.test(candidate)) {
+    return candidate;
+  }
+  const cleanUser = String(botUsername || "")
+    .replace(/^@/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .trim();
+  if (cleanUser.length >= 3 && cleanUser.length <= 64) {
+    return `https://t.me/${cleanUser}?start=play`;
+  }
+  return "";
+}
+
+function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string): void {
+  const safeUrl = sanitizeTelegramBotStartUrl(botStartUrl, botUsername);
+  const cleanUser = String(botUsername || "")
+    .replace(/^@/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .trim();
+
+  if (typeof document === "undefined" || !document.body) {
+    showTelePortBanner(
+      "Bitte starte zuerst den TelePort-Bot mit /start in Telegram, damit der Stream zugestellt werden kann.",
+      "error"
+    );
+    return;
+  }
+
+  document.getElementById("tpBotNotStartedModal")?.remove();
+  const backdrop = document.createElement("div");
+  backdrop.id = "tpBotNotStartedModal";
+  backdrop.setAttribute("role", "dialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.style.cssText =
+    "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;";
+
+  const card = document.createElement("div");
+  card.style.cssText =
+    "max-width:440px;width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,0.45);border-radius:16px;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,0.65);font-family:system-ui,-apple-system,sans-serif;";
+
+  const title = document.createElement("div");
+  title.style.cssText = "font-size:17px;font-weight:800;margin-bottom:10px;color:#38bdf8;";
+  title.textContent = "Bot-Chat muss einmalig gestartet werden";
+
+  const body = document.createElement("p");
+  body.style.cssText = "font-size:13.5px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+  body.textContent = cleanUser
+    ? `Telegram erlaubt dem Bot @${cleanUser} erst dann die sichere Stream-Zustellung, nachdem du den Chat einmalig geöffnet und auf „Starten“ (/start) getippt hast.`
+    : "Telegram erlaubt dem TelePort-Bot erst dann die sichere Stream-Zustellung, nachdem du den Bot-Chat einmalig geöffnet und /start gesendet hast.";
+
+  const actions = document.createElement("div");
+  actions.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;";
+
+  if (safeUrl) {
+    const win = window as any;
+    const tgWebApp = win?.Telegram?.WebApp;
+    if (tgWebApp && typeof tgWebApp.openTelegramLink === "function") {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.textContent = "Bot öffnen & /start senden";
+      openBtn.style.cssText =
+        "background:#0ea5e9;color:#082f49;border:none;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;";
+      openBtn.addEventListener("click", () => {
+        try {
+          tgWebApp.openTelegramLink(safeUrl);
+        } catch (_e) {}
+        backdrop.remove();
+      });
+      actions.appendChild(openBtn);
+    } else {
+      const openLink = document.createElement("a");
+      openLink.href = safeUrl;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "Bot öffnen & /start senden";
+      openLink.style.cssText =
+        "display:inline-flex;align-items:center;justify-content:center;text-decoration:none;background:#0ea5e9;color:#082f49;border:none;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;";
+      openLink.addEventListener("click", () => {
+        setTimeout(() => backdrop.remove(), 120);
+      });
+      actions.appendChild(openLink);
+    }
+  }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.textContent = "Schließen";
+  closeBtn.style.cssText =
+    "background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;";
+  closeBtn.addEventListener("click", () => backdrop.remove());
+  actions.appendChild(closeBtn);
+
+  card.appendChild(title);
+  card.appendChild(body);
+  card.appendChild(actions);
+  backdrop.appendChild(card);
+  backdrop.addEventListener("click", (ev) => {
+    if (ev.target === backdrop) backdrop.remove();
+  });
+  document.body.appendChild(backdrop);
+}
+
+async function acquireDcDownloadSlot(dcId: number, signal?: AbortSignal): Promise<() => void> {
+  const key = Number(dcId) > 0 ? Number(dcId) : 2;
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  const release = (() => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = _dcDownloadInFlightCount.get(key) || 0;
+      const next = Math.max(0, cur - 1);
+      if (next === 0) {
+        _dcDownloadInFlightCount.delete(key);
+      } else {
+        _dcDownloadInFlightCount.set(key, next);
+      }
+      const q = _dcDownloadWaitQueues.get(key);
+      if (q && q.length > 0) {
+        const wake = q.shift();
+        if (q.length === 0) _dcDownloadWaitQueues.delete(key);
+        if (wake) wake();
+      }
+    };
+  })();
+
+  while ((_dcDownloadInFlightCount.get(key) || 0) >= MAX_CONCURRENT_FETCHES_PER_DC) {
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    await new Promise<void>((resolve, reject) => {
+      let q = _dcDownloadWaitQueues.get(key);
+      if (!q) {
+        q = [];
+        _dcDownloadWaitQueues.set(key, q);
+      }
+      const onWake = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const list = _dcDownloadWaitQueues.get(key);
+        if (list) {
+          const idx = list.indexOf(onWake);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) _dcDownloadWaitQueues.delete(key);
+        }
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      q.push(onWake);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  _dcDownloadInFlightCount.set(key, (_dcDownloadInFlightCount.get(key) || 0) + 1);
+  return release;
+}
+
+async function ensureDcAuthorizedAndCached(client: any, targetDcId: number): Promise<void> {
+  const dcNum = Number(targetDcId);
+  if (!(dcNum > 0) || typeof client?.invoke !== "function") return;
+
+  const cached = _dcAuthCache.get(dcNum);
+  if (cached && Date.now() - cached.authorizedAt < DC_AUTH_CACHE_TTL_MS) {
+    return;
+  }
+
+  const inFlight = _dcAuthInFlight.get(dcNum);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const authTask = (async () => {
+    try {
+      const exported = await client.invoke({
+        _: "auth.exportAuthorization",
+        dc_id: dcNum
+      });
+      if (exported && exported.id !== undefined && exported.bytes) {
+        await client.invoke(
+          {
+            _: "auth.importAuthorization",
+            id: exported.id,
+            bytes: exported.bytes
+          },
+          {
+            dc: resolveMtkrutoDc(dcNum),
+            type: "download" as const
+          }
+        );
+      }
+      _dcAuthCache.set(dcNum, { dcId: dcNum, authorizedAt: Date.now() });
+    } catch (authErr: any) {
+      const msg = String(authErr?.errorMessage || authErr?.message || authErr || "");
+      // Falls wir bereits auf dem Ziel-DC sind oder MTKruto die DC-Verbindung intern bereits autorisiert hat
+      if (/DC_ID_INVALID|USER_ALREADY_AUTHORIZED|AUTH_BYTES_INVALID/i.test(msg)) {
+        _dcAuthCache.set(dcNum, { dcId: dcNum, authorizedAt: Date.now() });
+        return;
+      }
+      // Best-effort: MTKrutos nativer Download-Pool darf trotzdem versuchen, die Verbindung aufzubauen
+    }
+  })();
+
+  _dcAuthInFlight.set(dcNum, authTask);
+  try {
+    await authTask;
+  } finally {
+    if (_dcAuthInFlight.get(dcNum) === authTask) {
+      _dcAuthInFlight.delete(dcNum);
+    }
+  }
+}
+
+async function reloadMessageByLocalMsgIdOnce(
   client: any,
   mode: "bot_bridge" | "direct_mtproto",
   peerChatId: string | number,
@@ -1273,7 +2064,12 @@ async function reloadMessageByLocalMsgId(
       if (loc) {
         return { message: msg, rawMessage: msg?._raw || msg, location: loc };
       }
-    } catch (_e) {}
+    } catch (e: any) {
+      const msg = String(e?.errorMessage || e?.message || "");
+      if (/MESSAGE_ID_INVALID/i.test(msg)) {
+        throw e;
+      }
+    }
   }
 
   if (typeof client.invoke === "function") {
@@ -1302,6 +2098,11 @@ async function reloadMessageByLocalMsgId(
         id: [{ _: "inputMessageID", id: Number(localMsgId) }]
       });
       const rawMsg = Array.isArray(res?.messages) ? res.messages[0] : null;
+      if (rawMsg && rawMsg._ === "messageEmpty") {
+        const emptyErr: any = new Error(`MESSAGE_NOT_FOUND (localMsgId=${localMsgId})`);
+        emptyErr.errorMessage = "MESSAGE_NOT_FOUND";
+        throw emptyErr;
+      }
       const loc = extractDocumentLocationFromMessage(rawMsg, rawMsg);
       if (loc) {
         return { message: rawMsg, rawMessage: rawMsg, location: loc };
@@ -1312,6 +2113,11 @@ async function reloadMessageByLocalMsgId(
         id: [{ _: "inputMessageID", id: Number(localMsgId) }]
       });
       const rawMsg = Array.isArray(res?.messages) ? res.messages[0] : null;
+      if (rawMsg && rawMsg._ === "messageEmpty") {
+        const emptyErr: any = new Error(`MESSAGE_NOT_FOUND (localMsgId=${localMsgId})`);
+        emptyErr.errorMessage = "MESSAGE_NOT_FOUND";
+        throw emptyErr;
+      }
       const loc = extractDocumentLocationFromMessage(rawMsg, rawMsg);
       if (loc) {
         return { message: rawMsg, rawMessage: rawMsg, location: loc };
@@ -1319,7 +2125,33 @@ async function reloadMessageByLocalMsgId(
     }
   }
 
-  throw new Error(`Nachricht localMsgId=${localMsgId} konnte nicht frisch geladen werden.`);
+  const notFoundErr: any = new Error(`MESSAGE_NOT_FOUND: Nachricht localMsgId=${localMsgId} konnte nicht frisch geladen werden.`);
+  notFoundErr.errorMessage = "MESSAGE_NOT_FOUND";
+  throw notFoundErr;
+}
+
+async function reloadMessageByLocalMsgId(
+  client: any,
+  mode: "bot_bridge" | "direct_mtproto",
+  peerChatId: string | number,
+  localMsgId: number,
+  opts?: { propagationRetry?: boolean }
+): Promise<{ message: any; rawMessage: any; location: InputDocumentLocationInfo }> {
+  const retryDelays = opts?.propagationRetry ? PROPAGATION_RETRY_DELAYS_MS : [];
+  let lastErr: any = null;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      return await reloadMessageByLocalMsgIdOnce(client, mode, peerChatId, localMsgId);
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt < retryDelays.length && isTelegramMessageNotFoundError(err)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, retryDelays[attempt]));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error(`MESSAGE_NOT_FOUND: localMsgId=${localMsgId}`);
 }
 
 // ============================================================================
@@ -1337,6 +2169,42 @@ export function parseTelegramChunkUri(uri: string): { sourceChatId: string; sour
   };
 }
 
+function isTelegramChannelAccessError(err: any): boolean {
+  const msg = String(err?.errorMessage || err?.message || err || "").toUpperCase();
+  return (
+    msg.includes("CHANNEL_PRIVATE") ||
+    msg.includes("CHAT_NOT_FOUND") ||
+    msg.includes("CHAT NOT FOUND") ||
+    msg.includes("PEER_ID_INVALID") ||
+    msg.includes("CHANNEL_INVALID") ||
+    msg.includes("CHAT_ID_INVALID") ||
+    msg.includes("USER_NOT_PARTICIPANT")
+  );
+}
+
+async function warmDirectChannelAccess(client: any, sourceChatId: string): Promise<void> {
+  const normalizedPeer = normalizeMtkrutoChatId(sourceChatId);
+  try {
+    if (typeof client.getChats === "function") {
+      await client.getChats({ limit: 100 });
+    } else if (typeof client.invoke === "function") {
+      await client.invoke({
+        _: "messages.getDialogs",
+        offset_date: 0,
+        offset_id: 0,
+        offset_peer: { _: "inputPeerEmpty" },
+        limit: 100,
+        hash: 0n
+      });
+    }
+  } catch (_loadChatsErr) {}
+  try {
+    if (typeof client.getChat === "function") {
+      await client.getChat(normalizedPeer);
+    }
+  } catch (_getChatErr) {}
+}
+
 async function resolveChunkViaDirectMtprotoChannel(
   client: any,
   sourceId: string,
@@ -1346,7 +2214,26 @@ async function resolveChunkViaDirectMtprotoChannel(
   sourceMessageId: number
 ): Promise<ResolvedChunkHandle> {
   // 0-Worker-Direkt-Fallback (direct_mtproto): Lädt direkt aus dem -100... Kanal per source_message_id (getMessages)
-  const loaded = await reloadMessageByLocalMsgId(client, "direct_mtproto", sourceChatId, sourceMessageId);
+  let loaded: { message: any; rawMessage: any; location: InputDocumentLocationInfo };
+  try {
+    loaded = await reloadMessageByLocalMsgId(client, "direct_mtproto", sourceChatId, sourceMessageId);
+  } catch (firstErr: any) {
+    // Bei CHANNEL_PRIVATE / Chat not found / fehlendem Access-Hash: automatisch Chat-Liste + getChat() nachladen und 1x wiederholen
+    await warmDirectChannelAccess(client, sourceChatId);
+    try {
+      loaded = await reloadMessageByLocalMsgId(client, "direct_mtproto", sourceChatId, sourceMessageId);
+    } catch (retryErr: any) {
+      if (isTelegramChannelAccessError(retryErr) || isTelegramChannelAccessError(firstErr)) {
+        const accessErr: any = new Error(
+          `Kein Zugriff auf den privaten Telegram-Speicherkanal (${sourceChatId}) im 0-Worker-Notfallmodus (CHANNEL_PRIVATE / Chat nicht gefunden). Bitte prüfe, ob dein Telegram-Konto Mitglied des Speicherkanals ist.`
+        );
+        accessErr.code = "CHANNEL_PRIVATE";
+        throw accessErr;
+      }
+      throw retryErr;
+    }
+  }
+
   const handle: ResolvedChunkHandle = {
     sourceId,
     chunkIndex,
@@ -1354,6 +2241,8 @@ async function resolveChunkViaDirectMtprotoChannel(
     sourceChatId,
     sourceMessageId,
     mode: "direct_mtproto",
+    botUsername: "",
+    botUserId: "",
     correlationTag: null,
     localMsgId: sourceMessageId,
     peerChatId: sourceChatId,
@@ -1402,6 +2291,10 @@ async function requestWorkerChunkDeliveryWithRetry(bodyPayload: Record<string, a
       } catch (_syncErr) {}
     }
 
+    if (lastResponse?.error === "BOT_CHAT_NOT_STARTED") {
+      return lastResponse;
+    }
+
     if (lastResponse?.error === "RATE_LIMITED" && attempt < 2) {
       const waitMs = Math.min(10_000, Math.max(500, Number(lastResponse.retry_after_ms || 1500)));
       await new Promise((r) => setTimeout(r, waitMs));
@@ -1419,9 +2312,21 @@ export async function ensureChunkMessageResolved(
   uri: string,
   opts?: { forceRedeliver?: boolean; isPreload?: boolean }
 ): Promise<ResolvedChunkHandle> {
+  const currentActiveBotKey = normalizeBotUsernameKey(
+    _vaultConfig?.active_bot_username || _lastActiveBotUsername
+  );
+  if (currentActiveBotKey) {
+    invalidateDeliveryCacheOnBotSwitch(currentActiveBotKey);
+  }
   const cacheKey = `${sourceId}::${chunkIndex}`;
   const cachedSync = _resolvedChunksSync.get(cacheKey);
-  if (opts?.forceRedeliver || (cachedSync && cachedSync.uri !== uri)) {
+  const botMismatch = Boolean(
+    cachedSync &&
+      cachedSync.mode === "bot_bridge" &&
+      currentActiveBotKey &&
+      normalizeBotUsernameKey(cachedSync.botUsername) !== currentActiveBotKey
+  );
+  if (opts?.forceRedeliver || botMismatch || (cachedSync && cachedSync.uri !== uri)) {
     _resolvedChunksMap.delete(cacheKey);
     _resolvedChunksSync.delete(cacheKey);
   } else {
@@ -1438,6 +2343,8 @@ export async function ensureChunkMessageResolved(
     const streamSource = _activeStreamSources.get(sourceId);
     const preferDirectMode =
       Boolean(config.serverless_direct_mode) || streamSource?.delivery_mode === "direct_mtproto";
+
+    let lastDirectErr: any = null;
 
     // Falls GUI lokal im 0-Worker-Direktmodus läuft -> erst direkt versuchen, bei fehlendem Kanalzugriff aber auf Bot-Bridge zurückfallen!
     if (preferDirectMode && sourceChatId.startsWith("-100")) {
@@ -1457,6 +2364,7 @@ export async function ensureChunkMessageResolved(
         return directHandle;
       } catch (_directErr) {
         if ((_directErr as any)?.name === "AbortError") throw _directErr;
+        lastDirectErr = _directErr;
         // Fallback auf Bot-Bridge, falls Nutzer keinen direkten Kanalzugriff hat und Worker erreichbar ist
       }
     }
@@ -1472,6 +2380,34 @@ export async function ensureChunkMessageResolved(
     let workerResponse = await requestWorkerChunkDeliveryWithRetry(
       opts?.forceRedeliver ? { ...baseBodyPayload, force_redeliver: true } : baseBodyPayload
     );
+
+    // 403 Forbidden: Bot-Chat wurde noch nicht mit /start geöffnet -> alten Bot-Cache invalidieren & 1-Klick-Dialog für neuen Bot anzeigen!
+    if (workerResponse?.error === "BOT_CHAT_NOT_STARTED" || workerResponse?._httpStatus === 403) {
+      const botUser = String(workerResponse?.bot_username || config.active_bot_username || "")
+        .replace(/^@/, "")
+        .trim();
+      if (botUser) {
+        invalidateDeliveryCacheOnBotSwitch(botUser);
+        if (_vaultConfig) {
+          _vaultConfig.active_bot_username = botUser;
+        }
+      }
+      if (workerResponse?.error === "BOT_CHAT_NOT_STARTED") {
+        const safeStartUrl = sanitizeTelegramBotStartUrl(workerResponse.bot_start_url, botUser);
+        if (!opts?.isPreload) {
+          showBotChatNotStartedDialog(safeStartUrl, botUser);
+        }
+        const botStartErr: any = new Error(
+          botUser
+            ? `Bot-Chat mit @${botUser} noch nicht gestartet. Bitte öffne @${botUser} in Telegram und tippe einmalig auf /start.`
+            : "Bot-Chat noch nicht gestartet. Bitte öffne den TelePort-Bot in Telegram und tippe einmalig auf /start."
+        );
+        botStartErr.code = "BOT_CHAT_NOT_STARTED";
+        botStartErr.bot_start_url = safeStartUrl;
+        botStartErr.bot_username = botUser;
+        throw botStartErr;
+      }
+    }
 
     // 0-Worker-Direkt-Fallback, falls Worker offline / nicht erreichbar ist und Kanal -100... lesbar ist
     if ((!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) && sourceChatId.startsWith("-100")) {
@@ -1491,16 +2427,21 @@ export async function ensureChunkMessageResolved(
         return directHandle;
       } catch (_directErr) {
         if ((_directErr as any)?.name === "AbortError") throw _directErr;
-        // Falls kein direkter Kanal-Lesezugriff besteht, ursprünglichen Fehler werfen
+        lastDirectErr = _directErr;
+        // Falls kein direkter Kanal-Lesezugriff besteht, klare deutsche Fehlermeldung weiterreichen
       }
     }
 
     if (!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) {
+      if (lastDirectErr && (lastDirectErr.code === "CHANNEL_PRIVATE" || !workerResponse)) {
+        throw lastDirectErr;
+      }
       throw new Error(workerResponse?.error || "POST /api/stream/request-chunk fehlgeschlagen.");
     }
 
     const resolveDeliveredMessage = async (resp: any): Promise<{
       correlationTag: string;
+      botUsername: string;
       botPeer: any;
       ringHit: RingBufferEntry | null;
     }> => {
@@ -1508,7 +2449,16 @@ export async function ensureChunkMessageResolved(
       const botUsername = String(resp.bot_username || config.active_bot_username || "")
         .replace(/^@/, "")
         .trim();
+      if (botUsername) {
+        invalidateDeliveryCacheOnBotSwitch(botUsername);
+        if (_vaultConfig) {
+          _vaultConfig.active_bot_username = botUsername;
+        }
+      }
       const peer = await resolveAndCacheDeliveryBotPeer(client, botUsername);
+      if (botUsername && peer?.id) {
+        invalidateDeliveryCacheOnBotSwitch(botUsername, peer.id);
+      }
 
       let hit: RingBufferEntry | null = null;
       const expectedBotChatId = peer?.id;
@@ -1527,11 +2477,25 @@ export async function ensureChunkMessageResolved(
         if (!hit) {
           hit = await scanLast10BotMessagesForTag(client, peer, tag);
         }
+        // 3. Kurzer DC-Propagation-Backoff-Retry (250ms -> 600ms -> 1200ms) direkt nach frischem copyMessage
+        if (!hit) {
+          for (const delayMs of PROPAGATION_RETRY_DELAYS_MS) {
+            await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+            pruneRingBuffer();
+            const delayedCached = getRingBufferEntryForTag(tag, expectedBotChatId);
+            if (ringBufferEntryMatchesExpectedBot(delayedCached, expectedBotChatId)) {
+              hit = delayedCached;
+              break;
+            }
+            hit = await scanLast10BotMessagesForTag(client, peer, tag);
+            if (hit) break;
+          }
+        }
       }
-      return { correlationTag: tag, botPeer: peer, ringHit: hit };
+      return { correlationTag: tag, botUsername, botPeer: peer, ringHit: hit };
     };
 
-    let { correlationTag, botPeer, ringHit } = await resolveDeliveredMessage(workerResponse);
+    let { correlationTag, botUsername, botPeer, ringHit } = await resolveDeliveredMessage(workerResponse);
 
     // Selbstheilung: Falls Worker reused=true lieferte, die Bot-Nachricht aber lokal/manuell gelöscht wurde -> 1x force_redeliver!
     if ((!ringHit || !(ringHit.localMsgId > 0)) && workerResponse.reused === true && !opts?.forceRedeliver) {
@@ -1539,17 +2503,42 @@ export async function ensureChunkMessageResolved(
         ...baseBodyPayload,
         force_redeliver: true
       });
+      if (redelivered?.error === "BOT_CHAT_NOT_STARTED") {
+        const botUser = String(redelivered.bot_username || config.active_bot_username || "")
+          .replace(/^@/, "")
+          .trim();
+        if (botUser) {
+          invalidateDeliveryCacheOnBotSwitch(botUser);
+          if (_vaultConfig) {
+            _vaultConfig.active_bot_username = botUser;
+          }
+        }
+        const safeStartUrl = sanitizeTelegramBotStartUrl(redelivered.bot_start_url, botUser);
+        if (!opts?.isPreload) {
+          showBotChatNotStartedDialog(safeStartUrl, botUser);
+        }
+        const botStartErr: any = new Error(
+          botUser
+            ? `Bot-Chat mit @${botUser} noch nicht gestartet. Bitte öffne @${botUser} in Telegram und tippe einmalig auf /start.`
+            : "Bot-Chat noch nicht gestartet. Bitte öffne den TelePort-Bot in Telegram und tippe einmalig auf /start."
+        );
+        botStartErr.code = "BOT_CHAT_NOT_STARTED";
+        botStartErr.bot_start_url = safeStartUrl;
+        botStartErr.bot_username = botUser;
+        throw botStartErr;
+      }
       if (redelivered && redelivered.ok && redelivered.correlation_tag) {
         workerResponse = redelivered;
         const retryRes = await resolveDeliveredMessage(redelivered);
         correlationTag = retryRes.correlationTag;
+        botUsername = retryRes.botUsername;
         botPeer = retryRes.botPeer;
         ringHit = retryRes.ringHit;
       }
     }
 
     if (!ringHit || !(ringHit.localMsgId > 0)) {
-      throw new Error(`Bot-Bridge Nachricht mit Tag ${correlationTag} nicht im Bot-Chat gefunden.`);
+      throw new Error(`MESSAGE_NOT_FOUND: Bot-Bridge Nachricht mit Tag ${correlationTag} nicht im Bot-Chat gefunden.`);
     }
 
     // Falls fileLocation noch nicht in der Ringpuffer-Nachricht extrahiert war, frisch über eigene localMsgId laden
@@ -1559,7 +2548,8 @@ export async function ensureChunkMessageResolved(
         client,
         "bot_bridge",
         botPeer.id || botPeer.username,
-        ringHit.localMsgId
+        ringHit.localMsgId,
+        { propagationRetry: workerResponse.reused !== true }
       );
       location = reloaded.location;
     }
@@ -1575,6 +2565,8 @@ export async function ensureChunkMessageResolved(
       sourceChatId,
       sourceMessageId,
       mode: "bot_bridge",
+      botUsername: normalizeBotUsernameKey(botUsername || botPeer?.username || config.active_bot_username),
+      botUserId: String(botPeer?.id || ""),
       correlationTag,
       localMsgId: ringHit.localMsgId, // AUSSCHLIESSLICH eigene localMsgId!
       peerChatId: botPeer.id || botPeer.username,
@@ -1700,6 +2692,11 @@ function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pro
   });
 }
 
+const _inFlightBlockSignalStates = new Map<
+  string,
+  { hasUnconstrainedCaller: boolean; signals: Set<AbortSignal> }
+>();
+
 async function executeSingleAlignedUploadGetFile(
   handle: ResolvedChunkHandle,
   alignedOffset: number,
@@ -1728,164 +2725,219 @@ async function executeSingleAlignedUploadGetFile(
   // In-Flight-Deduplizierung: Parallele Range-Requests & 80%-Preload teilen denselben 512-KB-RPC
   const existingInFlight = _inFlightBlockDownloads.get(blockCacheKey);
   if (existingInFlight) {
+    const existingSignalState = _inFlightBlockSignalStates.get(blockCacheKey);
+    if (existingSignalState) {
+      if (signal) {
+        existingSignalState.signals.add(signal);
+      } else {
+        existingSignalState.hasUnconstrainedCaller = true;
+      }
+    }
     return awaitWithAbortSignal(existingInFlight, signal);
   }
+
+  const signalState = {
+    hasUnconstrainedCaller: !signal,
+    signals: new Set<AbortSignal>(signal ? [signal] : [])
+  };
+  _inFlightBlockSignalStates.set(blockCacheKey, signalState);
+
+  const areAllRequestingSignalsAborted = (): boolean => {
+    if (signalState.hasUnconstrainedCaller) {
+      return false;
+    }
+    if (signalState.signals.size === 0) {
+      return false;
+    }
+    for (const s of signalState.signals) {
+      if (!s.aborted) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const downloadPromise = (async (): Promise<Uint8Array> => {
     const { client } = await ensureMtprotoClientConnectedAndAuthorized();
 
-    const MAX_ATTEMPTS = 5;
+    const MAX_ATTEMPTS = 6;
+    let botRedeliverAttempted = false;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      if (!_activeStreamSources.has(handle.sourceId)) {
+      if (!_activeStreamSources.has(handle.sourceId) || areAllRequestingSignalsAborted()) {
         throw new DOMException("Aborted", "AbortError");
       }
 
-    try {
-      const inputLocation = {
-        _: "inputDocumentFileLocation",
-        id: BigInt(handle.location.id),
-        access_hash: BigInt(handle.location.accessHash),
-        file_reference: handle.location.fileReference,
-        thumb_size: ""
-      };
+      const targetDcId = handle.location.dcId || 2;
+      let releaseDcSlot: (() => void) | null = null;
+      try {
+        const inputLocation = {
+          _: "inputDocumentFileLocation",
+          id: BigInt(handle.location.id),
+          access_hash: BigInt(handle.location.accessHash),
+          file_reference: handle.location.fileReference,
+          thumb_size: ""
+        };
 
-      // Natives @mtkruto/browser DC-Routing inkl. Download-Pool & auto export/importAuthorization
-      const invokeOpts = {
-        dc: resolveMtkrutoDc(handle.location.dcId || 2),
-        type: "download" as const
-      };
-      const res = await client.invoke(
-        {
-          _: "upload.getFile",
-          location: inputLocation,
-          offset: BigInt(alignedOffset),
-          limit: Number(limit),
-          precise: true,
-          cdn_supported: false
-        },
-        invokeOpts
-      );
+        // Pro-DC Concurrency-Limit (max. 3 parallele Fetches je DC) + DC-Routing
+        releaseDcSlot = await acquireDcDownloadSlot(targetDcId, signal);
+        const invokeOpts = {
+          dc: resolveMtkrutoDc(targetDcId),
+          type: "download" as const
+        };
+        const res = await client.invoke(
+          {
+            _: "upload.getFile",
+            location: inputLocation,
+            offset: BigInt(alignedOffset),
+            limit: Number(limit),
+            precise: true,
+            cdn_supported: false
+          },
+          invokeOpts
+        );
 
-      if (!res || (res._ && res._ !== "upload.file") || res.bytes == null) {
-        throw new Error(`Unerwartete upload.getFile Antwort: ${String(res?._ || "empty")}`);
-      }
-      const rawBytes = toBytesUint8(res.bytes);
-      if (rawBytes.byteLength > 0 && _activeStreamSources.has(handle.sourceId)) {
-        putBlockCache(blockCacheKey, rawBytes);
-      }
-      return rawBytes;
-    } catch (err: any) {
-      if (!_activeStreamSources.has(handle.sourceId) || err?.name === "AbortError") {
-        throw err?.name === "AbortError" ? err : new DOMException("Aborted", "AbortError");
-      }
-
-      const errMsg = String(err?.errorMessage || err?.error_message || err?.message || err || "");
-
-      // Widerrufene Telegram-Session sofort zurücksetzen, damit nächster Start sauber neu einloggt
-      if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/i.test(errMsg)) {
-        _myMtprotoUserId = "";
-        if (typeof client?.disconnect === "function") {
-          void Promise.resolve(client.disconnect()).catch(() => {});
+        if (!res || (res._ && res._ !== "upload.file") || res.bytes == null) {
+          throw new Error(`Unerwartete upload.getFile Antwort: ${String(res?._ || "empty")}`);
         }
-        throw err;
-      }
-
-      // Automatische Heilung #1: FILE_REFERENCE_EXPIRED -> Nachricht frisch über eigene localMsgId nachladen;
-      // falls sie per Worker-LRU-3 gelöscht wurde, Chunk-Handle invalidieren und per force_redeliver neu zustellen!
-      // In-Flight-Deduplizierung verhindert parallele doppelte force_redeliver-Aufrufe bei gleichzeitigen Range-Requests.
-      if (/FILE_REFERENCE_(?:EXPIRED|INVALID|EMPTY)/i.test(errMsg)) {
-        const refreshKey = `${handle.sourceId}::${handle.chunkIndex}`;
-        let refreshPromise = _chunkRefreshInFlight.get(refreshKey);
-        if (!refreshPromise) {
-          refreshPromise = (async (): Promise<ResolvedChunkHandle> => {
-            try {
-              const refreshed = await reloadMessageByLocalMsgId(
-                client,
-                handle.mode,
-                handle.peerChatId,
-                handle.localMsgId
-              );
-              handle.location = refreshed.location;
-              return handle;
-            } catch (reloadErr) {
-              if (handle.mode === "bot_bridge") {
-                const redelivered = await ensureChunkMessageResolved(
-                  handle.sourceId,
-                  handle.chunkIndex,
-                  handle.uri,
-                  { forceRedeliver: true }
-                );
-                handle.localMsgId = redelivered.localMsgId;
-                handle.peerChatId = redelivered.peerChatId;
-                handle.correlationTag = redelivered.correlationTag;
-                handle.location = redelivered.location;
-                return redelivered;
-              }
-              throw reloadErr;
-            }
-          })();
-          _chunkRefreshInFlight.set(refreshKey, refreshPromise);
-          void refreshPromise.finally(() => {
-            if (_chunkRefreshInFlight.get(refreshKey) === refreshPromise) {
-              _chunkRefreshInFlight.delete(refreshKey);
-            }
-          });
+        const rawBytes = toBytesUint8(res.bytes);
+        if (rawBytes.byteLength > 0 && _activeStreamSources.has(handle.sourceId)) {
+          putBlockCache(blockCacheKey, rawBytes);
         }
-        const healed = await refreshPromise;
-        handle.localMsgId = healed.localMsgId;
-        handle.peerChatId = healed.peerChatId;
-        handle.correlationTag = healed.correlationTag;
-        handle.location = healed.location;
-        continue;
-      }
+        return rawBytes;
+      } catch (err: any) {
+        if (releaseDcSlot) {
+          releaseDcSlot();
+          releaseDcSlot = null;
+        }
+        if (
+          !_activeStreamSources.has(handle.sourceId) ||
+          areAllRequestingSignalsAborted() ||
+          err?.name === "AbortError"
+        ) {
+          throw err?.name === "AbortError" ? err : new DOMException("Aborted", "AbortError");
+        }
 
-      // Automatische Heilung #2: DC-Wechsel (FILE_MIGRATE_X) über MTKrutos natives invoke({ dc, type: "download" })
-      const migrateDcFromProp =
-        typeof err?.dc === "number" && err.dc > 0 && /MIGRATE/i.test(errMsg) ? err.dc : 0;
-      const migrateMatch = errMsg.match(/FILE_MIGRATE_(\d+)/i);
-      const newDcId = migrateDcFromProp || (migrateMatch && migrateMatch[1] ? parseInt(migrateMatch[1], 10) : 0);
-      if (newDcId > 0) {
-        handle.location.dcId = newDcId;
-        continue;
-      }
+        const errMsg = String(err?.errorMessage || err?.error_message || err?.message || err || "");
 
-      // Flood-Wait-Behandlung (FLOOD_WAIT_X)
-      const floodSecFromProp = typeof err?.seconds === "number" && err.seconds > 0 ? err.seconds : 0;
-      const floodMatch = errMsg.match(/FLOOD_WAIT_(\d+)/i);
-      const rawWaitSec = floodSecFromProp || (floodMatch && floodMatch[1] ? parseInt(floodMatch[1], 10) : 0);
-      if (rawWaitSec > 0) {
-        const waitMs = Math.min(15, Math.max(1, rawWaitSec)) * 1000;
-        const deadline = Date.now() + waitMs;
-        while (Date.now() < deadline) {
-          if (!_activeStreamSources.has(handle.sourceId)) {
-            throw new DOMException("Aborted", "AbortError");
+        // Widerrufene Telegram-Session sofort zurücksetzen, damit nächster Start sauber neu einloggt
+        if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/i.test(errMsg)) {
+          _myMtprotoUserId = "";
+          _dcAuthCache.clear();
+          if (typeof client?.disconnect === "function") {
+            void Promise.resolve(client.disconnect()).catch(() => {});
           }
-          const stepMs = Math.min(250, Math.max(10, deadline - Date.now()));
-          await new Promise<void>((resolve) => setTimeout(resolve, stepMs));
+          throw err;
         }
-        continue;
-      }
 
-      // Nicht-heilbare permanente Fehler sofort abbrechen (keine sinnlosen Retries)
-      if (
-        /LOCATION_INVALID|OFFSET_INVALID|LIMIT_INVALID|CHANNEL_PRIVATE|Unerwartete upload\.getFile Antwort/i.test(
-          errMsg
-        )
-      ) {
-        throw err;
-      }
+        // Automatische Heilung #1: FILE_REFERENCE_EXPIRED / MESSAGE_ID_INVALID -> frische file_reference
+        // über messages.getMessages nachladen; bei MESSAGE_ID_INVALID einmalig neu beim Bot anfordern!
+        const isFileRefExpired = /FILE_REFERENCE_(?:EXPIRED|INVALID|EMPTY)/i.test(errMsg);
+        const isMessageIdInvalid = /MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(errMsg);
+        if (isFileRefExpired || (isMessageIdInvalid && handle.mode === "bot_bridge" && !botRedeliverAttempted)) {
+          const refreshKey = `${handle.sourceId}::${handle.chunkIndex}`;
+          let refreshPromise = _chunkRefreshInFlight.get(refreshKey);
+          if (!refreshPromise) {
+            refreshPromise = (async (): Promise<ResolvedChunkHandle> => {
+              if (!isMessageIdInvalid) {
+                try {
+                  const refreshed = await reloadMessageByLocalMsgId(
+                    client,
+                    handle.mode,
+                    handle.peerChatId,
+                    handle.localMsgId,
+                    { propagationRetry: false }
+                  );
+                  handle.location = refreshed.location;
+                  return handle;
+                } catch (reloadErr: any) {
+                  if (handle.mode !== "bot_bridge" || botRedeliverAttempted) {
+                    throw reloadErr;
+                  }
+                }
+              }
+              // Einmaliger Bot-Redeliver (z. B. nach MESSAGE_ID_INVALID oder gelöschter Bot-Nachricht)
+              botRedeliverAttempted = true;
+              const redelivered = await ensureChunkMessageResolved(
+                handle.sourceId,
+                handle.chunkIndex,
+                handle.uri,
+                { forceRedeliver: true }
+              );
+              handle.localMsgId = redelivered.localMsgId;
+              handle.peerChatId = redelivered.peerChatId;
+              handle.correlationTag = redelivered.correlationTag;
+              handle.location = redelivered.location;
+              return redelivered;
+            })();
+            _chunkRefreshInFlight.set(refreshKey, refreshPromise);
+            void refreshPromise.finally(() => {
+              if (_chunkRefreshInFlight.get(refreshKey) === refreshPromise) {
+                _chunkRefreshInFlight.delete(refreshKey);
+              }
+            });
+          }
+          const healed = await refreshPromise;
+          handle.localMsgId = healed.localMsgId;
+          handle.peerChatId = healed.peerChatId;
+          handle.correlationTag = healed.correlationTag;
+          handle.location = healed.location;
+          continue;
+        }
 
-      if (attempt === MAX_ATTEMPTS - 1) throw err;
+        // Automatische Heilung #2: DC-Wechsel (FILE_MIGRATE_X) via auth.exportAuthorization / auth.importAuthorization + DC-Cache
+        const migrateDcFromProp =
+          typeof err?.dc === "number" && err.dc > 0 && /MIGRATE/i.test(errMsg) ? err.dc : 0;
+        const migrateMatch = errMsg.match(/FILE_MIGRATE_(\d+)/i);
+        const newDcId = migrateDcFromProp || (migrateMatch && migrateMatch[1] ? parseInt(migrateMatch[1], 10) : 0);
+        if (newDcId > 0) {
+          handle.location.dcId = newDcId;
+          await ensureDcAuthorizedAndCached(client, newDcId);
+          continue;
+        }
+
+        // Flood-Wait-Behandlung (FLOOD_WAIT_X)
+        const floodSecFromProp = typeof err?.seconds === "number" && err.seconds > 0 ? err.seconds : 0;
+        const floodMatch = errMsg.match(/FLOOD_WAIT_(\d+)/i);
+        const rawWaitSec = floodSecFromProp || (floodMatch && floodMatch[1] ? parseInt(floodMatch[1], 10) : 0);
+        if (rawWaitSec > 0) {
+          const waitMs = Math.min(15, Math.max(1, rawWaitSec)) * 1000;
+          const deadline = Date.now() + waitMs;
+          while (Date.now() < deadline) {
+            if (!_activeStreamSources.has(handle.sourceId) || areAllRequestingSignalsAborted()) {
+              throw new DOMException("Aborted", "AbortError");
+            }
+            const stepMs = Math.min(250, Math.max(10, deadline - Date.now()));
+            await new Promise<void>((resolve) => setTimeout(resolve, stepMs));
+          }
+          continue;
+        }
+
+        // Nicht-heilbare permanente Fehler sofort abbrechen (keine sinnlosen Retries)
+        if (
+          /LOCATION_INVALID|OFFSET_INVALID|LIMIT_INVALID|CHANNEL_PRIVATE|Unerwartete upload\.getFile Antwort/i.test(
+            errMsg
+          )
+        ) {
+          throw err;
+        }
+
+        if (attempt === MAX_ATTEMPTS - 1) throw err;
+      } finally {
+        if (releaseDcSlot) {
+          releaseDcSlot();
+          releaseDcSlot = null;
+        }
+      }
     }
-  }
 
-  throw new Error(`upload.getFile nach ${MAX_ATTEMPTS} Versuchen fehlgeschlagen.`);
+    throw new Error(`upload.getFile nach ${MAX_ATTEMPTS} Versuchen fehlgeschlagen.`);
   })();
 
   _inFlightBlockDownloads.set(blockCacheKey, downloadPromise);
   void downloadPromise.finally(() => {
     if (_inFlightBlockDownloads.get(blockCacheKey) === downloadPromise) {
       _inFlightBlockDownloads.delete(blockCacheKey);
+      _inFlightBlockSignalStates.delete(blockCacheKey);
     }
   });
   return awaitWithAbortSignal(downloadPromise, signal);
@@ -2013,6 +3065,15 @@ export async function downloadChunkByteRange(params: {
 // 10. SERVICE-WORKER MESSAGE-BRIDGE (`sw.js` <-> `tma-vault.ts`)
 // ============================================================================
 export function bindServiceWorkerStreamBridge(): void {
+  if (typeof window !== "undefined" && Boolean((window as any).TelePortNative)) {
+    // In Android-WebView niemals Service Worker binden/registrieren (TeleportOfflineShellManager.kt ist autoritativ)
+    if (typeof navigator !== "undefined" && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === "function") {
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        for (const r of regs) r.unregister().catch(() => {});
+      }).catch(() => {});
+    }
+    return;
+  }
   if (_swBridgeBound || typeof navigator === "undefined" || !navigator.serviceWorker) return;
   _swBridgeBound = true;
 
@@ -2021,18 +3082,42 @@ export function bindServiceWorkerStreamBridge(): void {
     if (!data || typeof data !== "object") return;
     const replyPort = event.ports && event.ports[0];
 
-    // 1. Stateless Meta-Recovery nach 30s SW-Sleep (Safari / Chrome MV3)
-    if (data.type === "TP_GET_STREAM_META") {
+    // 1. Stateless Rehydration-Handshake nach >30s SW-Idle-Kill (Safari / Chrome / PWA)
+    if (data.type === "TP_REHYDRATE_STREAM" || data.type === "TP_GET_STREAM_META") {
       const streamId = String(data.streamId || "").trim();
       const source = _activeStreamSources.get(streamId) || null;
+      const responsePayload = source
+        ? {
+            ok: true,
+            type: "TP_REHYDRATE_STREAM_RESPONSE",
+            streamId,
+            source,
+            stream_enc: source.stream_enc,
+            stream_key: source.stream_key,
+            stream_iv: source.stream_iv,
+            orig_mime_type: source.orig_mime_type,
+            total_size: source.total_size,
+            chunks: source.chunks
+          }
+        : { ok: false, error: "Stream meta not found" };
+
       if (replyPort) {
         try {
-          replyPort.postMessage(source ? { ok: true, source } : { error: "Stream meta not found" });
+          replyPort.postMessage(responsePayload);
         } finally {
           try {
             replyPort.close();
           } catch (_e) {}
         }
+      } else if (source) {
+        try {
+          const targetSw = (event.source as any) || navigator.serviceWorker.controller;
+          targetSw?.postMessage({
+            type: "TP_REGISTER_STREAM",
+            streamId,
+            source
+          });
+        } catch (_e) {}
       }
       return;
     }
@@ -2087,7 +3172,83 @@ export function bindServiceWorkerStreamBridge(): void {
   });
 }
 
+function showOpenInBrowserRequiredDialog(): void {
+  const win = typeof window !== "undefined" ? (window as any) : null;
+  if (win && typeof win.showTelePortBrowserStreamRequiredDialogClient === "function") {
+    try {
+      win.showTelePortBrowserStreamRequiredDialogClient();
+      return;
+    } catch (_e) {}
+  }
+  const msg =
+    "Verschlüsseltes Web-Streaming benötigt einen aktiven Service Worker, der in dieser eingeschränkten In-App-Ansicht (z. B. iOS Telegram Mini App) nicht verfügbar ist. Bitte öffne TelePort direkt im Browser.";
+  showTelePortBanner(msg, "warn");
+  if (typeof document === "undefined") return;
+  try {
+    const existing = document.getElementById("tpVaultOpenBrowserModal");
+    if (existing) existing.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "tpVaultOpenBrowserModal";
+    overlay.style.cssText =
+      "position:fixed;inset:0;z-index:2147483646;background:rgba(2,6,23,0.82);display:flex;align-items:center;justify-content:center;padding:18px;";
+    const card = document.createElement("div");
+    card.style.cssText =
+      "max-width:440px;width:100%;padding:20px;border-radius:16px;background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,-apple-system,sans-serif;";
+    const title = document.createElement("div");
+    title.style.cssText = "font-size:17px;font-weight:800;margin-bottom:10px;color:#38bdf8;";
+    title.textContent = "Browser-Streaming nicht verfügbar";
+    const body = document.createElement("p");
+    body.style.cssText = "font-size:13.5px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+    body.textContent = msg;
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;";
+    const href = String(window?.location?.href || "/");
+    const safeHref = /^https?:\/\//i.test(href) ? href : "/";
+    const openLink = document.createElement("a");
+    openLink.href = safeHref;
+    openLink.target = "_blank";
+    openLink.rel = "noopener noreferrer";
+    openLink.textContent = "Im Browser öffnen";
+    openLink.style.cssText =
+      "display:inline-flex;align-items:center;justify-content:center;padding:10px 16px;border-radius:10px;background:#0ea5e9;color:#082f49;font-weight:800;font-size:13.5px;text-decoration:none;cursor:pointer;";
+    openLink.addEventListener("click", (ev) => {
+      const tgApp = win?.Telegram?.WebApp;
+      if (tgApp && typeof tgApp.openLink === "function" && /^https?:\/\//i.test(safeHref)) {
+        ev.preventDefault();
+        try {
+          tgApp.openLink(safeHref);
+        } catch (_e) {}
+      }
+      overlay.remove();
+    });
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "Schließen";
+    closeBtn.style.cssText =
+      "padding:10px 14px;border-radius:10px;background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);font-weight:700;font-size:13px;cursor:pointer;";
+    closeBtn.addEventListener("click", () => overlay.remove());
+    actions.appendChild(openLink);
+    actions.appendChild(closeBtn);
+    card.appendChild(title);
+    card.appendChild(body);
+    card.appendChild(actions);
+    overlay.appendChild(card);
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  } catch (_e) {}
+}
+
 async function waitForServiceWorkerReadyWithTimeout(timeoutMs = 3500): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window !== "undefined" && Boolean((window as any).TelePortNative)) {
+    if (typeof navigator !== "undefined" && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === "function") {
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        for (const r of regs) r.unregister().catch(() => {});
+      }).catch(() => {});
+    }
+    return null;
+  }
   if (typeof navigator === "undefined" || !navigator.serviceWorker) return null;
   try {
     const existingReg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
@@ -2113,36 +3274,20 @@ async function registerStreamWithServiceWorker(source: TelePortStreamSource): Pr
   _activeStreamSources.set(source.source_id, source);
   bindServiceWorkerStreamBridge();
 
-  if (typeof navigator === "undefined" || !navigator.serviceWorker) {
-    const msg = "Dieser Browser unterstützt keinen Service Worker für verschlüsselte Web-Streams.";
-    showTelePortBanner(msg, "error");
-    throw new Error(msg);
+  if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
+    showOpenInBrowserRequiredDialog();
+    throw new Error(
+      "Aktiver Service Worker fehlt (z. B. eingeschränkte Telegram Mini App) – bitte TelePort im Browser öffnen."
+    );
   }
 
   const reg = await waitForServiceWorkerReadyWithTimeout(3500);
   const sw = navigator.serviceWorker.controller || reg?.active;
-  if (!sw) {
-    const msg = "Streaming-Service-Worker ist nicht aktiv – bitte Seite einmal neu laden.";
-    showTelePortBanner(msg, "warn");
-    throw new Error(msg);
-  }
-
-  // Falls Tab nach Hard-Reload noch nicht vom Service Worker kontrolliert wird, kurz auf controllerchange warten
-  if (!navigator.serviceWorker.controller) {
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        clearTimeout(t);
-        navigator.serviceWorker.removeEventListener("controllerchange", done);
-        resolve();
-      };
-      const t = setTimeout(done, 1200);
-      navigator.serviceWorker.addEventListener("controllerchange", done, { once: true });
-    });
-    if (!navigator.serviceWorker.controller) {
-      const msg = "Streaming-Service-Worker kontrolliert diesen Tab noch nicht (Hard-Reload?) – bitte Seite einmal normal neu laden.";
-      showTelePortBanner(msg, "warn");
-      throw new Error(msg);
-    }
+  if (!sw || !Boolean(navigator.serviceWorker?.controller)) {
+    showOpenInBrowserRequiredDialog();
+    throw new Error(
+      "Aktiver Service Worker fehlt – bitte TelePort im Browser öffnen."
+    );
   }
 
   // Nach controllerchange stets den aktuell kontrollierenden Service Worker ansprechen
@@ -2299,35 +3444,104 @@ function base64UrlEncodeBytes(bytes: Uint8Array): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function promptEmergencyVaultConfigModalIfNeeded(): Promise<TelePortVaultConfig | null> {
+async function promptCustomTgApiCredentialsModal(opts?: {
+  botUsernameHint?: string;
+  workerReachable?: boolean;
+}): Promise<TelePortVaultConfig | null> {
   if (typeof document === "undefined") return null;
   document.getElementById("tpEmergencyVaultConfigOverlay")?.remove();
   return new Promise((resolve) => {
+    const existingCustom = getCustomTgApiCredentials();
     const overlay = document.createElement("div");
     overlay.id = "tpEmergencyVaultConfigOverlay";
     overlay.style.cssText =
-      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.88);backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:16px;";
+      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.9);backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:16px;";
+    const introText = opts?.workerReachable === false
+      ? "Server aktuell nicht erreichbar. Hinterlege deine eigenen Telegram API-Daten strikt lokal in diesem Browser, um Telegram Direct-Stream zu starten."
+      : "Auf diesem Server sind keine Telegram API-Zugangsdaten hinterlegt. Hinterlege deine eigenen Telegram API-Daten — sie werden ausschließlich lokal im Browser gespeichert und niemals an den Server gesendet.";
     overlay.innerHTML = `
-      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:14px;max-width:420px;width:100%;padding:18px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,0.8)">
-        <div style="font-size:15px;font-weight:800;margin-bottom:6px;color:#38bdf8">🛡️ Lokales 0-Worker Notfall-Profil</div>
-        <div style="font-size:12px;color:#94a3b8;margin-bottom:12px">
-          Kein Cloudflare-Worker erreichbar. Für den direkten serverlosen MTProto-Modus (<code>direct_mtproto</code>) wird dein lokales Telegram-API-Profil verschlüsselt im Browser hinterlegt.
+      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.48);border-radius:16px;max-width:460px;width:100%;padding:20px;color:#f8fafc;box-shadow:0 24px 60px rgba(0,0,0,0.85)">
+        <div style="font-size:15.5px;font-weight:800;margin-bottom:6px;color:#38bdf8">🔑 Eigene Telegram API-ID &amp; API-Hash</div>
+        <div style="font-size:12px;color:#cbd5e1;line-height:1.45;margin-bottom:10px">${escapeHtml(introText)}</div>
+        <div style="background:rgba(30,41,59,0.75);border:1px solid rgba(56,189,248,0.25);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:11.5px;color:#cbd5e1;line-height:1.5">
+          <div style="font-weight:700;color:#e2e8f0;margin-bottom:4px">So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:</div>
+          <div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline">https://my.telegram.org</a> und melde dich an.</div>
+          <div>2. Tippe auf <b>API development tools</b> und erstelle eine neue App (Name beliebig).</div>
+          <div>3. Kopiere <b>App api_id</b> (nur Ziffern) und <b>App api_hash</b> (32 Hex-Zeichen) unten hinein.</div>
         </div>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
-          <input id="tpEmergApiIdInp" type="number" placeholder="Telegram api_id" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:8px;font-size:13px" />
-          <input id="tpEmergApiHashInp" type="password" placeholder="Telegram api_hash" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:8px;font-size:13px" />
-          <input id="tpEmergBotUserInp" type="text" placeholder="Delivery-Bot @username (optional bei Direkt-Kanal)" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:8px;font-size:13px" />
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px">
+          <label style="font-size:11.5px;color:#cbd5e1">Telegram API-ID (4–12 Ziffern):</label>
+          <input id="tpEmergApiIdInp" type="text" inputmode="numeric" autocomplete="off" value="${existingCustom ? escapeHtml(String(existingCustom.custom_tg_api_id)) : ""}" placeholder="z. B. 12345678" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px" />
+          <label style="font-size:11.5px;color:#cbd5e1">Telegram API-Hash (32 Hex-Zeichen):</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input id="tpEmergApiHashInp" type="password" autocomplete="off" value="${existingCustom ? escapeHtml(existingCustom.custom_tg_api_hash) : ""}" placeholder="32-stelliger Hex-Hash (a–f, 0–9)" style="flex:1;background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px;font-family:monospace" />
+            <button type="button" id="tpEmergHashToggleBtn" style="background:#1e293b;border:1px solid #475569;color:#e2e8f0;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
+          </div>
+          ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:8px;font-size:12.5px" />` : ""}
         </div>
-        <div id="tpEmergErrMsg" style="font-size:12px;color:#fb7185;min-height:16px;margin-bottom:8px"></div>
+        <div id="tpEmergValidationMsg" style="font-size:11.5px;color:#94a3b8;min-height:18px;margin-bottom:10px"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="button" id="tpEmergCancelBtn" style="background:#1e293b;border:1px solid #475569;color:#cbd5e1;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:12.5px">Abbrechen</button>
-          <button type="button" id="tpEmergSaveBtn" style="background:#0284c7;border:none;color:#fff;padding:7px 14px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">Verschlüsselt speichern</button>
+          <button type="button" id="tpEmergCancelBtn" style="background:#1e293b;border:1px solid #475569;color:#cbd5e1;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:12.5px">Abbrechen</button>
+          <button type="button" id="tpEmergSaveBtn" style="background:#0284c7;border:none;color:#fff;padding:8px 15px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">Lokal speichern &amp; weiter</button>
         </div>
       </div>
     `;
     document.body.appendChild(overlay);
 
-    const errEl = overlay.querySelector("#tpEmergErrMsg") as HTMLElement | null;
+    const idInp = overlay.querySelector("#tpEmergApiIdInp") as HTMLInputElement;
+    const hashInp = overlay.querySelector("#tpEmergApiHashInp") as HTMLInputElement;
+    const hashToggleBtn = overlay.querySelector("#tpEmergHashToggleBtn") as HTMLButtonElement | null;
+    const valMsgEl = overlay.querySelector("#tpEmergValidationMsg") as HTMLElement | null;
+    const saveBtn = overlay.querySelector("#tpEmergSaveBtn") as HTMLButtonElement | null;
+
+    const updateLiveValidation = () => {
+      const rawId = String(idInp?.value || "").trim();
+      const rawHash = String(hashInp?.value || "").trim();
+      const idValid = TG_API_ID_REGEX.test(rawId);
+      const hashValid = TG_API_HASH_REGEX.test(rawHash);
+      if (idInp) idInp.style.borderColor = !rawId ? "#334155" : idValid ? "#10b981" : "#f43f5e";
+      if (hashInp) hashInp.style.borderColor = !rawHash ? "#334155" : hashValid ? "#10b981" : "#f43f5e";
+      const allValid = idValid && hashValid;
+      if (saveBtn) {
+        saveBtn.disabled = !allValid;
+        saveBtn.style.opacity = allValid ? "1" : "0.55";
+      }
+      if (valMsgEl) {
+        if (!rawId && !rawHash) {
+          valMsgEl.style.color = "#94a3b8";
+          valMsgEl.textContent = "API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.";
+        } else if (!idValid) {
+          valMsgEl.style.color = "#fb7185";
+          valMsgEl.textContent = "API-ID ungültig: Bitte 4 bis 12 Ziffern ohne Leerzeichen eingeben.";
+        } else if (!hashValid) {
+          valMsgEl.style.color = "#fb7185";
+          valMsgEl.textContent = `API-Hash ungültig: Exakt 32 Hex-Zeichen erwartet (aktuell ${rawHash.length}).`;
+        } else {
+          valMsgEl.style.color = "#34d399";
+          valMsgEl.textContent = "✅ Format gültig — bereit zum lokalen Speichern.";
+        }
+      }
+      return allValid;
+    };
+
+    idInp?.addEventListener("input", updateLiveValidation);
+    hashInp?.addEventListener("input", updateLiveValidation);
+    idInp?.addEventListener("blur", () => {
+      idInp.value = idInp.value.trim();
+      updateLiveValidation();
+    });
+    hashInp?.addEventListener("blur", () => {
+      hashInp.value = hashInp.value.trim();
+      updateLiveValidation();
+    });
+    hashToggleBtn?.addEventListener("click", () => {
+      if (!hashInp) return;
+      const isPwd = hashInp.type === "password";
+      hashInp.type = isPwd ? "text" : "password";
+      hashToggleBtn.textContent = isPwd ? "🙈" : "👁️";
+    });
+    updateLiveValidation();
+
     const finish = (val: TelePortVaultConfig | null) => {
       window.removeEventListener("keydown", onEsc);
       overlay.remove();
@@ -2344,24 +3558,31 @@ async function promptEmergencyVaultConfigModalIfNeeded(): Promise<TelePortVaultC
     overlay.querySelector("#tpEmergCancelBtn")?.addEventListener("click", () => {
       finish(null);
     });
-    const saveBtn = overlay.querySelector("#tpEmergSaveBtn") as HTMLButtonElement | null;
-    saveBtn?.addEventListener("click", () => {
-      const apiId = Number((overlay.querySelector("#tpEmergApiIdInp") as HTMLInputElement)?.value || 0);
-      const apiHash = String((overlay.querySelector("#tpEmergApiHashInp") as HTMLInputElement)?.value || "").trim();
-      const botUser = String((overlay.querySelector("#tpEmergBotUserInp") as HTMLInputElement)?.value || "")
-        .replace(/^@/, "")
-        .trim();
-      if (!(apiId > 0) || apiHash.length < 16) {
-        if (errEl) {
-          errEl.textContent = "Bitte gültige numerische api_id und api_hash (mind. 16 Zeichen) eingeben.";
+    saveBtn?.addEventListener("click", async () => {
+      const cleanId = String(idInp?.value || "").trim();
+      const cleanHash = String(hashInp?.value || "").trim();
+      idInp.value = cleanId;
+      hashInp.value = cleanHash;
+      if (!updateLiveValidation()) return;
+
+      const saveRes = await setCustomTgApiCredentials(cleanId, cleanHash);
+      if (!saveRes.ok || !saveRes.custom_tg_api_id) {
+        if (valMsgEl) {
+          valMsgEl.style.color = "#fb7185";
+          valMsgEl.textContent = saveRes.error || "Speichern fehlgeschlagen.";
         }
         return;
       }
+      const botUserInput = String((overlay.querySelector("#tpEmergBotUserInp") as HTMLInputElement)?.value || "")
+        .replace(/^@/, "")
+        .trim();
       finish({
-        api_id: apiId,
-        api_hash: apiHash,
-        active_bot_username: botUser,
-        serverless_direct_mode: true
+        api_id: saveRes.custom_tg_api_id,
+        api_hash: cleanHash,
+        active_bot_username: botUserInput || opts?.botUsernameHint || "",
+        serverless_direct_mode: opts?.workerReachable === false,
+        credential_source: "custom",
+        server_tg_api_configured: _serverVaultConfigSnapshot.tg_api_configured
       });
     });
     ["#tpEmergApiIdInp", "#tpEmergApiHashInp", "#tpEmergBotUserInp"].forEach((sel) => {
@@ -2372,6 +3593,7 @@ async function promptEmergencyVaultConfigModalIfNeeded(): Promise<TelePortVaultC
         }
       });
     });
+    setTimeout(() => idInp?.focus(), 40);
   });
 }
 
@@ -2396,19 +3618,29 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
     };
 
+    const customCreds = getCustomTgApiCredentials();
+    const isCustomActive = Boolean(customCreds);
+    const activeSourceBadge = isCustomActive
+      ? `<span style="display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(56,189,248,0.18);color:#38bdf8;border:1px solid rgba(56,189,248,0.4)">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
+      : `<span style="display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35)">Server-API aktiv</span>`;
+
     const overlay = document.createElement("div");
     overlay.id = "tpMtprotoLoginModalOverlay";
     overlay.style.cssText =
-      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.9);backdrop-filter:blur(12px);display:flex;align-items:center;justify-content:center;padding:16px;";
+      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.9);backdrop-filter:blur(12px);display:flex;align-items:center;justify-content:center;padding:16px;overflow-y:auto;";
 
     overlay.innerHTML = `
-      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:16px;max-width:430px;width:100%;padding:20px;color:#f8fafc;box-shadow:0 24px 60px rgba(0,0,0,0.85)">
+      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:16px;max-width:440px;width:100%;padding:20px;color:#f8fafc;box-shadow:0 24px 60px rgba(0,0,0,0.85)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
           <div style="font-size:16px;font-weight:800;color:#f8fafc">🔐 Einmaliger TelePort MTProto-Login</div>
           <button type="button" id="tpLoginCloseBtn" style="background:transparent;border:none;color:#94a3b8;font-size:18px;cursor:pointer">✕</button>
         </div>
-        <div style="font-size:12px;color:#94a3b8;margin-bottom:14px">
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px">
           Für 200-MB-Direktstreams im Browser verbindet sich dein Tab direkt per WebSocket + WebCrypto mit Telegram. Die Session bleibt lokal in IndexedDB gespeichert.
+        </div>
+        <div style="margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          ${activeSourceBadge}
+          ${isCustomActive ? `<button type="button" id="tpLoginClearByoBtn" style="background:rgba(244,63,94,0.16);border:1px solid rgba(244,63,94,0.45);color:#fda4af;padding:4px 9px;border-radius:7px;font-size:11px;font-weight:700;cursor:pointer">Eigene API-Daten entfernen</button>` : ""}
         </div>
 
         <div style="display:flex;gap:6px;margin-bottom:14px">
@@ -2441,10 +3673,93 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
           <button type="button" id="tpVerify2faBtn" style="width:100%;background:#059669;border:none;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer">2FA-Passwort bestätigen</button>
         </div>
 
+        <details id="tpLoginByoDetails" style="margin-top:12px;border-top:1px solid rgba(148,163,184,0.2);padding-top:10px">
+          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#94a3b8;user-select:none">⚙️ Eigene Telegram API-Daten verwenden (Erweitert)</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:7px">
+            <div style="font-size:11px;color:#94a3b8;line-height:1.45">
+              1. <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline">https://my.telegram.org</a> öffnen &amp; anmelden → 2. <b>API development tools</b> → 3. <b>api_id</b> &amp; <b>api_hash</b> kopieren. Bleibt strikt lokal im Browser. Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login.
+            </div>
+            <input id="tpLoginByoApiIdInp" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;background:#1e293b;border:1px solid #334155;color:#fff;padding:7px 10px;border-radius:8px;font-size:12.5px" />
+            <div style="display:flex;gap:6px;align-items:center">
+              <input id="tpLoginByoApiHashInp" type="password" autocomplete="off" value="${customCreds ? escapeHtml(customCreds.custom_tg_api_hash) : ""}" placeholder="API-Hash (32 Hex-Zeichen)" style="flex:1;background:#1e293b;border:1px solid #334155;color:#fff;padding:7px 10px;border-radius:8px;font-size:12.5px;font-family:monospace" />
+              <button type="button" id="tpLoginByoHashToggleBtn" style="background:#1e293b;border:1px solid #475569;color:#e2e8f0;padding:6px 9px;border-radius:8px;cursor:pointer;font-size:11.5px">👁️</button>
+            </div>
+            <div id="tpLoginByoValMsg" style="font-size:11px;color:#94a3b8;min-height:15px"></div>
+            <button type="button" id="tpLoginByoSaveBtn" style="background:#0284c7;border:none;color:#fff;padding:7px 12px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer">Eigene API-Daten lokal speichern &amp; neu verbinden</button>
+          </div>
+        </details>
+
         <div id="tpLoginStatusMsg" style="margin-top:10px;font-size:12px;color:#38bdf8;min-height:18px"></div>
       </div>
     `;
     document.body.appendChild(overlay);
+
+    const byoIdInp = overlay.querySelector("#tpLoginByoApiIdInp") as HTMLInputElement | null;
+    const byoHashInp = overlay.querySelector("#tpLoginByoApiHashInp") as HTMLInputElement | null;
+    const byoValEl = overlay.querySelector("#tpLoginByoValMsg") as HTMLElement | null;
+    const byoSaveBtn = overlay.querySelector("#tpLoginByoSaveBtn") as HTMLButtonElement | null;
+    const validateByoInline = () => {
+      const idVal = String(byoIdInp?.value || "").trim();
+      const hashVal = String(byoHashInp?.value || "").trim();
+      const okId = TG_API_ID_REGEX.test(idVal);
+      const okHash = TG_API_HASH_REGEX.test(hashVal);
+      if (byoIdInp) byoIdInp.style.borderColor = !idVal ? "#334155" : okId ? "#10b981" : "#f43f5e";
+      if (byoHashInp) byoHashInp.style.borderColor = !hashVal ? "#334155" : okHash ? "#10b981" : "#f43f5e";
+      if (byoSaveBtn) {
+        byoSaveBtn.disabled = !(okId && okHash);
+        byoSaveBtn.style.opacity = okId && okHash ? "1" : "0.55";
+      }
+      if (byoValEl) {
+        if (!idVal && !hashVal) {
+          byoValEl.style.color = "#94a3b8";
+          byoValEl.textContent = "";
+        } else if (!okId) {
+          byoValEl.style.color = "#fb7185";
+          byoValEl.textContent = "API-ID: 4–12 Ziffern erforderlich.";
+        } else if (!okHash) {
+          byoValEl.style.color = "#fb7185";
+          byoValEl.textContent = `API-Hash: 32 Hex-Zeichen erforderlich (${hashVal.length}/32).`;
+        } else {
+          byoValEl.style.color = "#34d399";
+          byoValEl.textContent = "✅ Gültiges Format.";
+        }
+      }
+      return okId && okHash;
+    };
+    byoIdInp?.addEventListener("input", validateByoInline);
+    byoHashInp?.addEventListener("input", validateByoInline);
+    overlay.querySelector("#tpLoginByoHashToggleBtn")?.addEventListener("click", () => {
+      if (!byoHashInp) return;
+      const isPwd = byoHashInp.type === "password";
+      byoHashInp.type = isPwd ? "text" : "password";
+    });
+    validateByoInline();
+
+    byoSaveBtn?.addEventListener("click", async () => {
+      if (modalClosed || !byoIdInp || !byoHashInp) return;
+      byoIdInp.value = byoIdInp.value.trim();
+      byoHashInp.value = byoHashInp.value.trim();
+      if (!validateByoInline()) return;
+      const res = await setCustomTgApiCredentials(byoIdInp.value, byoHashInp.value);
+      if (!res.ok) {
+        if (byoValEl) {
+          byoValEl.style.color = "#fb7185";
+          byoValEl.textContent = res.error || "Speichern fehlgeschlagen.";
+        }
+        return;
+      }
+      modalClosed = true;
+      cleanupModal();
+      resolve("__TP_REINIT_API_CREDENTIALS__");
+    });
+
+    overlay.querySelector("#tpLoginClearByoBtn")?.addEventListener("click", async () => {
+      if (modalClosed) return;
+      await clearCustomTgApiCredentials();
+      modalClosed = true;
+      cleanupModal();
+      resolve("__TP_REINIT_API_CREDENTIALS__");
+    });
 
     const statusEl = overlay.querySelector("#tpLoginStatusMsg") as HTMLElement;
     const phoneBox = overlay.querySelector("#tpLoginStepPhoneBox") as HTMLElement;
@@ -2762,8 +4077,51 @@ function normalizeSourceChunksOrdered(source: TelePortStreamSource): TelePortStr
   };
 }
 
+function scoreWebBrowserCodecCompatibility(source: TelePortStreamSource): number {
+  const mime = String(source.orig_mime_type || "").toLowerCase();
+  const codec = String(source.codec || "").toLowerCase();
+  const combined = `${mime} ${codec}`;
+  let score = 0;
+  if (mime.includes("video/mp4") || /\bmp4\b/.test(combined)) score += 60;
+  if (/\b(?:h\.?264|avc1?|x264)\b/i.test(combined)) score += 40;
+  if (/\b(?:aac|mp4a)\b/i.test(combined)) score += 25;
+  if (mime.includes("matroska") || /\bmkv\b/i.test(combined)) score -= 80;
+  if (/\b(?:hevc|h\.?265|x265|hev1|hvc1)\b/i.test(combined)) score -= 45;
+  if (/\b(?:ac-?3|e-?ac-?3|eac3|dts|truehd|atmos)\b/i.test(combined)) score -= 70;
+  return score;
+}
+
+function buildOrderedWebStreamCandidates(
+  primary: TelePortStreamSource,
+  extraSources?: TelePortStreamSource[],
+  excludeIds?: Set<string>
+): TelePortStreamSource[] {
+  const seen = new Set<string>();
+  const rawList: TelePortStreamSource[] = [];
+  for (const cand of [primary, ...(Array.isArray(extraSources) ? extraSources : [])]) {
+    if (!cand || !cand.source_id || !Array.isArray(cand.chunks) || cand.chunks.length === 0) continue;
+    if (excludeIds && excludeIds.has(cand.source_id)) continue;
+    if (seen.has(cand.source_id)) continue;
+    seen.add(cand.source_id);
+    rawList.push(normalizeSourceChunksOrdered(cand));
+  }
+  return rawList.sort((a, b) => {
+    const aPlayable = checkBrowserCanPlaySource(a).playable ? 1 : 0;
+    const bPlayable = checkBrowserCanPlaySource(b).playable ? 1 : 0;
+    if (aPlayable !== bPlayable) return bPlayable - aPlayable;
+    // Verschlüsselte V1-Quellen (aes-256-ctr) strikt vor unverschlüsseltem Altbestand (stream_enc: null) priorisieren
+    const aEnc = a.stream_enc === "aes-256-ctr" ? 1 : 0;
+    const bEnc = b.stream_enc === "aes-256-ctr" ? 1 : 0;
+    if (aEnc !== bEnc) return bEnc - aEnc;
+    const scoreDiff = scoreWebBrowserCodecCompatibility(b) - scoreWebBrowserCodecCompatibility(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    return 0;
+  });
+}
+
 export async function playWebStream(payload: {
   source: TelePortStreamSource;
+  sources?: TelePortStreamSource[];
   title?: string;
   episode_title?: string;
   media_id?: string;
@@ -2783,32 +4141,41 @@ export async function playWebStream(payload: {
     return { ok: true };
   }
 
+  // TMA-/SW-Feature-Check vor verschlüsseltem Web-Playback: fehlt navigator.serviceWorker.controller, sofort deutschen Dialog anzeigen
+  if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
+    showOpenInBrowserRequiredDialog();
+    return {
+      ok: false,
+      error: "Verschlüsseltes Web-Streaming benötigt einen aktiven Service Worker. Bitte öffne TelePort im Browser."
+    };
+  }
+
   const rawSource = payload?.source;
   if (!rawSource || !rawSource.source_id || !Array.isArray(rawSource.chunks) || rawSource.chunks.length === 0) {
     return { ok: false, error: "Ungültiges Stream-Source-Manifest." };
   }
-  // Chunks identisch zu sw.js nach offset sortieren, damit chunkIndex=0 garantiert Offset 0 entspricht
-  const source = normalizeSourceChunksOrdered(rawSource);
-  const normalizedPayload = { ...payload, source };
 
-  // 1. Vorab-Format-Check per HTMLVideoElement.prototype.canPlayType
-  const formatCheck = checkBrowserCanPlaySource(source);
-  if (!formatCheck.playable) {
-    showTelePortBanner(
-      formatCheck.notice ||
-        "Dieses Audio-/Container-Format (z. B. Dolby AC3/DTS/MKV) benötigt die TelePort Android- / Fire-TV-App",
-      "warn"
-    );
-    return { ok: false, error: formatCheck.notice };
+  // 1. Browser-/PWA-Codec-Auswahl: Bevorzuge automatisch verschlüsselte V1-Quellen & mp4/h264/aac vor mkv/hevc/ac3
+  const orderedCandidates = buildOrderedWebStreamCandidates(rawSource, payload.sources);
+  const playableCandidates = orderedCandidates.filter((cand) => checkBrowserCanPlaySource(cand).playable);
+
+  if (playableCandidates.length === 0) {
+    const firstCheck = checkBrowserCanPlaySource(orderedCandidates[0] || rawSource);
+    const notice =
+      firstCheck.notice ||
+      "Dieses Audio-/Video-Format (MKV / HEVC / Dolby AC3 / DTS) wird vom Browser nicht direkt unterstützt. Bitte öffne den Titel in der TelePort Android- oder Fire-TV-App.";
+    showTelePortBanner(notice, "warn");
+    return { ok: false, error: notice };
   }
 
-  // 2. 2-Tab-Sperre per navigator.locks + navigator.storage.persist()
+  // 2. 2-Tab-Sperre per navigator.locks ("teleport-mtproto-lock") + BroadcastChannel + navigator.storage.persist()
   const lockCheck = await acquireSingleTabStreamLock();
   if (!lockCheck.ok) {
     return { ok: false, error: lockCheck.notice };
   }
 
   const myPlaySeq = ++_playWebStreamSeq;
+  let lastRegisteredSourceId = "";
 
   try {
     // Vorherigen aktiven Stream/Overlay sauber abbauen BEVOR der neue Stream (ggf. mit gleicher source_id!) registriert wird
@@ -2827,23 +4194,74 @@ export async function playWebStream(payload: {
       return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
     }
 
-    // 4. Stream-Metadaten bei sw.js registrieren (/__tp_stream/<source_id>)
-    await registerStreamWithServiceWorker(source);
-    if (myPlaySeq !== _playWebStreamSeq) {
-      return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+    // 4. Automatisches Failover über alle browser-kompatiblen Quellen bei gelöschten/beschädigten Chunks
+    let lastErr: any = null;
+    for (let idx = 0; idx < playableCandidates.length; idx++) {
+      const candidate = playableCandidates[idx];
+      lastRegisteredSourceId = candidate.source_id;
+      try {
+        await registerStreamWithServiceWorker(candidate);
+        if (myPlaySeq !== _playWebStreamSeq) {
+          return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+        }
+        await ensureChunkMessageResolved(candidate.source_id, 0, candidate.chunks[0].uri);
+        if (myPlaySeq !== _playWebStreamSeq) {
+          return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+        }
+        // Bei Multi-Chunk-Dateien: zusätzlich NUR den letzten Chunk N-1 (MP4-moov / MKV-Cues) on-demand vorwärmen;
+        // niemals alle Chunks auf einmal zustellen (schützt vor Telegram-429 & Cloudflare-Subrequest-Limit).
+        if (candidate.chunks.length > 1) {
+          const lastChunkIdx = candidate.chunks.length - 1;
+          const lastChunkUri = candidate.chunks[lastChunkIdx]?.uri;
+          if (lastChunkUri) {
+            void ensureChunkMessageResolved(candidate.source_id, lastChunkIdx, lastChunkUri, {
+              isPreload: true
+            }).catch(() => {});
+          }
+        }
+        const remainingFallbacks = playableCandidates.slice(idx + 1);
+        if (idx > 0) {
+          showTelePortBanner(
+            `Primärquelle nicht verfügbar – spiele automatisch Ersatzquelle (${candidate.resolution || "Backup"}) ab.`,
+            "info"
+          );
+        }
+        openInAppWebStreamPlayerOverlay({
+          ...payload,
+          source: candidate,
+          sources: remainingFallbacks
+        });
+        return { ok: true };
+      } catch (candErr: any) {
+        lastErr = candErr;
+        if (candErr?.name === "AbortError" || myPlaySeq !== _playWebStreamSeq) {
+          throw candErr;
+        }
+        await unregisterStreamAndCleanupBotMessages(candidate.source_id).catch(() => {});
+        // Bei 403 BOT_CHAT_NOT_STARTED hilft kein Quellen-Failover (alle Quellen nutzen denselben Bot-Chat)
+        if (candErr?.code === "BOT_CHAT_NOT_STARTED") {
+          throw candErr;
+        }
+        const hasNext = idx + 1 < playableCandidates.length;
+        if (hasNext) {
+          showTelePortBanner(
+            "Stream-Chunk beschädigt oder nicht erreichbar – wechsle automatisch zur nächsten Quelle...",
+            "warn"
+          );
+          continue;
+        }
+      }
     }
 
-    // 5. Ersten Chunk (Chunk 0, Offset 0) vorab auflösen und In-App-<video>-Player öffnen
-    await ensureChunkMessageResolved(source.source_id, 0, source.chunks[0].uri);
-    if (myPlaySeq !== _playWebStreamSeq) {
-      return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+    if (lastErr?.code === "CHANNEL_PRIVATE") {
+      showTelePortBanner(String(lastErr.message), "error");
     }
-    openInAppWebStreamPlayerOverlay(normalizedPayload);
-
-    return { ok: true };
+    throw lastErr || new Error("Keine abspielbare Quelle verfügbar.");
   } catch (err: any) {
     if (myPlaySeq === _playWebStreamSeq) {
-      await unregisterStreamAndCleanupBotMessages(source.source_id).catch(() => {});
+      if (lastRegisteredSourceId) {
+        await unregisterStreamAndCleanupBotMessages(lastRegisteredSourceId).catch(() => {});
+      }
       releaseSingleTabStreamLock();
     }
     throw err;
@@ -2852,6 +4270,7 @@ export async function playWebStream(payload: {
 
 function openInAppWebStreamPlayerOverlay(payload: {
   source: TelePortStreamSource;
+  sources?: TelePortStreamSource[];
   title?: string;
   episode_title?: string;
   media_id?: string;
@@ -2911,14 +4330,42 @@ function openInAppWebStreamPlayerOverlay(payload: {
   }
 
   let cleanedUp = false;
+  let failoverTriggered = false;
 
   const onVideoError = () => {
-    if (cleanedUp) return;
+    if (cleanedUp || failoverTriggered) return;
+    const remainingSources = Array.isArray(payload.sources)
+      ? payload.sources.filter((s) => s && s.source_id && s.source_id !== source.source_id)
+      : [];
+    if (remainingSources.length > 0) {
+      failoverTriggered = true;
+      const resumeAtSec =
+        videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 2
+          ? Math.floor(videoEl.currentTime)
+          : Number(payload.resume_position_sec || 0);
+      showTelePortBanner(
+        "Wiedergabefehler / beschädigter Chunk erkannt – wechsle automatisch zur nächsten Quelle...",
+        "warn"
+      );
+      void playWebStream({
+        ...payload,
+        source: remainingSources[0],
+        sources: remainingSources.slice(1),
+        resume_position_sec: resumeAtSec
+      }).catch((failErr: any) => {
+        showTelePortBanner(
+          String(failErr?.message || "Ersatzquelle konnte ebenfalls nicht abgespielt werden."),
+          "error"
+        );
+      });
+      return;
+    }
+
     const mediaErrCode = videoEl?.error?.code || 0;
     const reason =
       mediaErrCode === 3 || mediaErrCode === 4
-        ? "Video-Format oder Stream-Quelle konnte vom Browser nicht dekodiert werden."
-        : "Stream-Wiedergabe wurde unterbrochen (Netzwerk/Service-Worker-Fehler).";
+        ? "Video-Format oder Stream-Quelle konnte vom Browser nicht dekodiert werden. Bei MKV/HEVC/AC3 nutze bitte die TelePort Android- oder Fire-TV-App."
+        : "Stream-Wiedergabe wurde unterbrochen (Netzwerk/Service-Worker-Fehler oder fehlender Chunk).";
     showTelePortBanner(reason, "error");
   };
   videoEl?.addEventListener("error", onVideoError);
@@ -3041,6 +4488,12 @@ const TelePortVaultApi = {
   acquireSingleTabStreamLock,
   releaseSingleTabStreamLock,
   fetchTelePortVaultConfig,
+  validateCustomTgApiCredentials,
+  getCustomTgApiCredentials,
+  setCustomTgApiCredentials,
+  clearCustomTgApiCredentials,
+  getTgApiCredentialStatus,
+  resetMtprotoSessionForApiCredentialChange,
   saveEmergencyVaultProfileEncrypted,
   loadEmergencyVaultProfileDecrypted,
   ensureMtprotoClientConnectedAndAuthorized,

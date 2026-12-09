@@ -17,6 +17,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +77,8 @@ import kotlin.math.ceil
  *    persisted `FLOOD_WAIT` cooldowns (+20% safety buffer), and Startup-Janitor (cache files sparing upload staging
  *    + `DeleteMessages(botChatId, localMsgIds, true)` for leftover `tp:*` messages).
  */
+typealias TdAuthUiState = TdLibManager.AuthUiState
+
 class TdLibManager private constructor(
     context: Context,
     private val authClient: TeleportAuthClient,
@@ -92,6 +95,7 @@ class TdLibManager private constructor(
         private const val KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
         private const val KEY_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
         private const val KEY_PREFER_QR_ON_LOGIN = "prefer_qr_on_login"
+        private const val KEY_LAST_TDLIB_SESSION_API_ID = "tdlib_last_session_api_id"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TDLIB_SNAPSHOT_KEY_ALIAS = "teleport_v1_tdlib_auth_snapshot_aes256gcm"
@@ -102,6 +106,45 @@ class TdLibManager private constructor(
         private const val RING_BUFFER_MAX_ENTRIES = 256
         private const val DEFAULT_TAG_AWAIT_TIMEOUT_MS = 3_500L
         private const val STALE_CACHE_FILE_MAX_AGE_MS = 15 * 60 * 1000L // 15 minutes
+        const val BOT_API_MSG_ID_SHIFT = 20
+        val PROPAGATION_RETRY_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
+
+        /**
+         * Converts a Bot-API `message_id` into TDLib's internal 20-bit shifted message ID (`botApiMsgId shl 20`).
+         */
+        fun botApiMessageIdToTdLib(botApiMsgId: Long): Long {
+            require(botApiMsgId > 0L) {
+                "Ungültige Bot-API message_id für TDLib-Umrechnung: $botApiMsgId"
+            }
+            return botApiMsgId shl BOT_API_MSG_ID_SHIFT
+        }
+
+        /**
+         * Enforces the hard TDLib server message ID bit-shift invariant:
+         * Final confirmed Telegram server message IDs always have all lower 20 bits equal to 0 (`(id and 0xFFFFFL) == 0L`).
+         * Rejects temporary local TDLib IDs before any checkpoint or D1 batch can be persisted!
+         */
+        fun validateAndExtractBotApiMessageId(finalTdLibMsgId: Long): Long {
+            require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                "Bit-Shift-Invariante verletzt: temporäre oder korrupte TDLib-message.id=$finalTdLibMsgId (untere 20 Bits müssen 0 sein)."
+            }
+            val botApiMsgId = finalTdLibMsgId ushr BOT_API_MSG_ID_SHIFT
+            require(botApiMsgId > 0L) {
+                "Ungültige berechnete bot_api_message_id=$botApiMsgId aus finalTdLibMsgId=$finalTdLibMsgId."
+            }
+            return botApiMsgId
+        }
+
+        fun isMessageNotFoundError(err: Throwable?): Boolean {
+            if (err == null) return false
+            val upper = (err.message ?: "").uppercase(Locale.ROOT)
+            return (err is TdLibRpcException && err.code == 404) ||
+                upper.contains("MESSAGE_NOT_FOUND") ||
+                upper.contains("MESSAGE NOT FOUND") ||
+                upper.contains("MESSAGE_ID_INVALID") ||
+                upper.contains("MSG_ID_INVALID") ||
+                upper.contains("404")
+        }
 
         private val FLOOD_WAIT_REGEX = Regex(
             pattern = "(?:FLOOD_WAIT_|Too Many Requests:\\s*retry after\\s*)(\\d+)",
@@ -167,6 +210,7 @@ class TdLibManager private constructor(
     sealed class AuthUiState {
         object Uninitialized : AuthUiState()
         object InitializingParameters : AuthUiState()
+        data class WaitingForApiCredentials(val errorHint: String? = null) : AuthUiState()
         data class WaitQrCode(val qrLink: String) : AuthUiState()
         data class WaitPhoneNumber(val errorHint: String? = null) : AuthUiState()
         data class WaitCode(
@@ -184,6 +228,15 @@ class TdLibManager private constructor(
         object Closed : AuthUiState()
         data class FatalError(val message: String) : AuthUiState()
     }
+
+    data class ApiCredentialChangeResult(
+        val ok: Boolean,
+        val sessionReset: Boolean,
+        val source: String,
+        val effectiveApiId: Int?,
+        val waitingForCredentials: Boolean,
+        val error: String? = null
+    )
 
     class TdLibRpcException(
         val code: Int,
@@ -207,6 +260,9 @@ class TdLibManager private constructor(
 
     @Volatile
     private var dynamicConfig: TeleportAuthClient.TdLibDynamicConfig? = null
+
+    @Volatile
+    private var activeTdLibApiId: Int = 0
 
     private val _authUiState = MutableStateFlow<AuthUiState>(AuthUiState.Uninitialized)
     val authUiState: StateFlow<AuthUiState> = _authUiState.asStateFlow()
@@ -307,27 +363,310 @@ class TdLibManager private constructor(
     }
 
     /**
-     * Fetches `api_id` and `api_hash` dynamically from `GET /api/tma/vault/config` (never hardcoded!)
-     * and creates the singleton TDLib `Client` instance if not already running.
+     * Fetches dynamic server config from `GET /api/tma/vault/config` (updating `active_bot_username`
+     * and `serverApiId`/`serverApiHash` without overwriting user-supplied custom credentials),
+     * resolves effective credentials (`custom` > `server` > `null`), and either transitions cleanly
+     * to `AuthUiState.WaitingForApiCredentials` or creates the singleton TDLib `Client`.
      */
     suspend fun ensureStarted(serverUrl: String? = null) = clientMutex.withLock {
-        if (tdClient != null && _authUiState.value !is AuthUiState.Closed && _authUiState.value !is AuthUiState.FatalError) {
+        val curState = _authUiState.value
+        if (tdClient != null &&
+            curState !is AuthUiState.Closed &&
+            curState !is AuthUiState.FatalError &&
+            curState !is AuthUiState.WaitingForApiCredentials
+        ) {
             return@withLock
         }
 
-        // Fetch dynamic api_id & api_hash after device authentication from GET /api/tma/vault/config
-        val config = authClient.fetchDynamicTdLibConfig(serverUrl)
-        require(config.apiId > 0 && config.apiHash.isNotBlank()) {
-            "Dynamische TDLib-Konfiguration (api_id / api_hash) fehlt."
+        // Best-effort refresh of server vault config (active_bot_username + serverApiId/serverApiHash)
+        var configFetchError: Exception? = null
+        val fetchedConfig = try {
+            authClient.fetchDynamicTdLibConfig(serverUrl).also { cfg ->
+                dynamicConfig = cfg
+                if (!cfg.activeBotUsername.isNullOrBlank()) {
+                    updateActiveBotUsernameIfChanged(cfg.activeBotUsername)
+                }
+            }
+        } catch (e: Exception) {
+            configFetchError = e
+            null
         }
-        dynamicConfig = config
 
-        // Update cached active_bot_username if returned by vault config
-        if (!config.activeBotUsername.isNullOrBlank()) {
-            updateActiveBotUsernameIfChanged(config.activeBotUsername)
+        // Resolve effective TDLib credentials with strict priority: custom > server > null
+        val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        if (resolved == null) {
+            if (fetchedConfig == null && configFetchError != null) {
+                _authUiState.value = AuthUiState.WaitingForApiCredentials(
+                    errorHint = "Server-Konfiguration derzeit nicht erreichbar – bitte eigene Telegram API-Daten eingeben oder später erneut versuchen."
+                )
+            } else {
+                _authUiState.value = AuthUiState.WaitingForApiCredentials()
+            }
+            return@withLock
         }
 
+        // If local TDLib DB belongs to a different api_id, cleanly reset DB before starting
+        val lastSavedApiId = prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0)
+        if (lastSavedApiId > 0 && lastSavedApiId != resolved.apiId) {
+            wipeLocalTdLibDatabaseLocked()
+        }
+
+        activeTdLibApiId = resolved.apiId
         createAndBindTdClientLocked()
+    }
+
+    fun getTgApiCredentialStatusJson(): JSONObject {
+        val snap = keystoreVault.getSnapshot()
+        val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        val hasCustom = TeleportKeystoreVault.isValidTgApiId(snap.customApiId) &&
+            TeleportKeystoreVault.normalizeValidTgApiHash(snap.customApiHash) != null
+        val hasServer = TeleportKeystoreVault.isValidTgApiId(snap.serverApiId) &&
+            TeleportKeystoreVault.normalizeValidTgApiHash(snap.serverApiHash) != null
+        val stateName = when (_authUiState.value) {
+            is AuthUiState.Uninitialized -> "Uninitialized"
+            is AuthUiState.InitializingParameters -> "InitializingParameters"
+            is AuthUiState.WaitingForApiCredentials -> "WaitingForApiCredentials"
+            is AuthUiState.WaitQrCode -> "WaitOtherDeviceConfirmation"
+            is AuthUiState.WaitPhoneNumber -> "WaitPhoneNumber"
+            is AuthUiState.WaitCode -> "WaitCode"
+            is AuthUiState.WaitPassword -> "WaitPassword"
+            is AuthUiState.Ready -> "WaitReady"
+            is AuthUiState.LoggingOut -> "LoggingOut"
+            is AuthUiState.Closed -> "Closed"
+            is AuthUiState.FatalError -> "FatalError"
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("source", resolved?.source?.wireName ?: "none")
+            put("has_custom", hasCustom)
+            put("custom_api_id", if (hasCustom) snap.customApiId else JSONObject.NULL)
+            put("custom_api_hash_masked", if (hasCustom) TeleportKeystoreVault.maskTgApiHash(snap.customApiHash) else "")
+            put("server_configured", hasServer)
+            put("server_api_id", if (hasServer) snap.serverApiId else JSONObject.NULL)
+            put("effective_api_id", resolved?.apiId ?: JSONObject.NULL)
+            put("active_session_api_id", activeTdLibApiId.takeIf { it > 0 } ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0).takeIf { it > 0 } ?: JSONObject.NULL)
+            put("tdlib_state", stateName)
+        }
+    }
+
+    /**
+     * Saves user-supplied BYO Telegram API credentials into `TeleportKeystoreVault`,
+     * runs a clean TDLib `LogOut` + session reset if switching away from a different active `api_id`,
+     * and restarts `ensureStarted()` so TDLib proceeds directly with `SetTdlibParameters`.
+     */
+    suspend fun applyCustomApiCredentialsAndRestart(
+        apiId: Int,
+        apiHash: String,
+        preferPhoneLogin: Boolean = true,
+        serverUrl: String? = null
+    ): ApiCredentialChangeResult {
+        val validHash = TeleportKeystoreVault.normalizeValidTgApiHash(apiHash)
+        if (!TeleportKeystoreVault.isValidTgApiId(apiId) || validHash == null) {
+            return ApiCredentialChangeResult(
+                ok = false,
+                sessionReset = false,
+                source = keystoreVault.resolveEffectiveTdLibCredentials()?.source?.wireName ?: "none",
+                effectiveApiId = keystoreVault.resolveEffectiveTdLibCredentials()?.apiId,
+                waitingForCredentials = _authUiState.value is AuthUiState.WaitingForApiCredentials,
+                error = "Ungültige Telegram API-Daten (API-ID: 4–12 Ziffern, API-Hash: 32 Hex-Zeichen)."
+            )
+        }
+
+        var didResetSession = false
+        clientMutex.withLock {
+            val prevSessionApiId = activeTdLibApiId.takeIf { it > 0 }
+                ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0)
+            val wasWaitingForCreds = _authUiState.value is AuthUiState.WaitingForApiCredentials
+            val isDifferentActiveApiId = (prevSessionApiId > 0 && prevSessionApiId != apiId) ||
+                (tdClient != null && prevSessionApiId != apiId)
+
+            keystoreVault.setCustomTgApiCredentials(apiId, validHash)
+
+            if (isDifferentActiveApiId) {
+                logoutAndResetSessionLocked()
+                didResetSession = true
+            }
+
+            if (wasWaitingForCreds && preferPhoneLogin) {
+                // Proceed directly to phone number login after SetTdlibParameters (QR remains 1-click available)
+                setPreferQrAuthentication(false)
+            }
+        }
+
+        ensureStarted(serverUrl)
+
+        return ApiCredentialChangeResult(
+            ok = true,
+            sessionReset = didResetSession,
+            source = TeleportKeystoreVault.TdLibCredentialSource.CUSTOM.wireName,
+            effectiveApiId = apiId,
+            waitingForCredentials = false
+        )
+    }
+
+    fun applyCustomApiCredentialsAsync(
+        apiId: Int,
+        apiHash: String,
+        preferPhoneLogin: Boolean = true,
+        serverUrl: String? = null,
+        onComplete: ((ApiCredentialChangeResult) -> Unit)? = null
+    ) {
+        scope.launch {
+            val result = try {
+                applyCustomApiCredentialsAndRestart(
+                    apiId = apiId,
+                    apiHash = apiHash,
+                    preferPhoneLogin = preferPhoneLogin,
+                    serverUrl = serverUrl
+                )
+            } catch (e: Exception) {
+                ApiCredentialChangeResult(
+                    ok = false,
+                    sessionReset = false,
+                    source = keystoreVault.resolveEffectiveTdLibCredentials()?.source?.wireName ?: "none",
+                    effectiveApiId = keystoreVault.resolveEffectiveTdLibCredentials()?.apiId,
+                    waitingForCredentials = _authUiState.value is AuthUiState.WaitingForApiCredentials,
+                    error = e.localizedMessage ?: "Speichern der API-Daten fehlgeschlagen."
+                )
+            }
+            onComplete?.invoke(result)
+        }
+    }
+
+    /**
+     * Removes user-supplied custom Telegram API credentials, runs a clean TDLib `LogOut` + session reset
+     * if the effective `api_id` changes or becomes unavailable, and either restarts with server credentials
+     * or transitions cleanly to `AuthUiState.WaitingForApiCredentials`.
+     */
+    suspend fun clearCustomApiCredentialsAndRestart(
+        serverUrl: String? = null
+    ): ApiCredentialChangeResult {
+        var didResetSession = false
+        var nextResolved: TeleportKeystoreVault.ResolvedTdLibCredentials? = null
+
+        clientMutex.withLock {
+            val prevSessionApiId = activeTdLibApiId.takeIf { it > 0 }
+                ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0)
+            keystoreVault.clearCustomTgApiCredentials()
+            nextResolved = keystoreVault.resolveEffectiveTdLibCredentials()
+            val nextApiId = nextResolved?.apiId ?: 0
+            val needsReset = (prevSessionApiId > 0 && prevSessionApiId != nextApiId) ||
+                (tdClient != null && nextResolved == null)
+
+            if (needsReset) {
+                logoutAndResetSessionLocked()
+                didResetSession = true
+            }
+            if (nextResolved == null) {
+                _authUiState.value = AuthUiState.WaitingForApiCredentials()
+            }
+        }
+
+        if (nextResolved != null) {
+            ensureStarted(serverUrl)
+        }
+
+        val resolvedNow = keystoreVault.resolveEffectiveTdLibCredentials()
+        return ApiCredentialChangeResult(
+            ok = true,
+            sessionReset = didResetSession,
+            source = resolvedNow?.source?.wireName ?: "none",
+            effectiveApiId = resolvedNow?.apiId,
+            waitingForCredentials = resolvedNow == null
+        )
+    }
+
+    fun clearCustomApiCredentialsAsync(
+        serverUrl: String? = null,
+        onComplete: ((ApiCredentialChangeResult) -> Unit)? = null
+    ) {
+        scope.launch {
+            val result = try {
+                clearCustomApiCredentialsAndRestart(serverUrl)
+            } catch (e: Exception) {
+                ApiCredentialChangeResult(
+                    ok = false,
+                    sessionReset = false,
+                    source = keystoreVault.resolveEffectiveTdLibCredentials()?.source?.wireName ?: "none",
+                    effectiveApiId = keystoreVault.resolveEffectiveTdLibCredentials()?.apiId,
+                    waitingForCredentials = _authUiState.value is AuthUiState.WaitingForApiCredentials,
+                    error = e.localizedMessage ?: "Zurücksetzen der API-Daten fehlgeschlagen."
+                )
+            }
+            onComplete?.invoke(result)
+        }
+    }
+
+    /**
+     * Performs a clean TDLib `LogOut` + `Close` and wipes the local TDLib session database
+     * before switching to a different `api_id`.
+     */
+    private suspend fun logoutAndResetSessionLocked() {
+        val existingClient = tdClient
+        if (existingClient != null) {
+            _authUiState.value = AuthUiState.LoggingOut
+            try {
+                withTimeoutOrNull(4_000L) {
+                    sendOnClientSuspend(existingClient, TdApi.LogOut())
+                }
+            } catch (_e: Exception) {
+            }
+            try {
+                withTimeoutOrNull(3_000L) {
+                    sendOnClientSuspend(existingClient, TdApi.Close())
+                }
+            } catch (_e: Exception) {
+            }
+            tdClient = null
+        }
+        loggedInTgUserId.set(0L)
+        activeTdLibApiId = 0
+        wipeLocalTdLibDatabaseLocked()
+    }
+
+    private fun wipeLocalTdLibDatabaseLocked() {
+        try {
+            authSnapshotFile.delete()
+            authSnapshotTmpFile.delete()
+        } catch (_e: Exception) {
+        }
+        try {
+            val dbDir = tdlibDatabaseDirectory
+            dbDir.listFiles()?.forEach { child ->
+                try {
+                    child.deleteRecursively()
+                } catch (_e: Exception) {
+                }
+            }
+        } catch (_e: Exception) {
+        }
+        prefs.edit()
+            .remove(KEY_LAST_TDLIB_SESSION_API_ID)
+            .remove(KEY_REPORTED_DELIVERY_TG_ID)
+            .remove(KEY_REPORTED_DELIVERY_USER_HASH)
+            .remove(KEY_BOT_CHAT_ID)
+            .apply()
+    }
+
+    private suspend fun sendOnClientSuspend(client: Client, query: TdApi.Function<*>): TdApi.Object? {
+        return suspendCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            try {
+                client.send(query, { obj ->
+                    if (resumed.compareAndSet(false, true)) {
+                        cont.resume(obj)
+                    }
+                }, { err ->
+                    if (resumed.compareAndSet(false, true)) {
+                        cont.resumeWithException(err ?: IOException("TDLib Fehler"))
+                    }
+                })
+            } catch (e: Exception) {
+                if (resumed.compareAndSet(false, true)) {
+                    cont.resumeWithException(e)
+                }
+            }
+        }
     }
 
     private fun createAndBindTdClientLocked() {
@@ -450,12 +789,16 @@ class TdLibManager private constructor(
      * - dynamic `apiId` & `apiHash` from `GET /api/tma/vault/config`
      */
     private suspend fun sendFireTvTdlibParameters() {
-        val cfg = dynamicConfig ?: try {
-            authClient.fetchDynamicTdLibConfig().also { dynamicConfig = it }
-        } catch (e: Exception) {
-            _authUiState.value = AuthUiState.FatalError(
-                "Vault-Konfiguration (/api/tma/vault/config) konnte nicht geladen werden: ${e.localizedMessage}"
-            )
+        var resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        if (resolved == null) {
+            try {
+                authClient.fetchDynamicTdLibConfig().also { dynamicConfig = it }
+            } catch (_e: Exception) {
+            }
+            resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        }
+        if (resolved == null) {
+            _authUiState.value = AuthUiState.WaitingForApiCredentials()
             return
         }
 
@@ -475,8 +818,8 @@ class TdLibManager private constructor(
             useChatInfoDatabase = false
             useMessageDatabase = false
             useSecretChats = false
-            apiId = cfg.apiId
-            apiHash = cfg.apiHash
+            apiId = resolved.apiId
+            apiHash = resolved.apiHash
             systemLanguageCode = langCode
             deviceModel = realModel
             systemVersion = realRelease
@@ -485,6 +828,8 @@ class TdLibManager private constructor(
 
         try {
             executeTdFunction<TdApi.Ok>(params, methodKey = "setTdlibParameters")
+            activeTdLibApiId = resolved.apiId
+            prefs.edit().putInt(KEY_LAST_TDLIB_SESSION_API_ID, resolved.apiId).apply()
         } catch (e: TdLibRpcException) {
             if (isDatabaseBrokenError(e.code, e.message)) {
                 recoverFromBrokenDatabaseAndRestart()
@@ -624,10 +969,24 @@ class TdLibManager private constructor(
     // =========================================================================
 
     /**
+     * Cold-start guard: ensures TDLib client startup has been triggered and waits up to 10 seconds
+     * if TDLib is still in `TdAuthUiState.InitializingParameters` before firing RPC calls.
+     */
+    private suspend fun awaitTdLibInitializedForColdStart() {
+        ensureStarted()
+        if (authUiState.value is TdAuthUiState.InitializingParameters) {
+            withTimeoutOrNull(10_000L) {
+                authUiState.first { it !is TdAuthUiState.InitializingParameters }
+            }
+        }
+    }
+
+    /**
      * Returns the cached `loggedInTgUserId` if already known (> 0L), or queries `TdApi.GetMe()`
      * once, caches the user ID, and ensures secondary delivery-target registration.
      */
     suspend fun ensureLoggedInTgUserId(): Long = withContext(Dispatchers.IO) {
+        awaitTdLibInitializedForColdStart()
         val cached = loggedInTgUserId.get()
         if (cached > 0L) return@withContext cached
         val me = executeTdFunction<TdApi.User>(TdApi.GetMe(), methodKey = "getMe")
@@ -650,8 +1009,31 @@ class TdLibManager private constructor(
 
             // 3. Run Bot-Chat Startup-Janitor to delete leftover tp:* messages locally
             cleanupStaleBotChatTpMessages()
+
+            // 4. Cap TDLib file cache (~350 MB) via OptimizeStorage so Fire TV Sticks never hit ENOSPC
+            optimizeStorageForFireTv()
         } catch (_e: Exception) {
             _authUiState.value = AuthUiState.Ready(tgUserId = loggedInTgUserId.get())
+        }
+    }
+
+    /**
+     * Calls `TdApi.OptimizeStorage` after startup with a safe ~350 MB ceiling so low-storage
+     * Fire TV Sticks never run out of disk space (`ENOSPC`).
+     */
+    suspend fun optimizeStorageForFireTv(maxSizeBytes: Long = 350L * 1024L * 1024L) {
+        try {
+            val req = TdApi.OptimizeStorage().apply {
+                size = maxSizeBytes
+                ttl = 6 * 3600
+                count = 200
+                immunityDelay = 120
+                returnDeletedFileStatistics = false
+                chatLimit = 20
+            }
+            executeTdFunction<TdApi.StorageStatistics>(req, methodKey = "optimizeStorage")
+        } catch (_e: Exception) {
+            // Best-effort storage guard; never block playback or login
         }
     }
 
@@ -702,19 +1084,36 @@ class TdLibManager private constructor(
 
     fun getCachedBotUsername(): String = prefs.getString(KEY_BOT_USERNAME, "").orEmpty()
 
-    private fun updateActiveBotUsernameIfChanged(newBotUsername: String) {
+    fun notifyActiveBotUsername(newBotUsername: String?): Boolean {
+        return updateActiveBotUsernameIfChanged(newBotUsername.orEmpty())
+    }
+
+    fun invalidateDeliveryCachesForBotSwitch(newBotUsername: String, newBotChatId: Long = 0L) {
         val clean = normalizeBotUsername(newBotUsername)
-        if (clean.isEmpty()) return
+        chunkRingBuffer.clear()
+        synchronized(ringBufferLruLock) {
+            ringBufferOrder.clear()
+        }
+        val editor = prefs.edit()
+        if (clean.isNotEmpty()) {
+            editor.putString(KEY_BOT_USERNAME, clean)
+        }
+        editor.putLong(KEY_BOT_CHAT_ID, newBotChatId)
+        editor.apply()
+    }
+
+    private fun updateActiveBotUsernameIfChanged(newBotUsername: String): Boolean {
+        val clean = normalizeBotUsername(newBotUsername)
+        if (clean.isEmpty()) return false
         val existing = getCachedBotUsername()
         if (existing.isNotEmpty() && existing != clean) {
-            // Bot username changed: invalidate saved botChatId so SearchPublicChat runs once for new bot
-            prefs.edit()
-                .putString(KEY_BOT_USERNAME, clean)
-                .putLong(KEY_BOT_CHAT_ID, 0L)
-                .apply()
+            // Bot username changed: invalidate saved botChatId AND all cached delivery ring-buffer mappings immediately!
+            invalidateDeliveryCachesForBotSwitch(clean, 0L)
+            return true
         } else if (existing.isEmpty()) {
             prefs.edit().putString(KEY_BOT_USERNAME, clean).apply()
         }
+        return false
     }
 
     /**
@@ -733,6 +1132,9 @@ class TdLibManager private constructor(
         val savedUsername = getCachedBotUsername()
         val savedChatId = getCachedBotChatId()
         val isBotSwitch = requestedUsername.isNotEmpty() && savedUsername.isNotEmpty() && requestedUsername != savedUsername
+        if (isBotSwitch) {
+            invalidateDeliveryCachesForBotSwitch(requestedUsername, 0L)
+        }
 
         if (savedChatId != 0L && !isBotSwitch) {
             try {
@@ -772,10 +1174,14 @@ class TdLibManager private constructor(
             "SearchPublicChat($targetUsername) lieferte keine gültige chat_id."
         }
 
-        prefs.edit()
-            .putString(KEY_BOT_USERNAME, targetUsername)
-            .putLong(KEY_BOT_CHAT_ID, resolvedChat.id)
-            .apply()
+        if (isBotSwitch || (savedChatId != 0L && savedChatId != resolvedChat.id)) {
+            invalidateDeliveryCachesForBotSwitch(targetUsername, resolvedChat.id)
+        } else {
+            prefs.edit()
+                .putString(KEY_BOT_USERNAME, targetUsername)
+                .putLong(KEY_BOT_CHAT_ID, resolvedChat.id)
+                .apply()
+        }
 
         return@withLock resolvedChat.id
     }
@@ -863,7 +1269,7 @@ class TdLibManager private constructor(
         pendingTagWaiters.remove(tag)?.complete(entry)
     }
 
-    private fun getFromRingBuffer(tag: String): ResolvedChunkMessage? {
+    private fun getFromRingBuffer(tag: String, expectedBotChatId: Long = 0L): ResolvedChunkMessage? {
         val now = System.currentTimeMillis()
         val entry = chunkRingBuffer[tag] ?: return null
         if (now - entry.receivedAtMs > RING_BUFFER_TTL_MS) {
@@ -871,6 +1277,9 @@ class TdLibManager private constructor(
             synchronized(ringBufferLruLock) {
                 ringBufferOrder.remove(tag)
             }
+            return null
+        }
+        if (expectedBotChatId != 0L && entry.chatId != expectedBotChatId) {
             return null
         }
         // Refresh TdApi.File state if UpdateFile updated it in the meantime
@@ -901,9 +1310,10 @@ class TdLibManager private constructor(
 
     /**
      * Resolves an incoming private-chat bot-bridge chunk by its exact `correlation_tag` (`"tp:<16-hex>"`):
-     * 1. Checks the 60-second RAM ring buffer first.
-     * 2. If not yet present, awaits incoming `UpdateNewMessage` events for up to `awaitTimeoutMs`.
-     * 3. Only after timeout falls back to `GetChatHistory(botChatId, 0, 0, 10, false)` and scans
+     * 1. Checks if `activeBotUsername` switched and invalidates stale delivery caches immediately.
+     * 2. Checks the 60-second RAM ring buffer first (bound to the active bot chat).
+     * 3. If not yet present, awaits incoming `UpdateNewMessage` events for up to `awaitTimeoutMs`.
+     * 4. Only after timeout falls back to `GetChatHistory(botChatId, 0, 0, 10, false)` and scans
      *    polymorphically (`MessageDocument`, `MessageVideo`, `MessageAnimation`, `MessageAudio`).
      *
      * Strictly uses TDLib local message IDs (`msg.id`) and NEVER uses Bot-API message IDs or `shl 20` in private chat!
@@ -911,22 +1321,29 @@ class TdLibManager private constructor(
     suspend fun resolveChunkByTag(
         correlationTag: String,
         activeBotUsername: String? = null,
-        awaitTimeoutMs: Long = DEFAULT_TAG_AWAIT_TIMEOUT_MS
+        awaitTimeoutMs: Long = DEFAULT_TAG_AWAIT_TIMEOUT_MS,
+        isFreshCopy: Boolean = true
     ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
         val cleanTag = correlationTag.trim()
         require(cleanTag.startsWith("tp:")) {
             "Ungültiger correlation_tag (muss mit 'tp:' beginnen): $cleanTag"
         }
 
-        // 1. Check 60s RAM Ring Buffer immediately
-        getFromRingBuffer(cleanTag)?.let { return@withContext it }
+        // Bind delivery cache strictly to activeBotUsername (immediate invalidation on bot switch)
+        if (!activeBotUsername.isNullOrBlank()) {
+            updateActiveBotUsernameIfChanged(activeBotUsername)
+        }
+        val expectedBotChatId = getCachedBotChatId()
+
+        // 1. Check 60s RAM Ring Buffer immediately (strictly matching active bot chat if known)
+        getFromRingBuffer(cleanTag, expectedBotChatId)?.let { return@withContext it }
 
         // 2. Register short await signal for in-flight UpdateNewMessage
         val deferred = CompletableDeferred<ResolvedChunkMessage>()
         val existingDeferred = pendingTagWaiters.putIfAbsent(cleanTag, deferred) ?: deferred
 
         // Double-check ring buffer after registering waiter to prevent race condition
-        getFromRingBuffer(cleanTag)?.let { found ->
+        getFromRingBuffer(cleanTag, expectedBotChatId)?.let { found ->
             pendingTagWaiters.remove(cleanTag, existingDeferred)
             existingDeferred.complete(found)
             return@withContext found
@@ -936,43 +1353,121 @@ class TdLibManager private constructor(
             val awaited = withTimeoutOrNull(awaitTimeoutMs) {
                 existingDeferred.await()
             }
-            if (awaited != null) {
+            if (awaited != null && (expectedBotChatId == 0L || awaited.chatId == expectedBotChatId)) {
                 return@withContext awaited
             }
         }
         pendingTagWaiters.remove(cleanTag, existingDeferred)
 
-        // 3. Fallback after timeout: query GetChatHistory(botChatId, 0, 0, 10, false)
+        // 3. Fallback: resolve bot chat (automatically via TdApi.SearchPublicChat if unknown)
+        //    and scan GetChatHistory with short propagation backoff (250ms -> 600ms -> 1200ms) on fresh copyMessage
         val botChatId = resolveBotChatId(activeBotUsername)
-        val history = executeTdFunction<TdApi.Messages>(
-            TdApi.GetChatHistory(botChatId, 0L, 0, 10, false),
-            methodKey = "getChatHistory"
-        )
+        val retryDelays = if (isFreshCopy) PROPAGATION_RETRY_DELAYS_MS else LongArray(0)
 
-        var matched: ResolvedChunkMessage? = null
-        val messages = history.messages ?: emptyArray()
-        for (msg in messages) {
-            if (msg == null) continue
-            val extracted = extractPolymorphicMedia(msg.content) ?: continue
-            fileStateById[extracted.file.id] = extracted.file
-            val cap = extracted.captionText.trim()
-            if (cap.startsWith("tp:")) {
-                val entry = ResolvedChunkMessage(
-                    correlationTag = cap,
+        var lastHistoryErr: Throwable? = null
+        for (attempt in 0..retryDelays.size) {
+            if (attempt > 0) {
+                delay(retryDelays[attempt - 1])
+                getFromRingBuffer(cleanTag)?.let { return@withContext it }
+            }
+
+            try {
+                val history = executeTdFunction<TdApi.Messages>(
+                    TdApi.GetChatHistory(botChatId, 0L, 0, 10, false),
+                    methodKey = "getChatHistory"
+                )
+
+                var matched: ResolvedChunkMessage? = null
+                val messages = history.messages ?: emptyArray()
+                for (msg in messages) {
+                    if (msg == null) continue
+                    val extracted = extractPolymorphicMedia(msg.content) ?: continue
+                    fileStateById[extracted.file.id] = extracted.file
+                    val cap = extracted.captionText.trim()
+                    if (cap.startsWith("tp:")) {
+                        val entry = ResolvedChunkMessage(
+                            correlationTag = cap,
+                            chatId = msg.chatId,
+                            localMsgId = msg.id,
+                            file = extracted.file,
+                            receivedAtMs = System.currentTimeMillis()
+                        )
+                        putInRingBuffer(cap, entry)
+                        if (cap == cleanTag && matched == null) {
+                            matched = entry
+                        }
+                    }
+                }
+
+                val hit = matched ?: getFromRingBuffer(cleanTag)
+                if (hit != null) {
+                    return@withContext hit
+                }
+            } catch (err: Exception) {
+                lastHistoryErr = err
+                if (!isMessageNotFoundError(err) && attempt == retryDelays.size) {
+                    throw err
+                }
+            }
+        }
+
+        throw IOException(
+            "MESSAGE_NOT_FOUND: Chunk mit correlation_tag '$cleanTag' weder im 60s-Ringpuffer noch in GetChatHistory gefunden.",
+            lastHistoryErr
+        )
+    }
+
+    /**
+     * Resolves a Bot-API `message_id` inside the 1:1 bot chat by converting `botApiMsgId shl 20`,
+     * resolving an unknown bot chat automatically via `TdApi.SearchPublicChat(activeBotUsername)`,
+     * and retrying `MESSAGE_NOT_FOUND` after a fresh `copyMessage` with `250ms -> 600ms -> 1200ms` backoff.
+     */
+    suspend fun resolveBotChatMessageByBotApiId(
+        botApiMsgId: Long,
+        activeBotUsername: String? = null,
+        isFreshCopy: Boolean = true
+    ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
+        val tdlibMsgId = botApiMessageIdToTdLib(botApiMsgId)
+        val botChatId = resolveBotChatId(activeBotUsername)
+        val retryDelays = if (isFreshCopy) PROPAGATION_RETRY_DELAYS_MS else LongArray(0)
+
+        var lastErr: Throwable? = null
+        for (attempt in 0..retryDelays.size) {
+            if (attempt > 0) {
+                delay(retryDelays[attempt - 1])
+            }
+            try {
+                val msg = executeTdFunction<TdApi.Message>(
+                    TdApi.GetMessage(botChatId, tdlibMsgId),
+                    methodKey = "getBotChatMessageByBotApiId"
+                )
+                val extracted = extractPolymorphicMedia(msg.content)
+                    ?: throw IOException("MESSAGE_NOT_FOUND: Bot-Nachricht $botApiMsgId enthält kein unterstütztes Medium.")
+                fileStateById[extracted.file.id] = extracted.file
+                val captionTag = extracted.captionText.trim().ifEmpty { "botmsg:$botApiMsgId" }
+                val resolved = ResolvedChunkMessage(
+                    correlationTag = captionTag,
                     chatId = msg.chatId,
                     localMsgId = msg.id,
                     file = extracted.file,
                     receivedAtMs = System.currentTimeMillis()
                 )
-                putInRingBuffer(cap, entry)
-                if (cap == cleanTag && matched == null) {
-                    matched = entry
+                if (captionTag.startsWith("tp:")) {
+                    putInRingBuffer(captionTag, resolved)
                 }
+                return@withContext resolved
+            } catch (err: Exception) {
+                lastErr = err
+                if (attempt < retryDelays.size && isMessageNotFoundError(err)) {
+                    continue
+                }
+                throw err
             }
         }
-
-        matched ?: getFromRingBuffer(cleanTag)
-            ?: throw IOException("Chunk mit correlation_tag '$cleanTag' weder im 60s-Ringpuffer noch in GetChatHistory gefunden.")
+        throw IOException(
+            "MESSAGE_NOT_FOUND: Bot-Nachricht botApiMsgId=$botApiMsgId (tdlibId=$tdlibMsgId) nicht gefunden.",
+            lastErr
+        )
     }
 
     // =========================================================================
@@ -1104,6 +1599,7 @@ class TdLibManager private constructor(
         sourceChatId: Long,
         botApiMsgId: Long
     ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
+        awaitTdLibInitializedForColdStart()
         val chatIdStr = sourceChatId.toString()
         require(sourceChatId < 0L && chatIdStr.startsWith("-100")) {
             "0-Worker-Direkt-Kanal-Fallback ist strikt auf Supergroups/Kanäle (-100...) beschränkt (sourceChatId=$sourceChatId)."
@@ -1114,6 +1610,17 @@ class TdLibManager private constructor(
 
         val tdlibMsgId = botApiMsgId shl 20
 
+        fun isChannelAccessError(err: Throwable): Boolean {
+            val upper = (err.message ?: "").uppercase(Locale.ROOT)
+            return upper.contains("CHANNEL_PRIVATE") ||
+                upper.contains("CHAT NOT FOUND") ||
+                upper.contains("CHAT_NOT_FOUND") ||
+                upper.contains("CHAT_ID_INVALID") ||
+                upper.contains("CHANNEL_INVALID") ||
+                upper.contains("PEER_ID_INVALID") ||
+                upper.contains("USER_NOT_PARTICIPANT")
+        }
+
         // Ensure TDLib knows about the channel before GetMessage
         try {
             executeTdFunction<TdApi.Chat>(
@@ -1121,13 +1628,50 @@ class TdLibManager private constructor(
                 methodKey = "getChatDirectFallback"
             )
         } catch (_e: Exception) {
-            // Proceed to GetMessage; if account lacks read access, GetMessage throws a clear TdLibRpcException
+            // Proceed to GetMessage; if chat is not loaded yet we will trigger LoadChats + GetChat retry below
         }
 
-        val msg = executeTdFunction<TdApi.Message>(
-            TdApi.GetMessage(sourceChatId, tdlibMsgId),
-            methodKey = "getMessageDirectFallback"
-        )
+        val msg = try {
+            executeTdFunction<TdApi.Message>(
+                TdApi.GetMessage(sourceChatId, tdlibMsgId),
+                methodKey = "getMessageDirectFallback"
+            )
+        } catch (firstErr: Exception) {
+            if (!isChannelAccessError(firstErr)) {
+                throw firstErr
+            }
+            // Automatic LoadChats + GetChat retry on CHANNEL_PRIVATE / Chat not found
+            try {
+                executeTdFunction<TdApi.Ok>(
+                    TdApi.LoadChats(TdApi.ChatListMain(), 100),
+                    methodKey = "loadChatsDirectFallback"
+                )
+            } catch (_loadErr: Exception) {
+                // 404 from LoadChats simply means all chats are already loaded
+            }
+            try {
+                executeTdFunction<TdApi.Chat>(
+                    TdApi.GetChat(sourceChatId),
+                    methodKey = "getChatDirectFallbackRetry"
+                )
+            } catch (_chatRetryErr: Exception) {
+            }
+            try {
+                executeTdFunction<TdApi.Message>(
+                    TdApi.GetMessage(sourceChatId, tdlibMsgId),
+                    methodKey = "getMessageDirectFallbackRetry"
+                )
+            } catch (retryErr: Exception) {
+                if (isChannelAccessError(retryErr) || isChannelAccessError(firstErr)) {
+                    throw IOException(
+                        "Kein Zugriff auf den privaten Telegram-Speicherkanal ($sourceChatId) im 0-Worker-Notfallmodus " +
+                            "(CHANNEL_PRIVATE / Chat nicht gefunden). Bitte stelle sicher, dass dein Telegram-Konto Mitglied dieses Kanals ist.",
+                        retryErr
+                    )
+                }
+                throw retryErr
+            }
+        }
         val extracted = extractPolymorphicMedia(msg.content)
             ?: throw IOException(
                 "Kanal-Nachricht ($sourceChatId / botMsgId=$botApiMsgId / tdlibMsgId=$tdlibMsgId) enthält keine unterstützte Mediendatei."
@@ -1234,6 +1778,7 @@ class TdLibManager private constructor(
         uploadTimeoutMs: Long = 45 * 60 * 1000L,
         onUploadProgress: ((uploadedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): ConfirmedChannelUpload = withContext(Dispatchers.IO) {
+        awaitTdLibInitializedForColdStart()
         val channelIdStr = channelId.toString()
         require(channelId < 0L && channelIdStr.startsWith("-100")) {
             "TDLib-Kanal-Upload erfordert zwingend eine Supergroup-/Kanal-ID (-100...), erhalten: $channelId"
@@ -1257,12 +1802,15 @@ class TdLibManager private constructor(
                 // Proceed to SendMessage; TDLib will return a clear RPC error if channel is inaccessible
             }
 
-            val inputDocument = TdApi.InputMessageDocument().apply {
-                document = TdApi.InputFileLocal(stagingFile.absolutePath)
-                thumbnail = null
-                disableContentTypeDetection = true
-                caption = TdApi.FormattedText("", emptyArray())
-            }
+            val wrappedDoc = TdApi.InputDocument(
+                TdApi.InputFileLocal(stagingFile.absolutePath),
+                null,
+                true
+            )
+            val inputDocument = TdApi.InputMessageDocument(
+                wrappedDoc,
+                TdApi.FormattedText("", emptyArray())
+            )
             val sendOptions = TdApi.MessageSendOptions().apply {
                 disableNotification = true
                 fromBackground = true
@@ -1311,11 +1859,15 @@ class TdLibManager private constructor(
                 "Timeout (${uploadTimeoutMs}ms) beim Warten auf UpdateMessageSendSucceeded für oldMessageId=$oldMessageId."
             )
 
-            val serverTdlibMsgId = confirmedMessage.id
-            val botApiMsgId = serverTdlibMsgId ushr 20
-            require(botApiMsgId > 0L) {
-                "Ungültige berechnete botApiMsgId ($botApiMsgId) aus serverTdlibMsgId=$serverTdlibMsgId (oldMessageId=$oldMessageId)."
+            val finalTdLibMsgId = confirmedMessage.id
+            require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                "UpdateMessageSendSucceeded verletzt Bit-Shift-Invariante (temporäre TDLib-ID): finalTdLibMsgId=$finalTdLibMsgId, oldMessageId=$oldMessageId."
             }
+            require(finalTdLibMsgId != oldMessageId) {
+                "UpdateMessageSendSucceeded lieferte keine neue Server-message.id (finalTdLibMsgId=$finalTdLibMsgId, oldMessageId=$oldMessageId)."
+            }
+            val botApiMsgId = validateAndExtractBotApiMessageId(finalTdLibMsgId)
+            val serverTdlibMsgId = finalTdLibMsgId
 
             val confirmedMedia = extractPolymorphicMedia(confirmedMessage.content)
             val uploadedFileId = confirmedMedia?.file?.id ?: tempExtracted?.file?.id ?: 0

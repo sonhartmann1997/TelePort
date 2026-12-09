@@ -2317,26 +2317,44 @@
         state.currentView = "settings";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         updateMediaModeIndicatorDom();
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }
         setBusyState(true, "Lade Einstellungen...");
         try {
-          const r = await apiFetchJson(API_BASE + "/settings");
+          let r = null;
+          let offlineSettingsMode = false;
+          let settingsNoticeMsg = "";
+          try {
+            r = await apiFetchJson(API_BASE + "/settings");
+          } catch (netErr) {
+            offlineSettingsMode = true;
+            window._tpLastWorkerOffline = true;
+            settingsNoticeMsg = "Server aktuell nicht erreichbar (" + (netErr?.message || "Offline-Modus") + "). Lokale Status-Ampel & Cache-Werkzeuge bleiben voll nutzbar.";
+          }
           if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
             return;
           }
           const root = document.getElementById("appRoot");
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            if (root) {
-              root.innerHTML = '<div class="section"><div class="panel-box" style="border-color:rgba(248,113,113,0.45)"><div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico-sm") + '<span>Einstellungen konnten nicht geladen werden</span></span><button class="btn ui-inline" onclick="goHome()">' + uiIcoClient("home", "ui-ico-xs") + '<span>Katalog</span></button></div><p style="font-size:12.5px;color:#fca5a5">' + esc(r?.error || "Sitzung abgelaufen oder Server vorübergehend nicht erreichbar.") + '</p></div></div>';
+            offlineSettingsMode = true;
+            if (!settingsNoticeMsg) {
+              settingsNoticeMsg = r?.error
+                ? String(r.error)
+                : (r?._httpStatus === 401 || r?._httpStatus === 403
+                    ? "Du bist aktuell nicht am Server angemeldet. Über die Status-Ampel kannst du dich direkt anmelden oder deinen Katalog-Schlüssel einrichten."
+                    : "Server-Einstellungen vorübergehend nicht erreichbar (Offline-Modus).");
             }
-            return;
+          } else {
+            window._tpLastWorkerOffline = false;
           }
-          const s = r.settings || {};
+          const s = (r && r.settings) ? r.settings : (state.settings || {});
           state.settings = s;
-          const fskList = r.fskOptions || [];
-          const genreList = r.allGenres || [];
-          const eraList = r.eraOptions || [];
-          const studioList = r.studioOptions || [];
-          const platformList = r.platformOptions || [];
+          const fskList = (r && r.fskOptions) || [];
+          const genreList = (r && r.allGenres) || [];
+          const eraList = (r && r.eraOptions) || [];
+          const studioList = (r && r.studioOptions) || [];
+          const platformList = (r && r.platformOptions) || [];
           const sync = s.tmdbSync || {};
 
           if (state.sidebarOpen) renderFilterSidebarContent();
@@ -2349,7 +2367,11 @@
           const isInTelegram = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
           const curTab = (activeSettingsSectionTab && activeSettingsSectionTab !== "filters") ? activeSettingsSectionTab : "general";
           const showSec = (key) => (curTab === "all" || curTab === key) ? "block" : "none";
+          const statusAmpelCardHtml = typeof renderTeleportStatusAmpelHtmlClient === "function"
+            ? renderTeleportStatusAmpelHtmlClient({ bannerMode: false })
+            : "";
 
+          if (!root) return;
           root.innerHTML = '<div class="section">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
               '<button class="btn ui-inline" onclick="goHome()" style="padding:7px 14px;font-size:12.5px">' + uiIcoClient("arrow_left", "ui-ico-xs") + '<span>Zurück zum Katalog (' + (state.type === 's' ? 'Serien' : 'Filme') + ')</span></button>' +
@@ -2361,12 +2383,19 @@
               '</div>' +
             '</div>' +
 
+            statusAmpelCardHtml +
+            (offlineSettingsMode && settingsNoticeMsg ? (
+              '<div class="panel-box" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08)">' +
+                '<div style="font-size:12px;color:#fde68a;line-height:1.45">⚠️ ' + esc(settingsNoticeMsg) + '</div>' +
+              '</div>'
+            ) : '') +
+
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
             '<div class="panel-box">' +
               '<div class="section-title">' +
                 '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>Account & Sicherheit (' + (isAuth ? ('Verbunden: ID ' + esc(u.telegramId)) : 'Gast-Modus') + ')</span></span>' +
-                '<div style="display:flex;gap:6px">' +
-                  (u.isAdmin ? '<button class="btn blue ui-inline" onclick="loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-xs") + '<span>Admin-Panel</span></button>' : '') +
+                '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                  (u.isAdmin ? '<button class="btn blue ui-inline" onclick="loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-xs") + '<span>Admin-Werkzeuge</span></button>' : '') +
                   '<button class="btn purple ui-inline" onclick="openAccountModal()">' + uiIcoClient("key", "ui-ico-xs") + '<span>' + (isAuth ? (u.hasPasswordAccount ? 'Zugangsdaten verwalten' : 'Passwort festlegen') : 'Jetzt einloggen') + '</span></button>' +
                 '</div>' +
               '</div>' +
@@ -2377,6 +2406,9 @@
                       : 'Du bist über Telegram angemeldet. Lege optional einen <b>Benutzernamen & Passwort</b> fest, um dich auch im normalen Webbrowser einzuloggen.')
                   : 'Im Gast-Modus wird keine persönliche Merkliste synchronisiert. Melde dich an, um deine Favoriten und Einstellungen dauerhaft zu speichern.') +
               '</p>' +
+            '</div>' +
+            '<div id="tpTgApiCredsMountSettings">' +
+              (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
             '</div>' +
             '</div>' +
 
@@ -2557,6 +2589,9 @@
           }
           if (typeof pollAntiSpamQueueClient === "function") {
             pollAntiSpamQueueClient(true);
+          }
+          if (typeof refreshServerTgApiConfigStatusClient === "function") {
+            refreshServerTgApiConfigStatusClient(false);
           }
           if (prevSettingsFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
             const restoredEl = root.querySelector('[data-df-id="' + CSS.escape(prevSettingsFocusDfId) + '"]');

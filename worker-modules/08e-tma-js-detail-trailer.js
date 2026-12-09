@@ -1821,8 +1821,30 @@
         const discoverUrl = API_BASE + "/discover?type=" + type + "&genreId=" + genreId + "&mode=" + mode + "&sort=" + sort + "&page=" + pageNum + "&bypass=" + (bypass ? "1" : "0") + companyQueryParam + skipDiscoverSavedParam + skipDiscoverSettingsParam + skipDiscoverMetaParam;
         const swrHit = (pageNum === 1 && !bypass) ? readSwrBrowserApiCacheClient(discoverUrl) : null;
         const isInstantFromCache = Boolean((swrHit && swrHit.isFresh) || hasFreshBrowserApiCacheClient(discoverUrl));
+        const getMergedDiscoverItemsWithTelePortV1Client = (baseItems) => {
+          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => ({ ...it, _pageNum: pageNum }));
+          if (pageNum > 1) return list;
+          const v1Items = getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum);
+          if (v1Items.length === 0) return list;
+          const seenKeys = new Set();
+          for (const it of list) {
+            if (!it || !it.id) continue;
+            const tCode = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (it.typeCode === "m" || it.media_type === "movie" ? "m" : type);
+            seenKeys.add(tCode + "_" + Number(it.id));
+          }
+          const newV1 = [];
+          for (const vIt of v1Items) {
+            const k = (vIt.typeCode || type) + "_" + Number(vIt.id);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              newV1.push(vIt);
+            }
+          }
+          return newV1.length > 0 ? [...newV1, ...list] : list;
+        };
+
         const applyDiscoverResponseToDom = (res, shouldFocusFirst) => {
-          state.items = (res.items || []).map(it => ({ ...it, _pageNum: pageNum }));
+          state.items = getMergedDiscoverItemsWithTelePortV1Client(res.items || []);
           state.totalPages = Math.max(1, Number(res.totalPages) || 1);
           state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
           state.hasMorePages = Boolean(res.hasMore ?? (pageNum < state.totalPages));
@@ -1877,7 +1899,8 @@
         let swrRenderedSig = "";
         if (swrHit && !swrHit.isFresh && swrHit.data && Array.isArray(swrHit.data.items) && swrHit.data.items.length > 0) {
           // Instant-Start aus persistentem Browser-Cache (SWR): sofort rendern ohne Skeletons, danach still im Hintergrund auffrischen
-          swrRenderedSig = swrHit.data.items.map(it => it && it.id).join(",");
+          const swrMerged = getMergedDiscoverItemsWithTelePortV1Client(swrHit.data.items);
+          swrRenderedSig = swrMerged.map(it => it && it.id).join(",");
           applyDiscoverResponseToDom(swrHit.data, jumpToCards);
         } else if (!isInstantFromCache) {
           const existingGrid = document.getElementById("resultsGridContainer");
@@ -1891,7 +1914,8 @@
           const res = await apiFetchJson(discoverUrl, fetchOpts);
           if (myReqSeq !== catalogViewReqSeq) return;
           if (swrRenderedSig) {
-            const freshSig = (res && Array.isArray(res.items)) ? res.items.map(it => it && it.id).join(",") : "";
+            const freshMerged = getMergedDiscoverItemsWithTelePortV1Client((res && Array.isArray(res.items)) ? res.items : []);
+            const freshSig = freshMerged.map(it => it && it.id).join(",");
             // Wenn sich die Treffer nicht geändert haben, kein erneutes DOM-Rendering (0 Flackern, Fokus bleibt erhalten!)
             if (freshSig && freshSig === swrRenderedSig) {
               if (res && res.totalResults) {
@@ -1906,6 +1930,17 @@
         } catch (err) {
           if (swrRenderedSig) return;
           if (myReqSeq !== catalogViewReqSeq) return;
+          const offlineV1Items = getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum);
+          if (offlineV1Items.length > 0 || (window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function" && window.TelePortCatalog.getAllCatalogItems().length > 0)) {
+            applyDiscoverResponseToDom({
+              ok: true,
+              items: offlineV1Items,
+              totalPages: 1,
+              totalResults: offlineV1Items.length,
+              hasMore: false
+            }, jumpToCards);
+            return;
+          }
           root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:#ccc;margin-bottom:8px">' + esc(err.message) + '</p><button class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button></div></div>';
         } finally {
           if (myReqSeq === catalogViewReqSeq && !isInstantFromCache) setBusyState(false);
@@ -1995,6 +2030,28 @@
           }
           setBusyState(true, '🔍 Suche nach "' + q + '"' + (pageNum > 1 ? (' (Seite ' + pageNum + ')') : '') + '...');
         }
+        const mergeSearchItemsWithTelePortV1Client = (baseItems) => {
+          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => ({ ...it, _pageNum: pageNum }));
+          if (pageNum > 1) return list;
+          const v1Hits = getMatchingTelePortV1SearchItemsClient(q, state.searchScope || "all", state.sort, bypass, pageNum);
+          if (v1Hits.length === 0) return list;
+          const seenKeys = new Set();
+          for (const it of list) {
+            if (!it || !it.id) continue;
+            const tCode = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m";
+            seenKeys.add(tCode + "_" + Number(it.id));
+          }
+          const added = [];
+          for (const vIt of v1Hits) {
+            const k = (vIt.typeCode || "m") + "_" + Number(vIt.id);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              added.push(vIt);
+            }
+          }
+          return added.length > 0 ? [...added, ...list] : list;
+        };
+
         try {
           const res = await apiFetchJson(searchUrl, catalogSignal ? { signal: catalogSignal } : {});
           if (myReqSeq !== catalogViewReqSeq) return;
@@ -2002,7 +2059,8 @@
           state.searchMatchedUniverses = res.universes || [];
           state.searchMatchedPersons = res.persons || [];
           state.searchMatchedStudios = res.studios || [];
-          if ((res.items || []).length === 0 && res.filteredOutCount > 0 && !bypass) {
+          const mergedSearchItems = mergeSearchItemsWithTelePortV1Client(res.items || []);
+          if (mergedSearchItems.length === 0 && res.filteredOutCount > 0 && !bypass) {
             state.heroSlides = [];
             if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
             root.innerHTML = '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>';
@@ -2010,7 +2068,7 @@
             syncSmartPageIndicatorDomClient();
             return;
           }
-          state.items = (res.items || []).map(it => ({ ...it, _pageNum: pageNum }));
+          state.items = mergedSearchItems;
           state.totalPages = Math.max(1, Number(res.totalPages) || 1);
           state.totalResults = Math.max(state.items.length, Number(res.totalResults) || state.items.length);
           state.hasMorePages = Boolean(res.hasMore ?? (pageNum < state.totalPages));
@@ -2045,7 +2103,7 @@
           if (pageNum === 1 && state.items.length === 1 && detectedEntityCount === 0) {
             const onlyItem = state.items[0];
             if (onlyItem && onlyItem.id) {
-              const onlyType = (onlyItem.media_type === "tv" || onlyItem.media_type === "s") ? "s" : "m";
+              const onlyType = (onlyItem.media_type === "tv" || onlyItem.media_type === "s" || onlyItem.typeCode === "s") ? "s" : "m";
               if (typeof openDetails === "function") {
                 openDetails(onlyType, onlyItem.id);
               }
@@ -2065,6 +2123,28 @@
           }
         } catch (err) {
           if (myReqSeq !== catalogViewReqSeq) return;
+          const offlineSearchHits = getMatchingTelePortV1SearchItemsClient(q, state.searchScope || "all", state.sort, bypass, pageNum);
+          if (offlineSearchHits.length > 0 || (window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function" && window.TelePortCatalog.getAllCatalogItems().length > 0)) {
+            state.searchMatchedCollections = [];
+            state.searchMatchedUniverses = [];
+            state.searchMatchedPersons = [];
+            state.searchMatchedStudios = [];
+            state.items = offlineSearchHits;
+            state.totalPages = 1;
+            state.totalResults = offlineSearchHits.length;
+            state.hasMorePages = false;
+            if (state.items.length >= 2) {
+              rebuildHeroSlides(state.items);
+            } else {
+              state.heroSlides = [];
+              heroCurtainScrolledToCatalog = true;
+            }
+            renderDiscover("🔍 Suchergebnisse: " + q);
+            if (jumpToResults && typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
+            return;
+          }
           root.innerHTML = '<div class="section"><div class="panel-box">⚠️ Fehler bei der Suche: ' + esc(err.message) + '</div></div>';
         } finally {
           if (myReqSeq === catalogViewReqSeq) {
@@ -2158,8 +2238,11 @@
           : "";
         const itemTitleSafe = esc(it.title || it.name || "");
         const isTvGridPoster = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
-        const resolvedCardPoster = resolvePosterUrlClient(it.poster_path, isTvGridPoster ? "w185" : "w342", it.external_poster_url || it.poster || "");
-        const fallbackCardCover = resolvePosterUrlClient(it.external_poster_url || it.backdrop_path || "", "w500", "");
+        const gridPosterSize = isTvGridPoster ? "w185" : "w342";
+        const rawCardPoster = typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || "");
+        const resolvedCardPoster = resolveTmdbImageUrl(rawCardPoster, gridPosterSize);
+        const rawFallbackCard = it.external_poster_url || (typeof pickTmdbBackdropRawClient === "function" ? pickTmdbBackdropRawClient(it) : (it.backdrop_path || it.backdrop || it.backdrop_url || ""));
+        const fallbackCardCover = resolveTmdbImageUrl(rawFallbackCard, "w342");
         const yrStr = esc((it.release_date || it.first_air_date || "").slice(0, 4) || "–");
         const ratStr = it.vote_average ? Number(it.vote_average).toFixed(1) : "–";
         const mediaLabel = tc === "s" ? "Serie" : "Film";
@@ -2179,7 +2262,7 @@
             '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + it.id + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
               '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
             '</button>' +
-            '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + effectivePosterSrc + '" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + it.id + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (fallbackCardCover && fallbackCardCover !== resolvedCardPoster ? (' data-fallback-src="' + esc(fallbackCardCover) + '"') : '') + (isCoverMissing ? ' data-cover-missing="1"' : '') + ' data-page-num="' + itemPageNum + '"' + (idx < 8 ? ' fetchpriority="high"' : '') + ' decoding="async" draggable="false" oncontextmenu="return false;" alt="' + itemTitleSafe + '" />' +
+            '<img class="lazy-cover-img is-loaded" src="' + effectivePosterSrc + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + it.id + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (fallbackCardCover && fallbackCardCover !== resolvedCardPoster ? (' data-fallback-src="' + esc(fallbackCardCover) + '"') : '') + (isCoverMissing ? ' data-cover-missing="1"' : '') + ' data-page-num="' + itemPageNum + '"' + (idx < 8 ? ' fetchpriority="high"' : '') + ' draggable="false" oncontextmenu="return false;" alt="' + itemTitleSafe + '" />' +
           '</div>' +
           '<div class="card-body">' +
             '<div class="card-title"><span class="card-title-text">' + itemTitleSafe + '</span></div>' +
@@ -5624,14 +5707,14 @@
           const itemTitle = String(it.title || it.name || "Titel").trim();
           const isCur = state.activeDetails && String(state.activeDetails.id) === String(it.id);
           const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
-          const resolvedP = resolvePosterUrlClient(it.poster_path, isCompactSpotlight ? "w185" : "w342", it.external_poster_url || it.poster || "");
+          const resolvedP = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), isCompactSpotlight ? "w185" : "w342");
           const pUrl = resolvedP || fbSvg;
           const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
           const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
           const subLine = [yearStr, voteStr, tc === "s" ? "Serie" : "Film"].filter(Boolean).join(" · ");
           return '<div class="detail-sim-card' + (isCur ? ' is-current-part' : '') + '" style="width:100%" tabindex="0" onclick="saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
             (isCur ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
-            '<img class="detail-sim-poster lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(pUrl) + '" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedP ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" decoding="async" draggable="false" />' +
+            '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(pUrl) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedP ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" />' +
             '<div class="detail-sim-overlay">' +
               '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
               '<div class="detail-sim-sub">' + esc(subLine) + '</div>' +
@@ -5821,14 +5904,14 @@
             const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : type);
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
-            const resolvedSim = resolvePosterUrlClient(it.poster_path, simPosterSize, it.external_poster_url || it.poster || "");
+            const resolvedSim = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), simPosterSize);
             const simPoster = resolvedSim || fbSvg;
             const voteStr = it.vote_average ? Number(it.vote_average).toFixed(1) : "";
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const typeWord = tc === "s" ? "Serie" : "Film";
             const subParts = [voteStr, yearStr, typeWord].filter(Boolean).join(" · ");
             return '<div class="detail-sim-card" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
-              '<img class="detail-sim-poster lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(simPoster) + '" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedSim ? ' data-cover-missing="1"' : '') + ' decoding="async" alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
+              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(simPoster) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedSim ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
                 '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
@@ -5864,14 +5947,14 @@
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const isCurPart = String(it.id) === String(currentMovieId);
             const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
-            const resolvedCol = resolvePosterUrlClient(it.poster_path, colPosterSize, it.external_poster_url || it.poster || "");
+            const resolvedCol = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), colPosterSize);
             const colPoster = resolvedCol || fbSvg;
             const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const subParts = [yearStr, voteStr].filter(Boolean).join(" · ");
             return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
               (isCurPart ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
-              '<img class="detail-sim-poster lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(colPoster) + '" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' decoding="async" alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
+              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(colPoster) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
                 '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
@@ -6375,6 +6458,207 @@
         return "← Zurück";
       }
 
+      function lookupTelePortV1CatalogEntryClient(type, id) {
+        if (typeof window === "undefined" || !window.TelePortCatalog) return null;
+        const cleanId = Number(id || 0);
+        if (!cleanId) return null;
+        const isSeries = type === "s" || type === "tv";
+        const canonicalMediaId = (isSeries ? "tv_" : "m_") + cleanId;
+        const getFn =
+          typeof window.TelePortCatalog.getCatalogItem === "function"
+            ? window.TelePortCatalog.getCatalogItem.bind(window.TelePortCatalog)
+            : typeof window.TelePortCatalog.getLocalCatalogEntry === "function"
+              ? window.TelePortCatalog.getLocalCatalogEntry.bind(window.TelePortCatalog)
+              : null;
+        if (!getFn) return null;
+        let entry = getFn(canonicalMediaId);
+        if (!entry && isSeries) {
+          entry = getFn("s_" + cleanId);
+        }
+        if (!entry && typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function") {
+          entry = window.TelePortCatalog.getLocalCatalogEntryByTmdb(cleanId, isSeries ? "tv" : "movie");
+        }
+        if (!entry) return null;
+        return {
+          entry,
+          mediaId: String(entry.media_id || canonicalMediaId)
+        };
+      }
+      window.lookupTelePortV1CatalogEntryClient = lookupTelePortV1CatalogEntryClient;
+
+      function convertTelePortV1CatalogEntryToUiItemClient(entry, pageNum = 1) {
+        if (!entry || !entry.tmdb_id) return null;
+        const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
+        const isTv =
+          entry.media_type === "tv" ||
+          String(entry.media_id || "").startsWith("tv_") ||
+          String(entry.media_id || "").startsWith("s_");
+        const typeCode = isTv ? "s" : "m";
+        const tmdbId = Number(entry.tmdb_id || meta.tmdb_id || 0);
+        if (!tmdbId) return null;
+        const mediaId = String(entry.media_id || ((isTv ? "tv_" : "m_") + tmdbId));
+        const badges = Array.isArray(entry.quality_badges) ? entry.quality_badges : [];
+        const vipQuality = badges[0] || String(meta.quality || "1080p");
+        const genresArr = Array.isArray(meta.genres)
+          ? meta.genres.map(String).filter(Boolean)
+          : typeof meta.genres === "string"
+            ? meta.genres.split(",").map(s => s.trim()).filter(Boolean)
+            : [];
+        const genreIdsArr = Array.isArray(meta.genre_ids)
+          ? meta.genre_ids.map(Number).filter(Number.isFinite)
+          : [];
+        const relDate = String(meta.release_date || meta.first_air_date || "");
+        const yearNum = Number(meta.year || (relDate.length >= 4 ? relDate.slice(0, 4) : 0)) || 0;
+        const isSavedLocal =
+          (typeof savedKeysSet !== "undefined" && savedKeysSet.has(typeCode + "_" + tmdbId)) ||
+          Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(mediaId));
+        return {
+          id: tmdbId,
+          tmdb_id: tmdbId,
+          media_id: mediaId,
+          media_type: isTv ? "tv" : "movie",
+          typeCode,
+          title: String(meta.title || meta.name || ("Titel #" + tmdbId)),
+          original_title: String(meta.original_title || ""),
+          year: yearNum ? String(yearNum) : "K.A.",
+          releaseDate: relDate,
+          release_date: relDate,
+          overview: String(meta.overview || ""),
+          poster_path: String(meta.poster_path || ""),
+          backdrop_path: String(meta.backdrop_path || ""),
+          vote_average: Number(meta.vote_average || 0),
+          fsk: String(meta.fsk || "FSK k.A."),
+          genres: genresArr.join(", "),
+          genre_ids: genreIdsArr,
+          vipStreamCount: Math.max(1, Number(meta.source_count || 1)),
+          vipQuality,
+          hasVipStreams: true,
+          isSaved: isSavedLocal,
+          isTelePortV1Catalog: true,
+          updated_at: Number(entry.updated_at || meta.updated_at || Date.now()),
+          _pageNum: pageNum
+        };
+      }
+      window.convertTelePortV1CatalogEntryToUiItemClient = convertTelePortV1CatalogEntryToUiItemClient;
+
+      function getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum = 1) {
+        if (typeof window === "undefined" || !window.TelePortCatalog) return [];
+        const getAllFn =
+          typeof window.TelePortCatalog.getAllCatalogItems === "function"
+            ? window.TelePortCatalog.getAllCatalogItems.bind(window.TelePortCatalog)
+            : typeof window.TelePortCatalog.getAllLocalCatalogItems === "function"
+              ? window.TelePortCatalog.getAllLocalCatalogItems.bind(window.TelePortCatalog)
+              : null;
+        if (!getAllFn) return [];
+        const rawEntries = getAllFn() || [];
+        if (!Array.isArray(rawEntries) || rawEntries.length === 0) return [];
+        const targetType = type === "s" ? "tv" : "movie";
+        const activeGenreIdStr = String(genreId || "all").trim();
+        const activeGenreNum = activeGenreIdStr !== "all" ? Number(activeGenreIdStr) : 0;
+        const genreMap = type === "s"
+          ? (typeof SERIES_GENRES_CLIENT === "object" ? SERIES_GENRES_CLIENT : {})
+          : (typeof MOVIE_GENRES_CLIENT === "object" ? MOVIE_GENRES_CLIENT : {});
+        const activeGenreName = activeGenreNum && genreMap[activeGenreNum]
+          ? String(genreMap[activeGenreNum]).toLowerCase()
+          : "";
+
+        const uiItems = [];
+        for (const entry of rawEntries) {
+          if (!entry) continue;
+          const entryType =
+            entry.media_type === "tv" ||
+            String(entry.media_id || "").startsWith("tv_") ||
+            String(entry.media_id || "").startsWith("s_")
+              ? "tv"
+              : "movie";
+          if (entryType !== targetType) continue;
+          const uiItem = convertTelePortV1CatalogEntryToUiItemClient(entry, pageNum);
+          if (!uiItem) continue;
+          if (!bypass && activeGenreIdStr !== "all") {
+            const hasGenreId = activeGenreNum > 0 && Array.isArray(uiItem.genre_ids) && uiItem.genre_ids.includes(activeGenreNum);
+            const hasGenreName = activeGenreName && String(uiItem.genres || "").toLowerCase().includes(activeGenreName);
+            if (!hasGenreId && !hasGenreName) continue;
+          }
+          uiItems.push(uiItem);
+        }
+
+        const sortMode = String(sort || "default");
+        uiItems.sort((a, b) => {
+          if (sortMode === "rating") return (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0);
+          if (sortMode === "year") return (Number(b.year) || 0) - (Number(a.year) || 0);
+          if (sortMode === "title") return String(a.title || "").localeCompare(String(b.title || ""), "de");
+          return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
+        });
+        return uiItems;
+      }
+
+      function getMatchingTelePortV1SearchItemsClient(query, searchScope, sort, bypass, pageNum = 1) {
+        if (typeof window === "undefined" || !window.TelePortCatalog) return [];
+        const q = String(query || "").trim();
+        if (!q) return [];
+        const scope = String(searchScope || "all");
+        const mediaTypeFilter = scope === "m" ? "movie" : scope === "s" ? "tv" : "all";
+        let entries = [];
+        if (typeof window.TelePortCatalog.searchLocalCatalog === "function") {
+          entries = window.TelePortCatalog.searchLocalCatalog(q, {
+            mediaType: mediaTypeFilter,
+            limit: 120
+          }) || [];
+        } else if (typeof window.TelePortCatalog.getAllCatalogItems === "function") {
+          const qLower = q.toLowerCase();
+          entries = (window.TelePortCatalog.getAllCatalogItems() || []).filter(e => {
+            if (!e) return false;
+            if (mediaTypeFilter !== "all" && e.media_type !== mediaTypeFilter) return false;
+            const t = String(e.meta?.title || "").toLowerCase();
+            const ot = String(e.meta?.original_title || "").toLowerCase();
+            return t.includes(qLower) || ot.includes(qLower);
+          });
+        }
+        const uiItems = entries
+          .map(e => convertTelePortV1CatalogEntryToUiItemClient(e, pageNum))
+          .filter(Boolean);
+        const sortMode = String(sort || "default");
+        if (sortMode === "rating") {
+          uiItems.sort((a, b) => (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0));
+        } else if (sortMode === "year") {
+          uiItems.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+        } else if (sortMode === "title") {
+          uiItems.sort((a, b) => String(a.title || "").localeCompare(String(b.title || ""), "de"));
+        }
+        return uiItems;
+      }
+
+      function gentlyRefreshDiscoverPageOneAfterV1SyncClient() {
+        if (typeof window === "undefined" || typeof document === "undefined") return;
+        if (state.currentView !== "discover" || state.isSearchMode || Number(state.page || 1) !== 1) return;
+        if (document.getElementById("modalRoot")?.firstElementChild) return;
+        const v1Items = getMatchingTelePortV1DiscoverItemsClient(
+          state.type || "m",
+          state.genreId || "all",
+          state.sort || "default",
+          Boolean(state.bypassFilters),
+          1
+        );
+        if (v1Items.length === 0) return;
+        const currentList = Array.isArray(state.items) ? state.items : [];
+        const existingKeys = new Set(
+          currentList
+            .filter(it => it && it.id)
+            .map(it => ((it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (state.type || "m")) + "_" + Number(it.id))
+        );
+        const addedItems = v1Items.filter(vIt => !existingKeys.has((vIt.typeCode || state.type || "m") + "_" + Number(vIt.id)));
+        if (addedItems.length === 0) return;
+        state.items = [...addedItems, ...currentList];
+        state.totalResults = Math.max(state.items.length, Number(state.totalResults || 0) + addedItems.length);
+        rebuildHeroSlides(state.items);
+        renderDiscover();
+      }
+      window.__onTelePortV1CatalogSynced = gentlyRefreshDiscoverPageOneAfterV1SyncClient;
+      if (typeof window !== "undefined" && !window._tpV1SyncListenerBound) {
+        window._tpV1SyncListenerBound = true;
+        window.addEventListener("tp:v1-catalog-synced", gentlyRefreshDiscoverPageOneAfterV1SyncClient);
+      }
+
       function getPlayableMovieFilesForHeroClient(d) {
         const allRawFiles = Array.isArray(d?.files) ? d.files.filter(f => f && f.telegram_file_id) : [];
         const isArch = (f) => Boolean(
@@ -6382,7 +6666,22 @@
           /\\.(?:rar|zip|7z|iso|tar|gz|r\\d{2}|z\\d{2})$|\\.(?:7z|zip|rar)\\.\\d{3}$/i.test(String(f.raw_filename || f.file_name || "")) ||
           String(f.codec || "").toUpperCase() === "RAR"
         );
-        return allRawFiles.filter(f => !isArch(f));
+        const playable = allRawFiles.filter(f => !isArch(f));
+        if (playable.length > 0) return playable;
+        const v1Lookup = d && d.id ? lookupTelePortV1CatalogEntryClient(d.typeCode || "m", d.id) : null;
+        if (v1Lookup && (d.typeCode || "m") === "m") {
+          const qual = d.vipQuality || (Array.isArray(v1Lookup.entry?.quality_badges) && v1Lookup.entry.quality_badges[0]) || "1080p";
+          return [{
+            telegram_file_id: "tpv1:" + v1Lookup.mediaId,
+            quality: qual,
+            codec: "E2E",
+            tags: "Teleport V1 Direct-Stream",
+            versionLabel: "Teleport V1 Direct-Stream",
+            _isTelePortV1Synthetic: true,
+            _tpV1MediaId: v1Lookup.mediaId
+          }];
+        }
+        return playable;
       }
 
       function getSeriesVersionProfilesForHeroClient(d) {
@@ -6423,7 +6722,8 @@
         const d = state.activeDetails;
         if (!d) return;
         const type = d.typeCode || "m";
-        const vipAllowed = isCurrentUserVip();
+        const v1Lookup = lookupTelePortV1CatalogEntryClient(type, d.id);
+        const vipAllowed = isCurrentUserVip() || Boolean(v1Lookup);
         if (!vipAllowed) {
           const poster = resolvePosterUrlClient(d.poster_path, "w342", d.external_poster_url || "");
           playInstantTrailerFromCard(null, type, d.id, d.title, poster);
@@ -6435,12 +6735,30 @@
         if (type === "m") {
           const movieFiles = getPlayableMovieFilesForHeroClient(d);
           if (movieFiles.length === 0) {
+            if (v1Lookup) {
+              requestTelegramStream("tpv1:" + v1Lookup.mediaId, d.title, "auto", {
+                useTelePortV1Sources: true,
+                season: 0,
+                episode: 0,
+                seriesId: d.id
+              });
+              return;
+            }
             const seasonSec = document.getElementById("detailStreamsSection");
             if (seasonSec) seasonSec.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
             return;
           }
           const idx = Math.max(0, Math.min(movieFiles.length - 1, Number(selectedVal) || 0));
           const f = movieFiles[idx] || movieFiles[0];
+          if (String(f.telegram_file_id || "").startsWith("tpv1:")) {
+            requestTelegramStream(f.telegram_file_id, d.title, f.quality || "auto", {
+              useTelePortV1Sources: true,
+              season: 0,
+              episode: 0,
+              seriesId: d.id
+            });
+            return;
+          }
           const sizeLabel = formatFileSizeClient(f.file_size);
           const partLabel = normalizeClientPartLabel(f.part, f.raw_filename || "");
           const tagsLabel = cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "");
@@ -6474,15 +6792,26 @@
             if (matched) chosenFile = matched;
           }
           const curSeason = Number(targetEp.season_number ?? prog?.season ?? d.firstVipSeason ?? 1);
-          const epCode = "S" + String(curSeason).padStart(2, "0") + "E" + String(targetEp.episode_number).padStart(2, "0");
+          const curEpisode = Number(targetEp.episode_number ?? 1);
+          const epCode = "S" + String(curSeason).padStart(2, "0") + "E" + String(curEpisode).padStart(2, "0");
           const sizeLabel = formatFileSizeClient(chosenFile.file_size);
           const tagsLabel = cleanUserVisibleStreamTagsClient(chosenFile.tags || chosenFile.versionLabel || chosenFile.version_label || "");
-          setSeriesProgress(d.id, curSeason, targetEp.episode_number, targetEp.name || "");
+          setSeriesProgress(d.id, curSeason, curEpisode, targetEp.name || "");
+          const chosenFid = String(chosenFile.telegram_file_id || chosenFile.file_id || "");
+          if (chosenFid.startsWith("tpv1:")) {
+            requestTelegramStream(
+              chosenFid,
+              d.title + " " + epCode + (targetEp.name ? " - " + targetEp.name : ""),
+              chosenFile.quality || "auto",
+              { useTelePortV1Sources: true, season: curSeason, episode: curEpisode, seriesId: d.id, seasonNumber: curSeason, episodeNumber: curEpisode, epName: targetEp.name || "" }
+            );
+            return;
+          }
           requestTelegramStream(
-            chosenFile.telegram_file_id || chosenFile.file_id,
+            chosenFid,
             d.title + " " + epCode + (targetEp.name ? " - " + targetEp.name : ""),
             chosenFile.quality || "1080p",
-            { fileSize: sizeLabel, tags: tagsLabel, seriesId: d.id, seasonNumber: curSeason, episodeNumber: targetEp.episode_number }
+            { fileSize: sizeLabel, tags: tagsLabel, seriesId: d.id, seasonNumber: curSeason, episodeNumber: curEpisode }
           );
           return;
         }
@@ -6498,6 +6827,20 @@
             f0.quality || "1080p",
             { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), seriesId: d.id, seasonNumber: sNum, episodeNumber: eNum }
           );
+          return;
+        }
+        if (v1Lookup) {
+          const v1Season = Number(prog?.season ?? d._activeLoadedSeason ?? d.firstVipSeason ?? 1);
+          const v1Episode = Number(prog?.episode ?? 1);
+          setSeriesProgress(d.id, v1Season, v1Episode, "Folge " + v1Episode);
+          requestTelegramStream("tpv1:" + v1Lookup.mediaId, d.title, "auto", {
+            useTelePortV1Sources: true,
+            season: v1Season,
+            episode: v1Episode,
+            seriesId: d.id,
+            seasonNumber: v1Season,
+            episodeNumber: v1Episode
+          });
           return;
         }
         const seasonBox = document.getElementById("seasonBox");

@@ -14,11 +14,15 @@ import {
   buildMediaId,
   detectClientFeatures,
   enforceNoReferrerOnTmdbImages,
+  ensureSecureContextBootGuard,
   executeWithExponentialBackoff,
   extractQualityBadgesFromCatalogMeta,
   normalizeGermanTranslit,
   normalizeSearchText,
   parseRetryAfterMs,
+  pickMediaBackdropUrl,
+  pickMediaPosterUrl,
+  resolveTmdbImageUrl,
   selectPreferredStreamSource,
 } from './catalog/teleport-catalog-sync';
 
@@ -27,7 +31,9 @@ declare global {
     TelePortCrypto: typeof TelePortCrypto;
     TelePortKeyring: TelePortClientKeyring;
     TelePortCatalog: TelePortCatalogSyncEngine;
+    resolveTmdbImageUrl?: typeof resolveTmdbImageUrl;
     __restoreLastFocus?: () => boolean;
+    __tpEnsureSecureContextBootGuard?: () => boolean;
   }
 }
 
@@ -35,6 +41,11 @@ if (typeof window !== 'undefined') {
   window.TelePortCrypto = TelePortCrypto;
   window.TelePortKeyring = TelePortKeyring;
   window.TelePortCatalog = TelePortCatalog;
+  window.__tpEnsureSecureContextBootGuard = ensureSecureContextBootGuard;
+  ensureSecureContextBootGuard();
+  if (typeof window.resolveTmdbImageUrl !== 'function') {
+    window.resolveTmdbImageUrl = resolveTmdbImageUrl;
+  }
   if (typeof window.__restoreLastFocus !== 'function') {
     window.__restoreLastFocus = () => TelePortCatalog.restoreLastFocus();
   }
@@ -54,6 +65,7 @@ export {
   detectClientFeatures,
   encryptRecoveryBundleWithPassphrase,
   enforceNoReferrerOnTmdbImages,
+  ensureSecureContextBootGuard,
   executeWithExponentialBackoff,
   extractQualityBadgesFromCatalogMeta,
   isBotApi90DeviceStorageAvailable,
@@ -61,6 +73,9 @@ export {
   normalizeGermanTranslit,
   normalizeSearchText,
   parseRetryAfterMs,
+  pickMediaBackdropUrl,
+  pickMediaPosterUrl,
+  resolveTmdbImageUrl,
   selectPreferredStreamSource,
   translateDeviceErrorToGerman,
 };

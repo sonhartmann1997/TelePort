@@ -7,7 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -71,6 +73,22 @@ class TdLibLoginDialog(
     private lateinit var primaryEditText: EditText
     private lateinit var primarySubmitBtn: Button
     private lateinit var switchToQrBtn: Button
+
+    // BYO Telegram API-ID & API-Hash section (Fire TV D-Pad & Touch friendly)
+    private lateinit var apiCredentialsSectionContainer: LinearLayout
+    private lateinit var apiCredsStatusInfoText: TextView
+    private lateinit var apiIdEditText: EditText
+    private lateinit var apiHashEditText: EditText
+    private lateinit var toggleApiHashVisibilityBtn: Button
+    private lateinit var apiCredsLiveHintText: TextView
+    private lateinit var saveApiCredsBtn: Button
+    private lateinit var clearApiCredsBtn: Button
+    private lateinit var closeApiCredsFormBtn: Button
+    private lateinit var openApiCredsToggleBtn: Button
+
+    private var isApiHashVisible: Boolean = false
+    private var isManualApiCredsFormOpen: Boolean = false
+    private var lastRenderedState: TdLibManager.AuthUiState = TdLibManager.AuthUiState.Uninitialized
 
     // Retry / Close controls
     private lateinit var retryBootstrapBtn: Button
@@ -288,7 +306,213 @@ class TdLibLoginDialog(
         inputSectionContainer.addView(primarySubmitBtn)
         inputSectionContainer.addView(switchToQrBtn)
 
-        // 3. Retry & Cancel buttons
+        // 2b. BYO Telegram API-ID & API-Hash Container (WaitingForApiCredentials + Advanced Toggle)
+        apiCredentialsSectionContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, dp(10), 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val apiGuideBox = TextView(context).apply {
+            text = "Eigene Telegram API-Daten erhalten (3 Schritte):\n" +
+                "1. Öffne https://my.telegram.org und melde dich an.\n" +
+                "2. Wähle „API development tools“ (App anlegen).\n" +
+                "3. Trage App api_id (4–12 Ziffern) & api_hash (32 Hex-Zeichen) ein.\n" +
+                "Daten bleiben verschlüsselt im lokalen Keystore (niemals auf dem Server)."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#0F172A"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        apiCredsStatusInfoText = TextView(context).apply {
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, 0, 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val apiIdLabel = TextView(context).apply {
+            text = "Telegram API-ID (4–12 Ziffern):"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(0, 0, 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        apiIdEditText = EditText(context).apply {
+            hint = "z. B. 12345678"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            isSingleLine = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            background = createFocusableInputBackground(false)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+            setOnFocusChangeListener { v, hasFocus ->
+                v.background = createFocusableInputBackground(hasFocus)
+            }
+        }
+
+        val apiHashLabel = TextView(context).apply {
+            text = "Telegram API-Hash (32 Hex-Zeichen):"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(0, 0, 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val apiHashRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        apiHashEditText = EditText(context).apply {
+            hint = "32-stelliger Hex-Hash"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.MONOSPACE
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            background = createFocusableInputBackground(false)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+            setOnFocusChangeListener { v, hasFocus ->
+                v.background = createFocusableInputBackground(hasFocus)
+            }
+        }
+
+        toggleApiHashVisibilityBtn = createDpadButton(context, "Anzeigen", isPrimary = false).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setOnClickListener {
+                isApiHashVisible = !isApiHashVisible
+                val sel = apiHashEditText.selectionEnd.coerceAtLeast(0)
+                apiHashEditText.inputType = if (isApiHashVisible) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                apiHashEditText.typeface = Typeface.MONOSPACE
+                apiHashEditText.setSelection(sel.coerceAtMost(apiHashEditText.text?.length ?: 0))
+                text = if (isApiHashVisible) "Verbergen" else "Anzeigen"
+            }
+        }
+
+        apiHashRow.addView(apiHashEditText)
+        apiHashRow.addView(toggleApiHashVisibilityBtn)
+
+        apiCredsLiveHintText = TextView(context).apply {
+            text = "Hinweis: Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login."
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val liveWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                updateApiCredsValidationUi()
+            }
+        }
+        apiIdEditText.addTextChangedListener(liveWatcher)
+        apiHashEditText.addTextChangedListener(liveWatcher)
+
+        saveApiCredsBtn = createDpadButton(context, "API-Daten speichern & fortfahren", isPrimary = true).apply {
+            setOnClickListener {
+                submitCustomApiCredentials()
+            }
+        }
+
+        clearApiCredsBtn = createDpadButton(context, "Eigene API-Daten entfernen / zurücksetzen", isPrimary = false).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                clearCustomApiCredentials()
+            }
+        }
+
+        closeApiCredsFormBtn = createDpadButton(context, "Zurück zum Telegram-Login", isPrimary = false).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                isManualApiCredsFormOpen = false
+                renderAuthState(lastRenderedState)
+            }
+        }
+
+        apiCredentialsSectionContainer.addView(apiGuideBox)
+        apiCredentialsSectionContainer.addView(apiCredsStatusInfoText)
+        apiCredentialsSectionContainer.addView(apiIdLabel)
+        apiCredentialsSectionContainer.addView(apiIdEditText)
+        apiCredentialsSectionContainer.addView(apiHashLabel)
+        apiCredentialsSectionContainer.addView(apiHashRow)
+        apiCredentialsSectionContainer.addView(apiCredsLiveHintText)
+        apiCredentialsSectionContainer.addView(saveApiCredsBtn)
+        apiCredentialsSectionContainer.addView(clearApiCredsBtn)
+        apiCredentialsSectionContainer.addView(closeApiCredsFormBtn)
+
+        // 3. Advanced BYO Toggle, Retry & Cancel buttons
+        openApiCredsToggleBtn = createDpadButton(context, "Eigene API-Daten (Erweitert)", isPrimary = false).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                isManualApiCredsFormOpen = true
+                prefillApiCredsFormFromStatus()
+                renderAuthState(lastRenderedState)
+                apiIdEditText.requestFocus()
+            }
+        }
+
         retryBootstrapBtn = createDpadButton(context, "Erneut versuchen", isPrimary = true).apply {
             visibility = View.GONE
             setOnClickListener {
@@ -307,6 +531,8 @@ class TdLibLoginDialog(
         card.addView(statusBannerText)
         card.addView(qrSectionContainer)
         card.addView(inputSectionContainer)
+        card.addView(apiCredentialsSectionContainer)
+        card.addView(openApiCredsToggleBtn)
         card.addView(retryBootstrapBtn)
         card.addView(cancelBtn)
 
@@ -315,7 +541,139 @@ class TdLibLoginDialog(
         return scroll
     }
 
+    private fun prefillApiCredsFormFromStatus() {
+        val status = tdLibManager.getTgApiCredentialStatusJson()
+        val hasCustom = status.optBoolean("has_custom", false)
+        val serverConfigured = status.optBoolean("server_configured", false)
+        val customId = status.optInt("custom_api_id", 0)
+        val customHashMasked = status.optString("custom_api_hash_masked", "")
+        val serverId = status.optInt("server_api_id", 0)
+
+        if (hasCustom && customId > 0) {
+            if (apiIdEditText.text.isNullOrBlank()) {
+                apiIdEditText.setText(customId.toString())
+            }
+            apiHashEditText.hint = if (customHashMasked.isNotBlank()) "Gespeichert: $customHashMasked" else "32-stelliger Hex-Hash"
+            apiCredsStatusInfoText.text = "Aktiv: Eigene API-ID #$customId (bevorzugt vor Server-Config). Wechsel der API-ID erfordert neuen Login."
+            clearApiCredsBtn.visibility = View.VISIBLE
+        } else if (serverConfigured && serverId > 0) {
+            apiHashEditText.hint = "32-stelliger Hex-Hash"
+            apiCredsStatusInfoText.text = "Aktiv: Server-API (#$serverId). Optional kannst du eigene Daten hinterlegen (Wechsel erfordert neuen Login)."
+            clearApiCredsBtn.visibility = View.GONE
+        } else {
+            apiHashEditText.hint = "32-stelliger Hex-Hash"
+            apiCredsStatusInfoText.text = "Auf dem Server sind keine Telegram API-Daten hinterlegt. Bitte gib deine eigene API-ID & API-Hash ein."
+            clearApiCredsBtn.visibility = View.GONE
+        }
+        updateApiCredsValidationUi()
+    }
+
+    private fun updateApiCredsValidationUi() {
+        val cleanId = apiIdEditText.text?.toString()?.trim().orEmpty()
+        val cleanHash = apiHashEditText.text?.toString()?.trim().orEmpty()
+        val parsedId = TeleportKeystoreVault.parseValidTgApiId(cleanId)
+        val validHash = TeleportKeystoreVault.normalizeValidTgApiHash(cleanHash)
+        val valid = parsedId != null && validHash != null
+
+        saveApiCredsBtn.isEnabled = valid
+        saveApiCredsBtn.alpha = if (valid) 1.0f else 0.55f
+
+        when {
+            cleanId.isEmpty() && cleanHash.isEmpty() -> {
+                apiCredsLiveHintText.setTextColor(Color.parseColor("#94A3B8"))
+                apiCredsLiveHintText.text = "Hinweis: Ein Wechsel der API-ID trennt die alte TDLib-Sitzung und erfordert einen erneuten Login."
+            }
+            parsedId == null -> {
+                apiCredsLiveHintText.setTextColor(Color.parseColor("#FBBF24"))
+                apiCredsLiveHintText.text = "API-ID muss aus 4 bis 12 Ziffern bestehen."
+            }
+            validHash == null -> {
+                apiCredsLiveHintText.setTextColor(Color.parseColor("#FBBF24"))
+                apiCredsLiveHintText.text = "API-Hash muss exakt 32 Hex-Zeichen (0–9, a–f) enthalten (${cleanHash.length}/32)."
+            }
+            else -> {
+                apiCredsLiveHintText.setTextColor(Color.parseColor("#34D399"))
+                apiCredsLiveHintText.text = "Format gültig (API-ID $parsedId · 32 Hex-Zeichen). Bereit zum Speichern."
+            }
+        }
+    }
+
+    private fun submitCustomApiCredentials() {
+        val cleanId = apiIdEditText.text?.toString()?.trim().orEmpty()
+        val cleanHash = apiHashEditText.text?.toString()?.trim().orEmpty()
+        apiIdEditText.setText(cleanId)
+        apiHashEditText.setText(cleanHash)
+
+        val parsedId = TeleportKeystoreVault.parseValidTgApiId(cleanId)
+        val validHash = TeleportKeystoreVault.normalizeValidTgApiHash(cleanHash)
+        if (parsedId == null || validHash == null) {
+            showErrorBannerIfPresent("Bitte gültige API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.")
+            return
+        }
+
+        saveApiCredsBtn.isEnabled = false
+        showErrorBannerIfPresent("Speichere eigene API-Daten & starte TDLib neu…")
+        tdLibManager.applyCustomApiCredentialsAsync(
+            apiId = parsedId,
+            apiHash = validHash,
+            preferPhoneLogin = true
+        ) { res ->
+            uiScope?.launch {
+                if (res.ok) {
+                    isManualApiCredsFormOpen = false
+                    showErrorBannerIfPresent(null)
+                } else {
+                    saveApiCredsBtn.isEnabled = true
+                    showErrorBannerIfPresent(res.error ?: "Speichern der API-Daten fehlgeschlagen.")
+                }
+            }
+        }
+    }
+
+    private fun clearCustomApiCredentials() {
+        clearApiCredsBtn.isEnabled = false
+        showErrorBannerIfPresent("Entferne eigene API-Daten & setze TDLib-Sitzung sauber zurück…")
+        tdLibManager.clearCustomApiCredentialsAsync { res ->
+            uiScope?.launch {
+                clearApiCredsBtn.isEnabled = true
+                apiIdEditText.setText("")
+                apiHashEditText.setText("")
+                if (res.ok) {
+                    isManualApiCredsFormOpen = res.waitingForCredentials
+                    prefillApiCredsFormFromStatus()
+                    showErrorBannerIfPresent(
+                        if (res.sessionReset) "Eigene API-Daten entfernt und bestehende Sitzung zurückgesetzt." else null
+                    )
+                    renderAuthState(tdLibManager.authUiState.value)
+                } else {
+                    showErrorBannerIfPresent(res.error ?: "Zurücksetzen fehlgeschlagen.")
+                }
+            }
+        }
+    }
+
     private fun renderAuthState(state: TdLibManager.AuthUiState) {
+        lastRenderedState = state
+        val status = tdLibManager.getTgApiCredentialStatusJson()
+        val hasCustom = status.optBoolean("has_custom", false)
+        openApiCredsToggleBtn.text = if (hasCustom) {
+            "Eigene API-Daten verwalten (#${status.optInt("custom_api_id", 0)})"
+        } else {
+            "Eigene API-Daten verwenden (Erweitert)"
+        }
+
+        if (isManualApiCredsFormOpen && state !is TdLibManager.AuthUiState.Ready) {
+            subtitleText.text = "Eigene Telegram API-Daten (Erweitert)"
+            qrSectionContainer.visibility = View.GONE
+            inputSectionContainer.visibility = View.GONE
+            retryBootstrapBtn.visibility = View.GONE
+            openApiCredsToggleBtn.visibility = View.GONE
+            apiCredentialsSectionContainer.visibility = View.VISIBLE
+            closeApiCredsFormBtn.visibility = if (state is TdLibManager.AuthUiState.WaitingForApiCredentials) View.GONE else View.VISIBLE
+            prefillApiCredsFormFromStatus()
+            return
+        }
+
         when (state) {
             is TdLibManager.AuthUiState.Uninitialized,
             is TdLibManager.AuthUiState.InitializingParameters -> {
@@ -323,15 +681,32 @@ class TdLibLoginDialog(
                 statusBannerText.visibility = View.GONE
                 qrSectionContainer.visibility = View.GONE
                 inputSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
+                openApiCredsToggleBtn.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
+            }
+
+            is TdLibManager.AuthUiState.WaitingForApiCredentials -> {
+                subtitleText.text = "Eigene Telegram API-Zugangsdaten erforderlich"
+                showErrorBannerIfPresent(state.errorHint)
+                qrSectionContainer.visibility = View.GONE
+                inputSectionContainer.visibility = View.GONE
+                retryBootstrapBtn.visibility = View.GONE
+                openApiCredsToggleBtn.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.VISIBLE
+                closeApiCredsFormBtn.visibility = View.GONE
+                prefillApiCredsFormFromStatus()
+                apiIdEditText.requestFocus()
             }
 
             is TdLibManager.AuthUiState.WaitQrCode -> {
                 subtitleText.text = "QR-Code Login für Fire TV / Android TV aktiv"
                 statusBannerText.visibility = View.GONE
                 inputSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 qrSectionContainer.visibility = View.VISIBLE
+                openApiCredsToggleBtn.visibility = View.VISIBLE
 
                 val qrBmp = generateQrBitmap(state.qrLink, dp(240))
                 if (qrBmp != null) {
@@ -341,12 +716,14 @@ class TdLibLoginDialog(
             }
 
             is TdLibManager.AuthUiState.WaitPhoneNumber -> {
-                subtitleText.text = "Anmeldung per Telefonnummer (Fallback)"
+                subtitleText.text = "Anmeldung per Telefonnummer"
                 showErrorBannerIfPresent(state.errorHint)
                 qrSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
                 switchToQrBtn.visibility = View.VISIBLE
+                openApiCredsToggleBtn.visibility = View.VISIBLE
 
                 inputFieldLabel.text = "Telefonnummer (z. B. +491701234567):"
                 primaryEditText.hint = "+49..."
@@ -363,9 +740,11 @@ class TdLibLoginDialog(
                 subtitleText.text = "Telegram hat einen Code an ${state.phoneNumber} gesendet$lenHint."
                 showErrorBannerIfPresent(state.errorHint)
                 qrSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
                 switchToQrBtn.visibility = View.VISIBLE
+                openApiCredsToggleBtn.visibility = View.VISIBLE
 
                 inputFieldLabel.text = "Telegram-Bestätigungscode$lenHint:"
                 primaryEditText.setText("")
@@ -383,9 +762,11 @@ class TdLibLoginDialog(
                 subtitleText.text = "Zwei-Faktor-Authentifizierung (2FA Cloud-Passwort)$hintInfo"
                 showErrorBannerIfPresent(state.errorHint)
                 qrSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
                 switchToQrBtn.visibility = View.GONE
+                openApiCredsToggleBtn.visibility = View.GONE
 
                 inputFieldLabel.text = "Telegram 2FA-Passwort$hintInfo:"
                 primaryEditText.setText("")
@@ -408,6 +789,8 @@ class TdLibLoginDialog(
                 subtitleText.text = "TDLib-Sitzung wird neu gestartet..."
                 qrSectionContainer.visibility = View.GONE
                 inputSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
+                openApiCredsToggleBtn.visibility = View.VISIBLE
                 retryBootstrapBtn.visibility = View.VISIBLE
             }
 
@@ -416,6 +799,8 @@ class TdLibLoginDialog(
                 showErrorBannerIfPresent(state.message)
                 qrSectionContainer.visibility = View.GONE
                 inputSectionContainer.visibility = View.GONE
+                apiCredentialsSectionContainer.visibility = View.GONE
+                openApiCredsToggleBtn.visibility = View.VISIBLE
                 retryBootstrapBtn.visibility = View.VISIBLE
                 retryBootstrapBtn.requestFocus()
             }

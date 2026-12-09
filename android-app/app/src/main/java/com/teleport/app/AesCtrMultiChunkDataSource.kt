@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
@@ -79,6 +80,16 @@ import javax.crypto.spec.SecretKeySpec
  *    - Silently renews `FILE_REFERENCE_EXPIRED` via `GetMessage(chatId, localMsgId)`.
  *    - 6-second stall watchdog automatically re-triggers stalled downloads.
  */
+/**
+ * Thrown when Telegram returns `403 Forbidden` on Bot `copyMessage` because the user has not
+ * yet started the 1:1 bot chat with `/start` (or blocked the bot).
+ */
+class BotChatNotStartedException(
+    val botStartUrl: String,
+    val botUsername: String,
+    message: String
+) : IOException(message)
+
 @UnstableApi
 class AesCtrMultiChunkDataSource(
     private val tdLibManager: TdLibManager,
@@ -118,9 +129,38 @@ class AesCtrMultiChunkDataSource(
         const val LOOKAHEAD_TRIGGER_NUMERATOR: Long = 80L
         const val LOOKAHEAD_TRIGGER_DENOMINATOR: Long = 100L
         const val MAX_LOCAL_CACHED_CHUNKS: Int = 2 // strictly k and k-1; k-2 is evicted via DeleteFile(oldFileId)
+        const val SMALL_PROBE_TAIL_MIN_LIMIT_BYTES: Long = 256L * 1024L // 256 KB tight limit for MP4 moov tail probes
+        const val SMALL_PROBE_OVERHEAD_BYTES: Long = 64L * 1024L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TG_URI_REGEX = Regex("^tg://(-?\\d+)/(\\d+)$")
+
+        /**
+         * Computes the `limit` passed to `TdApi.DownloadFile(fileId, priority, offset = localAlignedOffset, limit = ...)`:
+         * - Always starts at the exact chunk-relative `localAlignedOffset` (never Byte 0 when seeking to EOF!).
+         * - For bounded small probes (e.g. MP4 `moov` or MKV `Cues` at the tail of a 200-MB chunk),
+         *   keeps `limit` tight (`max(requestedLength + 64 KB, 256 KB)`) clamped to `remainingInChunk`
+         *   so TDLib fetches the tail immediately without pulling a 16-MB/200-MB window.
+         */
+        fun computeDownloadWindowLimit(
+            localAlignedOffset: Long,
+            chunkSize: Long,
+            requestedLength: Long,
+            slidingWindowBytes: Long = DEFAULT_SLIDING_WINDOW_BYTES
+        ): Long {
+            val clampedOffset = localAlignedOffset.coerceIn(0L, maxOf(0L, chunkSize))
+            val remainingInChunk = maxOf(0L, chunkSize - clampedOffset)
+            if (remainingInChunk == 0L) return 0L
+            val maxWindow = minOf(slidingWindowBytes.coerceAtLeast(1L), remainingInChunk)
+            if (requestedLength > 0L && requestedLength < maxWindow) {
+                val tightProbeLimit = maxOf(
+                    requestedLength + SMALL_PROBE_OVERHEAD_BYTES,
+                    SMALL_PROBE_TAIL_MIN_LIMIT_BYTES
+                )
+                return minOf(tightProbeLimit, maxWindow)
+            }
+            return maxWindow
+        }
 
         /**
          * Canonical Crypted-Mirror Preference (`docs/CONTRACT.md` §2 & Step 3.4 Rule 1):
@@ -403,7 +443,8 @@ class AesCtrMultiChunkDataSource(
      */
     data class ChunkDeliveryTicket(
         val correlationTag: String,
-        val botUsername: String?
+        val botUsername: String?,
+        val reused: Boolean = false
     )
 
     /**
@@ -425,6 +466,8 @@ class AesCtrMultiChunkDataSource(
         private val slidingWindowBytes: Long = DEFAULT_SLIDING_WINDOW_BYTES,
         private val customChunkRequester: ChunkBridgeRequester? = null
     ) : DataSource.Factory {
+        private val createdInstances = ConcurrentHashMap.newKeySet<AesCtrMultiChunkDataSource>()
+
         override fun createDataSource(): DataSource {
             return AesCtrMultiChunkDataSource(
                 tdLibManager = tdLibManager,
@@ -433,7 +476,18 @@ class AesCtrMultiChunkDataSource(
                 preferredSourceId = preferredSourceId,
                 slidingWindowBytes = slidingWindowBytes,
                 customChunkRequester = customChunkRequester
-            )
+            ).also { createdInstances.add(it) }
+        }
+
+        fun releaseAll() {
+            val snapshot = createdInstances.toList()
+            createdInstances.clear()
+            for (ds in snapshot) {
+                try {
+                    ds.release()
+                } catch (_e: Exception) {
+                }
+            }
         }
     }
 
@@ -533,6 +587,45 @@ class AesCtrMultiChunkDataSource(
     private val localCachedChunkIndices = LinkedHashSet<Int>()
     private val prefetchJobs = ConcurrentHashMap<Int, Job>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val isReleased = AtomicBoolean(false)
+
+    @Volatile
+    private var boundDeliveryBotUsername: String = tdLibManager.getCachedBotUsername()
+
+    @Volatile
+    private var boundDeliveryBotChatId: Long = tdLibManager.getCachedBotChatId()
+
+    private fun invalidateCachedChunkHandlesOnBotSwitch(
+        nextBotUsername: String?,
+        nextBotChatId: Long = 0L
+    ): Boolean {
+        val cleanNext = nextBotUsername.orEmpty().trim().removePrefix("@").lowercase(Locale.ROOT)
+        val prevUser = boundDeliveryBotUsername
+        val prevChatId = boundDeliveryBotChatId
+        val usernameChanged = cleanNext.isNotEmpty() && prevUser.isNotEmpty() && prevUser != cleanNext
+        val chatIdChanged = nextBotChatId != 0L && prevChatId != 0L && prevChatId != nextBotChatId
+
+        if (cleanNext.isNotEmpty()) boundDeliveryBotUsername = cleanNext
+        if (nextBotChatId != 0L) boundDeliveryBotChatId = nextBotChatId
+
+        if (!usernameChanged && !chatIdChanged) return false
+
+        val keys = chunkHandles.keys.toList()
+        for (idx in keys) {
+            val h = chunkHandles[idx] ?: continue
+            // Only evict bot-bridge handles (direct channel fallback uses negative supergroup chatId)
+            if (h.resolved.chatId > 0L || h.resolved.correlationTag.startsWith("tp:")) {
+                chunkHandles.remove(idx)?.let { removed ->
+                    removed.unregisterListener?.invoke()
+                    removed.closeChannelQuietly()
+                }
+            }
+        }
+        synchronized(chunkCacheOrderLock) {
+            localCachedChunkIndices.clear()
+        }
+        return true
+    }
 
     // Reusable AES/CTR/NoPadding Cipher instance (null when selectedSource.streamEnc == null)
     private val aesCtrCipher: Cipher? = if (selectedSource.isAes256Ctr) {
@@ -565,7 +658,12 @@ class AesCtrMultiChunkDataSource(
     private var bytesRemaining: Long = 0L
 
     @Volatile
+    private var currentRequestedSpanLength: Long = C.LENGTH_UNSET.toLong()
+
+    @Volatile
     private var activeChunkIndex: Int = -1
+
+    private val finalChunkPrefetchTriggered = AtomicBoolean(false)
 
     // =========================================================================
     // 1. Media3 `open(dataSpec)` – Exact `dataSpec.length` & Binary Search Chunk Lookup
@@ -587,9 +685,14 @@ class AesCtrMultiChunkDataSource(
         currentGlobalPosition = startPosition
 
         val availableFromPosition = maxOf(0L, totalSize - startPosition)
-        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+        currentRequestedSpanLength = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             require(dataSpec.length >= 0L) { "Negative dataSpec.length: ${dataSpec.length}" }
             minOf(dataSpec.length, availableFromPosition)
+        } else {
+            C.LENGTH_UNSET.toLong()
+        }
+        bytesRemaining = if (currentRequestedSpanLength != C.LENGTH_UNSET.toLong()) {
+            currentRequestedSpanLength
         } else {
             availableFromPosition
         }
@@ -613,6 +716,12 @@ class AesCtrMultiChunkDataSource(
                 localOffsetInChunk = localOffsetInChunk,
                 globalPosition = startPosition
             )
+
+            // On-Demand Play-Start: Bei Multi-Chunk-Dateien neben Chunk 0 nur den letzten Chunk N-1
+            // (für MP4-moov / MKV-Cues) im Hintergrund zustellen – niemals alle Chunks auf einmal!
+            if (targetChunkIndex == 0 && selectedSource.chunks.size > 1) {
+                maybePrefetchFinalChunkForContainerIndex()
+            }
 
             isOpened = true
             transferStarted(dataSpec)
@@ -802,6 +911,23 @@ class AesCtrMultiChunkDataSource(
         }
     }
 
+    /**
+     * Final cleanup called when the owning ExoPlayer / Factory is released (`onStop()`):
+     * cancels all downloads/handles and shuts down `prefetchScope` cleanly.
+     */
+    fun release() {
+        if (!isReleased.compareAndSet(false, true)) return
+        try {
+            close()
+        } catch (_e: Exception) {
+        } finally {
+            try {
+                prefetchScope.cancel()
+            } catch (_e: Exception) {
+            }
+        }
+    }
+
     // =========================================================================
     // 4. AES-256-CTR 128-Bit Big-Endian Counter & 16-Byte Alignment Engine
     // =========================================================================
@@ -967,13 +1093,18 @@ class AesCtrMultiChunkDataSource(
     private fun startSlidingWindowDownload(
         handle: ActiveChunkHandle,
         localAlignedOffset: Long,
-        priority: Int = 32
+        priority: Int = 32,
+        requestedSpanLength: Long = currentRequestedSpanLength
     ) {
         checkNotInterrupted()
         val chunkSize = handle.spec.size
         val clampedOffset = localAlignedOffset.coerceIn(0L, maxOf(0L, chunkSize - 1L))
-        val remainingInChunk = chunkSize - clampedOffset
-        val effectiveLimit = minOf(slidingWindowBytes, remainingInChunk)
+        val effectiveLimit = computeDownloadWindowLimit(
+            localAlignedOffset = clampedOffset,
+            chunkSize = chunkSize,
+            requestedLength = requestedSpanLength,
+            slidingWindowBytes = slidingWindowBytes
+        )
 
         handle.activeWindowOffset = clampedOffset
         handle.activeWindowLimit = effectiveLimit
@@ -1118,7 +1249,7 @@ class AesCtrMultiChunkDataSource(
                         if (handle.isDownloadActive || local?.isDownloadingActive == true) {
                             cancelTdDownloadBlocking(handle.tdFile.id)
                         }
-                        val alignedOffset = computeLocalAlignedOffset(localOffset)
+                        val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
                         startSlidingWindowDownload(handle, alignedOffset)
                     }
                 }
@@ -1135,9 +1266,13 @@ class AesCtrMultiChunkDataSource(
                     }
                     // 6-Second Stall Watchdog: Cancel stalled download, refresh file reference via GetMessage, and re-trigger!
                     cancelTdDownloadBlocking(handle.tdFile.id)
-                    val alignedOffset = computeLocalAlignedOffset(localOffset)
-                    val remainingInChunk = handle.spec.size - alignedOffset
-                    val effectiveLimit = minOf(slidingWindowBytes, remainingInChunk)
+                    val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
+                    val effectiveLimit = computeDownloadWindowLimit(
+                        localAlignedOffset = alignedOffset,
+                        chunkSize = handle.spec.size,
+                        requestedLength = currentRequestedSpanLength,
+                        slidingWindowBytes = slidingWindowBytes
+                    )
                     try {
                         renewExpiredFileReferenceAndRestartDownload(
                             handle = handle,
@@ -1264,9 +1399,13 @@ class AesCtrMultiChunkDataSource(
             tdLibManager.deleteTdFile(oldFileId)
         }
 
-        val alignedOffset = computeLocalAlignedOffset(localOffset)
-        val remainingInChunk = handle.spec.size - alignedOffset
-        val effectiveLimit = minOf(slidingWindowBytes, remainingInChunk)
+        val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
+        val effectiveLimit = computeDownloadWindowLimit(
+            localAlignedOffset = alignedOffset,
+            chunkSize = handle.spec.size,
+            requestedLength = currentRequestedSpanLength,
+            slidingWindowBytes = slidingWindowBytes
+        )
 
         try {
             renewExpiredFileReferenceAndRestartDownload(
@@ -1310,7 +1449,7 @@ class AesCtrMultiChunkDataSource(
 
         if (currentWindowFullyDownloaded && remainingInWindow <= (slidingWindowBytes / 4L)) {
             cancelTdDownloadBlocking(handle.tdFile.id)
-            val newAlignedStart = computeLocalAlignedOffset(nextLocalReadOffset)
+            val newAlignedStart = computeLocalAlignedOffset(nextLocalReadOffset, handle.spec)
             startSlidingWindowDownload(handle, newAlignedStart)
         }
     }
@@ -1319,8 +1458,36 @@ class AesCtrMultiChunkDataSource(
     // 6. Chunk Resolution (`POST /api/stream/request-chunk` + 0-Worker-Direkt-Kanal-Fallback)
     // =========================================================================
 
+    private fun rebindFileProgressListenerIfNeeded(handle: ActiveChunkHandle): ActiveChunkHandle {
+        if (handle.unregisterListener == null) {
+            tdLibManager.getLatestFileState(handle.tdFile.id)?.let { latest ->
+                handle.updateFromTdFile(latest)
+            }
+            handle.unregisterListener = tdLibManager.registerFileProgressListener(handle.tdFile.id) { updated ->
+                handle.updateFromTdFile(updated)
+            }
+        }
+        return handle
+    }
+
     private fun ensureChunkResolvedAndRegistered(chunkIndex: Int): ActiveChunkHandle {
-        chunkHandles[chunkIndex]?.let { return it }
+        invalidateCachedChunkHandlesOnBotSwitch(
+            nextBotUsername = tdLibManager.getCachedBotUsername(),
+            nextBotChatId = tdLibManager.getCachedBotChatId()
+        )
+        chunkHandles[chunkIndex]?.let { existingHandle ->
+            val currentBotChatId = tdLibManager.getCachedBotChatId()
+            val isStaleBotHandle = currentBotChatId != 0L &&
+                existingHandle.resolved.chatId > 0L &&
+                existingHandle.resolved.chatId != currentBotChatId
+            if (!isStaleBotHandle) {
+                return rebindFileProgressListenerIfNeeded(existingHandle)
+            }
+            chunkHandles.remove(chunkIndex)?.let { stale ->
+                stale.unregisterListener?.invoke()
+                stale.closeChannelQuietly()
+            }
+        }
 
         // If a background 80% lookahead job is currently resolving this chunk, wait for it interruptibly
         prefetchJobs[chunkIndex]?.let { job ->
@@ -1329,7 +1496,9 @@ class AesCtrMultiChunkDataSource(
                     job.join()
                 }
             }
-            chunkHandles[chunkIndex]?.let { return it }
+            chunkHandles[chunkIndex]?.let { existingHandle ->
+                return rebindFileProgressListenerIfNeeded(existingHandle)
+            }
         }
 
         val spec = selectedSource.chunks[chunkIndex]
@@ -1345,7 +1514,7 @@ class AesCtrMultiChunkDataSource(
         val existing = chunkHandles.putIfAbsent(chunkIndex, handle)
         if (existing != null) {
             handle.unregisterListener?.invoke()
-            return existing
+            return rebindFileProgressListenerIfNeeded(existing)
         }
         return handle
     }
@@ -1372,11 +1541,15 @@ class AesCtrMultiChunkDataSource(
             return runBlockingInterruptibly {
                 tdLibManager.resolveChunkByTag(
                     correlationTag = ticket.correlationTag,
-                    activeBotUsername = ticket.botUsername
+                    activeBotUsername = ticket.botUsername,
+                    isFreshCopy = !ticket.reused
                 )
             }
         } catch (interrupted: InterruptedIOException) {
             throw interrupted
+        } catch (botNotStarted: BotChatNotStartedException) {
+            // 403 Forbidden: Bot-Chat muss zuerst mit /start geöffnet werden -> direkt an PlayerActivity melden!
+            throw botNotStarted
         } catch (bridgeErr: Throwable) {
             workerBridgeError = bridgeErr
         }
@@ -1442,14 +1615,41 @@ class AesCtrMultiChunkDataSource(
         }
 
         val rawBody = response.bodyText
+        val parsedJson = response.json ?: try {
+            if (rawBody.trim().startsWith("{")) JSONObject(rawBody) else null
+        } catch (_e: Exception) {
+            null
+        }
+
+        if (response.statusCode == 403 || parsedJson?.optString("error") == "BOT_CHAT_NOT_STARTED") {
+            val botUser = parsedJson?.optString("bot_username", "")?.trim().orEmpty()
+                .ifEmpty { tdLibManager.getCachedBotUsername() }
+            if (botUser.isNotEmpty()) {
+                tdLibManager.notifyActiveBotUsername(botUser)
+                invalidateCachedChunkHandlesOnBotSwitch(botUser, 0L)
+            }
+            val cleanBotUser = botUser.removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
+            val startUrl = parsedJson?.optString("bot_start_url", "")?.trim().orEmpty()
+                .ifEmpty {
+                    if (cleanBotUser.isNotEmpty()) "https://t.me/$cleanBotUser?start=play" else ""
+                }
+            val errMsg = if (cleanBotUser.isNotEmpty()) {
+                "Bot-Chat mit @$cleanBotUser noch nicht gestartet (403 Forbidden). Bitte öffne @$cleanBotUser in Telegram und tippe auf /start."
+            } else {
+                "Bot-Chat noch nicht gestartet (403 Forbidden). Bitte öffne den TelePort-Bot in Telegram und tippe auf /start."
+            }
+            throw BotChatNotStartedException(
+                botStartUrl = startUrl,
+                botUsername = cleanBotUser,
+                message = errMsg
+            )
+        }
+
         if (!response.isSuccessful) {
             throw IOException("POST /api/stream/request-chunk HTTP ${response.statusCode}: $rawBody")
         }
-        val json = response.json ?: try {
-            JSONObject(rawBody)
-        } catch (e: Exception) {
-            throw IOException("Ungültige JSON-Antwort von /api/stream/request-chunk: $rawBody", e)
-        }
+        val json = parsedJson
+            ?: throw IOException("Ungültige JSON-Antwort von /api/stream/request-chunk: $rawBody")
         val correlationTag = json.optString("correlation_tag", "").trim()
         if (!correlationTag.startsWith("tp:")) {
             throw IOException("Fehlender oder ungültiger correlation_tag in /api/stream/request-chunk: $rawBody")
@@ -1459,10 +1659,76 @@ class AesCtrMultiChunkDataSource(
         } else {
             json.optString("bot_username", "").trim().ifEmpty { null }
         }
+        if (!botUsername.isNullOrBlank()) {
+            tdLibManager.notifyActiveBotUsername(botUsername)
+            invalidateCachedChunkHandlesOnBotSwitch(botUsername, tdLibManager.getCachedBotChatId())
+        }
         return ChunkDeliveryTicket(
             correlationTag = correlationTag,
-            botUsername = botUsername
+            botUsername = botUsername,
+            reused = json.optBoolean("reused", false)
         )
+    }
+
+    /**
+     * For multi-chunk files, delivers ONLY the last chunk `N-1` (MP4 `moov` / MKV `Cues`) right after
+     * Chunk `0` starts, and warms up solely its final tail window (not Byte 0 of a 200-MB chunk!).
+     */
+    private fun maybePrefetchFinalChunkForContainerIndex() {
+        val lastIdx = selectedSource.chunks.lastIndex
+        if (lastIdx <= 0) return
+        if (isReleased.get()) return
+        if (!finalChunkPrefetchTriggered.compareAndSet(false, true)) return
+        if (chunkHandles.containsKey(lastIdx) || prefetchJobs.containsKey(lastIdx)) return
+
+        val lastSpec = selectedSource.chunks[lastIdx]
+        val job = prefetchScope.launch {
+            try {
+                if (chunkHandles.containsKey(lastIdx)) return@launch
+                val resolved = resolveChunkViaBridgeOrDirectFallback(lastSpec)
+                val lastHandle = ActiveChunkHandle(
+                    spec = lastSpec,
+                    resolved = resolved,
+                    tdFile = resolved.file
+                )
+                lastHandle.unregisterListener = tdLibManager.registerFileProgressListener(resolved.file.id) { updated ->
+                    lastHandle.updateFromTdFile(updated)
+                }
+                val existing = chunkHandles.putIfAbsent(lastIdx, lastHandle)
+                val targetHandle = if (existing != null) {
+                    lastHandle.unregisterListener?.invoke()
+                    existing
+                } else {
+                    lastHandle
+                }
+                // Warm up only the tail of chunk N-1 (for MP4 moov / MKV Cues) at exact chunk-relative offset
+                val tailProbeWindow = minOf(SMALL_PROBE_TAIL_MIN_LIMIT_BYTES, lastSpec.size)
+                val rawTailOffset = maxOf(0L, lastSpec.size - tailProbeWindow)
+                val alignedTailOffset = rawTailOffset - (rawTailOffset % TeleportCrypto.CTR_BLOCK_BYTES)
+                val effectiveLimit = computeDownloadWindowLimit(
+                    localAlignedOffset = alignedTailOffset,
+                    chunkSize = lastSpec.size,
+                    requestedLength = tailProbeWindow,
+                    slidingWindowBytes = slidingWindowBytes
+                )
+                targetHandle.activeWindowOffset = alignedTailOffset
+                targetHandle.activeWindowLimit = effectiveLimit
+                targetHandle.isDownloadActive = true
+                val startedFile = tdLibManager.downloadFileRange(
+                    fileId = targetHandle.tdFile.id,
+                    priority = 16,
+                    offset = alignedTailOffset,
+                    limit = effectiveLimit,
+                    synchronous = false
+                )
+                targetHandle.updateFromTdFile(startedFile)
+            } catch (_e: Exception) {
+                finalChunkPrefetchTriggered.set(false)
+            } finally {
+                prefetchJobs.remove(lastIdx)
+            }
+        }
+        prefetchJobs[lastIdx] = job
     }
 
     // =========================================================================
@@ -1487,6 +1753,7 @@ class AesCtrMultiChunkDataSource(
             (currentChunk.size * LOOKAHEAD_TRIGGER_NUMERATOR)
         if (!reached80Percent) return
 
+        if (isReleased.get()) return
         if (!currentHandle.lookaheadTriggered.compareAndSet(false, true)) return
         if (chunkHandles.containsKey(nextChunkIndex) || prefetchJobs.containsKey(nextChunkIndex)) return
 
@@ -1535,38 +1802,63 @@ class AesCtrMultiChunkDataSource(
     }
 
     /**
-     * Enforces the **2-Chunk Local Cache Rule**:
-     * - Retains locally at most **2 chunks**: `k` (current) and `k-1` (for instant "10 sec rewind" on Fire TV).
-     * - Any older chunk (`k-2` or chunks outside `{k, k-1}` and any lookahead `k+1`) has its `FileChannel`
-     *   closed first, its download cancelled via `CancelDownloadFile(oldFileId, false)`, its local private-chat
-     *   bot message deleted via `DeleteMessages`, and its local file removed via `DeleteFile(oldFileId)`.
+     * Enforces the strict Fire TV storage-cap eviction window (`[current - 1, current + 2]` & 2-chunk LRU):
+     * - Actively evicts and deletes via `TdApi.DeleteFile(fileId)` every chunk outside
+     *   `chunkIndex < currentChunkIndex - 1 || chunkIndex > currentChunkIndex + 2`
+     *   (including stale prefetch handles or distant seek artifacts) so Fire TV sticks never hit `ENOSPC`.
+     * - Also enforces `MAX_LOCAL_CACHED_CHUNKS` for already-read chunks while keeping `k` and `k-1`
+     *   for instant 10-second rewind.
      */
     private fun recordChunkEnteredLocalCache(currentChunkIndex: Int) {
         val toEvict = ArrayList<ActiveChunkHandle>()
+        val minKeepIdx = currentChunkIndex - 1
+        val maxKeepIdx = currentChunkIndex + 2
+
+        // Cancel any background prefetch jobs outside the active window [current - 1, current + 2]
+        // (preserving only the final chunk N-1 while probing Chunk 0 for MP4 moov / MKV Cues)
+        for ((prefIdx, job) in prefetchJobs.entries.toList()) {
+            val keepFinalIndexProbe = (currentChunkIndex == 0 && prefIdx == finalChunkSpec.index)
+            if (!keepFinalIndexProbe && (prefIdx < minKeepIdx || prefIdx > maxKeepIdx)) {
+                if (prefetchJobs.remove(prefIdx, job)) {
+                    job.cancel()
+                }
+            }
+        }
+
         synchronized(chunkCacheOrderLock) {
             localCachedChunkIndices.remove(currentChunkIndex)
             localCachedChunkIndices.add(currentChunkIndex)
 
-            val allowedIndices = HashSet<Int>(3).apply {
+            // 1. Actively purge every handle outside [current - 1, current + 2] (even if prefetched or seek-orphaned)
+            for (handleIdx in chunkHandles.keys.toList()) {
+                val keepFinalIndexProbe = (currentChunkIndex == 0 && handleIdx == finalChunkSpec.index)
+                if (!keepFinalIndexProbe && (handleIdx < minKeepIdx || handleIdx > maxKeepIdx)) {
+                    localCachedChunkIndices.remove(handleIdx)
+                    chunkHandles.remove(handleIdx)?.let { toEvict.add(it) }
+                }
+            }
+
+            val allowedRewindIndices = HashSet<Int>(3).apply {
                 add(currentChunkIndex)
                 if (currentChunkIndex - 1 >= 0) {
                     add(currentChunkIndex - 1) // Keep k-1 for instant 10-second rewind
                 }
             }
 
-            // Evict any chunk beyond the 2-chunk window (e.g. k-2 or older seeks)
+            // 2. Evict any already-read chunk beyond the 2-chunk window (e.g. k-2 or older seeks)
             val iterator = localCachedChunkIndices.iterator()
             while (iterator.hasNext()) {
                 val cachedIdx = iterator.next()
-                val keepForRewind = allowedIndices.contains(cachedIdx) &&
+                val outsideWindow = cachedIdx < minKeepIdx || cachedIdx > maxKeepIdx
+                val keepForRewind = allowedRewindIndices.contains(cachedIdx) &&
                     localCachedChunkIndices.size <= MAX_LOCAL_CACHED_CHUNKS
-                if (!keepForRewind && cachedIdx != currentChunkIndex && cachedIdx != (currentChunkIndex - 1)) {
+                if (outsideWindow || (!keepForRewind && cachedIdx != currentChunkIndex && cachedIdx != (currentChunkIndex - 1))) {
                     iterator.remove()
                     chunkHandles.remove(cachedIdx)?.let { toEvict.add(it) }
                 }
             }
 
-            // Also ensure total retained chunks in localCachedChunkIndices never exceeds MAX_LOCAL_CACHED_CHUNKS (2)
+            // 3. Ensure total retained chunks in localCachedChunkIndices never exceeds MAX_LOCAL_CACHED_CHUNKS (2)
             while (localCachedChunkIndices.size > MAX_LOCAL_CACHED_CHUNKS) {
                 val eldestIdx = localCachedChunkIndices.firstOrNull() ?: break
                 if (eldestIdx == currentChunkIndex) break

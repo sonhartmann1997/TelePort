@@ -38,7 +38,43 @@ class TeleportKeystoreVault(context: Context) {
         private const val VAULT_VERSION: Byte = 0x01
         private const val GCM_TAG_BITS = 128
         private val VAULT_AAD = "teleport_v1_android_keystore_vault_aad_v1".toByteArray(Charsets.UTF_8)
+
+        val TG_API_ID_REGEX = Regex("^\\d{4,12}$")
+        val TG_API_HASH_REGEX = Regex("^[a-fA-F0-9]{32}$")
+
+        fun isValidTgApiId(apiId: Int?): Boolean {
+            return apiId != null && apiId > 0 && TG_API_ID_REGEX.matches(apiId.toString())
+        }
+
+        fun parseValidTgApiId(raw: String?): Int? {
+            val clean = raw?.trim().orEmpty()
+            if (!TG_API_ID_REGEX.matches(clean)) return null
+            val parsed = clean.toIntOrNull() ?: return null
+            return parsed.takeIf { it > 0 }
+        }
+
+        fun normalizeValidTgApiHash(raw: String?): String? {
+            val clean = raw?.trim().orEmpty()
+            return clean.takeIf { TG_API_HASH_REGEX.matches(it) }
+        }
+
+        fun maskTgApiHash(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.length < 10) return ""
+            return "${clean.take(4)}••••••••••••••••••••••••${clean.takeLast(4)}"
+        }
     }
+
+    enum class TdLibCredentialSource(val wireName: String) {
+        CUSTOM("custom"),
+        SERVER("server")
+    }
+
+    data class ResolvedTdLibCredentials(
+        val apiId: Int,
+        val apiHash: String,
+        val source: TdLibCredentialSource
+    )
 
     data class DeviceIdentity(
         val deviceId: String,
@@ -54,8 +90,8 @@ class TeleportKeystoreVault(context: Context) {
     data class TofuVaultConfig(
         val adminEd25519PubkeyB64u: String,
         val beaconChatId: String,
-        val apiId: Int,
-        val apiHash: String
+        val apiId: Int?,
+        val apiHash: String?
     )
 
     data class VaultSnapshot(
@@ -71,10 +107,15 @@ class TeleportKeystoreVault(context: Context) {
         val userHash: String?,
         val adminEd25519PubkeyB64u: String?,
         val beaconChatId: String?,
-        val apiId: Int?,
-        val apiHash: String?,
+        val serverApiId: Int?,
+        val serverApiHash: String?,
+        val customApiId: Int?,
+        val customApiHash: String?,
         val dbEpochId: String?
-    )
+    ) {
+        val apiId: Int? get() = serverApiId
+        val apiHash: String? get() = serverApiHash
+    }
 
     private val appContext = context.applicationContext
     private val lock = Any()
@@ -180,18 +221,96 @@ class TeleportKeystoreVault(context: Context) {
         val s = getSnapshot()
         val adminPub = s.adminEd25519PubkeyB64u
         val beacon = s.beaconChatId
-        val apiId = s.apiId
-        val apiHash = s.apiHash
-        if (!adminPub.isNullOrBlank() && !beacon.isNullOrBlank() && apiId != null && apiId > 0 && !apiHash.isNullOrBlank()) {
+        if (!adminPub.isNullOrBlank() && !beacon.isNullOrBlank()) {
             TofuVaultConfig(
                 adminEd25519PubkeyB64u = adminPub,
                 beaconChatId = beacon,
-                apiId = apiId,
-                apiHash = apiHash
+                apiId = s.serverApiId,
+                apiHash = s.serverApiHash
             )
         } else {
             null
         }
+    }
+
+    /**
+     * Resolves the effective TDLib API credentials with strict priority:
+     * 1. User-supplied custom credentials (`customApiId` / `customApiHash`) if valid
+     *    (protects an active TDLib session from later server-side config changes).
+     * 2. Server-provided credentials (`serverApiId` / `serverApiHash`) if valid.
+     * 3. `null` if neither is configured.
+     */
+    fun resolveEffectiveTdLibCredentials(): ResolvedTdLibCredentials? = synchronized(lock) {
+        val s = getSnapshot()
+        val validCustomHash = normalizeValidTgApiHash(s.customApiHash)
+        if (isValidTgApiId(s.customApiId) && validCustomHash != null) {
+            return ResolvedTdLibCredentials(
+                apiId = s.customApiId!!,
+                apiHash = validCustomHash,
+                source = TdLibCredentialSource.CUSTOM
+            )
+        }
+        val validServerHash = normalizeValidTgApiHash(s.serverApiHash)
+        if (isValidTgApiId(s.serverApiId) && validServerHash != null) {
+            return ResolvedTdLibCredentials(
+                apiId = s.serverApiId!!,
+                apiHash = validServerHash,
+                source = TdLibCredentialSource.SERVER
+            )
+        }
+        return null
+    }
+
+    /**
+     * Encrypts and stores user-supplied custom Telegram API credentials in AndroidKeyStore,
+     * strictly separate from server-provided credentials. Never transmitted to the Worker.
+     */
+    fun setCustomTgApiCredentials(apiId: Int, apiHash: String): ResolvedTdLibCredentials = synchronized(lock) {
+        require(isValidTgApiId(apiId)) { "API-ID muss aus 4 bis 12 Ziffern bestehen." }
+        val cleanHash = normalizeValidTgApiHash(apiHash)
+            ?: throw IllegalArgumentException("API-Hash muss exakt 32 Hex-Zeichen (0-9, a-f) enthalten.")
+        val current = getSnapshot()
+        val updated = current.copy(
+            customApiId = apiId,
+            customApiHash = cleanHash
+        )
+        persistSnapshotLocked(updated)
+        return ResolvedTdLibCredentials(
+            apiId = apiId,
+            apiHash = cleanHash,
+            source = TdLibCredentialSource.CUSTOM
+        )
+    }
+
+    /**
+     * Removes only the user-supplied custom Telegram API credentials, leaving server credentials untouched.
+     */
+    fun clearCustomTgApiCredentials() = synchronized(lock) {
+        val current = getSnapshot()
+        if (current.customApiId == null && current.customApiHash == null) return
+        val updated = current.copy(
+            customApiId = null,
+            customApiHash = null
+        )
+        persistSnapshotLocked(updated)
+    }
+
+    /**
+     * Updates ONLY the server-provided Telegram API credentials from `/api/tma/vault/config`,
+     * never overwriting user-supplied `customApiId`/`customApiHash`.
+     */
+    fun updateServerTgApiCredentials(serverApiId: Int?, serverApiHash: String?) = synchronized(lock) {
+        val validHash = normalizeValidTgApiHash(serverApiHash)
+        val hasValidPair = isValidTgApiId(serverApiId) && validHash != null
+        val nextServerId = if (hasValidPair) serverApiId else null
+        val nextServerHash = if (hasValidPair) validHash else null
+        val current = getSnapshot()
+        if (current.serverApiId == nextServerId && current.serverApiHash == nextServerHash) return
+        val updated = current.copy(
+            serverApiId = nextServerId,
+            serverApiHash = nextServerHash
+        )
+        persistSnapshotLocked(updated)
     }
 
     /**
@@ -266,22 +385,25 @@ class TeleportKeystoreVault(context: Context) {
 
     /**
      * Enforces TOFU (Trust-On-First-Use) pinning for `admin_ed25519_pubkey` and `beacon_chat_id`,
-     * and stores `api_id` and `api_hash` fetched dynamically from `GET /api/tma/vault/config`.
+     * and stores optional server `api_id` and `api_hash` fetched dynamically from `GET /api/tma/vault/config`.
+     * Never overwrites user-supplied `customApiId`/`customApiHash`.
      */
     fun pinOrVerifyTofuVaultConfig(
         adminEd25519PubkeyB64u: String,
         beaconChatId: String,
-        apiId: Int,
-        apiHash: String
+        apiId: Int?,
+        apiHash: String?
     ): TofuVaultConfig = synchronized(lock) {
         val cleanAdminPub = adminEd25519PubkeyB64u.trim()
         val cleanBeacon = beaconChatId.trim()
-        val cleanApiHash = apiHash.trim()
         require(cleanAdminPub.isNotEmpty()) { "admin_ed25519_pubkey missing in vault config" }
         val adminPubBytes = TeleportCrypto.decodeBase64Url(cleanAdminPub)
         require(adminPubBytes.size == 32) { "admin_ed25519_pubkey must decode to 32 bytes" }
-        require(apiId > 0) { "api_id must be a positive integer" }
-        require(cleanApiHash.length >= 16) { "api_hash is invalid" }
+
+        val validServerHash = normalizeValidTgApiHash(apiHash)
+        val hasValidServerCreds = isValidTgApiId(apiId) && validServerHash != null
+        val nextServerApiId = if (hasValidServerCreds) apiId else null
+        val nextServerApiHash = if (hasValidServerCreds) validServerHash else null
 
         val current = getSnapshot()
         val existingAdminPub = current.adminEd25519PubkeyB64u
@@ -301,15 +423,15 @@ class TeleportKeystoreVault(context: Context) {
         val updated = current.copy(
             adminEd25519PubkeyB64u = cleanAdminPub,
             beaconChatId = effectiveBeacon,
-            apiId = apiId,
-            apiHash = cleanApiHash
+            serverApiId = nextServerApiId,
+            serverApiHash = nextServerApiHash
         )
         persistSnapshotLocked(updated)
         return TofuVaultConfig(
             adminEd25519PubkeyB64u = cleanAdminPub,
             beaconChatId = effectiveBeacon,
-            apiId = apiId,
-            apiHash = cleanApiHash
+            apiId = nextServerApiId,
+            apiHash = nextServerApiHash
         )
     }
 
@@ -335,8 +457,10 @@ class TeleportKeystoreVault(context: Context) {
             userHash = null,
             adminEd25519PubkeyB64u = current.adminEd25519PubkeyB64u,
             beaconChatId = current.beaconChatId,
-            apiId = current.apiId,
-            apiHash = current.apiHash,
+            serverApiId = current.serverApiId,
+            serverApiHash = current.serverApiHash,
+            customApiId = current.customApiId,
+            customApiHash = current.customApiHash,
             dbEpochId = null
         )
         persistSnapshotLocked(cleared)
@@ -368,8 +492,10 @@ class TeleportKeystoreVault(context: Context) {
             userHash = null,
             adminEd25519PubkeyB64u = null,
             beaconChatId = null,
-            apiId = null,
-            apiHash = null,
+            serverApiId = null,
+            serverApiHash = null,
+            customApiId = null,
+            customApiHash = null,
             dbEpochId = null
         )
         persistSnapshotLocked(fresh)
@@ -419,8 +545,10 @@ class TeleportKeystoreVault(context: Context) {
         s.userHash?.let { root.put("user_hash", it) }
         s.adminEd25519PubkeyB64u?.let { root.put("admin_ed25519_pubkey", it) }
         s.beaconChatId?.let { root.put("beacon_chat_id", it) }
-        s.apiId?.let { root.put("api_id", it) }
-        s.apiHash?.let { root.put("api_hash", it) }
+        s.serverApiId?.let { root.put("server_api_id", it) }
+        s.serverApiHash?.let { root.put("server_api_hash", it) }
+        s.customApiId?.let { root.put("custom_api_id", it) }
+        s.customApiHash?.let { root.put("custom_api_hash", it) }
         s.dbEpochId?.let { root.put("db_epoch_id", it) }
         return root.toString()
     }
@@ -458,6 +586,36 @@ class TeleportKeystoreVault(context: Context) {
             null
         }
 
+        val rawServerApiId = when {
+            root.has("server_api_id") && !root.isNull("server_api_id") -> root.optInt("server_api_id", 0)
+            root.has("api_id") && !root.isNull("api_id") -> root.optInt("api_id", 0)
+            else -> 0
+        }.takeIf { isValidTgApiId(it) }
+        val rawServerApiHash = normalizeValidTgApiHash(
+            if (root.has("server_api_hash") && !root.isNull("server_api_hash")) {
+                root.optString("server_api_hash", "")
+            } else if (root.has("api_hash") && !root.isNull("api_hash")) {
+                root.optString("api_hash", "")
+            } else {
+                ""
+            }
+        )
+        val serverPairValid = rawServerApiId != null && rawServerApiHash != null
+
+        val rawCustomApiId = if (root.has("custom_api_id") && !root.isNull("custom_api_id")) {
+            root.optInt("custom_api_id", 0).takeIf { isValidTgApiId(it) }
+        } else {
+            null
+        }
+        val rawCustomApiHash = normalizeValidTgApiHash(
+            if (root.has("custom_api_hash") && !root.isNull("custom_api_hash")) {
+                root.optString("custom_api_hash", "")
+            } else {
+                ""
+            }
+        )
+        val customPairValid = rawCustomApiId != null && rawCustomApiHash != null
+
         return VaultSnapshot(
             deviceId = deviceId,
             ed25519PrivateKey = edPriv,
@@ -471,8 +629,10 @@ class TeleportKeystoreVault(context: Context) {
             userHash = root.optString("user_hash", "").ifBlank { null },
             adminEd25519PubkeyB64u = root.optString("admin_ed25519_pubkey", "").ifBlank { null },
             beaconChatId = root.optString("beacon_chat_id", "").ifBlank { null },
-            apiId = if (root.has("api_id")) root.optInt("api_id").takeIf { it > 0 } else null,
-            apiHash = root.optString("api_hash", "").ifBlank { null },
+            serverApiId = if (serverPairValid) rawServerApiId else null,
+            serverApiHash = if (serverPairValid) rawServerApiHash else null,
+            customApiId = if (customPairValid) rawCustomApiId else null,
+            customApiHash = if (customPairValid) rawCustomApiHash else null,
             dbEpochId = root.optString("db_epoch_id", "").ifBlank { null }
         )
     }

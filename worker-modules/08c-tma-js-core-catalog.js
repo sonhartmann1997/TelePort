@@ -20,6 +20,51 @@
       window._tmaHomeScreenStatus = "unknown";
       window._tmaAppDeactivated = false;
 
+      (function runEarlySecureContextBootGuard() {
+        try {
+          const isSecure = Boolean(typeof window !== "undefined" && window.isSecureContext && window.crypto && window.crypto.subtle);
+          if (isSecure) return;
+          const renderWarn = function() {
+            if (!document.body || document.getElementById("tpSecureContextGuardModal")) return;
+            const backdrop = document.createElement("div");
+            backdrop.id = "tpSecureContextGuardModal";
+            backdrop.setAttribute("role", "alertdialog");
+            backdrop.setAttribute("aria-modal", "true");
+            backdrop.style.cssText = "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.92);display:flex;align-items:center;justify-content:center;padding:20px;";
+            const card = document.createElement("div");
+            card.style.cssText = "max-width:460px;width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(248,113,113,0.55);border-radius:16px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,0.7);font-family:system-ui,-apple-system,sans-serif;";
+            const h = document.createElement("div");
+            h.style.cssText = "font-size:18px;font-weight:800;margin-bottom:10px;color:#f87171;";
+            h.textContent = "HTTPS-Verbindung erforderlich";
+            const p = document.createElement("p");
+            p.style.cssText = "font-size:14px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+            p.textContent = "TelePort benötigt HTTPS (window.isSecureContext & WebCrypto crypto.subtle) für die Ende-zu-Ende-Verschlüsselung. Bitte öffne die App über https:// statt über unverschlüsseltes HTTP.";
+            const actions = document.createElement("div");
+            actions.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;";
+            if (window.location && window.location.protocol === "http:" && window.location.host) {
+              const a = document.createElement("a");
+              a.href = "https://" + window.location.host + window.location.pathname + window.location.search + window.location.hash;
+              a.textContent = "Mit HTTPS öffnen";
+              a.style.cssText = "display:inline-flex;align-items:center;text-decoration:none;background:#0ea5e9;color:#082f49;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;";
+              actions.appendChild(a);
+            }
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "Verstanden";
+            btn.style.cssText = "background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;";
+            btn.addEventListener("click", function() { backdrop.remove(); });
+            actions.appendChild(btn);
+            card.appendChild(h);
+            card.appendChild(p);
+            card.appendChild(actions);
+            backdrop.appendChild(card);
+            document.body.appendChild(backdrop);
+          };
+          if (document.body) renderWarn();
+          else document.addEventListener("DOMContentLoaded", renderWarn, { once: true });
+        } catch (_e) {}
+      })();
+
       let _tmaSafeSyncRaf = 0;
       let _tmaSafeSyncTimer = null;
 
@@ -381,7 +426,7 @@
       const _tpInFlightChunkAborts = new Map();
 
       function showTelePortBrowserStreamRequiredDialogClient() {
-        const msg = "Für Browser-Streaming bitte in Safari öffnen / Zum Home-Bildschirm hinzufügen";
+        const msg = "Verschlüsseltes Web-Streaming benötigt einen aktiven Service Worker, der in dieser eingeschränkten In-App-Ansicht (z. B. iOS Telegram Mini App) nicht verfügbar ist. Bitte öffne TelePort direkt im Browser.";
         try {
           const dialogRoot = document.getElementById("customDialogRoot") || document.body;
           if (dialogRoot) {
@@ -392,30 +437,69 @@
             overlay.className = "custom-dialog-overlay open";
             overlay.setAttribute("role", "dialog");
             overlay.setAttribute("aria-modal", "true");
-            overlay.innerHTML =
-              '<div class="custom-dialog-card" style="max-width:420px;padding:20px;border-radius:16px;background:#141824;color:#f5f7ff;border:1px solid rgba(255,255,255,0.14);box-shadow:0 18px 48px rgba(0,0,0,0.55)">' +
-                '<div style="font-size:17px;font-weight:700;margin-bottom:10px">Browser-Streaming nicht verfügbar</div>' +
-                '<div style="font-size:14px;line-height:1.5;opacity:0.92;margin-bottom:18px">' + msg + '</div>' +
-                '<div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">' +
-                  ((tg && typeof tg.addToHomeScreen === "function")
-                    ? '<button type="button" id="tpIosAddHomeBtn" style="padding:9px 14px;border-radius:10px;border:0;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer">Zum Home-Bildschirm hinzufügen</button>'
-                    : '') +
-                  '<button type="button" id="tpIosCloseDialogBtn" style="padding:9px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:transparent;color:#fff;font-weight:600;cursor:pointer">Schließen</button>' +
-                '</div>' +
-              '</div>';
-            overlay.addEventListener("click", function(ev) {
-              if (ev.target === overlay) overlay.remove();
+
+            const card = document.createElement("div");
+            card.className = "custom-dialog-card";
+            card.style.cssText = "max-width:440px;padding:20px;border-radius:16px;background:#141824;color:#f5f7ff;border:1px solid rgba(255,255,255,0.14);box-shadow:0 18px 48px rgba(0,0,0,0.55)";
+
+            const titleEl = document.createElement("div");
+            titleEl.style.cssText = "font-size:17px;font-weight:700;margin-bottom:10px";
+            titleEl.textContent = "Browser-Streaming nicht verfügbar";
+
+            const bodyEl = document.createElement("div");
+            bodyEl.style.cssText = "font-size:14px;line-height:1.5;opacity:0.92;margin-bottom:18px";
+            bodyEl.textContent = msg;
+
+            const actionsEl = document.createElement("div");
+            actionsEl.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap";
+
+            const currentHref = String((typeof window !== "undefined" && window.location && window.location.href) || "/");
+            const safeOpenHref = /^https?:\\/\\//i.test(currentHref) ? currentHref : "/";
+            const openBrowserLink = document.createElement("a");
+            openBrowserLink.id = "tpOpenInBrowserBtn";
+            openBrowserLink.href = safeOpenHref;
+            openBrowserLink.target = "_blank";
+            openBrowserLink.rel = "noopener noreferrer";
+            openBrowserLink.style.cssText = "display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border-radius:10px;border:0;background:#3b82f6;color:#fff;font-weight:600;text-decoration:none;cursor:pointer";
+            openBrowserLink.textContent = "Im Browser öffnen";
+            openBrowserLink.addEventListener("click", function(ev) {
+              if (tg && typeof tg.openLink === "function" && /^https?:\\/\\//i.test(safeOpenHref)) {
+                ev.preventDefault();
+                try { tg.openLink(safeOpenHref); } catch (_e) {}
+              }
+              overlay.remove();
             });
-            dialogRoot.appendChild(overlay);
-            const closeBtn = document.getElementById("tpIosCloseDialogBtn");
-            if (closeBtn) closeBtn.addEventListener("click", function() { overlay.remove(); });
-            const addHomeBtn = document.getElementById("tpIosAddHomeBtn");
-            if (addHomeBtn && tg && typeof tg.addToHomeScreen === "function") {
+            actionsEl.appendChild(openBrowserLink);
+
+            if (tg && typeof tg.addToHomeScreen === "function") {
+              const addHomeBtn = document.createElement("button");
+              addHomeBtn.type = "button";
+              addHomeBtn.id = "tpIosAddHomeBtn";
+              addHomeBtn.style.cssText = "padding:9px 14px;border-radius:10px;border:1px solid rgba(59,130,246,0.5);background:rgba(59,130,246,0.16);color:#fff;font-weight:600;cursor:pointer";
+              addHomeBtn.textContent = "Zum Home-Bildschirm";
               addHomeBtn.addEventListener("click", function() {
                 try { tg.addToHomeScreen(); } catch (_e) {}
                 overlay.remove();
               });
+              actionsEl.appendChild(addHomeBtn);
             }
+
+            const closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.id = "tpIosCloseDialogBtn";
+            closeBtn.style.cssText = "padding:9px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:transparent;color:#fff;font-weight:600;cursor:pointer";
+            closeBtn.textContent = "Schließen";
+            closeBtn.addEventListener("click", function() { overlay.remove(); });
+            actionsEl.appendChild(closeBtn);
+
+            card.appendChild(titleEl);
+            card.appendChild(bodyEl);
+            card.appendChild(actionsEl);
+            overlay.appendChild(card);
+            overlay.addEventListener("click", function(ev) {
+              if (ev.target === overlay) overlay.remove();
+            });
+            dialogRoot.appendChild(overlay);
           }
         } catch (_e) {}
         if (typeof showHudToast === "function") {
@@ -426,7 +510,7 @@
 
       function ensureTelePortWebPlaySupportedClient() {
         if (typeof window !== "undefined" && window.TelePortNative) return true;
-        if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !navigator.serviceWorker) {
+        if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
           return showTelePortBrowserStreamRequiredDialogClient();
         }
         return true;
@@ -1161,6 +1245,317 @@
         if (typeof window.onTelePortAuthChanged === "function") {
           try { window.onTelePortAuthChanged(); } catch (_e) {}
         }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }
+      }
+
+      // =========================================================================
+      // 0b. STATUS-AMPEL (SERVER / TELEGRAM / KATALOG-SCHLÜSSEL) & 1-KLICK CACHE-RELOAD
+      // =========================================================================
+      function getTeleportSystemStatusClient() {
+        let nativeStatus = null;
+        try {
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function") {
+            nativeStatus = window.TelePortCatalog.getNativeConnectionStatus();
+          } else if (window.TelePortNative && typeof window.TelePortNative.getNativeAuthStatus === "function") {
+            const raw = window.TelePortNative.getNativeAuthStatus();
+            nativeStatus = typeof raw === "string" ? JSON.parse(raw) : raw;
+          }
+        } catch (_e) {}
+
+        let catalogItemsCount = 0;
+        try {
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function") {
+            catalogItemsCount = Number(window.TelePortCatalog.getAllCatalogItems().length || 0);
+          }
+        } catch (_e) {}
+        const nativeCatalogCount = Number(nativeStatus?.catalog_count || nativeStatus?.cached_catalog_count || 0);
+        if (nativeCatalogCount > catalogItemsCount) {
+          catalogItemsCount = nativeCatalogCount;
+        }
+
+        const isLocalZeroWorker = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        );
+        const browserOnline = typeof navigator !== "undefined" ? (navigator.onLine !== false) : true;
+        const serverOnline = Boolean(browserOnline && !isLocalZeroWorker && window._tpLastWorkerOffline !== true);
+
+        const hasKeyringSession = Boolean(
+          window.TelePortKeyring &&
+          typeof window.TelePortKeyring.getSessionToken === "function" &&
+          window.TelePortKeyring.getSessionToken()
+        );
+        const telegramConnected = Boolean(
+          (state && state.isAuthenticated && state.authUser) ||
+          (nativeStatus && nativeStatus.tdlib_authorized) ||
+          hasKeyringSession
+        );
+
+        let webKeyMapSize = 0;
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function") {
+            webKeyMapSize = Number(window.TelePortKeyring.getAllLiveAppKeysMap().size || 0);
+          }
+        } catch (_e) {}
+        const nativeHasKey = Boolean(nativeStatus && (nativeStatus.has_app_key || nativeStatus.has_k_cat || nativeStatus.has_k_app || nativeStatus.paired));
+        const keyReady = Boolean(nativeHasKey || webKeyMapSize > 0 || catalogItemsCount > 0);
+
+        return {
+          serverOnline,
+          telegramConnected,
+          keyReady,
+          catalogItemsCount,
+          isNativeApk: Boolean(window.TelePortNative),
+          nativeStatus,
+          hasAnyMissing: Boolean(!serverOnline || !telegramConnected || !keyReady)
+        };
+      }
+
+      function openTeleportTelegramLoginDirectClient() {
+        try {
+          if (window.TelePortNative && typeof window.TelePortNative.openNativeTdlibQrLogin === "function") {
+            window.TelePortNative.openNativeTdlibQrLogin();
+            return;
+          }
+          if (typeof openAccountModal === "function") {
+            openAccountModal();
+            return;
+          }
+          showHudToast("⚠️ Anmelde-Dialog ist aktuell nicht verfügbar. Bitte Seite neu laden.");
+        } catch (err) {
+          showHudToast("⚠️ Telegram-Anmeldung konnte nicht geöffnet werden: " + (err?.message || "unbekannter Fehler"));
+        }
+      }
+
+      function openTeleportKeySetupDirectClient() {
+        try {
+          if (window.TelePortNative && typeof window.TelePortNative.openNativeSasPairingOverlay === "function") {
+            window.TelePortNative.openNativeSasPairingOverlay();
+            return;
+          }
+          if (typeof window.openTeleportV1KeyringModalClient === "function") {
+            window.openTeleportV1KeyringModalClient("devices");
+            return;
+          }
+          if (typeof openAccountModal === "function") {
+            openAccountModal();
+            return;
+          }
+          showHudToast("⚠️ Schlüssel-Einrichtung ist im Offline-Modus ohne App-Modul nicht verfügbar.");
+        } catch (err) {
+          showHudToast("⚠️ Schlüssel-Einrichtung konnte nicht geöffnet werden: " + (err?.message || "unbekannter Fehler"));
+        }
+      }
+
+      function dismissTeleportStatusBannerClient() {
+        window._tpStatusBannerDismissed = true;
+        const mount = document.getElementById("tpStatusAmpelBannerMount");
+        if (mount) mount.innerHTML = "";
+      }
+
+      function renderTeleportStatusAmpelHtmlClient(opts) {
+        const bannerMode = Boolean(opts && opts.bannerMode);
+        const st = getTeleportSystemStatusClient();
+
+        const serverLabel = st.serverOnline ? "🟢 Verbunden" : "🟠 Offline-Modus";
+        const serverClass = st.serverOnline ? "is-ok" : "is-warn";
+
+        const tgLabel = st.telegramConnected ? "🟢 Verbunden" : "🔴 Anmeldung nötig";
+        const tgClass = st.telegramConnected ? "is-ok" : "is-err";
+
+        const keyLabel = st.keyReady
+          ? ("🟢 Bereit · " + st.catalogItemsCount + " Titel")
+          : "🔴 Schlüssel fehlt";
+        const keyClass = st.keyReady ? "is-ok" : "is-err";
+
+        if (bannerMode) {
+          if (!st.hasAnyMissing || window._tpStatusBannerDismissed) return "";
+          return '<div class="tp-status-ampel-banner" role="status">' +
+            '<div class="tp-status-ampel-banner-items">' +
+              '<span class="tp-status-ampel-chip ' + serverClass + '">' +
+                '<span class="tp-status-ampel-chip-label">Server</span>' +
+                '<span>' + serverLabel + '</span>' +
+              '</span>' +
+              '<span class="tp-status-ampel-chip ' + tgClass + '">' +
+                '<span class="tp-status-ampel-chip-label">Telegram</span>' +
+                '<span>' + tgLabel + '</span>' +
+                (!st.telegramConnected ? '<button type="button" class="btn blue" style="padding:3px 8px;font-size:11px" onclick="openTeleportTelegramLoginDirectClient()">Anmelden</button>' : '') +
+              '</span>' +
+              '<span class="tp-status-ampel-chip ' + keyClass + '">' +
+                '<span class="tp-status-ampel-chip-label">Katalog-Schlüssel</span>' +
+                '<span>' + keyLabel + '</span>' +
+                (!st.keyReady ? '<button type="button" class="btn amber" style="padding:3px 8px;font-size:11px" onclick="openTeleportKeySetupDirectClient()">Einrichten</button>' : '') +
+              '</span>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<button type="button" class="btn" style="padding:5px 9px;font-size:11.5px" onclick="reloadTeleportUiCacheAndCatalogClient(this)" title="UI-Cache leeren und Katalog neu synchronisieren">🔄 Neu laden</button>' +
+              '<button type="button" class="btn" style="padding:5px 9px;font-size:11.5px" onclick="loadSettingsView()">⚙️ Status</button>' +
+              '<button type="button" class="btn close-slate" style="padding:4px 8px;font-size:11.5px" onclick="dismissTeleportStatusBannerClient()" title="Hinweis vorübergehend ausblenden" aria-label="Hinweis ausblenden">✕</button>' +
+            '</div>' +
+          '</div>';
+        }
+
+        return '<div class="panel-box" id="tpStatusAmpelSettingsCard" style="border-color:' + (st.hasAnyMissing ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.38)') + '">' +
+          '<div class="section-title">' +
+            '<span class="ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Verbindungs- &amp; System-Status</span></span>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+              '<button type="button" class="btn blue ui-inline" onclick="reloadTeleportUiCacheAndCatalogClient(this)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Cache &amp; Katalog neu laden</span></button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="tp-status-ampel-grid">' +
+            '<div class="tp-status-ampel-item ' + serverClass + '">' +
+              '<div>' +
+                '<div class="tp-status-ampel-item-head"><span>1. Server</span></div>' +
+                '<div class="tp-status-ampel-item-val">' + serverLabel + '</div>' +
+                '<div class="tp-status-ampel-item-sub">' + (st.serverOnline ? 'Live-Verbindung zum TelePort-Server aktiv.' : 'Kein Server erreichbar – lokale Offline-Daten werden genutzt.') + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="tp-status-ampel-item ' + tgClass + '">' +
+              '<div>' +
+                '<div class="tp-status-ampel-item-head"><span>2. Telegram</span></div>' +
+                '<div class="tp-status-ampel-item-val">' + tgLabel + '</div>' +
+                '<div class="tp-status-ampel-item-sub">' + (st.telegramConnected ? 'Dein Telegram-Konto ist für Katalog &amp; Wiedergabe verbunden.' : 'Bitte anmelden, um Merkliste, Versand &amp; Streams zu nutzen.') + '</div>' +
+              '</div>' +
+              (!st.telegramConnected ? '<div><button type="button" class="btn blue" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportTelegramLoginDirectClient()">🔑 Jetzt mit Telegram anmelden</button></div>' : '') +
+            '</div>' +
+            '<div class="tp-status-ampel-item ' + keyClass + '">' +
+              '<div>' +
+                '<div class="tp-status-ampel-item-head"><span>3. Katalog-Schlüssel</span></div>' +
+                '<div class="tp-status-ampel-item-val">' + keyLabel + '</div>' +
+                '<div class="tp-status-ampel-item-sub">' + (st.keyReady ? 'Verschlüsselter Katalog lokal entschlüsselt &amp; sofort verfügbar.' : 'Katalog-Schlüssel fehlt noch auf diesem Gerät – jetzt in 1 Klick einrichten.') + '</div>' +
+              '</div>' +
+              (!st.keyReady ? '<div><button type="button" class="btn amber" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportKeySetupDirectClient()">🔐 Einrichten</button></div>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div style="font-size:11px;color:var(--muted);margin-top:8px">„Cache &amp; Katalog neu laden“ leert nur den Oberflächen- und Service-Worker-Cache und startet einen frischen Delta-Sync. Anmeldung und Schlüssel bleiben vollständig erhalten.</div>' +
+        '</div>';
+      }
+
+      function refreshTeleportStatusAmpelBannerClient() {
+        const mount = document.getElementById("tpStatusAmpelBannerMount");
+        if (!mount) return;
+        // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
+        if (state && state.currentView === "settings") {
+          mount.innerHTML = "";
+          return;
+        }
+        mount.innerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: true });
+      }
+
+      let _tpCacheReloadInFlight = false;
+      async function reloadTeleportUiCacheAndCatalogClient(btnEl) {
+        if (_tpCacheReloadInFlight) {
+          showHudToast("⏳ Cache & Katalog werden bereits neu geladen…");
+          return;
+        }
+        _tpCacheReloadInFlight = true;
+        const origHtml = btnEl ? btnEl.innerHTML : "";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Lade neu…";
+        }
+        try {
+          // 1. Nur flüchtige UI-/Karten-Caches im Speicher und localStorage leeren (NIEMALS Login/Session/Schlüssel!)
+          try { if (typeof clientDetailsCache !== "undefined" && clientDetailsCache && typeof clientDetailsCache.clear === "function") clientDetailsCache.clear(); } catch (_e) {}
+          try { if (typeof clientSeasonCache !== "undefined" && clientSeasonCache && typeof clientSeasonCache.clear === "function") clientSeasonCache.clear(); } catch (_e) {}
+          try { if (typeof clientSimilarCache !== "undefined" && clientSimilarCache && typeof clientSimilarCache.clear === "function") clientSimilarCache.clear(); } catch (_e) {}
+          try { window._lastAdminOverviewCache = null; } catch (_e) {}
+          try { localStorage.removeItem("tma_details_cache_v1"); } catch (_e) {}
+          try { localStorage.removeItem("tma_cover_heal_v1"); } catch (_e) {}
+          try { localStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
+
+          // 2. Service-Worker & Browser-Cache-Storage leeren (ohne IndexedDB / Keyring anzutasten)
+          try {
+            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+              navigator.serviceWorker.controller.postMessage({ type: "TP_CLEAR_UI_CACHE" });
+            }
+          } catch (_e) {}
+          try {
+            if (typeof window.caches !== "undefined" && window.caches && typeof window.caches.keys === "function") {
+              const keys = await window.caches.keys();
+              await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
+            }
+          } catch (_e) {}
+
+          // 3. Android WebView UI-Cache leeren (behält Keystore & lokale DB)
+          try {
+            if (window.TelePortNative && typeof window.TelePortNative.clearWebViewUiCache === "function") {
+              window.TelePortNative.clearWebViewUiCache();
+            }
+          } catch (_e) {}
+
+          // 4. Frischen Delta-Sync anstoßen
+          let syncSummary = "";
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+            const syncRes = await window.TelePortCatalog.syncCatalogDelta({ forceFull: false });
+            if (syncRes && syncRes.offline) {
+              window._tpLastWorkerOffline = true;
+              syncSummary = "🟠 Offline-Modus: UI-Cache geleert, lokale Katalogdaten bleiben aktiv.";
+            } else if (syncRes && syncRes.ok) {
+              window._tpLastWorkerOffline = false;
+              const upserts = Number(syncRes.upserted || 0);
+              const totalNow = typeof window.TelePortCatalog.getAllCatalogItems === "function"
+                ? window.TelePortCatalog.getAllCatalogItems().length
+                : 0;
+              syncSummary = "✅ UI-Cache geleert & Delta-Sync fertig (" + upserts + " aktualisiert · " + totalNow + " Titel bereit).";
+            } else {
+              const errMsg = syncRes && syncRes.error ? String(syncRes.error) : "Katalog-Synchronisierung konnte nicht abgeschlossen werden.";
+              showHudToast("⚠️ UI-Cache geleert, aber Delta-Sync meldete einen Fehler: " + errMsg);
+              refreshTeleportStatusAmpelBannerClient();
+              return;
+            }
+          } else {
+            syncSummary = "✅ UI-Cache geleert – lade Ansicht neu…";
+          }
+
+          window._tpStatusBannerDismissed = false;
+          refreshTeleportStatusAmpelBannerClient();
+          showHudToast(syncSummary);
+
+          // Aktuelle Ansicht sanft aktualisieren
+          if (state && state.currentView === "settings" && typeof loadSettingsView === "function") {
+            await loadSettingsView();
+          } else if (state && state.currentView === "admin" && typeof loadAdminPanelView === "function") {
+            await loadAdminPanelView(true);
+          } else if (typeof loadDiscover === "function") {
+            await loadDiscover(state?.type || "m", state?.genre || "all", state?.mode || "trend", state?.sort || "pop_desc");
+          }
+        } catch (err) {
+          showHudToast("⚠️ Cache & Katalog konnten nicht neu geladen werden: " + (err?.message || "Netzwerk- oder Browserfehler"));
+        } finally {
+          _tpCacheReloadInFlight = false;
+          if (btnEl) {
+            btnEl.disabled = false;
+            if (origHtml) btnEl.innerHTML = origHtml;
+          }
+        }
+      }
+
+      if (typeof window !== "undefined") {
+        window.getTeleportSystemStatusClient = getTeleportSystemStatusClient;
+        window.renderTeleportStatusAmpelHtmlClient = renderTeleportStatusAmpelHtmlClient;
+        window.refreshTeleportStatusAmpelBannerClient = refreshTeleportStatusAmpelBannerClient;
+        window.openTeleportTelegramLoginDirectClient = openTeleportTelegramLoginDirectClient;
+        window.openTeleportKeySetupDirectClient = openTeleportKeySetupDirectClient;
+        window.dismissTeleportStatusBannerClient = dismissTeleportStatusBannerClient;
+        window.reloadTeleportUiCacheAndCatalogClient = reloadTeleportUiCacheAndCatalogClient;
+        window.addEventListener("online", () => {
+          window._tpLastWorkerOffline = false;
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        window.addEventListener("offline", () => {
+          window._tpLastWorkerOffline = true;
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        window.addEventListener("tp:v1-catalog-synced", () => {
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        setTimeout(() => {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }, 1200);
       }
 
       // =========================================================================
@@ -2045,7 +2440,7 @@
                 '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto</span>' +
               '</button>' +
               (u.isAdmin ? (
-                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Dashboard & VIP-Verwaltung</button>'
+                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Werkzeuge</button>'
               ) : '') +
               '<button id="sidebarRandomBtn" class="btn" onclick="closeFilterSidebar();triggerRandom()" title="Zufälligen Titel mit aktiven Filtern ziehen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>' +
@@ -2693,7 +3088,7 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                 '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("settings", "ui-ico-sm") + 'Passwort &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
-                (u.isAdmin ? '<button class="btn amber" onclick="document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Panel</button>' : '') +
+                (u.isAdmin ? '<button class="btn amber" onclick="document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
               '</div>' +
               '<button class="btn danger" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
@@ -2748,6 +3143,7 @@
             (activeTab === "telegram" ? (
               '<div style="display:flex;flex-direction:column;gap:10px">' +
                 (isTvDev ? (tvPairBoxHtml + botCodeBoxHtml) : (botCodeBoxHtml + tgWidgetBoxHtml)) +
+                '<div id="tpTgApiCredsMountLogin">' + (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("login") : '') + '</div>' +
                 '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
               '</div>'
             ) : (
@@ -2814,6 +3210,9 @@
           bodyHtml +
         '</div></div></div>';
 
+        if (typeof refreshServerTgApiConfigStatusClient === "function") {
+          refreshServerTgApiConfigStatusClient(false);
+        }
         if (!isAuth && activeTab === "telegram" && !isTvDev && !isNativeApk) {
           setTimeout(mountTelegramLoginWidgetClient, 40);
         } else if (!isAuth && activeTab === "password") {
@@ -2833,6 +3232,433 @@
           btnEl.innerHTML = uiIcoClient(isPwd ? "eye_off" : "eye", "ui-ico-sm");
           btnEl.title = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
         }
+      }
+
+      const TP_CUSTOM_TG_API_STORAGE_KEY = "tp_v1_custom_tg_api_credentials_v1";
+      const TP_MTPROTO_SESSION_API_ID_KEY = "tp_v1_mtproto_session_api_id";
+      const TP_DELIVERY_BOT_PEER_CACHE_KEY = "tp_v1_delivery_bot_peer_cache";
+      window._tpServerTgApiConfigState = window._tpServerTgApiConfigState || {
+        fetched: false,
+        fetching: false,
+        tg_api_configured: null,
+        server_api_id: null
+      };
+
+      function hasNativeTgApiBridgeClient() {
+        return Boolean(
+          window.TelePortNative &&
+          typeof window.TelePortNative.getTgApiCredentialStatus === "function" &&
+          typeof window.TelePortNative.setCustomTgApiCredentials === "function" &&
+          typeof window.TelePortNative.clearCustomTgApiCredentials === "function"
+        );
+      }
+
+      function validateTgApiCredsClient(rawApiId, rawApiHash) {
+        const cleanId = String(rawApiId == null ? "" : rawApiId).trim();
+        const cleanHash = String(rawApiHash == null ? "" : rawApiHash).trim();
+        const idValid = /^\\d{4,12}$/.test(cleanId);
+        const hashValid = /^[a-fA-F0-9]{32}$/.test(cleanHash);
+        const parsedId = idValid ? Number.parseInt(cleanId, 10) : 0;
+        const valid = Boolean(idValid && Number.isSafeInteger(parsedId) && parsedId > 0 && hashValid);
+        let error = "";
+        if (!cleanId && !cleanHash) {
+          error = "Bitte API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.";
+        } else if (!idValid || !Number.isSafeInteger(parsedId) || parsedId <= 0) {
+          error = "API-ID muss aus 4 bis 12 Ziffern bestehen.";
+        } else if (!hashValid) {
+          error = "API-Hash muss exakt 32 Hex-Zeichen (0–9, a–f) enthalten.";
+        }
+        return {
+          valid,
+          idValid,
+          hashValid,
+          cleanId,
+          cleanHash,
+          parsedId,
+          error
+        };
+      }
+
+      function maskTgApiHashClient(hash) {
+        const s = String(hash || "").trim();
+        if (s.length < 10) return "";
+        return s.slice(0, 4) + "••••••••••••••••••••••••" + s.slice(-4);
+      }
+
+      function readLocalCustomTgApiCredsClient() {
+        try {
+          const raw = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          const v = validateTgApiCredsClient(parsed && parsed.custom_tg_api_id, parsed && parsed.custom_tg_api_hash);
+          if (!v.valid) return null;
+          return {
+            custom_tg_api_id: v.parsedId,
+            custom_tg_api_hash: v.cleanHash
+          };
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      function getTgApiCredsStatusClient() {
+        if (hasNativeTgApiBridgeClient()) {
+          try {
+            const raw = window.TelePortNative.getTgApiCredentialStatus();
+            const parsed = JSON.parse(raw || "{}");
+            const source = parsed.source === "custom" || parsed.source === "server" ? parsed.source : "none";
+            return {
+              is_native: true,
+              fetched: true,
+              source,
+              has_custom: Boolean(parsed.has_custom),
+              custom_api_id: parsed.custom_api_id ? Number(parsed.custom_api_id) : null,
+              custom_api_hash_masked: String(parsed.custom_api_hash_masked || ""),
+              server_configured: Boolean(parsed.server_configured),
+              server_api_id: parsed.server_api_id ? Number(parsed.server_api_id) : null,
+              effective_api_id: parsed.effective_api_id ? Number(parsed.effective_api_id) : null,
+              tdlib_state: String(parsed.tdlib_state || "")
+            };
+          } catch (_e) {}
+        }
+
+        let vaultStatus = null;
+        try {
+          if (window.TelePortVault && typeof window.TelePortVault.getTgApiCredentialStatus === "function") {
+            vaultStatus = window.TelePortVault.getTgApiCredentialStatus();
+          }
+        } catch (_e) {}
+
+        const localCustom = readLocalCustomTgApiCredsClient();
+        const serverState = window._tpServerTgApiConfigState || {};
+        const hasCustom = Boolean(
+          (vaultStatus && vaultStatus.has_custom) ||
+          localCustom
+        );
+        const customApiId = (vaultStatus && vaultStatus.custom_api_id) || (localCustom ? localCustom.custom_tg_api_id : null);
+        const customHashMasked = localCustom ? maskTgApiHashClient(localCustom.custom_tg_api_hash) : "";
+        const serverConfigured = vaultStatus && typeof vaultStatus.server_configured === "boolean" && vaultStatus.server_configured
+          ? true
+          : Boolean(serverState.tg_api_configured === true);
+        const serverApiId = (vaultStatus && vaultStatus.server_api_id) || serverState.server_api_id || null;
+        const fetched = Boolean(serverState.fetched || (vaultStatus && vaultStatus.server_configured));
+        const source = hasCustom ? "custom" : (serverConfigured ? "server" : "none");
+
+        return {
+          is_native: false,
+          fetched,
+          source,
+          has_custom: hasCustom,
+          custom_api_id: customApiId,
+          custom_api_hash_masked: customHashMasked,
+          server_configured: serverConfigured,
+          server_api_id: serverApiId,
+          effective_api_id: hasCustom ? customApiId : (serverConfigured ? serverApiId : null),
+          tdlib_state: ""
+        };
+      }
+
+      function rerenderMountedTgApiCredsCardsClient() {
+        const targets = [
+          { id: "tpTgApiCredsMountSettings", ctx: "settings" },
+          { id: "tpTgApiCredsMountLogin", ctx: "login" }
+        ];
+        for (const t of targets) {
+          const el = document.getElementById(t.id);
+          if (el) {
+            el.innerHTML = renderTgApiCredentialsCardHtmlClient(t.ctx);
+          }
+        }
+      }
+
+      async function refreshServerTgApiConfigStatusClient(force) {
+        if (hasNativeTgApiBridgeClient()) {
+          rerenderMountedTgApiCredsCardsClient();
+          return;
+        }
+        const st = window._tpServerTgApiConfigState || {};
+        if (!force && (st.fetched || st.fetching)) return;
+        st.fetching = true;
+        window._tpServerTgApiConfigState = st;
+        try {
+          const resp = await fetch("/api/tma/vault/config", {
+            method: "GET",
+            credentials: "include",
+            headers: { "Accept": "application/json" }
+          });
+          if (resp && resp.ok) {
+            const data = await resp.json().catch(() => null);
+            if (data && typeof data === "object") {
+              const apiIdNum = Number(data.api_id || 0);
+              const apiHashStr = String(data.api_hash || "").trim();
+              const configured = typeof data.tg_api_configured === "boolean"
+                ? data.tg_api_configured
+                : Boolean(apiIdNum > 0 && /^[a-fA-F0-9]{32}$/.test(apiHashStr));
+              st.tg_api_configured = configured;
+              st.server_api_id = configured && apiIdNum > 0 ? apiIdNum : null;
+              st.fetched = true;
+            }
+          }
+        } catch (_e) {
+          // Offline or unauthenticated: leave current state untouched
+        } finally {
+          st.fetching = false;
+          window._tpServerTgApiConfigState = st;
+          rerenderMountedTgApiCredsCardsClient();
+        }
+      }
+
+      async function clearLocalMtprotoIndexedDbFallbackClient() {
+        try { localStorage.removeItem(TP_DELIVERY_BOT_PEER_CACHE_KEY); } catch (_e) {}
+        try { localStorage.removeItem(TP_MTPROTO_SESSION_API_ID_KEY); } catch (_e) {}
+        if (typeof indexedDB === "undefined" || !indexedDB) return;
+        const baseNames = [
+          "teleport_mtproto_v1_main",
+          "teleport_mtproto_v1_dc1",
+          "teleport_mtproto_v1_dc2",
+          "teleport_mtproto_v1_dc3",
+          "teleport_mtproto_v1_dc4",
+          "teleport_mtproto_v1_dc5"
+        ];
+        await Promise.all(baseNames.map((name) => new Promise((resolve) => {
+          try {
+            const req = indexedDB.deleteDatabase(name);
+            req.onsuccess = () => resolve(true);
+            req.onerror = () => resolve(false);
+            req.onblocked = () => resolve(false);
+          } catch (_e) {
+            resolve(false);
+          }
+        })));
+      }
+
+      function onTgApiCredsInputClient(contextId) {
+        const idInp = document.getElementById("tpTgApiIdInp_" + contextId);
+        const hashInp = document.getElementById("tpTgApiHashInp_" + contextId);
+        const hintEl = document.getElementById("tpTgApiLiveHint_" + contextId);
+        const saveBtn = document.getElementById("tpTgApiSaveBtn_" + contextId);
+        if (!idInp || !hashInp) return;
+        const v = validateTgApiCredsClient(idInp.value, hashInp.value);
+        if (hintEl) {
+          if (!v.cleanId && !v.cleanHash) {
+            hintEl.style.color = "var(--muted)";
+            hintEl.textContent = "API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) werden ausschließlich lokal auf diesem Gerät gespeichert.";
+          } else if (v.valid) {
+            hintEl.style.color = "#34d399";
+            hintEl.textContent = "✓ Format gültig (API-ID " + v.cleanId + " · API-Hash 32 Hex-Zeichen).";
+          } else {
+            hintEl.style.color = "#fbbf24";
+            hintEl.textContent = "⚠️ " + v.error;
+          }
+        }
+        if (saveBtn) {
+          saveBtn.disabled = !v.valid;
+        }
+      }
+
+      async function saveCustomTgApiCredsClient(contextId) {
+        const idInp = document.getElementById("tpTgApiIdInp_" + contextId);
+        const hashInp = document.getElementById("tpTgApiHashInp_" + contextId);
+        const fbEl = document.getElementById("tpTgApiFeedback_" + contextId);
+        const saveBtn = document.getElementById("tpTgApiSaveBtn_" + contextId);
+        if (!idInp || !hashInp) return;
+
+        const v = validateTgApiCredsClient(idInp.value, hashInp.value);
+        idInp.value = v.cleanId;
+        hashInp.value = v.cleanHash;
+        if (!v.valid) {
+          if (fbEl) {
+            fbEl.style.color = "#f87171";
+            fbEl.textContent = "⚠️ " + v.error;
+          }
+          return;
+        }
+
+        if (saveBtn) saveBtn.disabled = true;
+        if (fbEl) {
+          fbEl.style.color = "#fbbf24";
+          fbEl.textContent = "Speichere eigene API-Daten lokal…";
+        }
+
+        try {
+          let sessionReset = false;
+          if (hasNativeTgApiBridgeClient()) {
+            const rawRes = window.TelePortNative.setCustomTgApiCredentials(v.cleanId, v.cleanHash);
+            const parsed = JSON.parse(rawRes || "{}");
+            if (!parsed.ok) {
+              throw new Error(parsed.error || "Speichern im nativen Keystore fehlgeschlagen.");
+            }
+            sessionReset = Boolean(parsed.session_reset);
+          } else if (window.TelePortVault && typeof window.TelePortVault.setCustomTgApiCredentials === "function") {
+            const res = await window.TelePortVault.setCustomTgApiCredentials(v.parsedId, v.cleanHash);
+            sessionReset = Boolean(res && res.sessionReset);
+          } else {
+            const prevStatus = getTgApiCredsStatusClient();
+            const prevSessionApiId = Number(localStorage.getItem(TP_MTPROTO_SESSION_API_ID_KEY) || 0);
+            const prevEffective = prevStatus.effective_api_id || prevSessionApiId || 0;
+            localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify({
+              custom_tg_api_id: v.parsedId,
+              custom_tg_api_hash: v.cleanHash,
+              updated_at: Date.now()
+            }));
+            if (prevEffective > 0 && prevEffective !== v.parsedId) {
+              await clearLocalMtprotoIndexedDbFallbackClient();
+              sessionReset = true;
+            }
+          }
+
+          showHudToast(
+            sessionReset
+              ? "✅ Eigene Telegram API-Daten gespeichert. Bestehende Sitzung wurde zurückgesetzt – bitte neu bei Telegram anmelden."
+              : "✅ Eigene Telegram API-Daten lokal gespeichert."
+          );
+          rerenderMountedTgApiCredsCardsClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+        } catch (err) {
+          if (fbEl) {
+            fbEl.style.color = "#f87171";
+            fbEl.textContent = "❌ " + (err && err.message ? err.message : "Fehler beim Speichern.");
+          }
+          if (saveBtn) saveBtn.disabled = false;
+        }
+      }
+
+      async function clearCustomTgApiCredsClient(contextId) {
+        const fbEl = document.getElementById("tpTgApiFeedback_" + contextId);
+        if (fbEl) {
+          fbEl.style.color = "#fbbf24";
+          fbEl.textContent = "Entferne eigene API-Daten & setze Sitzung sauber zurück…";
+        }
+        try {
+          let sessionReset = false;
+          if (hasNativeTgApiBridgeClient()) {
+            const rawRes = window.TelePortNative.clearCustomTgApiCredentials();
+            const parsed = JSON.parse(rawRes || "{}");
+            if (!parsed.ok) {
+              throw new Error(parsed.error || "Zurücksetzen im nativen Keystore fehlgeschlagen.");
+            }
+            sessionReset = Boolean(parsed.session_reset);
+          } else if (window.TelePortVault && typeof window.TelePortVault.clearCustomTgApiCredentials === "function") {
+            const res = await window.TelePortVault.clearCustomTgApiCredentials();
+            sessionReset = Boolean(res && res.sessionReset);
+          } else {
+            const prevCustom = readLocalCustomTgApiCredsClient();
+            localStorage.removeItem(TP_CUSTOM_TG_API_STORAGE_KEY);
+            const serverId = (window._tpServerTgApiConfigState && window._tpServerTgApiConfigState.server_api_id) || 0;
+            if (prevCustom && prevCustom.custom_tg_api_id !== serverId) {
+              await clearLocalMtprotoIndexedDbFallbackClient();
+              sessionReset = true;
+            }
+          }
+
+          showHudToast(
+            sessionReset
+              ? "🔄 Eigene Telegram API-Daten entfernt. Bestehende Sitzung wurde zurückgesetzt – bitte neu bei Telegram anmelden."
+              : "🔄 Eigene Telegram API-Daten entfernt."
+          );
+          rerenderMountedTgApiCredsCardsClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+        } catch (err) {
+          if (fbEl) {
+            fbEl.style.color = "#f87171";
+            fbEl.textContent = "❌ " + (err && err.message ? err.message : "Fehler beim Zurücksetzen.");
+          }
+        }
+      }
+
+      function renderTgApiCredentialsCardHtmlClient(contextId) {
+        const ctx = esc(String(contextId || "settings"));
+        const st = getTgApiCredsStatusClient();
+        const isMissingBoth = Boolean(st.fetched && st.source === "none");
+        const isCustom = st.source === "custom";
+        const isServer = st.source === "server";
+
+        const badgeHtml = isCustom
+          ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.4)">Eigene API-ID: ' + esc(String(st.custom_api_id || "")) + '</span>'
+          : isServer
+            ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38)">Server-API aktiv' + (st.server_api_id ? (' (#' + esc(String(st.server_api_id)) + ')') : '') + '</span>'
+            : isMissingBoth
+              ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45)">Eigene API-Daten benötigt</span>'
+              : '<span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:rgba(148,163,184,0.16);color:var(--muted)">Prüfe Server-Config…</span>';
+
+        const guideHtml =
+          '<div style="font-size:11.5px;color:var(--muted);line-height:1.5;margin-bottom:9px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.45);border:1px solid rgba(148,163,184,0.2)">' +
+            '<div style="font-weight:700;color:var(--text);margin-bottom:3px">So erhältst du deine eigenen Telegram API-Daten (3 Schritte):</div>' +
+            '<div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openExternalUrlSafe(\\'https://my.telegram.org\\')" style="color:#38bdf8;font-weight:700;text-decoration:underline">https://my.telegram.org</a> und melde dich mit deiner Telefonnummer an.</div>' +
+            '<div>2. Klicke auf <b>API development tools</b> und erstelle bei Bedarf eine App (beliebiger Name/Plattform).</div>' +
+            '<div>3. Kopiere <b>App api_id</b> (4–12 Ziffern) und <b>App api_hash</b> (32 Hex-Zeichen) hier hinein.</div>' +
+          '</div>';
+
+        const changeWarningHtml =
+          '<div style="font-size:11px;color:#fbbf24;line-height:1.45;margin-bottom:8px">' +
+            'ℹ️ Hinweis: Ein Wechsel oder Zurücksetzen der <b>API-ID</b> trennt die bestehende Telegram-Direktstream-Sitzung sauber und erfordert einen erneuten Telegram-Login. Deine API-Daten bleiben strikt lokal (' + (st.is_native ? 'Android Hardware-Keystore' : 'Browser-Speicher') + ') und werden niemals an den Server gesendet.' +
+          '</div>';
+
+        const formHtml =
+          guideHtml +
+          changeWarningHtml +
+          '<div style="display:flex;flex-direction:column;gap:8px">' +
+            '<div>' +
+              '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-ID (4–12 Ziffern):</div>' +
+              '<input id="tpTgApiIdInp_' + ctx + '" class="tma-input" inputmode="numeric" autocomplete="off" spellcheck="false" value="' + esc(isCustom && st.custom_api_id ? String(st.custom_api_id) : '') + '" placeholder="z. B. 12345678" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){const h=document.getElementById(\\'tpTgApiHashInp_' + ctx + '\\');if(h)h.focus();}" style="width:100%;padding:8px 10px;font-size:13px" />' +
+            '</div>' +
+            '<div>' +
+              '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-Hash (32 Zeichen Hex):</div>' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                '<input id="tpTgApiHashInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.custom_api_hash_masked ? ('Gespeichert: ' + esc(st.custom_api_hash_masked)) : '32-stelliger Hex-Hash') + '" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\')saveCustomTgApiCredsClient(\\'' + ctx + '\\')" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
+                '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'tpTgApiHashInp_' + ctx + '\\',this)" title="API-Hash ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+              '</div>' +
+            '</div>' +
+            '<div id="tpTgApiLiveHint_' + ctx + '" style="font-size:11px;color:var(--muted)">API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) werden ausschließlich lokal auf diesem Gerät gespeichert.</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+              '<button id="tpTgApiSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" disabled onclick="saveCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Eigene API-Daten lokal speichern</span></button>' +
+              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Eigene API-Daten entfernen / zurücksetzen</span></button>' : '') +
+            '</div>' +
+          '</div>';
+
+        const borderColor = isMissingBoth
+          ? 'rgba(245,158,11,0.55)'
+          : isCustom
+            ? 'rgba(52,211,153,0.42)'
+            : 'rgba(148,163,184,0.28)';
+
+        if (isMissingBoth) {
+          return '<div class="panel-box" style="border-color:' + borderColor + ';background:rgba(245,158,11,0.06)">' +
+            '<div class="section-title" style="margin-bottom:6px">' +
+              '<span class="ui-inline">' + uiIcoClient("key", "ui-ico-sm") + '<span>Eigene Telegram API-ID &amp; API-Hash einrichten</span></span>' +
+              badgeHtml +
+            '</div>' +
+            '<p style="font-size:12px;color:#fde68a;line-height:1.45;margin:0 0 8px 0">Auf diesem Server sind keine Telegram-API-Zugangsdaten (<code>TG_API_ID</code> / <code>TG_API_HASH</code>) hinterlegt. Hinterlege hier deine eigenen Telegram-API-Daten, um den Direkt-Stream zu nutzen.</p>' +
+            formHtml +
+            '<div id="tpTgApiFeedback_' + ctx + '" style="font-size:12px;margin-top:6px"></div>' +
+          '</div>';
+        }
+
+        return '<div class="panel-box" style="border-color:' + borderColor + '">' +
+          '<div class="section-title" style="margin-bottom:6px">' +
+            '<span class="ui-inline">' + uiIcoClient("key", "ui-ico-sm") + '<span>Telegram API-Zugangsdaten (Direkt-Stream)</span></span>' +
+            badgeHtml +
+          '</div>' +
+          (isCustom ? (
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+              '<span style="font-size:12px;color:var(--muted)">Eigene API-Daten werden bevorzugt vor Server-Werten verwendet' + (st.custom_api_hash_masked ? (' · Hash: <code>' + esc(st.custom_api_hash_masked) + '</code>') : '') + '.</span>' +
+              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Eigene API-Daten entfernen / zurücksetzen</span></button>' +
+            '</div>'
+          ) : (
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Die Telegram-API-Konfiguration des Servers wird automatisch verwendet. Optional kannst du jederzeit eigene Zugangsdaten lokal hinterlegen.</div>'
+          )) +
+          '<details style="margin-top:4px">' +
+            '<summary style="cursor:pointer;font-size:12px;font-weight:700;color:#38bdf8;user-select:none;padding:4px 0">' +
+              (isCustom ? 'Eigene Telegram API-Daten bearbeiten (Erweitert)' : 'Eigene Telegram API-Daten verwenden (Erweitert)') +
+            '</summary>' +
+            '<div style="margin-top:8px">' + formHtml + '</div>' +
+          '</details>' +
+          '<div id="tpTgApiFeedback_' + ctx + '" style="font-size:12px;margin-top:6px"></div>' +
+        '</div>';
       }
 
       async function start2faQrSetup() {
@@ -4993,19 +5819,56 @@
         );
       }
 
+      function resolveTmdbImageUrl(raw, size = "w342") {
+        const sz = String(size || "w342").trim() || "w342";
+        const val = String(raw || "").trim();
+        if (!val || isInvalidPosterTokenClient(val)) return "";
+        if (val.startsWith("data:image/")) return val;
+
+        // Vollständige TMDB-URLs normalisieren (immer HTTPS + gewünschte speicherschonende Größe erzwingen)
+        const tmdbFullMatch = val.match(/^https?:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(?:w\\d+|h\\d+|original)(\\/[^\\s"'<>?#]+)/i);
+        if (tmdbFullMatch) {
+          return "https://image.tmdb.org/t/p/" + sz + tmdbFullMatch[1];
+        }
+        if (val.startsWith("https://")) return val;
+        if (val.startsWith("http://")) return "https://" + val.slice(7);
+        if (val.startsWith("//")) return "https:" + val;
+
+        // Relative Pfade (/abc.jpg, abc.jpg oder t/p/w500/abc.jpg) normalisieren
+        const stripped = val.replace(/^\\/?t\\/p\\/(?:w\\d+|h\\d+|original)\\/?/i, "");
+        if (!stripped || /^[a-z][a-z0-9+.-]*:/i.test(stripped)) return "";
+        const cleanPath = stripped.startsWith("/") ? stripped : ("/" + stripped);
+        if (cleanPath.length < 4 || /\\s/.test(cleanPath)) return "";
+        return "https://image.tmdb.org/t/p/" + sz + cleanPath;
+      }
+
+      function pickTmdbPosterRawClient(obj) {
+        if (!obj || typeof obj !== "object") return "";
+        const cands = [obj.poster_path, obj.poster, obj.poster_url, obj.external_poster_url];
+        for (const c of cands) {
+          if (resolveTmdbImageUrl(c, "w342")) return String(c).trim();
+        }
+        return "";
+      }
+
+      function pickTmdbBackdropRawClient(obj) {
+        if (!obj || typeof obj !== "object") return "";
+        const cands = [obj.backdrop_path, obj.backdrop, obj.backdrop_url];
+        for (const c of cands) {
+          if (resolveTmdbImageUrl(c, "w780")) return String(c).trim();
+        }
+        return "";
+      }
+
+      if (typeof window !== "undefined") {
+        window.resolveTmdbImageUrl = resolveTmdbImageUrl;
+        window.pickTmdbPosterRawClient = pickTmdbPosterRawClient;
+        window.pickTmdbBackdropRawClient = pickTmdbBackdropRawClient;
+      }
+
       function resolvePosterUrlClient(posterPathOrUrl, size, fallbackUrl) {
         const sz = size || "w342";
-        const tryResolve = (val) => {
-          const raw = String(val || "").trim();
-          if (isInvalidPosterTokenClient(raw)) return "";
-          if (raw.startsWith("https://")) return raw;
-          if (raw.startsWith("http://")) return "https://" + raw.slice(7);
-          if (raw.startsWith("data:image/")) return raw;
-          if (raw.startsWith("/") && !raw.startsWith("//")) return "https://image.tmdb.org/t/p/" + sz + raw;
-          if (!/^[a-z]+:/i.test(raw)) return "https://image.tmdb.org/t/p/" + sz + "/" + raw;
-          return "";
-        };
-        return tryResolve(posterPathOrUrl) || tryResolve(fallbackUrl) || "";
+        return resolveTmdbImageUrl(posterPathOrUrl, sz) || resolveTmdbImageUrl(fallbackUrl, sz) || "";
       }
 
       function toSafeCssUrlTokenClient(rawUrl) {

@@ -211,32 +211,43 @@ function openKeyringIdb(): Promise<IDBDatabase | null> {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onerror = () => {
+        idbPromise = null;
+        resolve(null);
+      };
     } catch (_err) {
+      idbPromise = null;
       resolve(null);
     }
   });
   return idbPromise;
 }
 
+function readKeyringFallbackLocalStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(`idb_fallback_${key}`);
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function idbGet(key: string): Promise<string | null> {
   const db = await openKeyringIdb();
   if (!db) {
-    try {
-      return localStorage.getItem(`idb_fallback_${key}`);
-    } catch (_e) {
-      return null;
-    }
+    return readKeyringFallbackLocalStorage(key);
   }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(KEYRING_IDB_STORE, 'readonly');
       const store = tx.objectStore(KEYRING_IDB_STORE);
       const req = store.get(key);
-      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const val = typeof req.result === 'string' ? req.result : null;
+        resolve(val ?? readKeyringFallbackLocalStorage(key));
+      };
+      req.onerror = () => resolve(readKeyringFallbackLocalStorage(key));
     } catch (_err) {
-      resolve(null);
+      resolve(readKeyringFallbackLocalStorage(key));
     }
   });
 }
@@ -561,6 +572,7 @@ export class TelePortClientKeyring {
   private initInFlight: Promise<void> | null = null;
   private reauthInFlight: Promise<boolean> | null = null;
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
+  private initDataExchanged = false;
 
   public async init(): Promise<void> {
     if (this.initialized) return;
@@ -905,7 +917,7 @@ export class TelePortClientKeyring {
       headers.set('X-Device-Id', this.deviceKeys.device_id);
     }
     const tgInitData = getTelegramWebApp()?.initData;
-    if (tgInitData && !headers.has('X-Telegram-Init-Data')) {
+    if (tgInitData && !this.sessionToken && !this.initDataExchanged && !headers.has('X-Telegram-Init-Data')) {
       headers.set('X-Telegram-Init-Data', tgInitData);
     }
 
@@ -957,16 +969,47 @@ export class TelePortClientKeyring {
     needs_pairing?: boolean;
     bootstrapped_tag0?: boolean;
   }> {
+    if (typeof window !== 'undefined' && (!window.isSecureContext || !globalThis.crypto?.subtle)) {
+      return {
+        ok: false,
+        mode: 'unpaired_pwa',
+        needs_pairing: false,
+      };
+    }
     await this.init();
     await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
     const tgInitData = getTelegramWebApp()?.initData || '';
 
-    if (tgInitData) {
-      return this.authenticateTmaSession(tgInitData, dev);
+    if (tgInitData && !this.initDataExchanged) {
+      const tmaResult = await this.authenticateTmaSession(tgInitData, dev);
+      if (tmaResult.ok) {
+        this.initDataExchanged = true;
+        // Einmaligen Boot-Tausch in gerätesignierte V1-Session abschließen, falls Gerät bereits registriert ist
+        if (this.meta.user_hash && this.deviceKeys) {
+          await this.authenticateStandaloneChallengeResponse().catch(() => false);
+        }
+        return tmaResult;
+      }
+      // Falls initData nach langer Laufzeit abgelaufen ist, nahtlos per Ed25519-Geräte-Challenge authentifizieren
+      if (this.meta.user_hash && this.deviceKeys) {
+        const fallbackChallengeOk = await this.authenticateStandaloneChallengeResponse();
+        if (fallbackChallengeOk) {
+          this.initDataExchanged = true;
+          await this.fetchVaultConfigAndPinTofu().catch(() => {});
+          await this.refreshSelfEnvelopes().catch(() => {});
+          return {
+            ok: true,
+            mode: 'tma',
+            user_hash: this.meta.user_hash,
+            role: this.meta.role,
+          };
+        }
+      }
+      return tmaResult;
     }
 
-    // Standalone-PWA (ohne Telegram.WebApp.initData):
+    // Standalone-PWA (ohne Telegram.WebApp.initData) oder bereits getauschte V1-Gerätesession:
     // Prüfe, ob dieses Gerät bereits gepairt ist und sich per Ed25519 Challenge-Response einloggen kann
     if (this.meta.user_hash && this.hasUserPrivateKey() && this.liveAppKeys.size > 0) {
       const challengeOk = await this.authenticateStandaloneChallengeResponse();
@@ -995,9 +1038,21 @@ export class TelePortClientKeyring {
     }
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
+      // ZUERST gerätesignierte Ed25519 V1-Session erneuern, damit lange Film-Sessions
+      // niemals am kurzen Telegram-initData-Timeout (401) scheitern!
+      if (this.deviceKeys && this.meta.user_hash) {
+        const challengeOk = await this.authenticateStandaloneChallengeResponse().catch(() => false);
+        if (challengeOk) {
+          this.initDataExchanged = true;
+          return true;
+        }
+      }
       const tgInitData = getTelegramWebApp()?.initData || '';
       if (tgInitData) {
         const res = await this.authenticateTmaSession(tgInitData, dev);
+        if (res.ok) {
+          this.initDataExchanged = true;
+        }
         return res.ok;
       }
       if (this.deviceKeys) {
@@ -1091,6 +1146,7 @@ export class TelePortClientKeyring {
       await this.refreshSelfEnvelopes().catch(() => {});
     }
 
+    this.initDataExchanged = true;
     await this.fetchVaultConfigAndPinTofu().catch(() => {});
     await this.persistToHardwareStorage();
 
@@ -1276,8 +1332,9 @@ export class TelePortClientKeyring {
     });
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
-      api_id?: number;
-      api_hash?: string;
+      tg_api_configured?: boolean;
+      api_id?: number | null;
+      api_hash?: string | null;
       active_bot_username?: string;
       admin_ed25519_pubkey?: string;
       beacon_chat_id?: string;
@@ -1290,11 +1347,16 @@ export class TelePortClientKeyring {
       if (data.admin_ed25519_pubkey) {
         this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
       }
-      if (typeof data.api_id === 'number' && data.api_id > 0) {
-        this.meta.api_id = data.api_id;
-      }
-      if (typeof data.api_hash === 'string' && data.api_hash) {
-        this.meta.api_hash = data.api_hash;
+      if (data.tg_api_configured === false) {
+        this.meta.api_id = 0;
+        this.meta.api_hash = '';
+      } else {
+        if (typeof data.api_id === 'number' && data.api_id > 0) {
+          this.meta.api_id = data.api_id;
+        }
+        if (typeof data.api_hash === 'string' && data.api_hash) {
+          this.meta.api_hash = data.api_hash;
+        }
       }
       if (typeof data.active_bot_username === 'string') {
         this.meta.active_bot_username = data.active_bot_username;
@@ -1311,6 +1373,10 @@ export class TelePortClientKeyring {
       await this.persistToHardwareStorage();
     }
     return this.meta;
+  }
+
+  public async refreshMyEnvelopes(): Promise<boolean> {
+    return this.refreshSelfEnvelopes();
   }
 
   public async refreshSelfEnvelopes(): Promise<boolean> {

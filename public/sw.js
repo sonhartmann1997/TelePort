@@ -12,7 +12,8 @@ const COLLECTION_SWR_FRESH_MS = 5 * 60 * 1000;
 const STREAM_PATH_PREFIX = "/__tp_stream/";
 const STREAM_WINDOW_CAP_BYTES = 2 * 1024 * 1024; // 2 MB harter Deckel für offene Ranges oder >4 MB
 const STREAM_MAX_EXPLICIT_WINDOW_BYTES = 4 * 1024 * 1024; // 4 MB Obergrenze für geschlossene Range-Fenster
-const STREAM_META_TIMEOUT_MS = 8000;
+const STREAM_REHYDRATE_TIMEOUT_MS = 1500;
+const STREAM_META_TIMEOUT_MS = STREAM_REHYDRATE_TIMEOUT_MS;
 const STREAM_CHUNK_TIMEOUT_MS = 30000;
 const MASK_128 = (1n << 128n) - 1n;
 
@@ -124,9 +125,10 @@ function deriveAes256CtrSeekParams(ivBytes16, globalOffset) {
   if (!Number.isSafeInteger(offsetNum) || offsetNum < 0) {
     throw new RangeError("Ungültiger globalOffset: " + globalOffset);
   }
-  const intraBlockSkip = offsetNum % 16;
+  const offsetBig = BigInt(offsetNum);
+  const intraBlockSkip = Number(offsetBig % 16n);
+  const blockIndex = offsetBig / 16n;
   const alignedOffset = offsetNum - intraBlockSkip;
-  const blockIndex = BigInt(alignedOffset / 16);
   const counterInt = (bytes16ToBigIntBE(ivBytes16) + blockIndex) & MASK_128;
   return {
     alignedOffset,
@@ -189,6 +191,9 @@ self.addEventListener("install", (event) => {
       getSwCache(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)),
       verifyAes256CtrGoldenVectorSw()
     ]).then(() => {
+      if (self.registration && self.registration.active) {
+        return;
+      }
       if (_activeStreamCount === 0) {
         return self.skipWaiting();
       }
@@ -243,7 +248,10 @@ function normalizeStreamMeta(rawMeta) {
   const origMimeType = (!rawMime || rawMime.toLowerCase() === "application/octet-stream")
     ? "video/mp4"
     : rawMime;
-  const streamEnc = src.stream_enc === "aes-256-ctr" ? "aes-256-ctr" : null;
+  const streamEnc =
+    src.stream_enc === "aes-256-ctr" || (src.stream_enc !== null && Boolean(src.stream_key && src.stream_iv))
+      ? "aes-256-ctr"
+      : null;
   let ivBytes = null;
   if (streamEnc === "aes-256-ctr") {
     if (!src.stream_key || !src.stream_iv) {
@@ -324,6 +332,23 @@ self.addEventListener("message", (event) => {
     if (event.ports && event.ports[0]) {
       event.ports[0].postMessage({ ok: true, streamId });
     }
+    return;
+  }
+
+  if (data.type === "TP_CLEAR_UI_CACHE") {
+    event.waitUntil(
+      caches.keys().then((keys) =>
+        Promise.all(keys.map((k) => caches.delete(k).catch(() => false)))
+      ).then(() => {
+        if (event.ports && event.ports[0]) {
+          event.ports[0].postMessage({ ok: true });
+        }
+      }).catch((err) => {
+        if (event.ports && event.ports[0]) {
+          event.ports[0].postMessage({ ok: false, error: String((err && err.message) || err || "Cache-Fehler") });
+        }
+      })
+    );
   }
 });
 
@@ -351,66 +376,130 @@ async function resolveStreamClient(event, streamId) {
   );
 }
 
-function queryStreamMetaFromClient(client, streamId) {
+const _rehydrateInFlightMap = new Map();
+
+function queryStreamRehydrationFromClient(client, streamId, timeoutMs) {
   const channel = new MessageChannel();
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      try { channel.port1.close(); } catch (_e) {}
-      resolve(null);
-    }, STREAM_META_TIMEOUT_MS);
-
-    channel.port1.onmessage = (msgEvent) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       try { channel.port1.close(); } catch (_e) {}
-      resolve((msgEvent && msgEvent.data) || null);
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => {
+      finish(null);
+    }, timeoutMs);
+
+    channel.port1.onmessage = (msgEvent) => {
+      finish((msgEvent && msgEvent.data) || null);
     };
 
     try {
       client.postMessage(
-        { type: "TP_GET_STREAM_META", streamId },
+        { type: "TP_REHYDRATE_STREAM", streamId },
         [channel.port2]
       );
     } catch (_err) {
-      clearTimeout(timer);
-      try { channel.port1.close(); } catch (_e) {}
-      resolve(null);
+      finish(null);
     }
   });
+}
+
+function tryRegisterRehydratedMeta(streamId, reply, clientId) {
+  if (!reply || reply.error || reply.ok === false) return null;
+  const candidate =
+    (reply.source && typeof reply.source === "object" ? reply.source : null) ||
+    (reply.meta && typeof reply.meta === "object" ? reply.meta : null) ||
+    (Array.isArray(reply.chunks) ? reply : null);
+  if (!candidate) return null;
+  try {
+    const normalized = normalizeStreamMeta(candidate);
+    if (normalized && normalized.chunks && normalized.chunks.length > 0 && normalized.total_size > 0) {
+      normalized._ownerClientId = clientId || null;
+      _streamMetaMap.set(streamId, normalized);
+      return normalized;
+    }
+  } catch (_normErr) {}
+  return null;
 }
 
 async function resolveStreamMetaStateless(event, streamId) {
   const cached = _streamMetaMap.get(streamId);
   if (cached) return cached;
 
-  const triedIds = new Set();
-  const candidates = [];
-  const preferred = await resolveStreamClient(event, streamId);
-  if (preferred) {
-    candidates.push(preferred);
-    if (preferred.id) triedIds.add(preferred.id);
-  }
-  const allWindows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  for (const winClient of allWindows) {
-    if (winClient && (!winClient.id || !triedIds.has(winClient.id))) {
-      candidates.push(winClient);
-      if (winClient.id) triedIds.add(winClient.id);
-    }
+  const existingInFlight = _rehydrateInFlightMap.get(streamId);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  for (const client of candidates) {
-    const reply = await queryStreamMetaFromClient(client, streamId);
-    if (!reply || reply.error) continue;
-    const candidate = reply.source || reply.meta || (Array.isArray(reply.chunks) ? reply : null);
-    try {
-      const normalized = normalizeStreamMeta(candidate);
-      if (normalized) {
-        normalized._ownerClientId = client.id || null;
-        _streamMetaMap.set(streamId, normalized);
-        return normalized;
+  const rehydratePromise = (async () => {
+    const triedIds = new Set();
+    const candidates = [];
+    const preferred = await resolveStreamClient(event, streamId);
+    if (preferred) {
+      candidates.push(preferred);
+      if (preferred.id) triedIds.add(preferred.id);
+    }
+    const allWindows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const winClient of allWindows) {
+      if (winClient && (!winClient.id || !triedIds.has(winClient.id))) {
+        candidates.push(winClient);
+        if (winClient.id) triedIds.add(winClient.id);
       }
-    } catch (_normErr) {}
+    }
+    if (candidates.length === 0) return null;
+
+    // Alle aktiven Window-Clients parallel via TP_REHYDRATE_STREAM (1500ms-Timeout) abfragen,
+    // sodass der erste Client mit gültigem RAM-Manifest sofort rehydriert und 404 verhindert.
+    return await new Promise((resolve) => {
+      let settled = false;
+      let pending = candidates.length;
+      const done = (meta) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        resolve(meta || null);
+      };
+
+      const hardTimer = setTimeout(() => {
+        done(_streamMetaMap.get(streamId) || null);
+      }, STREAM_REHYDRATE_TIMEOUT_MS);
+
+      for (const client of candidates) {
+        queryStreamRehydrationFromClient(client, streamId, STREAM_REHYDRATE_TIMEOUT_MS).then((reply) => {
+          if (settled) return;
+          const registered = tryRegisterRehydratedMeta(streamId, reply, client.id || null);
+          if (registered) {
+            done(registered);
+            return;
+          }
+          pending -= 1;
+          if (pending <= 0) {
+            done(_streamMetaMap.get(streamId) || null);
+          }
+        }).catch(() => {
+          if (settled) return;
+          pending -= 1;
+          if (pending <= 0) {
+            done(_streamMetaMap.get(streamId) || null);
+          }
+        });
+      }
+    });
+  })();
+
+  _rehydrateInFlightMap.set(streamId, rehydratePromise);
+  try {
+    return await rehydratePromise;
+  } finally {
+    if (_rehydrateInFlightMap.get(streamId) === rehydratePromise) {
+      _rehydrateInFlightMap.delete(streamId);
+    }
   }
-  return null;
 }
 
 let _chunkReqSeq = 0;
@@ -727,6 +816,11 @@ async function handleTeleportStreamFetch(event, url) {
       outputBytes = await assembleRangeAcrossChunks(event, rawStreamId, meta, start, length, signal);
     }
 
+    // Strikte Längengarantie (wichtig u. a. für Safari/iOS Range: bytes=0-1 -> exakt 2 Bytes!)
+    if (outputBytes.byteLength > length) {
+      outputBytes = outputBytes.subarray(0, length);
+    }
+
     const actualLength = outputBytes.byteLength;
     if (!(actualLength > 0)) {
       return new Response("Empty stream range", { status: 502, headers: noStoreHeaders });
@@ -860,30 +954,39 @@ self.addEventListener("fetch", (event) => {
 
   if (url.origin === self.location.origin) {
 
-    // 1. App-Shell (HTML, Manifest, Icon): Network-First mit 900ms-Timeout-Fallback auf den Shell-Cache
-    if (
+    // 1. Navigations-Requests (request.mode === "navigate") & HTML-Shell (/, /index.html, /app, /miniapp):
+    //    strikt Network-First (kein veralteter Cache-Race / keine Geister-UI), Cache-Fallback nur bei Offline/Netzwerkfehler.
+    const isNavigateReq = req.mode === "navigate";
+    const isHtmlShellPath =
       url.pathname === "/" ||
+      url.pathname === "/index.html" ||
       url.pathname === "/app" ||
-      url.pathname === "/miniapp" ||
+      url.pathname === "/miniapp";
+    const isStaticShellMeta =
       url.pathname === "/favicon.svg" ||
-      url.pathname === "/manifest.json"
-    ) {
-      const isHtmlShell =
-        url.pathname === "/" ||
-        url.pathname === "/app" ||
-        url.pathname === "/miniapp";
+      url.pathname === "/manifest.json";
+
+    if (isNavigateReq || isHtmlShellPath || isStaticShellMeta) {
+      const isHtmlShell = isNavigateReq || isHtmlShellPath;
       const hasSensitiveQuery =
         url.searchParams.has("tgLaunch") ||
         url.searchParams.has("token") ||
-        url.searchParams.has("secret");
-      const cacheKey = new Request(url.origin + url.pathname);
+        url.searchParams.has("secret") ||
+        url.searchParams.has("tvPair") ||
+        url.searchParams.has("code") ||
+        url.searchParams.has("tgWebAppData");
+      const normalizedPath = url.pathname === "/index.html" ? "/" : url.pathname;
+      const cacheKey = new Request(url.origin + normalizedPath);
       event.respondWith((async () => {
         const cache = await getSwCache(CACHE_NAME).catch(() => null);
         const cachedShell = cache
-          ? ((await cache.match(cacheKey)) || (isHtmlShell ? await cache.match("/app") : null))
+          ? ((await cache.match(cacheKey)) || (isHtmlShell ? ((await cache.match("/")) || (await cache.match("/app"))) : null))
           : null;
-        const networkPromise = fetch(req).then((networkRes) => {
-          if (networkRes && networkRes.status === 200 && !hasSensitiveQuery && cache) {
+        try {
+          const networkRes = await fetch(req, isHtmlShell ? { cache: "no-store" } : undefined);
+          const contentType = String(networkRes?.headers?.get("content-type") || "").toLowerCase();
+          const mimeOk = !isHtmlShell || contentType.includes("text/html");
+          if (networkRes && networkRes.status === 200 && mimeOk && !hasSensitiveQuery && cache) {
             const resClone = networkRes.clone();
             event.waitUntil(cache.put(cacheKey, resClone).catch(() => {}));
           } else if (networkRes && networkRes.status >= 500 && isHtmlShell && cachedShell && !hasSensitiveQuery) {
@@ -895,23 +998,8 @@ self.addEventListener("fetch", (event) => {
             return cachedShell;
           }
           return networkRes;
-        });
-        if (!cachedShell || hasSensitiveQuery) {
-          return networkPromise.catch(() => cachedShell || Response.error());
-        }
-        let timeoutId = null;
-        const timeoutPromise = new Promise((resolve) => {
-          timeoutId = setTimeout(() => resolve(cachedShell), APP_SHELL_TIMEOUT_MS);
-        });
-        event.waitUntil(networkPromise.catch(() => {}));
-        try {
-          const winner = await Promise.race([
-            networkPromise.catch(() => cachedShell),
-            timeoutPromise
-          ]);
-          return winner || cachedShell;
-        } finally {
-          if (timeoutId !== null) clearTimeout(timeoutId);
+        } catch (_netErr) {
+          return cachedShell || Response.error();
         }
       })());
       return;
@@ -1010,21 +1098,8 @@ self.addEventListener("fetch", (event) => {
     }
   }
 
-  // 2. TMDb-Bilder: Gezielter Cache-First direkt im IMG_CACHE
-  if (url.hostname === "image.tmdb.org") {
-    event.respondWith(
-      getSwCache(IMG_CACHE).then((cache) =>
-        cache.match(req).then((cached) => {
-          if (cached) return cached;
-          return fetch(req).then((networkRes) => {
-            if (networkRes && (networkRes.status === 200 || networkRes.type === "opaque")) {
-              event.waitUntil(putCapped(IMG_CACHE, req, networkRes.clone(), MAX_IMG));
-            }
-            return networkRes;
-          }).catch(() => getSwCache(CACHE_NAME).then((c) => c.match("/favicon.svg")).then((m) => m || Response.error()).catch(() => Response.error()));
-        })
-      ).catch(() => fetch(req))
-    );
+  // Externe Bild-Origins (z. B. https://image.tmdb.org, https://i.ytimg.com) niemals abfangen oder blocken!
+  if (url.origin !== self.location.origin) {
     return;
   }
 });

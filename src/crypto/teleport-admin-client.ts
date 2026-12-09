@@ -78,32 +78,43 @@ function openAdminIdb(): Promise<IDBDatabase | null> {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onerror = () => {
+        adminIdbPromise = null;
+        resolve(null);
+      };
     } catch (_err) {
+      adminIdbPromise = null;
       resolve(null);
     }
   });
   return adminIdbPromise;
 }
 
+function readAdminFallbackLocalStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(`admin_idb_${key}`);
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function adminIdbGet(key: string): Promise<string | null> {
   const db = await openAdminIdb();
   if (!db) {
-    try {
-      return localStorage.getItem(`admin_idb_${key}`);
-    } catch (_e) {
-      return null;
-    }
+    return readAdminFallbackLocalStorage(key);
   }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(ADMIN_IDB_STORE, 'readonly');
       const store = tx.objectStore(ADMIN_IDB_STORE);
       const req = store.get(key);
-      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const val = typeof req.result === 'string' ? req.result : null;
+        resolve(val ?? readAdminFallbackLocalStorage(key));
+      };
+      req.onerror = () => resolve(readAdminFallbackLocalStorage(key));
     } catch (_e) {
-      resolve(null);
+      resolve(readAdminFallbackLocalStorage(key));
     }
   });
 }
@@ -201,7 +212,15 @@ export class TelePortAdminClient {
 
     let privBytes: Uint8Array;
     if (params.rawPrivateKeyB64u && params.rawPrivateKeyB64u.trim()) {
-      privBytes = base64UrlToBytes(params.rawPrivateKeyB64u.trim());
+      const cleanInput = params.rawPrivateKeyB64u.trim();
+      if (/^[0-9a-fA-F]{64}$/.test(cleanInput)) {
+        privBytes = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) {
+          privBytes[i] = parseInt(cleanInput.slice(i * 2, i * 2 + 2), 16);
+        }
+      } else {
+        privBytes = base64UrlToBytes(cleanInput);
+      }
       if (privBytes.byteLength !== 32) {
         throw new Error(`Admin Ed25519 Private Key muss exakt 32 Bytes lang sein (erhalten: ${privBytes.byteLength}).`);
       }
@@ -475,6 +494,113 @@ export class TelePortAdminClient {
   }
 
   /**
+   * Solves the Day-1 chicken-and-egg problem on a fresh D1 database
+   * (`key_envelopes` empty, `keyring.getAllLiveAppKeysMap().size === 0`):
+   * If no Live-App-Key exists locally in the Admin keyring and
+   * `fetchAndVerifyDevicesDirectory()` shows `current_key_version === 1`
+   * and no verified device has an active envelope yet, generates a
+   * cryptographically secure 32-byte `Live-App-Key` for `key_version = 1`,
+   * stores it in the hardware keyring (`setMonotonicLiveAppKey(1, keyBytes)` +
+   * `persistToHardwareStorage()`), and immediately grants it via X25519
+   * envelope (`POST /api/v1/admin/envelopes/grant`) to all verified devices
+   * of the admin.
+   */
+  public async ensureGenesisLiveAppKeyV1(): Promise<{
+    bootstrapped: boolean;
+    key_version: number;
+    grantedEnvelopesCount: number;
+    grantedDevicesCount: number;
+  }> {
+    if (!this.unlockedAdminPrivKeyRam || this.unlockedAdminPrivKeyRam.byteLength !== 32) {
+      throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
+    }
+    const keyring = this.getKeyring();
+    if (keyring.getAllLiveAppKeysMap().size > 0) {
+      return {
+        bootstrapped: false,
+        key_version: keyring.getHighestSeenKeyVersion() || 1,
+        grantedEnvelopesCount: 0,
+        grantedDevicesCount: 0,
+      };
+    }
+
+    const report = await this.fetchAndVerifyDevicesDirectory();
+    if (report.invalidSignatures.length > 0 || report.tofuMismatches.length > 0) {
+      throw new Error(
+        `Sicherheitsstopp: ${report.invalidSignatures.length} ungültige Gerätesignaturen und ${report.tofuMismatches.length} TOFU-Konflikte erkannt!`
+      );
+    }
+
+    const currentKv = Number(report.current_key_version || 1);
+    const anyActiveEnvelope = report.verifiedDevices.some((d) =>
+      Boolean(d.has_current_key_envelope)
+    );
+
+    if (currentKv !== 1 || anyActiveEnvelope) {
+      return {
+        bootstrapped: false,
+        key_version: currentKv,
+        grantedEnvelopesCount: 0,
+        grantedDevicesCount: 0,
+      };
+    }
+
+    const genesisKeyBytes = randomBytes(32);
+    keyring.setMonotonicLiveAppKey(1, genesisKeyBytes);
+    await keyring.persistToHardwareStorage();
+
+    const adminUserHash = String(keyring.getMeta().user_hash || '').trim();
+    const adminDevices =
+      adminUserHash && report.verifiedDevices.some((d) => d.user_hash === adminUserHash)
+        ? report.verifiedDevices.filter((d) => d.user_hash === adminUserHash)
+        : report.verifiedDevices;
+
+    const envelopes: Array<{
+      user_hash: string;
+      device_id: string;
+      key_version: number;
+      wrapped_app_key_b64u: string;
+    }> = [];
+
+    for (const dev of adminDevices) {
+      const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+        rawKeyToWrap: genesisKeyBytes,
+        recipientEncPubKey: dev.enc_pub_key,
+        userHash: dev.user_hash,
+        deviceId: dev.device_id,
+        keySlot: '1',
+      });
+      envelopes.push({
+        user_hash: dev.user_hash,
+        device_id: dev.device_id,
+        key_version: 1,
+        wrapped_app_key_b64u,
+      });
+    }
+
+    if (envelopes.length > 0) {
+      const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
+        method: 'POST',
+        bodyObj: { envelopes },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || 'Genesis-Schlüsselfreigabe (v1) fehlgeschlagen.');
+      }
+    }
+
+    return {
+      bootstrapped: true,
+      key_version: 1,
+      grantedEnvelopesCount: envelopes.length,
+      grantedDevicesCount: adminDevices.length,
+    };
+  }
+
+  /**
    * 1-Click Key Grant for a specific member or all pending verified devices:
    * Verifies TP_ENC_BIND + TOFU pins, wraps all historical & current Live-App-Key versions
    * for each verified device's X25519 enc_pub_key, and posts to POST /api/v1/admin/envelopes/grant.
@@ -487,6 +613,9 @@ export class TelePortAdminClient {
     grantedDevicesCount: number;
   }> {
     const keyring = this.getKeyring();
+    if (keyring.getAllLiveAppKeysMap().size === 0) {
+      await this.ensureGenesisLiveAppKeyV1();
+    }
     const allLiveKeys = keyring.getAllLiveAppKeysMap();
     if (allLiveKeys.size === 0) {
       throw new Error('Keine Live-App-Keys im lokalen Admin-Keyring vorhanden.');

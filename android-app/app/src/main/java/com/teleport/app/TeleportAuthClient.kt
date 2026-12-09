@@ -592,15 +592,26 @@ class TeleportAuthClient(
     // =========================================================================
 
     data class TdLibDynamicConfig(
-        val apiId: Int,
-        val apiHash: String,
+        val tgApiConfigured: Boolean,
+        val serverApiId: Int?,
+        val serverApiHash: String?,
+        val effectiveApiId: Int?,
+        val effectiveApiHash: String?,
+        val credentialSource: TeleportKeystoreVault.TdLibCredentialSource?,
         val activeBotUsername: String?,
         val beaconChatId: String?
-    )
+    ) {
+        val apiId: Int get() = effectiveApiId ?: 0
+        val apiHash: String get() = effectiveApiHash.orEmpty()
+        val hasEffectiveCredentials: Boolean
+            get() = TeleportKeystoreVault.isValidTgApiId(effectiveApiId) &&
+                TeleportKeystoreVault.normalizeValidTgApiHash(effectiveApiHash) != null
+    }
 
     /**
      * Fetches `GET /api/tma/vault/config` and TOFU-pins `admin_ed25519_pubkey`, `beacon_chat_id`,
-     * `api_id`, and `api_hash` in the hardware-encrypted `TeleportKeystoreVault`.
+     * and optional server `api_id` / `api_hash` in the hardware-encrypted `TeleportKeystoreVault`.
+     * Never overwrites user-supplied `customApiId`/`customApiHash`.
      */
     suspend fun fetchAndPinTofuVaultConfig(
         serverUrl: String? = null
@@ -619,37 +630,88 @@ class TeleportAuthClient(
         val json = resp.json
         val adminPub = json.optString("admin_ed25519_pubkey", json.optString("ingest_pub_key", "")).trim()
         val beaconChatId = json.optString("beacon_chat_id", "").trim()
-        val apiId = json.optInt("api_id", 0)
-        val apiHash = json.optString("api_hash", "").trim()
+        val rawApiId = if (json.has("api_id") && !json.isNull("api_id")) {
+            TeleportKeystoreVault.parseValidTgApiId(json.opt("api_id")?.toString())
+        } else {
+            null
+        }
+        val rawApiHash = if (json.has("api_hash") && !json.isNull("api_hash")) {
+            TeleportKeystoreVault.normalizeValidTgApiHash(json.optString("api_hash", ""))
+        } else {
+            null
+        }
+        val serverConfigured = if (json.has("tg_api_configured")) {
+            json.optBoolean("tg_api_configured", false) && rawApiId != null && rawApiHash != null
+        } else {
+            rawApiId != null && rawApiHash != null
+        }
 
         keystoreVault.pinOrVerifyTofuVaultConfig(
             adminEd25519PubkeyB64u = adminPub,
             beaconChatId = beaconChatId,
-            apiId = apiId,
-            apiHash = apiHash
+            apiId = if (serverConfigured) rawApiId else null,
+            apiHash = if (serverConfigured) rawApiHash else null
         )
     }
 
     /**
-     * Dynamically retrieves `api_id`, `api_hash`, and `active_bot_username` from `GET /api/tma/vault/config`.
-     * Never uses hardcoded credentials. Falls back to the hardware-encrypted `TeleportKeystoreVault`
-     * snapshot only if it was previously fetched from `GET /api/tma/vault/config` and the device is temporarily offline.
+     * Dynamically retrieves `tg_api_configured`, optional server `api_id` & `api_hash`, and
+     * `active_bot_username` from `GET /api/tma/vault/config`.
+     *
+     * Accepts `200 OK` with `api_id: null / api_hash: null` without error, updates `activeBotUsername`
+     * and `serverApiId`/`serverApiHash` in `TeleportKeystoreVault`, and NEVER overwrites user-supplied
+     * `customApiId`/`customApiHash`. On DNS/timeout/offline errors or `teleport.offline.local`,
+     * reliably falls back to encrypted vault credentials (`resolveEffectiveTdLibCredentials()`) and
+     * cached `activeBotUsername` for true 0-Worker offline cold starts.
      */
     suspend fun fetchDynamicTdLibConfig(
         serverUrl: String? = null
     ): TdLibDynamicConfig = withContext(Dispatchers.IO) {
-        syncServerClockOffset(serverUrl = serverUrl, force = false)
-        val origin = resolveOriginOrThrow(serverUrl)
-        val resp = executeAuthenticatedRequestWithAutoRetry(
-            method = "GET",
-            url = "$origin/api/tma/vault/config",
-            payload = null,
-            serverUrl = serverUrl
-        )
+        val rawOrigin = try {
+            resolveOriginOrThrow(serverUrl)
+        } catch (e: IllegalStateException) {
+            return@withContext buildOfflineFallbackTdLibConfig()
+                ?: throw IOException("Kein Online-Server konfiguriert und keine lokalen Telegram API-Daten im Tresor gefunden.", e)
+        }
+
+        val isOfflineOrigin = rawOrigin.contains("teleport.offline.local", ignoreCase = true)
+        if (isOfflineOrigin) {
+            return@withContext buildOfflineFallbackTdLibConfig()
+                ?: throw IOException("Offline-Modus aktiv, aber keine gecachten Telegram API-Daten im Tresor vorhanden.")
+        }
+
+        val resp = try {
+            syncServerClockOffset(serverUrl = serverUrl, force = false)
+            executeAuthenticatedRequestWithAutoRetry(
+                method = "GET",
+                url = "$rawOrigin/api/tma/vault/config",
+                payload = null,
+                serverUrl = serverUrl
+            )
+        } catch (e: IOException) {
+            return@withContext buildOfflineFallbackTdLibConfig() ?: throw e
+        }
+
         if (resp.isSuccessful && resp.json != null) {
             val json = resp.json
-            val apiId = json.optInt("api_id", 0)
-            val apiHash = json.optString("api_hash", "").trim()
+            val rawServerApiId = if (json.has("api_id") && !json.isNull("api_id")) {
+                TeleportKeystoreVault.parseValidTgApiId(json.opt("api_id")?.toString())
+            } else {
+                null
+            }
+            val rawServerApiHash = if (json.has("api_hash") && !json.isNull("api_hash")) {
+                TeleportKeystoreVault.normalizeValidTgApiHash(json.optString("api_hash", ""))
+            } else {
+                null
+            }
+            val serverConfigured = if (json.has("tg_api_configured")) {
+                json.optBoolean("tg_api_configured", false) && rawServerApiId != null && rawServerApiHash != null
+            } else {
+                rawServerApiId != null && rawServerApiHash != null
+            }
+            val effectiveServerApiId = if (serverConfigured) rawServerApiId else null
+            val effectiveServerApiHash = if (serverConfigured) rawServerApiHash else null
+
             val adminPub = json.optString("admin_ed25519_pubkey", json.optString("ingest_pub_key", "")).trim()
             val beaconChatId = json.optString("beacon_chat_id", "").trim()
             val botUsername = json.optString(
@@ -657,40 +719,80 @@ class TeleportAuthClient(
                 json.optString("bot_username", "")
             ).trim().removePrefix("@").ifEmpty { null }
 
-            require(apiId > 0 && apiHash.length >= 16) {
-                "GET /api/tma/vault/config lieferte keine gültigen TDLib api_id/api_hash-Werte"
-            }
-
             if (adminPub.isNotEmpty()) {
                 keystoreVault.pinOrVerifyTofuVaultConfig(
                     adminEd25519PubkeyB64u = adminPub,
                     beaconChatId = beaconChatId,
-                    apiId = apiId,
-                    apiHash = apiHash
+                    apiId = effectiveServerApiId,
+                    apiHash = effectiveServerApiHash
+                )
+            } else {
+                keystoreVault.updateServerTgApiCredentials(
+                    serverApiId = effectiveServerApiId,
+                    serverApiHash = effectiveServerApiHash
                 )
             }
+
+            val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
             return@withContext TdLibDynamicConfig(
-                apiId = apiId,
-                apiHash = apiHash,
-                activeBotUsername = botUsername,
+                tgApiConfigured = serverConfigured,
+                serverApiId = effectiveServerApiId,
+                serverApiHash = effectiveServerApiHash,
+                effectiveApiId = resolved?.apiId,
+                effectiveApiHash = resolved?.apiHash,
+                credentialSource = resolved?.source,
+                activeBotUsername = botUsername ?: readCachedBotUsernameOrNull(),
                 beaconChatId = beaconChatId.ifEmpty { null }
             )
         }
 
-        // Offline fallback ONLY if previously fetched from GET /api/tma/vault/config and pinned in KeystoreVault
-        val cached = keystoreVault.getSnapshot()
-        val cachedApiId = cached.apiId ?: 0
-        val cachedApiHash = cached.apiHash.orEmpty()
-        if (cachedApiId > 0 && cachedApiHash.length >= 16) {
-            return@withContext TdLibDynamicConfig(
-                apiId = cachedApiId,
-                apiHash = cachedApiHash,
-                activeBotUsername = null,
-                beaconChatId = cached.beaconChatId
-            )
-        }
+        // Offline / non-2xx fallback: use encrypted vault credentials (custom > previously fetched server)
+        buildOfflineFallbackTdLibConfig()?.let { return@withContext it }
 
         throw IOException("GET /api/tma/vault/config fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+    }
+
+    private fun readCachedBotUsernameOrNull(): String? {
+        return try {
+            appContext.getSharedPreferences("teleport_tdlib_singleton_prefs", Context.MODE_PRIVATE)
+                .getString("cached_active_bot_username", null)
+                ?.trim()
+                ?.removePrefix("@")
+                ?.ifEmpty { null }
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    private fun buildOfflineFallbackTdLibConfig(): TdLibDynamicConfig? {
+        val cached = keystoreVault.getSnapshot()
+        val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        val validServerApiId = cached.serverApiId.takeIf { TeleportKeystoreVault.isValidTgApiId(it) }
+        val validServerApiHash = TeleportKeystoreVault.normalizeValidTgApiHash(cached.serverApiHash)
+        val serverConfigured = validServerApiId != null && validServerApiHash != null
+
+        val effectiveApiId = resolved?.apiId ?: if (serverConfigured) validServerApiId else null
+        val effectiveApiHash = resolved?.apiHash ?: if (serverConfigured) validServerApiHash else null
+        val credentialSource = resolved?.source ?: if (serverConfigured) {
+            TeleportKeystoreVault.TdLibCredentialSource.SERVER
+        } else {
+            null
+        }
+
+        if (effectiveApiId == null || effectiveApiHash.isNullOrBlank()) {
+            return null
+        }
+
+        return TdLibDynamicConfig(
+            tgApiConfigured = serverConfigured,
+            serverApiId = if (serverConfigured) validServerApiId else null,
+            serverApiHash = if (serverConfigured) validServerApiHash else null,
+            effectiveApiId = effectiveApiId,
+            effectiveApiHash = effectiveApiHash,
+            credentialSource = credentialSource,
+            activeBotUsername = readCachedBotUsernameOrNull(),
+            beaconChatId = cached.beaconChatId
+        )
     }
 
     /**

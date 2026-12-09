@@ -2,6 +2,10 @@ package com.teleport.app
 
 import android.app.Application
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Teleport V1 – Process-Level Application Entry Point.
@@ -11,6 +15,8 @@ import android.content.Context
  * surviving configuration changes, Activity restarts, and D-Pad navigation on Fire TV / Android TV.
  */
 class TelePortApplication : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val keystoreVault: TeleportKeystoreVault by lazy {
         TeleportKeystoreVault(applicationContext)
@@ -46,11 +52,28 @@ class TelePortApplication : Application() {
         // 2. Register ConnectivityManager.NetworkCallback for TDLib SetNetworkType & OkHttp pool eviction
         tdLibManager.registerNetworkCallback()
 
-        // 3. Automatically start TDLib if the device already has an active server URL & paired session
+        // 3. Sync server clock offset in online mode before initial signed V1 API calls (protects Fire TV after power loss),
+        //    and start TDLib whenever either an active paired server OR effective/cached Telegram API credentials exist (true 0-Worker cold start).
         val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
+        val hasOnlineServer = !activeServer.isNullOrBlank() &&
+            !activeServer.contains("teleport.offline.local", ignoreCase = true)
         val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
-        if (!activeServer.isNullOrBlank() && hasPairedUser) {
-            tdLibManager.ensureStartedAsync()
+        val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
+        val shouldStartTdLib = (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
+
+        if (hasOnlineServer) {
+            appScope.launch {
+                try {
+                    authClient.syncServerClockOffset(serverUrl = activeServer, force = false)
+                } catch (_e: Exception) {
+                    // Best-effort clock sync; offline cold-start fallback handles unreachable servers cleanly.
+                }
+                if (shouldStartTdLib) {
+                    tdLibManager.ensureStartedAsync(serverUrl = activeServer)
+                }
+            }
+        } else if (shouldStartTdLib) {
+            tdLibManager.ensureStartedAsync(serverUrl = activeServer)
         }
     }
 

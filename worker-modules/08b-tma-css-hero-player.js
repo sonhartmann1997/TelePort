@@ -184,15 +184,17 @@
         will-change: opacity;
       }
       .hero-backdrop-layer.is-poster-fallback,
-      .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer {
+      .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer,
+      .detail-hero-stage.is-poster-blur-backdrop .detail-backdrop-layer {
         background-image:
-          radial-gradient(circle at 74% 48%, rgba(2, 6, 18, 0) 18%, rgba(4, 7, 15, 0.72) 54%, rgba(4, 7, 15, 0.98) 84%),
           var(--hero-bg-portrait, var(--hero-bg-landscape, none)),
           radial-gradient(circle at 72% 48%, rgba(var(--ambi-1, 14, 165, 233), 0.34) 0%, rgba(var(--ambi-2, 37, 99, 235), 0.16) 44%, rgba(4, 7, 15, 0.98) 82%) !important;
-        background-size: 100% 100%, contain, 100% 100% !important;
-        background-position: center center, 76% center, center center !important;
-        background-repeat: no-repeat, no-repeat, no-repeat !important;
+        background-size: cover, 100% 100% !important;
+        background-position: center 22%, center center !important;
+        background-repeat: no-repeat, no-repeat !important;
         background-color: #04070f !important;
+        filter: blur(22px) saturate(1.18) brightness(0.58);
+        transform: translate3d(0, var(--detail-parallax-y, 0px), 0) scale(1.12);
       }
       .hero-backdrop-layer.active-layer {
         opacity: 1;
@@ -1701,7 +1703,7 @@
         }
       }
       .card-poster-wrap img.lazy-cover-img.is-loading {
-        opacity: 0;
+        opacity: 1;
       }
       .card-poster-wrap img.lazy-cover-img.is-loaded {
         opacity: 1;
@@ -7952,6 +7954,157 @@
       body[data-device="tv"] header#topUnifiedBar .spatial-focus {
         box-shadow: none !important;
       }
+
+      /* Status-Ampel (Banner & Settings) & 3-Tab Admin-Werkzeuge */
+      .tp-status-ampel-banner-mount:empty { display: none; }
+      .tp-status-ampel-banner-mount {
+        max-width: 1380px;
+        margin: 8px auto 0 auto;
+        padding: 0 14px;
+      }
+      .tp-status-ampel-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px 14px;
+        padding: 10px 14px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(251, 191, 36, 0.42);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+        backdrop-filter: blur(10px);
+      }
+      body[data-theme="light"] .tp-status-ampel-banner {
+        background: rgba(255, 251, 235, 0.96);
+        border-color: rgba(217, 119, 6, 0.45);
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+      }
+      .tp-status-ampel-banner-items {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 14px;
+        flex: 1;
+        min-width: 240px;
+      }
+      .tp-status-ampel-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text);
+        background: rgba(148, 163, 184, 0.10);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 9px;
+        padding: 5px 9px;
+      }
+      .tp-status-ampel-chip.is-ok { border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.09); }
+      .tp-status-ampel-chip.is-warn { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+      .tp-status-ampel-chip.is-err { border-color: rgba(248, 113, 113, 0.48); background: rgba(239, 68, 68, 0.12); }
+      .tp-status-ampel-chip-label {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 11px;
+      }
+      .tp-status-ampel-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 10px;
+        margin-top: 8px;
+      }
+      .tp-status-ampel-item {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 11px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.42);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+      }
+      body[data-theme="light"] .tp-status-ampel-item {
+        background: rgba(248, 250, 252, 0.92);
+        border-color: rgba(148, 163, 184, 0.35);
+      }
+      .tp-status-ampel-item.is-ok { border-color: rgba(16, 185, 129, 0.42); }
+      .tp-status-ampel-item.is-warn { border-color: rgba(245, 158, 11, 0.48); }
+      .tp-status-ampel-item.is-err { border-color: rgba(248, 113, 113, 0.52); }
+      .tp-status-ampel-item-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11.5px;
+        font-weight: 800;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+      }
+      .tp-status-ampel-item-val {
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.3;
+      }
+      .tp-status-ampel-item-sub {
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.4;
+      }
+      .tp-admin-primary-tabs {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      @media (max-width: 680px) {
+        .tp-admin-primary-tabs {
+          grid-template-columns: 1fr;
+        }
+      }
+      .tp-admin-primary-tab {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 11px 14px;
+        border-radius: 11px;
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        background: rgba(15, 23, 42, 0.48);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 800;
+        cursor: pointer;
+        text-align: left;
+        transition: border-color 0.16s ease, background 0.16s ease;
+      }
+      body[data-theme="light"] .tp-admin-primary-tab {
+        background: rgba(241, 245, 249, 0.9);
+      }
+      .tp-admin-primary-tab.is-active {
+        border-color: rgba(56, 189, 248, 0.72);
+        background: rgba(14, 165, 233, 0.18);
+        color: #fff;
+      }
+      body[data-theme="light"] .tp-admin-primary-tab.is-active {
+        background: rgba(2, 132, 199, 0.14);
+        color: #0369a1;
+      }
+      .tp-admin-subtabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.34);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        margin-bottom: 12px;
+      }
+      body[data-theme="light"] .tp-admin-subtabs {
+        background: rgba(248, 250, 252, 0.9);
+      }
     </style>
     <!-- @TMA_STATIC_CSS_END -->
   </head>
@@ -8099,6 +8252,7 @@
     </div>
     <div id="customDialogRoot"></div>
 
+    <div id="tpStatusAmpelBannerMount" class="tp-status-ampel-banner-mount" aria-live="polite"></div>
     <div id="appRoot"><div class="section" data-initial-skeleton="1" aria-busy="true"><div class="grid"><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div></div></div></div>
     <div id="modalRoot"></div>
     <div id="lightboxRoot"></div>

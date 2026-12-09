@@ -13,23 +13,20 @@ import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Teleport V1 – Shared Coil Poster Cache & Referrer-Sanitizing OkHttpClient.
+ * Teleport V1 – Shared Coil Poster Cache, TMDB URL Normalizer & Referrer-Sanitizing OkHttpClient.
  *
  * Features:
- * 1. Shared `OkHttpClient` with Fire OS 6/7 root certificate support (`ISRG Root X1` & `GTS Root R1`).
- * 2. Strict `NoReferrerInterceptor`: removes any `Referer` / `Referrer` header and sets
- *    `Referrer-Policy: no-referrer` on all requests (specifically protecting `image.tmdb.org`
- *    and external poster CDNs from worker-origin leaks).
- * 3. Bounded MemoryCache & DiskCache tailored for 1-GB RAM Fire TV / Android TV sticks:
- *    - Low-RAM / TV devices: max 12% RAM (capped at 20 MB), RGB_565 hardware bitmaps allowed.
- *    - DiskCache: capped at 48 MB in `cacheDir/teleport_poster_coil_cache` (+ 24 MB OkHttp HTTP cache).
- * 4. Optional WebView `shouldInterceptRequest` poster proxy so `https://image.tmdb.org/...`
- *    inside the WebView is served through the referrer-free DiskCache even when offline.
+ * 1. Central `resolveTmdbImageUrl(raw, size)` normalizer for posters (`w342`/`w500`) and backdrops (`w780`/`w1280`).
+ * 2. Shared `OkHttpClient` with Fire OS 6/7 root certificate support (`ISRG Root X1` & `GTS Root R1`).
+ * 3. Strict `NoReferrerInterceptor`: removes any `Referer` / `Referrer` header and sets
+ *    `Referrer-Policy: no-referrer` on all requests.
+ * 4. Bounded MemoryCache & DiskCache tailored for 1-GB RAM Fire TV / Android TV sticks.
  */
 object TeleportImageCache {
 
@@ -38,6 +35,79 @@ object TeleportImageCache {
     private const val MAX_COIL_DISK_BYTES = 48L * 1024L * 1024L // 48 MB cap for Fire TV sticks
     private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache
     private const val MAX_TV_MEMORY_CACHE_BYTES = 20 * 1024 * 1024 // 20 MB hard ceiling on 1-GB sticks
+    private val TMDB_SIZE_URL_REGEX = Regex("^https?://image\\.tmdb\\.org/t/p/(?:w\\d+|h\\d+|original)(/[^\\s\"'<>?#]+)", RegexOption.IGNORE_CASE)
+    private val SCHEME_PREFIX_REGEX = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
+
+    /**
+     * Normalizes full URLs, relative TMDB paths (`/abc.jpg` or `abc.jpg`), and invalid values
+     * (`null`, `"null"`, `""`, `"undefined"`, `"none"`) into direct, memory-friendly
+     * `https://image.tmdb.org/t/p/{size}{path}` URLs (never `original` unless explicitly requested).
+     */
+    fun resolveTmdbImageUrl(raw: String?, size: String = "w342"): String {
+        val trimmed = (raw ?: "").trim()
+        if (trimmed.isEmpty()) return ""
+        val low = trimmed.lowercase()
+        if (
+            low == "null" ||
+            low == "undefined" ||
+            low == "n/a" ||
+            low == "none" ||
+            low == "false" ||
+            low.contains("via.placeholder.com") ||
+            low.contains("placehold.co")
+        ) {
+            return ""
+        }
+        val cleanSize = size.trim().ifEmpty { "w342" }
+
+        // Rewrite full TMDB URLs to enforce memory-friendly target size (e.g. w342 in grids, never original)
+        val tmdbMatch = TMDB_SIZE_URL_REGEX.find(trimmed)
+        if (tmdbMatch != null) {
+            val cleanPath = tmdbMatch.groupValues[1]
+            return "https://image.tmdb.org/t/p/$cleanSize$cleanPath"
+        }
+
+        if (trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        if (trimmed.startsWith("http://", ignoreCase = true)) {
+            return "https://${trimmed.substring(7)}"
+        }
+        if (trimmed.startsWith("//")) {
+            return "https:$trimmed"
+        }
+        if (trimmed.startsWith("data:image/", ignoreCase = true)) {
+            return trimmed
+        }
+
+        // Relative TMDB path (`/abc.jpg`, `abc.jpg`, or `t/p/w500/abc.jpg`)
+        val stripped = trimmed.replace(Regex("^/?t/p/(?:w\\d+|h\\d+|original)/?", RegexOption.IGNORE_CASE), "")
+        if (stripped.isEmpty()) return ""
+        if (SCHEME_PREFIX_REGEX.containsMatchIn(stripped)) return ""
+        val cleanPath = if (stripped.startsWith("/")) stripped else "/$stripped"
+        if (cleanPath.length < 4 || cleanPath.contains(" ")) return ""
+        return "https://image.tmdb.org/t/p/$cleanSize$cleanPath"
+    }
+
+    fun pickRawPosterFromJson(metaJson: JSONObject?): String {
+        if (metaJson == null) return ""
+        val keys = arrayOf("poster_path", "poster", "poster_url", "external_poster_url")
+        for (k in keys) {
+            val v = metaJson.optString(k, "").trim()
+            if (resolveTmdbImageUrl(v, "w342").isNotEmpty()) return v
+        }
+        return ""
+    }
+
+    fun pickRawBackdropFromJson(metaJson: JSONObject?): String {
+        if (metaJson == null) return ""
+        val keys = arrayOf("backdrop_path", "backdrop", "backdrop_url")
+        for (k in keys) {
+            val v = metaJson.optString(k, "").trim()
+            if (resolveTmdbImageUrl(v, "w780").isNotEmpty()) return v
+        }
+        return ""
+    }
 
     @Volatile
     private var sharedOkHttpClient: OkHttpClient? = null

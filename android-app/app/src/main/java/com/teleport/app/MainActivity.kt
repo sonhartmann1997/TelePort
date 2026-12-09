@@ -64,9 +64,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Arrays
 import kotlin.math.sqrt
 
 class MainActivity : Activity() {
@@ -125,6 +127,10 @@ class MainActivity : Activity() {
     private var jsKeepScreenOnRequested: Boolean = false
     private var sensitiveOverlaySecureActive: Boolean = false
     private var returnedFromPlayerActivity: Boolean = false
+    private var lastPlayedMediaId: String = ""
+    private var lastPlayedProfileId: String = "default"
+    private var lastPlayedSeason: Int = 0
+    private var lastPlayedEpisode: Int = 0
     private var setupQrHostRef: LinearLayout? = null
     private var setupUrlReceivedHandler: ((String) -> Unit)? = null
     private var autoRetryAttemptCount: Int = 0
@@ -1883,13 +1889,18 @@ class MainActivity : Activity() {
         // 4. Modus B (Telegram -> Telegram Crypted-Mirror-Konvertierung für bestehende media_id/source_id)
         container.addView(createSectionHeader("4. Modus B: Telegram→Telegram Crypted-Mirror"))
         val modeBMediaIdInput = createInputField("Bestehende media_id (z. B. m_550 oder tv_1399)")
+        val modeBSeasonInput = createInputField("Staffel (0 für Film)", isNumeric = true)
+        val modeBEpisodeInput = createInputField("Episode (0 für Film)", isNumeric = true)
         val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste unverschlüsselte Quelle)")
         val modeBSourceChatInput = createInputField("Alternativ: Quell-Channel-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
         val modeBSourceMsgInput = createInputField("Alternativ: Quell-Bot-API-Message-ID", isNumeric = true)
         val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
 
+        var startModeBBtnRef: Button? = null
         val startModeBBtn = createCinemaButton("Modus B Crypted-Mirror starten (TdLibUploadWorker)", primary = true) {
             val mediaIdRaw = modeBMediaIdInput.text?.toString()?.trim().orEmpty()
+            val seasonRaw = modeBSeasonInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val episodeRaw = modeBEpisodeInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             val sourceIdRaw = modeBSourceIdInput.text?.toString()?.trim().orEmpty()
             val fallbackChatId = modeBSourceChatInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
             val fallbackBotApiMsgId = modeBSourceMsgInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
@@ -1900,29 +1911,43 @@ class MainActivity : Activity() {
                 return@createCinemaButton
             }
 
-            val resultJson = enqueueModeBMirrorJobFromInputs(
-                mediaId = mediaIdRaw,
-                sourceId = sourceIdRaw,
-                fallbackSourceChatId = fallbackChatId,
-                fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
-                targetChannelId = targetChannelId
-            )
-            if (resultJson.optBoolean("ok", false)) {
-                Toast.makeText(
-                    this,
-                    "Modus B Crypted-Mirror (${resultJson.optString("job_id")}) gestartet ✓",
-                    Toast.LENGTH_LONG
-                ).show()
-                dialog.dismiss()
-            } else {
-                Toast.makeText(
-                    this,
-                    "Modus B Fehler: ${resultJson.optString("error")}",
-                    Toast.LENGTH_LONG
-                ).show()
+            startModeBBtnRef?.isEnabled = false
+            startModeBBtnRef?.text = "Ermittle Quellen & Dateigröße..."
+            activityScope.launch {
+                val resultJson = withContext(Dispatchers.IO) {
+                    enqueueModeBMirrorJobFromInputs(
+                        mediaId = mediaIdRaw,
+                        sourceId = sourceIdRaw,
+                        fallbackSourceChatId = fallbackChatId,
+                        fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
+                        targetChannelId = targetChannelId,
+                        requestedSeason = seasonRaw,
+                        requestedEpisode = episodeRaw
+                    )
+                }
+                if (isFinishing || isDestroyed) return@launch
+                startModeBBtnRef?.isEnabled = true
+                startModeBBtnRef?.text = "Modus B Crypted-Mirror starten (TdLibUploadWorker)"
+                if (resultJson.optBoolean("ok", false)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Modus B Crypted-Mirror (${resultJson.optString("job_id")}) gestartet ✓",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    dialog.dismiss()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Modus B Fehler: ${resultJson.optString("error")}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
+        startModeBBtnRef = startModeBBtn
         container.addView(modeBMediaIdInput, btnLp(dp(4)))
+        container.addView(modeBSeasonInput, btnLp(dp(6)))
+        container.addView(modeBEpisodeInput, btnLp(dp(6)))
         container.addView(modeBSourceIdInput, btnLp(dp(6)))
         container.addView(modeBSourceChatInput, btnLp(dp(6)))
         container.addView(modeBSourceMsgInput, btnLp(dp(6)))
@@ -2067,7 +2092,87 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun enqueueModeBMirrorJobFromInputs(
+    private suspend fun fetchAndDecryptRemoteSourcesForModeB(
+        mediaId: String,
+        season: Int,
+        episode: Int
+    ): JSONArray {
+        val outEpisodeRows = JSONArray()
+        try {
+            val activeUrl = ServerConfigStore.getActiveUrl(this)?.trim().orEmpty()
+            val origin = ServerConfigStore.extractOrigin(activeUrl) ?: return outEpisodeRows
+            if (origin.contains("teleport.offline.local", ignoreCase = true)) return outEpisodeRows
+
+            val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${season.coerceAtLeast(0)}&episode=${episode.coerceAtLeast(0)}"
+            val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
+                method = "GET",
+                url = url,
+                payload = null
+            )
+            if (!resp.isSuccessful || resp.json == null) return outEpisodeRows
+
+            val root = resp.json
+            fun decryptRowToEpisodeEntry(rowObj: JSONObject) {
+                val rowMediaId = rowObj.optString("media_id", mediaId).trim().ifEmpty { mediaId }
+                val rowSeason = rowObj.optInt("season", season).coerceAtLeast(0)
+                val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
+                val encB64u = rowObj.optString("encrypted_sources_b64u", "").trim()
+                if (encB64u.isEmpty()) {
+                    val plainSources = rowObj.optJSONArray("sources")
+                    if (plainSources != null && plainSources.length() > 0) {
+                        outEpisodeRows.put(JSONObject().apply {
+                            put("season", rowSeason)
+                            put("episode", rowEpisode)
+                            put("sources", plainSources)
+                        })
+                    }
+                    return
+                }
+                val kv = rowObj.optInt("key_version", keystoreVault.getCurrentKeyVersion().coerceAtLeast(1)).coerceAtLeast(1)
+                val appKey = keystoreVault.getLiveAppKey(kv) ?: return
+                try {
+                    val aadPrimary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, kv)
+                    val plain = try {
+                        TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadPrimary)
+                    } catch (_e: Exception) {
+                        if (rowMediaId != mediaId) {
+                            val aadAlt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, kv)
+                            TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadAlt)
+                        } else {
+                            return
+                        }
+                    }
+                    val parsed = JSONObject(plain)
+                    val innerSources = parsed.optJSONArray("sources")
+                    if (innerSources != null && innerSources.length() > 0) {
+                        outEpisodeRows.put(JSONObject().apply {
+                            put("season", rowSeason)
+                            put("episode", rowEpisode)
+                            put("sources", innerSources)
+                        })
+                    }
+                } catch (_e: Exception) {
+                } finally {
+                    Arrays.fill(appKey, 0.toByte())
+                }
+            }
+
+            if (root.optString("encrypted_sources_b64u", "").trim().isNotEmpty()) {
+                decryptRowToEpisodeEntry(root)
+            } else {
+                val items = root.optJSONArray("items") ?: root.optJSONArray("sources")
+                if (items != null) {
+                    for (i in 0 until items.length()) {
+                        items.optJSONObject(i)?.let { decryptRowToEpisodeEntry(it) }
+                    }
+                }
+            }
+        } catch (_e: Exception) {
+        }
+        return outEpisodeRows
+    }
+
+    private suspend fun enqueueModeBMirrorJobFromInputs(
         mediaId: String,
         sourceId: String,
         fallbackSourceChatId: Long,
@@ -2075,7 +2180,9 @@ class MainActivity : Activity() {
         targetChannelId: Long,
         explicitMirrorChunksJson: String? = null,
         fallbackExpectedSize: Long = 0L,
-        wifiOnlyOverride: Boolean? = null
+        wifiOnlyOverride: Boolean? = null,
+        requestedSeason: Int = 0,
+        requestedEpisode: Int = 0
     ): JSONObject {
         return try {
             if (targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
@@ -2083,9 +2190,9 @@ class MainActivity : Activity() {
             }
 
             var resolvedTmdbId = 0
-            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_")) "tv" else "movie"
-            var resolvedSeason = 0
-            var resolvedEpisode = 0
+            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_") || requestedSeason > 0 || requestedEpisode > 0) "tv" else "movie"
+            var resolvedSeason = requestedSeason.coerceAtLeast(0)
+            var resolvedEpisode = requestedEpisode.coerceAtLeast(0)
             var resolvedOrigMimeType = "video/mp4"
             var resolvedResolution = "1080p"
             var resolvedHdr = "sdr"
@@ -2119,41 +2226,14 @@ class MainActivity : Activity() {
                 }
             }
 
-            if (mediaId.isNotBlank()) {
-                val numericPart = mediaId.substringAfter("_", "").toIntOrNull()
-                if (numericPart != null && numericPart > 0) {
-                    resolvedTmdbId = numericPart
-                }
-                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
-                val detailObj = JSONObject(detailJsonStr)
-                val detailTmdb = detailObj.optInt("tmdb_id", 0)
-                if (detailTmdb > 0) {
-                    resolvedTmdbId = detailTmdb
-                }
-                val rawType = detailObj.optString("media_type", resolvedMediaType).trim().lowercase()
-                resolvedMediaType = if (rawType == "tv" || rawType == "series") "tv" else "movie"
-                detailObj.optJSONObject("meta")?.let { metaObj ->
-                    resolvedCatalogMetaJson = metaObj.toString()
-                } ?: run {
-                    val title = detailObj.optString("title", "").trim()
-                    if (resolvedTmdbId > 0) {
-                        resolvedCatalogMetaJson = JSONObject().apply {
-                            put("schema_version", 1)
-                            put("media_id", mediaId)
-                            put("tmdb_id", resolvedTmdbId)
-                            put("media_type", resolvedMediaType)
-                            if (title.isNotEmpty()) put("title", title)
-                        }.toString()
-                    }
-                }
-
-                val episodeRowsArr = detailObj.optJSONArray("episodes_sources")
-                    ?: detailObj.optJSONArray("sources")
-                    ?: JSONArray()
+            fun absorbFromEpisodeRows(episodeRowsArr: JSONArray, enforceSeasonEpisodeMatch: Boolean) {
                 for (i in 0 until episodeRowsArr.length()) {
                     val row = episodeRowsArr.optJSONObject(i) ?: continue
                     val rowSeason = row.optInt("season", 0)
                     val rowEpisode = row.optInt("episode", 0)
+                    if (enforceSeasonEpisodeMatch && (requestedSeason > 0 || requestedEpisode > 0)) {
+                        if (rowSeason != requestedSeason || rowEpisode != requestedEpisode) continue
+                    }
                     val innerSources = row.optJSONArray("sources") ?: continue
                     for (j in 0 until innerSources.length()) {
                         val src = innerSources.optJSONObject(j) ?: continue
@@ -2223,11 +2303,72 @@ class MainActivity : Activity() {
                 }
             }
 
+            if (mediaId.isNotBlank()) {
+                val numericPart = mediaId.substringAfter("_", "").toIntOrNull()
+                if (numericPart != null && numericPart > 0) {
+                    resolvedTmdbId = numericPart
+                }
+                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
+                val detailObj = JSONObject(detailJsonStr)
+                val detailTmdb = detailObj.optInt("tmdb_id", 0)
+                if (detailTmdb > 0) {
+                    resolvedTmdbId = detailTmdb
+                }
+                val rawType = detailObj.optString("media_type", resolvedMediaType).trim().lowercase()
+                resolvedMediaType = if (rawType == "tv" || rawType == "series" || requestedSeason > 0 || requestedEpisode > 0) "tv" else "movie"
+                detailObj.optJSONObject("meta")?.let { metaObj ->
+                    resolvedCatalogMetaJson = metaObj.toString()
+                } ?: run {
+                    val title = detailObj.optString("title", "").trim()
+                    if (resolvedTmdbId > 0) {
+                        resolvedCatalogMetaJson = JSONObject().apply {
+                            put("schema_version", 1)
+                            put("media_id", mediaId)
+                            put("tmdb_id", resolvedTmdbId)
+                            put("media_type", resolvedMediaType)
+                            if (title.isNotEmpty()) put("title", title)
+                        }.toString()
+                    }
+                }
+
+                val localEpisodeRowsArr = detailObj.optJSONArray("episodes_sources")
+                    ?: detailObj.optJSONArray("sources")
+                    ?: JSONArray()
+                if (localEpisodeRowsArr.length() > 0) {
+                    absorbFromEpisodeRows(localEpisodeRowsArr, enforceSeasonEpisodeMatch = true)
+                    if (legacyChunks.isEmpty() && requestedSeason == 0 && requestedEpisode == 0) {
+                        absorbFromEpisodeRows(localEpisodeRowsArr, enforceSeasonEpisodeMatch = false)
+                    }
+                }
+
+                // If no matching episodes_sources are cached locally in catalogDb, fetch GET /api/media/$mediaId/sources?season=$s&episode=$e from Worker and decrypt!
+                if (legacyChunks.isEmpty()) {
+                    val remoteRows = fetchAndDecryptRemoteSourcesForModeB(
+                        mediaId = mediaId,
+                        season = resolvedSeason,
+                        episode = resolvedEpisode
+                    )
+                    if (remoteRows.length() > 0) {
+                        absorbFromEpisodeRows(remoteRows, enforceSeasonEpisodeMatch = false)
+                    }
+                }
+            }
+
             if (legacyChunks.isEmpty() &&
                 fallbackSourceChatId < 0L &&
                 fallbackSourceChatId.toString().startsWith("-100") &&
                 fallbackSourceBotApiMessageId > 0L
             ) {
+                if (resolvedTotalSize <= 0L) {
+                    val resolvedFile = tdLibManager.resolveChunkDirectFromSourceChannel(
+                        sourceChatId = fallbackSourceChatId,
+                        botApiMsgId = fallbackSourceBotApiMessageId
+                    ).file
+                    val realSize = if (resolvedFile.size > 0L) resolvedFile.size else resolvedFile.expectedSize
+                    if (realSize > 0L) {
+                        resolvedTotalSize = realSize
+                    }
+                }
                 legacyChunks.add(
                     TdLibSinglePassUploader.UnencryptedTelegramSourceChunk(
                         uri = "tg://$fallbackSourceChatId/$fallbackSourceBotApiMessageId",
@@ -2239,6 +2380,25 @@ class MainActivity : Activity() {
                 )
             }
 
+            // Ensure every legacy chunk has a real positive size (resolve via TDLib if size <= 0L)
+            if (legacyChunks.any { it.size <= 0L }) {
+                var runningOffset = 0L
+                for (idx in legacyChunks.indices) {
+                    val chunk = legacyChunks[idx]
+                    val resolvedChunkSize = if (chunk.size > 0L) {
+                        chunk.size
+                    } else {
+                        val f = tdLibManager.resolveChunkDirectFromSourceChannel(
+                            sourceChatId = chunk.channelId,
+                            botApiMsgId = chunk.botApiMsgId
+                        ).file
+                        if (f.size > 0L) f.size else f.expectedSize
+                    }
+                    legacyChunks[idx] = chunk.copy(size = resolvedChunkSize, offset = runningOffset)
+                    runningOffset += resolvedChunkSize.coerceAtLeast(0L)
+                }
+            }
+
             if (legacyChunks.isEmpty()) {
                 return JSONObject().put("ok", false).put("error", "Keine unverschlüsselten Quell-Chunks für Modus B gefunden.")
             }
@@ -2248,8 +2408,11 @@ class MainActivity : Activity() {
             if (resolvedTotalSize <= 0L) {
                 resolvedTotalSize = legacyChunks.sumOf { it.size }
             }
+            if (resolvedTotalSize <= 0L) {
+                return JSONObject().put("ok", false).put("error", "Dateigröße der Quell-Chunks konnte über TDLib nicht ermittelt werden.")
+            }
 
-            val jobId = "mirror_${resolvedMediaType}_${resolvedTmdbId}_${System.currentTimeMillis()}"
+            val jobId = "mirror_${resolvedMediaType}_${resolvedTmdbId}_s${resolvedSeason}e${resolvedEpisode}_${System.currentTimeMillis()}"
             val wifiOnly = wifiOnlyOverride ?: TdLibUploadWorker.isWifiOnlyRequired(this)
             val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
                 jobId = jobId,
@@ -2295,35 +2458,8 @@ class MainActivity : Activity() {
         val uploader = TdLibSinglePassUploader(this)
         val cp = uploader.loadEncryptedCheckpoint(jobId) ?: return false
         val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-        val resumedSpec = TdLibSinglePassUploader.UploadJobSpec(
-            jobId = cp.jobId,
-            sourceMode = cp.sourceMode,
-            safUri = if (cp.sourceMode == TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF) {
-                Uri.parse(cp.uri)
-            } else {
-                null
-            },
-            targetChannelId = cp.targetChannelId,
-            mediaId = cp.mediaId,
-            tmdbId = cp.tmdbId,
-            mediaType = cp.mediaType,
-            season = cp.season,
-            episode = cp.episode,
-            origMimeType = cp.origMimeType,
-            resolution = cp.resolution,
-            hdr = cp.hdr,
-            codec = cp.codec,
-            languages = cp.languages,
-            zone = cp.zone,
-            accountSlot = cp.accountSlot,
-            dcId = cp.dcId,
-            targetReplicas = cp.targetReplicas,
-            catalogMetaPlainJson = cp.catalogMetaPlainJson,
-            existingSourcesArrayPlainJson = cp.existingUnencryptedSourcesJson,
-            legacySourceIdForMirror = cp.legacySourceIdForMirror,
-            legacySourceChunks = cp.legacySourceChunks,
-            legacyTotalSize = cp.totalSize,
-            maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+        val resumedSpec = cp.toUploadJobSpec(
+            rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
         )
         TdLibUploadWorker.enqueueUploadJob(
             context = this,
@@ -2363,13 +2499,43 @@ class MainActivity : Activity() {
                 return
             }
 
+            // Persist decrypted sources locally in TeleportLocalCatalogDb for 0-Worker offline replay
+            val tmdbId = parsed.optInt("tmdb_id", 0)
+            val profileId = parsed.optString("profile_id", "default").trim().ifEmpty { "default" }
+            val season = parsed.optInt("season", 0).coerceAtLeast(0)
+            val episode = parsed.optInt("episode", 0).coerceAtLeast(0)
+            val sourcesToCache = parsed.optJSONArray("sources")?.takeIf { it.length() > 0 }
+                ?: primarySource?.let { JSONArray().put(it) }
+            if (mediaId.isNotEmpty() && sourcesToCache != null && sourcesToCache.length() > 0) {
+                val sourcesCopy = JSONArray(sourcesToCache.toString())
+                activityScope.launch(Dispatchers.IO) {
+                    try {
+                        catalogDb.cacheDecryptedSourcesLocally(
+                            mediaId = mediaId,
+                            tmdbId = tmdbId,
+                            season = season,
+                            episode = episode,
+                            sourcesArray = sourcesCopy
+                        )
+                    } catch (_e: Exception) {}
+                }
+            }
+
             // Save D-Pad focus before transitioning to PlayerActivity
             webView.evaluateJavascript(
                 "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();",
                 null
             )
             activePlaybackPayloadJson = trimmed
+            lastPlayedMediaId = mediaId
+            lastPlayedProfileId = profileId
+            lastPlayedSeason = season
+            lastPlayedEpisode = episode
             returnedFromPlayerActivity = true
+
+            // Suspend WebView renderer/timers immediately before entering PlayerActivity (protects 1-GB Fire TV RAM)
+            webView.onPause()
+            webView.pauseTimers()
 
             val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_PLAY_PAYLOAD_JSON, trimmed)
@@ -2548,7 +2714,7 @@ class MainActivity : Activity() {
             return
         }
         // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar, Scroll-Position) schließen
-        webView.evaluateJavascript("(typeof window.handleTelePortNativeBack==='function'?window.handleTelePortNativeBack():false)") { result ->
+        webView.evaluateJavascript("(typeof window.__tpHandleBackPress==='function'?Boolean(window.__tpHandleBackPress()):(typeof window.handleTelePortNativeBack==='function'?Boolean(window.handleTelePortNativeBack()):false))") { result ->
             if (isFinishing || isDestroyed) return@evaluateJavascript
             val handled = result?.trim()?.trim('"') == "true"
             if (handled) return@evaluateJavascript
@@ -2601,10 +2767,50 @@ class MainActivity : Activity() {
             errorOverlay.visibility != View.VISIBLE &&
             (!::pairingOverlay.isInitialized || pairingOverlay.visibility != View.VISIBLE)
         ) {
-            // Nach Rückkehr aus PlayerActivity D-Pad-Fokus exakt auf den Play-Button wiederherstellen
+            // Nach Rückkehr aus PlayerActivity D-Pad-Fokus exakt wiederherstellen & Fortschritt an WebView melden
+            val wasReturningFromPlayer = returnedFromPlayerActivity
             returnedFromPlayerActivity = false
             webView.requestFocus()
             webView.evaluateJavascript("window.__restoreLastFocus&&window.__restoreLastFocus();", null)
+            if (wasReturningFromPlayer && lastPlayedMediaId.isNotEmpty()) {
+                val mediaId = lastPlayedMediaId
+                val profileId = lastPlayedProfileId
+                val season = lastPlayedSeason
+                val episode = lastPlayedEpisode
+                activityScope.launch(Dispatchers.IO) {
+                    val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
+                    val row = try {
+                        catalogDb.getWatchProgressRow(
+                            userHash = userHash,
+                            profileId = profileId,
+                            mediaId = mediaId,
+                            season = season,
+                            episode = episode
+                        )
+                    } catch (_e: Exception) {
+                        null
+                    }
+                    if (row != null) {
+                        val progressJson = JSONObject().apply {
+                            put("media_id", row.mediaId)
+                            put("profile_id", row.profileId)
+                            put("season", row.season)
+                            put("episode", row.episode)
+                            put("position_sec", row.positionSec)
+                            put("duration_sec", row.durationSec)
+                            put("updated_at", row.updatedAt)
+                        }.toString()
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                                webView.evaluateJavascript(
+                                    "window.__tpOnNativeProgressUpdated&&window.__tpOnNativeProgressUpdated($progressJson);",
+                                    null
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2690,6 +2896,8 @@ class MainActivity : Activity() {
                 val snap = keystoreVault.getSnapshot()
                 val syncMeta = catalogDb.getSyncMeta()
                 val tdlibOk = isTdlibNativeAuthorized()
+                val tgApiStatus = TelePortApplication.tdLibManager(this@MainActivity).getTgApiCredentialStatusJson()
+                val liveTdState = tgApiStatus.optString("tdlib_state", if (tdlibOk) "WaitReady" else "WaitOtherDeviceConfirmation")
                 JSONObject().apply {
                     put("ok", true)
                     put("platform", platformName)
@@ -2701,14 +2909,135 @@ class MainActivity : Activity() {
                     put("has_app_key", snap.liveAppKeys.isNotEmpty())
                     put("has_user_key", snap.userPrivateKey != null)
                     put("tdlib_authorized", tdlibOk)
-                    put("tdlib_state", if (tdlibOk) "WaitReady" else "WaitOtherDeviceConfirmation")
+                    put("tdlib_state", liveTdState)
+                    put("tg_api_source", tgApiStatus.optString("source", "none"))
+                    put("has_custom_tg_api", tgApiStatus.optBoolean("has_custom", false))
+                    put("server_tg_api_configured", tgApiStatus.optBoolean("server_configured", false))
                     put("catalog_count", catalogDb.getTotalActiveCatalogCount())
                     put("db_epoch_id", syncMeta.dbEpochId)
                     put("last_revision_id", syncMeta.lastRevisionId)
+                    put("server_origin", ServerConfigStore.getServerUrl(this@MainActivity))
                     put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
                 }.toString()
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
+            }
+        }
+
+        /**
+         * Returns the current native Telegram API credential source & status from `TeleportKeystoreVault`
+         * and `TdLibManager` (never exposes the raw `api_hash` in plaintext).
+         */
+        @JavascriptInterface
+        fun getTgApiCredentialStatus(): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                TelePortApplication.tdLibManager(this@MainActivity)
+                    .getTgApiCredentialStatusJson()
+                    .toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.localizedMessage ?: "Statusfehler")
+                    .toString()
+            }
+        }
+
+        /**
+         * Validates and stores user-supplied custom Telegram API credentials encrypted in
+         * `TeleportKeystoreVault` (never sent to the Worker) and triggers a clean TDLib restart
+         * (with `LogOut`/session reset when switching away from a different active `api_id`).
+         */
+        @JavascriptInterface
+        fun setCustomTgApiCredentials(apiId: String?, apiHash: String?): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val parsedId = TeleportKeystoreVault.parseValidTgApiId(apiId)
+                    ?: return JSONObject()
+                        .put("ok", false)
+                        .put("error", "API-ID muss aus 4 bis 12 Ziffern bestehen.")
+                        .toString()
+                val validHash = TeleportKeystoreVault.normalizeValidTgApiHash(apiHash)
+                    ?: return JSONObject()
+                        .put("ok", false)
+                        .put("error", "API-Hash muss exakt 32 Hex-Zeichen (0-9, a-f) enthalten.")
+                        .toString()
+
+                val tdManager = TelePortApplication.tdLibManager(this@MainActivity)
+                val beforeStatus = tdManager.getTgApiCredentialStatusJson()
+                val prevActiveApiId = beforeStatus.optInt("active_session_api_id", 0)
+                val willResetSession = prevActiveApiId > 0 && prevActiveApiId != parsedId
+
+                // Persist immediately so subsequent JS status reads reflect the new BYO credentials
+                keystoreVault.setCustomTgApiCredentials(parsedId, validHash)
+                if (willResetSession) {
+                    setTdlibNativeAuthorized(false)
+                }
+
+                // Perform clean TDLib LogOut/reset (if needed) and restart asynchronously off the bridge thread
+                tdManager.applyCustomApiCredentialsAsync(
+                    apiId = parsedId,
+                    apiHash = validHash,
+                    preferPhoneLogin = true
+                ) { res ->
+                    if (res.sessionReset) {
+                        setTdlibNativeAuthorized(false)
+                    }
+                }
+
+                JSONObject().apply {
+                    put("ok", true)
+                    put("session_reset", willResetSession)
+                    put("source", TeleportKeystoreVault.TdLibCredentialSource.CUSTOM.wireName)
+                    put("effective_api_id", parsedId)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.localizedMessage ?: "Speichern fehlgeschlagen")
+                    .toString()
+            }
+        }
+
+        /**
+         * Removes user-supplied custom Telegram API credentials from `TeleportKeystoreVault`,
+         * cleanly logs out/resets any active TDLib session tied to the removed `api_id`,
+         * and restarts TDLib with server credentials (or enters `WaitingForApiCredentials`).
+         */
+        @JavascriptInterface
+        fun clearCustomTgApiCredentials(): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                val tdManager = TelePortApplication.tdLibManager(this@MainActivity)
+                val beforeStatus = tdManager.getTgApiCredentialStatusJson()
+                val prevActiveApiId = beforeStatus.optInt("active_session_api_id", 0)
+
+                keystoreVault.clearCustomTgApiCredentials()
+                val nextResolved = keystoreVault.resolveEffectiveTdLibCredentials()
+                val nextApiId = nextResolved?.apiId ?: 0
+                val willResetSession = prevActiveApiId > 0 && prevActiveApiId != nextApiId
+                if (willResetSession) {
+                    setTdlibNativeAuthorized(false)
+                }
+
+                tdManager.clearCustomApiCredentialsAsync { res ->
+                    if (res.sessionReset) {
+                        setTdlibNativeAuthorized(false)
+                    }
+                }
+
+                JSONObject().apply {
+                    put("ok", true)
+                    put("session_reset", willResetSession)
+                    put("source", nextResolved?.source?.wireName ?: "none")
+                    put("effective_api_id", nextResolved?.apiId ?: JSONObject.NULL)
+                    put("waiting_for_credentials", nextResolved == null)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.localizedMessage ?: "Zurücksetzen fehlgeschlagen")
+                    .toString()
             }
         }
 
@@ -2956,6 +3285,8 @@ class MainActivity : Activity() {
                 val spec = JSONObject((specJson ?: "{}").trim())
                 val mediaId = spec.optString("media_id", "").trim()
                 val sourceId = spec.optString("source_id", "").trim()
+                val season = spec.optInt("season", 0).coerceAtLeast(0)
+                val episode = spec.optInt("episode", 0).coerceAtLeast(0)
                 val fallbackChatId = spec.optLong("source_chat_id", spec.optLong("source_channel_id", 0L))
                 val fallbackBotApiMsgId = spec.optLong(
                     "source_bot_api_message_id",
@@ -2965,16 +3296,20 @@ class MainActivity : Activity() {
                 val explicitChunks = spec.optJSONArray("chunks")?.toString()
                 val fallbackExpectedSize = spec.optLong("expected_size", spec.optLong("total_size", 0L))
                 val wifiOnlyOverride = if (spec.has("wifi_only")) spec.optBoolean("wifi_only") else null
-                enqueueModeBMirrorJobFromInputs(
-                    mediaId = mediaId,
-                    sourceId = sourceId,
-                    fallbackSourceChatId = fallbackChatId,
-                    fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
-                    targetChannelId = targetChannelId,
-                    explicitMirrorChunksJson = explicitChunks,
-                    fallbackExpectedSize = fallbackExpectedSize,
-                    wifiOnlyOverride = wifiOnlyOverride
-                ).toString()
+                runBlocking(Dispatchers.IO) {
+                    enqueueModeBMirrorJobFromInputs(
+                        mediaId = mediaId,
+                        sourceId = sourceId,
+                        fallbackSourceChatId = fallbackChatId,
+                        fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
+                        targetChannelId = targetChannelId,
+                        explicitMirrorChunksJson = explicitChunks,
+                        fallbackExpectedSize = fallbackExpectedSize,
+                        wifiOnlyOverride = wifiOnlyOverride,
+                        requestedSeason = season,
+                        requestedEpisode = episode
+                    )
+                }.toString()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen").toString()
             }
@@ -3025,6 +3360,36 @@ class MainActivity : Activity() {
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
             }
+        }
+
+        /**
+         * Returns decrypted `media_sources` for `(mediaId, season, episode)` from native SQLite/Keystore
+         * so WebView never needs duplicate pairing or WebView IndexedDB keyring.
+         */
+        @JavascriptInterface
+        fun getLocalMediaSources(mediaId: String?, season: Int, episode: Int): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                catalogDb.getMediaSourcesJson(mediaId, season, episode)
+            } catch (_e: Exception) {
+                JSONObject().put("ok", false).put("sources", JSONArray()).toString()
+            }
+        }
+
+        /**
+         * Clears ONLY UI/HTTP image caches (never touches TeleportKeystoreVault, TDLib session, or login).
+         */
+        @JavascriptInterface
+        fun clearWebViewUiCache(): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                try {
+                    webView.clearCache(true)
+                    TeleportImageCache.clearAllCaches(this@MainActivity)
+                } catch (_e: Exception) {}
+            }
+            return true
         }
 
         @JavascriptInterface

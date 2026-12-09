@@ -52,6 +52,7 @@ export interface CatalogMetaPayload {
   runtime?: string | number;
   number_of_seasons?: number;
   number_of_episodes?: number;
+  episodes_index?: Record<string, number[]>;
   // Anti-Scraping: Quality badges strictly from media_catalog metadata
   resolution?: string;
   resolutions?: string[];
@@ -65,6 +66,101 @@ export interface CatalogMetaPayload {
   is_4k?: boolean;
   has_hdr?: boolean;
   [extra: string]: unknown;
+}
+
+export interface TelePortNativeAuthStatus {
+  ok: boolean;
+  platform?: string;
+  app_version?: string;
+  device_id?: string;
+  paired: boolean;
+  user_hash?: string;
+  current_key_version?: number;
+  has_app_key?: boolean;
+  has_user_key?: boolean;
+  tdlib_authorized: boolean;
+  tdlib_state?: string;
+  catalog_count: number;
+  db_epoch_id?: string;
+  last_revision_id?: number;
+  server_origin?: string;
+  server_time_offset_ms?: number;
+}
+
+export interface TelePortNativeBridgeApi {
+  getNativeAuthStatus?: () => string;
+  isPaired?: () => boolean;
+  isTdlibAuthorized?: () => boolean;
+  getLocalCatalogPage?: (mediaType: string, limit: number, offset: number) => string;
+  getLocalMediaDetail?: (mediaId: string) => string;
+  getLocalMediaSources?: (mediaId: string, season: number, episode: number) => string;
+  searchLocalCatalog?: (query: string, limit: number) => string;
+  triggerCatalogDeltaSync?: () => void;
+  clearWebViewUiCache?: () => boolean;
+  openNativeSasPairingOverlay?: () => void;
+  openNativeTdlibQrLogin?: () => void;
+  openServerSettings?: () => void;
+  getTgApiCredentialStatus?: () => string;
+  setCustomTgApiCredentials?: (apiId: string, apiHash: string) => string;
+  clearCustomTgApiCredentials?: () => string;
+}
+
+/**
+ * Central TMDB image URL normalizer shared across Web & WebView.
+ * Handles full URLs (enforcing memory-friendly size), relative paths (`/abc.jpg` or `abc.jpg`),
+ * and invalid tokens (`null`, `"null"`, `""`, `"undefined"`, `"none"`).
+ */
+export function resolveTmdbImageUrl(raw: unknown, size = 'w342'): string {
+  const val = String(raw ?? '').trim();
+  if (!val) return '';
+  const low = val.toLowerCase();
+  if (
+    low === 'null' ||
+    low === 'undefined' ||
+    low === 'n/a' ||
+    low === 'none' ||
+    low === 'false' ||
+    low.includes('via.placeholder.com') ||
+    low.includes('placehold.co')
+  ) {
+    return '';
+  }
+  const sz = String(size || 'w342').trim() || 'w342';
+  if (val.startsWith('data:image/')) return val;
+
+  const tmdbFull = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#]+)/i);
+  if (tmdbFull) {
+    return `https://image.tmdb.org/t/p/${sz}${tmdbFull[1]}`;
+  }
+  if (val.startsWith('https://')) return val;
+  if (val.startsWith('http://')) return `https://${val.slice(7)}`;
+  if (val.startsWith('//')) return `https:${val}`;
+
+  const stripped = val.replace(/^\/?t\/p\/(?:w\d+|h\d+|original)\/?/i, '');
+  if (!stripped || /^[a-z][a-z0-9+.-]*:/i.test(stripped)) return '';
+  const cleanPath = stripped.startsWith('/') ? stripped : `/${stripped}`;
+  if (cleanPath.length < 4 || /\s/.test(cleanPath)) return '';
+  return `https://image.tmdb.org/t/p/${sz}${cleanPath}`;
+}
+
+export function pickMediaPosterUrl(item: Record<string, unknown> | null | undefined, size = 'w342'): string {
+  if (!item || typeof item !== 'object') return '';
+  const cands = [item.poster_path, item.poster, item.poster_url, item.external_poster_url];
+  for (const c of cands) {
+    const resolved = resolveTmdbImageUrl(c, size);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+export function pickMediaBackdropUrl(item: Record<string, unknown> | null | undefined, size = 'w780'): string {
+  if (!item || typeof item !== 'object') return '';
+  const cands = [item.backdrop_path, item.backdrop, item.backdrop_url];
+  for (const c of cands) {
+    const resolved = resolveTmdbImageUrl(c, size);
+    if (resolved) return resolved;
+  }
+  return '';
 }
 
 export interface DecryptedCatalogEntry {
@@ -95,6 +191,7 @@ export interface CatalogSyncRow {
   revision_id: number;
   key_version: number;
   is_deleted: number | boolean;
+  deleted_at?: number | null;
   encrypted_meta_b64u?: string;
   updated_at: number;
 }
@@ -430,6 +527,30 @@ export function selectPreferredStreamSource(
   const prefRes = String(opts.preferredResolution || '').trim().toLowerCase();
   const prefLang = String(opts.preferredLanguage || '').trim().toLowerCase();
 
+  const isBrowserWebPlayer =
+    typeof window !== 'undefined' && !(window as unknown as { TelePortNative?: unknown }).TelePortNative;
+
+  const scoreBrowserCodecCompatibility = (src: StreamSourceManifestItem): number => {
+    const mime = String(src.orig_mime_type || '').toLowerCase();
+    const codec = String(src.codec || '').toLowerCase();
+    const combined = `${mime} ${codec}`;
+    let bonus = 0;
+    const isMp4 = mime.includes('video/mp4') || /\bmp4\b/i.test(combined);
+    const isH264 = /\b(?:h\.?264|avc1?|x264)\b/i.test(combined);
+    const isAac = /\b(?:aac|mp4a)\b/i.test(combined);
+    const isMkv = mime.includes('matroska') || /\bmkv\b/i.test(combined);
+    const isHevc = /\b(?:hevc|h\.?265|x265|hev1|hvc1)\b/i.test(combined);
+    const isIncompatibleAudio = /\b(?:ac-?3|e-?ac-?3|eac3|dts|truehd|atmos)\b/i.test(combined);
+
+    if (isMp4) bonus += 4_000;
+    if (isH264) bonus += 3_000;
+    if (isAac) bonus += 1_500;
+    if (isMkv) bonus -= 14_000;
+    if (isHevc) bonus -= 6_000;
+    if (isIncompatibleAudio) bonus -= 14_000;
+    return bonus;
+  };
+
   const scoreSource = (src: StreamSourceManifestItem): number => {
     let score = 0;
     if (prefId && src.source_id === prefId) {
@@ -448,6 +569,10 @@ export function selectPreferredStreamSource(
     // Strict Crypted-Mirror preference: aes-256-ctr always beats stream_enc === null
     if (src.stream_enc === 'aes-256-ctr') {
       score += 10_000;
+    }
+    // Im Browser/PWA: mp4/h264/aac automatisch vor mkv/hevc/ac3/dts bevorzugen
+    if (isBrowserWebPlayer) {
+      score += scoreBrowserCodecCompatibility(src);
     }
     if (prefLang && Array.isArray(src.languages)) {
       if (src.languages.some((l) => String(l).toLowerCase() === prefLang)) {
@@ -680,7 +805,7 @@ function makeWatchlistKey(profileId: string, mediaId: string): string {
 }
 
 export function buildMediaId(mediaType: MediaType | 'm' | 's', tmdbId: number | string): string {
-  const prefix = mediaType === 'tv' || mediaType === 's' ? 's' : 'm';
+  const prefix = mediaType === 'tv' || mediaType === 's' ? 'tv' : 'm';
   const cleanId = String(tmdbId || '').trim();
   if (/^(?:m|s|tv)_\d+$/i.test(cleanId)) return cleanId;
   return `${prefix}_${cleanId}`;
@@ -936,6 +1061,153 @@ export class TelePortCatalogSyncEngine {
   // Initialization, Feature Detection, Local 0-Worker Start & UI Resilience
   // --------------------------------------------------------------------------
 
+  public getNativeBridge(): TelePortNativeBridgeApi | null {
+    if (typeof window === 'undefined') return null;
+    const w = window as unknown as { TelePortNative?: TelePortNativeBridgeApi };
+    return w.TelePortNative && typeof w.TelePortNative === 'object' ? w.TelePortNative : null;
+  }
+
+  public isNativeBridgeActive(): boolean {
+    const bridge = this.getNativeBridge();
+    return Boolean(bridge && typeof bridge.getLocalCatalogPage === 'function');
+  }
+
+  public getNativeConnectionStatus(): TelePortNativeAuthStatus | null {
+    const bridge = this.getNativeBridge();
+    if (!bridge || typeof bridge.getNativeAuthStatus !== 'function') return null;
+    try {
+      const raw = bridge.getNativeAuthStatus();
+      const parsed = JSON.parse(raw || '{}') as TelePortNativeAuthStatus;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...parsed,
+          ok: Boolean(parsed.ok),
+          paired: Boolean(parsed.paired),
+          tdlib_authorized: Boolean(parsed.tdlib_authorized),
+          catalog_count: Number(parsed.catalog_count || 0),
+        };
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  private convertNativeRowToCatalogEntry(rawRow: Record<string, unknown>): DecryptedCatalogEntry | null {
+    const mediaId = String(rawRow.media_id || '').trim();
+    if (!mediaId) return null;
+    const rawMeta = (rawRow.meta && typeof rawRow.meta === 'object' ? rawRow.meta : {}) as Record<string, unknown>;
+    const mediaType: MediaType = String(rawRow.media_type || rawMeta.media_type || 'movie').toLowerCase() === 'tv' ? 'tv' : 'movie';
+    const tmdbId = Number(rawRow.tmdb_id || rawMeta.tmdb_id || mediaId.replace(/^(?:m|s|tv)_/i, '') || 0);
+    const posterRaw =
+      String(rawMeta.poster_path || rawMeta.poster || rawMeta.poster_url || rawRow.poster_path || rawRow.poster_url || '').trim();
+    const backdropRaw =
+      String(rawMeta.backdrop_path || rawMeta.backdrop || rawMeta.backdrop_url || rawRow.backdrop_path || rawRow.backdrop_url || '').trim();
+    const meta: CatalogMetaPayload = {
+      ...rawMeta,
+      title: String(rawMeta.title || rawMeta.name || rawRow.title || rawRow.original_title || mediaId).trim(),
+      original_title: String(rawMeta.original_title || rawRow.original_title || '').trim() || undefined,
+      overview: String(rawMeta.overview || rawRow.overview || '').trim() || undefined,
+      genres: (rawMeta.genres as string[] | string | undefined) || (String(rawRow.genres_text || '').trim() || undefined),
+      year: (rawMeta.year as string | number | undefined) || (Number(rawRow.release_year || 0) > 0 ? Number(rawRow.release_year) : undefined),
+      poster_path: posterRaw || undefined,
+      backdrop_path: backdropRaw || undefined,
+      vote_average: Number(rawMeta.vote_average ?? rawRow.rating ?? 0) || undefined,
+    };
+    const searchFields = this.buildSearchableStrings(meta);
+    return {
+      media_id: mediaId,
+      tmdb_id: Number.isFinite(tmdbId) ? tmdbId : 0,
+      media_type: mediaType,
+      revision_id: Number(rawRow.revision_id || 0),
+      key_version: Number(rawRow.key_version || 1),
+      updated_at: Number(rawRow.updated_at || Date.now()),
+      meta,
+      quality_badges: extractQualityBadgesFromCatalogMeta(meta),
+      search_norm: searchFields.norm,
+      search_de_norm: searchFields.deNorm,
+    };
+  }
+
+  /**
+   * Hydrates `catalogMap` primarily from Android `TeleportLocalCatalogDb` via `window.TelePortNative`
+   * to prevent Split-Brain between native KeystoreVault/SQLite and WebView IndexedDB.
+   */
+  public hydrateFromNativeBridge(): number {
+    const bridge = this.getNativeBridge();
+    if (!bridge || typeof bridge.getLocalCatalogPage !== 'function') return 0;
+    const loadedMap = new Map<string, DecryptedCatalogEntry>();
+    const pageSize = 200;
+    let offset = 0;
+    const maxPages = 50;
+    for (let page = 0; page < maxPages; page++) {
+      let arr: unknown[] = [];
+      try {
+        const rawJson = bridge.getLocalCatalogPage('', pageSize, offset);
+        const parsed = JSON.parse(rawJson || '[]');
+        if (Array.isArray(parsed)) arr = parsed;
+      } catch (_err) {
+        break;
+      }
+      if (arr.length === 0) break;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const entry = this.convertNativeRowToCatalogEntry(item as Record<string, unknown>);
+        if (entry) {
+          loadedMap.set(entry.media_id, entry);
+        }
+      }
+      if (arr.length < pageSize) break;
+      offset += pageSize;
+    }
+    if (loadedMap.size > 0) {
+      this.catalogMap = loadedMap;
+    }
+    return loadedMap.size;
+  }
+
+  private bindNativeBridgeRefreshHooks(): void {
+    if (typeof window === 'undefined' || !this.isNativeBridgeActive()) return;
+    const w = window as unknown as {
+      __tpOnCatalogSynced?: () => void;
+      __tpOnNativePaired?: () => void;
+      __tpCatalogBridgeHooksBound?: boolean;
+    };
+    if (w.__tpCatalogBridgeHooksBound) return;
+    w.__tpCatalogBridgeHooksBound = true;
+
+    const refreshFromNativeAndNotify = () => {
+      const count = this.hydrateFromNativeBridge();
+      const status = this.getNativeConnectionStatus();
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tp:v1-catalog-synced', {
+            detail: {
+              ok: true,
+              mode: 'native_bridge',
+              catalogCount: count || this.catalogMap.size,
+              nativeStatus: status,
+            },
+          })
+        );
+      } catch (_e) {}
+    };
+
+    const prevOnSynced = w.__tpOnCatalogSynced;
+    w.__tpOnCatalogSynced = () => {
+      refreshFromNativeAndNotify();
+      if (typeof prevOnSynced === 'function') {
+        try { prevOnSynced(); } catch (_e) {}
+      }
+    };
+
+    const prevOnPaired = w.__tpOnNativePaired;
+    w.__tpOnNativePaired = () => {
+      refreshFromNativeAndNotify();
+      if (typeof prevOnPaired === 'function') {
+        try { prevOnPaired(); } catch (_e) {}
+      }
+    };
+  }
+
   public async init(): Promise<void> {
     if (this.hydrated) return;
     if (this.initInFlight) {
@@ -944,6 +1216,11 @@ export class TelePortCatalogSyncEngine {
     const task = (async () => {
       await this.keyring.init();
       await this.hydrateFromIndexedDb();
+      if (this.isNativeBridgeActive()) {
+        // Native Android SQLite/Keystore is authoritative inside APK (no Split-Brain!)
+        this.hydrateFromNativeBridge();
+        this.bindNativeBridgeRefreshHooks();
+      }
       this.bindLifecycleAndResilienceHooks();
       this.hydrated = true;
     })();
@@ -1052,6 +1329,11 @@ export class TelePortCatalogSyncEngine {
     await this.init();
     this.mountResilienceUiBanners(features);
 
+    const nativeStatus = this.getNativeConnectionStatus();
+    if (this.isNativeBridgeActive() && nativeStatus?.paired) {
+      this.hydrateFromNativeBridge();
+    }
+
     const reachable = await this.probeWorkerReachability();
     if (!reachable) {
       return {
@@ -1067,18 +1349,22 @@ export class TelePortCatalogSyncEngine {
 
     let syncResult: CatalogSyncResult | undefined;
     try {
-      if (this.keyring.getHighestSeenKeyVersion() >= 1 || this.keyring.getSessionToken()) {
+      if (
+        (this.isNativeBridgeActive() && nativeStatus?.paired) ||
+        this.keyring.getHighestSeenKeyVersion() >= 1 ||
+        this.keyring.getSessionToken()
+      ) {
         syncResult = await this.syncCatalogDelta();
       }
     } catch (_err) {
-      // Non-fatal: local IndexedDB catalog remains usable
+      // Non-fatal: local catalog remains usable
     }
 
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       void this.pullUserStateOnce().catch(() => {});
     }
 
-    return {
+    const result: BootstrapCatalogResult = {
       ok: true,
       mode: 'online',
       workerReachable: true,
@@ -1088,6 +1374,18 @@ export class TelePortCatalogSyncEngine {
       watchlistCount: this.getActiveWatchlist().length,
       syncResult,
     };
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('tp:v1-catalog-synced', { detail: result }));
+        const w = window as unknown as {
+          __onTelePortV1CatalogSynced?: (res: BootstrapCatalogResult) => void;
+        };
+        if (typeof w.__onTelePortV1CatalogSynced === 'function') {
+          w.__onTelePortV1CatalogSynced(result);
+        }
+      } catch (_e) {}
+    }
+    return result;
   }
 
   // --------------------------------------------------------------------------
@@ -1122,7 +1420,18 @@ export class TelePortCatalogSyncEngine {
     if (meta.title) parts.push(String(meta.title));
     if (meta.original_title) parts.push(String(meta.original_title));
     if (Array.isArray(meta.alt_titles)) parts.push(...meta.alt_titles.map(String));
-    if (meta.year) parts.push(String(meta.year));
+    const rawMeta = meta as Record<string, unknown>;
+    const resolvedYear = String(
+      meta.year ||
+        rawMeta.release_year ||
+        String(rawMeta.release_date || rawMeta.first_air_date || '').slice(0, 4) ||
+        ''
+    ).trim();
+    if (resolvedYear && /^\d{4}$/.test(resolvedYear)) {
+      parts.push(resolvedYear);
+    } else if (meta.year) {
+      parts.push(String(meta.year));
+    }
     if (typeof meta.genres === 'string') {
       parts.push(meta.genres);
     } else if (Array.isArray(meta.genres)) {
@@ -1179,6 +1488,32 @@ export class TelePortCatalogSyncEngine {
   ): Promise<CatalogSyncResult> {
     await this.init();
 
+    // Android APK Native Bridge: delegate delta sync to native TeleportLocalCatalogDb/KeystoreVault
+    // so zero duplicate WebView pairing is required!
+    const nativeBridge = this.getNativeBridge();
+    const nativeStatus = this.getNativeConnectionStatus();
+    if (nativeBridge && nativeStatus?.paired) {
+      try {
+        if (typeof nativeBridge.triggerCatalogDeltaSync === 'function') {
+          nativeBridge.triggerCatalogDeltaSync();
+        }
+      } catch (_e) {}
+      const count = this.hydrateFromNativeBridge();
+      const freshStatus = this.getNativeConnectionStatus() || nativeStatus;
+      return {
+        ok: true,
+        offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+        notModified: false,
+        epochReset: false,
+        dbEpochId: String(freshStatus.db_epoch_id || ''),
+        upserted: count,
+        deleted: 0,
+        totalLocal: this.catalogMap.size,
+        cursorRev: Number(freshStatus.last_revision_id || 0),
+        cursorId: '',
+      };
+    }
+
     const limit = Math.max(10, Math.min(500, Number(opts.limit || DEFAULT_CATALOG_SYNC_LIMIT)));
     let cursorRev = opts.forceFull
       ? 0
@@ -1205,6 +1540,9 @@ export class TelePortCatalogSyncEngine {
           cursor_id: cursorId,
           limit: String(limit),
         });
+        if (dbEpochId) {
+          qs.set('db_epoch_id', dbEpochId);
+        }
         const url = `/api/catalog/sync?${qs.toString()}`;
 
         const res = await executeWithExponentialBackoff(
@@ -1225,6 +1563,13 @@ export class TelePortCatalogSyncEngine {
         );
 
         if (res.status === 304) {
+          const headerEpoch304 = String(res.headers.get('X-DB-Epoch-Id') || '').trim();
+          if (headerEpoch304 && dbEpochId && headerEpoch304 !== dbEpochId) {
+            const didReset = await this.handleEpochChangeIfNeeded(headerEpoch304);
+            if (didReset && epochRestartDepth < 1) {
+              return this._runCatalogDeltaSync({ ...opts, forceFull: false }, epochRestartDepth + 1);
+            }
+          }
           return {
             ok: true,
             offline: false,
@@ -1261,6 +1606,8 @@ export class TelePortCatalogSyncEngine {
         const payload = (await res.json().catch(() => null)) as {
           ok?: boolean;
           db_epoch_id?: string;
+          catalog_head_rev?: number;
+          head_etag?: string;
           current_key_version?: number;
           rows?: CatalogSyncRow[];
           items?: CatalogSyncRow[];
@@ -1273,6 +1620,8 @@ export class TelePortCatalogSyncEngine {
             media_id?: string;
             cursor_rev?: number;
             cursor_id?: string;
+            cursor_revision_id?: number;
+            cursor_media_id?: string;
           };
           etag?: string;
         } | null;
@@ -1304,16 +1653,20 @@ export class TelePortCatalogSyncEngine {
 
         const upserts: DecryptedCatalogEntry[] = [];
         const deletes: string[] = [];
+        let blockedByMissingKey = false;
 
         for (const row of rows) {
           if (!row || !row.media_id) continue;
           const mediaId = String(row.media_id);
           const revId = Number(row.revision_id || 0);
           const kv = Number(row.key_version || 1);
-          const isDeleted = Number(row.is_deleted) === 1 || row.is_deleted === true;
+          const isDeleted =
+            Number(row.is_deleted) === 1 ||
+            row.is_deleted === true ||
+            Number(row.deleted_at || 0) > 0;
 
           if (isDeleted) {
-            // Tombstone handling: immediately purge from IndexedDB & RAM
+            // Tombstone handling (is_deleted / deleted_at): immediately purge from IndexedDB & RAM
             deletes.push(mediaId);
             this.catalogMap.delete(mediaId);
             totalDeleted++;
@@ -1324,7 +1677,7 @@ export class TelePortCatalogSyncEngine {
             } catch (_missingKeyErr) {
               if (!envelopeRefreshAttempted) {
                 envelopeRefreshAttempted = true;
-                await this.keyring.refreshSelfEnvelopes().catch(() => false);
+                await this.keyring.refreshMyEnvelopes().catch(() => false);
                 try {
                   keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
                 } catch (_stillMissing) {
@@ -1333,34 +1686,38 @@ export class TelePortCatalogSyncEngine {
               }
             }
 
-            if (keyBytes) {
-              try {
-                const aad = buildCatalogAad(mediaId, kv);
-                const meta = await decryptGcmJson<CatalogMetaPayload>(
-                  keyBytes,
-                  row.encrypted_meta_b64u,
-                  aad
-                );
-                const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
-                const searchable = this.buildSearchableStrings(meta);
-                const entry: DecryptedCatalogEntry = {
-                  media_id: mediaId,
-                  tmdb_id: Number(row.tmdb_id || 0),
-                  media_type: row.media_type === 'tv' ? 'tv' : 'movie',
-                  revision_id: revId,
-                  key_version: kv,
-                  updated_at: Number(row.updated_at || Date.now()),
-                  meta,
-                  quality_badges,
-                  search_norm: searchable.norm,
-                  search_de_norm: searchable.deNorm,
-                };
-                upserts.push(entry);
-                this.catalogMap.set(mediaId, entry);
-                totalUpserted++;
-              } catch (_decryptErr) {
-                // Skip corrupted/unauthenticated row without crashing sync
-              }
+            if (!keyBytes) {
+              // Key-Rotation-Schutz: Cursor NIEMALS über eine Zeile mit unbekannter key_version vorschieben!
+              blockedByMissingKey = true;
+              break;
+            }
+
+            try {
+              const aad = buildCatalogAad(mediaId, kv);
+              const meta = await decryptGcmJson<CatalogMetaPayload>(
+                keyBytes,
+                row.encrypted_meta_b64u,
+                aad
+              );
+              const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
+              const searchable = this.buildSearchableStrings(meta);
+              const entry: DecryptedCatalogEntry = {
+                media_id: mediaId,
+                tmdb_id: Number(row.tmdb_id || 0),
+                media_type: row.media_type === 'tv' ? 'tv' : 'movie',
+                revision_id: revId,
+                key_version: kv,
+                updated_at: Number(row.updated_at || Date.now()),
+                meta,
+                quality_badges,
+                search_norm: searchable.norm,
+                search_de_norm: searchable.deNorm,
+              };
+              upserts.push(entry);
+              this.catalogMap.set(mediaId, entry);
+              totalUpserted++;
+            } catch (_decryptErr) {
+              // Skip corrupted/unauthenticated row without crashing sync
             }
           }
 
@@ -1377,13 +1734,25 @@ export class TelePortCatalogSyncEngine {
           await this.storage.applyCatalogBatch(upserts, deletes);
         }
 
+        if (blockedByMissingKey) {
+          // Nur bis zur letzten erfolgreich entschlüsselten Zeile speichern; Head-ETag verwerfen!
+          await Promise.all([
+            this.setMetaValue('catalog_cursor_rev', cursorRev),
+            this.setMetaValue('catalog_cursor_id', cursorId),
+            this.setMetaValue('catalog_etag', ''),
+          ]);
+          break;
+        }
+
         const nextRevFromServer =
           payload.next_cursor_rev ??
           payload.next_cursor?.revision_id ??
+          payload.next_cursor?.cursor_revision_id ??
           payload.next_cursor?.cursor_rev;
         const nextIdFromServer =
           payload.next_cursor_id ??
           payload.next_cursor?.media_id ??
+          payload.next_cursor?.cursor_media_id ??
           payload.next_cursor?.cursor_id;
 
         if (typeof nextRevFromServer === 'number' && Number.isSafeInteger(nextRevFromServer)) {
@@ -1391,6 +1760,18 @@ export class TelePortCatalogSyncEngine {
         }
         if (typeof nextIdFromServer === 'string') {
           cursorId = nextIdFromServer;
+        }
+
+        const hasMore =
+          typeof payload.has_more === 'boolean'
+            ? payload.has_more
+            : rows.length >= limit;
+
+        if (!hasMore && typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev)) {
+          if (payload.catalog_head_rev > cursorRev) {
+            cursorRev = payload.catalog_head_rev;
+            cursorId = '';
+          }
         }
 
         await Promise.all([
@@ -1403,15 +1784,20 @@ export class TelePortCatalogSyncEngine {
           savedEtag = nextEtag;
         }
 
-        const hasMore =
-          typeof payload.has_more === 'boolean'
-            ? payload.has_more
-            : rows.length >= limit;
-
         pageIndex++;
         if (!hasMore || rows.length === 0) {
-          if (savedEtag) {
-            await this.setMetaValue('catalog_etag', savedEtag);
+          const headRev =
+            typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev)
+              ? Math.max(cursorRev, payload.catalog_head_rev)
+              : cursorRev;
+          const canonicalHeadEtag = String(
+            payload.head_etag ||
+              (dbEpochId ? `W/"tp1-${dbEpochId}-${headRev}-head"` : '') ||
+              savedEtag
+          ).trim();
+          if (canonicalHeadEtag) {
+            savedEtag = canonicalHeadEtag;
+            await this.setMetaValue('catalog_etag', canonicalHeadEtag);
           }
           break;
         }
@@ -1485,20 +1871,36 @@ export class TelePortCatalogSyncEngine {
         continue;
       }
 
-      const matchesNfkd = qTokens.every((t) => entry.search_norm.includes(t));
+      const rawMeta = entry.meta as Record<string, unknown>;
+      const yearStr = String(
+        entry.meta.year ||
+          rawMeta.release_year ||
+          String(rawMeta.release_date || rawMeta.first_air_date || '').slice(0, 4) ||
+          ''
+      ).trim();
+      const origTitleNorm = normalizeSearchText(entry.meta.original_title || '');
+      const titleNorm = normalizeSearchText(entry.meta.title || '');
+      const combinedSearchNorm = yearStr && !entry.search_norm.includes(yearStr)
+        ? `${entry.search_norm} ${yearStr}`
+        : entry.search_norm;
+      const combinedSearchDeNorm = yearStr && !entry.search_de_norm.includes(yearStr)
+        ? `${entry.search_de_norm} ${yearStr}`
+        : entry.search_de_norm;
+
+      const matchesNfkd = qTokens.every((t) => combinedSearchNorm.includes(t));
       const matchesDe =
         !matchesNfkd &&
         qDeTokens.length > 0 &&
-        qDeTokens.every((t) => entry.search_de_norm.includes(t));
+        qDeTokens.every((t) => combinedSearchDeNorm.includes(t));
 
       if (!matchesNfkd && !matchesDe) continue;
 
-      const titleNorm = normalizeSearchText(entry.meta.title || '');
       let score = 10;
-      if (titleNorm === qNorm) score += 1000;
-      else if (titleNorm.startsWith(qNorm)) score += 500;
-      else if (titleNorm.includes(qNorm)) score += 250;
-      else if (entry.search_norm.includes(qNorm)) score += 120;
+      if (titleNorm === qNorm || (origTitleNorm && origTitleNorm === qNorm)) score += 1000;
+      else if (titleNorm.startsWith(qNorm) || (origTitleNorm && origTitleNorm.startsWith(qNorm))) score += 500;
+      else if (titleNorm.includes(qNorm) || (origTitleNorm && origTitleNorm.includes(qNorm))) score += 250;
+      else if (yearStr && yearStr === qNorm) score += 200;
+      else if (combinedSearchNorm.includes(qNorm)) score += 120;
       else if (matchesDe) score += 80;
       score += Math.min(10, Number(entry.meta.vote_average || 0));
 
@@ -1513,8 +1915,47 @@ export class TelePortCatalogSyncEngine {
     return Array.from(this.catalogMap.values());
   }
 
+  public getAllCatalogItems(): DecryptedCatalogEntry[] {
+    return this.getAllLocalCatalogItems();
+  }
+
   public getLocalCatalogEntry(mediaId: string): DecryptedCatalogEntry | null {
-    return this.catalogMap.get(String(mediaId)) || null;
+    const cleanId = String(mediaId || '').trim();
+    if (!cleanId) return null;
+    const direct = this.catalogMap.get(cleanId);
+    if (direct) return direct;
+    if (cleanId.startsWith('tv_')) {
+      const alt = this.catalogMap.get(`s_${cleanId.slice(3)}`);
+      if (alt) return alt;
+    }
+    if (cleanId.startsWith('s_')) {
+      const alt = this.catalogMap.get(`tv_${cleanId.slice(2)}`);
+      if (alt) return alt;
+    }
+    // Live fallback to native Android SQLite catalog if not yet hydrated in RAM
+    const bridge = this.getNativeBridge();
+    if (bridge && typeof bridge.getLocalMediaDetail === 'function') {
+      const candidates = [cleanId];
+      if (cleanId.startsWith('s_')) candidates.push(`tv_${cleanId.slice(2)}`);
+      else if (cleanId.startsWith('tv_')) candidates.push(`s_${cleanId.slice(3)}`);
+      for (const cand of candidates) {
+        try {
+          const parsed = JSON.parse(bridge.getLocalMediaDetail(cand) || '{}') as Record<string, unknown>;
+          if (parsed && parsed.ok) {
+            const entry = this.convertNativeRowToCatalogEntry(parsed);
+            if (entry) {
+              this.catalogMap.set(entry.media_id, entry);
+              return entry;
+            }
+          }
+        } catch (_e) {}
+      }
+    }
+    return null;
+  }
+
+  public getCatalogItem(mediaId: string): DecryptedCatalogEntry | null {
+    return this.getLocalCatalogEntry(mediaId);
   }
 
   public getLocalCatalogEntryByTmdb(
@@ -1582,6 +2023,80 @@ export class TelePortCatalogSyncEngine {
         selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
         error: 'Ungültige media_id.',
       };
+    }
+
+    // Native Bridge First (Android APK): read decrypted `media_sources` from TeleportLocalCatalogDb/KeystoreVault
+    // without requiring duplicate WebView pairing!
+    const nativeBridge = this.getNativeBridge();
+    if (nativeBridge) {
+      const idCandidates = [cleanMediaId];
+      if (cleanMediaId.startsWith('s_')) idCandidates.push(`tv_${cleanMediaId.slice(2)}`);
+      else if (cleanMediaId.startsWith('tv_')) idCandidates.push(`s_${cleanMediaId.slice(3)}`);
+
+      for (const candId of idCandidates) {
+        try {
+          let nativeSources: StreamSourceManifestItem[] = [];
+          let nativeRev = 0;
+          let nativeKv = 1;
+
+          if (typeof nativeBridge.getLocalMediaSources === 'function') {
+            const rawSrc = JSON.parse(
+              nativeBridge.getLocalMediaSources(candId, normSeason, normEpisode) || '{}'
+            ) as { ok?: boolean; revision_id?: number; key_version?: number; sources?: StreamSourceManifestItem[] };
+            if (rawSrc && Array.isArray(rawSrc.sources) && rawSrc.sources.length > 0) {
+              nativeSources = rawSrc.sources;
+              nativeRev = Number(rawSrc.revision_id || 0);
+              nativeKv = Number(rawSrc.key_version || 1);
+            }
+          }
+          if (nativeSources.length === 0 && typeof nativeBridge.getLocalMediaDetail === 'function') {
+            const rawDetail = JSON.parse(nativeBridge.getLocalMediaDetail(candId) || '{}') as {
+              ok?: boolean;
+              episodes_sources?: Array<{
+                season?: number;
+                episode?: number;
+                revision_id?: number;
+                key_version?: number;
+                sources?: StreamSourceManifestItem[];
+              }>;
+            };
+            const epList = Array.isArray(rawDetail?.episodes_sources) ? rawDetail.episodes_sources : [];
+            const match =
+              epList.find(
+                (ep) => Number(ep.season || 0) === normSeason && Number(ep.episode || 0) === normEpisode
+              ) || (normSeason === 0 && normEpisode === 0 ? epList[0] : undefined);
+            if (match && Array.isArray(match.sources) && match.sources.length > 0) {
+              nativeSources = match.sources;
+              nativeRev = Number(match.revision_id || 0);
+              nativeKv = Number(match.key_version || 1);
+            }
+          }
+
+          if (nativeSources.length > 0) {
+            const parsedTmdbId = Number(candId.replace(/^[a-z]+_/i, '')) || 0;
+            const manifest: DecryptedSourcesManifest = {
+              schema_version: 1,
+              tmdb_id: parsedTmdbId,
+              season: normSeason,
+              episode: normEpisode,
+              sources: nativeSources,
+            };
+            const selection = selectPreferredStreamSource(nativeSources, prefs);
+            return {
+              ok: true,
+              media_id: candId,
+              season: normSeason,
+              episode: normEpisode,
+              revision_id: nativeRev,
+              key_version: nativeKv,
+              manifest,
+              selection,
+            };
+          }
+        } catch (_nativeErr) {
+          // Fall through to network fetch if native DB has no cached source for this episode
+        }
+      }
     }
 
     const qs = new URLSearchParams({
@@ -2353,7 +2868,16 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      record.revision_id = Number(data.revision_id ?? record.revision_id + 1);
+      const newRevisionId = Number(data.revision_id ?? record.revision_id + 1);
+      const latest = this.watchlistMap.get(record.watchlist_key);
+      if (latest && latest !== record && latest.updated_at > record.updated_at) {
+        // Während des Netzwerklaufs wurde lokal ein neuerer Watchlist-Stand gespeichert -> niemals überschreiben!
+        latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        this.watchlistMap.set(latest.watchlist_key, latest);
+        await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
+        return true;
+      }
+      record.revision_id = newRevisionId;
       record.key_version = kv;
       record.dirty = false;
       record.pending_encrypted_b64u = undefined;
@@ -2523,7 +3047,13 @@ export class TelePortCatalogSyncEngine {
         const local = this.progressMap.get(key);
         const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
 
-        if (!local || !local.dirty || srvTs >= local.updated_at) {
+        const shouldApplyServerProgress =
+          !local ||
+          (local.dirty
+            ? srvTs >= local.updated_at
+            : srvTs > local.updated_at || revId > local.revision_id);
+
+        if (shouldApplyServerProgress) {
           const merged: WatchProgressRecord = {
             progress_key: key,
             profile_id: profileId,
@@ -2540,7 +3070,7 @@ export class TelePortCatalogSyncEngine {
           this.progressMap.set(key, merged);
           await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, merged);
           progressMerged++;
-        } else {
+        } else if (local && local.dirty) {
           // Local dirty record is newer: rebase its revision_id for next flush
           local.revision_id = Math.max(local.revision_id, revId);
           await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, local);
@@ -2568,7 +3098,13 @@ export class TelePortCatalogSyncEngine {
         const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
         const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
 
-        if (!local || !local.dirty || srvTs >= local.updated_at) {
+        const shouldApplyServerWatchlist =
+          !local ||
+          (local.dirty
+            ? srvTs >= local.updated_at
+            : srvTs > local.updated_at || revId > local.revision_id);
+
+        if (shouldApplyServerWatchlist) {
           const merged: WatchlistRecord = {
             watchlist_key: key,
             profile_id: profileId,
@@ -2584,7 +3120,7 @@ export class TelePortCatalogSyncEngine {
           this.watchlistMap.set(key, merged);
           await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, merged);
           watchlistMerged++;
-        } else {
+        } else if (local && local.dirty) {
           local.revision_id = Math.max(local.revision_id, revId);
           await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, local);
         }
@@ -2826,6 +3362,71 @@ export class TelePortCatalogSyncEngine {
     const w = window as unknown as { __restoreLastFocus?: () => boolean };
     w.__restoreLastFocus = () => this.restoreLastFocus();
   }
+}
+
+export function ensureSecureContextBootGuard(): boolean {
+  if (typeof window === 'undefined') return true;
+  const hasSecureWebCrypto = Boolean(window.isSecureContext && window.crypto && window.crypto.subtle);
+  if (hasSecureWebCrypto) return true;
+
+  if (typeof document !== 'undefined' && !document.getElementById('tpSecureContextGuardModal')) {
+    const mountGuard = () => {
+      if (!document.body || document.getElementById('tpSecureContextGuardModal')) return;
+      const backdrop = document.createElement('div');
+      backdrop.id = 'tpSecureContextGuardModal';
+      backdrop.setAttribute('role', 'alertdialog');
+      backdrop.setAttribute('aria-modal', 'true');
+      backdrop.style.cssText =
+        'position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.92);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
+
+      const card = document.createElement('div');
+      card.style.cssText =
+        'max-width:460px;width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(248,113,113,0.55);border-radius:16px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,0.7);font-family:system-ui,-apple-system,sans-serif;';
+
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:18px;font-weight:800;margin-bottom:10px;color:#f87171;';
+      title.textContent = 'HTTPS-Verbindung erforderlich';
+
+      const msg = document.createElement('p');
+      msg.style.cssText = 'font-size:14px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;';
+      msg.textContent =
+        'TelePort nutzt Ende-zu-Ende-Verschlüsselung (WebCrypto / crypto.subtle), die Browser aus Sicherheitsgründen nur über HTTPS (oder localhost) freigeben. Bitte öffne diese Seite über https:// statt über unverschlüsseltes HTTP.';
+
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;';
+
+      if (window.location && window.location.protocol === 'http:' && window.location.host) {
+        const httpsLink = document.createElement('a');
+        httpsLink.href =
+          'https://' + window.location.host + window.location.pathname + window.location.search + window.location.hash;
+        httpsLink.textContent = 'Mit HTTPS öffnen';
+        httpsLink.style.cssText =
+          'display:inline-flex;align-items:center;text-decoration:none;background:#0ea5e9;color:#082f49;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;';
+        actions.appendChild(httpsLink);
+      }
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.textContent = 'Verstanden';
+      dismissBtn.style.cssText =
+        'background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;';
+      dismissBtn.addEventListener('click', () => backdrop.remove());
+      actions.appendChild(dismissBtn);
+
+      card.appendChild(title);
+      card.appendChild(msg);
+      card.appendChild(actions);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+    };
+
+    if (document.body) {
+      mountGuard();
+    } else {
+      document.addEventListener('DOMContentLoaded', mountGuard, { once: true });
+    }
+  }
+  return false;
 }
 
 export const TelePortCatalog = new TelePortCatalogSyncEngine(TelePortKeyring);

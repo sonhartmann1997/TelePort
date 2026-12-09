@@ -3042,6 +3042,19 @@
           throw new Error("Bitte zuerst deinen lokalen TMDB_API_KEY oben im V1-Importer speichern.");
         }
 
+        if (
+          typeof window !== "undefined" &&
+          window.TelePortAdmin &&
+          typeof window.TelePortAdmin.isAdminKeyUnlockedInRam === "function" &&
+          window.TelePortAdmin.isAdminKeyUnlockedInRam() &&
+          typeof window.TelePortAdmin.ensureGenesisLiveAppKeyV1 === "function"
+        ) {
+          const genRes = await window.TelePortAdmin.ensureGenesisLiveAppKeyV1();
+          if (genRes && genRes.bootstrapped) {
+            pushV1E2eLogClient("🔑 Genesis Live-App-Key v1 lokal erzeugt und für " + genRes.grantedDevicesCount + " verifizierte(s) Admin-Gerät(e) freigegeben.");
+          }
+        }
+
         const activeKey = getActiveLiveAppKeyForV1ImportClient();
         s.keyVersion = activeKey.keyVersion;
         s.normalizedChannelId = normChannelId;
@@ -3526,8 +3539,11 @@
           barLabel = "Phase 2/3 AES-256-GCM: " + s.encryptedDone + " / " + s.encryptedTotal + " (" + barPct + "%)";
         } else if (s.phase === "uploading" || s.phase === "paused" || s.phase === "done") {
           barPct = s.totalBatches > 0 ? Math.round((s.batchCursor / s.totalBatches) * 100) : (s.phase === "done" ? 100 : 0);
-          barLabel = (s.phase === "done" ? "✅ Abgeschlossen: " : s.phase === "paused" ? "⏸️ Pausiert: " : "Phase 3/3 Upload (≤128 KB): ") +
-            "Batch " + s.batchCursor + " / " + s.totalBatches + " (" + barPct + "%)";
+          const totalEntriesToUpload = Number(s.catalogCount || 0) + Number(s.sourcesCount || 0);
+          const uploadedEntriesSoFar = Number(s.uploadedCatalogCount || 0) + Number(s.uploadedSourcesCount || 0);
+          const entriesSuffix = totalEntriesToUpload > 0 ? (" · " + uploadedEntriesSoFar + "/" + totalEntriesToUpload + " Einträge") : "";
+          barLabel = (s.phase === "done" ? "✅ Abgeschlossen: " : s.phase === "paused" ? "⏸️ Pausiert: " : "Phase 3/3 Upload (≤32 Einträge · ≤128 KB): ") +
+            "Batch " + s.batchCursor + " / " + s.totalBatches + entriesSuffix + " (" + barPct + "%)";
         }
 
         const normChanDisplay = activeChan || s.normalizedChannelId || "wird aus result.json erkannt";
@@ -3543,7 +3559,7 @@
                 (isAdminUnlocked ? '✍️ Ed25519 entsperrt' : '🔒 Ed25519 gesperrt') +
               '</span>' +
             '</div>' +
-            '<div style="font-size:10.5px;color:#94a3b8">Passthrough <code>stream_enc:null</code> · ≤22 TMDb/s · ≤128 KB Batch · ≤80 KB SQL</div>' +
+            '<div style="font-size:10.5px;color:#94a3b8">Passthrough <code>stream_enc:null</code> · ≤22 TMDb/s · ≤32 Einträge / ≤128 KB Batch · ≤80 KB SQL</div>' +
           '</div>' +
 
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-bottom:10px">' +
@@ -3573,7 +3589,7 @@
           '<div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-bottom:9px">' +
             (!s.running ? (
               '<button type="button" class="btn green" style="padding:6px 11px;font-size:11.5px" ' + (!hasEntries ? 'disabled ' : '') + 'onclick="startOrResumeV1E2eImportClient(false)">' +
-                (hasResumeCp ? ('▶️ V1-Upload fortsetzen (Batch ' + (Number(cp.batchCursor) + 1) + '/' + Number(cp.totalBatches) + ')') : '🔐 V1 E2E-Upload starten (≤128 KB Batches)') +
+                (hasResumeCp ? ('▶️ V1-Upload fortsetzen (Batch ' + (Number(cp.batchCursor) + 1) + '/' + Number(cp.totalBatches) + ')') : '🔐 V1 E2E-Upload starten (≤32 Einträge / ≤128 KB)') +
               '</button>'
             ) : (
               '<button type="button" class="btn amber" style="padding:6px 11px;font-size:11.5px" onclick="pauseV1E2eImportClient()">⏸️ Pausieren</button>'
@@ -3595,9 +3611,9 @@
           '</div>' +
 
           '<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">' +
-            '<span>📚 Katalog: <b style="color:#34d399">' + s.catalogCount + '</b></span>' +
-            '<span>🎞️ Quellen-Manifeste: <b style="color:#38bdf8">' + s.sourcesCount + '</b></span>' +
-            '<span>📦 Max-Batch: <b style="color:#a5b4fc">' + (s.maxBatchBytes > 0 ? ((s.maxBatchBytes / 1024).toFixed(1) + ' KB') : '—') + '</b> / 128 KB</span>' +
+            '<span>📚 Katalog: <b style="color:#34d399">' + (s.uploadedCatalogCount > 0 ? (s.uploadedCatalogCount + '/' + s.catalogCount) : s.catalogCount) + '</b></span>' +
+            '<span>🎞️ Quellen-Manifeste: <b style="color:#38bdf8">' + (s.uploadedSourcesCount > 0 ? (s.uploadedSourcesCount + '/' + s.sourcesCount) : s.sourcesCount) + '</b></span>' +
+            '<span>📦 Batches: <b style="color:#a5b4fc">' + s.batchCursor + '/' + s.totalBatches + '</b> · Max <b style="color:#a5b4fc">' + (s.maxBatchBytes > 0 ? ((s.maxBatchBytes / 1024).toFixed(1) + ' KB') : '—') + '</b> / 128 KB</span>' +
             (s.lastSqlExport ? ('<span>💾 SQL: <b style="color:#34d399">' + s.lastSqlExport.statementCount + ' Stmts</b> (max ' + (s.lastSqlExport.maxStatementBytes / 1024).toFixed(1) + ' KB · ≤' + s.lastSqlExport.maxValuesPerStatement + ' Werte)</span>') : '') +
           '</div>' +
 

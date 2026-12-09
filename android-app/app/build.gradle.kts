@@ -18,7 +18,7 @@ android {
 
     defaultConfig {
         applicationId = "com.teleport.app"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
@@ -95,6 +95,5 @@ dependencies {
     implementation("io.coil-kt:coil:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.github.tdlib-android:core:0.1.4")
-    implementation("io.github.tdlib-android:ktx:0.1.4")
     testImplementation("junit:junit:4.13.2")
 }

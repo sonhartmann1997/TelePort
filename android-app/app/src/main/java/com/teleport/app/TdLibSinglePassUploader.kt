@@ -55,9 +55,9 @@ import kotlin.math.min
  */
 class TdLibSinglePassUploader(
     context: Context,
-    private val tdLibManager: TdLibManager = TdLibManager.getInstance(context),
-    private val authClient: TeleportAuthClient = TeleportAuthClient(context, TeleportKeystoreVault(context)),
-    private val keystoreVault: TeleportKeystoreVault = TeleportKeystoreVault(context)
+    private val tdLibManager: TdLibManager = TelePortApplication.from(context).tdLibManager,
+    private val authClient: TeleportAuthClient = TelePortApplication.from(context).authClient,
+    private val keystoreVault: TeleportKeystoreVault = TelePortApplication.from(context).keystoreVault
 ) {
 
     companion object {
@@ -67,6 +67,7 @@ class TdLibSinglePassUploader(
          */
         const val CHUNK_SIZE_BYTES: Long = 200L * 1024L * 1024L // 209,715,200 bytes
         const val IO_BUFFER_BYTES: Int = 256 * 1024 // 256 KB aligned streaming buffer
+        const val CHECKPOINT_FINGERPRINT_BYTES: Int = 64 * 1024 // First 64 KB SHA-256 nonce-reuse guard
 
         private const val MIN_INTER_PART_PAUSE_MS = 3_000L
         private const val MAX_INTER_PART_PAUSE_MS = 6_000L
@@ -86,6 +87,57 @@ class TdLibSinglePassUploader(
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TG_URI_REGEX = Regex("^tg://(-100\\d+)/(\\d+)$")
+
+        /**
+         * Zero-Knowledge staging filename (`tp_<16_random_hex>.bin`):
+         * Strictly cryptographically random without movie title, TMDB ID, or chunk index.
+         */
+        fun generateZeroKnowledgeStagingFilename(): String {
+            return "tp_${TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(8))}.bin"
+        }
+
+        /**
+         * Verifies that a persisted resume checkpoint matches the exact source `(sourceSize, first64KbSha256)`.
+         * Prevents AES-256-CTR `(stream_key, stream_iv)` nonce reuse if a file was replaced or modified in place.
+         */
+        fun isCheckpointCompatibleWithSource(
+            checkpoint: UploadResumeCheckpoint,
+            sourceSize: Long,
+            first64KbSha256: String
+        ): Boolean {
+            if (sourceSize <= 0L) return false
+            val expectedHash = first64KbSha256.trim()
+            val storedHash = checkpoint.first64KbSha256.trim()
+            if (expectedHash.isEmpty() || storedHash.isEmpty()) return false
+            return checkpoint.totalSize == sourceSize &&
+                storedHash.equals(expectedHash, ignoreCase = true)
+        }
+
+        /**
+         * Deterministic SHA-256 fingerprint for Mode B Telegram mirror sources over their immutable chunk descriptors.
+         */
+        fun computeModeBSourceFingerprint(
+            chunks: List<UnencryptedTelegramSourceChunk>,
+            totalSize: Long
+        ): String {
+            val canonical = buildString {
+                append("mode_b|")
+                append(totalSize)
+                for (c in chunks.sortedBy { it.offset }) {
+                    append('|')
+                    append(c.uri.trim())
+                    append(':')
+                    append(c.channelId)
+                    append(':')
+                    append(c.botApiMsgId)
+                    append(':')
+                    append(c.offset)
+                    append(':')
+                    append(c.size)
+                }
+            }
+            return TeleportCrypto.sha256Hex(canonical.toByteArray(Charsets.UTF_8))
+        }
 
         /**
          * Creates the SAF file-picker intent (`Intent.ACTION_OPEN_DOCUMENT`) for Mode A.
@@ -232,6 +284,18 @@ class TdLibSinglePassUploader(
     }
 
     /**
+     * Thrown right before `POST /api/v1/admin/batch` if all Telegram 200-MB parts are uploaded and
+     * persisted in the encrypted checkpoint, while the Admin Ed25519 passphrase vault is locked in RAM.
+     */
+    class AdminVaultLockedPendingCommitException(
+        val jobId: String,
+        val mediaId: String,
+        val totalParts: Int
+    ) : IllegalStateException(
+        "Alle Telegram-Parts hochgeladen – bitte Admin-Tresor entsperren für Katalog-Commit (Job: $jobId, Media: $mediaId, Parts: $totalParts)."
+    )
+
+    /**
      * Encrypted resume checkpoint stored strictly inside `context.noBackupFilesDir` after every confirmed 200-MB part.
      */
     data class UploadResumeCheckpoint(
@@ -246,6 +310,7 @@ class TdLibSinglePassUploader(
         val episode: Int,
         val sourceId: String,
         val totalSize: Long,
+        val first64KbSha256: String = "",
         val streamKeyB64u: String,
         val streamIvB64u: String,
         val origMimeType: String,
@@ -262,8 +327,44 @@ class TdLibSinglePassUploader(
         val legacySourceIdForMirror: String?,
         val legacySourceChunks: List<UnencryptedTelegramSourceChunk>,
         val confirmedChunks: List<UploadedChunkRecord>,
-        val updatedAtMs: Long = System.currentTimeMillis()
+        val updatedAtMs: Long = System.currentTimeMillis(),
+        val maxRateKbps: Int = 0,
+        val clientBaseRevisionId: Long = 0L
     ) {
+        fun toUploadJobSpec(rateLimitOverrideKbps: Int? = null): UploadJobSpec {
+            val effectiveRate = rateLimitOverrideKbps ?: maxRateKbps
+            return UploadJobSpec(
+                jobId = jobId,
+                sourceMode = sourceMode,
+                safUri = if (sourceMode == SourceMode.MODE_A_LOCAL_SAF && uri.isNotBlank()) {
+                    Uri.parse(uri)
+                } else {
+                    null
+                },
+                targetChannelId = targetChannelId,
+                mediaId = mediaId,
+                tmdbId = tmdbId,
+                mediaType = mediaType,
+                season = season,
+                episode = episode,
+                origMimeType = origMimeType,
+                resolution = resolution,
+                hdr = hdr,
+                codec = codec,
+                languages = languages,
+                zone = zone,
+                accountSlot = accountSlot,
+                dcId = dcId,
+                targetReplicas = targetReplicas,
+                catalogMetaPlainJson = catalogMetaPlainJson,
+                existingSourcesArrayPlainJson = existingUnencryptedSourcesJson,
+                legacySourceIdForMirror = legacySourceIdForMirror,
+                legacySourceChunks = legacySourceChunks,
+                legacyTotalSize = totalSize,
+                maxRateKbps = effectiveRate.coerceAtLeast(0),
+                clientBaseRevisionId = clientBaseRevisionId
+            )
+        }
         fun toJsonString(): String {
             val root = JSONObject().apply {
                 put("schema_version", 1)
@@ -278,6 +379,7 @@ class TdLibSinglePassUploader(
                 put("episode", episode)
                 put("source_id", sourceId)
                 put("total_size", totalSize)
+                put("first_64kb_sha256", first64KbSha256)
                 put("stream_key", streamKeyB64u)
                 put("stream_iv", streamIvB64u)
                 put("orig_mime_type", origMimeType)
@@ -299,6 +401,8 @@ class TdLibSinglePassUploader(
                     confirmedChunks.sortedBy { it.chunkIndex }.forEach { put(it.toCheckpointJson()) }
                 })
                 put("updated_at_ms", updatedAtMs)
+                put("max_rate_kbps", maxRateKbps.coerceAtLeast(0))
+                put("client_base_revision_id", clientBaseRevisionId.coerceAtLeast(0L))
             }
             return root.toString()
         }
@@ -343,6 +447,7 @@ class TdLibSinglePassUploader(
                     episode = obj.optInt("episode", 0),
                     sourceId = obj.getString("source_id"),
                     totalSize = obj.getLong("total_size"),
+                    first64KbSha256 = obj.optString("first_64kb_sha256", "").trim(),
                     streamKeyB64u = obj.getString("stream_key"),
                     streamIvB64u = obj.getString("stream_iv"),
                     origMimeType = obj.optString("orig_mime_type", "video/mp4"),
@@ -359,7 +464,9 @@ class TdLibSinglePassUploader(
                     legacySourceIdForMirror = obj.optString("legacy_source_id_for_mirror", "").ifBlank { null },
                     legacySourceChunks = legacyChunks,
                     confirmedChunks = confirmed.sortedBy { it.chunkIndex },
-                    updatedAtMs = obj.optLong("updated_at_ms", System.currentTimeMillis())
+                    updatedAtMs = obj.optLong("updated_at_ms", System.currentTimeMillis()),
+                    maxRateKbps = obj.optInt("max_rate_kbps", 0).coerceAtLeast(0),
+                    clientBaseRevisionId = obj.optLong("client_base_revision_id", 0L).coerceAtLeast(0L)
                 )
             }
         }
@@ -881,11 +988,8 @@ class TdLibSinglePassUploader(
         require(spec.targetChannelId < 0L && channelStr.startsWith("-100")) {
             "Speicher-/Mirror-Kanal muss eine Supergroup-/Kanal-ID (-100...) sein (erhalten: ${spec.targetChannelId})."
         }
-        require(AdminLocalPassphraseVault.isUnlockedInRam()) {
-            "Admin-Ed25519-Key muss vor dem Upload lokal per Passphrase entsperrt sein."
-        }
 
-        // Ensure TDLib user session is started and ready
+        // Ensure TDLib user session is started and ready (do NOT block Telegram part uploads if Admin Vault is locked!)
         tdLibManager.ensureStarted()
         val authState = tdLibManager.authUiState.value
         require(authState is TdLibManager.AuthUiState.Ready) {
@@ -949,8 +1053,7 @@ class TdLibSinglePassUploader(
             // 1-Part Sliding Window: Ensure any leftover temporary .bin files in stagingDirectory are cleaned first
             sweepOrphanStagingFiles()
 
-            val randomHex = TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(12))
-            val stagingFile = File(stagingDirectory, "$randomHex.bin")
+            val stagingFile = File(stagingDirectory, generateZeroKnowledgeStagingFilename())
             tdLibManager.registerUploadStagingFile(stagingFile)
 
             try {
@@ -1036,6 +1139,15 @@ class TdLibSinglePassUploader(
                     tdLibManager.deleteTdFile(confirmedUpload.uploadedFileId)
                 }
 
+                val finalTdLibMsgId = confirmedUpload.tdlibServerMsgId
+                require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                    "Bit-Shift-Invariante vor Checkpoint-Speicherung verletzt: finalTdLibMsgId=$finalTdLibMsgId"
+                }
+                val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
+                require(validatedBotApiMsgId == confirmedUpload.botApiMsgId) {
+                    "Inkonsistente bot_api_message_id: erwartet $validatedBotApiMsgId, erhalten ${confirmedUpload.botApiMsgId}"
+                }
+
                 val chunkRecord = UploadedChunkRecord(
                     chunkIndex = partIndex,
                     uri = confirmedUpload.canonicalTgUri,
@@ -1043,8 +1155,8 @@ class TdLibSinglePassUploader(
                     offset = partGlobalOffset,
                     sha256 = partSha256Hex,
                     channelId = checkpoint.targetChannelId,
-                    botApiMessageId = confirmedUpload.botApiMsgId,
-                    tdlibMessageId = confirmedUpload.tdlibServerMsgId
+                    botApiMessageId = validatedBotApiMsgId,
+                    tdlibMessageId = finalTdLibMsgId
                 )
                 confirmedByIndex[partIndex] = chunkRecord
 
@@ -1088,6 +1200,16 @@ class TdLibSinglePassUploader(
             "Unvollständige Chunk-Liste (${finalOrderedChunks.size} / $totalParts Parts bestätigt)."
         }
 
+        // Background resilience: check Admin passphrase vault ONLY right before commit!
+        // All 200-MB parts are already uploaded and safely persisted in the encrypted checkpoint.
+        if (!AdminLocalPassphraseVault.isUnlockedInRam()) {
+            throw AdminVaultLockedPendingCommitException(
+                jobId = currentCheckpoint.jobId,
+                mediaId = currentCheckpoint.mediaId,
+                totalParts = totalParts
+            )
+        }
+
         onProgress?.invoke(
             UploadProgressStatus(
                 jobId = spec.jobId,
@@ -1106,7 +1228,7 @@ class TdLibSinglePassUploader(
         val commitResult = commitEncryptedCatalogAndSourcesToAdminBatch(
             checkpoint = currentCheckpoint,
             confirmedChunks = finalOrderedChunks,
-            clientBaseRevisionId = spec.clientBaseRevisionId
+            clientBaseRevisionId = if (spec.clientBaseRevisionId > 0L) spec.clientBaseRevisionId else currentCheckpoint.clientBaseRevisionId
         )
 
         // Delete encrypted checkpoint after successful POST /api/v1/admin/batch commit
@@ -1346,10 +1468,119 @@ class TdLibSinglePassUploader(
     // =========================================================================
 
     /**
+     * Fetches existing `media_sources` for `(mediaId, season, episode)` from the Worker via
+     * `GET /api/media/$mediaId/sources?season=$season&episode=$episode` and decrypts them with the
+     * matching `Live-App-Key`, falling back to `localDb.getMediaSourcesJson(...)` if offline/unavailable.
+     */
+    private suspend fun fetchAndDecryptExistingSourcesForMerge(
+        mediaId: String,
+        season: Int,
+        episode: Int,
+        localDb: TeleportLocalCatalogDb
+    ): List<JSONObject> {
+        val result = ArrayList<JSONObject>()
+        val seenIds = LinkedHashSet<String>()
+
+        fun absorbSourcesArray(arr: JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val sid = item.optString("source_id", "").trim()
+                if (sid.isNotEmpty()) {
+                    if (seenIds.add(sid)) {
+                        result.add(item)
+                    }
+                } else {
+                    result.add(item)
+                }
+            }
+        }
+
+        fun decryptRowAndAbsorb(rowObj: JSONObject) {
+            val encB64u = rowObj.optString("encrypted_sources_b64u", "").trim()
+            if (encB64u.isEmpty()) {
+                absorbSourcesArray(rowObj.optJSONArray("sources"))
+                return
+            }
+            val rowMediaId = rowObj.optString("media_id", mediaId).trim().ifEmpty { mediaId }
+            val rowSeason = rowObj.optInt("season", season).coerceAtLeast(0)
+            val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
+            val rowKv = rowObj.optInt("key_version", max(1, keystoreVault.getCurrentKeyVersion())).coerceAtLeast(1)
+            val appKey = keystoreVault.getLiveAppKey(rowKv) ?: return
+            try {
+                val aadPrimary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, rowKv)
+                val plain = try {
+                    TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadPrimary)
+                } catch (_e: Exception) {
+                    if (rowMediaId != mediaId) {
+                        val aadAlt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, rowKv)
+                        TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadAlt)
+                    } else {
+                        return
+                    }
+                }
+                val parsed = JSONObject(plain)
+                absorbSourcesArray(parsed.optJSONArray("sources"))
+            } catch (_e: Exception) {
+                // Skip unreadable envelope; fallback below will still merge local/checkpoint sources
+            } finally {
+                Arrays.fill(appKey, 0.toByte())
+            }
+        }
+
+        // 1. Primary: Fetch authoritative existing media_sources from Worker
+        try {
+            val activeBaseUrl = ServerConfigStore.getActiveUrl(appContext)?.trim().orEmpty()
+            val origin = ServerConfigStore.extractOrigin(activeBaseUrl)
+            if (!origin.isNullOrBlank() && !origin.contains("teleport.offline.local", ignoreCase = true)) {
+                val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${max(0, season)}&episode=${max(0, episode)}"
+                val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
+                    method = "GET",
+                    url = url,
+                    payload = null
+                )
+                if (resp.isSuccessful && resp.json != null) {
+                    val root = resp.json
+                    val topEnc = root.optString("encrypted_sources_b64u", "").trim()
+                    if (topEnc.isNotEmpty()) {
+                        decryptRowAndAbsorb(root)
+                    } else {
+                        val rowsArr = root.optJSONArray("items") ?: root.optJSONArray("sources")
+                        if (rowsArr != null) {
+                            for (i in 0 until rowsArr.length()) {
+                                val item = rowsArr.optJSONObject(i) ?: continue
+                                if (item.has("encrypted_sources_b64u")) {
+                                    decryptRowAndAbsorb(item)
+                                } else if (item.has("source_id") || item.has("chunks")) {
+                                    absorbSourcesArray(JSONArray().put(item))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_e: Exception) {
+            // Fall through to local catalogDb fallback
+        }
+
+        // 2. Fallback / Supplement: Merge cached decrypted media_sources from local catalogDb
+        if (result.isEmpty()) {
+            try {
+                val localJson = JSONObject(localDb.getMediaSourcesJson(mediaId, season, episode))
+                absorbSourcesArray(localJson.optJSONArray("sources"))
+            } catch (_e: Exception) {
+            }
+        }
+
+        return result
+    }
+
+    /**
      * Encrypts `media_catalog` and `media_sources` locally with `Live-App-Key` (`AES-256-GCM`, canonical AADs
-     * per `CONTRACT.md` §4.1 & §4.2), preserves any existing `stream_enc: null` fallback sources in Mode B,
-     * signs the batch payload with the Admin's locally unlocked Ed25519 key (`CONTRACT.md` §5.1.3),
-     * and commits atomically to `POST /api/v1/admin/batch`.
+     * per `CONTRACT.md` §4.1 & §4.2), merges existing qualities & `stream_enc: null` fallbacks in both
+     * Mode A and Mode B, preserves rich `catalogDb` metadata (`poster_path`, `backdrop_path`, `overview`,
+     * `episodes_index`), syncs server clock with 1x `401` retry, signs the batch payload with the Admin's
+     * locally unlocked Ed25519 key (`CONTRACT.md` §5.1.3), and commits atomically to `POST /api/v1/admin/batch`.
      */
     private suspend fun commitEncryptedCatalogAndSourcesToAdminBatch(
         checkpoint: UploadResumeCheckpoint,
@@ -1361,23 +1592,45 @@ class TdLibSinglePassUploader(
             ?: throw IllegalStateException(
                 "Kein Live-App-Key für key_version=$currentKeyVersion im lokalen Keystore-Tresor verfügbar."
             )
+        val localDb = TelePortApplication.from(appContext).catalogDb
 
         try {
             // 1. Build canonical encrypted_sources_b64u JSON (CONTRACT.md §2)
-            // In Mode B, append the new aes-256-ctr source in addition to existing stream_enc: null sources!
+            //    Merge remote/local existing media_sources AND checkpoint's existingUnencryptedSourcesJson
+            //    so existing qualities and `stream_enc: null` fallbacks are always preserved!
             val mergedSourcesArray = JSONArray()
+            val mergedSourceIds = LinkedHashSet<String>()
+
+            fun appendExistingSource(item: JSONObject) {
+                val itemSourceId = item.optString("source_id", "").trim()
+                if (itemSourceId == checkpoint.sourceId) return
+                if (itemSourceId.isNotEmpty()) {
+                    if (mergedSourceIds.add(itemSourceId)) {
+                        mergedSourcesArray.put(item)
+                    }
+                } else {
+                    mergedSourcesArray.put(item)
+                }
+            }
+
             if (checkpoint.existingUnencryptedSourcesJson.isNotBlank()) {
                 try {
                     val existingArr = JSONArray(checkpoint.existingUnencryptedSourcesJson)
                     for (i in 0 until existingArr.length()) {
-                        val item = existingArr.optJSONObject(i) ?: continue
-                        val itemSourceId = item.optString("source_id", "")
-                        if (itemSourceId != checkpoint.sourceId) {
-                            mergedSourcesArray.put(item)
-                        }
+                        existingArr.optJSONObject(i)?.let { appendExistingSource(it) }
                     }
                 } catch (_e: Exception) {
                 }
+            }
+
+            val fetchedExistingSources = fetchAndDecryptExistingSourcesForMerge(
+                mediaId = checkpoint.mediaId,
+                season = checkpoint.season,
+                episode = checkpoint.episode,
+                localDb = localDb
+            )
+            for (existingSrc in fetchedExistingSources) {
+                appendExistingSource(existingSrc)
             }
 
             val newEncryptedSourceObj = JSONObject().apply {
@@ -1425,6 +1678,7 @@ class TdLibSinglePassUploader(
             )
 
             // 2. Build canonical encrypted_meta_b64u for media_catalog (CONTRACT.md §4.1)
+            //    Preserve rich catalogDb metadata (`poster_path`, `backdrop_path`, `overview`, `episodes_index`, etc.)!
             val normalizedBatchMediaType = if (
                 checkpoint.mediaType.equals("tv", ignoreCase = true) ||
                 checkpoint.mediaType.equals("series", ignoreCase = true)
@@ -1433,14 +1687,144 @@ class TdLibSinglePassUploader(
             } else {
                 "movie"
             }
-            val catalogPlainJson = checkpoint.catalogMetaPlainJson.ifBlank {
-                JSONObject().apply {
-                    put("schema_version", 1)
-                    put("media_id", checkpoint.mediaId)
-                    put("tmdb_id", checkpoint.tmdbId)
-                    put("media_type", normalizedBatchMediaType)
-                }.toString()
+            val baseMetaObj = JSONObject()
+            try {
+                val existingLocalMeta = localDb.getDecryptedMetaJsonObject(checkpoint.mediaId)
+                if (existingLocalMeta != null) {
+                    val keysIter = existingLocalMeta.keys()
+                    while (keysIter.hasNext()) {
+                        val k = keysIter.next()
+                        baseMetaObj.put(k, existingLocalMeta.get(k))
+                    }
+                }
+            } catch (_e: Exception) {}
+
+            val incomingMetaObj = if (checkpoint.catalogMetaPlainJson.isNotBlank()) {
+                try { JSONObject(checkpoint.catalogMetaPlainJson) } catch (_e: Exception) { null }
+            } else {
+                null
             }
+            if (incomingMetaObj != null) {
+                val keysIter = incomingMetaObj.keys()
+                while (keysIter.hasNext()) {
+                    val k = keysIter.next()
+                    if (k == "episodes_index") continue
+                    val v = incomingMetaObj.opt(k)
+                    val isMeaningful = when {
+                        v == null || v == JSONObject.NULL -> false
+                        v is String -> v.trim().isNotEmpty()
+                        v is JSONArray -> v.length() > 0
+                        v is JSONObject -> v.length() > 0
+                        else -> v.toString().isNotBlank()
+                    }
+                    if (isMeaningful) {
+                        baseMetaObj.put(k, v)
+                    }
+                }
+            }
+            if (!baseMetaObj.has("schema_version")) baseMetaObj.put("schema_version", 1)
+            baseMetaObj.put("media_id", checkpoint.mediaId)
+            baseMetaObj.put("tmdb_id", checkpoint.tmdbId)
+            baseMetaObj.put("media_type", normalizedBatchMediaType)
+
+            if (normalizedBatchMediaType == "tv") {
+                val mergedIndexMap = sortedMapOf<Int, MutableSet<Int>>()
+                fun absorbIndex(obj: JSONObject?) {
+                    if (obj == null) return
+                    val it = obj.keys()
+                    while (it.hasNext()) {
+                        val sKey = it.next()
+                        val sNum = sKey.toIntOrNull() ?: continue
+                        if (sNum < 0) continue
+                        val arr = obj.optJSONArray(sKey) ?: continue
+                        val set = mergedIndexMap.getOrPut(sNum) { sortedSetOf() }
+                        for (i in 0 until arr.length()) {
+                            val epNum = arr.optInt(i, 0)
+                            if (epNum > 0) set.add(epNum)
+                        }
+                    }
+                }
+                absorbIndex(baseMetaObj.optJSONObject("episodes_index"))
+                absorbIndex(incomingMetaObj?.optJSONObject("episodes_index"))
+                if (checkpoint.episode > 0) {
+                    val targetSeason = checkpoint.season.coerceAtLeast(0)
+                    mergedIndexMap.getOrPut(targetSeason) { sortedSetOf() }.add(checkpoint.episode)
+                }
+                if (mergedIndexMap.isNotEmpty()) {
+                    val episodesIndexJson = JSONObject()
+                    var totalEps = 0
+                    var regularSeasons = 0
+                    for ((sNum, epSet) in mergedIndexMap) {
+                        if (epSet.isEmpty()) continue
+                        val epArr = JSONArray()
+                        for (ep in epSet) {
+                            epArr.put(ep)
+                            totalEps++
+                        }
+                        if (sNum > 0) regularSeasons++
+                        episodesIndexJson.put(sNum.toString(), epArr)
+                    }
+                    baseMetaObj.put("episodes_index", episodesIndexJson)
+                    if (regularSeasons > 0) {
+                        baseMetaObj.put("number_of_seasons", maxOf(baseMetaObj.optInt("number_of_seasons", 0), regularSeasons))
+                    }
+                    if (totalEps > 0) {
+                        baseMetaObj.put("number_of_episodes", maxOf(baseMetaObj.optInt("number_of_episodes", 0), totalEps))
+                    }
+                }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val resolvedTitle = baseMetaObj.optString("title", baseMetaObj.optString("name", "")).trim()
+                .ifEmpty {
+                    checkpoint.originalFileName
+                        .substringBeforeLast('.')
+                        .replace('.', ' ')
+                        .replace('_', ' ')
+                        .trim()
+                        .ifEmpty { checkpoint.mediaId }
+                }
+            val resolvedOriginalTitle = baseMetaObj.optString(
+                "original_title",
+                baseMetaObj.optString("original_name", resolvedTitle)
+            ).trim().ifEmpty { resolvedTitle }
+            val resolvedYear = sequenceOf(
+                baseMetaObj.optInt("year", 0),
+                baseMetaObj.optInt("release_year", 0),
+                baseMetaObj.optString("release_date", "").take(4).toIntOrNull() ?: 0,
+                baseMetaObj.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+            ).firstOrNull { it > 1800 } ?: 0
+            val resolvedGenresArr = when (val rawGenres = baseMetaObj.opt("genres")) {
+                is JSONArray -> rawGenres
+                is String -> JSONArray().apply {
+                    rawGenres.split(',', '|', '/').map { it.trim() }.filter { it.isNotEmpty() }.forEach { put(it) }
+                }
+                else -> JSONArray()
+            }
+            val resolvedVoteAverage = baseMetaObj.optDouble(
+                "vote_average",
+                baseMetaObj.optDouble("rating", 0.0)
+            ).let { if (it.isFinite() && it >= 0.0) it else 0.0 }
+
+            baseMetaObj.put("title", resolvedTitle)
+            baseMetaObj.put("original_title", resolvedOriginalTitle)
+            if (resolvedYear > 1800) {
+                baseMetaObj.put("year", resolvedYear)
+                baseMetaObj.put("release_year", resolvedYear)
+            } else if (!baseMetaObj.has("year")) {
+                baseMetaObj.put("year", JSONObject.NULL)
+            }
+            baseMetaObj.put("overview", baseMetaObj.optString("overview", "").trim())
+            baseMetaObj.put("genres", resolvedGenresArr)
+            baseMetaObj.put("vote_average", resolvedVoteAverage)
+            baseMetaObj.put("poster_path", baseMetaObj.optString("poster_path", "").trim())
+            baseMetaObj.put("backdrop_path", baseMetaObj.optString("backdrop_path", "").trim())
+            if (!baseMetaObj.has("episodes_index") || baseMetaObj.optJSONObject("episodes_index") == null) {
+                baseMetaObj.put("episodes_index", JSONObject())
+            }
+            baseMetaObj.put("updated_at", nowMs)
+
+            val catalogPlainJson = baseMetaObj.toString()
             val mediaCatalogAad = TeleportCrypto.buildMediaCatalogAad(
                 mediaId = checkpoint.mediaId,
                 keyVersion = currentKeyVersion
@@ -1452,7 +1836,6 @@ class TdLibSinglePassUploader(
             )
 
             // 3. Build POST /api/v1/admin/batch request body
-            val nowMs = System.currentTimeMillis()
             val batchPayload = JSONObject().apply {
                 put("key_version", currentKeyVersion)
                 if (clientBaseRevisionId > 0L) {
@@ -1493,16 +1876,22 @@ class TdLibSinglePassUploader(
                 })
                 put("active_stream_chunks", JSONArray().apply {
                     for (c in confirmedChunks) {
+                        val finalTdLibMsgId = c.tdlibMessageId
+                        require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                            "Bit-Shift-Invariante vor Batch-Commit verletzt: chunkIndex=${c.chunkIndex}, finalTdLibMsgId=$finalTdLibMsgId"
+                        }
+                        val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
                         put(JSONObject().apply {
                             put("source_id", checkpoint.sourceId)
                             put("chunk_index", c.chunkIndex)
                             put("channel_id", c.channelId.toString())
-                            put("message_id", c.botApiMessageId)
-                            put("bot_api_message_id", c.botApiMessageId)
-                            put("tdlib_message_id", c.tdlibMessageId)
+                            put("message_id", validatedBotApiMsgId)
+                            put("bot_api_message_id", validatedBotApiMsgId)
+                            put("tdlib_message_id", finalTdLibMsgId)
                             put("byte_offset", c.offset)
                             put("byte_size", c.size)
                             put("sha256", c.sha256)
+                            put("created_at", nowMs)
                             put("updated_at", nowMs)
                         })
                     }
@@ -1511,63 +1900,81 @@ class TdLibSinglePassUploader(
 
             val rawBodyBytes = batchPayload.toString().toByteArray(Charsets.UTF_8)
             val endpointPath = "/api/v1/admin/batch"
-            val timestampMs = authClient.adjustedCurrentTimeMillis()
-            val nonce = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(18))
-
-            // 4. Canonical Admin Ed25519 signature (CONTRACT.md §5.1.3)
-            val adminSigB64u = AdminLocalPassphraseVault.signAdminRequest(
-                method = "POST",
-                pathWithSearch = endpointPath,
-                rawBodyBytes = rawBodyBytes,
-                timestampMs = timestampMs,
-                nonce = nonce
-            )
-
             val baseUrl = ServerConfigStore.getActiveUrl(appContext)
                 ?: throw IllegalStateException("Keine Server-URL konfiguriert.")
             val fullUrl = baseUrl.trimEnd('/') + endpointPath
 
-            val requestBuilder = Request.Builder()
-                .url(fullUrl)
-                .post(rawBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
-                .header("X-Admin-Timestamp", timestampMs.toString())
-                .header("X-Admin-Nonce", nonce)
-                .header("X-Admin-Signature", adminSigB64u)
-
-            keystoreVault.getSessionToken()?.takeIf { it.isNotBlank() }?.let { token ->
-                requestBuilder.header("Authorization", "Bearer $token")
-            }
-            keystoreVault.getUserHash()?.takeIf { it.isNotBlank() }?.let { uh ->
-                requestBuilder.header("X-User-Hash", uh)
+            // 4. Sync server clock offset before signing, with 1x automatic 401 retry on clock skew
+            try {
+                authClient.syncServerClockOffset(force = false)
+            } catch (_e: Exception) {
             }
 
-            authClient.httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                authClient.recordServerDateHeader(response.header("Date"))
-                val respBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw IOException(
-                        "POST /api/v1/admin/batch fehlgeschlagen (HTTP ${response.code}): $respBody"
-                    )
+            fun executeSignedBatchAttempt(): Pair<Int, String> {
+                val timestampMs = authClient.adjustedCurrentTimeMillis()
+                val nonce = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(18))
+                val adminSigB64u = AdminLocalPassphraseVault.signAdminRequest(
+                    method = "POST",
+                    pathWithSearch = endpointPath,
+                    rawBodyBytes = rawBodyBytes,
+                    timestampMs = timestampMs,
+                    nonce = nonce
+                )
+
+                val requestBuilder = Request.Builder()
+                    .url(fullUrl)
+                    .post(rawBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("X-Admin-Timestamp", timestampMs.toString())
+                    .header("X-Admin-Nonce", nonce)
+                    .header("X-Admin-Signature", adminSigB64u)
+
+                keystoreVault.getSessionToken()?.takeIf { it.isNotBlank() }?.let { token ->
+                    requestBuilder.header("Authorization", "Bearer $token")
                 }
-                val respJson = try {
-                    JSONObject(respBody)
+                keystoreVault.getUserHash()?.takeIf { it.isNotBlank() }?.let { uh ->
+                    requestBuilder.header("X-User-Hash", uh)
+                }
+
+                return authClient.httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    authClient.recordServerDateHeader(response.header("Date"))
+                    Pair(response.code, response.body?.string().orEmpty())
+                }
+            }
+
+            var (statusCode, respBody) = executeSignedBatchAttempt()
+            if (statusCode == 401) {
+                try {
+                    authClient.syncServerClockOffset(force = true)
                 } catch (_e: Exception) {
-                    JSONObject()
                 }
-                val revId = respJson.optLong("catalog_revision_id", respJson.optLong("revision_id", 1L))
-                UploadCommitResult(
-                    jobId = checkpoint.jobId,
-                    mediaId = checkpoint.mediaId,
-                    tmdbId = checkpoint.tmdbId,
-                    season = checkpoint.season,
-                    episode = checkpoint.episode,
-                    sourceId = checkpoint.sourceId,
-                    totalSize = checkpoint.totalSize,
-                    confirmedChunks = confirmedChunks,
-                    newServerRevisionId = revId,
-                    keyVersionUsed = currentKeyVersion
+                val retryResult = executeSignedBatchAttempt()
+                statusCode = retryResult.first
+                respBody = retryResult.second
+            }
+
+            if (statusCode !in 200..299) {
+                throw IOException(
+                    "POST /api/v1/admin/batch fehlgeschlagen (HTTP $statusCode): $respBody"
                 )
             }
+            val respJson = try {
+                JSONObject(respBody)
+            } catch (_e: Exception) {
+                JSONObject()
+            }
+            val revId = respJson.optLong("catalog_revision_id", respJson.optLong("revision_id", 1L))
+            UploadCommitResult(
+                jobId = checkpoint.jobId,
+                mediaId = checkpoint.mediaId,
+                tmdbId = checkpoint.tmdbId,
+                season = checkpoint.season,
+                episode = checkpoint.episode,
+                sourceId = checkpoint.sourceId,
+                totalSize = checkpoint.totalSize,
+                confirmedChunks = confirmedChunks,
+                newServerRevisionId = revId,
+                keyVersionUsed = currentKeyVersion
+            )
         } finally {
             Arrays.fill(liveAppKey, 0.toByte())
         }
@@ -1577,19 +1984,19 @@ class TdLibSinglePassUploader(
     // 6. Checkpoint Initialization & Source Size Inspection
     // =========================================================================
 
-    private fun loadOrInitializeCheckpoint(spec: UploadJobSpec): UploadResumeCheckpoint {
-        val existing = loadEncryptedCheckpoint(spec.jobId)
-        if (existing != null &&
-            existing.tmdbId == spec.tmdbId &&
-            existing.season == spec.normalizedSeason &&
-            existing.episode == spec.normalizedEpisode &&
-            existing.targetChannelId == spec.targetChannelId
-        ) {
-            return existing
-        }
+    /**
+     * Persists (or loads an existing matching) AndroidKeyStore-encrypted resume checkpoint in
+     * `context.noBackupFilesDir` BEFORE WorkManager scheduling so WorkManager `Data` only ever
+     * carries `KEY_JOB_ID` (preventing 10-KB Data crashes and plaintext key leaks in `workdb`).
+     */
+    fun prepareAndSaveInitialCheckpoint(spec: UploadJobSpec): UploadResumeCheckpoint {
+        return loadOrInitializeCheckpoint(spec)
+    }
 
+    private fun loadOrInitializeCheckpoint(spec: UploadJobSpec): UploadResumeCheckpoint {
         val resolvedTotalSize: Long
         val resolvedUriString: String
+        val resolvedFirst64KbSha256: String
         when (spec.sourceMode) {
             SourceMode.MODE_A_LOCAL_SAF -> {
                 val uri = spec.safUri
@@ -1597,6 +2004,7 @@ class TdLibSinglePassUploader(
                 takePersistableReadPermission(appContext, uri)
                 resolvedTotalSize = querySafFileSize(uri)
                 resolvedUriString = uri.toString()
+                resolvedFirst64KbSha256 = computeSafFirst64KbSha256(uri)
             }
 
             SourceMode.MODE_B_TELEGRAM_MIRROR -> {
@@ -1606,11 +2014,29 @@ class TdLibSinglePassUploader(
                 val sumSize = spec.legacySourceChunks.sumOf { it.size }
                 resolvedTotalSize = if (spec.legacyTotalSize > 0L) spec.legacyTotalSize else sumSize
                 resolvedUriString = spec.legacySourceChunks.first().uri
+                resolvedFirst64KbSha256 = computeModeBSourceFingerprint(spec.legacySourceChunks, resolvedTotalSize)
             }
         }
 
         require(resolvedTotalSize > 0L) {
             "Ermittelte Gesamtgröße der Quelle ist ungültig ($resolvedTotalSize Bytes)."
+        }
+
+        val existing = loadEncryptedCheckpoint(spec.jobId)
+        if (existing != null) {
+            val metadataMatches =
+                existing.sourceMode == spec.sourceMode &&
+                    existing.tmdbId == spec.tmdbId &&
+                    existing.season == spec.normalizedSeason &&
+                    existing.episode == spec.normalizedEpisode &&
+                    existing.targetChannelId == spec.targetChannelId &&
+                    isCheckpointCompatibleWithSource(existing, resolvedTotalSize, resolvedFirst64KbSha256)
+            if (metadataMatches) {
+                return existing
+            }
+            // Source size or first-64KB SHA-256 changed: discard stale checkpoint & rotate stream_key/stream_iv
+            // so an AES-256-CTR nonce is NEVER reused for different plaintext!
+            deleteCheckpoint(spec.jobId)
         }
 
         // Generate fresh 32B stream_key and 16B stream_iv = [8B SecureRandom || 8B 0x00] (CONTRACT.md §2 & §3.1)
@@ -1629,6 +2055,7 @@ class TdLibSinglePassUploader(
             episode = spec.normalizedEpisode,
             sourceId = generatedSourceId,
             totalSize = resolvedTotalSize,
+            first64KbSha256 = resolvedFirst64KbSha256,
             streamKeyB64u = freshKeyIv.streamKeyB64u,
             streamIvB64u = freshKeyIv.streamIvB64u,
             origMimeType = spec.origMimeType,
@@ -1645,10 +2072,37 @@ class TdLibSinglePassUploader(
             legacySourceIdForMirror = spec.legacySourceIdForMirror,
             legacySourceChunks = spec.legacySourceChunks,
             confirmedChunks = emptyList(),
-            updatedAtMs = System.currentTimeMillis()
+            updatedAtMs = System.currentTimeMillis(),
+            maxRateKbps = spec.maxRateKbps.coerceAtLeast(0),
+            clientBaseRevisionId = spec.clientBaseRevisionId.coerceAtLeast(0L)
         )
         saveEncryptedCheckpoint(initialCheckpoint)
         return initialCheckpoint
+    }
+
+    private fun computeSafFirst64KbSha256(uri: Uri): String {
+        val pfd = appContext.contentResolver.openFileDescriptor(uri, "r")
+            ?: throw IOException("Konnte SAF-Dateideskriptor für SHA-256-Prüfung nicht öffnen: $uri")
+        pfd.use { descriptor ->
+            FileInputStream(descriptor.fileDescriptor).use { fis ->
+                val md = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(16 * 1024)
+                var remaining = CHECKPOINT_FINGERPRINT_BYTES
+                var totalRead = 0
+                while (remaining > 0) {
+                    val toRead = min(buf.size, remaining)
+                    val read = fis.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                    remaining -= read
+                    totalRead += read
+                }
+                if (totalRead <= 0) {
+                    throw IOException("Quelldatei ist leer oder nicht lesbar (first64KbSha256): $uri")
+                }
+                return TeleportCrypto.bytesToHex(md.digest())
+            }
+        }
     }
 
     private fun querySafFileSize(uri: Uri): Long {
