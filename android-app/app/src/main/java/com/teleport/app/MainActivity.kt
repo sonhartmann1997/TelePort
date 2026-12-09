@@ -2360,7 +2360,7 @@ class MainActivity : Activity() {
                 fallbackSourceBotApiMessageId > 0L
             ) {
                 if (resolvedTotalSize <= 0L) {
-                    val resolvedFile = tdLibManager.resolveChunkDirectFromSourceChannel(
+                    val resolvedFile = TelePortApplication.tdLibManager(this).resolveChunkDirectFromSourceChannel(
                         sourceChatId = fallbackSourceChatId,
                         botApiMsgId = fallbackSourceBotApiMessageId
                     ).file
@@ -2388,7 +2388,7 @@ class MainActivity : Activity() {
                     val resolvedChunkSize = if (chunk.size > 0L) {
                         chunk.size
                     } else {
-                        val f = tdLibManager.resolveChunkDirectFromSourceChannel(
+                        val f = TelePortApplication.tdLibManager(this).resolveChunkDirectFromSourceChannel(
                             sourceChatId = chunk.channelId,
                             botApiMsgId = chunk.botApiMsgId
                         ).file
@@ -2916,7 +2916,7 @@ class MainActivity : Activity() {
                     put("catalog_count", catalogDb.getTotalActiveCatalogCount())
                     put("db_epoch_id", syncMeta.dbEpochId)
                     put("last_revision_id", syncMeta.lastRevisionId)
-                    put("server_origin", ServerConfigStore.getServerUrl(this@MainActivity))
+                    put("server_origin", configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@MainActivity)).orEmpty())
                     put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
                 }.toString()
             } catch (_e: Exception) {

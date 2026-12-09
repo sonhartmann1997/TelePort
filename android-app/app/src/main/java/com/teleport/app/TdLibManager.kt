@@ -974,9 +974,9 @@ class TdLibManager private constructor(
      */
     private suspend fun awaitTdLibInitializedForColdStart() {
         ensureStarted()
-        if (authUiState.value is TdAuthUiState.InitializingParameters) {
+        if (authUiState.value is AuthUiState.InitializingParameters) {
             withTimeoutOrNull(10_000L) {
-                authUiState.first { it !is TdAuthUiState.InitializingParameters }
+                authUiState.first { it !is AuthUiState.InitializingParameters }
             }
         }
     }

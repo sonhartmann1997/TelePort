@@ -1,5 +1,6 @@
 package com.teleport.app
 
+import androidx.media3.common.util.UnstableApi
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -7,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
+@UnstableApi
 class TeleportCryptoTest {
 
     @Test

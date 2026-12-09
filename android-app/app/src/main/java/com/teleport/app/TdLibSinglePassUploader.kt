@@ -1777,7 +1777,12 @@ class TdLibSinglePassUploader(
             val nowMs = System.currentTimeMillis()
             val resolvedTitle = baseMetaObj.optString("title", baseMetaObj.optString("name", "")).trim()
                 .ifEmpty {
-                    checkpoint.originalFileName
+                    val derivedFileName = if (checkpoint.uri.startsWith("tg://", ignoreCase = true)) {
+                        ""
+                    } else {
+                        Uri.parse(checkpoint.uri).lastPathSegment.orEmpty().substringAfterLast('/')
+                    }
+                    derivedFileName
                         .substringBeforeLast('.')
                         .replace('.', ' ')
                         .replace('_', ' ')

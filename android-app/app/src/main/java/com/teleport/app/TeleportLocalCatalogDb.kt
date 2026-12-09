@@ -1584,76 +1584,78 @@ class TeleportLocalCatalogDb(
         season: Int,
         episode: Int,
         sourcesArray: JSONArray
-    ) = synchronized(dbLock) {
-        val cleanId = mediaId.trim()
-        if (cleanId.isEmpty() || sourcesArray.length() == 0) return
-        val safeSeason = season.coerceAtLeast(0)
-        val safeEpisode = episode.coerceAtLeast(0)
-        val db = writableDatabase
+    ) {
+        synchronized(dbLock) {
+            val cleanId = mediaId.trim()
+            if (cleanId.isEmpty() || sourcesArray.length() == 0) return
+            val safeSeason = season.coerceAtLeast(0)
+            val safeEpisode = episode.coerceAtLeast(0)
+            val db = writableDatabase
 
-        var resolvedTmdbId = tmdbId
-        var existingRev = 0L
-        var existingKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(1)
-        var existingEncryptedB64u = ""
+            var resolvedTmdbId = tmdbId
+            var existingRev = 0L
+            var existingKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(1)
+            var existingEncryptedB64u = ""
 
-        db.rawQuery(
-            """
-            SELECT tmdb_id, revision_id, key_version, encrypted_sources_b64u
-            FROM media_sources
-            WHERE media_id = ? AND season = ? AND episode = ?
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(cleanId, safeSeason.toString(), safeEpisode.toString())
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                if (resolvedTmdbId <= 0) resolvedTmdbId = cursor.getInt(0)
-                existingRev = cursor.getLong(1)
-                existingKv = cursor.getInt(2).coerceAtLeast(1)
-                existingEncryptedB64u = cursor.getString(3).orEmpty()
-            }
-        }
-
-        if (resolvedTmdbId <= 0) {
-            resolvedTmdbId = cleanId.filter { it.isDigit() }.toIntOrNull() ?: 0
-        }
-
-        val manifestJson = JSONObject().apply {
-            put("schema_version", 1)
-            put("tmdb_id", resolvedTmdbId)
-            put("season", safeSeason)
-            put("episode", safeEpisode)
-            put("sources", sourcesArray)
-        }.toString()
-
-        var encryptedB64u = existingEncryptedB64u
-        if (encryptedB64u.isEmpty()) {
-            val liveAppKeys = keystoreVault.getAllLiveAppKeys()
-            val liveAppKey = liveAppKeys[existingKv]
-            try {
-                if (liveAppKey != null) {
-                    val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, existingKv)
-                    encryptedB64u = TeleportCrypto.encryptGcmEnvelope(manifestJson, liveAppKey, aad)
+            db.rawQuery(
+                """
+                SELECT tmdb_id, revision_id, key_version, encrypted_sources_b64u
+                FROM media_sources
+                WHERE media_id = ? AND season = ? AND episode = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(cleanId, safeSeason.toString(), safeEpisode.toString())
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    if (resolvedTmdbId <= 0) resolvedTmdbId = cursor.getInt(0)
+                    existingRev = cursor.getLong(1)
+                    existingKv = cursor.getInt(2).coerceAtLeast(1)
+                    existingEncryptedB64u = cursor.getString(3).orEmpty()
                 }
-            } catch (_e: Exception) {
-                // Keep decrypted cache even if Live-App-Key is not yet provisioned
-            } finally {
-                liveAppKeys.values.forEach { it.fill(0) }
             }
-        }
 
-        val cv = ContentValues().apply {
-            put("media_id", cleanId)
-            put("tmdb_id", resolvedTmdbId)
-            put("season", safeSeason)
-            put("episode", safeEpisode)
-            put("revision_id", existingRev)
-            put("key_version", existingKv)
-            put("is_deleted", 0)
-            put("encrypted_sources_b64u", encryptedB64u)
-            put("decrypted_sources_json", manifestJson)
-            put("updated_at", System.currentTimeMillis())
+            if (resolvedTmdbId <= 0) {
+                resolvedTmdbId = cleanId.filter { it.isDigit() }.toIntOrNull() ?: 0
+            }
+
+            val manifestJson = JSONObject().apply {
+                put("schema_version", 1)
+                put("tmdb_id", resolvedTmdbId)
+                put("season", safeSeason)
+                put("episode", safeEpisode)
+                put("sources", sourcesArray)
+            }.toString()
+
+            var encryptedB64u = existingEncryptedB64u
+            if (encryptedB64u.isEmpty()) {
+                val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                val liveAppKey = liveAppKeys[existingKv]
+                try {
+                    if (liveAppKey != null) {
+                        val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, existingKv)
+                        encryptedB64u = TeleportCrypto.encryptGcmEnvelope(manifestJson, liveAppKey, aad)
+                    }
+                } catch (_e: Exception) {
+                    // Keep decrypted cache even if Live-App-Key is not yet provisioned
+                } finally {
+                    liveAppKeys.values.forEach { it.fill(0) }
+                }
+            }
+
+            val cv = ContentValues().apply {
+                put("media_id", cleanId)
+                put("tmdb_id", resolvedTmdbId)
+                put("season", safeSeason)
+                put("episode", safeEpisode)
+                put("revision_id", existingRev)
+                put("key_version", existingKv)
+                put("is_deleted", 0)
+                put("encrypted_sources_b64u", encryptedB64u)
+                put("decrypted_sources_json", manifestJson)
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
-        db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     /**
