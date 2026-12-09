@@ -3077,17 +3077,27 @@
         const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
         const isSubtitleOnly = Boolean(metaObj.subtitleOnly);
 
-        // Anti-Scraping Play-Hook: Bei TelePort V1 E2E-Play oder manuellem Qualitätswechsel
+        // Anti-Scraping Play-Hook: Bei TelePort V1 E2E-Play, bekanntem lokalem V1-Katalogeintrag oder manuellem Qualitätswechsel
         // wird GET /api/media/:media_id/sources?season=S&episode=E STRIKT erst hier abgerufen
         // (automatische Bevorzugung von stream_enc === "aes-256-ctr" mit Fallback auf null).
-        if (!isSubtitleOnly && (metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:") || Boolean(window.TelePortNative))) {
-          const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
-          const tid = metaObj.seriesId || state.activeDetails?.id || "";
-          const v1Res = await resolveTelePortV1PlaySourcesClient(tc, tid, metaObj.season || 0, metaObj.episode || 0, {
+        const isExplicitTpV1 = Boolean(metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:"));
+        const resolvedTc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
+        const resolvedTid = metaObj.seriesId || state.activeDetails?.id || "";
+        const hasLocalV1Entry = Boolean(
+          !isSubtitleOnly &&
+          resolvedTid &&
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function" &&
+          window.TelePortCatalog.getLocalCatalogEntryByTmdb(resolvedTid, resolvedTc === "s" ? "tv" : "movie")
+        );
+        if (!isSubtitleOnly && (isExplicitTpV1 || Boolean(window.TelePortNative) || hasLocalV1Entry)) {
+          const v1Res = await resolveTelePortV1PlaySourcesClient(resolvedTc, resolvedTid, metaObj.season || 0, metaObj.episode || 0, {
             preferredResolution: quality || "",
             preferredSourceId: metaObj.preferredSourceId || "",
             preferredLanguage: metaObj.preferredLanguage || ""
-          }).catch(function() { return null; });
+          }).catch(function(err) {
+            return { ok: false, error: String(err?.message || err || "") };
+          });
           if (v1Res && v1Res.ok && v1Res.selection && v1Res.selection.preferred) {
             window.__lastResolvedTelePortV1Source = v1Res.selection.preferred;
             if (typeof window.onTelePortV1SourceSelected === "function") {
@@ -3096,6 +3106,13 @@
             }
             const handled = await startTelePortV1DecryptedStreamClient(v1Res, { ...metaObj, title: cleanTitle });
             if (handled) return;
+          }
+          if (isExplicitTpV1) {
+            const v1ErrMsg = (v1Res && v1Res.error)
+              ? String(v1Res.error)
+              : "TelePort-Stream-Quelle konnte nicht geladen werden (Katalog-Schlüssel fehlt oder Server nicht erreichbar).";
+            showHudToast("⚠️ " + v1ErrMsg);
+            return;
           }
         }
 

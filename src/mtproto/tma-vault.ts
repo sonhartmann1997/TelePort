@@ -51,6 +51,8 @@ export interface TgApiCredentialStatus {
   source: "custom" | "server" | "none";
   has_custom: boolean;
   custom_tg_api_id: number | null;
+  custom_api_id: number | null;
+  server_loaded: boolean;
   server_configured: boolean;
   server_api_id: number | null;
   active_api_id: number | null;
@@ -870,6 +872,37 @@ function getLastUsedOrActiveApiId(): number {
   return 0;
 }
 
+function notifyTgApiCredentialsChanged(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(new CustomEvent("tp:v1-tg-api-creds-changed"));
+  } catch (_e) {}
+  try {
+    const w = window as any;
+    if (typeof w.rerenderMountedTgApiCredsCardsClient === "function") {
+      w.rerenderMountedTgApiCredsCardsClient();
+    }
+    if (typeof w.refreshTeleportStatusAmpelBannerClient === "function") {
+      w.refreshTeleportStatusAmpelBannerClient();
+    }
+  } catch (_e) {}
+}
+
+export function clearServerVaultConfigCache(): void {
+  _serverVaultConfigSnapshot = {
+    loaded: false,
+    tg_api_configured: false,
+    api_id: null,
+    api_hash: null,
+    active_bot_username: "",
+    loadedAt: 0
+  };
+  if (_vaultConfig && _vaultConfig.credential_source !== "custom") {
+    _vaultConfig = null;
+    _vaultConfigLoadedAt = 0;
+  }
+}
+
 export async function setCustomTgApiCredentials(
   rawApiId: string | number,
   rawApiHash: string
@@ -902,6 +935,7 @@ export async function setCustomTgApiCredentials(
     return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
   }
 
+  notifyTgApiCredentialsChanged();
   return { ok: true, sessionReset, custom_tg_api_id: valid.apiId };
 }
 
@@ -926,6 +960,7 @@ export async function clearCustomTgApiCredentials(): Promise<{
     _vaultConfigLoadedAt = 0;
   }
 
+  notifyTgApiCredentialsChanged();
   return { ok: true, sessionReset };
 }
 
@@ -951,6 +986,8 @@ export function getTgApiCredentialStatus(): TgApiCredentialStatus {
     source,
     has_custom: Boolean(custom),
     custom_tg_api_id: custom ? custom.custom_tg_api_id : null,
+    custom_api_id: custom ? custom.custom_tg_api_id : null,
+    server_loaded: Boolean(_serverVaultConfigSnapshot.loaded),
     server_configured: serverConfigured,
     server_api_id: serverConfigured ? _serverVaultConfigSnapshot.api_id : null,
     active_api_id: activeApiId,
@@ -1046,7 +1083,9 @@ export async function fetchTelePortVaultConfig(options?: {
     _vaultConfig &&
     _vaultConfig.api_id > 0 &&
     _vaultConfig.api_hash &&
-    (!customCredsNow || _vaultConfig.api_id === customCredsNow.custom_tg_api_id) &&
+    (!customCredsNow ||
+      (_vaultConfig.api_id === customCredsNow.custom_tg_api_id &&
+        _vaultConfig.api_hash === customCredsNow.custom_tg_api_hash)) &&
     (customCredsNow || _vaultConfig.credential_source !== "custom") &&
     (!_vaultConfig.serverless_direct_mode || Date.now() - _vaultConfigLoadedAt < EMERGENCY_CONFIG_RETRY_TTL_MS)
   ) {
@@ -1844,7 +1883,11 @@ function sanitizeTelegramBotStartUrl(rawUrl: string | undefined, botUsername?: s
   return "";
 }
 
-function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string): void {
+function showBotChatNotStartedDialog(
+  botStartUrl: string,
+  botUsername?: string,
+  onRetryPlay?: () => void
+): void {
   const safeUrl = sanitizeTelegramBotStartUrl(botStartUrl, botUsername);
   const cleanUser = String(botUsername || "")
     .replace(/^@/, "")
@@ -1884,6 +1927,54 @@ function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string):
   const actions = document.createElement("div");
   actions.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;";
 
+  let modalClosed = false;
+  let waitingForReturn = false;
+  let returnTriggered = false;
+
+  const cleanupListeners = () => {
+    document.removeEventListener("visibilitychange", onReturnToApp);
+    window.removeEventListener("focus", onReturnToApp);
+  };
+
+  const closeModal = () => {
+    if (modalClosed) return;
+    modalClosed = true;
+    cleanupListeners();
+    backdrop.remove();
+  };
+
+  const triggerRetry = () => {
+    if (returnTriggered) return;
+    returnTriggered = true;
+    closeModal();
+    if (typeof onRetryPlay === "function") {
+      onRetryPlay();
+    }
+  };
+
+  const onReturnToApp = () => {
+    if (modalClosed || !waitingForReturn || returnTriggered) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    setTimeout(() => {
+      if (!modalClosed && !returnTriggered) {
+        triggerRetry();
+      }
+    }, 350);
+  };
+
+  const armAutoResumeOnReturn = () => {
+    if (typeof onRetryPlay !== "function") {
+      setTimeout(closeModal, 120);
+      return;
+    }
+    waitingForReturn = true;
+    body.textContent = cleanUser
+      ? `Tippe in Telegram bei @${cleanUser} auf „Starten“ (/start). Sobald du zu TelePort zurückkehrst, startet die Wiedergabe automatisch (oder klicke auf „Weiter abspielen“).`
+      : "Tippe in Telegram auf „Starten“ (/start). Sobald du zu TelePort zurückkehrst, startet die Wiedergabe automatisch (oder klicke auf „Weiter abspielen“).";
+    document.addEventListener("visibilitychange", onReturnToApp);
+    window.addEventListener("focus", onReturnToApp);
+  };
+
   if (safeUrl) {
     const win = window as any;
     const tgWebApp = win?.Telegram?.WebApp;
@@ -1897,7 +1988,7 @@ function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string):
         try {
           tgWebApp.openTelegramLink(safeUrl);
         } catch (_e) {}
-        backdrop.remove();
+        armAutoResumeOnReturn();
       });
       actions.appendChild(openBtn);
     } else {
@@ -1909,10 +2000,20 @@ function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string):
       openLink.style.cssText =
         "display:inline-flex;align-items:center;justify-content:center;text-decoration:none;background:#0ea5e9;color:#082f49;border:none;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;";
       openLink.addEventListener("click", () => {
-        setTimeout(() => backdrop.remove(), 120);
+        armAutoResumeOnReturn();
       });
       actions.appendChild(openLink);
     }
+  }
+
+  if (typeof onRetryPlay === "function") {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.textContent = "▶ Weiter abspielen";
+    retryBtn.style.cssText =
+      "background:#10b981;color:#052e16;border:none;border-radius:10px;padding:10px 15px;font-weight:800;font-size:13px;cursor:pointer;";
+    retryBtn.addEventListener("click", triggerRetry);
+    actions.appendChild(retryBtn);
   }
 
   const closeBtn = document.createElement("button");
@@ -1920,7 +2021,7 @@ function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string):
   closeBtn.textContent = "Schließen";
   closeBtn.style.cssText =
     "background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;";
-  closeBtn.addEventListener("click", () => backdrop.remove());
+  closeBtn.addEventListener("click", closeModal);
   actions.appendChild(closeBtn);
 
   card.appendChild(title);
@@ -1928,7 +2029,7 @@ function showBotChatNotStartedDialog(botStartUrl: string, botUsername?: string):
   card.appendChild(actions);
   backdrop.appendChild(card);
   backdrop.addEventListener("click", (ev) => {
-    if (ev.target === backdrop) backdrop.remove();
+    if (ev.target === backdrop) closeModal();
   });
   document.body.appendChild(backdrop);
 }
@@ -2310,7 +2411,7 @@ export async function ensureChunkMessageResolved(
   sourceId: string,
   chunkIndex: number,
   uri: string,
-  opts?: { forceRedeliver?: boolean; isPreload?: boolean }
+  opts?: { forceRedeliver?: boolean; isPreload?: boolean; suppressBotNotStartedDialog?: boolean }
 ): Promise<ResolvedChunkHandle> {
   const currentActiveBotKey = normalizeBotUsernameKey(
     _vaultConfig?.active_bot_username || _lastActiveBotUsername
@@ -2394,7 +2495,7 @@ export async function ensureChunkMessageResolved(
       }
       if (workerResponse?.error === "BOT_CHAT_NOT_STARTED") {
         const safeStartUrl = sanitizeTelegramBotStartUrl(workerResponse.bot_start_url, botUser);
-        if (!opts?.isPreload) {
+        if (!opts?.isPreload && !opts?.suppressBotNotStartedDialog) {
           showBotChatNotStartedDialog(safeStartUrl, botUser);
         }
         const botStartErr: any = new Error(
@@ -2514,7 +2615,7 @@ export async function ensureChunkMessageResolved(
           }
         }
         const safeStartUrl = sanitizeTelegramBotStartUrl(redelivered.bot_start_url, botUser);
-        if (!opts?.isPreload) {
+        if (!opts?.isPreload && !opts?.suppressBotNotStartedDialog) {
           showBotChatNotStartedDialog(safeStartUrl, botUser);
         }
         const botStartErr: any = new Error(
@@ -4204,7 +4305,9 @@ export async function playWebStream(payload: {
         if (myPlaySeq !== _playWebStreamSeq) {
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
         }
-        await ensureChunkMessageResolved(candidate.source_id, 0, candidate.chunks[0].uri);
+        await ensureChunkMessageResolved(candidate.source_id, 0, candidate.chunks[0].uri, {
+          suppressBotNotStartedDialog: true
+        });
         if (myPlaySeq !== _playWebStreamSeq) {
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
         }
@@ -4238,8 +4341,22 @@ export async function playWebStream(payload: {
           throw candErr;
         }
         await unregisterStreamAndCleanupBotMessages(candidate.source_id).catch(() => {});
-        // Bei 403 BOT_CHAT_NOT_STARTED hilft kein Quellen-Failover (alle Quellen nutzen denselben Bot-Chat)
+        // Bei 403 BOT_CHAT_NOT_STARTED hilft kein Quellen-Failover (alle Quellen nutzen denselben Bot-Chat) -> Dialog mit Auto-Fortsetzung!
         if (candErr?.code === "BOT_CHAT_NOT_STARTED") {
+          showBotChatNotStartedDialog(
+            String(candErr.bot_start_url || ""),
+            String(candErr.bot_username || ""),
+            () => {
+              void playWebStream(payload).catch((retryErr: any) => {
+                if (retryErr?.code !== "BOT_CHAT_NOT_STARTED") {
+                  showTelePortBanner(
+                    String(retryErr?.message || "Stream konnte nach Bot-Start nicht fortgesetzt werden."),
+                    "error"
+                  );
+                }
+              });
+            }
+          );
           throw candErr;
         }
         const hasNext = idx + 1 < playableCandidates.length;
@@ -4302,12 +4419,114 @@ function openInAppWebStreamPlayerOverlay(payload: {
       </div>
       <button type="button" id="tpWebStreamCloseBtn" style="background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.35);color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">✕ Schließen</button>
     </div>
-    <video id="tpWebStreamVideoEl" controls autoplay playsinline style="flex:1;width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>
+    <div style="position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000">
+      <video id="tpWebStreamVideoEl" controls autoplay playsinline preload="auto" style="width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>
+      <button type="button" id="tpWebStreamUnmuteBtn" style="display:none;position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:4;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.65);color:#f8fafc;padding:9px 16px;border-radius:10px;cursor:pointer;font-weight:800;font-size:13px;box-shadow:0 12px 28px rgba(0,0,0,0.65)">🔇 Stumm gestartet · Tippen für Ton</button>
+      <div id="tpWebStreamManualPlayOverlay" style="display:none;position:absolute;inset:0;z-index:5;background:rgba(2,6,23,0.55);align-items:center;justify-content:center;padding:20px">
+        <button type="button" id="tpWebStreamManualPlayBtn" style="background:#0ea5e9;color:#082f49;border:none;border-radius:14px;padding:14px 24px;font-weight:800;font-size:15px;cursor:pointer;box-shadow:0 18px 42px rgba(0,0,0,0.7)">▶ Stream bereit · Jetzt abspielen</button>
+      </div>
+    </div>
   `;
 
   document.body.appendChild(overlay);
   const videoEl = overlay.querySelector("#tpWebStreamVideoEl") as HTMLVideoElement;
   const closeBtn = overlay.querySelector("#tpWebStreamCloseBtn") as HTMLButtonElement;
+  const unmuteBtn = overlay.querySelector("#tpWebStreamUnmuteBtn") as HTMLButtonElement | null;
+  const manualPlayOverlay = overlay.querySelector("#tpWebStreamManualPlayOverlay") as HTMLElement | null;
+  const manualPlayBtn = overlay.querySelector("#tpWebStreamManualPlayBtn") as HTMLButtonElement | null;
+
+  let cleanedUp = false;
+  let failoverTriggered = false;
+  let autoPlayAttemptedMutedFallback = false;
+  let userManuallyPaused = false;
+
+  const hideManualPlayOverlay = () => {
+    if (manualPlayOverlay) manualPlayOverlay.style.display = "none";
+  };
+  const showManualPlayOverlay = () => {
+    if (cleanedUp || !manualPlayOverlay) return;
+    manualPlayOverlay.style.display = "flex";
+  };
+  const hideUnmutePrompt = () => {
+    if (unmuteBtn) unmuteBtn.style.display = "none";
+  };
+  const showUnmutePrompt = () => {
+    if (cleanedUp || !unmuteBtn) return;
+    unmuteBtn.style.display = "inline-flex";
+  };
+
+  const attemptAutoPlay = async () => {
+    if (cleanedUp || !videoEl || userManuallyPaused || !videoEl.paused) return;
+    try {
+      await videoEl.play();
+      hideManualPlayOverlay();
+      if (!videoEl.muted) {
+        hideUnmutePrompt();
+      }
+    } catch (playErr: any) {
+      if (cleanedUp) return;
+      const errName = String(playErr?.name || "");
+      const isAutoplayBlocked =
+        errName === "NotAllowedError" ||
+        /notallowed|gesture|autoplay|interact/i.test(String(playErr?.message || ""));
+      if (!isAutoplayBlocked) return;
+
+      // Browser hat Autoplay mit Ton nach asynchroner Bot-Zustellung blockiert -> Stumm-Autoplay versuchen + 1-Tap-Ton-Banner
+      if (!autoPlayAttemptedMutedFallback) {
+        autoPlayAttemptedMutedFallback = true;
+        const prevMuted = videoEl.muted;
+        try {
+          videoEl.muted = true;
+          await videoEl.play();
+          hideManualPlayOverlay();
+          showUnmutePrompt();
+          return;
+        } catch (_mutedErr) {
+          videoEl.muted = prevMuted;
+        }
+      }
+      showManualPlayOverlay();
+    }
+  };
+
+  unmuteBtn?.addEventListener("click", () => {
+    if (!videoEl) return;
+    videoEl.muted = false;
+    hideUnmutePrompt();
+    void videoEl.play().catch(() => {});
+  });
+
+  manualPlayBtn?.addEventListener("click", () => {
+    if (!videoEl) return;
+    userManuallyPaused = false;
+    videoEl.muted = false;
+    hideManualPlayOverlay();
+    hideUnmutePrompt();
+    void videoEl.play().catch(() => {
+      showManualPlayOverlay();
+    });
+  });
+
+  const onVideoPlaying = () => {
+    userManuallyPaused = false;
+    hideManualPlayOverlay();
+    if (videoEl && !videoEl.muted) {
+      hideUnmutePrompt();
+    }
+  };
+  const onVideoPause = () => {
+    if (videoEl && videoEl.currentTime > 0 && !videoEl.ended) {
+      userManuallyPaused = true;
+    }
+  };
+  const onVideoVolumeChange = () => {
+    if (videoEl && !videoEl.muted && videoEl.volume > 0) {
+      hideUnmutePrompt();
+    }
+  };
+  videoEl?.addEventListener("playing", onVideoPlaying);
+  videoEl?.addEventListener("pause", onVideoPause);
+  videoEl?.addEventListener("volumechange", onVideoVolumeChange);
 
   if (videoEl && Number(payload.resume_position_sec) > 2) {
     videoEl.addEventListener(
@@ -4324,13 +4543,15 @@ function openInAppWebStreamPlayerOverlay(payload: {
             videoEl.currentTime = reqResume;
           }
         } catch (_e) {}
+        void attemptAutoPlay();
       },
       { once: true }
     );
   }
 
-  let cleanedUp = false;
-  let failoverTriggered = false;
+  // Direktes Autoplay + Fallback nach erstem Puffer-Frame anstoßen
+  videoEl?.addEventListener("canplay", () => { void attemptAutoPlay(); }, { once: true });
+  void attemptAutoPlay();
 
   const onVideoError = () => {
     if (cleanedUp || failoverTriggered) return;
@@ -4425,6 +4646,9 @@ function openInAppWebStreamPlayerOverlay(payload: {
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("pagehide", onPageHide);
     videoEl?.removeEventListener("error", onVideoError);
+    videoEl?.removeEventListener("playing", onVideoPlaying);
+    videoEl?.removeEventListener("pause", onVideoPause);
+    videoEl?.removeEventListener("volumechange", onVideoVolumeChange);
     if (_activeOverlayCleanupFn === closeAndCleanup) {
       _activeOverlayCleanupFn = null;
     }
@@ -4492,6 +4716,7 @@ const TelePortVaultApi = {
   getCustomTgApiCredentials,
   setCustomTgApiCredentials,
   clearCustomTgApiCredentials,
+  clearServerVaultConfigCache,
   getTgApiCredentialStatus,
   resetMtprotoSessionForApiCredentialChange,
   saveEmergencyVaultProfileEncrypted,

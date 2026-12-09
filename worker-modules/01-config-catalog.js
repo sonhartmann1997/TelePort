@@ -2038,3 +2038,157 @@ import { AsyncLocalStorage } from "node:async_hooks";
     await kvStageWrite(env, "admin_active_tiers", merged, { bindingName: "MOVIE_SAVED", flushNow: true });
     return merged;
   }
+
+  // --- Transparente D1 At-Rest Verschlüsselung (AES-256-GCM + HKDF-SHA256 + AAD, abwärtskompatibel) ---
+  const D1_AT_REST_PREFIX = "tp1enc:";
+  const D1_AT_REST_KEY_CACHE = new Map();
+  const D1_AT_REST_ENC = new TextEncoder();
+  const D1_AT_REST_DEC = new TextDecoder();
+  const D1_AT_REST_SALT = D1_AT_REST_ENC.encode("teleport-d1-at-rest-salt-v1");
+  const D1_AT_REST_INFO = D1_AT_REST_ENC.encode("teleport-d1-at-rest-aes256gcm-v1");
+
+  function d1AtRestBytesToB64u(bytes) {
+    let bin = "";
+    const chunk = 8192;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      const sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+      bin += String.fromCharCode.apply(null, sub);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function d1AtRestB64uToBytes(str) {
+    let norm = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+    while (norm.length % 4) norm += "=";
+    const bin = atob(norm);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function d1AtRestGetCandidateSecrets(env) {
+    if (!env || typeof env !== "object") return [];
+    const rawList = [
+      env.D1_ENCRYPTION_KEY,
+      env.USER_ID_PEPPER,
+      env.TELEPORT_SESSION_SECRET,
+      env.BOT_TOKEN
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+      const s = typeof item === "string" ? item.trim() : "";
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  async function d1AtRestDeriveKeyFromSecret(secretStr) {
+    if (!secretStr || typeof crypto === "undefined" || !crypto.subtle) return null;
+    const rawBytes = D1_AT_REST_ENC.encode(secretStr);
+    const digest = await crypto.subtle.digest("SHA-256", rawBytes);
+    const fp = Array.from(new Uint8Array(digest).subarray(0, 16))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const cached = D1_AT_REST_KEY_CACHE.get(fp);
+    if (cached) return cached;
+    const baseKey = await crypto.subtle.importKey("raw", rawBytes, "HKDF", false, ["deriveKey"]);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: D1_AT_REST_SALT, info: D1_AT_REST_INFO },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    if (D1_AT_REST_KEY_CACHE.size >= 8) {
+      const firstKey = D1_AT_REST_KEY_CACHE.keys().next().value;
+      if (firstKey !== undefined) D1_AT_REST_KEY_CACHE.delete(firstKey);
+    }
+    D1_AT_REST_KEY_CACHE.set(fp, aesKey);
+    return aesKey;
+  }
+
+  async function d1EncryptAtRestText(env, value, aadContext = "default") {
+    if (value === null || value === undefined) return value;
+    const str = String(value);
+    if (!str || str.startsWith(D1_AT_REST_PREFIX)) return str;
+    try {
+      const secrets = d1AtRestGetCandidateSecrets(env);
+      if (secrets.length === 0) return str;
+      const key = await d1AtRestDeriveKeyFromSecret(secrets[0]);
+      if (!key) return str;
+      const iv = new Uint8Array(12);
+      crypto.getRandomValues(iv);
+      const aad = D1_AT_REST_ENC.encode("tp1d1:" + String(aadContext || "default"));
+      const ctBuf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+        key,
+        D1_AT_REST_ENC.encode(str)
+      );
+      const ctBytes = new Uint8Array(ctBuf);
+      const packed = new Uint8Array(12 + ctBytes.length);
+      packed.set(iv, 0);
+      packed.set(ctBytes, 12);
+      return D1_AT_REST_PREFIX + d1AtRestBytesToB64u(packed);
+    } catch {
+      return str;
+    }
+  }
+
+  async function d1DecryptAtRestText(env, value, aadContext = "default") {
+    if (value === null || value === undefined) return value;
+    const str = String(value);
+    if (!str || !str.startsWith(D1_AT_REST_PREFIX)) return str;
+    try {
+      const secrets = d1AtRestGetCandidateSecrets(env);
+      if (secrets.length === 0) return "";
+      const packed = d1AtRestB64uToBytes(str.slice(D1_AT_REST_PREFIX.length));
+      if (packed.length < 28) return "";
+      const iv = packed.subarray(0, 12);
+      const ct = packed.subarray(12);
+      const aad = D1_AT_REST_ENC.encode("tp1d1:" + String(aadContext || "default"));
+      for (const sec of secrets) {
+        try {
+          const key = await d1AtRestDeriveKeyFromSecret(sec);
+          if (!key) continue;
+          const ptBuf = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+            key,
+            ct
+          );
+          return D1_AT_REST_DEC.decode(ptBuf);
+        } catch {}
+      }
+      return "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function d1EncryptAtRestJson(env, value, aadContext = "default") {
+    if (value === null || value === undefined) return value;
+    const rawStr = typeof value === "string" ? value : JSON.stringify(value);
+    return await d1EncryptAtRestText(env, rawStr, aadContext);
+  }
+
+  async function d1DecryptAtRestJson(env, rawValue, aadContext = "default", fallback = null) {
+    if (rawValue === null || rawValue === undefined || rawValue === "") return fallback;
+    try {
+      const dec = await d1DecryptAtRestText(env, String(rawValue), aadContext);
+      if (!dec) return fallback;
+      return JSON.parse(dec);
+    } catch {
+      return fallback;
+    }
+  }
+
+  if (typeof globalThis !== "undefined") {
+    globalThis.d1EncryptAtRestText = d1EncryptAtRestText;
+    globalThis.d1DecryptAtRestText = d1DecryptAtRestText;
+    globalThis.d1EncryptAtRestJson = d1EncryptAtRestJson;
+    globalThis.d1DecryptAtRestJson = d1DecryptAtRestJson;
+  }
+

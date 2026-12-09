@@ -291,24 +291,26 @@ class TeleportLocalCatalogDb(
     // 2. Sync Metadata & Epoch Reset (`db_epoch_id` Rule)
     // =========================================================================
 
-    fun getSyncMeta(): LocalSyncMeta = synchronized(dbLock) {
-        val db = readableDatabase
-        db.rawQuery(
-            "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1",
-            null
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                return LocalSyncMeta(
-                    dbEpochId = cursor.getString(0).orEmpty(),
-                    lastRevisionId = cursor.getLong(1),
-                    lastMediaId = cursor.getString(2).orEmpty(),
-                    lastSourcesRevisionId = cursor.getLong(3),
-                    lastEtag = cursor.getString(4).orEmpty(),
-                    updatedAt = cursor.getLong(5)
-                )
+    fun getSyncMeta(): LocalSyncMeta {
+        return synchronized(dbLock) {
+            val db = readableDatabase
+            db.rawQuery(
+                "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1",
+                null
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    return LocalSyncMeta(
+                        dbEpochId = cursor.getString(0).orEmpty(),
+                        lastRevisionId = cursor.getLong(1),
+                        lastMediaId = cursor.getString(2).orEmpty(),
+                        lastSourcesRevisionId = cursor.getLong(3),
+                        lastEtag = cursor.getString(4).orEmpty(),
+                        updatedAt = cursor.getLong(5)
+                    )
+                }
             }
+            LocalSyncMeta("", 0L, "", 0L, "", 0L)
         }
-        LocalSyncMeta("", 0L, "", 0L, "", 0L)
     }
 
     /**
@@ -316,35 +318,37 @@ class TeleportLocalCatalogDb(
      * When `newEpochId` differs from the stored `db_epoch_id`, ONLY `media_catalog`, `media_catalog_fts`,
      * and `media_sources` are cleared. Local `watch_progress` and `watchlist` tables remain 100% untouched!
      */
-    fun resetCatalogIfEpochChanged(newEpochId: String): Boolean = synchronized(dbLock) {
-        val cleanNew = newEpochId.trim()
-        if (cleanNew.isEmpty()) return false
-        val currentMeta = getSyncMeta()
-        val oldEpoch = currentMeta.dbEpochId.trim()
-        if (oldEpoch == cleanNew) return false
+    fun resetCatalogIfEpochChanged(newEpochId: String): Boolean {
+        return synchronized(dbLock) {
+            val cleanNew = newEpochId.trim()
+            if (cleanNew.isEmpty()) return false
+            val currentMeta = getSyncMeta()
+            val oldEpoch = currentMeta.dbEpochId.trim()
+            if (oldEpoch == cleanNew) return false
 
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
-            db.execSQL("DELETE FROM media_catalog;")
-            db.execSQL("DELETE FROM media_catalog_fts;")
-            db.execSQL("DELETE FROM media_sources;")
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
+                db.execSQL("DELETE FROM media_catalog;")
+                db.execSQL("DELETE FROM media_catalog_fts;")
+                db.execSQL("DELETE FROM media_sources;")
 
-            val cv = ContentValues().apply {
-                put("db_epoch_id", cleanNew)
-                put("last_revision_id", 0L)
-                put("last_media_id", "")
-                put("last_sources_revision_id", 0L)
-                put("last_etag", "")
-                put("updated_at", System.currentTimeMillis())
+                val cv = ContentValues().apply {
+                    put("db_epoch_id", cleanNew)
+                    put("last_revision_id", 0L)
+                    put("last_media_id", "")
+                    put("last_sources_revision_id", 0L)
+                    put("last_etag", "")
+                    put("updated_at", System.currentTimeMillis())
+                }
+                db.update("local_sync_meta", cv, "id = 1", null)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            db.update("local_sync_meta", cv, "id = 1", null)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            true
         }
-        true
     }
 
     private fun updateSyncCursorAndEtag(
@@ -864,7 +868,8 @@ class TeleportLocalCatalogDb(
         responseEtag: String,
         hasMore: Boolean = false,
         serverCatalogHeadRev: Long = 0L
-    ): BatchApplyOutcome = synchronized(dbLock) {
+    ): BatchApplyOutcome {
+        return synchronized(dbLock) {
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         var upserted = 0
         var deleted = 0
@@ -1115,6 +1120,7 @@ class TeleportLocalCatalogDb(
         } finally {
             db.endTransaction()
         }
+        }
     }
 
     private fun upsertCatalogItemInTransaction(
@@ -1258,7 +1264,8 @@ class TeleportLocalCatalogDb(
      * Searches the local FTS5 virtual table (`tokenize = 'unicode61 remove_diacritics 2'`).
      * Supports prefix token matching and German Umlaute (`ä` <-> `a`, `ö` <-> `o`, `ü` <-> `u`).
      */
-    fun searchCatalogFtsJson(rawQuery: String?, limit: Int = 40): String = synchronized(dbLock) {
+    fun searchCatalogFtsJson(rawQuery: String?, limit: Int = 40): String {
+        return synchronized(dbLock) {
         val safeLimit = limit.coerceIn(1, 200)
         val trimmedQuery = (rawQuery ?: "").trim()
         val ftsMatchExpr = buildSafeFts5MatchExpression(trimmedQuery)
@@ -1384,13 +1391,15 @@ class TeleportLocalCatalogDb(
             }
         }
         return results.toString()
+        }
     }
 
     fun getCatalogPageJson(
         mediaType: String? = null,
         limit: Int = 60,
         offset: Int = 0
-    ): String = synchronized(dbLock) {
+    ): String {
+        return synchronized(dbLock) {
         val safeLimit = limit.coerceIn(1, 250)
         val safeOffset = offset.coerceAtLeast(0)
         val cleanType = mediaType?.trim()?.lowercase()?.takeIf { it == "movie" || it == "tv" }
@@ -1433,9 +1442,11 @@ class TeleportLocalCatalogDb(
             }
         }
         return results.toString()
+        }
     }
 
-    fun getMediaDetailWithSourcesJson(mediaId: String?): String = synchronized(dbLock) {
+    fun getMediaDetailWithSourcesJson(mediaId: String?): String {
+        return synchronized(dbLock) {
         val cleanId = (mediaId ?: "").trim()
         if (cleanId.isEmpty()) return JSONObject().put("ok", false).toString()
         val db = readableDatabase
@@ -1512,13 +1523,15 @@ class TeleportLocalCatalogDb(
         root.put("ok", itemObj != null)
         root.put("episodes_sources", episodesSourcesArr)
         return root.toString()
+        }
     }
 
     /**
      * Direct decrypted `media_sources` lookup for a specific `(media_id, season, episode)` so WebView
      * can play streams via the native Keystore/SQLite bridge without duplicate pairing.
      */
-    fun getMediaSourcesJson(mediaId: String?, season: Int = 0, episode: Int = 0): String = synchronized(dbLock) {
+    fun getMediaSourcesJson(mediaId: String?, season: Int = 0, episode: Int = 0): String {
+        return synchronized(dbLock) {
         val cleanId = (mediaId ?: "").trim()
         if (cleanId.isEmpty()) {
             return JSONObject().put("ok", false).put("sources", JSONArray()).toString()
@@ -1572,6 +1585,7 @@ class TeleportLocalCatalogDb(
             put("key_version", keyVersion)
             put("sources", sourcesArr)
         }.toString()
+        }
     }
 
     /**
@@ -1661,36 +1675,40 @@ class TeleportLocalCatalogDb(
     /**
      * Reads decrypted `meta` JSON for a single `media_id` (used by Android uploader to merge `episodes_index`).
      */
-    fun getDecryptedMetaJsonObject(mediaId: String?): JSONObject? = synchronized(dbLock) {
-        val cleanId = (mediaId ?: "").trim()
-        if (cleanId.isEmpty()) return null
-        val db = readableDatabase
-        db.rawQuery(
-            "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
-            arrayOf(cleanId)
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                val raw = cursor.getString(0).orEmpty().trim()
-                if (raw.startsWith("{")) {
-                    return try {
-                        JSONObject(raw)
-                    } catch (_e: Exception) {
-                        null
+    fun getDecryptedMetaJsonObject(mediaId: String?): JSONObject? {
+        return synchronized(dbLock) {
+            val cleanId = (mediaId ?: "").trim()
+            if (cleanId.isEmpty()) return null
+            val db = readableDatabase
+            db.rawQuery(
+                "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
+                arrayOf(cleanId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val raw = cursor.getString(0).orEmpty().trim()
+                    if (raw.startsWith("{")) {
+                        return try {
+                            JSONObject(raw)
+                        } catch (_e: Exception) {
+                            null
+                        }
                     }
                 }
             }
+            null
         }
-        return null
     }
 
-    fun getTotalActiveCatalogCount(): Int = synchronized(dbLock) {
-        val db = readableDatabase
-        db.rawQuery("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0", null).use { cursor ->
-            if (cursor.moveToFirst()) {
-                return cursor.getInt(0)
+    fun getTotalActiveCatalogCount(): Int {
+        return synchronized(dbLock) {
+            val db = readableDatabase
+            db.rawQuery("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0", null).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    return cursor.getInt(0)
+                }
             }
+            0
         }
-        0
     }
 
     data class WatchProgressRow(
@@ -1887,22 +1905,24 @@ class TeleportLocalCatalogDb(
         mediaId: String,
         season: Int = 0,
         episode: Int = 0
-    ): Int = synchronized(dbLock) {
-        val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
-        val cleanProfileId = profileId.trim().ifEmpty { "default" }
-        readableDatabase.rawQuery(
-            """
-            SELECT position_sec FROM watch_progress
-            WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                return cursor.getInt(0)
+    ): Int {
+        return synchronized(dbLock) {
+            val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+            val cleanProfileId = profileId.trim().ifEmpty { "default" }
+            readableDatabase.rawQuery(
+                """
+                SELECT position_sec FROM watch_progress
+                WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    return cursor.getInt(0)
+                }
             }
+            0
         }
-        0
     }
 
     private fun cursorRowToCatalogJson(cursor: android.database.Cursor): JSONObject {

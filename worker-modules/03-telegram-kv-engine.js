@@ -287,7 +287,7 @@
           if (!row || !row.job_id) continue;
           d1JobIds.add(String(row.job_id));
           try {
-            const jobObj = JSON.parse(row.payload_json);
+            const jobObj = await d1DecryptAtRestJson(env, row.payload_json, "tg_anti_spam_queue.payload_json", null);
             if (jobObj && jobObj.id) {
               jobObj._d1Backed = true;
               if (Number(row.scheduled_at) > 0) {
@@ -476,9 +476,10 @@
       const db = await ensureD1Schema(env);
       if (db) {
         trackStat("d1Writes");
+        const encJobPayload = await d1EncryptAtRestJson(env, job, "tg_anti_spam_queue.payload_json");
         await db.prepare(
           "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
-        ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
+        ).bind(job.id, job.chatId, encJobPayload, job.scheduledAt, job.createdAt).run();
         job._d1Backed = true;
         d1QueuePersisted = true;
       }
@@ -561,10 +562,13 @@
         const CHUNK = 50;
         for (let off = 0; off < jobs.length; off += CHUNK) {
           const slice = jobs.slice(off, off + CHUNK);
-          const stmts = slice.map((job) =>
+          const encSlice = await Promise.all(
+            slice.map((job) => d1EncryptAtRestJson(env, job, "tg_anti_spam_queue.payload_json"))
+          );
+          const stmts = slice.map((job, sIdx) =>
             rawDb.prepare(
               "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
-            ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt)
+            ).bind(job.id, job.chatId, encSlice[sIdx], job.scheduledAt, job.createdAt)
           );
           trackStat("d1Writes");
           if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -575,9 +579,10 @@
       } else if (db) {
         for (const job of jobs) {
           trackStat("d1Writes");
+          const encJobPayload = await d1EncryptAtRestJson(env, job, "tg_anti_spam_queue.payload_json");
           await db.prepare(
             "INSERT INTO tg_anti_spam_queue (job_id, chat_id, payload_json, status, scheduled_at, created_at) VALUES (?, ?, ?, 'queued', ?, ?)"
-          ).bind(job.id, job.chatId, JSON.stringify(job), job.scheduledAt, job.createdAt).run();
+          ).bind(job.id, job.chatId, encJobPayload, job.scheduledAt, job.createdAt).run();
           job._d1Backed = true;
         }
         d1BatchPersisted = true;
@@ -871,9 +876,12 @@
                 const db = await ensureD1Schema(env);
                 if (db) {
                   trackStat("d1Writes");
-                  const updStmts = group.map(j =>
+                  const encGroup = await Promise.all(
+                    group.map(j => d1EncryptAtRestJson(env, j, "tg_anti_spam_queue.payload_json"))
+                  );
+                  const updStmts = group.map((j, gIdx) =>
                     db.prepare("UPDATE tg_anti_spam_queue SET scheduled_at = ?1, payload_json = ?2 WHERE job_id = ?3")
-                      .bind(retryUntil, JSON.stringify(j), j.id)
+                      .bind(retryUntil, encGroup[gIdx], j.id)
                   );
                   if (typeof db.batch === "function" && updStmts.length > 1) {
                     await db.batch(updStmts);
@@ -1014,9 +1022,10 @@
               const db = await ensureD1Schema(env);
               if (db) {
                 trackStat("d1Writes");
+                const encJobPayload = await d1EncryptAtRestJson(env, job, "tg_anti_spam_queue.payload_json");
                 await db.prepare(
                   "UPDATE tg_anti_spam_queue SET scheduled_at = ?1, payload_json = ?2 WHERE job_id = ?3"
-                ).bind(job.scheduledAt, JSON.stringify(job), job.id).run();
+                ).bind(job.scheduledAt, encJobPayload, job.id).run();
               }
             } catch (_updErr) {}
             if (hitFloodWait429) break;

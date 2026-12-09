@@ -1537,13 +1537,35 @@ class AesCtrMultiChunkDataSource(
         var workerBridgeError: Throwable? = null
 
         try {
-            val ticket = requestChunkFromWorkerBridge(selectedSource, spec)
-            return runBlockingInterruptibly {
-                tdLibManager.resolveChunkByTag(
-                    correlationTag = ticket.correlationTag,
-                    activeBotUsername = ticket.botUsername,
-                    isFreshCopy = !ticket.reused
-                )
+            val ticket = requestChunkFromWorkerBridge(selectedSource, spec, forceRedeliver = false)
+            return try {
+                runBlockingInterruptibly {
+                    tdLibManager.resolveChunkByTag(
+                        correlationTag = ticket.correlationTag,
+                        activeBotUsername = ticket.botUsername,
+                        isFreshCopy = !ticket.reused
+                    )
+                }
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (resolveErr: Throwable) {
+                if (ticket.reused && customChunkRequester == null) {
+                    // Self-healing: Worker returned cached reused=true, but local bot message was deleted/missing -> 1x force_redeliver!
+                    val redeliveredTicket = requestChunkFromWorkerBridge(
+                        source = selectedSource,
+                        chunk = spec,
+                        forceRedeliver = true
+                    )
+                    runBlockingInterruptibly {
+                        tdLibManager.resolveChunkByTag(
+                            correlationTag = redeliveredTicket.correlationTag,
+                            activeBotUsername = redeliveredTicket.botUsername,
+                            isFreshCopy = true
+                        )
+                    }
+                } else {
+                    throw resolveErr
+                }
             }
         } catch (interrupted: InterruptedIOException) {
             throw interrupted
@@ -1588,15 +1610,17 @@ class AesCtrMultiChunkDataSource(
     @Throws(IOException::class)
     private fun requestChunkFromWorkerBridge(
         source: StreamSourceManifest,
-        chunk: StreamChunkSpec
+        chunk: StreamChunkSpec,
+        forceRedeliver: Boolean = false
     ): ChunkDeliveryTicket {
         customChunkRequester?.let { requester ->
             return requester.requestChunk(source, chunk)
         }
 
-        val targetChatId = runBlockingInterruptibly {
+        val targetTgUserId = runBlockingInterruptibly {
             tdLibManager.ensureLoggedInTgUserId()
-        }.toString()
+        }
+        val targetChatId = targetTgUserId.toString()
 
         val payloadJson = JSONObject().apply {
             put("source_id", source.sourceId)
@@ -1604,24 +1628,55 @@ class AesCtrMultiChunkDataSource(
             put("source_chat_id", chunk.sourceChatId.toString())
             put("source_message_id", chunk.botApiMessageId)
             put("target_chat_id", targetChatId)
+            if (forceRedeliver) {
+                put("force_redeliver", true)
+            }
         }
 
-        val response = runBlockingInterruptibly {
-            authClient.executeAuthenticatedRequestWithAutoRetry(
-                method = "POST",
-                path = "/api/stream/request-chunk",
-                bodyJson = payloadJson.toString()
-            )
+        fun sendRequestChunk(): TeleportAuthClient.ApiResponse {
+            return runBlockingInterruptibly {
+                authClient.executeAuthenticatedRequestWithAutoRetry(
+                    method = "POST",
+                    path = "/api/stream/request-chunk",
+                    bodyJson = payloadJson.toString()
+                )
+            }
         }
 
-        val rawBody = response.bodyText
-        val parsedJson = response.json ?: try {
-            if (rawBody.trim().startsWith("{")) JSONObject(rawBody) else null
-        } catch (_e: Exception) {
-            null
+        fun parseResponseJson(resp: TeleportAuthClient.ApiResponse): JSONObject? {
+            return resp.json ?: try {
+                val trimmed = resp.bodyText.trim()
+                if (trimmed.startsWith("{")) JSONObject(trimmed) else null
+            } catch (_e: Exception) {
+                null
+            }
         }
 
-        if (response.statusCode == 403 || parsedJson?.optString("error") == "BOT_CHAT_NOT_STARTED") {
+        var response = sendRequestChunk()
+        var rawBody = response.bodyText
+        var parsedJson = parseResponseJson(response)
+        var errorCode = parsedJson?.optString("error", "")?.trim().orEmpty()
+
+        // Secondary Telegram account auto-registration (mirrors Web tma-vault.ts TARGET_CHAT_MISMATCH flow)
+        if (response.statusCode == 403 && errorCode == "TARGET_CHAT_MISMATCH" && targetTgUserId > 0L) {
+            val regResp = try {
+                runBlockingInterruptibly {
+                    authClient.registerSelfDeliveryTarget(tgUserId = targetTgUserId)
+                }
+            } catch (_e: Exception) {
+                null
+            }
+            if (regResp?.isSuccessful == true) {
+                response = sendRequestChunk()
+                rawBody = response.bodyText
+                parsedJson = parseResponseJson(response)
+                errorCode = parsedJson?.optString("error", "")?.trim().orEmpty()
+            }
+        }
+
+        val isBotChatNotStarted = errorCode == "BOT_CHAT_NOT_STARTED" ||
+            (response.statusCode == 403 && errorCode.isEmpty())
+        if (isBotChatNotStarted) {
             val botUser = parsedJson?.optString("bot_username", "")?.trim().orEmpty()
                 .ifEmpty { tdLibManager.getCachedBotUsername() }
             if (botUser.isNotEmpty()) {

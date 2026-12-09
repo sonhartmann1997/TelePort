@@ -5,6 +5,13 @@ import {
   WorkerResponseData,
 } from '../types/worker';
 
+export type SimulatedBotMediaKind =
+  | 'video'
+  | 'audio'
+  | 'animation'
+  | 'document_video'
+  | 'document';
+
 export interface SimulatedTelegramBotMessage {
   id: number;
   method: string;
@@ -12,6 +19,16 @@ export interface SimulatedTelegramBotMessage {
   text: string;
   photoUrl?: string;
   videoFileId?: string;
+  mediaKind?: SimulatedBotMediaKind;
+  mediaUrl?: string;
+  fileName?: string;
+  mimeType?: string;
+  coverUrl?: string;
+  fromChatId?: string | number;
+  sourceMessageId?: number;
+  startTimestamp?: number;
+  supportsStreaming?: boolean;
+  createdAtMs?: number;
   parseMode?: string;
   replyMarkup?: {
     inline_keyboard?: Array<
@@ -50,35 +67,87 @@ export function subscribeSimulatedTelegramOutbox(
   };
 }
 
+function isDirectPlayableMediaUrl(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (/^(blob:|data:(video|audio)\/)/i.test(trimmed)) return true;
+  return /^https?:\/\/.+/i.test(trimmed);
+}
+
+function looksLikeSubtitleFile(rawRef: string, caption: string): boolean {
+  const combined = `${rawRef} ${caption}`.toLowerCase();
+  return /\.(srt|vtt|ass|ssa|sub)(\b|$)|untertitel|subtitle|sub_/.test(combined);
+}
+
+function looksLikeVideoDocument(rawRef: string, caption: string, mimeType?: string): boolean {
+  if (looksLikeSubtitleFile(rawRef, caption)) return false;
+  if (mimeType && /^video\//i.test(mimeType)) return true;
+  const combined = `${rawRef} ${caption}`;
+  if (/\.(mp4|mkv|webm|mov|m4v|avi|ts|m3u8)(\b|$)/i.test(combined)) return true;
+  if (/^(BAAC|BQAC|tg_export_|tp_)/i.test(rawRef.trim())) return true;
+  return /(1080p|2160p|720p|4k|uhd|x264|x265|hevc|web-dl|bluray|stream|folge|episode|staffel|s\d{1,2}e\d{1,2})/i.test(
+    caption
+  );
+}
+
+function extractFileNameHint(rawRef: string, caption: string): string | undefined {
+  const fromCaption = caption
+    .replace(/<[^>]+>/g, ' ')
+    .match(/([A-Za-z0-9ÄÖÜäöüß._-]+\.(?:mkv|mp4|webm|mov|avi|m4v|mp3|ogg|srt|vtt))/i);
+  if (fromCaption?.[1]) return fromCaption[1];
+  if (rawRef && /^https?:\/\//i.test(rawRef)) {
+    try {
+      const u = new URL(rawRef);
+      const seg = u.pathname.split('/').filter(Boolean).pop();
+      if (seg) return decodeURIComponent(seg);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return undefined;
+}
+
+function formatNowTime(): string {
+  return new Date().toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function parseReplyMarkup(raw: any): SimulatedTelegramBotMessage['replyMarkup'] {
+  if (!raw) return undefined;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return raw;
+}
+
 function recordSimulatedTelegramCall(method: string, payload: any): any {
   const chatId = payload?.chat_id ?? '100998877';
   const text = String(payload?.text ?? payload?.caption ?? '');
-  let replyMarkup = undefined;
-  if (payload?.reply_markup) {
-    if (typeof payload.reply_markup === 'string') {
-      try {
-        replyMarkup = JSON.parse(payload.reply_markup);
-      } catch {
-        replyMarkup = undefined;
-      }
-    } else {
-      replyMarkup = payload.reply_markup;
-    }
-  }
+  const replyMarkup = parseReplyMarkup(payload?.reply_markup);
+  const nowMs = Date.now();
 
   if (method === 'editMessageText' || method === 'editMessageCaption') {
     const targetMsgId = Number(payload?.message_id || 0);
     const existingIdx = simulatedTelegramOutbox.findIndex((m) => m.id === targetMsgId);
+    const existing = existingIdx !== -1 ? simulatedTelegramOutbox[existingIdx] : undefined;
     const updatedMsg: SimulatedTelegramBotMessage = {
+      ...(existing || {}),
       id: targetMsgId || ++nextTelegramMsgId,
       method,
       chatId,
-      text,
-      photoUrl:
-        existingIdx !== -1 ? simulatedTelegramOutbox[existingIdx].photoUrl : undefined,
-      parseMode: payload?.parse_mode,
-      replyMarkup,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      text: text || existing?.text || '',
+      photoUrl: existing?.photoUrl,
+      parseMode: payload?.parse_mode ?? existing?.parseMode,
+      replyMarkup: replyMarkup ?? existing?.replyMarkup,
+      createdAtMs: existing?.createdAtMs ?? nowMs,
+      timestamp: formatNowTime(),
     };
     if (existingIdx !== -1) {
       simulatedTelegramOutbox = [
@@ -90,16 +159,170 @@ function recordSimulatedTelegramCall(method: string, payload: any): any {
       simulatedTelegramOutbox = [...simulatedTelegramOutbox, updatedMsg];
     }
     telegramOutboxListeners.forEach((fn) => fn(simulatedTelegramOutbox));
-    return { ok: true, result: { message_id: updatedMsg.id, chat: { id: chatId }, text } };
+    return { ok: true, result: { message_id: updatedMsg.id, chat: { id: chatId }, text: updatedMsg.text } };
+  }
+
+  if (method === 'editMessageMedia') {
+    const targetMsgId = Number(payload?.message_id || 0);
+    const media = payload?.media && typeof payload.media === 'object' ? payload.media : {};
+    const mediaRef = typeof media.media === 'string' ? media.media : '';
+    const coverUrl = typeof media.cover === 'string' ? media.cover : undefined;
+    const caption = String(media.caption ?? text ?? '');
+    const existingIdx = simulatedTelegramOutbox.findIndex((m) => m.id === targetMsgId);
+    const existing = existingIdx !== -1 ? simulatedTelegramOutbox[existingIdx] : undefined;
+    const mediaType = String(media.type || '').toLowerCase();
+    const resolvedKind: SimulatedBotMediaKind | undefined =
+      mediaType === 'video'
+        ? 'video'
+        : mediaType === 'animation'
+          ? 'animation'
+          : mediaType === 'audio'
+            ? 'audio'
+            : mediaType === 'document'
+              ? looksLikeVideoDocument(mediaRef, caption)
+                ? 'document_video'
+                : 'document'
+              : existing?.mediaKind;
+
+    const updatedMsg: SimulatedTelegramBotMessage = {
+      ...(existing || {}),
+      id: targetMsgId || ++nextTelegramMsgId,
+      method,
+      chatId,
+      text: caption || existing?.text || '',
+      photoUrl:
+        mediaType === 'photo' && mediaRef
+          ? mediaRef
+          : coverUrl || existing?.coverUrl || existing?.photoUrl,
+      coverUrl: coverUrl || existing?.coverUrl,
+      videoFileId:
+        mediaType === 'video' || mediaType === 'animation' || mediaType === 'audio' || mediaType === 'document'
+          ? mediaRef || existing?.videoFileId
+          : existing?.videoFileId,
+      mediaUrl: isDirectPlayableMediaUrl(mediaRef) ? mediaRef : existing?.mediaUrl,
+      mediaKind: resolvedKind,
+      supportsStreaming:
+        typeof media.supports_streaming === 'boolean'
+          ? media.supports_streaming
+          : existing?.supportsStreaming,
+      parseMode: media.parse_mode ?? existing?.parseMode,
+      replyMarkup: replyMarkup ?? existing?.replyMarkup,
+      createdAtMs: existing?.createdAtMs ?? nowMs,
+      timestamp: formatNowTime(),
+    };
+
+    if (existingIdx !== -1) {
+      simulatedTelegramOutbox = [
+        ...simulatedTelegramOutbox.slice(0, existingIdx),
+        updatedMsg,
+        ...simulatedTelegramOutbox.slice(existingIdx + 1),
+      ];
+    } else {
+      simulatedTelegramOutbox = [...simulatedTelegramOutbox.slice(-40), updatedMsg];
+    }
+    telegramOutboxListeners.forEach((fn) => fn(simulatedTelegramOutbox));
+    return { ok: true, result: { message_id: updatedMsg.id, chat: { id: chatId }, text: updatedMsg.text } };
+  }
+
+  if (method === 'copyMessage') {
+    const msgId = ++nextTelegramMsgId;
+    const fromChatId = payload?.from_chat_id ?? '';
+    const sourceMessageId = Number(payload?.message_id || 0);
+    const refId = `tg_export_${fromChatId || 'storage'}_${sourceMessageId || msgId}`;
+    const isSubtitle = looksLikeSubtitleFile(refId, text);
+    const newMsg: SimulatedTelegramBotMessage = {
+      id: msgId,
+      method,
+      chatId,
+      text: text || `🎬 Bot-Medium zugestellt (Quelle ${fromChatId} #${sourceMessageId})`,
+      videoFileId: refId,
+      mediaKind: isSubtitle ? 'document' : 'video',
+      fileName: extractFileNameHint(refId, text),
+      fromChatId,
+      sourceMessageId: sourceMessageId || undefined,
+      supportsStreaming: !isSubtitle,
+      createdAtMs: nowMs,
+      parseMode: payload?.parse_mode,
+      replyMarkup,
+      timestamp: formatNowTime(),
+    };
+    simulatedTelegramOutbox = [...simulatedTelegramOutbox.slice(-40), newMsg];
+    telegramOutboxListeners.forEach((fn) => fn(simulatedTelegramOutbox));
+    return {
+      ok: true,
+      result: {
+        message_id: msgId,
+      },
+    };
+  }
+
+  if (method === 'copyMessages') {
+    const fromChatId = payload?.from_chat_id ?? '';
+    const rawIds: number[] = Array.isArray(payload?.message_ids)
+      ? payload.message_ids.map((n: any) => Number(n)).filter((n: number) => Number.isFinite(n) && n > 0)
+      : [];
+    const effectiveIds = rawIds.length > 0 ? rawIds : [1];
+    const copiedResults: Array<{ message_id: number }> = [];
+    const createdMsgs: SimulatedTelegramBotMessage[] = [];
+    for (let i = 0; i < effectiveIds.length; i++) {
+      const srcId = effectiveIds[i];
+      const msgId = ++nextTelegramMsgId;
+      copiedResults.push({ message_id: msgId });
+      createdMsgs.push({
+        id: msgId,
+        method: 'copyMessages',
+        chatId,
+        text: `🎬 Bot-Stream #${i + 1}/${effectiveIds.length} (Quelle ${fromChatId} #${srcId})`,
+        videoFileId: `tg_export_${fromChatId || 'storage'}_${srcId}`,
+        mediaKind: 'video',
+        fromChatId,
+        sourceMessageId: srcId,
+        supportsStreaming: true,
+        createdAtMs: nowMs + i,
+        timestamp: formatNowTime(),
+      });
+    }
+    simulatedTelegramOutbox = [...simulatedTelegramOutbox, ...createdMsgs].slice(-45);
+    telegramOutboxListeners.forEach((fn) => fn(simulatedTelegramOutbox));
+    return {
+      ok: true,
+      result: copiedResults,
+    };
   }
 
   if (
     method === 'sendMessage' ||
     method === 'sendPhoto' ||
     method === 'sendVideo' ||
-    method === 'sendDocument'
+    method === 'sendDocument' ||
+    method === 'sendAnimation' ||
+    method === 'sendAudio'
   ) {
     const msgId = ++nextTelegramMsgId;
+    const rawVideo = typeof payload?.video === 'string' ? payload.video : undefined;
+    const rawDoc = typeof payload?.document === 'string' ? payload.document : undefined;
+    const rawAnim = typeof payload?.animation === 'string' ? payload.animation : undefined;
+    const rawAudio = typeof payload?.audio === 'string' ? payload.audio : undefined;
+    const rawCover = typeof payload?.cover === 'string' ? payload.cover : undefined;
+    const rawMediaRef = rawVideo || rawDoc || rawAnim || rawAudio || '';
+    const mimeType = typeof payload?.mime_type === 'string' ? payload.mime_type : undefined;
+
+    let mediaKind: SimulatedBotMediaKind | undefined;
+    if (method === 'sendVideo') {
+      mediaKind = 'video';
+    } else if (method === 'sendAnimation') {
+      mediaKind = 'animation';
+    } else if (method === 'sendAudio') {
+      mediaKind = 'audio';
+    } else if (method === 'sendDocument') {
+      mediaKind = looksLikeVideoDocument(rawMediaRef, text, mimeType)
+        ? 'document_video'
+        : 'document';
+    }
+
+    const startTimestamp =
+      Number(payload?.start_timestamp) > 0 ? Math.floor(Number(payload.start_timestamp)) : undefined;
+
     const newMsg: SimulatedTelegramBotMessage = {
       id: msgId,
       method,
@@ -107,15 +330,32 @@ function recordSimulatedTelegramCall(method: string, payload: any): any {
       text:
         text ||
         (method === 'sendVideo'
-          ? `🎬 Video-Stream gesendet (${payload?.video || 'file_id'})`
-          : method === 'sendDocument'
-            ? `📄 Datei/Untertitel gesendet (${payload?.document || 'file_id'})`
-            : ''),
-      photoUrl: typeof payload?.photo === 'string' ? payload.photo : undefined,
-      videoFileId: typeof payload?.video === 'string' ? payload.video : undefined,
+          ? `🎬 Video-Stream gesendet (${rawVideo || 'file_id'})`
+          : method === 'sendAnimation'
+            ? `🎞️ Animation gesendet (${rawAnim || 'file_id'})`
+            : method === 'sendAudio'
+              ? `🎵 Audio-Stream gesendet (${rawAudio || 'file_id'})`
+              : method === 'sendDocument'
+                ? mediaKind === 'document_video'
+                  ? `🎬 Video-Datei gesendet (${rawDoc || 'file_id'})`
+                  : `📄 Datei/Untertitel gesendet (${rawDoc || 'file_id'})`
+                : ''),
+      photoUrl: typeof payload?.photo === 'string' ? payload.photo : rawCover,
+      coverUrl: rawCover,
+      videoFileId: rawMediaRef || undefined,
+      mediaKind,
+      mediaUrl: isDirectPlayableMediaUrl(rawMediaRef) ? rawMediaRef : undefined,
+      fileName: extractFileNameHint(rawMediaRef, text),
+      mimeType,
+      startTimestamp,
+      supportsStreaming:
+        typeof payload?.supports_streaming === 'boolean'
+          ? payload.supports_streaming
+          : mediaKind === 'video' || mediaKind === 'document_video',
+      createdAtMs: nowMs,
       parseMode: payload?.parse_mode,
       replyMarkup,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      timestamp: formatNowTime(),
     };
     simulatedTelegramOutbox = [...simulatedTelegramOutbox.slice(-40), newMsg];
     telegramOutboxListeners.forEach((fn) => fn(simulatedTelegramOutbox));

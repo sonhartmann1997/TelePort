@@ -96,20 +96,55 @@ export async function sha256Hex(data: Uint8Array | string): Promise<string> {
 // 2. deflate-raw (RFC 1951) mit Auto-Fallback auf fflate (Fire-OS 6/7 & iOS)
 // ============================================================================
 
+const MAX_INFLATE_BYTES = 16 * 1024 * 1024; // 16 MB Decompression-Bomb Guard (matches TeleportCrypto.kt)
+
 export function deflateRawSync(input: Uint8Array): Uint8Array {
   return deflateSync(input);
 }
 
 export function inflateRawSync(input: Uint8Array): Uint8Array {
-  return inflateSync(input);
+  const out = inflateSync(input);
+  if (out.byteLength > MAX_INFLATE_BYTES) {
+    throw new Error(`Inflated payload exceeds ${MAX_INFLATE_BYTES} byte safety limit`);
+  }
+  return out;
 }
 
 async function runStreamTransform(
   input: Uint8Array,
-  streamInstance: CompressionStream | DecompressionStream
+  streamInstance: CompressionStream | DecompressionStream,
+  maxBytes?: number
 ): Promise<Uint8Array> {
   const blob = new Blob([toExactArrayBuffer(input)]);
   const transformedStream = blob.stream().pipeThrough(streamInstance);
+  if (typeof maxBytes === 'number' && maxBytes > 0) {
+    const reader = transformedStream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Stream output exceeds ${maxBytes} byte safety limit`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return merged;
+  }
   const ab = await new Response(transformedStream).arrayBuffer();
   return new Uint8Array(ab);
 }
@@ -130,12 +165,15 @@ export async function inflateRaw(input: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'function') {
     try {
       const ds = new DecompressionStream('deflate-raw');
-      return await runStreamTransform(input, ds);
-    } catch (_err) {
+      return await runStreamTransform(input, ds, MAX_INFLATE_BYTES);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('safety limit')) {
+        throw err;
+      }
       // Fallback for older WebViews (e.g. Fire OS 6/7 or older iOS without 'deflate-raw')
     }
   }
-  return inflateSync(input);
+  return inflateRawSync(input);
 }
 
 // ============================================================================
@@ -254,8 +292,13 @@ export function unpadDeflatedBlock256(padded: Uint8Array): Uint8Array {
   }
   const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
   const deflateLen = view.getUint32(0, false);
-  if (deflateLen > padded.byteLength - 4) {
-    throw new Error(`Corrupted AES-GCM envelope: deflateLen (${deflateLen}) exceeds padded buffer (${padded.byteLength - 4})`);
+  if (deflateLen < 1 || deflateLen > padded.byteLength - 4) {
+    throw new Error(`Corrupted AES-GCM envelope: deflateLen (${deflateLen}) out of range [1..${padded.byteLength - 4}]`);
+  }
+  for (let i = 4 + deflateLen; i < padded.byteLength; i++) {
+    if (padded[i] !== 0) {
+      throw new Error('Corrupted AES-GCM envelope: non-zero padding byte detected');
+    }
   }
   return padded.subarray(4, 4 + deflateLen);
 }

@@ -245,8 +245,15 @@ object TeleportImageCache {
         }
 
         val loader = getOrCreateImageLoader(context)
-        // 1. Check Coil DiskCache first
+        val webViewCacheKey = "wv:$urlString"
+        // 1. Check dedicated WebView DiskCache entry first, then fall back to Coil's native DiskCache entry (read-only)
         try {
+            loader.diskCache?.openSnapshot(webViewCacheKey)?.use { snapshot ->
+                val bytes = snapshot.data.toFile().readBytes()
+                if (bytes.isNotEmpty()) {
+                    return buildImageWebResponse(mimeType, bytes)
+                }
+            }
             loader.diskCache?.openSnapshot(urlString)?.use { snapshot ->
                 val bytes = snapshot.data.toFile().readBytes()
                 if (bytes.isNotEmpty()) {
@@ -270,14 +277,20 @@ object TeleportImageCache {
                 val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
                     ?.takeIf { it.startsWith("image/") } ?: mimeType
 
-                // Store into Coil DiskCache as well so native Views & WebView share the same disk entry
+                // Store under isolated WebView key (never overwriting Coil's HTTP metadata entries)
+                var editor: DiskCache.Editor? = null
                 try {
-                    val editor = loader.diskCache?.openEditor(urlString)
+                    editor = loader.diskCache?.openEditor(webViewCacheKey)
                     if (editor != null) {
+                        editor.metadata.toFile().writeText(contentType, Charsets.UTF_8)
                         editor.data.toFile().writeBytes(bytes)
                         editor.commit()
                     }
-                } catch (_e: Exception) {}
+                } catch (_e: Exception) {
+                    try {
+                        editor?.abort()
+                    } catch (_abortErr: Exception) {}
+                }
 
                 buildImageWebResponse(contentType, bytes)
             }

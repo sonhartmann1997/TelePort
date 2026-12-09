@@ -72,77 +72,85 @@ class TeleportOfflineShellManager(
         return safe.takeIf { it.isNotEmpty() && it.length <= 140 }
     }
 
-    fun saveMirroredHtmlShell(htmlContent: String) = synchronized(fileLock) {
-        val trimmed = htmlContent.trim()
-        if (trimmed.length < 64 || !trimmed.contains("<html", ignoreCase = true)) return
-        try {
-            val target = File(offlineShellDir(), MIRRORED_INDEX_FILE)
-            val tmp = File(offlineShellDir(), "$MIRRORED_INDEX_FILE.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(trimmed.toByteArray(Charsets.UTF_8))
-                fos.fd.sync()
-            }
-            if (!tmp.renameTo(target)) {
-                target.writeText(trimmed, Charsets.UTF_8)
-                tmp.delete()
-            }
-        } catch (_e: Exception) {}
-    }
-
-    fun getMirroredHtmlShellOrNull(): String? = synchronized(fileLock) {
-        return try {
-            val file = File(offlineShellDir(), MIRRORED_INDEX_FILE)
-            if (file.exists() && file.length() > 64L) {
-                file.readText(Charsets.UTF_8)
-            } else {
-                null
-            }
-        } catch (_e: Exception) {
-            null
+    fun saveMirroredHtmlShell(htmlContent: String) {
+        synchronized(fileLock) {
+            val trimmed = htmlContent.trim()
+            if (trimmed.length < 64 || !trimmed.contains("<html", ignoreCase = true)) return
+            try {
+                val target = File(offlineShellDir(), MIRRORED_INDEX_FILE)
+                val tmp = File(offlineShellDir(), "$MIRRORED_INDEX_FILE.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(trimmed.toByteArray(Charsets.UTF_8))
+                    fos.fd.sync()
+                }
+                if (!tmp.renameTo(target)) {
+                    target.writeText(trimmed, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (_e: Exception) {}
         }
     }
 
-    fun saveMirroredAsset(assetPath: String, bytes: ByteArray) = synchronized(fileLock) {
-        if (bytes.isEmpty()) return
-        val fileName = sanitizeAssetFileName(assetPath) ?: return
-        try {
-            val assetsDir = offlineAssetsDir()
-            val target = File(assetsDir, fileName)
-            val tmp = File(assetsDir, "$fileName.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(bytes)
-                fos.fd.sync()
-            }
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(bytes)
-                tmp.delete()
-            }
-            // Prune outdated content-hashed versions sharing the same prefix (tma-app.*, tma-style.*, tma-crypto.*)
-            val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.")
-            val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
-            if (matchedPrefix != null) {
-                assetsDir.listFiles()?.forEach { existing ->
-                    if (existing.isFile &&
-                        existing.name.startsWith(matchedPrefix) &&
-                        existing.name != fileName &&
-                        existing.name != "$fileName.tmp"
-                    ) {
-                        try {
-                            existing.delete()
-                        } catch (_e: Exception) {}
-                    }
+    fun getMirroredHtmlShellOrNull(): String? {
+        return synchronized(fileLock) {
+            try {
+                val file = File(offlineShellDir(), MIRRORED_INDEX_FILE)
+                if (file.exists() && file.length() > 64L) {
+                    file.readText(Charsets.UTF_8)
+                } else {
+                    null
                 }
+            } catch (_e: Exception) {
+                null
             }
-        } catch (_e: Exception) {}
+        }
     }
 
-    fun readMirroredAssetOrNull(assetPath: String): ByteArray? = synchronized(fileLock) {
-        val fileName = sanitizeAssetFileName(assetPath) ?: return null
-        return try {
-            val file = File(offlineAssetsDir(), fileName)
-            if (file.exists() && file.length() > 0L) file.readBytes() else null
-        } catch (_e: Exception) {
-            null
+    fun saveMirroredAsset(assetPath: String, bytes: ByteArray) {
+        synchronized(fileLock) {
+            if (bytes.isEmpty()) return
+            val fileName = sanitizeAssetFileName(assetPath) ?: return
+            try {
+                val assetsDir = offlineAssetsDir()
+                val target = File(assetsDir, fileName)
+                val tmp = File(assetsDir, "$fileName.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.fd.sync()
+                }
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(bytes)
+                    tmp.delete()
+                }
+                // Prune outdated content-hashed versions sharing the same prefix (tma-app.*, tma-style.*, tma-crypto.*)
+                val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.")
+                val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
+                if (matchedPrefix != null) {
+                    assetsDir.listFiles()?.forEach { existing ->
+                        if (existing.isFile &&
+                            existing.name.startsWith(matchedPrefix) &&
+                            existing.name != fileName &&
+                            existing.name != "$fileName.tmp"
+                        ) {
+                            try {
+                                existing.delete()
+                            } catch (_e: Exception) {}
+                        }
+                    }
+                }
+            } catch (_e: Exception) {}
+        }
+    }
+
+    fun readMirroredAssetOrNull(assetPath: String): ByteArray? {
+        return synchronized(fileLock) {
+            val fileName = sanitizeAssetFileName(assetPath) ?: return null
+            try {
+                val file = File(offlineAssetsDir(), fileName)
+                if (file.exists() && file.length() > 0L) file.readBytes() else null
+            } catch (_e: Exception) {
+                null
+            }
         }
     }
 

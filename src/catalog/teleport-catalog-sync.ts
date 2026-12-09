@@ -1169,6 +1169,8 @@ export class TelePortCatalogSyncEngine {
     const w = window as unknown as {
       __tpOnCatalogSynced?: () => void;
       __tpOnNativePaired?: () => void;
+      __tpOnNativeTdlibReady?: (tgUserId?: unknown) => void;
+      __tpOnNativeStatusChanged?: () => void;
       __tpCatalogBridgeHooksBound?: boolean;
     };
     if (w.__tpCatalogBridgeHooksBound) return;
@@ -1204,6 +1206,22 @@ export class TelePortCatalogSyncEngine {
       refreshFromNativeAndNotify();
       if (typeof prevOnPaired === 'function') {
         try { prevOnPaired(); } catch (_e) {}
+      }
+    };
+
+    const prevOnTdlibReady = w.__tpOnNativeTdlibReady;
+    w.__tpOnNativeTdlibReady = (tgUserId?: unknown) => {
+      refreshFromNativeAndNotify();
+      if (typeof prevOnTdlibReady === 'function') {
+        try { prevOnTdlibReady(tgUserId); } catch (_e) {}
+      }
+    };
+
+    const prevOnNativeStatusChanged = w.__tpOnNativeStatusChanged;
+    w.__tpOnNativeStatusChanged = () => {
+      refreshFromNativeAndNotify();
+      if (typeof prevOnNativeStatusChanged === 'function') {
+        try { prevOnNativeStatusChanged(); } catch (_e) {}
       }
     };
   }
@@ -2585,7 +2603,7 @@ export class TelePortCatalogSyncEngine {
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
 
     const userKey = this.keyring.getUserPrivateKey();
-    const kv = this.keyring.getHighestSeenKeyVersion() || record.key_version || 1;
+    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, record.key_version || 1);
     const aad = buildProgressAad(
       userHash,
       record.profile_id,
@@ -2654,6 +2672,22 @@ export class TelePortCatalogSyncEngine {
       this.progressMap.set(record.progress_key, record);
       await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
       return true;
+    }
+
+    // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
+    if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
+      await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      const minServerKv = Number(
+        (data as { min_write_key_version?: number; current_key_version?: number })
+          ?.min_write_key_version ??
+          (data as { current_key_version?: number })?.current_key_version ??
+          0
+      );
+      if (Number.isInteger(minServerKv) && minServerKv > record.key_version) {
+        record.key_version = minServerKv;
+      }
+      record.idempotency_key = generateIdempotencyKey();
+      return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
     }
 
     // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
@@ -2823,7 +2857,7 @@ export class TelePortCatalogSyncEngine {
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
 
     const userKey = this.keyring.getUserPrivateKey();
-    const kv = this.keyring.getHighestSeenKeyVersion() || record.key_version || 1;
+    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, record.key_version || 1);
     const aad = buildWatchlistAad(userHash, record.profile_id, record.media_id, kv);
     const encrypted_item_b64u = await encryptGcmJson(userKey, record.item, aad);
     const idempotencyKey = record.idempotency_key || generateIdempotencyKey();
@@ -2885,6 +2919,22 @@ export class TelePortCatalogSyncEngine {
       this.watchlistMap.set(record.watchlist_key, record);
       await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
       return true;
+    }
+
+    // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
+    if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
+      await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      const minServerKv = Number(
+        (data as { min_write_key_version?: number; current_key_version?: number })
+          ?.min_write_key_version ??
+          (data as { current_key_version?: number })?.current_key_version ??
+          0
+      );
+      if (Number.isInteger(minServerKv) && minServerKv > record.key_version) {
+        record.key_version = minServerKv;
+      }
+      record.idempotency_key = generateIdempotencyKey();
+      return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
     }
 
     // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row

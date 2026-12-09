@@ -254,21 +254,34 @@ async function idbGet(key: string): Promise<string | null> {
 
 async function idbSet(key: string, value: string): Promise<void> {
   const db = await openKeyringIdb();
-  try {
-    localStorage.setItem(`idb_fallback_${key}`, value);
-  } catch (_e) {}
-  if (!db) return;
-  return new Promise((resolve) => {
+  if (!db) {
+    // Only fall back to localStorage when IndexedDB is completely unavailable
+    try {
+      localStorage.setItem(`idb_fallback_${key}`, value);
+    } catch (_e) {}
+    return;
+  }
+  const persistedInIdb = await new Promise<boolean>((resolve) => {
     try {
       const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
       const store = tx.objectStore(KEYRING_IDB_STORE);
       store.put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
     } catch (_err) {
-      resolve();
+      resolve(false);
     }
   });
+  if (persistedInIdb) {
+    // Remove any legacy plaintext localStorage mirror once IndexedDB succeeded
+    try {
+      localStorage.removeItem(`idb_fallback_${key}`);
+    } catch (_e) {}
+  } else {
+    try {
+      localStorage.setItem(`idb_fallback_${key}`, value);
+    } catch (_e) {}
+  }
 }
 
 async function idbRemove(key: string): Promise<void> {
@@ -329,17 +342,22 @@ async function secureStorageGet(key: string): Promise<string | null> {
 }
 
 async function secureStorageSet(key: string, value: string): Promise<void> {
-  await idbSet(`sec_${key}`, value);
   if (isBotApi90SecureStorageAvailable()) {
     const tg = getTelegramWebApp()!;
-    await new Promise<void>((resolve) => {
+    const storedSecurely = await new Promise<boolean>((resolve) => {
       try {
-        tg.SecureStorage!.setItem(key, value, () => resolve());
+        tg.SecureStorage!.setItem(key, value, (err) => resolve(!err));
       } catch (_e) {
-        resolve();
+        resolve(false);
       }
     });
+    if (storedSecurely) {
+      // Do not keep plaintext copies in IndexedDB/localStorage when hardware-backed SecureStorage succeeded
+      await idbRemove(`sec_${key}`);
+      return;
+    }
   }
+  await idbSet(`sec_${key}`, value);
 }
 
 async function secureStorageRemove(key: string): Promise<void> {
@@ -948,7 +966,9 @@ export class TelePortClientKeyring {
       } | null;
       if (errBody && errBody.error === 'KEY_VERSION_STALE') {
         const refreshed = await this.refreshSelfEnvelopes();
-        if (refreshed) {
+        const methodUpper = String(init.method || 'GET').toUpperCase();
+        // Only replay body-less GET/HEAD requests directly; write endpoints must re-encrypt with the new key_version/AAD
+        if (refreshed && !init.body && (methodUpper === 'GET' || methodUpper === 'HEAD')) {
           return this.fetchWithKeyringAuth(url, init, _retryCount + 1);
         }
       }

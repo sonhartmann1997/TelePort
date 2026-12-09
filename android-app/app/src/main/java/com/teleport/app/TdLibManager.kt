@@ -264,6 +264,9 @@ class TdLibManager private constructor(
     @Volatile
     private var activeTdLibApiId: Int = 0
 
+    @Volatile
+    private var activeTdLibApiHash: String = ""
+
     private val _authUiState = MutableStateFlow<AuthUiState>(AuthUiState.Uninitialized)
     val authUiState: StateFlow<AuthUiState> = _authUiState.asStateFlow()
 
@@ -479,12 +482,27 @@ class TdLibManager private constructor(
             val wasWaitingForCreds = _authUiState.value is AuthUiState.WaitingForApiCredentials
             val isDifferentActiveApiId = (prevSessionApiId > 0 && prevSessionApiId != apiId) ||
                 (tdClient != null && prevSessionApiId != apiId)
+            val isDifferentActiveHash = tdClient != null && !isDifferentActiveApiId &&
+                activeTdLibApiHash != validHash
 
             keystoreVault.setCustomTgApiCredentials(apiId, validHash)
 
             if (isDifferentActiveApiId) {
                 logoutAndResetSessionLocked()
                 didResetSession = true
+            } else if (isDifferentActiveHash) {
+                // Same api_id, updated/corrected api_hash -> close active TDLib instance so ensureStarted() re-applies SetTdlibParameters
+                val existingClient = tdClient
+                if (existingClient != null) {
+                    try {
+                        withTimeoutOrNull(3_000L) {
+                            sendOnClientSuspend(existingClient, TdApi.Close())
+                        }
+                    } catch (_e: Exception) {
+                    }
+                    tdClient = null
+                }
+                activeTdLibApiHash = ""
             }
 
             if (wasWaitingForCreds && preferPhoneLogin) {
@@ -621,6 +639,7 @@ class TdLibManager private constructor(
         }
         loggedInTgUserId.set(0L)
         activeTdLibApiId = 0
+        activeTdLibApiHash = ""
         wipeLocalTdLibDatabaseLocked()
     }
 
@@ -829,10 +848,31 @@ class TdLibManager private constructor(
         try {
             executeTdFunction<TdApi.Ok>(params, methodKey = "setTdlibParameters")
             activeTdLibApiId = resolved.apiId
+            activeTdLibApiHash = resolved.apiHash
             prefs.edit().putInt(KEY_LAST_TDLIB_SESSION_API_ID, resolved.apiId).apply()
         } catch (e: TdLibRpcException) {
+            val msgUpper = (e.message ?: "").uppercase(Locale.ROOT)
+            val isInvalidApiCreds = msgUpper.contains("API_ID") ||
+                msgUpper.contains("API_HASH") ||
+                msgUpper.contains("APP_ID")
             if (isDatabaseBrokenError(e.code, e.message)) {
                 recoverFromBrokenDatabaseAndRestart()
+            } else if (isInvalidApiCreds) {
+                activeTdLibApiId = 0
+                activeTdLibApiHash = ""
+                val failedClient = tdClient
+                if (failedClient != null) {
+                    try {
+                        withTimeoutOrNull(2_000L) {
+                            sendOnClientSuspend(failedClient, TdApi.Close())
+                        }
+                    } catch (_closeErr: Exception) {
+                    }
+                    tdClient = null
+                }
+                _authUiState.value = AuthUiState.WaitingForApiCredentials(
+                    errorHint = "Telegram lehnt API-ID oder API-Hash ab (${e.message}). Bitte Eingabe prüfen."
+                )
             } else {
                 _authUiState.value = AuthUiState.FatalError("TDLib-Parameter-Fehler: ${e.message}")
             }
@@ -1338,26 +1378,27 @@ class TdLibManager private constructor(
         // 1. Check 60s RAM Ring Buffer immediately (strictly matching active bot chat if known)
         getFromRingBuffer(cleanTag, expectedBotChatId)?.let { return@withContext it }
 
-        // 2. Register short await signal for in-flight UpdateNewMessage
-        val deferred = CompletableDeferred<ResolvedChunkMessage>()
-        val existingDeferred = pendingTagWaiters.putIfAbsent(cleanTag, deferred) ?: deferred
+        // 2. Only await incoming UpdateNewMessage when Worker actually sent a fresh copyMessage
+        //    (when isFreshCopy == false / reused == true, no push event will arrive -> scan GetChatHistory immediately!)
+        if (isFreshCopy && awaitTimeoutMs > 0L) {
+            val deferred = CompletableDeferred<ResolvedChunkMessage>()
+            val existingDeferred = pendingTagWaiters.putIfAbsent(cleanTag, deferred) ?: deferred
 
-        // Double-check ring buffer after registering waiter to prevent race condition
-        getFromRingBuffer(cleanTag, expectedBotChatId)?.let { found ->
-            pendingTagWaiters.remove(cleanTag, existingDeferred)
-            existingDeferred.complete(found)
-            return@withContext found
-        }
+            // Double-check ring buffer after registering waiter to prevent race condition
+            getFromRingBuffer(cleanTag, expectedBotChatId)?.let { found ->
+                pendingTagWaiters.remove(cleanTag, existingDeferred)
+                existingDeferred.complete(found)
+                return@withContext found
+            }
 
-        if (awaitTimeoutMs > 0L) {
             val awaited = withTimeoutOrNull(awaitTimeoutMs) {
                 existingDeferred.await()
             }
+            pendingTagWaiters.remove(cleanTag, existingDeferred)
             if (awaited != null && (expectedBotChatId == 0L || awaited.chatId == expectedBotChatId)) {
                 return@withContext awaited
             }
         }
-        pendingTagWaiters.remove(cleanTag, existingDeferred)
 
         // 3. Fallback: resolve bot chat (automatically via TdApi.SearchPublicChat if unknown)
         //    and scan GetChatHistory with short propagation backoff (250ms -> 600ms -> 1200ms) on fresh copyMessage

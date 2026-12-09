@@ -8629,9 +8629,10 @@
                 if (hasD1 && typeof ensureD1Schema === "function") {
                   const db = await ensureD1Schema(env);
                   if (db) {
+                    const encChallengeJson = await d1EncryptAtRestJson(env, challengeObj, "entity_cache.data_json");
                     await db.batch([
                       db.prepare("INSERT OR REPLACE INTO entity_cache (cache_key, entity_type, data_json, updated_at) VALUES (?1, 'webauth', ?2, ?3)")
-                        .bind(`webauth_id_${cId}`, JSON.stringify(challengeObj), Date.now()),
+                        .bind(`webauth_id_${cId}`, encChallengeJson, Date.now()),
                       db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_code_${cleanCode}`)
                     ]);
                     persistOk = true;
@@ -8708,9 +8709,10 @@
                 if (hasD1 && typeof ensureD1Schema === "function") {
                   const db = await ensureD1Schema(env);
                   if (db) {
+                    const encChallengeJson = await d1EncryptAtRestJson(env, challengeObj, "entity_cache.data_json");
                     const stmts = [
                       db.prepare("INSERT OR REPLACE INTO entity_cache (cache_key, entity_type, data_json, updated_at) VALUES (?1, 'webauth', ?2, ?3)")
-                        .bind(`webauth_id_${cId}`, JSON.stringify(challengeObj), Date.now())
+                        .bind(`webauth_id_${cId}`, encChallengeJson, Date.now())
                     ];
                     if (challengeObj.code) {
                       stmts.push(db.prepare("DELETE FROM entity_cache WHERE cache_key = ?1").bind(`webauth_code_${challengeObj.code}`));

@@ -1822,7 +1822,12 @@
         const swrHit = (pageNum === 1 && !bypass) ? readSwrBrowserApiCacheClient(discoverUrl) : null;
         const isInstantFromCache = Boolean((swrHit && swrHit.isFresh) || hasFreshBrowserApiCacheClient(discoverUrl));
         const getMergedDiscoverItemsWithTelePortV1Client = (baseItems) => {
-          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => ({ ...it, _pageNum: pageNum }));
+          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => {
+            const base = { ...it, _pageNum: pageNum };
+            return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
+              ? enrichUiItemWithTelePortV1BadgeClient(base, type)
+              : base;
+          });
           if (pageNum > 1) return list;
           const v1Items = getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum);
           if (v1Items.length === 0) return list;
@@ -2031,7 +2036,13 @@
           setBusyState(true, '🔍 Suche nach "' + q + '"' + (pageNum > 1 ? (' (Seite ' + pageNum + ')') : '') + '...');
         }
         const mergeSearchItemsWithTelePortV1Client = (baseItems) => {
-          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => ({ ...it, _pageNum: pageNum }));
+          const list = (Array.isArray(baseItems) ? baseItems : []).map(it => {
+            const base = { ...it, _pageNum: pageNum };
+            const tCode = (base.typeCode === "s" || base.media_type === "tv" || base.media_type === "s") ? "s" : "m";
+            return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
+              ? enrichUiItemWithTelePortV1BadgeClient(base, tCode)
+              : base;
+          });
           if (pageNum > 1) return list;
           const v1Hits = getMatchingTelePortV1SearchItemsClient(q, state.searchScope || "all", state.sort, bypass, pageNum);
           if (v1Hits.length === 0) return list;
@@ -6541,6 +6552,40 @@
       }
       window.convertTelePortV1CatalogEntryToUiItemClient = convertTelePortV1CatalogEntryToUiItemClient;
 
+      function enrichUiItemWithTelePortV1BadgeClient(item, fallbackType = "m") {
+        if (!item || typeof item !== "object" || !item.id) return item;
+        const isTv =
+          item.typeCode === "s" ||
+          item.media_type === "tv" ||
+          item.media_type === "s" ||
+          (!item.typeCode && !item.media_type && fallbackType === "s");
+        const tc = isTv ? "s" : "m";
+        const v1Lookup = typeof lookupTelePortV1CatalogEntryClient === "function"
+          ? lookupTelePortV1CatalogEntryClient(tc, item.id)
+          : null;
+        if (!v1Lookup || !v1Lookup.entry) return item;
+        const entry = v1Lookup.entry;
+        const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
+        const badges = Array.isArray(entry.quality_badges) ? entry.quality_badges.filter(Boolean) : [];
+        const v1Quality = badges[0] || String(meta.quality || "1080p");
+        const curQuality = String(item.vipQuality || "").trim();
+        const nextQuality = (!curQuality || curQuality.toUpperCase() === "VIP") ? v1Quality : curQuality;
+        const nextStreamCount = Math.max(1, Number(item.vipStreamCount || 0), Number(meta.source_count || 1));
+        const nextPoster = item.poster_path || String(meta.poster_path || "");
+        const nextBackdrop = item.backdrop_path || String(meta.backdrop_path || "");
+        return {
+          ...item,
+          media_id: item.media_id || v1Lookup.mediaId,
+          hasVipStreams: true,
+          vipQuality: nextQuality,
+          vipStreamCount: nextStreamCount,
+          poster_path: nextPoster,
+          backdrop_path: nextBackdrop,
+          isTelePortV1Catalog: true
+        };
+      }
+      window.enrichUiItemWithTelePortV1BadgeClient = enrichUiItemWithTelePortV1BadgeClient;
+
       function getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum = 1) {
         if (typeof window === "undefined" || !window.TelePortCatalog) return [];
         const getAllFn =
@@ -6591,6 +6636,7 @@
         });
         return uiItems;
       }
+      window.getMatchingTelePortV1DiscoverItemsClient = getMatchingTelePortV1DiscoverItemsClient;
 
       function getMatchingTelePortV1SearchItemsClient(query, searchScope, sort, bypass, pageNum = 1) {
         if (typeof window === "undefined" || !window.TelePortCatalog) return [];
@@ -6627,30 +6673,85 @@
         }
         return uiItems;
       }
+      window.getMatchingTelePortV1SearchItemsClient = getMatchingTelePortV1SearchItemsClient;
 
       function gentlyRefreshDiscoverPageOneAfterV1SyncClient() {
         if (typeof window === "undefined" || typeof document === "undefined") return;
-        if (state.currentView !== "discover" || state.isSearchMode || Number(state.page || 1) !== 1) return;
+        if (state.currentView !== "discover") return;
         if (document.getElementById("modalRoot")?.firstElementChild) return;
-        const v1Items = getMatchingTelePortV1DiscoverItemsClient(
-          state.type || "m",
-          state.genreId || "all",
-          state.sort || "default",
-          Boolean(state.bypassFilters),
-          1
-        );
-        if (v1Items.length === 0) return;
         const currentList = Array.isArray(state.items) ? state.items : [];
-        const existingKeys = new Set(
-          currentList
-            .filter(it => it && it.id)
-            .map(it => ((it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (state.type || "m")) + "_" + Number(it.id))
-        );
-        const addedItems = v1Items.filter(vIt => !existingKeys.has((vIt.typeCode || state.type || "m") + "_" + Number(vIt.id)));
-        if (addedItems.length === 0) return;
-        state.items = [...addedItems, ...currentList];
-        state.totalResults = Math.max(state.items.length, Number(state.totalResults || 0) + addedItems.length);
-        rebuildHeroSlides(state.items);
+        const fallbackType = state.type || "m";
+        let changed = false;
+        const enrichedList = currentList.map(it => {
+          if (!it || !it.id) return it;
+          const tCode = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (it.typeCode === "m" || it.media_type === "movie" ? "m" : fallbackType);
+          const next = enrichUiItemWithTelePortV1BadgeClient(it, tCode);
+          if (next !== it && (
+            Boolean(next.hasVipStreams) !== Boolean(it.hasVipStreams) ||
+            String(next.vipQuality || "") !== String(it.vipQuality || "") ||
+            Boolean(next.isTelePortV1Catalog) !== Boolean(it.isTelePortV1Catalog)
+          )) {
+            changed = true;
+          }
+          return next;
+        });
+
+        if (state.isSearchMode && state.searchQuery) {
+          let nextItems = enrichedList;
+          if (Number(state.page || 1) === 1) {
+            const v1SearchHits = getMatchingTelePortV1SearchItemsClient(
+              state.searchQuery,
+              state.searchScope || "all",
+              state.sort || "default",
+              Boolean(state.bypassFilters),
+              1
+            );
+            if (v1SearchHits.length > 0) {
+              const existingKeys = new Set(
+                enrichedList
+                  .filter(it => it && it.id)
+                  .map(it => ((it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m") + "_" + Number(it.id))
+              );
+              const addedHits = v1SearchHits.filter(vIt => !existingKeys.has((vIt.typeCode || "m") + "_" + Number(vIt.id)));
+              if (addedHits.length > 0) {
+                nextItems = [...addedHits, ...enrichedList];
+                state.totalResults = Math.max(nextItems.length, Number(state.totalResults || 0) + addedHits.length);
+                changed = true;
+              }
+            }
+          }
+          if (!changed) return;
+          state.items = nextItems;
+          renderDiscover("🔍 Live-Suche: " + state.searchQuery);
+          return;
+        }
+
+        let nextItems = enrichedList;
+        if (Number(state.page || 1) === 1) {
+          const v1Items = getMatchingTelePortV1DiscoverItemsClient(
+            state.type || "m",
+            state.genreId || "all",
+            state.sort || "default",
+            Boolean(state.bypassFilters),
+            1
+          );
+          if (v1Items.length > 0) {
+            const existingKeys = new Set(
+              enrichedList
+                .filter(it => it && it.id)
+                .map(it => ((it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (state.type || "m")) + "_" + Number(it.id))
+            );
+            const addedItems = v1Items.filter(vIt => !existingKeys.has((vIt.typeCode || state.type || "m") + "_" + Number(vIt.id)));
+            if (addedItems.length > 0) {
+              nextItems = [...addedItems, ...enrichedList];
+              state.totalResults = Math.max(nextItems.length, Number(state.totalResults || 0) + addedItems.length);
+              changed = true;
+            }
+          }
+        }
+        if (!changed) return;
+        state.items = nextItems;
+        if (Number(state.page || 1) === 1) rebuildHeroSlides(state.items);
         renderDiscover();
       }
       window.__onTelePortV1CatalogSynced = gentlyRefreshDiscoverPageOneAfterV1SyncClient;

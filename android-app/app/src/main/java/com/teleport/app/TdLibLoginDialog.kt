@@ -619,11 +619,12 @@ class TdLibLoginDialog(
             preferPhoneLogin = true
         ) { res ->
             uiScope?.launch {
+                saveApiCredsBtn.isEnabled = true
                 if (res.ok) {
                     isManualApiCredsFormOpen = false
                     showErrorBannerIfPresent(null)
+                    renderAuthState(tdLibManager.authUiState.value)
                 } else {
-                    saveApiCredsBtn.isEnabled = true
                     showErrorBannerIfPresent(res.error ?: "Speichern der API-Daten fehlgeschlagen.")
                 }
             }

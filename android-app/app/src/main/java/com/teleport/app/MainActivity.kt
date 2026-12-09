@@ -131,6 +131,7 @@ class MainActivity : Activity() {
     private var lastPlayedProfileId: String = "default"
     private var lastPlayedSeason: Int = 0
     private var lastPlayedEpisode: Int = 0
+    private var pendingPlaybackPayloadAfterTdlibAuth: String? = null
     private var setupQrHostRef: LinearLayout? = null
     private var setupUrlReceivedHandler: ((String) -> Unit)? = null
     private var autoRetryAttemptCount: Int = 0
@@ -213,6 +214,23 @@ class MainActivity : Activity() {
             .edit()
             .putBoolean(KEY_TDLIB_AUTHORIZED, authorized)
             .apply()
+    }
+
+    private fun notifyWebViewNativeStatusChanged() {
+        mainHandler.post {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
+            if (!isTrustedBridgeOrigin()) return@post
+            try {
+                webView.evaluateJavascript(
+                    "(function(){" +
+                        "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}" +
+                        "if(typeof window.rerenderMountedTgApiCredsCardsClient==='function'){try{window.rerenderMountedTgApiCredsCardsClient();}catch(_e){}}" +
+                        "if(typeof window.refreshTeleportStatusAmpelBannerClient==='function'){try{window.refreshTeleportStatusAmpelBannerClient();}catch(_e){}}" +
+                    "})();",
+                    null
+                )
+            } catch (_e: Exception) {}
+        }
     }
 
     /**
@@ -1006,9 +1024,22 @@ class MainActivity : Activity() {
                     )
                     webView.requestFocus()
                 }
-                reloadOrLoadActiveUrl()
+                notifyWebViewNativeStatusChanged()
+                val pendingPayload = pendingPlaybackPayloadAfterTdlibAuth
+                pendingPlaybackPayloadAfterTdlibAuth = null
+                if (!pendingPayload.isNullOrBlank()) {
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            launchNativePlayerWithPayload(pendingPayload)
+                        }
+                    }
+                } else {
+                    reloadOrLoadActiveUrl()
+                }
             },
             onDismissed = {
+                pendingPlaybackPayloadAfterTdlibAuth = null
+                notifyWebViewNativeStatusChanged()
                 if (::webView.isInitialized) {
                     webView.requestFocus()
                 }
@@ -2499,6 +2530,20 @@ class MainActivity : Activity() {
                 return
             }
 
+            // Ensure TDLib is authorized (and has valid Server or BYO API credentials) before entering PlayerActivity
+            if (!isTdlibNativeAuthorized()) {
+                val tdState = TelePortApplication.tdLibManager(this).authUiState.value
+                pendingPlaybackPayloadAfterTdlibAuth = trimmed
+                val promptMsg = if (tdState is TdLibManager.AuthUiState.WaitingForApiCredentials) {
+                    "Eigene Telegram API-Daten erforderlich – öffne Einrichtung…"
+                } else {
+                    "Telegram-Anmeldung für Direct-Stream erforderlich…"
+                }
+                Toast.makeText(this, promptMsg, Toast.LENGTH_SHORT).show()
+                showNativeTdlibQrOverlay()
+                return
+            }
+
             // Persist decrypted sources locally in TeleportLocalCatalogDb for 0-Worker offline replay
             val tmdbId = parsed.optInt("tmdb_id", 0)
             val profileId = parsed.optString("profile_id", "default").trim().ifEmpty { "default" }
@@ -2983,6 +3028,7 @@ class MainActivity : Activity() {
                     if (res.sessionReset) {
                         setTdlibNativeAuthorized(false)
                     }
+                    notifyWebViewNativeStatusChanged()
                 }
 
                 JSONObject().apply {
@@ -3024,6 +3070,7 @@ class MainActivity : Activity() {
                     if (res.sessionReset) {
                         setTdlibNativeAuthorized(false)
                     }
+                    notifyWebViewNativeStatusChanged()
                 }
 
                 JSONObject().apply {
