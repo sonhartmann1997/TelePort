@@ -8328,7 +8328,7 @@
             return '<div class="tv-sync-panel-box">' +
               '<div style="font-size:12.5px;font-weight:700;color:var(--text)">🔐 Konto-Anmeldung erforderlich</div>' +
               '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">Melde Handy und Fernseher im selben TelePort-Konto an — danach verbinden sich beide Geräte automatisch ohne Codes.</div>' +
-              '<button type="button" id="sbTvSyncLoginBtn" class="btn blue" onclick="closeFilterSidebar();openAccountModal()">' + (isCurrentDeviceTvModeClient() ? '🔐 Konto / 1-Klick TV-Login öffnen' : '🔐 Jetzt anmelden') + '</button>' +
+              '<button type="button" id="sbTvSyncLoginBtn" class="btn blue" onclick="closeFilterSidebar();openAccountModal()">' + (isCurrentDeviceTvModeClient() ? '🔐 Konto / V1-TV-Kopplung öffnen' : '🔐 Jetzt anmelden') + '</button>' +
             '</div>';
           }
           const tvs = getCachedOnlineTvDevicesClient();

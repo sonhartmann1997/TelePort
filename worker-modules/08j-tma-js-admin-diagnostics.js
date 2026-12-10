@@ -4552,64 +4552,65 @@
             ) : state.adminTab === "diaglog" ? (
               renderImportDiagnosticLogBoxHtml()
             ) : state.adminTab === "backup" ? (
-              '<div id="adminJsonImportPanelBox" class="panel-box" style="border-color:rgba(14,165,233,0.35);transition:box-shadow 0.2s ease">' +
+              '<div id="adminJsonImportPanelBox" class="panel-box" style="border-color:rgba(99,102,241,0.45);transition:box-shadow 0.2s ease">' +
                 '<div id="adminJsonImportDragHandle" class="admin-drag-handle" data-drag-handle="true" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid rgba(148,163,184,0.16)" title="Klicken & Ziehen zum freien Verschieben des JSON-Import-Panels">' +
                   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-                    '<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;padding:3px 8px;border-radius:6px;background:rgba(14,165,233,0.16);border:1px solid rgba(56,189,248,0.35);color:#38bdf8">⠿ Verschieben</span>' +
+                    '<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;padding:3px 8px;border-radius:6px;background:rgba(99,102,241,0.18);border:1px solid rgba(99,102,241,0.4);color:#a5b4fc">⠿ Verschieben</span>' +
                     '<div>' +
-                      '<div style="font-size:14px;font-weight:900;color:var(--text)">📦 JSON-Backup-Import & Ziel-Playlist-Steuerung</div>' +
-                      '<div style="font-size:11.5px;color:var(--muted)">1. Quell-Kanal verifizieren · 2. JSON-Backup wählen · 3. Ziel-Account, Playlist, Modus & Name festlegen</div>' +
+                      '<div style="font-size:14px;font-weight:900;color:var(--text)">🔐 TelePort V1 Zero-Knowledge Backup-Import</div>' +
+                      '<div style="font-size:11.5px;color:var(--muted)">1. Telegram <code>result.json</code> wählen (Kanal-ID <code>-100…</code> auto-normalisiert) · 2. Im Browser AES-256-GCM verschlüsseln &amp; in <code>media_catalog</code> + <code>media_sources</code> laden</div>' +
                     '</div>' +
                   '</div>' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                     '<button type="button" class="btn" onclick="resetAdminJsonImportDragClient()" title="Position zurücksetzen">↺ Position</button>' +
                     '<button type="button" id="adminJsonImportCollapseBtn" class="btn" onclick="toggleAdminJsonImportCollapseClient()" title="Import-Panel kompakt einklappen">' + (adminJsonImportPanelCollapsed ? '▾ Ausklappen' : '▴ Einklappen') + '</button>' +
-                    '<button type="button" class="btn" onclick="runSimulatedJsonImportTestSuiteClient()" title="Testet die Import-Pipeline mit 7 Testfällen">🧪 E2E-Test</button>' +
                     '<button type="button" class="btn" onclick="openLargeJsonHowToModalClient()">✂️ &gt;200 MB Hilfe</button>' +
                   '</div>' +
                 '</div>' +
                 '<div id="adminJsonImportPanelBody" style="display:' + (adminJsonImportPanelCollapsed ? 'none' : 'block') + '">' +
 
                 '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;margin-bottom:10px">' +
+                  '<div class="backup-step-card" style="border-color:rgba(16,185,129,0.42)">' +
+                    '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
+                      '<span style="font-size:12px;font-weight:800;color:#10b981">1️⃣ Telegram result.json auswählen</span>' +
+                      '<span style="font-size:10.5px;color:var(--muted)">Kanal-ID wird automatisch auf <code>-100…</code> normalisiert</span>' +
+                    '</div>' +
+                    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+                      '<input id="backupJsonFileInputEl" class="backup-input" type="file" accept=".json,application/json" onchange="handleBackupFileInput(event)" style="flex:1;min-width:200px;opacity:1" />' +
+                    '</div>' +
+                    '<div id="backupParseNotice" style="font-size:11.5px;color:#f59e0b;min-height:16px"></div>' +
+                  '</div>' +
+
                   '<div class="backup-step-card">' +
                     '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
-                      '<span style="font-size:12px;font-weight:800;color:var(--blue)">1️⃣ Quell-Kanal verifizieren</span>' +
-                      (isChanReady ? '<span style="font-size:10.5px;font-weight:800;color:#10b981">✅ Freigeschaltet</span>' : '<span style="font-size:10.5px;color:#f59e0b">Pflichtschritt</span>') +
+                      '<span style="font-size:12px;font-weight:800;color:var(--blue)">2️⃣ Quell-Kanal prüfen / überschreiben</span>' +
+                      (isChanReady ? '<span style="font-size:10.5px;font-weight:800;color:#10b981">✅ Aktiv</span>' : '<span style="font-size:10.5px;color:var(--muted)">Optional (Auto aus JSON)</span>') +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
                       '<input id="backupSourceChannelInp" class="backup-input" value="' + esc(savedChanVal) + '" placeholder="-1001234567890 oder https://t.me/c/1234567890/42" style="flex:1;min-width:170px;font-family:monospace" />' +
                       '<input id="backupSampleMsgIdInp" class="backup-input" type="number" placeholder="Msg-ID (opt.)" style="width:105px;font-family:monospace" />' +
-                      '<button class="btn green" onclick="verifyBackupChannelClient()">🔍 Kanal prüfen</button>' +
+                      '<button class="btn blue" onclick="verifyBackupChannelClient()">🔍 Kanal prüfen</button>' +
                     '</div>' +
                     '<div id="backupChannelVerifyBanner" style="display:' + (isChanReady ? 'block' : 'none') + ';padding:5px 9px;border-radius:6px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);font-size:11px;color:#10b981">' +
-                      (isChanReady ? ('✅ Quell-Kanal aktiv: <code>' + esc(savedChanVal) + '</code> — Schritt 2 freigeschaltet!') : '') +
+                      (isChanReady ? ('✅ Quell-Kanal aktiv: <code>' + esc(savedChanVal) + '</code>') : '') +
                     '</div>' +
-                  '</div>' +
-
-                  '<div class="backup-step-card">' +
-                    '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
-                      '<span style="font-size:12px;font-weight:800;color:#10b981">2️⃣ JSON-Backup-Datei auswählen</span>' +
-                      '<span style="font-size:10.5px;color:var(--muted)">Telegram <code>result.json</code> oder Titelliste</span>' +
-                    '</div>' +
-                    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-                      '<input id="backupJsonFileInputEl" class="backup-input" type="file" accept=".json,application/json" ' + (!isChanReady ? 'disabled' : '') + ' onchange="handleBackupFileInput(event)" style="flex:1;min-width:200px;opacity:' + (isChanReady ? '1' : '0.45') + '" />' +
-                    '</div>' +
-                    '<div id="backupParseNotice" style="font-size:11.5px;color:#f59e0b;min-height:16px"></div>' +
                   '</div>' +
                 '</div>' +
 
-                '<div class="backup-step-card" style="margin-bottom:10px">' +
-                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-                    '<span style="font-size:12px;font-weight:800;color:var(--blue)">3️⃣ Ziel-Playlist & Modus festlegen (Wo soll die Liste reingeladen werden?)</span>' +
-                    '<span style="font-size:11px;color:var(--muted)">Wähle Account, bestehende Playlist oder lege eine neue Playlist an</span>' +
-                  '</div>' +
-                  '<div id="backupTargetControlsMount">' +
-                    renderBackupTargetControlsHtml() +
-                  '</div>' +
-                '</div>' +
-
-                '<div id="e2eSimReportMount" style="display:' + (window._lastE2eSimReportHtml ? 'block' : 'none') + ';margin-top:10px">' + (window._lastE2eSimReportHtml || '') + '</div>' +
                 '<div id="backupImportLiveMount" style="margin-top:10px"></div>' +
+
+                '<details style="margin-top:12px;padding:9px 11px;border-radius:9px;background:rgba(15,23,42,0.42);border:1px solid rgba(148,163,184,0.2)">' +
+                  '<summary style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--muted);user-select:none">⚙️ Optionale Legacy-Playlist- &amp; Zielsteuerung (nur für alten Klartext-Import)</summary>' +
+                  '<div style="margin-top:10px">' +
+                    '<div id="backupTargetControlsMount">' +
+                      renderBackupTargetControlsHtml() +
+                    '</div>' +
+                    '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">' +
+                      '<button type="button" class="btn" onclick="runSimulatedJsonImportTestSuiteClient()" title="Testet die alte Klartext-Import-Pipeline mit 7 Testfällen">🧪 Legacy-Pipeline-Test</button>' +
+                    '</div>' +
+                    '<div id="e2eSimReportMount" style="display:' + (window._lastE2eSimReportHtml ? 'block' : 'none') + ';margin-top:10px">' + (window._lastE2eSimReportHtml || '') + '</div>' +
+                  '</div>' +
+                '</details>' +
                 (qStats.pendingCount > 0 ? (
                   '<div style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(148,163,184,0.18);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
                     '<div style="font-size:12px;font-weight:800;color:#f59e0b">📥 Server-Queue (vom Bot hochgeladen): ' + qStats.pendingCount + ' offen</div>' +
@@ -7472,6 +7473,10 @@
           await runTpV1PhoneLookupClient(prefillPairCode);
           return;
         }
+        if (_tpV1ModalState.tab === "pair_tv") {
+          await startTpV1TvPairingModeClient();
+          return;
+        }
         if (_tpV1ModalState.tab === "devices") {
           await refreshTpV1MyDevicesClient();
         }
@@ -7532,6 +7537,9 @@
             if (st.status === "approved") {
               _tpV1ModalState.statusMsg = "✅ Gerät erfolgreich gekoppelt und Schlüssel im Hardware-Keyring gespeichert!";
               showHudToast("🎉 Fernseher / PWA erfolgreich gekoppelt!");
+              if (window.TelePortCatalog && typeof window.TelePortCatalog.bootstrap === "function") {
+                window.TelePortCatalog.bootstrap().catch(() => {});
+              }
             }
             renderTeleportV1KeyringModalDom();
           });
@@ -7671,6 +7679,7 @@
               '<button type="button" class="btn ' + (tab === 'pair_phone' ? 'active' : 'blue') + '" onclick="_tpV1ModalState.tab=\\'pair_phone\\';renderTeleportV1KeyringModalDom()">📺 Fernseher verbinden (Handy)</button>' +
               '<button type="button" class="btn ' + (tab === 'pair_tv' ? 'active' : '') + '" onclick="startTpV1TvPairingModeClient()">🖥️ Auf diesem TV/PWA koppeln</button>' +
               '<button type="button" class="btn ' + (tab === 'recovery' ? 'active' : 'amber') + '" onclick="_tpV1ModalState.tab=\\'recovery\\';renderTeleportV1KeyringModalDom()">🔑 Mein Schlüssel-Backup</button>' +
+              '<button type="button" class="btn" onclick="closeTeleportV1KeyringModalClient();if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">⚙️ Telegram API (api_id / api_hash)</button>' +
             '</div>' +
             (_tpV1ModalState.statusMsg ? (
               '<div style="padding:9px 12px;border-radius:8px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.4);font-size:12px;color:var(--text);margin-bottom:12px">' +

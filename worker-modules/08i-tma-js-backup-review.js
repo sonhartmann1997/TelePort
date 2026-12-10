@@ -44,10 +44,10 @@
           }
 
           if (!isValidChan(activeChannelId)) {
-            showHudToast("⛔ Keine gültige Kanal-ID erkannt: Bitte Schritt 1 (-100...) eingeben oder Telegram result.json mit Kanal-ID wählen!");
+            showHudToast("⛔ Keine gültige Kanal-ID erkannt: Bitte in Schritt 2 (-100...) eingeben oder Telegram result.json mit Kanal-ID wählen!");
             if (statusEl) {
               statusEl.style.color = "#f87171";
-              statusEl.textContent = "⛔ Keine Kanal-ID (-100...) in der JSON gefunden – bitte oben in Schritt 1 eingeben.";
+              statusEl.textContent = "⛔ Keine Kanal-ID (-100...) in der JSON gefunden – bitte oben in Schritt 2 (Quell-Kanal) eingeben.";
             }
             if (ev?.target) ev.target.value = "";
             return;
@@ -149,12 +149,9 @@
           saveBackupJobToIndexedDbClient(true);
           saveBackupCheckpointClient(true);
           if (statusEl) {
-            statusEl.style.color = matchingCp ? "#f59e0b" : (info.repaired ? "#0284c7" : "#10b981");
-            const chunksCount = Math.max(1, Math.ceil(info.entries.length / 250));
+            statusEl.style.color = info.repaired ? "#0284c7" : "#10b981";
             const migNote = isValidChan(migratedNorm) ? " · ↪️ migrate_to_chat_id" : "";
-            statusEl.textContent = matchingCp
-              ? ("📌 Checkpoint erkannt: Bei #" + matchingCp.cursor.toLocaleString("de-DE") + " von " + info.entries.length.toLocaleString("de-DE") + " fortsetzen oder ab 0 neu starten!")
-              : ("✅ " + info.entries.length.toLocaleString("de-DE") + " Einträge erkannt [Kanal " + activeChannelId + migNote + "] (" + chunksCount + " Chunks bereit)!");
+            statusEl.textContent = "✅ " + info.entries.length.toLocaleString("de-DE") + " Einträge erkannt [Kanal " + activeChannelId + migNote + "] — bereit für TelePort V1 Zero-Knowledge E2E-Upload!";
           }
           refreshBackupTargetControlsDom();
           renderBackupImportBoxDom();
@@ -2704,24 +2701,20 @@
         if (!hasRestoredOrActiveData) {
           mount.innerHTML =
             '<div class="backup-cockpit-box">' +
+              '<div id="tpV1E2eImporterMount" style="margin-bottom:12px">' +
+                (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
+              '</div>' +
               '<div class="golden-grid">' +
-                '<div style="display:flex;flex-direction:column;justify-content:center;gap:10px;min-width:0">' +
-                  '<div style="font-size:13px;font-weight:800;color:var(--text)">' +
+                '<div style="display:flex;flex-direction:column;justify-content:center;gap:8px;min-width:0">' +
+                  '<div style="font-size:12.5px;font-weight:800;color:var(--text)">' +
                     (isChanVerified
-                      ? ('✅ Quell-Kanal <code>' + esc(activeChan) + '</code> bereit. Wähle oben in Schritt 2 deine <code>result.json</code> Datei aus.')
-                      : '📂 <b>Direktstart bereit:</b> Wähle oben in Schritt 2 eine Telegram Desktop <code>result.json</code> (Kanal-ID wird automatisch auf <code>-100...</code> inkl. <code>migrate_to_chat_id</code> normalisiert) oder prüfe optional Schritt 1.') +
-                  '</div>' +
-                  '<div style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                    '<span>🎯 Aktuelles Ziel:</span>' +
-                    '<b id="backupTargetLiveSummaryBadge" style="color:var(--blue)">' + esc(getBackupTargetSummaryLabelClient()) + '</b>' +
+                      ? ('✅ Quell-Kanal <code>' + esc(activeChan) + '</code> bereit. Wähle oben in Schritt 1 deine Telegram <code>result.json</code> Datei aus.')
+                      : '📂 <b>Zero-Knowledge Direktstart bereit:</b> Wähle oben in Schritt 1 eine Telegram Desktop <code>result.json</code> – Kanal-ID wird automatisch auf <code>-100…</code> (inkl. <code>migrate_to_chat_id</code>) normalisiert und lokal im Browser verschlüsselt.') +
                   '</div>' +
                 '</div>' +
                 '<div style="min-width:0">' +
                   (typeof renderWorkerHealthMonitorWidgetHtml === "function" ? renderWorkerHealthMonitorWidgetHtml(true) : '') +
                 '</div>' +
-              '</div>' +
-              '<div id="tpV1E2eImporterMount" style="margin-top:12px">' +
-                (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
               '</div>' +
             '</div>';
           return;
@@ -2732,12 +2725,10 @@
         const totalDeduplicated = Number(j.duplicatesSkippedInFile || 0) + Number(j.duplicatesInDb || 0);
         const totalMergedStreams = Number(j.mergedQualitiesInDb || 0) + (done === 0 ? Number(j.qualityVariantsInFile || 0) : 0);
 
-        // Gelber Hinweis-Banner erscheint NUR nach einem Seiten-Reload (F5), wenn noch keine Datei im Speicher liegt (j.entries.length === 0).
-        // Während einer aktiven Import-Pause (j.entries.length > 0) stehen Fortsetzen, Neustart und Reset direkt in der Kopfzeile – niemals doppelt!
         const checkpointBannerHtml = (!j.running && j.entries.length === 0 && done > 0 && done < total)
           ? ('<div style="background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);border-radius:8px;padding:10px 12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div style="font-size:12px;color:#fbbf24">' +
-                '📌 <b>Gespeicherter D1-Checkpoint bei Eintrag #' + done.toLocaleString('de-DE') + ' / ' + total.toLocaleString('de-DE') + ' (' + pct + '%)</b> erkannt – bitte wähle oben in Schritt 2 kurz die JSON-Datei aus, um nahtlos fortzusetzen.' +
+                '📌 <b>Gespeicherter Legacy-Checkpoint bei Eintrag #' + done.toLocaleString('de-DE') + ' / ' + total.toLocaleString('de-DE') + ' (' + pct + '%)</b> erkannt – wähle oben in Schritt 1 die JSON-Datei aus.' +
               '</div>' +
             '</div>')
           : '';
@@ -2762,11 +2753,15 @@
             '</div>')
           : '';
 
+        const isLegacyExpanderOpen = Boolean(
+          window._legacyPlaintextImportExpanded ||
+          j.running ||
+          j.activeSubTab === "review" ||
+          j.activeSubTab === "diaglog"
+        );
+
         mount.innerHTML =
           '<div class="backup-cockpit-box">' +
-            authAbortBannerHtml +
-            circuitBreakerBannerHtml +
-            checkpointBannerHtml +
             (j.repaired ? (
               '<div style="background:rgba(2,132,199,0.14);border:1px solid rgba(14,165,233,0.4);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;color:var(--text)">' +
                 '🛠️ <b>JSON Auto-Repair erfolgreich:</b> ' + esc((j.repairNotes || []).join(" • ")) +
@@ -2780,101 +2775,115 @@
                   '</span>' +
                   '<span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:6px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.32)">📡 Kanal: ' + esc(activeChan || 'Verifiziert') + '</span>' +
                   (j.migratedToChatId ? '<span style="font-size:10.5px;font-weight:800;padding:3px 8px;border-radius:6px;background:rgba(14,165,233,0.16);color:#38bdf8;border:1px solid rgba(14,165,233,0.35)">↪️ migrate_to_chat_id</span>' : '') +
-                  (!j.running && done > 0 && done < total ? '<span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:6px;background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)">⏸️ Import pausiert bei #' + done.toLocaleString('de-DE') + '</span>' : '') +
                 '</div>' +
                 '<div style="font-size:12px;color:var(--muted);margin-top:6px">' +
                   'Datei: <b style="color:var(--text)">' + esc(effectiveFileName) + '</b>' + (j.fileSizeMb ? (' (' + j.fileSizeMb + ' MB)') : '') + ' · Einträge gesamt: <b style="color:var(--blue)">' + total.toLocaleString('de-DE') + '</b>' +
                 '</div>' +
               '</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                (!j.running && j.entries.length > 0 && done < total ? '<button class="btn green" onclick="startOrResumeBackupImport()">' + (done > 0 ? ('▶️ Fortsetzen ab #' + done.toLocaleString('de-DE')) : ('🚀 Smart-Import starten (' + total.toLocaleString('de-DE') + ')')) + '</button>' : '') +
-                (j.running ? '<button class="btn amber" onclick="pauseBackupImport()">⏸️ Pausieren</button>' : '') +
-                (done > 0 && !j.running && j.entries.length > 0 ? '<button class="btn amber" onclick="restartBackupFromZeroNoDupesClient()">🔄 Ab 0 neu starten</button>' : '') +
-                ((done > 0 || j.entries.length > 0 || (j.reviewItems && j.reviewItems.length > 0)) ? '<button class="btn danger" onclick="resetBackupImport(true)">↺ Zurücksetzen</button>' : '') +
-              '</div>' +
             '</div>' +
 
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;border-bottom:1px solid rgba(148,163,184,0.18);padding-bottom:10px;align-items:center;justify-content:space-between">' +
-              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button class="btn ' + (j.activeSubTab !== 'review' && j.activeSubTab !== 'diaglog' ? 'blue' : '') + '" onclick="switchBackupSubTab(\\'dashboard\\')">📊 Live-Cockpit</button>' +
-                '<button id="revSubTabBtn" class="btn ' + (j.activeSubTab === 'review' ? 'amber' : '') + '" onclick="switchBackupSubTab(\\'review\\')">' +
-                  '🛠️ Prüfen & Korrigieren' +
-                  (openReviewCount > 0 ? ' <span style="background:#e11d48;color:#fff;padding:1px 6px;border-radius:999px;font-size:10.5px;margin-left:4px">' + openReviewCount + '</span>' : ' (' + (j.reviewItems || []).length + ')') +
-                '</button>' +
-                '<button class="btn ' + (j.activeSubTab === 'diaglog' ? 'blue' : '') + '" onclick="switchBackupSubTab(\\'diaglog\\')">' +
-                  '📋 Diagnose-Log (' + getDiagnosticLogTotalCountClient() + ')' +
-                '</button>' +
-              '</div>' +
-              '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">' +
-                '<span>🎯 Ziel:</span>' +
-                '<b id="backupTargetLiveSummaryBadge" style="color:var(--blue)">' + esc(getBackupTargetSummaryLabelClient()) + '</b>' +
-              '</div>' +
+            /* PRIMÄRE STANDARD-ANSICHT: TELEPORT V1 ZERO-KNOWLEDGE E2E-IMPORTER */
+            '<div id="tpV1E2eImporterMount" style="margin-bottom:14px">' +
+              (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
             '</div>' +
 
-            (j.activeSubTab === "review" ? renderBackupReviewTabHtml(j) : j.activeSubTab === "diaglog" ? renderImportDiagnosticLogBoxHtml() : (
-              '<div id="tpV1E2eImporterMount" style="margin-bottom:12px">' +
-                (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
-              '</div>' +
-              '<div class="golden-grid">' +
-                /* Linke Hauptspalte (61.8%): Fortschritt, Kern-Kennzahlen & Live-Poster-Feed */
-                '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
-                  '<div class="backup-progress-track">' +
-                    '<div style="width:' + (Number.isFinite(Number(pct)) ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%;height:100%;background:linear-gradient(90deg,#0284c7,#4f46e5,#10b981);transition:width 0.25s ease"></div>' +
-                    '<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:900;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,0.85)">' +
-                      pct + '% (' + done.toLocaleString('de-DE') + ' / ' + total.toLocaleString('de-DE') + ')' +
-                    '</div>' +
+            /* VERALTETER UNVERSCHLÜSSELTER LEGACY-IMPORT (STANDARDMÄSSIG EINGEKLAPPT) */
+            '<details id="legacyPlaintextImportDetails" ' + (isLegacyExpanderOpen ? 'open ' : '') + 'ontoggle="window._legacyPlaintextImportExpanded=this.open" style="margin-top:8px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.05);border:1px dashed rgba(245,158,11,0.42)">' +
+              '<summary style="cursor:pointer;font-size:12px;font-weight:800;color:#fbbf24;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+                '<span>⚠️ Veralteter unverschlüsselter Legacy-Import (Klartext-D1 / movies &amp; series – nicht empfohlen)</span>' +
+                (j.running ? '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24">Läuft gerade…</span>' : '') +
+              '</summary>' +
+              '<div style="margin-top:10px">' +
+                '<div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.38);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:11.5px;color:#fca5a5;line-height:1.45">' +
+                  '<b>Achtung (Klartext-Altlast):</b> Dieser alte Importer sendet Filmtitel im Klartext an <code>/api/tma/admin/import-batch</code> (Tabellen <code>movies</code>/<code>series</code>). Nutze für TelePort V1 bitte ausschließlich den <b>Zero-Knowledge E2E-Importer</b> oben darüber.' +
+                '</div>' +
+                authAbortBannerHtml +
+                circuitBreakerBannerHtml +
+                checkpointBannerHtml +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">' +
+                  (!j.running && j.entries.length > 0 && done < total ? '<button type="button" class="btn amber" onclick="startOrResumeBackupImport()">' + (done > 0 ? ('▶️ Legacy fortsetzen ab #' + done.toLocaleString('de-DE')) : ('⚠️ Veralteten Klartext-Import starten (' + total.toLocaleString('de-DE') + ')')) + '</button>' : '') +
+                  (j.running ? '<button type="button" class="btn amber" onclick="pauseBackupImport()">⏸️ Pausieren</button>' : '') +
+                  (done > 0 && !j.running && j.entries.length > 0 ? '<button type="button" class="btn" onclick="restartBackupFromZeroNoDupesClient()">🔄 Legacy ab 0 neu starten</button>' : '') +
+                  ((done > 0 || (j.reviewItems && j.reviewItems.length > 0)) ? '<button type="button" class="btn danger" onclick="resetBackupImport(true)">↺ Legacy-Reset</button>' : '') +
+                  (!j.running && done > 0 && done < total ? '<span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:6px;background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)">⏸️ Legacy pausiert bei #' + done.toLocaleString('de-DE') + '</span>' : '') +
+                '</div>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;border-bottom:1px solid rgba(148,163,184,0.18);padding-bottom:10px;align-items:center;justify-content:space-between">' +
+                  '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                    '<button type="button" class="btn ' + (j.activeSubTab !== 'review' && j.activeSubTab !== 'diaglog' ? 'blue' : '') + '" onclick="window._legacyPlaintextImportExpanded=true;switchBackupSubTab(\\'dashboard\\')">📊 Legacy-Cockpit</button>' +
+                    '<button type="button" id="revSubTabBtn" class="btn ' + (j.activeSubTab === 'review' ? 'amber' : '') + '" onclick="window._legacyPlaintextImportExpanded=true;switchBackupSubTab(\\'review\\')">' +
+                      '🛠️ Prüfen & Korrigieren' +
+                      (openReviewCount > 0 ? ' <span style="background:#e11d48;color:#fff;padding:1px 6px;border-radius:999px;font-size:10.5px;margin-left:4px">' + openReviewCount + '</span>' : ' (' + (j.reviewItems || []).length + ')') +
+                    '</button>' +
+                    '<button type="button" class="btn ' + (j.activeSubTab === 'diaglog' ? 'blue' : '') + '" onclick="window._legacyPlaintextImportExpanded=true;switchBackupSubTab(\\'diaglog\\')">' +
+                      '📋 Diagnose-Log (' + getDiagnosticLogTotalCountClient() + ')' +
+                    '</button>' +
                   '</div>' +
-                  '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;font-size:11.5px">' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">🎬 Filme in D1: <b style="color:#10b981">' + j.moviesSaved.toLocaleString('de-DE') + '</b></div>' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">📺 Serien in D1: <b style="color:#0ea5e9">' + j.seriesSaved.toLocaleString('de-DE') + '</b></div>' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">♻️ Duplikate: <b style="color:#818cf8">' + totalDeduplicated.toLocaleString('de-DE') + '</b></div>' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">🔗 Gemerged: <b style="color:#f59e0b">' + totalMergedStreams.toLocaleString('de-DE') + '</b></div>' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14);cursor:pointer" onclick="switchBackupSubTab(\\'review\\')">⚠️ Prüfen: <b style="color:#f59e0b">' + j.uncertainCount.toLocaleString('de-DE') + '</b></div>' +
-                    '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14);cursor:pointer" onclick="setBackupReviewFilter(\\'failed\\');switchBackupSubTab(\\'review\\')">❌ Offen: <b style="color:#e11d48">' + j.failedCount.toLocaleString('de-DE') + '</b></div>' +
+                  '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">' +
+                    '<span>🎯 Ziel:</span>' +
+                    '<b id="backupTargetLiveSummaryBadge" style="color:var(--blue)">' + esc(getBackupTargetSummaryLabelClient()) + '</b>' +
                   '</div>' +
-                  (Array.isArray(j.livePosterFeed) && j.livePosterFeed.length > 0 ? (
-                    '<div>' +
-                      '<div style="font-size:11.5px;font-weight:800;color:var(--muted);margin-bottom:6px">🎞️ Zuletzt zugeordnete Titel (Live-Feed):</div>' +
-                      '<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px">' +
-                        j.livePosterFeed.slice(0, 8).map(f => {
-                          const fSeCode = (f.typeCode === 's' && f.season != null && f.season !== '')
-                            ? ('S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode || 1).padStart(2, '0'))
-                            : '';
-                          const fPoster = resolvePosterUrlClient(f.poster, 'w185', '');
-                          return '<div style="min-width:155px;max-width:185px;background:var(--card);border:1px solid rgba(148,163,184,0.16);border-radius:8px;padding:6px;display:flex;gap:7px;align-items:center;flex-shrink:0">' +
-                            (fPoster
-                              ? '<img src="' + esc(fPoster) + '" style="width:34px;height:50px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
-                              : '<div style="width:34px;height:50px;background:rgba(14,165,233,0.15);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0">' + (f.typeCode === 's' ? '📺' : '🎬') + '</div>') +
-                            '<div style="min-width:0;flex:1">' +
-                              '<div style="font-size:11px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(f.cleanTitle) + '</div>' +
-                              '<div style="font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (fSeCode ? ('<b style="color:var(--blue)">' + esc(fSeCode) + '</b> · ') : '') + esc(f.year || 'k.A.') + ' · ' + esc(f.quality || '1080p') + '</div>' +
-                              '<div style="font-size:9.5px;margin-top:2px;color:' + (f.isUncertain ? '#f59e0b' : f.ingestStatus === 'merged_quality' ? '#0ea5e9' : '#10b981') + '">' +
-                                esc(f.metadataSource || 'TMDb') + ' · ' + (f.isUncertain ? ('⚠️ ' + f.confidence + '%') : f.ingestStatus === 'merged_quality' ? '🔗 Merge' : f.ingestStatus === 'duplicate' ? '♻️ In D1' : ('✅ ' + f.confidence + '%')) +
-                              '</div>' +
-                            '</div>' +
-                          '</div>';
-                        }).join("") +
+                '</div>' +
+                (j.activeSubTab === "review" ? renderBackupReviewTabHtml(j) : j.activeSubTab === "diaglog" ? renderImportDiagnosticLogBoxHtml() : (
+                  '<div class="golden-grid">' +
+                    '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
+                      '<div class="backup-progress-track">' +
+                        '<div style="width:' + (Number.isFinite(Number(pct)) ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%;height:100%;background:linear-gradient(90deg,#0284c7,#4f46e5,#10b981);transition:width 0.25s ease"></div>' +
+                        '<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:900;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,0.85)">' +
+                          pct + '% (' + done.toLocaleString('de-DE') + ' / ' + total.toLocaleString('de-DE') + ')' +
+                        '</div>' +
                       '</div>' +
-                    '</div>'
-                  ) : '') +
-                '</div>' +
-                /* Rechte Begleitspalte (38.2%): EINZIGER Echtzeit Worker-Health-Monitor & Kompakt-Log */
-                '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
-                  (typeof renderWorkerHealthMonitorWidgetHtml === "function" ? renderWorkerHealthMonitorWidgetHtml(true) : '') +
-                  '<div style="background:var(--card);border:1px solid rgba(148,163,184,0.16);border-radius:10px;padding:9px">' +
-                    '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);margin-bottom:5px">' +
-                      '<span>🎛️ Batch: <b style="color:' + (j.currentBatchModeColor || 'var(--blue)') + '">' + esc(j.currentBatchModeLabel || '🛡️ Free-Turbo (5/Batch)') + '</b></span>' +
-                      '<span>⚡ <b style="color:var(--text)">' + speedPerSec + ' Titel/s</b>' + (j.running && etaSec > 0 ? ' (~' + etaStr + ')' : '') + '</span>' +
+                      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;font-size:11.5px">' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">🎬 Filme in D1: <b style="color:#10b981">' + j.moviesSaved.toLocaleString('de-DE') + '</b></div>' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">📺 Serien in D1: <b style="color:#0ea5e9">' + j.seriesSaved.toLocaleString('de-DE') + '</b></div>' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">♻️ Duplikate: <b style="color:#818cf8">' + totalDeduplicated.toLocaleString('de-DE') + '</b></div>' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14)">🔗 Gemerged: <b style="color:#f59e0b">' + totalMergedStreams.toLocaleString('de-DE') + '</b></div>' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14);cursor:pointer" onclick="window._legacyPlaintextImportExpanded=true;switchBackupSubTab(\\'review\\')">⚠️ Prüfen: <b style="color:#f59e0b">' + j.uncertainCount.toLocaleString('de-DE') + '</b></div>' +
+                        '<div style="background:var(--card);padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.14);cursor:pointer" onclick="window._legacyPlaintextImportExpanded=true;setBackupReviewFilter(\\'failed\\');switchBackupSubTab(\\'review\\')">❌ Offen: <b style="color:#e11d48">' + j.failedCount.toLocaleString('de-DE') + '</b></div>' +
+                      '</div>' +
+                      (Array.isArray(j.livePosterFeed) && j.livePosterFeed.length > 0 ? (
+                        '<div>' +
+                          '<div style="font-size:11.5px;font-weight:800;color:var(--muted);margin-bottom:6px">🎞️ Zuletzt zugeordnete Titel (Live-Feed):</div>' +
+                          '<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px">' +
+                            j.livePosterFeed.slice(0, 8).map(f => {
+                              const fSeCode = (f.typeCode === 's' && f.season != null && f.season !== '')
+                                ? ('S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode || 1).padStart(2, '0'))
+                                : '';
+                              const fPoster = resolvePosterUrlClient(f.poster, 'w185', '');
+                              return '<div style="min-width:155px;max-width:185px;background:var(--card);border:1px solid rgba(148,163,184,0.16);border-radius:8px;padding:6px;display:flex;gap:7px;align-items:center;flex-shrink:0">' +
+                                (fPoster
+                                  ? '<img src="' + esc(fPoster) + '" style="width:34px;height:50px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
+                                  : '<div style="width:34px;height:50px;background:rgba(14,165,233,0.15);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0">' + (f.typeCode === 's' ? '📺' : '🎬') + '</div>') +
+                                '<div style="min-width:0;flex:1">' +
+                                  '<div style="font-size:11px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(f.cleanTitle) + '</div>' +
+                                  '<div style="font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (fSeCode ? ('<b style="color:var(--blue)">' + esc(fSeCode) + '</b> · ') : '') + esc(f.year || 'k.A.') + ' · ' + esc(f.quality || '1080p') + '</div>' +
+                                  '<div style="font-size:9.5px;margin-top:2px;color:' + (f.isUncertain ? '#f59e0b' : f.ingestStatus === 'merged_quality' ? '#0ea5e9' : '#10b981') + '">' +
+                                    esc(f.metadataSource || 'TMDb') + ' · ' + (f.isUncertain ? ('⚠️ ' + f.confidence + '%') : f.ingestStatus === 'merged_quality' ? '🔗 Merge' : f.ingestStatus === 'duplicate' ? '♻️ In D1' : ('✅ ' + f.confidence + '%')) +
+                                  '</div>' +
+                                '</div>' +
+                              '</div>';
+                            }).join("") +
+                          '</div>' +
+                        '</div>'
+                      ) : '') +
                     '</div>' +
-                    (j.recentLog.length > 0 ? (
-                      '<div style="font-size:10.5px;color:var(--muted);max-height:86px;overflow-y:auto;background:#070c18;padding:6px 8px;border-radius:6px;font-family:monospace;line-height:1.45">' +
-                        j.recentLog.slice(-5).map(l => '<div>' + esc(l) + '</div>').join("") +
-                      '</div>'
-                    ) : '<div style="font-size:11px;color:var(--muted)">Bereit zum Start. Alle Batches werden automatisch unter 10ms CPU gehalten.</div>') +
-                  '</div>' +
-                '</div>' +
-              '</div>'
-            )) +
+                    '<div style="display:flex;flex-direction:column;gap:10px;min-width:0">' +
+                      (typeof renderWorkerHealthMonitorWidgetHtml === "function" ? renderWorkerHealthMonitorWidgetHtml(true) : '') +
+                      '<div style="background:var(--card);border:1px solid rgba(148,163,184,0.16);border-radius:10px;padding:9px">' +
+                        '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);margin-bottom:5px">' +
+                          '<span>🎛️ Batch: <b style="color:' + (j.currentBatchModeColor || 'var(--blue)') + '">' + esc(j.currentBatchModeLabel || '🛡️ Free-Turbo (5/Batch)') + '</b></span>' +
+                          '<span>⚡ <b style="color:var(--text)">' + speedPerSec + ' Titel/s</b>' + (j.running && etaSec > 0 ? ' (~' + etaStr + ')' : '') + '</span>' +
+                        '</div>' +
+                        (j.recentLog.length > 0 ? (
+                          '<div style="font-size:10.5px;color:var(--muted);max-height:86px;overflow-y:auto;background:#070c18;padding:6px 8px;border-radius:6px;font-family:monospace;line-height:1.45">' +
+                            j.recentLog.slice(-5).map(l => '<div>' + esc(l) + '</div>').join("") +
+                          '</div>'
+                        ) : '<div style="font-size:11px;color:var(--muted)">Veraltete Klartext-Pipeline (nur für Legacy-Wartung).</div>') +
+                      '</div>' +
+                    '</div>' +
+                  '</div>'
+                )) +
+              '</div>' +
+            '</details>' +
           '</div>';
 
         // Nach einem Komplett-Render die exakte Scroll-Position des Review-Containers wiederherstellen
@@ -3548,10 +3557,10 @@
 
         const normChanDisplay = activeChan || s.normalizedChannelId || "wird aus result.json erkannt";
 
-        return '<div class="admin-surface-card" style="border:1px solid rgba(99,102,241,0.45);background:linear-gradient(180deg,rgba(30,41,59,0.72),rgba(15,23,42,0.88));padding:12px;border-radius:11px">' +
+        return '<div class="admin-surface-card" style="border:1px solid rgba(99,102,241,0.55);background:linear-gradient(180deg,rgba(30,41,59,0.78),rgba(15,23,42,0.92));padding:13px;border-radius:11px">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px">' +
             '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
-              '<span style="font-size:12.5px;font-weight:900;color:#e0e7ff">🔐 Teleport V1 E2E-Admin-Importer</span>' +
+              '<span style="font-size:13px;font-weight:900;color:#e0e7ff">🔐 TelePort V1 Zero-Knowledge E2E-Importer (Standard)</span>' +
               '<span style="font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35)">📡 ' + esc(normChanDisplay) + ' (role=storage)</span>' +
               (j.migratedToChatId ? '<span style="font-size:10px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(14,165,233,0.16);color:#38bdf8;border:1px solid rgba(14,165,233,0.35)">↪️ migrate_to_chat_id</span>' : '') +
               '<span style="font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:rgba(99,102,241,0.18);color:#a5b4fc;border:1px solid rgba(99,102,241,0.35)">🔑 ' + esc(activeKeyVersionLabel) + '</span>' +
@@ -3559,7 +3568,7 @@
                 (isAdminUnlocked ? '✍️ Ed25519 entsperrt' : '🔒 Ed25519 gesperrt') +
               '</span>' +
             '</div>' +
-            '<div style="font-size:10.5px;color:#94a3b8">Passthrough <code>stream_enc:null</code> · ≤22 TMDb/s · ≤32 Einträge / ≤128 KB Batch · ≤80 KB SQL</div>' +
+            '<div style="font-size:10.5px;color:#94a3b8">Schreibt verschlüsselt in <code>media_catalog</code> + <code>media_sources</code> + <code>active_stream_chunks</code> · Passthrough <code>stream_enc:null</code> · ≤32 Einträge / ≤128 KB Batch</div>' +
           '</div>' +
 
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-bottom:10px">' +

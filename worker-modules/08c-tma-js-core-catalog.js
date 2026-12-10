@@ -3117,6 +3117,22 @@
         openAccountModal();
       }
 
+      function toggleAccountTgApiDrawerClient() {
+        state.accountTgApiOpen = !state.accountTgApiOpen;
+        openAccountModal();
+      }
+
+      function openTeleportV1FromAccountModalClient(tabName) {
+        stopBotCodePollClient();
+        const m = document.getElementById("modalRoot");
+        if (m) m.innerHTML = "";
+        if (typeof window.openTeleportV1KeyringModalClient === "function") {
+          window.openTeleportV1KeyringModalClient(tabName || "devices");
+        } else {
+          showHudToast("⚠️ TelePort V1 Keyring-Modul ist noch nicht initialisiert.");
+        }
+      }
+
       function openAccountModal() {
         const m = document.getElementById("modalRoot");
         if (!m) return;
@@ -3125,6 +3141,8 @@
         const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && u.hasPasswordAccount));
         const activeTab = state.loginModalTab || "telegram";
         const isSecOpen = Boolean(state.accountSecurityOpen || !isAuth);
+        const tgApiStatusNow = typeof getTgApiCredsStatusClient === "function" ? getTgApiCredsStatusClient() : null;
+        const isTgApiOpen = Boolean(state.accountTgApiOpen || (tgApiStatusNow && tgApiStatusNow.fetched && tgApiStatusNow.source === "none"));
 
         const isTvDev = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
         const isNativeApk = typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient();
@@ -3153,27 +3171,56 @@
               '<button class="btn danger" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
           '</div>' +
-          (!isTvDev ? (
-            '<div class="panel-box" style="border-color:rgba(56,189,248,0.35)">' +
-              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + 'Fernseher mit 6-stelligem Code anmelden</div>' +
-              '<p style="font-size:11.5px;color:var(--muted);margin:0 0 8px 0">Zeige auf deinem Fire TV / Android TV den 6-stelligen TV-Code an und bestätige ihn hier mit einem Tipp — kein Passwort-Tippen am TV nötig.</p>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<input id="tvPairApproveCodeInp" class="tma-input" placeholder="6-stelliger TV-Code" maxlength="7" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')submitTvPairApproveClient()" style="padding:8px 12px;font-size:15px;letter-spacing:3px;font-weight:800;width:190px;text-align:center" />' +
-                '<button type="button" class="btn blue" onclick="submitTvPairApproveClient()">' + uiIcoClient("check", "ui-ico-sm") + 'TV freigeben</button>' +
-              '</div>' +
-              '<div id="tvPairApproveFeedback" style="font-size:12px;margin-top:6px"></div>' +
+          '<div class="panel-box" style="border-color:rgba(16,185,129,0.42);background:rgba(16,185,129,0.06)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#34d399">' + uiIcoClient("shield", "ui-ico-sm") + 'TelePort-V1 E2E-Gerätekopplung (8-stelliger SAS-Code)</div>' +
+              '<span style="font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(52,211,153,0.38)">X25519 + SAS</span>' +
+            '</div>' +
+            '<p style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:0 0 10px 0">' +
+              (isTvDev
+                ? 'Kopple diesen Fernseher per <b>8-stelligem V1-SAS-Code</b> direkt mit deinem Smartphone. Alle <code>Live-App-Keys</code> &amp; dein <code>User-Private-Key</code> werden Ende-zu-Ende-verschlüsselt übertragen.'
+                : 'Verbinde deinen Fire TV / Android TV oder eine Zweit-PWA über den <b>8-stelligen TelePort-V1-SAS-Code</b> (inkl. 5-stelligem Sicherheitsvergleich), damit das Zielgerät die verschlüsselte V1-Mediathek entschlüsseln kann.') +
+            '</p>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+              (!isTvDev ? (
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'Fernseher verbinden (8-stellig)</button>' +
+                '<button type="button" class="btn blue" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + 'Dieses Gerät als TV/PWA koppeln</button>'
+              ) : (
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>'
+              )) +
+              '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Backup</button>' +
+              '<button type="button" class="btn ' + (isTgApiOpen ? 'active' : '') + '" onclick="toggleAccountTgApiDrawerClient()">' + uiIcoClient("key", "ui-ico-sm") + '⚙️ Telegram Client-API (api_id / api_hash) ' + (isTgApiOpen ? '▴' : '▾') + '</button>' +
+            '</div>' +
+          '</div>' +
+          (isTgApiOpen ? (
+            '<div id="tpTgApiCredsMountAccount">' +
+              (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
             '</div>'
           ) : '');
         } else {
           const tvPairBoxHtml =
-            '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.38);border-radius:10px;padding:11px">' +
-              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + '1-Klick TV-Anmeldung über deine TelePort-Handy-App (Empfohlen)</div>' +
+            '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.42);border-radius:10px;padding:11px">' +
+              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + 'TelePort-V1 E2E-TV-Kopplung (8-stelliger SAS-Code · Empfohlen)</div>' +
               '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
-                'Erzeugt einen 6-stelligen Code für diesen Fernseher. Gib ihn auf deinem eingeloggten Smartphone unter <b>Konto &rarr; TV freigeben</b> ein:' +
+                'Erzeugt einen <b>8-stelligen E2E-Kopplungscode</b> (inkl. 5-stelligem SAS-Sicherheitsvergleich) und überträgt <code>Live-App-Keys</code> &amp; <code>User-Private-Key</code> verschlüsselt von deinem Handy auf diesen Fernseher:' +
               '</div>' +
-              '<button type="button" class="btn green" onclick="startTvPairLoginClient()">' + uiIcoClient("tv", "ui-ico-sm") + '6-stelligen TV-Anmeldecode erzeugen</button>' +
-              '<div id="tvPairChallengeBox"></div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
+                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Keyring</button>' +
+              '</div>' +
             '</div>';
+          const pwaPairBoxHtml = !isTvDev ? (
+            '<div style="background:rgba(16,185,129,0.07);border:1px solid rgba(52,211,153,0.35);border-radius:10px;padding:10px">' +
+              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("shield", "ui-ico-sm") + 'TelePort-V1 Zweitgerät / PWA per 8-stelligem SAS-Code koppeln</div>' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
+                'Überträgt alle E2E-Schlüssel sicher von deinem bereits eingerichteten Hauptgerät auf diesen Browser oder dieses Gerät:' +
+              '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
+                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-sm") + 'Recovery-Backup importieren</button>' +
+              '</div>' +
+            '</div>'
+          ) : '';
           const botCodeBoxHtml =
             '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:11px">' +
               '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-sm") + (isTvDev ? 'Alternative: Direkt über den Telegram-Bot anmelden' : 'Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
@@ -3196,13 +3243,13 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
               '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:#38bdf8">' + uiIcoClient(isTvDev ? "tv" : "lock", "ui-ico-sm") + (isTvDev ? 'Fernseher anmelden' : 'Anmeldung für Smartphone, Browser &amp; PC') + '</div>' +
               '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + (isTvDev ? 'Code-Anmeldung' : 'Per Telegram-Bot') + '</button>' +
+                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + (isTvDev ? 'V1-SAS &amp; Bot' : 'Per Telegram &amp; V1-SAS') + '</button>' +
                 '<button type="button" class="btn ' + (activeTab === "password" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'password\\')">' + uiIcoClient("key", "ui-ico-xs") + 'Username &amp; Passwort</button>' +
               '</div>' +
             '</div>' +
             (activeTab === "telegram" ? (
               '<div style="display:flex;flex-direction:column;gap:10px">' +
-                (isTvDev ? (tvPairBoxHtml + botCodeBoxHtml) : (botCodeBoxHtml + tgWidgetBoxHtml)) +
+                (isTvDev ? (tvPairBoxHtml + botCodeBoxHtml) : (botCodeBoxHtml + pwaPairBoxHtml + tgWidgetBoxHtml)) +
                 '<div id="tpTgApiCredsMountLogin">' + (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("login") : '') + '</div>' +
                 '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
               '</div>'
@@ -3426,7 +3473,8 @@
       function rerenderMountedTgApiCredsCardsClient() {
         const targets = [
           { id: "tpTgApiCredsMountSettings", ctx: "settings" },
-          { id: "tpTgApiCredsMountLogin", ctx: "login" }
+          { id: "tpTgApiCredsMountLogin", ctx: "login" },
+          { id: "tpTgApiCredsMountAccount", ctx: "account" }
         ];
         for (const t of targets) {
           const el = document.getElementById(t.id);

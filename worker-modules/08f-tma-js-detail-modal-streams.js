@@ -6,6 +6,55 @@
           .sort((a, b) => a - b);
       }
 
+      function isTelePortV1ArchiveFileClient(f) {
+        if (!f || typeof f !== "object") return false;
+        const fn = String(f.raw_filename || f.file_name || "");
+        return Boolean(
+          f.is_download_only ||
+          f.isArchive ||
+          f.type === "archive" ||
+          String(f.codec || "").toUpperCase() === "RAR" ||
+          /^RAR/i.test(String(f.part || "")) ||
+          /\\.(?:rar|zip|7z|iso|tar|gz|r\\d{2}|z\\d{2})$|\\.(?:7z|zip|rar)\\.\\d{3}$/i.test(fn)
+        );
+      }
+
+      function isTelePortV1TitleObjClient(d, typeOverride = "", idOverride = null, v1HitOverride = null) {
+        if (v1HitOverride) return true;
+        if (!d || typeof d !== "object") return false;
+        if (d._tpV1MediaId) return true;
+        const tc = typeOverride || d.typeCode || (d.seasons ? "s" : "m");
+        const tid = idOverride !== null && idOverride !== undefined && idOverride !== "" ? idOverride : (d.id || d.tmdb_id);
+        if (tid && typeof window.lookupTelePortV1CatalogEntryClient === "function") {
+          if (window.lookupTelePortV1CatalogEntryClient(tc, tid)) return true;
+        }
+        if (tid && window.TelePortCatalog && typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function") {
+          if (window.TelePortCatalog.getLocalCatalogEntryByTmdb(tid, tc === "s" ? "tv" : "movie")) return true;
+        }
+        if (Array.isArray(d.files) && d.files.some(f => f && (f._isTelePortV1Synthetic || String(f.telegram_file_id || "").startsWith("tpv1:")))) {
+          return true;
+        }
+        if (Array.isArray(d.allStreamFiles) && d.allStreamFiles.some(f => f && (f._isTelePortV1Synthetic || String(f.telegram_file_id || "").startsWith("tpv1:")))) {
+          return true;
+        }
+        return false;
+      }
+
+      function isTelePortV1StreamFileClient(f, d) {
+        if (!f || typeof f !== "object") return false;
+        if (isTelePortV1ArchiveFileClient(f)) return false;
+        const fid = String(f.telegram_file_id || f.file_id || "");
+        if (fid.startsWith("tpv1:") || f._isTelePortV1Synthetic || f._tpV1MediaId) return true;
+        return isTelePortV1TitleObjClient(d);
+      }
+
+      function hasActiveDetailArchiveDownloadsClient(d) {
+        if (!d || typeof d !== "object") return false;
+        if (Array.isArray(d.downloads) && d.downloads.length > 0) return true;
+        if (Array.isArray(d.files) && d.files.some(isTelePortV1ArchiveFileClient)) return true;
+        return false;
+      }
+
       function renderOrPatchDetailStageClient(type, id, d, forceSeasonNum = null, autoOpenTrailer = false, isDeltaHydration = false) {
         const v1CatalogHit = typeof window.lookupTelePortV1CatalogEntryClient === "function"
           ? window.lookupTelePortV1CatalogEntryClient(type, d?.id || id)
@@ -398,6 +447,11 @@
           '</section>'
         ) : "";
 
+        const isV1TitleNow = isTelePortV1TitleObjClient(d, type, d?.id || id, v1CatalogHit);
+        const hasArchiveOrRarDownloadsNow = hasActiveDetailArchiveDownloadsClient(d);
+        const showLegacyDeliveryChipOnStage = Boolean(hasVipStreams && !isV1TitleNow);
+        const showDeliveryPopoverOnStage = Boolean((hasVipStreams && !isV1TitleNow) || (hasArchiveOrRarDownloadsNow && modalDeliveryConfigExpanded));
+
         const primaryClickJs = hasVipStreams
           ? 'triggerDetailHeroPrimaryPlayClient()'
           : 'enterDetailForegroundTrailerModeClient(event)';
@@ -406,7 +460,7 @@
           '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' +
             primaryPlayBtnHtml +
           '</button>' +
-          (hasVipStreams ? buildModalDeliveryTargetChipHtml() : '') +
+          (showLegacyDeliveryChipOnStage ? buildModalDeliveryTargetChipHtml() : '') +
           (hasVipStreams ? (
             '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer') + '</button>'
           ) : '') +
@@ -436,6 +490,7 @@
             '<button class="btn" onclick="sendSharePostToBotChat(\\'' + type + '\\',' + Number(d.id) + ')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Teilen-Post im Bot</button>' +
             '<button class="btn blue" onclick="openInBot(\\'' + type + "_" + Number(d.id) + '\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>Im Bot öffnen</button>'
           ) : '') +
+          ((isV1TitleNow && hasArchiveOrRarDownloadsNow) ? '<button type="button" class="btn" onclick="toggleModalDeliveryConfigBoxClient()" title="Telegram-Versandziel für RAR-/Archiv-Downloads einstellen">' + uiIcoClient("send", "ui-ico-sm") + 'Versandziel (Archiv)</button>' : '') +
           (canReportMedia ? '<button class="btn" onclick="openMediaReportModal({typeCode:\\'' + type + '\\',tmdbId:' + Number(d.id) + ',title:\\'' + escJs(d.title) + '\\',versionLabel:\\'' + escJs(primaryVersionBadgeText || "Originalfassung") + '\\'})" title="Defekten Stream oder falsche Zuordnung melden"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"/></svg>Fehler melden</button>' : '') +
           (isAdminUser ? '<button class="btn" onclick="toggleModalPosterPicker(\\'' + type + '\\',' + Number(d.id) + ')" title="Cover ändern (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Cover ändern</button>' : '') +
           (isAdminUser ? '<button class="btn" onclick="toggleModalRemapBox(\\'' + type + '\\',' + Number(d.id) + ')" title="Neu zuordnen (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu zuordnen</button>' : '') +
@@ -562,7 +617,7 @@
           }
           const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
           if (deliveryPopMount) {
-            deliveryPopMount.innerHTML = hasVipStreams ? buildModalDeliveryPopoverPanelHtml() : "";
+            deliveryPopMount.innerHTML = showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "";
           }
           const bodyEl = document.getElementById("detailContentBodyEl");
           if (bodyEl) {
@@ -677,7 +732,7 @@
                     '</div>' +
 
                     '<div id="detailDeliveryPopoverMount">' +
-                      (hasVipStreams ? buildModalDeliveryPopoverPanelHtml() : '') +
+                      (showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : '') +
                     '</div>' +
                     '<div id="modalPosterPickerBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(19,21,26,0.94);border:1px solid rgba(56,189,248,0.4)"></div>' +
                     '<div id="modalRemapMediaBox" style="display:none;margin:8px 0;padding:12px;border-radius:10px;background:rgba(19,21,26,0.94);border:1px solid rgba(56,189,248,0.45)"></div>' +
@@ -886,6 +941,9 @@
         const reqSeq = ++activeDetailReqSeq;
         activeSeasonReqSeq++;
         detailAutoOpenTrailerCancelled = false;
+        if (typeof modalDeliveryConfigExpanded !== "undefined") {
+          modalDeliveryConfigExpanded = false;
+        }
         state.openedFromRandom = Boolean(window._openingViaRandomDice);
         window._openingViaRandomDice = false;
         if (typeof hideTmaMobileKeyboardClient === "function") {
@@ -1292,6 +1350,7 @@
               const chosenSize = formatFileSizeClient(chosenFile.file_size);
               const chosenSubs = Array.isArray(chosenFile.subtitles) ? chosenFile.subtitles : [];
               const epTitleStr = resolveClientEpisodeTitle(d.id, sn, en, chosenFile);
+              const isChosenV1 = isTelePortV1StreamFileClient(chosenFile, d);
 
               return '<div class="ep-row ' + (isFilledFromOther ? 'ep-autofilled' : '') + '" style="margin-bottom:5px;padding:8px 10px">' +
                 '<div class="ep-row-top">' +
@@ -1307,7 +1366,7 @@
                 '</div>' +
                 '<div class="ep-row-bottom">' +
                   '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                    '<button type="button" class="btn-stream-clean" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode + ' - ' + epTitleStr) + '" data-qual="' + esc(chosenQual) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(chosenSize) + '" data-tags="' + esc(chosenVerLbl) + '" onclick="requestTelegramStreamFromBtn(this)">▶ Stream · ' + esc(chosenQual) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + (chosenSubs.length > 0 ? ' + UT' : '') + '</button>' +
+                    '<button type="button" class="btn-stream-clean" ' + (isChosenV1 ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode + ' - ' + epTitleStr) + '" data-qual="' + esc(chosenQual) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(chosenSize) + '" data-tags="' + esc(chosenVerLbl) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isChosenV1 ? '▶ Direkt abspielen' : '▶ Stream') + ' · ' + esc(chosenQual) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + (chosenSubs.length > 0 ? ' + UT' : '') + '</button>' +
                     (chosenSubs.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + chosenSubs.length + ')</button>' : '') +
                     (isAdminUser && chosenFile.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(chosenFile.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(chosenFile.raw_filename) + '</span>' : '') +
                   '</div>' +
@@ -1395,7 +1454,7 @@
                     '</div>' +
                     '<div class="ep-row-bottom">' +
                       '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ('▶ Stream · ' + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
+                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (!isRar && isTelePortV1StreamFileClient(f, d) ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ((!isRar && isTelePortV1StreamFileClient(f, d) ? '▶ Direkt abspielen · ' : '▶ Stream · ') + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
                         (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" data-sid="' + (type === 's' ? Number(d.id) : '') + '" data-sn="' + sNum + '" data-en="' + eNum + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
                         (isAdminUser && f.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:#94a3b8;font-family:monospace;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(f.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(f.raw_filename) + '</span>' : '') +
                       '</div>' +
@@ -1968,19 +2027,27 @@
       }
 
       function refreshModalDeliveryTargetUiClient() {
+        const actD = state.activeDetails;
+        const actIsV1 = isTelePortV1TitleObjClient(actD);
+        const actHasArch = hasActiveDetailArchiveDownloadsClient(actD);
         const chipBtn = document.getElementById("detailDeliveryChipBtn");
         if (chipBtn) {
-          chipBtn.outerHTML = buildModalDeliveryTargetChipHtml();
+          chipBtn.outerHTML = actIsV1 ? "" : buildModalDeliveryTargetChipHtml();
         }
         const popMount = document.getElementById("detailDeliveryPopoverMount");
         if (popMount) {
-          popMount.innerHTML = buildModalDeliveryPopoverPanelHtml();
+          popMount.innerHTML = (!actIsV1 || (actHasArch && modalDeliveryConfigExpanded))
+            ? buildModalDeliveryPopoverPanelHtml()
+            : "";
         }
       }
 
       function syncDynamicDeliveryButtonLabelsClient() {
         const lbl = getActiveDeliveryButtonLabelClient();
         document.querySelectorAll('[data-dynamic-delivery-btn="1"]').forEach(btn => {
+          if (btn.getAttribute("data-tpv1-direct-play") === "1" || String(btn.getAttribute("data-fid") || "").startsWith("tpv1:")) {
+            return;
+          }
           const hasUt = btn.getAttribute("data-has-ut") === "1";
           const isCompact = btn.getAttribute("data-compact-play") === "1";
           const fullTxt = lbl + (hasUt ? " + UT" : "");
@@ -2002,7 +2069,7 @@
         syncDynamicDeliveryButtonLabelsClient();
       }
 
-      function toggleModalDeliveryConfigBoxClient() {
+      function toggleModalDeliveryConfigBoxClient(scrollToPopover = false) {
         modalDeliveryConfigExpanded = !modalDeliveryConfigExpanded;
         if (modalDeliveryConfigExpanded) {
           const moreBox = document.getElementById("modalMoreActionsBox");
@@ -2015,6 +2082,19 @@
           }
         }
         refreshModalDeliveryTargetUiClient();
+        if (modalDeliveryConfigExpanded && scrollToPopover) {
+          const popMount = document.getElementById("detailDeliveryPopoverMount");
+          if (popMount) {
+            if (typeof scrollDetailModalToHeroStageTopClient === "function") {
+              scrollDetailModalToHeroStageTopClient();
+            }
+            setTimeout(() => {
+              try {
+                popMount.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" });
+              } catch (_e) {}
+            }, 60);
+          }
+        }
       }
 
       function switchAfterSendActionClient(nextAction) {
@@ -3301,10 +3381,13 @@
               uiIcoClient("box", "ui-ico-xs") + '<span>Alle ' + rawDownloads.length + ' Archiv-Teile senden</span>' +
             '</button>')
           : '';
+        const archiveDeliveryBtnHtml = isTelePortV1TitleObjClient(d)
+          ? ('<button type="button" class="ep-ghost-btn" onclick="toggleModalDeliveryConfigBoxClient(true)" title="Telegram-Versandziel für RAR-/Archiv-Downloads wählen">' + uiIcoClient("send", "ui-ico-xs") + '<span>Versandziel</span></button>')
+          : '';
         return '<div style="margin-top:10px;font-variant-numeric:tabular-nums">' +
           '<div class="season-toolbar-row" style="margin-bottom:4px">' +
             '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--muted)">' + uiIcoClient("box", "ui-ico-xs") + '<span>Archive &amp; Zusatz-Dateien (' + rawDownloads.length + (totalSizeStr ? ' · ' + esc(totalSizeStr) : '') + ')</span></div>' +
-            batchBtnHtml +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' + archiveDeliveryBtnHtml + batchBtnHtml + '</div>' +
           '</div>' +
           '<div class="stream-flat-list">' +
             rawDownloads.map((dl, idx) => {
@@ -3641,11 +3724,16 @@
           '</div>';
         }
 
+        const isV1MovieTitle = isTelePortV1TitleObjClient(d, "m", d?.id);
         const isSingleCleanRelease = totalReleaseCount === 1 && finalBlocks[0].type === "single" && combinedDownloads.length === 0;
-        const headerBarHtml = isSingleCleanRelease
+        const v1QualityLoaderBtnHtml = isV1MovieTitle
+          ? ('<button type="button" id="tpV1MovieLoadQualitiesBtn" class="ep-ghost-btn" onclick="loadTelePortV1MovieQualitiesClient(' + Number(d.id || 0) + ',this)" title="Alle verfügbaren Auflösungen &amp; Verschlüsselungen (E2E vs. Passthrough) direkt abrufen">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Qualitäten laden / wechseln</span></button>')
+          : '';
+        const headerBarHtml = (isSingleCleanRelease && !isV1MovieTitle)
           ? ''
           : ('<div class="season-toolbar-row" style="margin-bottom:4px">' +
-               '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--muted)">' + uiIcoClient("film", "ui-ico-xs") + '<span>' + totalReleaseCount + ' ' + (totalReleaseCount === 1 ? 'Release' : 'Releases') + (rawFiles.length > totalReleaseCount ? (' · ' + rawFiles.length + ' Dateien') : '') + '</span></div>' +
+               '<div class="ui-inline" style="font-size:12px;font-weight:700;color:var(--muted)">' + uiIcoClient("film", "ui-ico-xs") + '<span>' + (isV1MovieTitle ? 'TelePort V1 Direkt-Stream' : (totalReleaseCount + ' ' + (totalReleaseCount === 1 ? 'Release' : 'Releases') + (rawFiles.length > totalReleaseCount ? (' · ' + rawFiles.length + ' Dateien') : ''))) + '</span></div>' +
+               v1QualityLoaderBtnHtml +
              '</div>');
 
         return '<div>' +
@@ -3719,7 +3807,16 @@
               const partLabel = f._normPart;
               const subsList = Array.isArray(f.subtitles) ? f.subtitles : [];
               const rawFn = String(f.raw_filename || "").trim();
-              const deliveryTitle = getActiveDeliveryButtonLabelClient() + (subsList.length > 0 ? " + UT" : "");
+              const isV1StreamBtn = Boolean(!isRarFile && isTelePortV1StreamFileClient(f, d));
+              const deliveryTitle = isRarFile
+                ? "RAR-Archiv an Telegram senden"
+                : isV1StreamBtn
+                  ? ("Direkt im integrierten TelePort-Player abspielen" + (subsList.length > 0 ? " + UT" : ""))
+                  : (getActiveDeliveryButtonLabelClient() + (subsList.length > 0 ? " + UT" : ""));
+              const streamBtnAttrs = isV1StreamBtn
+                ? 'data-tpv1-direct-play="1"'
+                : (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-compact-play="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"'));
+              const streamBtnLabel = isRarFile ? '▶ RAR' : (isV1StreamBtn ? '▶ Direkt abspielen' : '▶ Senden');
               const metaItems = [
                 '<span class="stream-flat-lead">' + esc(isRarFile ? 'RAR' : (f.quality || '1080p')) + '</span>',
                 f.codec ? ('<span>' + esc(f.codec) + (partLabel ? (' · ' + esc(partLabel)) : '') + '</span>') : '',
@@ -3736,7 +3833,7 @@
                     (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
                   '</div>' +
                   '<div class="stream-row-actions">' +
-                    '<button type="button" class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? '' : ('data-dynamic-delivery-btn="1" data-compact-play="1" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"')) + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(deliveryTitle) + '">' + (isRarFile ? '▶ RAR' : '▶ Senden') + '</button>' +
+                    '<button type="button" class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + streamBtnAttrs + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(deliveryTitle) + '">' + streamBtnLabel + '</button>' +
                     (hasSecondaryTools ? ('<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(rowKey) + '\\',this)" title="Datei-Details &amp; weitere Aktionen" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">⋯</button>') : '') +
                   '</div>' +
                 '</div>' +
@@ -3753,9 +3850,122 @@
               '</div>';
             }).join("") +
           '</div>' +
+          (isV1MovieTitle ? '<div id="tpV1MovieQualitiesMount" style="margin-top:8px"></div>' : '') +
           archiveSectionHtml +
         '</div>';
       }
+
+      window._tpV1MovieSourcesCache = window._tpV1MovieSourcesCache || null;
+
+      async function loadTelePortV1MovieQualitiesClient(tmdbId, btnEl) {
+        const mount = document.getElementById("tpV1MovieQualitiesMount");
+        if (!mount || !tmdbId) return;
+        const origHtml = btnEl ? btnEl.innerHTML : "";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.innerHTML = '<span>⏳ Lade Qualitäten...</span>';
+        }
+        mount.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.28)">⏳ Entschlüssele verfügbare TelePort V1-Quellen...</div>';
+        try {
+          const v1Res = await resolveTelePortV1PlaySourcesClient("m", tmdbId, 0, 0, {});
+          if (!v1Res || v1Res.ok === false) {
+            throw new Error(String(v1Res?.error || "Quellen konnten nicht geladen werden (Katalog-Schlüssel fehlt oder nicht angemeldet)."));
+          }
+          const sourcesList =
+            (Array.isArray(v1Res?.selection?.ordered) && v1Res.selection.ordered.length > 0)
+              ? v1Res.selection.ordered.slice()
+              : (Array.isArray(v1Res?.manifest?.sources) && v1Res.manifest.sources.length > 0)
+                ? v1Res.manifest.sources.slice()
+                : (Array.isArray(v1Res?.sources) && v1Res.sources.length > 0)
+                  ? v1Res.sources.slice()
+                  : [];
+          if (sourcesList.length === 0) {
+            mount.innerHTML = '<div style="font-size:12px;color:#fbbf24;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35)">⚠️ Keine einzelnen V1-Quellen für diesen Film hinterlegt.</div>';
+            return;
+          }
+          window._tpV1MovieSourcesCache = { tmdbId: Number(tmdbId), v1Res, sources: sourcesList };
+          const rowsHtml = sourcesList.map((src, idx) => {
+            const resLbl = String(src.resolution || "1080p").trim() || "1080p";
+            const isEnc = src.stream_enc === "aes-256-ctr";
+            const encBadgeHtml = isEnc
+              ? '<span style="font-size:10.5px;font-weight:800;padding:1px 7px;border-radius:5px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.38)">🔐 E2E (aes-256-ctr)</span>'
+              : '<span style="font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:5px;background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3)">🔓 Passthrough (stream_enc: null)</span>';
+            const codecLbl = String(src.codec || "").trim();
+            const hdrLbl = String(src.hdr || "").trim();
+            const langLbl = Array.isArray(src.languages) && src.languages.length > 0 ? src.languages.join(", ").toUpperCase() : "";
+            const sizeLbl = formatFileSizeClient(src.total_size || 0);
+            const chunkCnt = Array.isArray(src.chunks) ? src.chunks.length : 0;
+            const metaParts = [
+              '<span class="stream-flat-lead">' + esc(resLbl) + '</span>',
+              encBadgeHtml,
+              codecLbl ? ('<span>' + esc(codecLbl) + '</span>') : '',
+              hdrLbl ? ('<span>' + esc(hdrLbl) + '</span>') : '',
+              langLbl ? ('<span>' + esc(langLbl) + '</span>') : '',
+              sizeLbl ? ('<span>' + esc(sizeLbl) + '</span>') : '',
+              chunkCnt > 1 ? ('<span>' + chunkCnt + ' Chunks</span>') : ''
+            ].filter(Boolean).join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
+            return '<div class="ep-row stream-flat-row">' +
+              '<div class="ep-row-top">' +
+                '<div class="stream-row-main-col">' +
+                  '<div class="stream-flat-meta-line">' + metaParts + '</div>' +
+                '</div>' +
+                '<div class="stream-row-actions">' +
+                  '<button type="button" class="btn-stream-clean ui-inline" data-tpv1-direct-play="1" onclick="playTelePortV1MovieQualityClient(' + Number(tmdbId) + ',' + idx + ')" title="Diese Auflösung direkt im integrierten TelePort-Player abspielen">▶ Direkt abspielen</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+          }).join("");
+          mount.innerHTML =
+            '<div style="padding:9px 10px;border-radius:10px;background:rgba(15,23,42,0.62);border:1px solid rgba(56,189,248,0.32)">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px">' +
+                '<span style="font-size:11.5px;font-weight:800;color:#7dd3fc">🎞️ Verfügbare TelePort V1-Qualitäten (' + sourcesList.length + ')</span>' +
+                '<button type="button" class="ep-ghost-btn" onclick="const m=document.getElementById(\\'tpV1MovieQualitiesMount\\');if(m)m.innerHTML=\\'\\';" title="Qualitätsliste ausblenden">✕ Ausblenden</button>' +
+              '</div>' +
+              '<div class="stream-flat-list">' + rowsHtml + '</div>' +
+            '</div>';
+        } catch (err) {
+          mount.innerHTML = '<div style="font-size:12px;color:#fca5a5;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.38)">⚠️ ' + esc(String(err?.message || err || "Qualitäten konnten nicht geladen werden.")) + '</div>';
+        } finally {
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.innerHTML = origHtml || (uiIcoClient("sliders", "ui-ico-xs") + '<span>Qualitäten laden / wechseln</span>');
+          }
+        }
+      }
+      window.loadTelePortV1MovieQualitiesClient = loadTelePortV1MovieQualitiesClient;
+
+      async function playTelePortV1MovieQualityClient(tmdbId, srcIdx) {
+        const cache = window._tpV1MovieSourcesCache;
+        if (!cache || Number(cache.tmdbId) !== Number(tmdbId) || !Array.isArray(cache.sources) || !cache.sources[srcIdx]) {
+          showHudToast("⚠️ Quelle nicht mehr im Cache – bitte Qualitäten erneut laden.");
+          return;
+        }
+        const chosen = cache.sources[srcIdx];
+        const titleStr = String(state.activeDetails?.title || "Stream");
+        const v1Payload = {
+          ...(cache.v1Res || {}),
+          tmdb_id: Number(tmdbId),
+          media_id: String(cache.v1Res?.media_id || ("m_" + Number(tmdbId))),
+          selection: {
+            ...((cache.v1Res && cache.v1Res.selection) || {}),
+            preferred: chosen,
+            ordered: cache.sources
+          }
+        };
+        window.__lastResolvedTelePortV1Source = chosen;
+        if (typeof window.onTelePortV1SourceSelected === "function") {
+          window.onTelePortV1SourceSelected(v1Payload);
+          return;
+        }
+        const handled = await startTelePortV1DecryptedStreamClient(v1Payload, {
+          title: titleStr,
+          preferredSourceId: chosen.source_id
+        });
+        if (!handled) {
+          showHudToast("⚠️ Direkt-Wiedergabe konnte für diese Qualität nicht gestartet werden.");
+        }
+      }
+      window.playTelePortV1MovieQualityClient = playTelePortV1MovieQualityClient;
 
       // Mehrteilige Filme (z.B. CD 1 bis CD 5) strikt aufsteigend (1 -> 2 -> 3 -> 4 -> 5) an das gewählte Ziel senden
       async function sendAllMoviePartsToTelegram(releaseGroupKey = "") {
@@ -4459,7 +4669,12 @@
               ].filter(Boolean);
               epMetaLineHtml = metaParts.join('<span class="stream-flat-sep" aria-hidden="true">·</span>');
 
-              playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (hasMultiplePartsInEp && activeVer._normPart ? (' (' + activeVer._normPart + ')') : '')) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel || 'Originalfassung') + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(getActiveDeliveryButtonLabelClient() + (activeSubs.length > 0 ? ' + UT' : '')) + '">▶</button>';
+              const isV1EpBtn = isTelePortV1StreamFileClient(activeVer, state.activeDetails);
+              const epPlayTitle = isV1EpBtn
+                ? ("Direkt im integrierten TelePort-Player abspielen" + (activeSubs.length > 0 ? " + UT" : ""))
+                : (getActiveDeliveryButtonLabelClient() + (activeSubs.length > 0 ? " + UT" : ""));
+              const epPlayCaption = isV1EpBtn ? "▶ Direkt abspielen" : "▶";
+              playBtnHtml = '<button type="button" class="btn-stream-clean ' + (isPrereleaseEp ? 'prerelease' : '') + '" ' + (isV1EpBtn ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + ep.name + (hasMultiplePartsInEp && activeVer._normPart ? (' (' + activeVer._normPart + ')') : '')) + '" data-qual="' + esc(activeVer.quality || '1080p') + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeLabel || 'Originalfassung') + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(epPlayTitle) + '">' + epPlayCaption + '</button>';
 
               if (activeSubs.length > 0) {
                 drawerSubtitlesBtnHtml = '<button type="button" class="ep-ghost-btn" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode) + '" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nur Untertitel (' + activeSubs.length + ')</span></button>';
@@ -4590,8 +4805,14 @@
           '</div>'
         ) : '';
 
+        const hasLegacyBulkSendableSeasonFiles = Boolean(
+          vipAllowed &&
+          seasonStreamableCount > 0 &&
+          !isTelePortV1TitleObjClient(state.activeDetails) &&
+          episodes.some(ep => Array.isArray(ep.files) && ep.files.some(f => f && f.telegram_file_id && !String(f.telegram_file_id).startsWith("tpv1:") && !f._isTelePortV1Synthetic))
+        );
         const hasSeasonTools = Boolean(
-          (vipAllowed && seasonStreamableCount > 0) ||
+          hasLegacyBulkSendableSeasonFiles ||
           seasonVersionFilterRowHtml ||
           episodeQuickFilterHtml ||
           progressJumpItemHtml
@@ -4614,7 +4835,7 @@
           '<div class="season-toolbar-row">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + sBtns + '</div>' +
             (hasSeasonTools ? (
-              '<button type="button" id="seasonOptionsToggleBtn" class="season-options-toggle-btn' + (isSeasonOptsOpen ? ' is-open' : '') + (hasCustomProfileActive ? ' has-active-state' : '') + '" onclick="toggleSeasonOptionsDrawerClient(' + seriesId + ',' + seasonNum + ')" aria-expanded="' + (isSeasonOptsOpen ? 'true' : 'false') + '" title="Staffel komplett senden, Qualitäts-Profil &amp; Episoden-Suche">' +
+              '<button type="button" id="seasonOptionsToggleBtn" class="season-options-toggle-btn' + (isSeasonOptsOpen ? ' is-open' : '') + (hasCustomProfileActive ? ' has-active-state' : '') + '" onclick="toggleSeasonOptionsDrawerClient(' + seriesId + ',' + seasonNum + ')" aria-expanded="' + (isSeasonOptsOpen ? 'true' : 'false') + '" title="Qualitäts-Profil &amp; Episoden-Suche">' +
                 uiIcoClient("sliders", "ui-ico-xs") +
                 '<span>Optionen' + (hasCustomProfileActive ? (' · ' + esc(userPrefProfile.split(" · ")[0])) : '') + '</span>' +
                 '<span style="font-size:10px;opacity:0.75">' + (isSeasonOptsOpen ? '▴' : '▾') + '</span>' +
@@ -4625,7 +4846,7 @@
             '<div id="seasonOptionsDrawerEl" class="season-options-drawer' + (isSeasonOptsOpen ? ' is-open' : '') + '">' +
               '<div class="season-options-row">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-                  ((vipAllowed && seasonStreamableCount > 0) ? (
+                  (hasLegacyBulkSendableSeasonFiles ? (
                     '<button type="button" class="btn-stream-clean ui-inline" onclick="sendWholeSeasonToTelegram(' + seriesId + ',' + seasonNum + ')" title="Alle ' + seasonStreamableCount + ' verfügbaren Folgen von ' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' nacheinander senden">' +
                       uiIcoClient("box", "ui-ico-xs") + '<span>' + (Number(seasonNum) === 0 ? 'Specials' : ('Staffel ' + seasonNum)) + ' komplett senden (' + seasonStreamableCount + ')</span>' +
                     '</button>'
