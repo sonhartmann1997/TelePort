@@ -139,6 +139,20 @@ function getOrCreateMtprotoTabId(): string {
   return _mtprotoTabId;
 }
 
+function disconnectIdleMtprotoClientIfUnlocked(): void {
+  if (_activeTabLockHeld || _activeStreamSources.size > 0 || _connectAuthInFlight) return;
+  const activeClient = _mtClient;
+  if (!activeClient) return;
+  _mtClient = null;
+  _mtClientApiSig = "";
+  _dcAuthCache.clear();
+  if (typeof activeClient.disconnect === "function") {
+    try {
+      void Promise.resolve(activeClient.disconnect()).catch(() => {});
+    } catch (_e) {}
+  }
+}
+
 function ensureMtprotoBroadcastChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === "undefined") return null;
   if (_mtprotoBroadcastChannel) return _mtprotoBroadcastChannel;
@@ -152,6 +166,8 @@ function ensureMtprotoBroadcastChannel(): BroadcastChannel | null {
         try {
           ch.postMessage({ type: "LOCK_HELD", tabId: myId });
         } catch (_e) {}
+      } else if (msg.type === "LOCK_ACQUIRED" && !_activeTabLockHeld) {
+        disconnectIdleMtprotoClientIfUnlocked();
       }
     };
     _mtprotoBroadcastChannel = ch;
@@ -256,6 +272,7 @@ let _cachedBotPeer: {
 let _activeTabLockHeld = false;
 let _releaseTabLockFn: (() => void) | null = null;
 let _tabLockAcquireInFlight: Promise<{ ok: boolean; notice?: string }> | null = null;
+let _tabLockReleaseRequested = false;
 let _swBridgeBound = false;
 let _activeOverlayCleanupFn: ((releaseLock?: boolean) => Promise<void>) | null = null;
 let _playWebStreamSeq = 0;
@@ -290,7 +307,10 @@ const _ringBufferWaiters = new Map<string, Array<(entry: RingBufferEntry) => voi
 const _activeStreamSources = new Map<string, TelePortStreamSource>();
 const _resolvedChunksMap = new Map<string, Promise<ResolvedChunkHandle>>();
 const _resolvedChunksSync = new Map<string, ResolvedChunkHandle>();
-const _chunkRefreshInFlight = new Map<string, Promise<ResolvedChunkHandle>>();
+const _chunkRefreshInFlight = new Map<
+  string,
+  { promise: Promise<ResolvedChunkHandle>; triggeredBotRedeliver: boolean }
+>();
 const _activeRangeAbortControllers = new Map<string, { ctrl: AbortController; sourceId: string }>();
 
 // Kleiner LRU-Cache für 1-MB-aligned MTProto-Blöcke + In-Flight-Deduplizierung
@@ -450,64 +470,100 @@ export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notic
     return _tabLockAcquireInFlight;
   }
 
-  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
-    const otherTabActive = await probeOtherTabViaBroadcastChannel(180);
-    if (otherTabActive) {
-      showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
-      return { ok: false, notice: TAB_CONFLICT_BANNER };
-    }
-    _activeTabLockHeld = true;
-    try {
-      bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
-    } catch (_e) {}
-    return { ok: true };
-  }
+  _tabLockReleaseRequested = false;
 
-  const acquirePromise = new Promise<{ ok: boolean; notice?: string }>((resolve) => {
-    let resolved = false;
-    navigator.locks
-      .request(MTPROTO_LOCK_NAME, { ifAvailable: true }, async (lock) => {
-        if (lock === null) {
-          if (!resolved) {
-            resolved = true;
-            showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
-            resolve({ ok: false, notice: TAB_CONFLICT_BANNER });
-          }
-          return;
-        }
-        _activeTabLockHeld = true;
-        try {
-          bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
-        } catch (_e) {}
-        await new Promise<void>((releaseResolve) => {
-          _releaseTabLockFn = () => {
-            _activeTabLockHeld = false;
-            _releaseTabLockFn = null;
-            try {
-              bc?.postMessage({ type: "LOCK_RELEASED", tabId: getOrCreateMtprotoTabId() });
-            } catch (_e) {}
-            releaseResolve();
-          };
-          if (!resolved) {
-            resolved = true;
-            resolve({ ok: true });
-          }
-        });
-      })
-      .catch(async () => {
-        if (!resolved) {
-          resolved = true;
+  const acquirePromise: Promise<{ ok: boolean; notice?: string }> =
+    typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function"
+      ? (async () => {
           const otherTabActive = await probeOtherTabViaBroadcastChannel(180);
           if (otherTabActive) {
             showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
-            resolve({ ok: false, notice: TAB_CONFLICT_BANNER });
-            return;
+            return { ok: false, notice: TAB_CONFLICT_BANNER };
+          }
+          if (_tabLockReleaseRequested) {
+            _tabLockReleaseRequested = false;
+            _activeTabLockHeld = false;
+            return { ok: false, notice: "Stream-Sperre vor Abschluss freigegeben." };
           }
           _activeTabLockHeld = true;
-          resolve({ ok: true });
-        }
-      });
-  });
+          try {
+            bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
+          } catch (_e) {}
+          return { ok: true };
+        })()
+      : new Promise<{ ok: boolean; notice?: string }>((resolve) => {
+          let resolved = false;
+          navigator.locks
+            .request(MTPROTO_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+              if (lock === null) {
+                if (!resolved) {
+                  resolved = true;
+                  showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
+                  resolve({ ok: false, notice: TAB_CONFLICT_BANNER });
+                }
+                return;
+              }
+              if (_tabLockReleaseRequested) {
+                _tabLockReleaseRequested = false;
+                _activeTabLockHeld = false;
+                _releaseTabLockFn = null;
+                if (!resolved) {
+                  resolved = true;
+                  resolve({ ok: false, notice: "Stream-Sperre vor Abschluss freigegeben." });
+                }
+                return;
+              }
+              _activeTabLockHeld = true;
+              try {
+                bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
+              } catch (_e) {}
+              await new Promise<void>((releaseResolve) => {
+                _releaseTabLockFn = () => {
+                  _activeTabLockHeld = false;
+                  _releaseTabLockFn = null;
+                  try {
+                    bc?.postMessage({ type: "LOCK_RELEASED", tabId: getOrCreateMtprotoTabId() });
+                  } catch (_e) {}
+                  releaseResolve();
+                };
+                if (_tabLockReleaseRequested) {
+                  _tabLockReleaseRequested = false;
+                  if (!resolved) {
+                    resolved = true;
+                    resolve({ ok: false, notice: "Stream-Sperre vor Abschluss freigegeben." });
+                  }
+                  _releaseTabLockFn();
+                  return;
+                }
+                if (!resolved) {
+                  resolved = true;
+                  resolve({ ok: true });
+                }
+              });
+            })
+            .catch(async () => {
+              if (!resolved) {
+                resolved = true;
+                const otherTabActive = await probeOtherTabViaBroadcastChannel(180);
+                if (otherTabActive) {
+                  showTelePortBanner(TAB_CONFLICT_BANNER, "warn");
+                  resolve({ ok: false, notice: TAB_CONFLICT_BANNER });
+                  return;
+                }
+                if (_tabLockReleaseRequested) {
+                  _tabLockReleaseRequested = false;
+                  _activeTabLockHeld = false;
+                  resolve({ ok: false, notice: "Stream-Sperre vor Abschluss freigegeben." });
+                  return;
+                }
+                _activeTabLockHeld = true;
+                try {
+                  bc?.postMessage({ type: "LOCK_ACQUIRED", tabId: getOrCreateMtprotoTabId() });
+                } catch (_e) {}
+                resolve({ ok: true });
+              }
+            });
+        });
 
   _tabLockAcquireInFlight = acquirePromise;
   try {
@@ -520,10 +576,22 @@ export async function acquireSingleTabStreamLock(): Promise<{ ok: boolean; notic
 }
 
 export function releaseSingleTabStreamLock(): void {
+  if (_tabLockAcquireInFlight && !_releaseTabLockFn) {
+    _tabLockReleaseRequested = true;
+  }
   if (_releaseTabLockFn) {
     _releaseTabLockFn();
+  } else if (_activeTabLockHeld) {
+    _activeTabLockHeld = false;
+    try {
+      _mtprotoBroadcastChannel?.postMessage({
+        type: "LOCK_RELEASED",
+        tabId: getOrCreateMtprotoTabId()
+      });
+    } catch (_e) {}
   }
   _activeTabLockHeld = false;
+  disconnectIdleMtprotoClientIfUnlocked();
 }
 
 // ============================================================================
@@ -1969,6 +2037,7 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
 }> {
   // Fastpath für laufende 512-KB-Range-Downloads: kein redundantes getMe()-RPC pro Block!
   if (
+    _activeTabLockHeld &&
     !_connectAuthInFlight &&
     _mtClient &&
     _mtClient.isConnected &&
@@ -2446,6 +2515,15 @@ async function acquireDcDownloadSlot(dcId: number, signal?: AbortSignal): Promis
     throw new DOMException("Aborted", "AbortError");
   }
 
+  const wakeNextWaiter = (): void => {
+    const q = _dcDownloadWaitQueues.get(key);
+    if (q && q.length > 0) {
+      const wake = q.shift();
+      if (q.length === 0) _dcDownloadWaitQueues.delete(key);
+      if (wake) wake();
+    }
+  };
+
   const release = (() => {
     let released = false;
     return () => {
@@ -2458,12 +2536,7 @@ async function acquireDcDownloadSlot(dcId: number, signal?: AbortSignal): Promis
       } else {
         _dcDownloadInFlightCount.set(key, next);
       }
-      const q = _dcDownloadWaitQueues.get(key);
-      if (q && q.length > 0) {
-        const wake = q.shift();
-        if (q.length === 0) _dcDownloadWaitQueues.delete(key);
-        if (wake) wake();
-      }
+      wakeNextWaiter();
     };
   })();
 
@@ -2493,6 +2566,15 @@ async function acquireDcDownloadSlot(dcId: number, signal?: AbortSignal): Promis
       q.push(onWake);
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
     });
+  }
+
+  // Abort-Race nach onWake(): Falls signal zwischen onWake() und Microtask-Resume abbrach,
+  // Slot nicht belegen und stattdessen den nächsten Waiter wecken, damit die Queue nie stallt.
+  if (signal?.aborted) {
+    if ((_dcDownloadInFlightCount.get(key) || 0) < MAX_CONCURRENT_FETCHES_PER_DC) {
+      wakeNextWaiter();
+    }
+    throw new DOMException("Aborted", "AbortError");
   }
 
   _dcDownloadInFlightCount.set(key, (_dcDownloadInFlightCount.get(key) || 0) + 1);
@@ -2916,8 +2998,15 @@ export async function ensureChunkMessageResolved(
       }
     }
 
-    // 0-Worker-Direkt-Fallback, falls Worker offline / nicht erreichbar ist und Kanal -100... lesbar ist
-    if ((!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) && sourceChatId.startsWith("-100")) {
+    // 0-Worker-Direkt-Fallback, falls Worker offline / nicht erreichbar (oder 5xx/404) ist und Kanal -100... lesbar ist
+    const workerHttpStatus = Number(workerResponse?._httpStatus || 0);
+    const shouldTryDirectFallback =
+      !workerResponse || workerHttpStatus === 0 || workerHttpStatus >= 500 || workerHttpStatus === 404;
+    if (
+      shouldTryDirectFallback &&
+      (!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) &&
+      sourceChatId.startsWith("-100")
+    ) {
       try {
         const directHandle = await resolveChunkViaDirectMtprotoChannel(
           client,
@@ -2940,10 +3029,17 @@ export async function ensureChunkMessageResolved(
     }
 
     if (!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) {
-      if (lastDirectErr && (lastDirectErr.code === "CHANNEL_PRIVATE" || !workerResponse)) {
+      if (!workerResponse && lastDirectErr) {
         throw lastDirectErr;
       }
-      throw new Error(workerResponse?.error || "POST /api/stream/request-chunk fehlgeschlagen.");
+      if (workerResponse && workerResponse.error) {
+        const statusPrefix = workerHttpStatus > 0 ? `HTTP ${workerHttpStatus}: ` : "";
+        throw new Error(`${statusPrefix}${String(workerResponse.error)}`);
+      }
+      if (lastDirectErr) {
+        throw lastDirectErr;
+      }
+      throw new Error("POST /api/stream/request-chunk fehlgeschlagen.");
     }
 
     const resolveDeliveredMessage = async (resp: any): Promise<{
@@ -3199,10 +3295,67 @@ function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pro
   });
 }
 
-const _inFlightBlockSignalStates = new Map<
-  string,
-  { hasUnconstrainedCaller: boolean; signals: Set<AbortSignal> }
->();
+type InFlightBlockSignalState = {
+  hasUnconstrainedCaller: boolean;
+  signals: Set<AbortSignal>;
+  abortCtrl: AbortController;
+  cleanupListeners: Array<() => void>;
+};
+
+const _inFlightBlockSignalStates = new Map<string, InFlightBlockSignalState>();
+
+function areAllInFlightSignalsAborted(state: InFlightBlockSignalState): boolean {
+  if (state.hasUnconstrainedCaller) {
+    return false;
+  }
+  if (state.signals.size === 0) {
+    return false;
+  }
+  for (const s of state.signals) {
+    if (!s.aborted) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cleanupInFlightSignalState(state: InFlightBlockSignalState): void {
+  const listeners = state.cleanupListeners.splice(0, state.cleanupListeners.length);
+  for (const remove of listeners) {
+    try {
+      remove();
+    } catch (_e) {}
+  }
+}
+
+function attachCallerSignalToInFlightState(
+  state: InFlightBlockSignalState,
+  callerSignal?: AbortSignal
+): void {
+  if (!callerSignal) {
+    state.hasUnconstrainedCaller = true;
+    return;
+  }
+  if (state.signals.has(callerSignal)) {
+    return;
+  }
+  state.signals.add(callerSignal);
+  const onAbort = (): void => {
+    if (areAllInFlightSignalsAborted(state) && !state.abortCtrl.signal.aborted) {
+      try {
+        state.abortCtrl.abort();
+      } catch (_e) {}
+    }
+  };
+  if (callerSignal.aborted) {
+    onAbort();
+    return;
+  }
+  callerSignal.addEventListener("abort", onAbort, { once: true });
+  state.cleanupListeners.push(() => {
+    callerSignal.removeEventListener("abort", onAbort);
+  });
+}
 
 async function executeSingleAlignedUploadGetFile(
   handle: ResolvedChunkHandle,
@@ -3229,40 +3382,26 @@ async function executeSingleAlignedUploadGetFile(
     return cachedBlock;
   }
 
-  // In-Flight-Deduplizierung: Parallele Range-Requests & 80%-Preload teilen denselben 512-KB-RPC
+  // In-Flight-Deduplizierung: Parallele Range-Requests & 80%-Preload teilen denselben 512-KB-RPC.
+  // Ein bereits abgebrochener In-Flight-Download darf nicht mehr geteilt werden.
   const existingInFlight = _inFlightBlockDownloads.get(blockCacheKey);
-  if (existingInFlight) {
-    const existingSignalState = _inFlightBlockSignalStates.get(blockCacheKey);
-    if (existingSignalState) {
-      if (signal) {
-        existingSignalState.signals.add(signal);
-      } else {
-        existingSignalState.hasUnconstrainedCaller = true;
-      }
-    }
+  const existingSignalState = _inFlightBlockSignalStates.get(blockCacheKey);
+  if (existingInFlight && existingSignalState && !existingSignalState.abortCtrl.signal.aborted) {
+    attachCallerSignalToInFlightState(existingSignalState, signal);
     return awaitWithAbortSignal(existingInFlight, signal);
   }
 
-  const signalState = {
-    hasUnconstrainedCaller: !signal,
-    signals: new Set<AbortSignal>(signal ? [signal] : [])
+  const signalState: InFlightBlockSignalState = {
+    hasUnconstrainedCaller: false,
+    signals: new Set<AbortSignal>(),
+    abortCtrl: new AbortController(),
+    cleanupListeners: []
   };
+  attachCallerSignalToInFlightState(signalState, signal);
   _inFlightBlockSignalStates.set(blockCacheKey, signalState);
 
-  const areAllRequestingSignalsAborted = (): boolean => {
-    if (signalState.hasUnconstrainedCaller) {
-      return false;
-    }
-    if (signalState.signals.size === 0) {
-      return false;
-    }
-    for (const s of signalState.signals) {
-      if (!s.aborted) {
-        return false;
-      }
-    }
-    return true;
-  };
+  const areAllRequestingSignalsAborted = (): boolean =>
+    signalState.abortCtrl.signal.aborted || areAllInFlightSignalsAborted(signalState);
 
   const downloadPromise = (async (): Promise<Uint8Array> => {
     const { client } = await ensureMtprotoClientConnectedAndAuthorized();
@@ -3275,18 +3414,21 @@ async function executeSingleAlignedUploadGetFile(
       }
 
       const targetDcId = handle.location.dcId || 2;
+      const usedFileRef = handle.location.fileReference;
+      const usedLocalMsgId = handle.localMsgId;
       let releaseDcSlot: (() => void) | null = null;
       try {
         const inputLocation = {
           _: "inputDocumentFileLocation",
           id: BigInt(handle.location.id),
           access_hash: BigInt(handle.location.accessHash),
-          file_reference: handle.location.fileReference,
+          file_reference: usedFileRef,
           thumb_size: ""
         };
 
-        // Pro-DC Concurrency-Limit (max. 3 parallele Fetches je DC) + DC-Routing
-        releaseDcSlot = await acquireDcDownloadSlot(targetDcId, signal);
+        // Pro-DC Concurrency-Limit (max. 3 parallele Fetches je DC) + DC-Routing:
+        // Aggregiertes Signal verwenden, damit der Abort eines einzelnen Callers keinen geteilten Download killt.
+        releaseDcSlot = await acquireDcDownloadSlot(targetDcId, signalState.abortCtrl.signal);
         const invokeOpts = {
           dc: resolveMtkrutoDc(targetDcId),
           type: "download" as const
@@ -3318,8 +3460,7 @@ async function executeSingleAlignedUploadGetFile(
         }
         if (
           !_activeStreamSources.has(handle.sourceId) ||
-          areAllRequestingSignalsAborted() ||
-          err?.name === "AbortError"
+          areAllRequestingSignalsAborted()
         ) {
           throw err?.name === "AbortError" ? err : new DOMException("Aborted", "AbortError");
         }
@@ -3341,10 +3482,27 @@ async function executeSingleAlignedUploadGetFile(
         const isFileRefExpired = /FILE_REFERENCE_(?:EXPIRED|INVALID|EMPTY)/i.test(errMsg);
         const isMessageIdInvalid = /MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(errMsg);
         if (isFileRefExpired || (isMessageIdInvalid && handle.mode === "bot_bridge" && !botRedeliverAttempted)) {
+          // Falls ein paralleler 512-KB-Block den Handle bereits aktualisiert hat, während dieser RPC lief,
+          // sofort mit dem neuen Handle wiederholen (kein redundanter getMessages/force_redeliver).
+          if (
+            handle.location.fileReference !== usedFileRef ||
+            (handle.localMsgId > 0 && handle.localMsgId !== usedLocalMsgId)
+          ) {
+            continue;
+          }
+
           const refreshKey = `${handle.sourceId}::${handle.chunkIndex}`;
-          let refreshPromise = _chunkRefreshInFlight.get(refreshKey);
-          if (!refreshPromise) {
-            refreshPromise = (async (): Promise<ResolvedChunkHandle> => {
+          const prevLocalMsgId = handle.localMsgId;
+          let refreshEntry = _chunkRefreshInFlight.get(refreshKey);
+          if (!refreshEntry) {
+            const newEntry: {
+              promise: Promise<ResolvedChunkHandle>;
+              triggeredBotRedeliver: boolean;
+            } = {
+              promise: Promise.resolve(handle),
+              triggeredBotRedeliver: false
+            };
+            newEntry.promise = (async (): Promise<ResolvedChunkHandle> => {
               if (!isMessageIdInvalid) {
                 try {
                   const refreshed = await reloadMessageByLocalMsgId(
@@ -3363,7 +3521,7 @@ async function executeSingleAlignedUploadGetFile(
                 }
               }
               // Einmaliger Bot-Redeliver (z. B. nach MESSAGE_ID_INVALID oder gelöschter Bot-Nachricht)
-              botRedeliverAttempted = true;
+              newEntry.triggeredBotRedeliver = true;
               const redelivered = await ensureChunkMessageResolved(
                 handle.sourceId,
                 handle.chunkIndex,
@@ -3376,19 +3534,49 @@ async function executeSingleAlignedUploadGetFile(
               handle.location = redelivered.location;
               return redelivered;
             })();
-            _chunkRefreshInFlight.set(refreshKey, refreshPromise);
-            void refreshPromise.finally(() => {
-              if (_chunkRefreshInFlight.get(refreshKey) === refreshPromise) {
-                _chunkRefreshInFlight.delete(refreshKey);
-              }
-            });
+            refreshEntry = newEntry;
+            _chunkRefreshInFlight.set(refreshKey, newEntry);
+            void newEntry.promise
+              .finally(() => {
+                if (_chunkRefreshInFlight.get(refreshKey) === newEntry) {
+                  _chunkRefreshInFlight.delete(refreshKey);
+                }
+              })
+              .catch(() => {});
           }
-          const healed = await refreshPromise;
-          handle.localMsgId = healed.localMsgId;
-          handle.peerChatId = healed.peerChatId;
-          handle.correlationTag = healed.correlationTag;
-          handle.location = healed.location;
-          continue;
+          try {
+            const healed = await awaitWithAbortSignal(refreshEntry.promise, signalState.abortCtrl.signal);
+            if (
+              refreshEntry.triggeredBotRedeliver ||
+              (healed.localMsgId > 0 && healed.localMsgId !== prevLocalMsgId)
+            ) {
+              botRedeliverAttempted = true;
+            }
+            handle.localMsgId = healed.localMsgId;
+            handle.peerChatId = healed.peerChatId;
+            handle.correlationTag = healed.correlationTag;
+            handle.location = healed.location;
+            continue;
+          } catch (refreshErr: any) {
+            if (
+              !_activeStreamSources.has(handle.sourceId) ||
+              areAllRequestingSignalsAborted() ||
+              refreshErr?.name === "AbortError"
+            ) {
+              throw refreshErr?.name === "AbortError"
+                ? refreshErr
+                : new DOMException("Aborted", "AbortError");
+            }
+            if (
+              refreshErr?.code === "BOT_CHAT_NOT_STARTED" ||
+              refreshErr?.code === "CHANNEL_PRIVATE" ||
+              attempt === MAX_ATTEMPTS - 1
+            ) {
+              throw refreshErr;
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 250));
+            continue;
+          }
         }
 
         // Automatische Heilung #2: DC-Wechsel (FILE_MIGRATE_X) via auth.exportAuthorization / auth.importAuthorization + DC-Cache
@@ -3441,12 +3629,17 @@ async function executeSingleAlignedUploadGetFile(
   })();
 
   _inFlightBlockDownloads.set(blockCacheKey, downloadPromise);
-  void downloadPromise.finally(() => {
-    if (_inFlightBlockDownloads.get(blockCacheKey) === downloadPromise) {
-      _inFlightBlockDownloads.delete(blockCacheKey);
-      _inFlightBlockSignalStates.delete(blockCacheKey);
-    }
-  });
+  void downloadPromise
+    .finally(() => {
+      cleanupInFlightSignalState(signalState);
+      if (_inFlightBlockDownloads.get(blockCacheKey) === downloadPromise) {
+        _inFlightBlockDownloads.delete(blockCacheKey);
+      }
+      if (_inFlightBlockSignalStates.get(blockCacheKey) === signalState) {
+        _inFlightBlockSignalStates.delete(blockCacheKey);
+      }
+    })
+    .catch(() => {});
   return awaitWithAbortSignal(downloadPromise, signal);
 }
 
@@ -3469,7 +3662,6 @@ function maybeTrigger80PercentNextChunkPreload(
   const currentKey = `${sourceId}::${chunkIndex}`;
   const currentHandle = _resolvedChunksSync.get(currentKey);
   if (currentHandle && currentHandle.preloadingNextTriggered) return;
-  if (currentHandle) currentHandle.preloadingNextTriggered = true;
 
   const streamMeta = _activeStreamSources.get(sourceId);
   if (!streamMeta || !Array.isArray(streamMeta.chunks)) return;
@@ -3478,7 +3670,9 @@ function maybeTrigger80PercentNextChunkPreload(
   const nextChunk = streamMeta.chunks[nextChunkIndex];
   if (!nextChunk || !nextChunk.uri) return;
 
-  // Hintergrund-Preload von Chunk k+1 (Nachricht auflösen + ersten 512 KB Block vorwärmen, abbrechbar beim Player-Schließen)
+  if (currentHandle) currentHandle.preloadingNextTriggered = true;
+
+  // Hintergrund-Preload von Chunk k+1 (Nachricht auflösen + ersten aligned Block vorwärmen, abbrechbar beim Player-Schließen)
   const preloadReqId = `preload_${sourceId}_${nextChunkIndex}_${Date.now()}`;
   const preloadAbortCtrl = new AbortController();
   _activeRangeAbortControllers.set(preloadReqId, { ctrl: preloadAbortCtrl, sourceId });
@@ -3486,17 +3680,27 @@ function maybeTrigger80PercentNextChunkPreload(
   ensureChunkMessageResolved(sourceId, nextChunkIndex, nextChunk.uri, { isPreload: true })
     .then((nextHandle) => {
       if (preloadAbortCtrl.signal.aborted || !_activeStreamSources.has(sourceId)) return;
-      const preloadLen = Math.min(DEFAULT_SLICE_LIMIT, Number(nextChunk.size) || DEFAULT_SLICE_LIMIT);
-      if (preloadLen >= ALIGN_4K && nextChunk.size >= DEFAULT_SLICE_LIMIT) {
+      const chunkBytes = Number(nextChunk.size);
+      const preloadLen =
+        Number.isFinite(chunkBytes) && chunkBytes > 0
+          ? Math.min(DEFAULT_SLICE_LIMIT, chunkBytes)
+          : DEFAULT_SLICE_LIMIT;
+      const plans = plan1MbAlignedGetFileCalls(0, preloadLen);
+      if (plans.length > 0) {
         return executeSingleAlignedUploadGetFile(
           nextHandle,
-          0,
-          DEFAULT_SLICE_LIMIT,
+          plans[0].alignedOffset,
+          plans[0].limit,
           preloadAbortCtrl.signal
         ).catch(() => {});
       }
     })
-    .catch(() => {})
+    .catch(() => {
+      // Bei transientem Fehler (z. B. 429/Netzwerk) Flag zurücksetzen, damit späterer Read erneut vorwärmen kann
+      if (!preloadAbortCtrl.signal.aborted && _activeStreamSources.has(sourceId) && currentHandle) {
+        currentHandle.preloadingNextTriggered = false;
+      }
+    })
     .finally(() => {
       _activeRangeAbortControllers.delete(preloadReqId);
     });
@@ -3521,7 +3725,10 @@ export async function downloadChunkByteRange(params: {
   _activeRangeAbortControllers.set(requestId, { ctrl: abortCtrl, sourceId });
 
   try {
-    const handle = await ensureChunkMessageResolved(sourceId, chunkIndex, uri);
+    const handle = await awaitWithAbortSignal(
+      ensureChunkMessageResolved(sourceId, chunkIndex, uri),
+      abortCtrl.signal
+    );
     if (abortCtrl.signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
@@ -3928,6 +4135,15 @@ export async function unregisterStreamAndCleanupBotMessages(sourceId: string): P
       _inFlightBlockDownloads.delete(key);
     }
   }
+  for (const [key, state] of _inFlightBlockSignalStates.entries()) {
+    if (key.startsWith(blockPrefix)) {
+      _inFlightBlockSignalStates.delete(key);
+      cleanupInFlightSignalState(state);
+      try {
+        state.abortCtrl.abort();
+      } catch (_e) {}
+    }
+  }
 
   // Lokalen Chunk-Cache des Streams bereinigen; Bot-DM-Nachrichten bleiben für Worker-LRU-3-Idempotency erhalten
   // (der Worker löscht automatisch per LRU-3-Eviction; clientseitiges revoke würde 6h-Replay-Lockout verursachen).
@@ -3949,13 +4165,18 @@ export async function unregisterStreamAndCleanupBotMessages(sourceId: string): P
   }
 
   try {
-    const reg =
-      typeof navigator !== "undefined" && navigator.serviceWorker
-        ? await navigator.serviceWorker.getRegistration().catch(() => undefined)
-        : undefined;
-    const sw = navigator.serviceWorker?.controller || reg?.active;
-    if (sw) {
-      sw.postMessage({ type: "TP_UNREGISTER_STREAM", streamId: sourceId });
+    const syncController = typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : null;
+    if (syncController) {
+      syncController.postMessage({ type: "TP_UNREGISTER_STREAM", streamId: sourceId });
+    } else if (typeof navigator !== "undefined" && navigator.serviceWorker) {
+      const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
+      // Nach await erneut prüfen: Falls derselbe sourceId inzwischen neu registriert wurde, nicht im SW löschen!
+      if (!_activeStreamSources.has(sourceId)) {
+        const sw = navigator.serviceWorker?.controller || reg?.active;
+        if (sw) {
+          sw.postMessage({ type: "TP_UNREGISTER_STREAM", streamId: sourceId });
+        }
+      }
     }
   } catch (_e) {}
 }
@@ -4646,7 +4867,14 @@ function normalizeSourceChunksOrdered(source: TelePortStreamSource): TelePortStr
   const normalizedChunks = source.chunks
     .map((c) => {
       const size = Number(c?.size);
-      const offset = Number.isFinite(Number(c?.offset)) ? Number(c.offset) : runningOffset;
+      const rawOffset: unknown = c?.offset;
+      const hasExplicitOffset =
+        rawOffset !== null &&
+        rawOffset !== undefined &&
+        rawOffset !== "" &&
+        Number.isFinite(Number(rawOffset)) &&
+        Number(rawOffset) >= 0;
+      const offset = hasExplicitOffset ? Number(rawOffset) : runningOffset;
       runningOffset = offset + (Number.isFinite(size) && size > 0 ? size : 0);
       return {
         ...c,
@@ -4777,6 +5005,19 @@ export async function playWebStream(payload: {
 
   const myPlaySeq = ++_playWebStreamSeq;
   let lastRegisteredSourceId = "";
+  let lastRegisteredCandidate: TelePortStreamSource | null = null;
+  const cleanupOwnRegistrationIfStillOwned = async (): Promise<void> => {
+    if (
+      lastRegisteredSourceId &&
+      lastRegisteredCandidate &&
+      _activeStreamSources.get(lastRegisteredSourceId) === lastRegisteredCandidate
+    ) {
+      const sid = lastRegisteredSourceId;
+      lastRegisteredSourceId = "";
+      lastRegisteredCandidate = null;
+      await unregisterStreamAndCleanupBotMessages(sid).catch(() => {});
+    }
+  };
 
   try {
     // Vorherigen aktiven Stream/Overlay sauber abbauen BEVOR der neue Stream (ggf. mit gleicher source_id!) registriert wird
@@ -4801,6 +5042,7 @@ export async function playWebStream(payload: {
     for (let idx = 0; idx < playableCandidates.length; idx++) {
       const candidate = playableCandidates[idx];
       lastRegisteredSourceId = candidate.source_id;
+      lastRegisteredCandidate = candidate;
       try {
         setWebStreamLoadingStatus(
           candidate.stream_enc === "aes-256-ctr"
@@ -4809,18 +5051,21 @@ export async function playWebStream(payload: {
         );
         const registeredSw = await registerStreamWithServiceWorker(candidate);
         if (myPlaySeq !== _playWebStreamSeq) {
+          await cleanupOwnRegistrationIfStillOwned();
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
         }
         await ensureChunkMessageResolved(candidate.source_id, 0, candidate.chunks[0].uri, {
           suppressBotNotStartedDialog: true
         });
         if (myPlaySeq !== _playWebStreamSeq) {
+          await cleanupOwnRegistrationIfStillOwned();
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
         }
         // Sicherstellen, dass TP_REGISTER_STREAM vor Setzen von /__tp_stream/<sourceId> am aktuell aktiven Controller vorliegt
         if (navigator.serviceWorker?.controller !== registeredSw) {
           await registerStreamWithServiceWorker(candidate);
           if (myPlaySeq !== _playWebStreamSeq) {
+            await cleanupOwnRegistrationIfStillOwned();
             return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
           }
         }
@@ -4854,7 +5099,7 @@ export async function playWebStream(payload: {
         if (candErr?.name === "AbortError" || myPlaySeq !== _playWebStreamSeq) {
           throw candErr;
         }
-        await unregisterStreamAndCleanupBotMessages(candidate.source_id).catch(() => {});
+        await cleanupOwnRegistrationIfStillOwned();
         // Bei 403 BOT_CHAT_NOT_STARTED hilft kein Quellen-Failover (alle Quellen nutzen denselben Bot-Chat) -> Dialog mit Auto-Fortsetzung!
         if (candErr?.code === "BOT_CHAT_NOT_STARTED") {
           showBotChatNotStartedDialog(
@@ -4889,10 +5134,9 @@ export async function playWebStream(payload: {
     }
     throw lastErr || new Error("Keine abspielbare Quelle verfügbar.");
   } catch (err: any) {
+    // Auch bei überschriebenem Start eigene, noch unersetzte Registrierung (stream_key/stream_iv) sofort bereinigen
+    await cleanupOwnRegistrationIfStillOwned();
     if (myPlaySeq === _playWebStreamSeq) {
-      if (lastRegisteredSourceId) {
-        await unregisterStreamAndCleanupBotMessages(lastRegisteredSourceId).catch(() => {});
-      }
       releaseSingleTabStreamLock();
     }
     throw err;
@@ -5095,15 +5339,30 @@ function openInAppWebStreamPlayerOverlay(payload: {
       );
       void playWebStream({
         ...payload,
+        preferred_source_id: undefined,
         source: remainingSources[0],
         sources: remainingSources.slice(1),
         resume_position_sec: resumeAtSec
-      }).catch((failErr: any) => {
-        showTelePortBanner(
-          String(failErr?.message || "Ersatzquelle konnte ebenfalls nicht abgespielt werden."),
-          "error"
-        );
-      });
+      })
+        .then((res) => {
+          if (!res?.ok) {
+            if (!cleanedUp) {
+              void closeAndCleanup(true);
+            }
+            if (res?.error) {
+              showTelePortBanner(String(res.error), "error");
+            }
+          }
+        })
+        .catch((failErr: any) => {
+          if (!cleanedUp) {
+            void closeAndCleanup(true);
+          }
+          showTelePortBanner(
+            String(failErr?.message || "Ersatzquelle konnte ebenfalls nicht abgespielt werden."),
+            "error"
+          );
+        });
       return;
     }
 

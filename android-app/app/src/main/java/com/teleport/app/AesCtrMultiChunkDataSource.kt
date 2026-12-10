@@ -9,12 +9,17 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -518,6 +523,9 @@ class AesCtrMultiChunkDataSource(
         var activeWindowLimit: Long = 0L
 
         @Volatile
+        var activeDownloadPriority: Int = 0
+
+        @Volatile
         var isDownloadActive: Boolean = false
 
         @Volatile
@@ -531,13 +539,17 @@ class AesCtrMultiChunkDataSource(
         fun updateFromTdFile(updated: TdApi.File) {
             synchronized(fileUpdateMonitor) {
                 val prevPrefix = lastObservedPrefixBytes
+                val prevOffset = tdFile.local?.downloadOffset ?: 0L
                 val newPrefix = updated.local?.downloadedPrefixSize ?: 0L
                 val newOffset = updated.local?.downloadOffset ?: 0L
-                if (updated.local?.isDownloadingCompleted == true ||
-                    newPrefix > prevPrefix ||
-                    newOffset != (tdFile.local?.downloadOffset ?: 0L)
-                ) {
+                if (newOffset != prevOffset) {
+                    lastObservedPrefixBytes = newPrefix
                     lastProgressAtMs = System.currentTimeMillis()
+                } else if (updated.local?.isDownloadingCompleted == true || newPrefix > prevPrefix) {
+                    lastProgressAtMs = System.currentTimeMillis()
+                    lastObservedPrefixBytes = newPrefix
+                } else if (newPrefix < prevPrefix) {
+                    // Sync down after cancel/reset without resetting Stall Watchdog timer
                     lastObservedPrefixBytes = newPrefix
                 }
                 tdFile = updated
@@ -584,6 +596,7 @@ class AesCtrMultiChunkDataSource(
     // Local chunk handles & 2-chunk LRU cache (k and k-1 kept; k-2 deleted via DeleteFile)
     private val chunkHandles = ConcurrentHashMap<Int, ActiveChunkHandle>()
     private val chunkCacheOrderLock = Any()
+    private val closeLock = Any()
     private val localCachedChunkIndices = LinkedHashSet<Int>()
     private val prefetchJobs = ConcurrentHashMap<Int, Job>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -645,8 +658,7 @@ class AesCtrMultiChunkDataSource(
     @Volatile
     private var currentUri: Uri? = null
 
-    @Volatile
-    private var isOpened: Boolean = false
+    private val isOpened = AtomicBoolean(false)
 
     @Volatile
     private var currentGlobalPosition: Long = 0L
@@ -698,7 +710,7 @@ class AesCtrMultiChunkDataSource(
         }
 
         if (bytesRemaining == 0L) {
-            isOpened = true
+            isOpened.set(true)
             transferStarted(dataSpec)
             return 0L
         }
@@ -723,7 +735,7 @@ class AesCtrMultiChunkDataSource(
                 maybePrefetchFinalChunkForContainerIndex()
             }
 
-            isOpened = true
+            isOpened.set(true)
             transferStarted(dataSpec)
             return bytesRemaining
         } catch (interrupted: InterruptedIOException) {
@@ -880,50 +892,85 @@ class AesCtrMultiChunkDataSource(
     // 3. Media3 `close()` – Mandatory `CancelDownloadFile(activeFileId, false)` & Channel Cleanup
     // =========================================================================
 
-    override fun close() {
-        try {
-            // Cancel any background lookahead coroutines
-            for ((_, job) in prefetchJobs) {
-                job.cancel()
-            }
-            prefetchJobs.clear()
-
-            // Cancel active TDLib download and close all open FileChannels
+    private fun detachAndCloseHandlesCollectingActiveFileIds(): List<Int> {
+        val fileIdsToCancel = ArrayList<Int>()
+        synchronized(closeLock) {
             for ((_, handle) in chunkHandles) {
                 handle.unregisterListener?.invoke()
                 handle.unregisterListener = null
+                synchronized(handle.fileUpdateMonitor) {
+                    handle.fileUpdateMonitor.notifyAll()
+                }
                 handle.closeChannelQuietly()
                 if (handle.isDownloadActive) {
                     handle.isDownloadActive = false
-                    cancelTdDownloadBlocking(handle.tdFile.id)
+                    val fid = handle.tdFile.id
+                    if (fid != 0) {
+                        fileIdsToCancel.add(fid)
+                    }
                 }
             }
+        }
+        return fileIdsToCancel
+    }
+
+    override fun close() {
+        val fileIdsToCancel = try {
+            // Only cancel background prefetch jobs on final release(); ExoPlayer invokes close() -> open()
+            // on every seek (including MP4 moov EOF probe right after open(0)), so keeping active prefetchJobs
+            // alive lets ensureChunkResolvedAndRegistered join them instead of firing duplicate request-chunk calls.
+            if (isReleased.get()) {
+                for ((_, job) in prefetchJobs) {
+                    job.cancel()
+                }
+                prefetchJobs.clear()
+            }
+            detachAndCloseHandlesCollectingActiveFileIds()
         } finally {
             activeChunkIndex = -1
             cipherGlobalPosition = -1L
             bytesRemaining = 0L
             currentUri = null
             currentDataSpec = null
-            if (isOpened) {
-                isOpened = false
+            if (isOpened.compareAndSet(true, false)) {
                 transferEnded()
             }
+        }
+        for (fileId in fileIdsToCancel) {
+            cancelTdDownloadBlocking(fileId)
         }
     }
 
     /**
-     * Final cleanup called when the owning ExoPlayer / Factory is released (`onStop()`):
-     * cancels all downloads/handles and shuts down `prefetchScope` cleanly.
+     * Final cleanup called when the owning ExoPlayer / Factory is released (`onStop()` / `onPlayerError()`):
+     * MUST stay non-blocking because `PlayerActivity` invokes `releaseAll()` on the Android Main Thread.
+     * Cancels prefetch jobs, closes local channels, wakes waiting loader threads, and dispatches TDLib
+     * `CancelDownloadFile` asynchronously on `Dispatchers.IO` so the UI thread never blocks (no ANR).
      */
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
-        try {
-            close()
+        val fileIdsToCancel = try {
+            for ((_, job) in prefetchJobs) {
+                job.cancel()
+            }
+            prefetchJobs.clear()
+            detachAndCloseHandlesCollectingActiveFileIds()
         } catch (_e: Exception) {
+            emptyList()
         } finally {
             try {
                 prefetchScope.cancel()
             } catch (_e: Exception) {
+            }
+        }
+        if (fileIdsToCancel.isNotEmpty()) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                for (fileId in fileIdsToCancel) {
+                    try {
+                        tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                    } catch (_e: Exception) {
+                    }
+                }
             }
         }
     }
@@ -1015,15 +1062,21 @@ class AesCtrMultiChunkDataSource(
         // Check if requested localOffsetInChunk is outside the current download window
         val isCompleted = latestFile.local?.isDownloadingCompleted == true
         if (!isCompleted) {
-            val dlStart = latestFile.local?.downloadOffset ?: 0L
-            val dlPrefix = latestFile.local?.downloadedPrefixSize ?: 0L
-            val windowEnd = if (handle.activeWindowLimit > 0L) {
+            val hasRequestedWindow = handle.isDownloadActive &&
+                handle.activeWindowOffset >= 0L &&
+                handle.activeWindowLimit > 0L
+            val windowStart = if (hasRequestedWindow) {
+                handle.activeWindowOffset
+            } else {
+                latestFile.local?.downloadOffset ?: 0L
+            }
+            val windowEnd = if (hasRequestedWindow) {
                 handle.activeWindowOffset + handle.activeWindowLimit
             } else {
-                dlStart + dlPrefix
+                windowStart + (latestFile.local?.downloadedPrefixSize ?: 0L)
             }
-            val isInsideCurrentWindow = handle.isDownloadActive &&
-                localOffsetInChunk >= dlStart &&
+            val isInsideCurrentWindow = hasRequestedWindow &&
+                localOffsetInChunk >= windowStart &&
                 localOffsetInChunk < windowEnd
 
             if (!isInsideCurrentWindow) {
@@ -1034,6 +1087,23 @@ class AesCtrMultiChunkDataSource(
                 }
                 val alignedLocalOffset = computeLocalAlignedOffset(localOffsetInChunk, handle.spec)
                 startSlidingWindowDownload(handle, alignedLocalOffset)
+            } else if (handle.activeDownloadPriority < 32) {
+                // Promote an active priority-16 prefetch (e.g., final-chunk tail warmup or 80% lookahead)
+                // to foreground playback priority 32 in-place without discarding downloaded prefix bytes.
+                val promoteSpanLength = if (currentRequestedSpanLength == C.LENGTH_UNSET.toLong()) {
+                    C.LENGTH_UNSET.toLong()
+                } else {
+                    maxOf(
+                        handle.activeWindowLimit,
+                        (localOffsetInChunk - handle.activeWindowOffset) + currentRequestedSpanLength
+                    )
+                }
+                startSlidingWindowDownload(
+                    handle = handle,
+                    localAlignedOffset = handle.activeWindowOffset,
+                    priority = 32,
+                    requestedSpanLength = promoteSpanLength
+                )
             }
         }
 
@@ -1069,15 +1139,27 @@ class AesCtrMultiChunkDataSource(
         val latestFile = tdLibManager.getLatestFileState(nextHandle.tdFile.id) ?: nextHandle.tdFile
         nextHandle.updateFromTdFile(latestFile)
 
-        // Ensure sliding download from Byte 0 of Chunk k+1 is running if not already completed
-        val availAtZero = computeAvailableContiguousBytes(latestFile, 0L, nextHandle.spec.size)
-        if (latestFile.local?.isDownloadingCompleted != true &&
-            (!nextHandle.isDownloadActive || nextHandle.activeWindowOffset != 0L || availAtZero == 0L)
-        ) {
-            if (nextHandle.isDownloadActive || latestFile.local?.isDownloadingActive == true) {
-                cancelTdDownloadBlocking(nextHandle.tdFile.id)
+        // Ensure sliding download from Byte 0 of Chunk k+1 is running at playback priority (32)
+        // and full sliding window without needlessly cancelling an active 80%-lookahead download at offset 0.
+        if (latestFile.local?.isDownloadingCompleted != true) {
+            val desiredWindowLimit = computeDownloadWindowLimit(
+                localAlignedOffset = 0L,
+                chunkSize = nextHandle.spec.size,
+                requestedLength = currentRequestedSpanLength,
+                slidingWindowBytes = slidingWindowBytes
+            )
+            if (nextHandle.isDownloadActive && nextHandle.activeWindowOffset == 0L) {
+                if (nextHandle.activeWindowLimit < desiredWindowLimit || nextHandle.activeDownloadPriority < 32) {
+                    // Promote in-place (TDLib updates priority & limit at the same offset without discarding progress)
+                    startSlidingWindowDownload(nextHandle, localAlignedOffset = 0L, priority = 32)
+                }
+            } else {
+                if (nextHandle.isDownloadActive || latestFile.local?.isDownloadingActive == true) {
+                    nextHandle.isDownloadActive = false
+                    cancelTdDownloadBlocking(nextHandle.tdFile.id)
+                }
+                startSlidingWindowDownload(nextHandle, localAlignedOffset = 0L, priority = 32)
             }
-            startSlidingWindowDownload(nextHandle, localAlignedOffset = 0L)
         }
 
         // Seamless AES-256-CTR continuation across chunk boundary using full 128-bit BE counter addition
@@ -1108,6 +1190,7 @@ class AesCtrMultiChunkDataSource(
 
         handle.activeWindowOffset = clampedOffset
         handle.activeWindowLimit = effectiveLimit
+        handle.activeDownloadPriority = priority
         handle.lastProgressAtMs = System.currentTimeMillis()
         handle.isDownloadActive = true
 
@@ -1123,19 +1206,29 @@ class AesCtrMultiChunkDataSource(
             }
             handle.updateFromTdFile(updatedFile)
         } catch (interrupted: InterruptedIOException) {
+            handle.isDownloadActive = false
             throw interrupted
         } catch (rpcErr: TdLibManager.TdLibRpcException) {
             if (isFileReferenceExpiredError(rpcErr)) {
                 // Silent FILE_REFERENCE_EXPIRED renewal via GetMessage(chatId, localMsgId)
-                renewExpiredFileReferenceAndRestartDownload(
-                    handle = handle,
-                    localAlignedOffset = clampedOffset,
-                    windowLimit = effectiveLimit,
-                    priority = priority
-                )
+                try {
+                    renewExpiredFileReferenceAndRestartDownload(
+                        handle = handle,
+                        localAlignedOffset = clampedOffset,
+                        windowLimit = effectiveLimit,
+                        priority = priority
+                    )
+                } catch (renewErr: Throwable) {
+                    handle.isDownloadActive = false
+                    throw renewErr
+                }
             } else {
+                handle.isDownloadActive = false
                 throw rpcErr
             }
+        } catch (other: Throwable) {
+            handle.isDownloadActive = false
+            throw other
         }
     }
 
@@ -1186,6 +1279,7 @@ class AesCtrMultiChunkDataSource(
         }
         handle.activeWindowOffset = localAlignedOffset
         handle.activeWindowLimit = windowLimit
+        handle.activeDownloadPriority = priority
         handle.lastProgressAtMs = System.currentTimeMillis()
         handle.isDownloadActive = true
         handle.updateFromTdFile(restartedFile)
@@ -1230,23 +1324,26 @@ class AesCtrMultiChunkDataSource(
             // slide the DownloadFile window forward to localAlignedOffset!
             if (availableBytes <= 0L) {
                 val local = handle.tdFile.local
-                val isCompleted = local?.isDownloadingCompleted == true
-                if (!isCompleted) {
-                    val dlStart = local?.downloadOffset ?: 0L
-                    val dlEnd = dlStart + (local?.downloadedPrefixSize ?: 0L)
-                    val windowEnd = if (handle.activeWindowLimit > 0L) {
-                        handle.activeWindowOffset + handle.activeWindowLimit
-                    } else {
-                        dlEnd
-                    }
+                val isUsablyCompleted = local?.isDownloadingCompleted == true && !local.path.isNullOrBlank()
+                if (!isUsablyCompleted) {
+                    val hasActiveRequestedWindow = handle.isDownloadActive &&
+                        handle.activeWindowOffset >= 0L &&
+                        handle.activeWindowLimit > 0L
+                    val windowStart = handle.activeWindowOffset
+                    val windowEnd = windowStart + handle.activeWindowLimit
 
-                    val needNewWindow = !handle.isDownloadActive ||
-                        local?.isDownloadingActive != true ||
-                        localOffset < dlStart ||
+                    // Only start a new window when no window is active or localOffset actually moved
+                    // outside [activeWindowOffset, activeWindowOffset + activeWindowLimit).
+                    // Never cancel/restart solely due to transient async local.isDownloadingActive == false
+                    // or stale local.downloadOffset before UpdateFile arrives; genuine stalls are handled
+                    // by the 6-second Stall Watchdog below.
+                    val needNewWindow = !hasActiveRequestedWindow ||
+                        localOffset < windowStart ||
                         localOffset >= windowEnd
 
                     if (needNewWindow) {
                         if (handle.isDownloadActive || local?.isDownloadingActive == true) {
+                            handle.isDownloadActive = false
                             cancelTdDownloadBlocking(handle.tdFile.id)
                         }
                         val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
@@ -1264,7 +1361,9 @@ class AesCtrMultiChunkDataSource(
                             "TDLib-Download-Watchdog: Chunk ${handle.spec.index} (Offset $localOffset) nach $stallRetryCount Versuchen blockiert."
                         )
                     }
-                    // 6-Second Stall Watchdog: Cancel stalled download, refresh file reference via GetMessage, and re-trigger!
+                    // 6-Second Stall Watchdog: Cancel stalled download, refresh file reference via GetMessage,
+                    // or force_redeliver via Worker if the Bot-DM message was deleted/evicted!
+                    handle.isDownloadActive = false
                     cancelTdDownloadBlocking(handle.tdFile.id)
                     val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
                     val effectiveLimit = computeDownloadWindowLimit(
@@ -1281,8 +1380,16 @@ class AesCtrMultiChunkDataSource(
                         )
                     } catch (interrupted: InterruptedIOException) {
                         throw interrupted
-                    } catch (_e: Exception) {
-                        startSlidingWindowDownload(handle, alignedOffset)
+                    } catch (_renewErr: Exception) {
+                        try {
+                            redeliverChunkHandleAndRestartDownload(handle, alignedOffset)
+                        } catch (interrupted: InterruptedIOException) {
+                            throw interrupted
+                        } catch (botNotStarted: BotChatNotStartedException) {
+                            throw botNotStarted
+                        } catch (_redeliverErr: Exception) {
+                            startSlidingWindowDownload(handle, alignedOffset)
+                        }
                     }
                     continue
                 }
@@ -1386,14 +1493,33 @@ class AesCtrMultiChunkDataSource(
         return channel
     }
 
+    private fun redeliverChunkHandleAndRestartDownload(
+        handle: ActiveChunkHandle,
+        localAlignedOffset: Long
+    ) {
+        checkNotInterrupted()
+        val reResolved = resolveChunkViaBridgeOrDirectFallback(handle.spec, forceRedeliver = true)
+        handle.closeChannelQuietly()
+        handle.unregisterListener?.invoke()
+        handle.resolved = reResolved
+        handle.tdFile = reResolved.file
+        handle.lastObservedPrefixBytes = reResolved.file.local?.downloadedPrefixSize ?: 0L
+        handle.lastProgressAtMs = System.currentTimeMillis()
+        handle.unregisterListener = tdLibManager.registerFileProgressListener(reResolved.file.id) { updated ->
+            handle.updateFromTdFile(updated)
+        }
+        startSlidingWindowDownload(handle, localAlignedOffset)
+    }
+
     /**
      * Recovers when Android cleared `cacheDir` (`FileNotFoundException`):
      * Cancels any stale download, deletes the stale TDLib file state, refreshes the file reference
-     * (or re-requests the chunk), and restarts `DownloadFile` at `localAlignedOffset`.
+     * (or re-requests the chunk with `force_redeliver`), and restarts `DownloadFile` at `localAlignedOffset`.
      */
     private fun recoverFromCacheDirEviction(handle: ActiveChunkHandle, localOffset: Long) {
         checkNotInterrupted()
         val oldFileId = handle.tdFile.id
+        handle.isDownloadActive = false
         cancelTdDownloadBlocking(oldFileId)
         runBlockingInterruptibly {
             tdLibManager.deleteTdFile(oldFileId)
@@ -1416,15 +1542,8 @@ class AesCtrMultiChunkDataSource(
         } catch (interrupted: InterruptedIOException) {
             throw interrupted
         } catch (_e: Exception) {
-            // Re-resolve the chunk from Worker / 0-Worker fallback and restart download
-            val reResolved = resolveChunkViaBridgeOrDirectFallback(handle.spec)
-            handle.unregisterListener?.invoke()
-            handle.resolved = reResolved
-            handle.tdFile = reResolved.file
-            handle.unregisterListener = tdLibManager.registerFileProgressListener(reResolved.file.id) { updated ->
-                handle.updateFromTdFile(updated)
-            }
-            startSlidingWindowDownload(handle, alignedOffset)
+            // Re-deliver the chunk via Worker (force_redeliver = true) / 0-Worker fallback and restart download
+            redeliverChunkHandleAndRestartDownload(handle, alignedOffset)
         }
     }
 
@@ -1448,9 +1567,18 @@ class AesCtrMultiChunkDataSource(
         val remainingInWindow = currentWindowEnd - nextLocalReadOffset
 
         if (currentWindowFullyDownloaded && remainingInWindow <= (slidingWindowBytes / 4L)) {
-            cancelTdDownloadBlocking(handle.tdFile.id)
-            val newAlignedStart = computeLocalAlignedOffset(nextLocalReadOffset, handle.spec)
-            startSlidingWindowDownload(handle, newAlignedStart)
+            try {
+                handle.isDownloadActive = false
+                cancelTdDownloadBlocking(handle.tdFile.id)
+                val newAlignedStart = computeLocalAlignedOffset(nextLocalReadOffset, handle.spec)
+                startSlidingWindowDownload(handle, newAlignedStart)
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (_e: Exception) {
+                // Best-effort proactive slide; bytes for this read() are already in ioScratchArray.
+                // If the window still needs advancing on the next read(), readVerifiedSparseFileBytes handles it.
+                handle.isDownloadActive = false
+            }
         }
     }
 
@@ -1531,25 +1659,26 @@ class AesCtrMultiChunkDataSource(
      */
     @Throws(IOException::class)
     private fun resolveChunkViaBridgeOrDirectFallback(
-        spec: StreamChunkSpec
+        spec: StreamChunkSpec,
+        forceRedeliver: Boolean = false
     ): TdLibManager.ResolvedChunkMessage {
         checkNotInterrupted()
         var workerBridgeError: Throwable? = null
 
         try {
-            val ticket = requestChunkFromWorkerBridge(selectedSource, spec, forceRedeliver = false)
+            val ticket = requestChunkFromWorkerBridge(selectedSource, spec, forceRedeliver = forceRedeliver)
             return try {
                 runBlockingInterruptibly {
                     tdLibManager.resolveChunkByTag(
                         correlationTag = ticket.correlationTag,
                         activeBotUsername = ticket.botUsername,
-                        isFreshCopy = !ticket.reused
+                        isFreshCopy = forceRedeliver || !ticket.reused
                     )
                 }
             } catch (interrupted: InterruptedIOException) {
                 throw interrupted
             } catch (resolveErr: Throwable) {
-                if (ticket.reused && customChunkRequester == null) {
+                if (!forceRedeliver && ticket.reused && customChunkRequester == null) {
                     // Self-healing: Worker returned cached reused=true, but local bot message was deleted/missing -> 1x force_redeliver!
                     val redeliveredTicket = requestChunkFromWorkerBridge(
                         source = selectedSource,
@@ -1652,26 +1781,50 @@ class AesCtrMultiChunkDataSource(
             }
         }
 
-        var response = sendRequestChunk()
-        var rawBody = response.bodyText
-        var parsedJson = parseResponseJson(response)
-        var errorCode = parsedJson?.optString("error", "")?.trim().orEmpty()
+        var response: TeleportAuthClient.ApiResponse
+        var rawBody: String
+        var parsedJson: JSONObject?
+        var errorCode: String
+        var deliveryTargetSynced = false
+        var rateLimitRetries = 0
+        val maxRateLimitRetries = 3
 
-        // Secondary Telegram account auto-registration (mirrors Web tma-vault.ts TARGET_CHAT_MISMATCH flow)
-        if (response.statusCode == 403 && errorCode == "TARGET_CHAT_MISMATCH" && targetTgUserId > 0L) {
-            val regResp = try {
-                runBlockingInterruptibly {
-                    authClient.registerSelfDeliveryTarget(tgUserId = targetTgUserId)
+        while (true) {
+            checkNotInterrupted()
+            response = sendRequestChunk()
+            rawBody = response.bodyText
+            parsedJson = parseResponseJson(response)
+            errorCode = parsedJson?.optString("error", "")?.trim().orEmpty()
+
+            // Secondary Telegram account auto-registration (mirrors Web tma-vault.ts TARGET_CHAT_MISMATCH flow)
+            if (response.statusCode == 403 && errorCode == "TARGET_CHAT_MISMATCH" && !deliveryTargetSynced && targetTgUserId > 0L) {
+                deliveryTargetSynced = true
+                val regResp = try {
+                    runBlockingInterruptibly {
+                        authClient.registerSelfDeliveryTarget(tgUserId = targetTgUserId)
+                    }
+                } catch (interrupted: InterruptedIOException) {
+                    throw interrupted
+                } catch (_e: Exception) {
+                    null
                 }
-            } catch (_e: Exception) {
-                null
+                if (regResp?.isSuccessful == true) {
+                    continue
+                }
             }
-            if (regResp?.isSuccessful == true) {
-                response = sendRequestChunk()
-                rawBody = response.bodyText
-                parsedJson = parseResponseJson(response)
-                errorCode = parsedJson?.optString("error", "")?.trim().orEmpty()
+
+            // Respect Worker 429 RATE_LIMITED pacing (e.g. Chunk 0 + Chunk N-1 startup burst) interruptibly
+            if ((response.statusCode == 429 || errorCode == "RATE_LIMITED") && rateLimitRetries < maxRateLimitRetries) {
+                rateLimitRetries++
+                val rawRetryMs = parsedJson?.optLong("retry_after_ms", 1250L) ?: 1250L
+                val waitMs = rawRetryMs.coerceIn(300L, 10_000L) + 50L
+                runBlockingInterruptibly {
+                    delay(waitMs)
+                }
+                continue
             }
+
+            break
         }
 
         val isBotChatNotStarted = errorCode == "BOT_CHAT_NOT_STARTED" ||
@@ -1734,13 +1887,15 @@ class AesCtrMultiChunkDataSource(
         if (lastIdx <= 0) return
         if (isReleased.get()) return
         if (!finalChunkPrefetchTriggered.compareAndSet(false, true)) return
-        if (chunkHandles.containsKey(lastIdx) || prefetchJobs.containsKey(lastIdx)) return
+        if (chunkHandles.containsKey(lastIdx) || prefetchJobs[lastIdx]?.isActive == true) return
 
         val lastSpec = selectedSource.chunks[lastIdx]
-        val job = prefetchScope.launch {
+        var jobRef: Job? = null
+        val job = prefetchScope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (chunkHandles.containsKey(lastIdx)) return@launch
+                if (!isActive || isReleased.get() || chunkHandles.containsKey(lastIdx)) return@launch
                 val resolved = resolveChunkViaBridgeOrDirectFallback(lastSpec)
+                if (!isActive || isReleased.get()) return@launch
                 val lastHandle = ActiveChunkHandle(
                     spec = lastSpec,
                     resolved = resolved,
@@ -1750,11 +1905,17 @@ class AesCtrMultiChunkDataSource(
                     lastHandle.updateFromTdFile(updated)
                 }
                 val existing = chunkHandles.putIfAbsent(lastIdx, lastHandle)
-                val targetHandle = if (existing != null) {
+                if (existing != null) {
+                    // Foreground playback already resolved/registered this chunk; never downgrade or hijack it.
                     lastHandle.unregisterListener?.invoke()
-                    existing
-                } else {
-                    lastHandle
+                    lastHandle.unregisterListener = null
+                    return@launch
+                }
+                if (!isActive || isReleased.get()) {
+                    chunkHandles.remove(lastIdx, lastHandle)
+                    lastHandle.unregisterListener?.invoke()
+                    lastHandle.unregisterListener = null
+                    return@launch
                 }
                 // Warm up only the tail of chunk N-1 (for MP4 moov / MKV Cues) at exact chunk-relative offset
                 val tailProbeWindow = minOf(SMALL_PROBE_TAIL_MIN_LIMIT_BYTES, lastSpec.size)
@@ -1766,24 +1927,59 @@ class AesCtrMultiChunkDataSource(
                     requestedLength = tailProbeWindow,
                     slidingWindowBytes = slidingWindowBytes
                 )
-                targetHandle.activeWindowOffset = alignedTailOffset
-                targetHandle.activeWindowLimit = effectiveLimit
-                targetHandle.isDownloadActive = true
-                val startedFile = tdLibManager.downloadFileRange(
-                    fileId = targetHandle.tdFile.id,
-                    priority = 16,
-                    offset = alignedTailOffset,
-                    limit = effectiveLimit,
-                    synchronous = false
-                )
-                targetHandle.updateFromTdFile(startedFile)
+                lastHandle.activeWindowOffset = alignedTailOffset
+                lastHandle.activeWindowLimit = effectiveLimit
+                lastHandle.activeDownloadPriority = 16
+                lastHandle.isDownloadActive = true
+                val startedFile = try {
+                    tdLibManager.downloadFileRange(
+                        fileId = lastHandle.tdFile.id,
+                        priority = 16,
+                        offset = alignedTailOffset,
+                        limit = effectiveLimit,
+                        synchronous = false
+                    )
+                } catch (dlErr: Throwable) {
+                    lastHandle.isDownloadActive = false
+                    if (!isActive || isReleased.get()) {
+                        chunkHandles.remove(lastIdx, lastHandle)
+                        lastHandle.unregisterListener?.invoke()
+                        lastHandle.unregisterListener = null
+                        withContext(NonCancellable) {
+                            tdLibManager.cancelDownloadFile(lastHandle.tdFile.id, onlyIfPending = false)
+                        }
+                    }
+                    throw dlErr
+                }
+                lastHandle.updateFromTdFile(startedFile)
+                if (!isActive || isReleased.get()) {
+                    lastHandle.isDownloadActive = false
+                    chunkHandles.remove(lastIdx, lastHandle)
+                    lastHandle.unregisterListener?.invoke()
+                    lastHandle.unregisterListener = null
+                    withContext(NonCancellable) {
+                        tdLibManager.cancelDownloadFile(lastHandle.tdFile.id, onlyIfPending = false)
+                    }
+                }
             } catch (_e: Exception) {
-                finalChunkPrefetchTriggered.set(false)
+                if (!isReleased.get()) {
+                    finalChunkPrefetchTriggered.set(false)
+                }
             } finally {
-                prefetchJobs.remove(lastIdx)
+                val currentJob = jobRef
+                if (currentJob != null) {
+                    prefetchJobs.remove(lastIdx, currentJob)
+                }
             }
         }
+        jobRef = job
         prefetchJobs[lastIdx] = job
+        if (isReleased.get()) {
+            prefetchJobs.remove(lastIdx, job)
+            job.cancel()
+            return
+        }
+        job.start()
     }
 
     // =========================================================================
@@ -1810,13 +2006,15 @@ class AesCtrMultiChunkDataSource(
 
         if (isReleased.get()) return
         if (!currentHandle.lookaheadTriggered.compareAndSet(false, true)) return
-        if (chunkHandles.containsKey(nextChunkIndex) || prefetchJobs.containsKey(nextChunkIndex)) return
+        if (chunkHandles.containsKey(nextChunkIndex) || prefetchJobs[nextChunkIndex]?.isActive == true) return
 
         val nextSpec = selectedSource.chunks[nextChunkIndex]
-        val job = prefetchScope.launch {
+        var jobRef: Job? = null
+        val job = prefetchScope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (chunkHandles.containsKey(nextChunkIndex)) return@launch
+                if (!isActive || isReleased.get() || chunkHandles.containsKey(nextChunkIndex)) return@launch
                 val resolved = resolveChunkViaBridgeOrDirectFallback(nextSpec)
+                if (!isActive || isReleased.get()) return@launch
                 val nextHandle = ActiveChunkHandle(
                     spec = nextSpec,
                     resolved = resolved,
@@ -1826,34 +2024,75 @@ class AesCtrMultiChunkDataSource(
                     nextHandle.updateFromTdFile(updated)
                 }
                 val existing = chunkHandles.putIfAbsent(nextChunkIndex, nextHandle)
-                val targetHandle = if (existing != null) {
+                if (existing != null) {
+                    // Foreground playback already resolved/registered this chunk; never downgrade or hijack it.
                     nextHandle.unregisterListener?.invoke()
-                    existing
-                } else {
-                    nextHandle
+                    nextHandle.unregisterListener = null
+                    return@launch
+                }
+                if (!isActive || isReleased.get()) {
+                    chunkHandles.remove(nextChunkIndex, nextHandle)
+                    nextHandle.unregisterListener?.invoke()
+                    nextHandle.unregisterListener = null
+                    return@launch
                 }
 
                 // Warm up initial bytes of Chunk k+1 at Byte 0 with lower priority (16) so Chunk k (priority 32) isn't starved
                 val initialWarmupBytes = minOf(PREFETCH_INITIAL_WINDOW_BYTES, nextSpec.size)
-                targetHandle.activeWindowOffset = 0L
-                targetHandle.activeWindowLimit = initialWarmupBytes
-                targetHandle.isDownloadActive = true
-                val startedFile = tdLibManager.downloadFileRange(
-                    fileId = targetHandle.tdFile.id,
-                    priority = 16,
-                    offset = 0L,
-                    limit = initialWarmupBytes,
-                    synchronous = false
-                )
-                targetHandle.updateFromTdFile(startedFile)
+                nextHandle.activeWindowOffset = 0L
+                nextHandle.activeWindowLimit = initialWarmupBytes
+                nextHandle.activeDownloadPriority = 16
+                nextHandle.isDownloadActive = true
+                val startedFile = try {
+                    tdLibManager.downloadFileRange(
+                        fileId = nextHandle.tdFile.id,
+                        priority = 16,
+                        offset = 0L,
+                        limit = initialWarmupBytes,
+                        synchronous = false
+                    )
+                } catch (dlErr: Throwable) {
+                    nextHandle.isDownloadActive = false
+                    if (!isActive || isReleased.get()) {
+                        chunkHandles.remove(nextChunkIndex, nextHandle)
+                        nextHandle.unregisterListener?.invoke()
+                        nextHandle.unregisterListener = null
+                        withContext(NonCancellable) {
+                            tdLibManager.cancelDownloadFile(nextHandle.tdFile.id, onlyIfPending = false)
+                        }
+                    }
+                    throw dlErr
+                }
+                nextHandle.updateFromTdFile(startedFile)
+                if (!isActive || isReleased.get()) {
+                    nextHandle.isDownloadActive = false
+                    chunkHandles.remove(nextChunkIndex, nextHandle)
+                    nextHandle.unregisterListener?.invoke()
+                    nextHandle.unregisterListener = null
+                    withContext(NonCancellable) {
+                        tdLibManager.cancelDownloadFile(nextHandle.tdFile.id, onlyIfPending = false)
+                    }
+                }
             } catch (_e: Exception) {
                 // Allow retry when read() actually reaches Chunk k+1
-                currentHandle.lookaheadTriggered.set(false)
+                if (!isReleased.get()) {
+                    currentHandle.lookaheadTriggered.set(false)
+                }
             } finally {
-                prefetchJobs.remove(nextChunkIndex)
+                val currentJob = jobRef
+                if (currentJob != null) {
+                    prefetchJobs.remove(nextChunkIndex, currentJob)
+                }
             }
         }
+        jobRef = job
         prefetchJobs[nextChunkIndex] = job
+        if (isReleased.get()) {
+            prefetchJobs.remove(nextChunkIndex, job)
+            job.cancel()
+            return
+        }
+        job.start()
     }
 
     /**
@@ -1869,11 +2108,18 @@ class AesCtrMultiChunkDataSource(
         val minKeepIdx = currentChunkIndex - 1
         val maxKeepIdx = currentChunkIndex + 2
 
+        fun isProtectedStartupProbeChunk(idx: Int): Boolean {
+            if (finalChunkSpec.index <= 0) return false
+            // Keep Chunk N-1 while opening Chunk 0, and keep Chunk 0 during initial MP4 moov / MKV Cues
+            // tail probe on Chunk N-1 so ExoPlayer's immediate jump back to Byte 0 doesn't re-deliver Chunk 0.
+            return (currentChunkIndex == 0 && idx == finalChunkSpec.index) ||
+                (currentChunkIndex == finalChunkSpec.index && idx == 0)
+        }
+
         // Cancel any background prefetch jobs outside the active window [current - 1, current + 2]
-        // (preserving only the final chunk N-1 while probing Chunk 0 for MP4 moov / MKV Cues)
+        // (preserving the startup Chunk 0 <-> Chunk N-1 probe pair)
         for ((prefIdx, job) in prefetchJobs.entries.toList()) {
-            val keepFinalIndexProbe = (currentChunkIndex == 0 && prefIdx == finalChunkSpec.index)
-            if (!keepFinalIndexProbe && (prefIdx < minKeepIdx || prefIdx > maxKeepIdx)) {
+            if (!isProtectedStartupProbeChunk(prefIdx) && (prefIdx < minKeepIdx || prefIdx > maxKeepIdx)) {
                 if (prefetchJobs.remove(prefIdx, job)) {
                     job.cancel()
                 }
@@ -1886,8 +2132,7 @@ class AesCtrMultiChunkDataSource(
 
             // 1. Actively purge every handle outside [current - 1, current + 2] (even if prefetched or seek-orphaned)
             for (handleIdx in chunkHandles.keys.toList()) {
-                val keepFinalIndexProbe = (currentChunkIndex == 0 && handleIdx == finalChunkSpec.index)
-                if (!keepFinalIndexProbe && (handleIdx < minKeepIdx || handleIdx > maxKeepIdx)) {
+                if (!isProtectedStartupProbeChunk(handleIdx) && (handleIdx < minKeepIdx || handleIdx > maxKeepIdx)) {
                     localCachedChunkIndices.remove(handleIdx)
                     chunkHandles.remove(handleIdx)?.let { toEvict.add(it) }
                 }
@@ -1904,6 +2149,9 @@ class AesCtrMultiChunkDataSource(
             val iterator = localCachedChunkIndices.iterator()
             while (iterator.hasNext()) {
                 val cachedIdx = iterator.next()
+                if (isProtectedStartupProbeChunk(cachedIdx) && localCachedChunkIndices.size <= MAX_LOCAL_CACHED_CHUNKS) {
+                    continue
+                }
                 val outsideWindow = cachedIdx < minKeepIdx || cachedIdx > maxKeepIdx
                 val keepForRewind = allowedRewindIndices.contains(cachedIdx) &&
                     localCachedChunkIndices.size <= MAX_LOCAL_CACHED_CHUNKS
@@ -1934,22 +2182,14 @@ class AesCtrMultiChunkDataSource(
         evictedHandle.closeChannelQuietly()
 
         val oldFileId = evictedHandle.tdFile.id
-        val oldChatId = evictedHandle.resolved.chatId
-        val oldLocalMsgId = evictedHandle.resolved.localMsgId
-        val isPrivateBotDelivery = oldChatId > 0L && evictedHandle.resolved.correlationTag.startsWith("tp:")
 
         prefetchScope.launch {
             // 2. CancelDownloadFile(oldFileId, false)
             tdLibManager.cancelDownloadFile(oldFileId, onlyIfPending = false)
-            // 3. DeleteFile(oldFileId) from cacheDir/tdlib_files
+            // 3. DeleteFile(oldFileId) from cacheDir/tdlib_files (protects 1-GB Fire TV sticks from ENOSPC)
             tdLibManager.deleteTdFile(oldFileId)
-            // 4. Clean up private bot-chat delivery message if delivered via bot_bridge
-            if (isPrivateBotDelivery && oldLocalMsgId != 0L) {
-                tdLibManager.deleteLocalBotMessages(
-                    localMsgIds = longArrayOf(oldLocalMsgId),
-                    botChatIdOverride = oldChatId
-                )
-            }
+            // Bot-DM messages are intentionally NOT revoked client-side: the Cloudflare Worker owns
+            // active_delivery_chunks LRU-3 eviction & cross-device refcounting (matches Web tma-vault.ts).
         }
     }
 
@@ -2028,7 +2268,7 @@ class AesCtrMultiChunkDataSource(
 
     @Throws(InterruptedIOException::class)
     private fun checkNotInterrupted() {
-        if (Thread.currentThread().isInterrupted) {
+        if (isReleased.get() || Thread.currentThread().isInterrupted) {
             throw InterruptedIOException("Media3 DataSource operation interrupted by seek/release")
         }
     }

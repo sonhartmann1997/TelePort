@@ -9,6 +9,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.telephony.TelephonyManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1047,8 +1049,8 @@ class TdLibManager private constructor(
             // 2. Save encrypted minimal auth-session snapshot in noBackupFilesDir/tdlib_db for DATABASE_BROKEN recovery
             saveEncryptedAuthSnapshot()
 
-            // 3. Run Bot-Chat Startup-Janitor to delete leftover tp:* messages locally
-            cleanupStaleBotChatTpMessages()
+            // 3. Bot-DM cleanup is owned exclusively by the Cloudflare Worker's active_delivery_chunks LRU-3
+            //    eviction & cross-device refcounting (never revoke active 36h tp:* messages on app startup).
 
             // 4. Cap TDLib file cache (~350 MB) via OptimizeStorage so Fire TV Sticks never hit ENOSPC
             optimizeStorageForFireTv()
@@ -1133,6 +1135,11 @@ class TdLibManager private constructor(
         chunkRingBuffer.clear()
         synchronized(ringBufferLruLock) {
             ringBufferOrder.clear()
+        }
+        for ((tag, waiter) in pendingTagWaiters.entries.toList()) {
+            if (pendingTagWaiters.remove(tag, waiter)) {
+                waiter.cancel()
+            }
         }
         val editor = prefs.edit()
         if (clean.isNotEmpty()) {
@@ -1269,8 +1276,11 @@ class TdLibManager private constructor(
 
     private fun handleUpdateNewMessage(msg: TdApi.Message?) {
         if (msg == null) return
+        // Bot-DM deliveries always arrive in private chats (positive chatId)
+        if (msg.chatId <= 0L) return
         val cachedBotChat = getCachedBotChatId()
-        // Accept messages from cached botChatId or private chats (chatId > 0) before botChatId is cached
+        // Accept messages from cached botChatId, or buffer private chats before resolveBotChatId caches it
+        // (NEVER pin KEY_BOT_CHAT_ID from an unverified UpdateNewMessage — resolveBotChatId is authoritative!)
         if (cachedBotChat != 0L && msg.chatId != cachedBotChat) {
             return
         }
@@ -1281,11 +1291,6 @@ class TdLibManager private constructor(
         val trimmedCaption = extracted.captionText.trim()
         if (!trimmedCaption.startsWith("tp:")) {
             return
-        }
-
-        // If botChatId was not yet cached, bind it from this verified tp:* bot delivery
-        if (cachedBotChat == 0L && msg.chatId > 0L) {
-            prefs.edit().putLong(KEY_BOT_CHAT_ID, msg.chatId).apply()
         }
 
         val resolved = ResolvedChunkMessage(
@@ -1373,7 +1378,18 @@ class TdLibManager private constructor(
         if (!activeBotUsername.isNullOrBlank()) {
             updateActiveBotUsernameIfChanged(activeBotUsername)
         }
-        val expectedBotChatId = getCachedBotChatId()
+        var expectedBotChatId = getCachedBotChatId()
+        if (expectedBotChatId == 0L && !activeBotUsername.isNullOrBlank()) {
+            // Authoritatively resolve botChatId once on cold start or right after a bot switch
+            // so UpdateNewMessage / ring-buffer lookups strictly match the active bot chat.
+            expectedBotChatId = try {
+                resolveBotChatId(activeBotUsername)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_e: Exception) {
+                0L
+            }
+        }
 
         // 1. Check 60s RAM Ring Buffer immediately (strictly matching active bot chat if known)
         getFromRingBuffer(cleanTag, expectedBotChatId)?.let { return@withContext it }
@@ -1391,10 +1407,16 @@ class TdLibManager private constructor(
                 return@withContext found
             }
 
-            val awaited = withTimeoutOrNull(awaitTimeoutMs) {
-                existingDeferred.await()
+            val awaited = try {
+                withTimeoutOrNull(awaitTimeoutMs) {
+                    existingDeferred.await()
+                }
+            } catch (ce: CancellationException) {
+                if (!isActive) throw ce
+                null
+            } finally {
+                pendingTagWaiters.remove(cleanTag, existingDeferred)
             }
-            pendingTagWaiters.remove(cleanTag, existingDeferred)
             if (awaited != null && (expectedBotChatId == 0L || awaited.chatId == expectedBotChatId)) {
                 return@withContext awaited
             }
@@ -1402,14 +1424,14 @@ class TdLibManager private constructor(
 
         // 3. Fallback: resolve bot chat (automatically via TdApi.SearchPublicChat if unknown)
         //    and scan GetChatHistory with short propagation backoff (250ms -> 600ms -> 1200ms) on fresh copyMessage
-        val botChatId = resolveBotChatId(activeBotUsername)
+        val botChatId = if (expectedBotChatId != 0L) expectedBotChatId else resolveBotChatId(activeBotUsername)
         val retryDelays = if (isFreshCopy) PROPAGATION_RETRY_DELAYS_MS else LongArray(0)
 
         var lastHistoryErr: Throwable? = null
         for (attempt in 0..retryDelays.size) {
             if (attempt > 0) {
                 delay(retryDelays[attempt - 1])
-                getFromRingBuffer(cleanTag)?.let { return@withContext it }
+                getFromRingBuffer(cleanTag, botChatId)?.let { return@withContext it }
             }
 
             try {
@@ -1440,10 +1462,12 @@ class TdLibManager private constructor(
                     }
                 }
 
-                val hit = matched ?: getFromRingBuffer(cleanTag)
+                val hit = matched ?: getFromRingBuffer(cleanTag, botChatId)
                 if (hit != null) {
                     return@withContext hit
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (err: Exception) {
                 lastHistoryErr = err
                 if (!isMessageNotFoundError(err) && attempt == retryDelays.size) {
@@ -1537,9 +1561,17 @@ class TdLibManager private constructor(
     }
 
     fun registerFileProgressListener(fileId: Int, listener: (TdApi.File) -> Unit): () -> Unit {
-        val set = fileProgressListeners.getOrPut(fileId) { linkedSetOf() }
-        synchronized(set) {
-            set.add(listener)
+        while (true) {
+            val set = fileProgressListeners.getOrPut(fileId) { linkedSetOf() }
+            val added = synchronized(set) {
+                if (fileProgressListeners[fileId] === set) {
+                    set.add(listener)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (added) break
         }
         fileStateById[fileId]?.let { current ->
             try {
@@ -1551,6 +1583,9 @@ class TdLibManager private constructor(
             fileProgressListeners[fileId]?.let { existingSet ->
                 synchronized(existingSet) {
                     existingSet.remove(listener)
+                    if (existingSet.isEmpty()) {
+                        fileProgressListeners.remove(fileId, existingSet)
+                    }
                 }
             }
         }
@@ -1627,6 +1662,21 @@ class TdLibManager private constructor(
                 methodKey = "deleteFile"
             )
         } catch (_e: Exception) {
+        } finally {
+            fileStateById.remove(fileId)
+            val staleTags = mutableListOf<String>()
+            for ((tag, entry) in chunkRingBuffer) {
+                if (entry.file.id == fileId && chunkRingBuffer.remove(tag, entry)) {
+                    staleTags.add(tag)
+                }
+            }
+            if (staleTags.isNotEmpty()) {
+                synchronized(ringBufferLruLock) {
+                    for (tag in staleTags) {
+                        ringBufferOrder.remove(tag)
+                    }
+                }
+            }
         }
     }
 
@@ -2456,53 +2506,13 @@ class TdLibManager private constructor(
     }
 
     /**
-     * Startup-Janitor Part 2 (Bot-Chat):
-     * Sweeps recent messages in `botChatId` and deletes any leftover `tp:*` chunk delivery messages
-     * locally via `TdApi.DeleteMessages(botChatId, localMsgIds, true)`.
+     * Retained for API compatibility as a safe no-op.
+     * Bot-DM `tp:*` chunk lifecycle and message deletion are owned exclusively by the Cloudflare Worker's
+     * `active_delivery_chunks` LRU-3 eviction & cross-device reference counting so startup on one device
+     * never revokes active 36-hour delivery messages used by Web, Fire TV, or secondary devices.
      */
-    suspend fun cleanupStaleBotChatTpMessages(activeBotUsername: String? = null): Int = withContext(Dispatchers.IO) {
-        val botChatId = try {
-            val cached = getCachedBotChatId()
-            if (cached != 0L) cached else resolveBotChatId(activeBotUsername)
-        } catch (_e: Exception) {
-            return@withContext 0
-        }
-        if (botChatId == 0L) return@withContext 0
-
-        try {
-            val history = executeTdFunction<TdApi.Messages>(
-                TdApi.GetChatHistory(botChatId, 0L, 0, 50, false),
-                methodKey = "getChatHistoryJanitor"
-            )
-            val messages = history.messages ?: return@withContext 0
-            val staleLocalMsgIds = ArrayList<Long>()
-            val now = System.currentTimeMillis()
-
-            for (msg in messages) {
-                if (msg == null) continue
-                val extracted = extractPolymorphicMedia(msg.content) ?: continue
-                val caption = extracted.captionText.trim()
-                if (caption.startsWith("tp:")) {
-                    val buffered = chunkRingBuffer[caption]
-                    val isActivelyBuffered = buffered != null && (now - buffered.receivedAtMs) <= RING_BUFFER_TTL_MS
-                    if (!isActivelyBuffered) {
-                        staleLocalMsgIds.add(msg.id)
-                    }
-                }
-            }
-
-            if (staleLocalMsgIds.isNotEmpty()) {
-                val idsArray = staleLocalMsgIds.toLongArray()
-                executeTdFunction<TdApi.Ok>(
-                    TdApi.DeleteMessages(botChatId, idsArray, true),
-                    methodKey = "deleteMessagesJanitor"
-                )
-            }
-            return@withContext staleLocalMsgIds.size
-        } catch (_e: Exception) {
-            return@withContext 0
-        }
-    }
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun cleanupStaleBotChatTpMessages(activeBotUsername: String? = null): Int = 0
 
     // =========================================================================
     // 13. Coroutine RPC Bridge for TDLib `Client.send` with `FLOOD_WAIT` Guard

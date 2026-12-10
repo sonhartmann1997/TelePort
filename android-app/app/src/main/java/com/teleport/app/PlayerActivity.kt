@@ -381,10 +381,16 @@ class PlayerActivity : Activity() {
             sourcesList = filterOrOrderSourcesForDisplayHdr(parsedSources)
             selectedSource = AesCtrMultiChunkDataSource.selectPreferredSource(sourcesList, preferredSourceId)
 
-            // Resolve initial resume position: explicit payload resume_position_sec or local SQLite watch_progress
-            val explicitResumeSec = root.optInt("resume_position_sec", 0).coerceAtLeast(0)
-            val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
-            val localSavedSec = if (mediaId.isNotEmpty()) {
+            // Resolve initial resume position: honor explicit start_from_beginning (completed / restart),
+            // otherwise merge payload resume_position_sec with local SQLite watch_progress (for 0-Worker offline mode)
+            val forceStartFromBeginning = root.optBoolean("start_from_beginning", false)
+            val explicitResumeSec = if (forceStartFromBeginning) {
+                0
+            } else {
+                root.optInt("resume_position_sec", 0).coerceAtLeast(0)
+            }
+            val localSavedSec = if (!forceStartFromBeginning && mediaId.isNotEmpty()) {
+                val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
                 catalogDb.getWatchProgressPositionSec(
                     userHash = userHash,
                     profileId = profileId,
@@ -395,7 +401,7 @@ class PlayerActivity : Activity() {
             } else {
                 0
             }
-            val startSec = maxOf(explicitResumeSec, localSavedSec)
+            val startSec = if (forceStartFromBeginning) 0 else maxOf(explicitResumeSec, localSavedSec)
             currentPositionMs = startSec.toLong() * 1_000L
 
             updateTitleAndBadgesUi()

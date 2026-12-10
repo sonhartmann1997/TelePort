@@ -3100,12 +3100,16 @@
                 : [preferred];
 
         // 1. Resume-Position aus TelePortCatalog laden, falls nicht explizit übergeben
-        let resumePositionSec = Number(metaObj.resumePositionSec || 0);
-        if (!(resumePositionSec > 2) && window.TelePortCatalog && typeof window.TelePortCatalog.getWatchProgress === "function") {
+        let forceStartFromBeginning = Boolean(metaObj.startFromBeginning);
+        let resumePositionSec = forceStartFromBeginning ? 0 : Number(metaObj.resumePositionSec || 0);
+        if (!forceStartFromBeginning && !(resumePositionSec > 2) && window.TelePortCatalog && typeof window.TelePortCatalog.getWatchProgress === "function") {
           try {
             const savedProg = window.TelePortCatalog.getWatchProgress(mediaId, seasonNum, episodeNum);
             const savedPos = Number(savedProg?.state?.position_sec || 0);
-            if (savedPos > 2 && !savedProg?.state?.completed) {
+            if (savedProg?.state?.completed) {
+              forceStartFromBeginning = true;
+              resumePositionSec = 0;
+            } else if (savedPos > 2) {
               resumePositionSec = savedPos;
             }
           } catch (_progErr) {}
@@ -3163,6 +3167,7 @@
           poster_url: String(metaObj.posterUrl || (activeMatchesTid ? (state.activeDetails?.poster || state.activeDetails?.poster_path) : "") || ""),
           backdrop_url: String(metaObj.backdropUrl || (activeMatchesTid ? (state.activeDetails?.backdrop || state.activeDetails?.backdrop_path) : "") || ""),
           resume_position_sec: resumePositionSec,
+          start_from_beginning: forceStartFromBeginning,
           preferred_source_id: String(metaObj.preferredSourceId || ""),
           source: selectedSource,
           sources: allSources

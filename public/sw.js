@@ -220,6 +220,14 @@ self.addEventListener("activate", (event) => {
 // Stream-Metadaten-Map & Safari-sichere Client-Auflösung über 30s-SW-Sleep
 // ============================================================================
 const _streamMetaMap = new Map();
+const _streamMetaEpochMap = new Map();
+
+function bumpStreamMetaEpoch(streamId) {
+  if (!streamId) return 0;
+  const next = (_streamMetaEpochMap.get(streamId) || 0) + 1;
+  _streamMetaEpochMap.set(streamId, next);
+  return next;
+}
 
 function normalizeStreamMeta(rawMeta) {
   if (!rawMeta || typeof rawMeta !== "object") return null;
@@ -228,7 +236,9 @@ function normalizeStreamMeta(rawMeta) {
   let runningOffset = 0;
   const normalizedChunks = rawChunks.map((c) => {
     const size = Number(c && c.size);
-    const offset = Number.isFinite(Number(c && c.offset)) ? Number(c.offset) : runningOffset;
+    const hasExplicitOffset =
+      c && c.offset !== null && c.offset !== undefined && c.offset !== "" && Number.isFinite(Number(c.offset)) && Number(c.offset) >= 0;
+    const offset = hasExplicitOffset ? Number(c.offset) : runningOffset;
     runningOffset = offset + (Number.isFinite(size) && size > 0 ? size : 0);
     return {
       index: 0,
@@ -316,6 +326,7 @@ self.addEventListener("message", (event) => {
       normalized = normalizeStreamMeta(data.source || data.meta || data);
       if (streamId && normalized) {
         normalized._ownerClientId = (event.source && event.source.id) || null;
+        bumpStreamMetaEpoch(streamId);
         _streamMetaMap.set(streamId, normalized);
       } else {
         regError = "Ungültige Stream-Metadaten";
@@ -336,7 +347,10 @@ self.addEventListener("message", (event) => {
 
   if (data.type === "TP_UNREGISTER_STREAM" || data.type === "TP_STREAM_UNREGISTER") {
     const streamId = String(data.streamId || "").trim();
-    if (streamId) _streamMetaMap.delete(streamId);
+    if (streamId) {
+      bumpStreamMetaEpoch(streamId);
+      _streamMetaMap.delete(streamId);
+    }
     if (event.ports && event.ports[0]) {
       event.ports[0].postMessage({ ok: true, streamId });
     }
@@ -417,7 +431,10 @@ function queryStreamRehydrationFromClient(client, streamId, timeoutMs) {
   });
 }
 
-function tryRegisterRehydratedMeta(streamId, reply, clientId) {
+function tryRegisterRehydratedMeta(streamId, reply, clientId, expectedEpoch) {
+  if ((_streamMetaEpochMap.get(streamId) || 0) !== expectedEpoch) {
+    return _streamMetaMap.get(streamId) || null;
+  }
   if (!reply || reply.error || reply.ok === false) return null;
   const candidate =
     (reply.source && typeof reply.source === "object" ? reply.source : null) ||
@@ -427,6 +444,9 @@ function tryRegisterRehydratedMeta(streamId, reply, clientId) {
   try {
     const normalized = normalizeStreamMeta(candidate);
     if (normalized && normalized.chunks && normalized.chunks.length > 0 && normalized.total_size > 0) {
+      if ((_streamMetaEpochMap.get(streamId) || 0) !== expectedEpoch) {
+        return _streamMetaMap.get(streamId) || null;
+      }
       normalized._ownerClientId = clientId || null;
       _streamMetaMap.set(streamId, normalized);
       return normalized;
@@ -444,15 +464,22 @@ async function resolveStreamMetaStateless(event, streamId) {
     return existingInFlight;
   }
 
+  const startEpoch = _streamMetaEpochMap.get(streamId) || 0;
   const rehydratePromise = (async () => {
     const triedIds = new Set();
     const candidates = [];
     const preferred = await resolveStreamClient(event, streamId);
+    if ((_streamMetaEpochMap.get(streamId) || 0) !== startEpoch) {
+      return _streamMetaMap.get(streamId) || null;
+    }
     if (preferred) {
       candidates.push(preferred);
       if (preferred.id) triedIds.add(preferred.id);
     }
     const allWindows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    if ((_streamMetaEpochMap.get(streamId) || 0) !== startEpoch) {
+      return _streamMetaMap.get(streamId) || null;
+    }
     for (const winClient of allWindows) {
       if (winClient && (!winClient.id || !triedIds.has(winClient.id))) {
         candidates.push(winClient);
@@ -480,7 +507,11 @@ async function resolveStreamMetaStateless(event, streamId) {
       for (const client of candidates) {
         queryStreamRehydrationFromClient(client, streamId, STREAM_REHYDRATE_TIMEOUT_MS).then((reply) => {
           if (settled) return;
-          const registered = tryRegisterRehydratedMeta(streamId, reply, client.id || null);
+          if ((_streamMetaEpochMap.get(streamId) || 0) !== startEpoch) {
+            done(_streamMetaMap.get(streamId) || null);
+            return;
+          }
+          const registered = tryRegisterRehydratedMeta(streamId, reply, client.id || null, startEpoch);
           if (registered) {
             done(registered);
             return;
@@ -517,6 +548,9 @@ async function fetchChunkSliceFromClient(event, streamId, meta, span, signal) {
     throw new DOMException("Stream-Request abgebrochen", "AbortError");
   }
   const client = await resolveStreamClient(event, streamId);
+  if (signal && signal.aborted) {
+    throw new DOMException("Stream-Request abgebrochen", "AbortError");
+  }
   if (!client) {
     throw new Error("Kein aktiver Client für MTProto-Chunk-Download gefunden");
   }
@@ -791,12 +825,27 @@ async function handleTeleportStreamFetch(event, url) {
   }
 
   enterActiveStream();
+  let gateReleased = false;
   let transferredToReadableStream = false;
   const streamAbortCtrl = new AbortController();
-  const onReqAbort = () => {
+  function onReqAbort() {
     try {
       streamAbortCtrl.abort();
     } catch (_e) {}
+    if (transferredToReadableStream) {
+      releaseStreamGateOnce();
+    }
+  }
+  const cleanupAbortBridge = () => {
+    if (reqSignal && typeof reqSignal.removeEventListener === "function") {
+      reqSignal.removeEventListener("abort", onReqAbort);
+    }
+  };
+  const releaseStreamGateOnce = () => {
+    if (gateReleased) return;
+    gateReleased = true;
+    cleanupAbortBridge();
+    leaveActiveStream();
   };
   if (reqSignal) {
     if (reqSignal.aborted) {
@@ -805,11 +854,6 @@ async function handleTeleportStreamFetch(event, url) {
       reqSignal.addEventListener("abort", onReqAbort, { once: true });
     }
   }
-  const cleanupAbortBridge = () => {
-    if (reqSignal && typeof reqSignal.removeEventListener === "function") {
-      reqSignal.removeEventListener("abort", onReqAbort);
-    }
-  };
 
   try {
     const meta = await resolveStreamMetaStateless(event, rawStreamId);
@@ -914,15 +958,12 @@ async function handleTeleportStreamFetch(event, url) {
       });
     }
 
+    if (streamAbortCtrl.signal.aborted) {
+      return new Response(null, { status: 499, headers: noStoreHeaders });
+    }
+
     const endExclusive = start + length;
     let cursor = start + firstSliceBytes.byteLength;
-    let gateReleased = false;
-    const releaseStreamGateOnce = () => {
-      if (gateReleased) return;
-      gateReleased = true;
-      cleanupAbortBridge();
-      leaveActiveStream();
-    };
 
     const bodyStream = new ReadableStream({
       start(controller) {
@@ -971,7 +1012,7 @@ async function handleTeleportStreamFetch(event, url) {
           }
         } catch (err) {
           releaseStreamGateOnce();
-          if (err && err.name === "AbortError") {
+          if (streamAbortCtrl.signal.aborted) {
             try {
               controller.close();
             } catch (_e) {}
@@ -1009,8 +1050,7 @@ async function handleTeleportStreamFetch(event, url) {
     return new Response("Stream range error", { status: 502, headers: noStoreHeaders });
   } finally {
     if (!transferredToReadableStream) {
-      cleanupAbortBridge();
-      leaveActiveStream();
+      releaseStreamGateOnce();
     }
   }
 }

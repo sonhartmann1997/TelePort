@@ -1911,14 +1911,20 @@ class TeleportLocalCatalogDb(
             val cleanProfileId = profileId.trim().ifEmpty { "default" }
             readableDatabase.rawQuery(
                 """
-                SELECT position_sec FROM watch_progress
+                SELECT position_sec, duration_sec FROM watch_progress
                 WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?
                 LIMIT 1
                 """.trimIndent(),
                 arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
-                    return cursor.getInt(0)
+                    val posSec = cursor.getInt(0).coerceAtLeast(0)
+                    val durSec = cursor.getInt(1).coerceAtLeast(0)
+                    val isCompleted = durSec > 10 && (
+                        posSec >= durSec - 5 ||
+                            (posSec.toDouble() / durSec.toDouble()) >= 0.95
+                        )
+                    return if (isCompleted) 0 else posSec
                 }
             }
             0

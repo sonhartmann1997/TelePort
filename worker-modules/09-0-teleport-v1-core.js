@@ -3596,6 +3596,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (
       !forceRedeliver &&
       existingChunk &&
+      Number(existingChunk.delivered_bot_msg_id || 0) > 0 &&
       matchesActiveBot &&
       String(existingChunk.target_chat_hash) === targetChatHash &&
       now - Number(existingChunk.created_at || existingChunk.last_used_at || 0) <
@@ -3617,6 +3618,119 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       });
     }
 
+    const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+    const scheduleLruEviction = async (activeDeliveredBotMsgId, extraSupersededIds = []) => {
+      const lruCleanupJob = (async () => {
+        try {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const allRes = await rawDb
+            .prepare(
+              "SELECT source_id, chunk_index, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 ORDER BY last_used_at DESC"
+            )
+            .bind(caller.user_hash, deviceId)
+            .all();
+          const allRows = allRes?.results || [];
+          const cutoffMs = now - TP_V1_DELIVERY_TTL_MS;
+          const rowsToEvict = [];
+          let keptCount = 1; // Slot 1 ist fest für den aktuell genutzten Chunk reserviert
+          for (let i = 0; i < allRows.length; i++) {
+            const r = allRows[i];
+            const isCurrentChunk =
+              String(r.source_id) === sourceId && Number(r.chunk_index) === chunkIndex;
+            if (isCurrentChunk) {
+              continue;
+            }
+            const rowTs = Number(r.last_used_at || r.created_at || 0);
+            const rowBotNorm = tpV1NormalizeBotUsername(r.bot_username || "");
+            const isStaleBotRow = Boolean(activeBotNorm) && rowBotNorm !== activeBotNorm;
+            if (isStaleBotRow || keptCount >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
+              rowsToEvict.push(r);
+            } else {
+              keptCount++;
+            }
+          }
+
+          if (rowsToEvict.length > 0) {
+            const delStmts = rowsToEvict.map((r) =>
+              rawDb
+                .prepare(
+                  "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+                )
+                .bind(
+                  caller.user_hash,
+                  deviceId,
+                  String(r.source_id),
+                  Number(r.chunk_index)
+                )
+            );
+            await d1BatchChunked(rawDb, delStmts);
+          }
+
+          const candidateMsgIdSet = new Set(
+            rowsToEvict
+              .filter(
+                (r) =>
+                  String(r.target_chat_hash) === targetChatHash &&
+                  Number(r.delivered_bot_msg_id) > 0 &&
+                  (!activeBotNorm || tpV1NormalizeBotUsername(r.bot_username || "") === activeBotNorm)
+              )
+              .map((r) => Number(r.delivered_bot_msg_id))
+          );
+          if (
+            previousDeliveredBotMsgId > 0 &&
+            previousDeliveredBotMsgId !== activeDeliveredBotMsgId &&
+            previousTargetChatHash === targetChatHash &&
+            matchesActiveBot
+          ) {
+            candidateMsgIdSet.add(previousDeliveredBotMsgId);
+          }
+          for (const extraId of extraSupersededIds) {
+            if (extraId > 0) candidateMsgIdSet.add(extraId);
+          }
+          if (activeDeliveredBotMsgId > 0) {
+            candidateMsgIdSet.delete(activeDeliveredBotMsgId);
+          }
+          let msgIdsToDelete = Array.from(candidateMsgIdSet);
+
+          if (msgIdsToDelete.length > 0) {
+            // Never delete a bot message ID that is still referenced by another active row in the same bot chat
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            const activeRefsRes = await rawDb
+              .prepare(
+                "SELECT DISTINCT delivered_bot_msg_id FROM active_delivery_chunks WHERE target_chat_hash = ?1 AND LOWER(bot_username) = ?2"
+              )
+              .bind(targetChatHash, activeBotNorm)
+              .all();
+            const stillReferencedIds = new Set(
+              (activeRefsRes?.results || []).map((r) => Number(r.delivered_bot_msg_id || 0))
+            );
+            msgIdsToDelete = msgIdsToDelete.filter((id) => !stillReferencedIds.has(id));
+          }
+
+          if (msgIdsToDelete.length > 0 && botToken) {
+            try {
+              await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  chat_id: targetChatId,
+                  message_ids: msgIdsToDelete,
+                }),
+              });
+            } catch {
+              // Cleanly ignore 400 Bad Request (>48h old messages) or network errors
+            }
+          }
+        } catch {}
+      })();
+
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(lruCleanupJob);
+      } else {
+        await lruCleanupJob;
+      }
+    };
+
     // 3b. Cross-device / reload deduplication by (target_chat_hash, bot_username, source_channel_id, source_msg_id) < 36h
     if (!forceRedeliver && activeBotUsername) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -3634,6 +3748,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         )
         .first();
       if (dedupRow && dedupRow.correlation_tag && Number(dedupRow.delivered_bot_msg_id || 0) > 0) {
+        const reusedDeliveredBotMsgId = Number(dedupRow.delivered_bot_msg_id);
+        const dedupCreatedAt = Number(dedupRow.created_at || now);
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb
           .prepare(
@@ -3649,17 +3765,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             String(dedupRow.bot_username || activeBotUsername),
             sourceChatId,
             sourceMessageId,
-            Number(dedupRow.delivered_bot_msg_id),
+            reusedDeliveredBotMsgId,
             now,
-            Number(dedupRow.created_at || now)
+            dedupCreatedAt
           )
           .run();
+
+        await scheduleLruEviction(reusedDeliveredBotMsgId);
 
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           correlation_tag: String(dedupRow.correlation_tag),
           bot_username: String(dedupRow.bot_username || activeBotUsername),
-          reused: true,
+          reused: now - dedupCreatedAt >= 15000,
         });
       }
     }
@@ -3694,9 +3812,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     if (typeof evaluateAntiSpamSlot === "function") {
-      const slot = evaluateAntiSpamSlot(targetChatId, "copyMessage", true);
+      // Read-only Prüfung zuerst: Bei 429-Ablehnung KEINEN Phantom-Slot in chatNextSlotMap reservieren!
+      const slot = evaluateAntiSpamSlot(targetChatId, "copyMessage", false);
       if (slot && !slot.canSendNow && Number(slot.waitMs || 0) > 0) {
-        const retryAfterMs = Math.max(1000, Number(slot.waitMs));
+        const retryAfterMs = Math.max(250, Number(slot.waitMs) + 50);
         return tpV1JsonResponse(
           request,
           url,
@@ -3706,10 +3825,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           { "Retry-After": String(Math.max(1, Math.ceil(retryAfterMs / 1000))) }
         );
       }
+      // Slot erst dann atomar (ohne dazwischenliegendes await) reservieren, wenn sofort gesendet wird
+      evaluateAntiSpamSlot(targetChatId, "copyMessage", true);
     }
 
     // 5. copyMessage with correlation_tag & disable_notification: true via BOT_TOKEN (NEVER ADMIN_BOT_TOKEN!)
-    const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
     if (!botToken) {
       return tpV1JsonResponse(
         request,
@@ -3761,6 +3881,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         Number(tgData?.parameters?.retry_after || 5)
       );
       const retryAfterMs = retryAfterSec * 1000;
+      const effectiveRetryAfterMs = retryAfterMs + 1050;
       tpV1BotBridgeFloodUntil = Date.now() + retryAfterMs + 1000;
       if (typeof registerAntiSpam429FloodWait === "function") {
         try {
@@ -3771,9 +3892,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         request,
         url,
         env,
-        { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: effectiveRetryAfterMs },
         429,
-        { "Retry-After": String(retryAfterSec) }
+        { "Retry-After": String(Math.max(1, Math.ceil(effectiveRetryAfterMs / 1000))) }
       );
     }
 
@@ -3821,131 +3942,193 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    await rawDb
-      .prepare(
-        "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
-      )
-      .bind(
-        caller.user_hash,
-        deviceId,
-        targetChatHash,
-        sourceId,
-        chunkIndex,
-        correlationTag,
-        activeBotUsername,
-        sourceChatId,
-        sourceMessageId,
-        deliveredBotMsgId,
-        now
-      )
-      .run();
+    const extraSupersededMsgIds = [];
+    if (!forceRedeliver && !existingChunk) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const insertRes = await rawDb
+        .prepare(
+          "INSERT OR IGNORE INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)"
+        )
+        .bind(
+          caller.user_hash,
+          deviceId,
+          targetChatHash,
+          sourceId,
+          chunkIndex,
+          correlationTag,
+          activeBotUsername,
+          sourceChatId,
+          sourceMessageId,
+          deliveredBotMsgId,
+          now
+        )
+        .run();
+
+      const insertedCount = Number(insertRes?.meta?.changes ?? 1);
+      if (insertedCount === 0) {
+        // Race condition: a concurrent request inserted a row while copyMessage was in flight.
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const winnerRow = await rawDb
+          .prepare(
+            "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+          )
+          .bind(caller.user_hash, deviceId, sourceId, chunkIndex)
+          .first();
+
+        const winnerBotNorm = tpV1NormalizeBotUsername(winnerRow?.bot_username || "");
+        const winnerValid =
+          Boolean(winnerRow?.correlation_tag) &&
+          Number(winnerRow?.delivered_bot_msg_id || 0) > 0 &&
+          String(winnerRow?.target_chat_hash || "") === targetChatHash &&
+          Boolean(activeBotNorm) &&
+          winnerBotNorm === activeBotNorm &&
+          now - Number(winnerRow?.created_at || winnerRow?.last_used_at || 0) <
+            TP_V1_DELIVERY_TTL_MS;
+
+        if (winnerValid) {
+          // Delete our unannounced duplicate message and converge on the winning delivery
+          if (Number(winnerRow.delivered_bot_msg_id) !== deliveredBotMsgId) {
+            const dupDeleteJob = (async () => {
+              try {
+                await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    chat_id: targetChatId,
+                    message_ids: [deliveredBotMsgId],
+                  }),
+                });
+              } catch {}
+            })();
+            if (ctx && typeof ctx.waitUntil === "function") {
+              ctx.waitUntil(dupDeleteJob);
+            } else {
+              await dupDeleteJob;
+            }
+          }
+          const winnerCreatedAt = Number(winnerRow.created_at || winnerRow.last_used_at || now);
+          return tpV1JsonResponse(request, url, env, {
+            ok: true,
+            correlation_tag: String(winnerRow.correlation_tag),
+            bot_username: String(winnerRow.bot_username || activeBotUsername),
+            reused: now - winnerCreatedAt >= 15000,
+          });
+        }
+
+        if (
+          winnerRow &&
+          Number(winnerRow.delivered_bot_msg_id || 0) > 0 &&
+          Number(winnerRow.delivered_bot_msg_id) !== deliveredBotMsgId &&
+          String(winnerRow.target_chat_hash || "") === targetChatHash &&
+          (!activeBotNorm || winnerBotNorm === activeBotNorm)
+        ) {
+          extraSupersededMsgIds.push(Number(winnerRow.delivered_bot_msg_id));
+        }
+
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+          )
+          .bind(
+            caller.user_hash,
+            deviceId,
+            targetChatHash,
+            sourceId,
+            chunkIndex,
+            correlationTag,
+            activeBotUsername,
+            sourceChatId,
+            sourceMessageId,
+            deliveredBotMsgId,
+            now
+          )
+          .run();
+      }
+    } else {
+      // Prüfen, ob während unseres copyMessage bereits ein paralleler Request eine gültige Delivery eingetragen hat
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const preOverwriteRow = await rawDb
+        .prepare(
+          "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+        )
+        .bind(caller.user_hash, deviceId, sourceId, chunkIndex)
+        .first();
+      const preOverwriteBotNorm = tpV1NormalizeBotUsername(preOverwriteRow?.bot_username || "");
+      const preOverwriteValid =
+        !forceRedeliver &&
+        Boolean(preOverwriteRow?.correlation_tag) &&
+        Number(preOverwriteRow?.delivered_bot_msg_id || 0) > 0 &&
+        String(preOverwriteRow?.target_chat_hash || "") === targetChatHash &&
+        Boolean(activeBotNorm) &&
+        preOverwriteBotNorm === activeBotNorm &&
+        now - Number(preOverwriteRow?.created_at || preOverwriteRow?.last_used_at || 0) <
+          TP_V1_DELIVERY_TTL_MS;
+
+      if (preOverwriteValid) {
+        if (Number(preOverwriteRow.delivered_bot_msg_id) !== deliveredBotMsgId) {
+          const dupDeleteJob = (async () => {
+            try {
+              await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  chat_id: targetChatId,
+                  message_ids: [deliveredBotMsgId],
+                }),
+              });
+            } catch {}
+          })();
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(dupDeleteJob);
+          } else {
+            await dupDeleteJob;
+          }
+        }
+        const winnerCreatedAt = Number(
+          preOverwriteRow.created_at || preOverwriteRow.last_used_at || now
+        );
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          correlation_tag: String(preOverwriteRow.correlation_tag),
+          bot_username: String(preOverwriteRow.bot_username || activeBotUsername),
+          reused: now - winnerCreatedAt >= 15000,
+        });
+      }
+
+      if (
+        preOverwriteRow &&
+        Number(preOverwriteRow.delivered_bot_msg_id || 0) > 0 &&
+        Number(preOverwriteRow.delivered_bot_msg_id) !== deliveredBotMsgId &&
+        String(preOverwriteRow.target_chat_hash || "") === targetChatHash &&
+        (!activeBotNorm || preOverwriteBotNorm === activeBotNorm)
+      ) {
+        extraSupersededMsgIds.push(Number(preOverwriteRow.delivered_bot_msg_id));
+      }
+
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+        )
+        .bind(
+          caller.user_hash,
+          deviceId,
+          targetChatHash,
+          sourceId,
+          chunkIndex,
+          correlationTag,
+          activeBotUsername,
+          sourceChatId,
+          sourceMessageId,
+          deliveredBotMsgId,
+          now
+        )
+        .run();
+    }
 
     // 6. Asynchronous LRU-3 Eviction & Telegram deleteMessages via ctx.waitUntil
-    const lruCleanupJob = (async () => {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const allRes = await rawDb
-          .prepare(
-            "SELECT source_id, chunk_index, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 ORDER BY last_used_at DESC"
-          )
-          .bind(caller.user_hash, deviceId)
-          .all();
-        const allRows = allRes?.results || [];
-        const cutoffMs = now - TP_V1_DELIVERY_TTL_MS;
-        const rowsToEvict = [];
-        let keptCount = 1; // Slot 1 ist fest für den gerade frisch zugestellten Chunk reserviert
-        for (let i = 0; i < allRows.length; i++) {
-          const r = allRows[i];
-          const isCurrentChunk =
-            String(r.source_id) === sourceId && Number(r.chunk_index) === chunkIndex;
-          if (isCurrentChunk) {
-            continue;
-          }
-          const rowTs = Number(r.last_used_at || r.created_at || 0);
-          const rowBotNorm = tpV1NormalizeBotUsername(r.bot_username || "");
-          const isStaleBotRow = Boolean(activeBotNorm) && rowBotNorm !== activeBotNorm;
-          if (isStaleBotRow || keptCount >= TP_V1_DELIVERY_LRU_MAX || rowTs < cutoffMs) {
-            rowsToEvict.push(r);
-          } else {
-            keptCount++;
-          }
-        }
-
-        if (rowsToEvict.length > 0) {
-          const delStmts = rowsToEvict.map((r) =>
-            rawDb
-              .prepare(
-                "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
-              )
-              .bind(
-                caller.user_hash,
-                deviceId,
-                String(r.source_id),
-                Number(r.chunk_index)
-              )
-          );
-          await d1BatchChunked(rawDb, delStmts);
-        }
-
-        const candidateMsgIdSet = new Set(
-          rowsToEvict
-            .filter(
-              (r) =>
-                String(r.target_chat_hash) === targetChatHash &&
-                Number(r.delivered_bot_msg_id) > 0 &&
-                (!activeBotNorm || tpV1NormalizeBotUsername(r.bot_username || "") === activeBotNorm)
-            )
-            .map((r) => Number(r.delivered_bot_msg_id))
-        );
-        if (
-          previousDeliveredBotMsgId > 0 &&
-          previousDeliveredBotMsgId !== deliveredBotMsgId &&
-          previousTargetChatHash === targetChatHash &&
-          matchesActiveBot
-        ) {
-          candidateMsgIdSet.add(previousDeliveredBotMsgId);
-        }
-        candidateMsgIdSet.delete(deliveredBotMsgId);
-        let msgIdsToDelete = Array.from(candidateMsgIdSet);
-
-        if (msgIdsToDelete.length > 0) {
-          // Never delete a bot message ID that is still referenced by another active row in the same bot chat
-          if (typeof countD1Subrequest === "function") countD1Subrequest();
-          const activeRefsRes = await rawDb
-            .prepare(
-              "SELECT DISTINCT delivered_bot_msg_id FROM active_delivery_chunks WHERE target_chat_hash = ?1 AND LOWER(bot_username) = ?2"
-            )
-            .bind(targetChatHash, activeBotNorm)
-            .all();
-          const stillReferencedIds = new Set(
-            (activeRefsRes?.results || []).map((r) => Number(r.delivered_bot_msg_id || 0))
-          );
-          msgIdsToDelete = msgIdsToDelete.filter((id) => !stillReferencedIds.has(id));
-        }
-
-        if (msgIdsToDelete.length > 0) {
-          try {
-            await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                chat_id: targetChatId,
-                message_ids: msgIdsToDelete,
-              }),
-            });
-          } catch {
-            // Cleanly ignore 400 Bad Request (>48h old messages) or network errors
-          }
-        }
-      } catch {}
-    })();
-
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(lruCleanupJob);
-    } else {
-      await lruCleanupJob;
-    }
+    await scheduleLruEviction(deliveredBotMsgId, extraSupersededMsgIds);
 
     // NEVER expose delivered_bot_msg_id to client
     return tpV1JsonResponse(request, url, env, {
