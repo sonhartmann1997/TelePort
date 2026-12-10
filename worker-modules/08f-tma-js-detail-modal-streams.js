@@ -991,8 +991,10 @@
           genres: genresArr.length > 0 ? genresArr.join(", ") : String(seedItem?.genres || "Keine Angabe"),
           vipQuality: v1Qual,
           vipStreamCount: Math.max(1, Number(meta.source_count || 1)),
-          isSaved: (typeof savedKeysSet !== "undefined" && savedKeysSet.has(type + "_" + id)) ||
-            Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(v1Hit.mediaId)),
+          isSaved: typeof isMediaSavedInWatchlistClient === "function"
+            ? isMediaSavedInWatchlistClient(type, id)
+            : ((typeof savedKeysSet !== "undefined" && (savedKeysSet.has(v1Hit.mediaId) || savedKeysSet.has(type + "_" + id))) ||
+                Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(v1Hit.mediaId))),
           seasons: type === "s" ? (indexedSeasons.length > 0 ? indexedSeasons : [1]) : undefined,
           firstVipSeason: type === "s" ? firstSeasonPick : undefined,
           files: type === "m" ? [{
@@ -1064,7 +1066,7 @@
         if (typeof window.refreshTvSyncDevicesLazyClient === "function") {
           window.refreshTvSyncDevicesLazyClient(false);
         }
-        const vipAllowed = isCurrentUserVip();
+        const vipAllowed = isCurrentUserVip() || Boolean(v1ImmediateHit);
         const cacheKey = type + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         const cachedEntry = clientDetailsCache.get(cacheKey);
         const detailsTtlMs = (typeof CLIENT_DETAILS_TTL_MS === "number") ? CLIENT_DETAILS_TTL_MS : CLIENT_CACHE_TTL_MS;
@@ -1127,11 +1129,13 @@
             d._originalOverviewEn = seedItem._originalOverviewEn || d.overview || "";
           }
           if ((d.savedSkipped || (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient())) && typeof savedKeysSet !== "undefined") {
-            d.isSaved = savedKeysSet.has(type + "_" + (d.id || id));
+            d.isSaved = typeof isMediaSavedInWatchlistClient === "function"
+              ? isMediaSavedInWatchlistClient(type, d.id || id)
+              : savedKeysSet.has(type + "_" + (d.id || id));
           }
           state.activeDetails = { ...d, typeCode: type, id: d.id || id };
           if (d.botUsername) state.botUsername = d.botUsername;
-          if (d.isSaved) savedKeysSet.add(type + "_" + (d.id || id));
+          if (d.isSaved) savedKeysSet.add(typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(type, d.id || id) : (type + "_" + (d.id || id)));
           addRecentViewedItem(d, type);
 
           renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem));
@@ -1265,7 +1269,7 @@
         const d = state.activeDetails;
         if (!panel || !d) return;
         const type = d.typeCode === "s" || Array.isArray(d.seasons) ? "s" : "m";
-        const vipAllowed = isCurrentUserVip();
+        const vipAllowed = isCurrentUserVip() || isTelePortV1TitleObjClient(d, type, d?.id);
         const isAdminUser = Boolean(state.authUser?.isAdmin);
         const canReportMedia = Boolean(vipAllowed || isAdminUser);
         panel.innerHTML = buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia);
@@ -3269,7 +3273,12 @@
           }
         }
 
-        if (!isCurrentUserVip()) {
+        const v1StreamHit = Boolean(
+          isExplicitTpV1 ||
+          hasLocalV1Entry ||
+          isTelePortV1TitleObjClient(state.activeDetails, resolvedTc, resolvedTid)
+        );
+        if (!isCurrentUserVip() && !v1StreamHit) {
           showHudToast("🔒 Streams & Qualitäten sind exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
@@ -3591,7 +3600,8 @@
       let bulkTelegramDeliveryInFlight = false;
 
       async function sendAllArchiveDownloadsToTelegram() {
-        if (!isCurrentUserVip()) {
+        const v1ArchiveHit = isTelePortV1TitleObjClient(state.activeDetails);
+        if (!isCurrentUserVip() && !v1ArchiveHit) {
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
@@ -4046,7 +4056,8 @@
 
       // Mehrteilige Filme (z.B. CD 1 bis CD 5) strikt aufsteigend (1 -> 2 -> 3 -> 4 -> 5) an das gewählte Ziel senden
       async function sendAllMoviePartsToTelegram(releaseGroupKey = "") {
-        if (!isCurrentUserVip()) {
+        const v1PartsHit = isTelePortV1TitleObjClient(state.activeDetails, "m", state.activeDetails?.id);
+        if (!isCurrentUserVip() && !v1PartsHit) {
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
@@ -4253,7 +4264,8 @@
       }
 
       async function sendWholeSeasonToTelegram(seriesId, seasonNum) {
-        if (!isCurrentUserVip()) {
+        const v1SeasonActionHit = isTelePortV1TitleObjClient(state.activeDetails, "s", seriesId || state.activeDetails?.id);
+        if (!isCurrentUserVip() && !v1SeasonActionHit) {
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }

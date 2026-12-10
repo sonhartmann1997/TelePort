@@ -838,7 +838,10 @@
           state.activeDetails?.backdropUrl || state.activeDetails?.posterUrl || ""
         );
 
-        const vipAllowed = isCurrentUserVip();
+        const v1StoryHit = typeof isTelePortV1TitleObjClient === "function"
+          ? isTelePortV1TitleObjClient(state.activeDetails, "s", st.seriesId || state.activeDetails?.id)
+          : false;
+        const vipAllowed = isCurrentUserVip() || Boolean(v1StoryHit);
         const activeFile = cachedEpObj?._resolvedActiveFile || (Array.isArray(cachedEpObj?.files) && cachedEpObj.files[0]) || null;
         const activeFid = String(activeFile?.telegram_file_id || activeFile?.file_id || "");
         const activeQual = String(activeFile?.quality || "1080p");
@@ -1060,7 +1063,7 @@
         if (typeof savedKeysSet !== "undefined") {
           if (isSaved) {
             savedKeysSet.add(epKey);
-            savedKeysSet.add("s_" + seriesId);
+            savedKeysSet.add("tv_" + seriesId);
           } else {
             savedKeysSet.delete(epKey);
           }
@@ -1126,7 +1129,10 @@
       }
 
       async function toggleEpisodeSave(seriesId, season, episode) {
-        if (!state.isAuthenticated) { openAccountModal(); return; }
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl) { openAccountModal(); return; }
         const sNum = Number(season);
         const eNum = Number(episode);
         const epKey = "ep_" + seriesId + "_" + sNum + "_" + eNum;
@@ -1149,58 +1155,62 @@
           triggerTmaHapticClient("light");
         }
 
+        const isLocalZeroWorker = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        );
         try {
-          const payload = { chatId, action: "toggle_episode", seriesId, season: sNum, episode: eNum };
-          if (epMeta) payload.meta = epMeta;
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          if (!r || !r.ok) {
-            syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, prevSaved);
-            showHudToast("⚠️ " + (r?.error || "Fehler beim Aktualisieren der Folge"));
-            return;
-          }
-          const serverSaved = Boolean(r && r.saved);
-          if (typeof window.patchLocalWishlistToggleClient === "function") {
-            window.patchLocalWishlistToggleClient({
-              kind: "episode",
-              seriesId,
-              season: sNum,
-              episode: eNum,
-              saved: serverSaved,
-              folderId: r && r.folderId ? r.folderId : "",
-              meta: epMeta
-            });
-          } else {
-            invalidateClientWishlistCache();
-          }
-          if (serverSaved !== nextSaved) {
-            syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, serverSaved);
+          if (nextSaved && window.TelePortCatalog && typeof window.TelePortCatalog.setWatchlistItem === "function") {
+            const canonicalSeriesId = typeof toCanonicalMediaIdClient === "function"
+              ? toCanonicalMediaIdClient("s", seriesId)
+              : ("tv_" + seriesId);
+            await window.TelePortCatalog.setWatchlistItem({
+              media_id: canonicalSeriesId,
+              is_deleted: 0,
+              item: {
+                title: (epMeta && epMeta.seriesTitle) || state.activeDetails?.title || ("Serie #" + seriesId),
+                media_type: "tv",
+                tmdb_id: Number(seriesId || 0),
+                year: epMeta ? (epMeta.seriesYear || epMeta.airYear || "") : String(state.activeDetails?.year || ""),
+                poster_path: epMeta ? (epMeta.poster_path || "") : String(state.activeDetails?.poster_path || ""),
+                vote_average: epMeta ? Number(epMeta.vote_average || 0) : Number(state.activeDetails?.vote_average || 0),
+                genres: epMeta ? (epMeta.genres || "") : String(state.activeDetails?.genres || "")
+              }
+            }, !isLocalZeroWorker);
+            if (typeof syncWishlistFromTelePortV1Client === "function") {
+              syncWishlistFromTelePortV1Client();
+            }
           }
         } catch (e) {
           syncEpisodeSavedStateInDomClient(seriesId, sNum, eNum, prevSaved);
           showHudToast("⚠️ Fehler beim Aktualisieren der Folge");
         } finally {
           if (typeof wishlistTogglesInFlight !== "undefined") {
-            setTimeout(() => wishlistTogglesInFlight.delete(epKey), 350);
+            setTimeout(() => wishlistTogglesInFlight.delete(epKey), 250);
           }
         }
       }
 
       async function toggleWishlistItem(type, id) {
-        if (!state.isAuthenticated) { openAccountModal(); return; }
-        const normType = type === "s" ? "s" : "m";
-        const cardKey = normType + "_" + id;
-        if (typeof wishlistTogglesInFlight !== "undefined" && wishlistTogglesInFlight.has(cardKey)) return;
-        if (typeof wishlistTogglesInFlight !== "undefined") wishlistTogglesInFlight.add(cardKey);
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl) { openAccountModal(); return; }
+        const normType = (type === "s" || type === "tv" || type === "series") ? "s" : "m";
+        const canonicalMediaId = typeof toCanonicalMediaIdClient === "function"
+          ? toCanonicalMediaIdClient(normType, id)
+          : ((normType === "s" ? "tv_" : "m_") + id);
+        if (typeof wishlistTogglesInFlight !== "undefined" && wishlistTogglesInFlight.has(canonicalMediaId)) return;
+        if (typeof wishlistTogglesInFlight !== "undefined") wishlistTogglesInFlight.add(canonicalMediaId);
 
-        const prevSaved = Boolean(
-          (state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === normType)
-            ? state.activeDetails.isSaved
-            : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(cardKey))
-        );
+        const prevSaved = typeof isMediaSavedInWatchlistClient === "function"
+          ? isMediaSavedInWatchlistClient(normType, id)
+          : Boolean(
+              (state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === normType)
+                ? state.activeDetails.isSaved
+                : (typeof savedKeysSet !== "undefined" && (savedKeysSet.has(canonicalMediaId) || savedKeysSet.has(normType + "_" + id)))
+            );
         const nextSaved = !prevSaved;
         const clientMeta = nextSaved && typeof buildClientWishlistMetaPayload === "function"
           ? buildClientWishlistMetaPayload(normType, id, state.activeDetails?.title || "")
@@ -1213,40 +1223,37 @@
           triggerTmaHapticClient("medium");
         }
 
+        const isLocalZeroWorker = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        );
         try {
-          const payload = { chatId, action: "toggle_item", type: normType, id };
-          if (clientMeta) payload.meta = clientMeta;
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          if (!r || !r.ok) {
-            syncCardWishlistBadgeInDom(normType, id, prevSaved, false);
-            showHudToast("⚠️ " + (r?.error || "Fehler beim Aktualisieren der Merkliste"));
-            return;
+          if (!window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
+            throw new Error("TelePortCatalog nicht verfügbar");
           }
-          const serverSaved = Boolean(r && r.saved);
-          if (typeof window.patchLocalWishlistToggleClient === "function") {
-            window.patchLocalWishlistToggleClient({
-              kind: "item",
-              type: normType,
-              id,
-              saved: serverSaved,
-              meta: clientMeta
-            });
-          } else {
-            invalidateClientWishlistCache();
-          }
-          if (serverSaved !== nextSaved) {
-            syncCardWishlistBadgeInDom(normType, id, serverSaved, false);
+          await window.TelePortCatalog.setWatchlistItem({
+            media_id: canonicalMediaId,
+            is_deleted: nextSaved ? 0 : 1,
+            item: {
+              title: String(state.activeDetails?.title || (clientMeta && clientMeta.title) || ""),
+              media_type: normType === "s" ? "tv" : "movie",
+              tmdb_id: Number(id || 0),
+              year: clientMeta ? clientMeta.year : String(state.activeDetails?.year || ""),
+              poster_path: clientMeta ? clientMeta.poster_path : String(state.activeDetails?.poster_path || ""),
+              vote_average: clientMeta ? clientMeta.vote_average : Number(state.activeDetails?.vote_average || 0),
+              genres: clientMeta ? clientMeta.genres : String(state.activeDetails?.genres || "")
+            }
+          }, !isLocalZeroWorker);
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            syncWishlistFromTelePortV1Client();
           }
         } catch (e) {
           syncCardWishlistBadgeInDom(normType, id, prevSaved, false);
           showHudToast("⚠️ Fehler beim Aktualisieren der Merkliste");
         } finally {
           if (typeof wishlistTogglesInFlight !== "undefined") {
-            setTimeout(() => wishlistTogglesInFlight.delete(cardKey), 350);
+            setTimeout(() => wishlistTogglesInFlight.delete(canonicalMediaId), 250);
           }
         }
       }
@@ -1731,8 +1738,7 @@
           '<div class="section-title">' +
             '<span style="display:inline-flex;align-items:center;gap:7px"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>Merkliste & Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-              '<button class="btn blue" onclick="createNewFolderPrompt(true)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Neue Playlist</button>' +
-              '<button class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ordner & Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' +
+              (folders.length > 0 ? '<button class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ordner & Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' : '') +
               '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Katalog</button>' +
             '</div>' +
           '</div>' +
@@ -1807,33 +1813,34 @@
         return parts.join("|");
       }
       function syncSavedKeysFromWishlistItemsClient(itemsArr) {
+        const preservedEpKeys = [];
+        savedKeysSet.forEach((k) => {
+          if (String(k || "").startsWith("ep_")) preservedEpKeys.push(k);
+        });
         savedKeysSet.clear();
+        preservedEpKeys.forEach((k) => savedKeysSet.add(k));
         (Array.isArray(itemsArr) ? itemsArr : []).forEach(it => {
           if (!it) return;
-          if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
-          else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
-          else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
+          if (it.media_id) {
+            savedKeysSet.add(typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(it.media_id) : it.media_id);
+          } else if (it.contentType === "movie" && it.tmdbId) {
+            savedKeysSet.add("m_" + it.tmdbId);
+          } else if (it.contentType === "series" && it.tmdbId) {
+            savedKeysSet.add("tv_" + it.tmdbId);
+          } else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
             savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
           }
         });
-        if (state.isAuthenticated && chatId && chatId !== "guest") {
-          savedKeysHydratedChatId = String(chatId);
-        }
+        savedKeysHydratedChatId = String(chatId || "v1");
       }
-      function hydrateWishlistFromStorageSyncClient(cid) {
-        const curCid = String(cid !== undefined ? cid : (chatId || ""));
-        if (!curCid || curCid === "guest") return false;
-        if (wishlistCacheLoadedAt > 0 && wishlistCacheChatId === curCid && Array.isArray(state.cachedWishlistItems)) {
+      function hydrateWishlistFromStorageSyncClient(_cid) {
+        if (typeof syncWishlistFromTelePortV1Client === "function" && window.TelePortCatalog && typeof window.TelePortCatalog.getActiveWatchlist === "function") {
+          syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
+          wishlistCacheChatId = String(chatId || "v1");
+          wishlistCacheLoadedAt = Date.now();
           return true;
         }
-        const stored = readPersistedWishlistSwrClient(curCid);
-        if (!stored) return false;
-        state.cachedWishlistItems = stored.items;
-        state.cachedWishlistFolders = Array.isArray(stored.folders) ? stored.folders : [];
-        wishlistCacheChatId = curCid;
-        wishlistCacheLoadedAt = Number(stored.ts) || 0;
-        syncSavedKeysFromWishlistItemsClient(stored.items);
-        return true;
+        return false;
       }
       function invalidateClientWishlistCache() {
         const prevCid = wishlistCacheChatId || String(chatId || "");
@@ -1850,42 +1857,33 @@
 
       async function ensureWishlistDataCachedClient(opts) {
         const options = opts && typeof opts === "object" ? opts : {};
-        const curCid = String(options.cid !== undefined ? options.cid : (chatId || ""));
-        if (!curCid || curCid === "guest" || !state.isAuthenticated) {
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl || !window.TelePortCatalog || typeof window.TelePortCatalog.getActiveWatchlist !== "function") {
           return { ok: false, changed: false, fromCache: true };
-        }
-        hydrateWishlistFromStorageSyncClient(curCid);
-        if (!options.forceRefresh && isClientWishlistCacheFresh(curCid)) {
-          return { ok: true, changed: false, fromCache: true };
         }
         const prevSig = computeWishlistSignatureClient(state.cachedWishlistItems, state.cachedWishlistFolders);
         try {
-          if (!wishlistFetchInflightPromise || wishlistFetchInflightChatId !== curCid) {
-            const reqCid = curCid;
-            wishlistFetchInflightChatId = reqCid;
-            wishlistFetchInflightPromise = apiFetchJson(API_BASE + "/wishlist").finally(() => {
-              if (wishlistFetchInflightChatId === reqCid) {
-                wishlistFetchInflightPromise = null;
-                wishlistFetchInflightChatId = "";
-              }
-            });
+          if (typeof window.TelePortCatalog.init === "function") {
+            await window.TelePortCatalog.init();
           }
-          const r = await wishlistFetchInflightPromise;
-          if (!r || !Array.isArray(r.items) || String(chatId || "") !== curCid) {
-            return { ok: false, changed: false, fromCache: false };
+          const isOffline = Boolean(
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          );
+          if (!isOffline && typeof window.TelePortCatalog.pullUserStateOnce === "function") {
+            await window.TelePortCatalog.pullUserStateOnce(Boolean(options.forceRefresh)).catch(() => null);
           }
-          const allItems = r.items;
-          const folders = Array.isArray(r.folders) ? r.folders : [];
-          state.cachedWishlistItems = allItems;
-          state.cachedWishlistFolders = folders;
+          const allItems = typeof syncWishlistFromTelePortV1Client === "function"
+            ? syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true })
+            : [];
           wishlistCacheLoadedAt = Date.now();
-          wishlistCacheChatId = curCid;
-          writePersistedWishlistSwrClient(curCid, allItems, folders);
-          syncSavedKeysFromWishlistItemsClient(allItems);
-          const nextSig = computeWishlistSignatureClient(allItems, folders);
+          wishlistCacheChatId = String(chatId || "v1");
+          const nextSig = computeWishlistSignatureClient(allItems, []);
           const changed = nextSig !== prevSig;
           if (changed && typeof options.onUpdated === "function") {
-            options.onUpdated(allItems, folders);
+            options.onUpdated(allItems, []);
           }
           return { ok: true, changed, fromCache: false };
         } catch (_e) {
@@ -1911,126 +1909,78 @@
           window.notifyTvSyncViewChangedClient("wishlist", { refId: state.wlFolder || "root" });
         }
         const root = document.getElementById("appRoot");
-        if (!state.isAuthenticated) {
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl) {
           root.innerHTML = '<div class="section">' +
             '<div class="panel-box" style="border-color:rgba(14,165,233,0.4)">' +
               '<div class="section-title"><span>🔒 Merkliste im Gast-Modus nicht verfügbar</span></div>' +
               '<p style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-bottom:12px">' +
-                'Melde dich an, um deine persönliche Merkliste und eigene Playlisten dauerhaft über alle Geräte (Handy, Browser & Fernseher) zu synchronisieren.' +
+                'Richte dein TelePort-V1-Gerät ein oder melde dich an, um deine Ende-zu-Ende-verschlüsselte Merkliste über alle Geräte zu synchronisieren.' +
               '</p>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                '<button class="btn blue" onclick="openAccountModal()">🔐 Jetzt anmelden</button>' +
+                '<button class="btn blue" onclick="openAccountModal()">🔐 Jetzt einrichten / anmelden</button>' +
                 '<button class="btn" onclick="goHome()">🏠 Zurück zum Katalog</button>' +
               '</div>' +
             '</div>' +
           '</div>';
           return;
         }
-        const curCid = String(chatId || "");
-        let hasWarmWishlistForUser =
-          wishlistCacheLoadedAt > 0 &&
-          wishlistCacheChatId === curCid &&
-          Array.isArray(state.cachedWishlistItems);
-        let hydratedFromStorage = false;
-        if (!forceRefresh && !hasWarmWishlistForUser) {
-          const stored = readPersistedWishlistSwrClient(curCid);
-          if (stored) {
-            state.cachedWishlistItems = stored.items;
-            state.cachedWishlistFolders = Array.isArray(stored.folders) ? stored.folders : [];
-            wishlistCacheChatId = curCid;
-            wishlistCacheLoadedAt = Number(stored.ts) || 0;
-            hasWarmWishlistForUser = true;
-            hydratedFromStorage = true;
-          }
-        }
-        const isFreshWishlistCache = hasWarmWishlistForUser && (Date.now() - wishlistCacheLoadedAt) < WISHLIST_FRESH_TTL_MS;
-        if (!forceRefresh && isFreshWishlistCache) {
-          renderWishlistViewDomOnly();
-          return;
-        }
-        const canInstantSwr = !forceRefresh && hasWarmWishlistForUser;
-        const prevSig = canInstantSwr
-          ? JSON.stringify([state.cachedWishlistItems.length, (state.cachedWishlistFolders || []).length, state.cachedWishlistItems.map(it => it && (it.uid || it.tmdbId || "") + ":" + (it.folderId || ""))])
-          : "";
-        if (canInstantSwr) {
+
+        const hasLocalV1Items = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.getActiveWatchlist === "function" &&
+          typeof syncWishlistFromTelePortV1Client === "function"
+        );
+        if (hasLocalV1Items) {
+          syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
           renderWishlistViewDomOnly();
         } else {
-          setBusyState(true, "💾 Lade Merkliste & Custom Playlisten...");
+          setBusyState(true, "💾 Lade E2E-Merkliste...");
         }
+
         try {
-          if (!wishlistFetchInflightPromise || wishlistFetchInflightChatId !== curCid) {
-            const reqCid = curCid;
-            wishlistFetchInflightChatId = reqCid;
-            wishlistFetchInflightPromise = apiFetchJson(API_BASE + "/wishlist").finally(() => {
-              if (wishlistFetchInflightChatId === reqCid) {
-                wishlistFetchInflightPromise = null;
-                wishlistFetchInflightChatId = "";
-              }
-            });
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.init === "function") {
+            await window.TelePortCatalog.init();
           }
-          const r = await wishlistFetchInflightPromise;
-          if (!r || !r.ok || String(chatId || "") !== curCid) return;
-          const allItems = r.items || [];
-          const folders = r.folders || [];
-          state.cachedWishlistItems = allItems;
-          state.cachedWishlistFolders = folders;
+          const isOffline = Boolean(
+            window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          );
+          if (!isOffline && window.TelePortCatalog && typeof window.TelePortCatalog.pullUserStateOnce === "function") {
+            await window.TelePortCatalog.pullUserStateOnce(Boolean(forceRefresh)).catch(() => null);
+          }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
+          }
           wishlistCacheLoadedAt = Date.now();
-          wishlistCacheChatId = curCid;
-          writePersistedWishlistSwrClient(curCid, allItems, folders);
-
-          savedKeysSet.clear();
-          allItems.forEach(it => {
-            if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
-            else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
-            else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
-              savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
-            }
-          });
-          if (state.isAuthenticated && chatId && chatId !== "guest") {
-            savedKeysHydratedChatId = String(chatId);
-          }
-
+          wishlistCacheChatId = String(chatId || "v1");
           const isStillWishlistView = (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq) && state.currentView === "wishlist";
-          if (!isStillWishlistView) return;
-
-          if (!canInstantSwr) {
+          if (isStillWishlistView) {
             renderWishlistViewDomOnly();
-          } else {
-            const nextSig = JSON.stringify([allItems.length, folders.length, allItems.map(it => it && (it.uid || it.tmdbId || "") + ":" + (it.folderId || ""))]);
-            if (nextSig !== prevSig) {
-              renderWishlistViewDomOnly();
-            }
           }
-        } catch (_swrErr) {
-          if (!canInstantSwr && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) throw _swrErr;
+        } catch (_wlErr) {
+          if (!hasLocalV1Items && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) {
+            showHudToast("⚠️ Merkliste konnte nicht geladen werden.");
+          }
         } finally {
-          if (!canInstantSwr && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) {
+          if (!hasLocalV1Items && (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq)) {
             setBusyState(false);
           }
         }
       }
 
       function commitLocalWishlistCacheMutationClient(nextItems, nextFolders) {
-        const curCid = String(chatId || "");
+        const curCid = String(chatId || "v1");
         const itemsArr = Array.isArray(nextItems) ? nextItems : [];
         const foldersArr = Array.isArray(nextFolders) ? nextFolders : [];
         state.cachedWishlistItems = itemsArr;
         state.cachedWishlistFolders = foldersArr;
         wishlistCacheLoadedAt = Date.now();
         wishlistCacheChatId = curCid;
-        writePersistedWishlistSwrClient(curCid, itemsArr, foldersArr);
-        savedKeysSet.clear();
-        itemsArr.forEach(it => {
-          if (!it) return;
-          if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
-          else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
-          else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
-            savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
-          }
-        });
-        if (state.isAuthenticated && chatId && chatId !== "guest") {
-          savedKeysHydratedChatId = curCid;
-        }
+        syncSavedKeysFromWishlistItemsClient(itemsArr);
         if (state.currentView === "wishlist") {
           renderWishlistViewDomOnly();
         }
@@ -2060,8 +2010,10 @@
           }
           const already = state.cachedWishlistItems.some(it => it && it.contentType === contentType && String(it.tmdbId) === idStr);
           if (already) return;
+          const canonicalUid = typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(normType, idStr) : ((normType === "s" ? "tv_" : "m_") + idStr);
           const newEntry = {
-            uid: normType + "_" + idStr,
+            uid: canonicalUid,
+            media_id: canonicalUid,
             contentType,
             tmdbId: Number(idStr) || idStr,
             folderId: contentType === "series" ? "cat_series" : "cat_movies",
@@ -2271,21 +2223,50 @@
       }
 
       async function deleteSavedUid(uid) {
-        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl || wishlistFolderMutationInFlight) return;
         wishlistFolderMutationInFlight = true;
         try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "delete_uid", uid }) });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Eintrag konnte nicht entfernt werden."));
-            return;
+          const matched = (Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : [])
+            .find(i => i && (String(i.uid) === String(uid) || String(i.media_id) === String(uid))) || null;
+          const rawTargetId = matched
+            ? (matched.media_id || ((matched.contentType === "series" ? "tv_" : "m_") + matched.tmdbId))
+            : String(uid || "");
+          const canonicalMediaId = typeof toCanonicalMediaIdClient === "function"
+            ? toCanonicalMediaIdClient(rawTargetId)
+            : rawTargetId;
+          const isTv = canonicalMediaId.startsWith("tv_") || (matched && matched.contentType === "series");
+          const tmdbNum = Number(
+            (matched && matched.tmdbId) ||
+            canonicalMediaId.replace(/^(?:m|s|tv)_/i, "") ||
+            0
+          );
+          const isLocalZeroWorker = Boolean(
+            window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          );
+          if (!window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
+            throw new Error("TelePortCatalog nicht verfügbar");
           }
-          if (Array.isArray(state.cachedWishlistItems)) {
-            const nextItems = state.cachedWishlistItems.filter(i => i && String(i.uid) !== String(uid));
-            commitLocalWishlistCacheMutationClient(nextItems, state.cachedWishlistFolders || []);
-            return;
+          await window.TelePortCatalog.setWatchlistItem({
+            media_id: canonicalMediaId,
+            is_deleted: 1,
+            item: {
+              title: String((matched && matched.title) || ""),
+              media_type: isTv ? "tv" : "movie",
+              tmdb_id: tmdbNum || undefined
+            }
+          }, !isLocalZeroWorker);
+          if (tmdbNum && typeof syncCardWishlistBadgeInDom === "function") {
+            syncCardWishlistBadgeInDom(isTv ? "s" : "m", tmdbNum, false, false);
           }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            syncWishlistFromTelePortV1Client();
+          }
+          showHudToast("🗑️ Aus Merkliste entfernt");
         } catch (err) {
           showHudToast("⚠️ " + (err?.message || "Eintrag konnte nicht entfernt werden."));
         } finally {

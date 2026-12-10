@@ -962,9 +962,12 @@ async function handleTeleportStreamFetch(event, url) {
             controller.enqueue(slice);
             cursor += slice.byteLength;
           }
-          if (slice.byteLength < nextLen || cursor >= endExclusive) {
+          if (cursor >= endExclusive) {
             releaseStreamGateOnce();
             controller.close();
+          } else if (slice.byteLength < nextLen) {
+            releaseStreamGateOnce();
+            controller.error(new Error("Short read on stream range at offset " + cursor));
           }
         } catch (err) {
           releaseStreamGateOnce();

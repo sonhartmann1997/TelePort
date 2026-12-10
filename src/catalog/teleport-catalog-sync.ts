@@ -804,10 +804,25 @@ function makeWatchlistKey(profileId: string, mediaId: string): string {
   return `${profileId}:${mediaId}`;
 }
 
+export function canonicalizeMediaId(mediaId: string): string {
+  const raw = String(mediaId || '').trim();
+  const seriesMatch = raw.match(/^(?:s|tv)_(\d+)$/i);
+  if (seriesMatch) return `tv_${seriesMatch[1]}`;
+  const movieMatch = raw.match(/^m_(\d+)$/i);
+  if (movieMatch) return `m_${movieMatch[1]}`;
+  return raw;
+}
+
+export function getLegacySeriesAliasMediaId(mediaId: string): string | null {
+  const canonical = canonicalizeMediaId(mediaId);
+  const tvMatch = canonical.match(/^tv_(\d+)$/i);
+  return tvMatch ? `s_${tvMatch[1]}` : null;
+}
+
 export function buildMediaId(mediaType: MediaType | 'm' | 's', tmdbId: number | string): string {
   const prefix = mediaType === 'tv' || mediaType === 's' ? 'tv' : 'm';
   const cleanId = String(tmdbId || '').trim();
-  if (/^(?:m|s|tv)_\d+$/i.test(cleanId)) return cleanId;
+  if (/^(?:m|s|tv)_\d+$/i.test(cleanId)) return canonicalizeMediaId(cleanId);
   return `${prefix}_${cleanId}`;
 }
 
@@ -2130,6 +2145,15 @@ export class TelePortCatalogSyncEngine {
       })
     );
 
+    type RawEncryptedSourceRow = {
+      media_id?: string;
+      season?: number;
+      episode?: number;
+      revision_id?: number;
+      key_version?: number;
+      encrypted_sources_b64u?: string;
+    };
+
     const raw = (await res.json().catch(() => null)) as {
       ok?: boolean;
       error?: string;
@@ -2139,14 +2163,9 @@ export class TelePortCatalogSyncEngine {
       revision_id?: number;
       key_version?: number;
       encrypted_sources_b64u?: string;
-      row?: {
-        media_id?: string;
-        season?: number;
-        episode?: number;
-        revision_id?: number;
-        key_version?: number;
-        encrypted_sources_b64u?: string;
-      };
+      row?: RawEncryptedSourceRow;
+      items?: RawEncryptedSourceRow[];
+      sources?: RawEncryptedSourceRow[];
     } | null;
 
     if (!res.ok || !raw) {
@@ -2163,70 +2182,148 @@ export class TelePortCatalogSyncEngine {
       };
     }
 
-    const row = raw.row || raw;
-    const encryptedB64u = String(row.encrypted_sources_b64u || '').trim();
-    const kv = Number(row.key_version || this.keyring.getHighestSeenKeyVersion() || 1);
-    const revId = Number(row.revision_id || 0);
-    const resolvedMediaId = String(row.media_id || cleanMediaId);
-    const resolvedSeason = Number(row.season ?? normSeason);
-    const resolvedEpisode = Number(row.episode ?? normEpisode);
+    const candidateRows: RawEncryptedSourceRow[] = [];
+    const listField = Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw.sources)
+        ? raw.sources
+        : [];
+    for (const item of listField) {
+      if (item && typeof item === 'object' && String(item.encrypted_sources_b64u || '').trim()) {
+        candidateRows.push(item);
+      }
+    }
+    if (candidateRows.length === 0) {
+      const single = raw.row || raw;
+      if (single && String(single.encrypted_sources_b64u || '').trim()) {
+        candidateRows.push(single);
+      }
+    }
 
-    if (!encryptedB64u) {
+    if (candidateRows.length === 0) {
       return {
         ok: false,
-        media_id: resolvedMediaId,
-        season: resolvedSeason,
-        episode: resolvedEpisode,
-        revision_id: revId,
-        key_version: kv,
+        media_id: String((raw.row || raw).media_id || cleanMediaId),
+        season: Number((raw.row || raw).season ?? normSeason),
+        episode: Number((raw.row || raw).episode ?? normEpisode),
+        revision_id: Number((raw.row || raw).revision_id || 0),
+        key_version: Number((raw.row || raw).key_version || this.keyring.getHighestSeenKeyVersion() || 1),
         manifest: null,
         selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
         error: 'Keine verschlüsselten Stream-Quellen für diesen Titel gefunden.',
       };
     }
 
-    try {
-      let keyBytes: Uint8Array;
+    const mergedSources: StreamSourceManifestItem[] = [];
+    const seenSourceIds = new Set<string>();
+    let firstManifest: DecryptedSourcesManifest | null = null;
+    let primaryMediaId = cleanMediaId;
+    let primarySeason = normSeason;
+    let primaryEpisode = normEpisode;
+    let primaryRevId = 0;
+    let primaryKv = 1;
+    let lastDecErr: unknown = null;
+
+    for (const row of candidateRows) {
+      const encryptedB64u = String(row.encrypted_sources_b64u || '').trim();
+      if (!encryptedB64u) continue;
+      const kv = Number(row.key_version || this.keyring.getHighestSeenKeyVersion() || 1);
+      const revId = Number(row.revision_id || 0);
+      const rowMediaId = String(row.media_id || cleanMediaId);
+      const rowSeason = Number(row.season ?? normSeason);
+      const rowEpisode = Number(row.episode ?? normEpisode);
+
       try {
-        keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
-      } catch (_missingKey) {
-        await this.keyring.refreshSelfEnvelopes();
-        keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+        let keyBytes: Uint8Array;
+        try {
+          keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+        } catch (_missingKey) {
+          await this.keyring.refreshSelfEnvelopes();
+          keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+        }
+
+        const aadIdCandidates: string[] = [rowMediaId];
+        const canonicalRowId = canonicalizeMediaId(rowMediaId);
+        const legacyRowId = getLegacySeriesAliasMediaId(canonicalRowId);
+        if (canonicalRowId && !aadIdCandidates.includes(canonicalRowId)) aadIdCandidates.push(canonicalRowId);
+        if (legacyRowId && !aadIdCandidates.includes(legacyRowId)) aadIdCandidates.push(legacyRowId);
+        if (cleanMediaId && !aadIdCandidates.includes(cleanMediaId)) aadIdCandidates.push(cleanMediaId);
+
+        let manifest: DecryptedSourcesManifest | null = null;
+        let decryptErr: unknown = null;
+        for (const aadMediaId of aadIdCandidates) {
+          try {
+            const aad = buildSourcesAad(aadMediaId, rowSeason, rowEpisode, kv);
+            manifest = await decryptGcmJson<DecryptedSourcesManifest>(
+              keyBytes,
+              encryptedB64u,
+              aad
+            );
+            break;
+          } catch (e) {
+            decryptErr = e;
+          }
+        }
+        if (!manifest) {
+          throw decryptErr || new Error('Entschlüsselung fehlgeschlagen.');
+        }
+
+        if (!firstManifest) {
+          firstManifest = manifest;
+          primaryMediaId = rowMediaId;
+          primarySeason = rowSeason;
+          primaryEpisode = rowEpisode;
+          primaryRevId = revId;
+          primaryKv = kv;
+        }
+        for (const src of manifest.sources || []) {
+          if (!src) continue;
+          const sid = String(src.source_id || '').trim();
+          if (sid) {
+            if (seenSourceIds.has(sid)) continue;
+            seenSourceIds.add(sid);
+          }
+          mergedSources.push(src);
+        }
+      } catch (decErr) {
+        lastDecErr = decErr;
       }
+    }
 
-      const aad = buildSourcesAad(resolvedMediaId, resolvedSeason, resolvedEpisode, kv);
-      const manifest = await decryptGcmJson<DecryptedSourcesManifest>(
-        keyBytes,
-        encryptedB64u,
-        aad
-      );
-
-      const selection = selectPreferredStreamSource(manifest.sources || [], prefs);
-
-      return {
-        ok: true,
-        media_id: resolvedMediaId,
-        season: resolvedSeason,
-        episode: resolvedEpisode,
-        revision_id: revId,
-        key_version: kv,
-        manifest,
-        selection,
-      };
-    } catch (decErr) {
-      const msg = decErr instanceof Error ? decErr.message : String(decErr || 'Entschlüsselung fehlgeschlagen.');
+    if (!firstManifest) {
+      const msg =
+        lastDecErr instanceof Error
+          ? lastDecErr.message
+          : String(lastDecErr || 'Entschlüsselung fehlgeschlagen.');
       return {
         ok: false,
-        media_id: resolvedMediaId,
-        season: resolvedSeason,
-        episode: resolvedEpisode,
-        revision_id: revId,
-        key_version: kv,
+        media_id: primaryMediaId,
+        season: primarySeason,
+        episode: primaryEpisode,
+        revision_id: primaryRevId,
+        key_version: primaryKv,
         manifest: null,
         selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
         error: translateDeviceErrorToGerman(msg),
       };
     }
+
+    const combinedManifest: DecryptedSourcesManifest = {
+      ...firstManifest,
+      sources: mergedSources,
+    };
+    const selection = selectPreferredStreamSource(mergedSources, prefs);
+
+    return {
+      ok: true,
+      media_id: primaryMediaId,
+      season: primarySeason,
+      episode: primaryEpisode,
+      revision_id: primaryRevId,
+      key_version: primaryKv,
+      manifest: combinedManifest,
+      selection,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -2264,6 +2361,28 @@ export class TelePortCatalogSyncEngine {
    * Also pre-encrypts the E2E envelope in the background so `pagehide`/`visibilitychange`
    * can flush synchronously via `fetch(..., { keepalive: true })`.
    */
+  private resolveWatchProgressRecordWithAlias(
+    mediaId: string,
+    season = 0,
+    episode = 0,
+    profileId = 'default'
+  ): WatchProgressRecord | null {
+    const canonicalId = canonicalizeMediaId(mediaId);
+    const canonicalRec =
+      this.progressMap.get(makeProgressKey(profileId, canonicalId, season, episode)) || null;
+    const legacyAliasId = getLegacySeriesAliasMediaId(canonicalId);
+    const legacyRec = legacyAliasId
+      ? this.progressMap.get(makeProgressKey(profileId, legacyAliasId, season, episode)) || null
+      : null;
+
+    if (canonicalRec && legacyRec) {
+      return Number(legacyRec.updated_at || 0) > Number(canonicalRec.updated_at || 0)
+        ? legacyRec
+        : canonicalRec;
+    }
+    return canonicalRec || legacyRec;
+  }
+
   public async saveLocalWatchProgress(
     params: {
       media_id: string;
@@ -2282,7 +2401,7 @@ export class TelePortCatalogSyncEngine {
   ): Promise<WatchProgressRecord | null> {
     await this.init();
     const profileId = String(params.profile_id || 'default');
-    const mediaId = String(params.media_id || '').trim();
+    const mediaId = canonicalizeMediaId(params.media_id);
     if (!mediaId) return null;
 
     const season = Number.isFinite(Number(params.season)) ? Math.max(0, Math.floor(Number(params.season))) : 0;
@@ -2292,12 +2411,20 @@ export class TelePortCatalogSyncEngine {
     const nowMs = Date.now();
     const lastWrite = this.lastLocalProgressWriteMs.get(progressKey) || 0;
     if (!forceImmediate && nowMs - lastWrite < LOCAL_PROGRESS_SAVE_INTERVAL_MS) {
-      return this.progressMap.get(progressKey) || null;
+      return this.resolveWatchProgressRecordWithAlias(mediaId, season, episode, profileId);
     }
     this.lastLocalProgressWriteMs.set(progressKey, nowMs);
 
-    const existing = this.progressMap.get(progressKey);
-    const updatedAt = this.keyring.getServerNowMs();
+    const existingCanonical = this.progressMap.get(progressKey);
+    const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
+    const legacyKey = legacyAliasId ? makeProgressKey(profileId, legacyAliasId, season, episode) : '';
+    const existingLegacy = legacyKey ? this.progressMap.get(legacyKey) : undefined;
+    const existing = existingCanonical || existingLegacy;
+    const updatedAt = Math.max(
+      this.keyring.getServerNowMs(),
+      Number(existingCanonical?.updated_at || 0) + 1,
+      Number(existingLegacy?.updated_at || 0) + 1
+    );
     const durationSec = Math.max(0, Number(params.duration_sec || 0));
     const positionSec = Math.max(0, Number(params.position_sec || 0));
     const computedCompleted =
@@ -2322,8 +2449,8 @@ export class TelePortCatalogSyncEngine {
       media_id: mediaId,
       season,
       episode,
-      revision_id: existing?.revision_id ?? 0,
-      key_version: this.keyring.getHighestSeenKeyVersion() || existing?.key_version || 1,
+      revision_id: existingCanonical?.revision_id ?? 0,
+      key_version: this.keyring.getHighestSeenKeyVersion() || existingCanonical?.key_version || 1,
       updated_at: updatedAt,
       state: statePayload,
       dirty: true,
@@ -2355,6 +2482,10 @@ export class TelePortCatalogSyncEngine {
 
     this.progressMap.set(progressKey, record);
     await this.storage.put<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+    if (existingLegacy && legacyKey && existingLegacy.revision_id === 0) {
+      this.progressMap.delete(legacyKey);
+      await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
+    }
     return record;
   }
 
@@ -2364,11 +2495,32 @@ export class TelePortCatalogSyncEngine {
     episode = 0,
     profileId = 'default'
   ): WatchProgressRecord | null {
-    return this.progressMap.get(makeProgressKey(profileId, mediaId, season, episode)) || null;
+    return this.resolveWatchProgressRecordWithAlias(mediaId, season, episode, profileId);
   }
 
   public getAllWatchProgress(): WatchProgressRecord[] {
-    return Array.from(this.progressMap.values()).sort((a, b) => b.updated_at - a.updated_at);
+    const dedupByCanonical = new Map<string, WatchProgressRecord>();
+    for (const rec of this.progressMap.values()) {
+      if (!rec) continue;
+      const canonicalId = canonicalizeMediaId(rec.media_id);
+      const dedupKey = makeProgressKey(rec.profile_id, canonicalId, rec.season, rec.episode);
+      const prev = dedupByCanonical.get(dedupKey);
+      if (!prev) {
+        dedupByCanonical.set(dedupKey, rec);
+        continue;
+      }
+      const rTs = Number(rec.updated_at || 0);
+      const pTs = Number(prev.updated_at || 0);
+      if (rTs > pTs || (rTs === pTs && rec.media_id === canonicalId && prev.media_id !== canonicalId)) {
+        dedupByCanonical.set(dedupKey, rec);
+      }
+    }
+    return Array.from(dedupByCanonical.values())
+      .map((rec) => {
+        const canonicalId = canonicalizeMediaId(rec.media_id);
+        return rec.media_id === canonicalId ? rec : { ...rec, media_id: canonicalId };
+      })
+      .sort((a, b) => b.updated_at - a.updated_at);
   }
 
   /**
@@ -2745,6 +2897,36 @@ export class TelePortCatalogSyncEngine {
   // Watchlist (Local IndexedDB + E2E Sync + OCC LWW-Merge)
   // --------------------------------------------------------------------------
 
+  private resolveWatchlistRecordWithAlias(
+    mediaId: string,
+    profileId = 'default'
+  ): WatchlistRecord | null {
+    const canonicalId = canonicalizeMediaId(mediaId);
+    const canonicalRec = this.watchlistMap.get(makeWatchlistKey(profileId, canonicalId)) || null;
+    const legacyAliasId = getLegacySeriesAliasMediaId(canonicalId);
+    const legacyRec = legacyAliasId
+      ? this.watchlistMap.get(makeWatchlistKey(profileId, legacyAliasId)) || null
+      : null;
+
+    if (canonicalRec && legacyRec) {
+      return Number(legacyRec.updated_at || 0) > Number(canonicalRec.updated_at || 0)
+        ? legacyRec
+        : canonicalRec;
+    }
+    return canonicalRec || legacyRec;
+  }
+
+  private emitWatchlistUpdatedEvent(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent('tp:v1-watchlist-updated', {
+          detail: { watchlistCount: this.getActiveWatchlist().length },
+        })
+      );
+    } catch (_e) {}
+  }
+
   public async setWatchlistItem(
     params: {
       media_id: string;
@@ -2756,18 +2938,27 @@ export class TelePortCatalogSyncEngine {
   ): Promise<WatchlistRecord> {
     await this.init();
     const profileId = String(params.profile_id || 'default');
-    const mediaId = String(params.media_id || '').trim();
+    const mediaId = canonicalizeMediaId(params.media_id);
     const key = makeWatchlistKey(profileId, mediaId);
-    const existing = this.watchlistMap.get(key);
-    const nowMs = this.keyring.getServerNowMs();
+    const existingCanonical = this.watchlistMap.get(key);
+    const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
+    const legacyKey = legacyAliasId ? makeWatchlistKey(profileId, legacyAliasId) : '';
+    const existingLegacy = legacyKey ? this.watchlistMap.get(legacyKey) : undefined;
+    const existing = existingCanonical || existingLegacy;
+    const nowMs = Math.max(
+      this.keyring.getServerNowMs(),
+      Number(existingCanonical?.updated_at || 0) + 1,
+      Number(existingLegacy?.updated_at || 0) + 1
+    );
 
+    const parsedTmdbId = Number(mediaId.replace(/^(?:m|s|tv)_/i, '') || 0);
     const mergedItem: WatchlistItemPayload = {
       title: String(params.item.title || existing?.item.title || ''),
       media_type:
         params.item.media_type ||
         existing?.item.media_type ||
-        (mediaId.startsWith('s_') || mediaId.startsWith('tv_') ? 'tv' : 'movie'),
-      tmdb_id: params.item.tmdb_id ?? existing?.item.tmdb_id,
+        (mediaId.startsWith('tv_') || mediaId.startsWith('s_') ? 'tv' : 'movie'),
+      tmdb_id: params.item.tmdb_id ?? existing?.item.tmdb_id ?? (parsedTmdbId > 0 ? parsedTmdbId : undefined),
       year: params.item.year ?? existing?.item.year,
       poster_path: params.item.poster_path ?? existing?.item.poster_path,
       vote_average: params.item.vote_average ?? existing?.item.vote_average,
@@ -2780,8 +2971,8 @@ export class TelePortCatalogSyncEngine {
       watchlist_key: key,
       profile_id: profileId,
       media_id: mediaId,
-      revision_id: existing?.revision_id ?? 0,
-      key_version: this.keyring.getHighestSeenKeyVersion() || existing?.key_version || 1,
+      revision_id: existingCanonical?.revision_id ?? 0,
+      key_version: this.keyring.getHighestSeenKeyVersion() || existingCanonical?.key_version || 1,
       is_deleted: params.is_deleted,
       updated_at: nowMs,
       item: mergedItem,
@@ -2810,6 +3001,13 @@ export class TelePortCatalogSyncEngine {
     this.watchlistMap.set(key, record);
     await this.storage.put<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST, record);
 
+    if (existingLegacy && legacyKey && existingLegacy.revision_id === 0) {
+      this.watchlistMap.delete(legacyKey);
+      await this.storage.delete(CATALOG_IDB_STORES.WATCHLIST, legacyKey);
+    }
+
+    this.emitWatchlistUpdatedEvent();
+
     if (syncNow && this.workerReachable !== false && !this.isLocalZeroWorkerEnvironment()) {
       void this.syncSingleWatchlistRecord(record).catch(() => {});
     }
@@ -2822,12 +3020,12 @@ export class TelePortCatalogSyncEngine {
     profileId = 'default'
   ): Promise<{ saved: boolean; record: WatchlistRecord }> {
     await this.init();
-    const existing = this.watchlistMap.get(makeWatchlistKey(profileId, mediaId));
-    const currentlySaved = Boolean(existing && existing.is_deleted === 0);
+    const canonicalId = canonicalizeMediaId(mediaId);
+    const currentlySaved = this.isInWatchlist(canonicalId, profileId);
     const nextDeleted: 0 | 1 = currentlySaved ? 1 : 0;
     const record = await this.setWatchlistItem(
       {
-        media_id: mediaId,
+        media_id: canonicalId,
         is_deleted: nextDeleted,
         item: itemMeta,
         profile_id: profileId,
@@ -2838,13 +3036,32 @@ export class TelePortCatalogSyncEngine {
   }
 
   public isInWatchlist(mediaId: string, profileId = 'default'): boolean {
-    const rec = this.watchlistMap.get(makeWatchlistKey(profileId, mediaId));
+    const rec = this.resolveWatchlistRecordWithAlias(mediaId, profileId);
     return Boolean(rec && rec.is_deleted === 0);
   }
 
   public getActiveWatchlist(profileId = 'default'): WatchlistRecord[] {
-    return Array.from(this.watchlistMap.values())
-      .filter((w) => w.profile_id === profileId && w.is_deleted === 0)
+    const dedupByCanonical = new Map<string, WatchlistRecord>();
+    for (const w of this.watchlistMap.values()) {
+      if (!w || w.profile_id !== profileId) continue;
+      const canonicalId = canonicalizeMediaId(w.media_id);
+      const prev = dedupByCanonical.get(canonicalId);
+      if (!prev) {
+        dedupByCanonical.set(canonicalId, w);
+        continue;
+      }
+      const wTs = Number(w.updated_at || 0);
+      const prevTs = Number(prev.updated_at || 0);
+      if (wTs > prevTs || (wTs === prevTs && w.media_id === canonicalId && prev.media_id !== canonicalId)) {
+        dedupByCanonical.set(canonicalId, w);
+      }
+    }
+    return Array.from(dedupByCanonical.values())
+      .filter((w) => w.is_deleted === 0)
+      .map((w) => {
+        const canonicalId = canonicalizeMediaId(w.media_id);
+        return w.media_id === canonicalId ? w : { ...w, media_id: canonicalId };
+      })
       .sort((a, b) => b.updated_at - a.updated_at);
   }
 
@@ -2966,6 +3183,7 @@ export class TelePortCatalogSyncEngine {
             record.pending_encrypted_b64u = undefined;
             this.watchlistMap.set(record.watchlist_key, record);
             await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
+            this.emitWatchlistUpdatedEvent();
             return true;
           }
 
@@ -3130,23 +3348,42 @@ export class TelePortCatalogSyncEngine {
 
     const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
     for (const row of watchlistRows) {
-      if (!row || !row.media_id || !row.encrypted_item_b64u) continue;
+      if (!row || !row.media_id) continue;
+      const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
+      if (!row.encrypted_item_b64u && isDel !== 1) continue;
       const profileId = String(row.profile_id || 'default');
       const kv = Number(row.key_version || 1);
       const revId = Number(row.revision_id || 0);
       if (revId > maxRev) maxRev = revId;
 
       try {
-        const aad = buildWatchlistAad(userHash, profileId, row.media_id, kv);
-        const decrypted = await decryptGcmJson<WatchlistItemPayload>(
-          userKey,
-          row.encrypted_item_b64u,
-          aad
-        );
         const key = makeWatchlistKey(profileId, row.media_id);
         const local = this.watchlistMap.get(key);
+        let decrypted: WatchlistItemPayload;
+        if (row.encrypted_item_b64u) {
+          const aad = buildWatchlistAad(userHash, profileId, row.media_id, kv);
+          decrypted = await decryptGcmJson<WatchlistItemPayload>(
+            userKey,
+            row.encrypted_item_b64u,
+            aad
+          );
+        } else {
+          const fallbackTs = Number(row.updated_at || Date.now());
+          const parsedTmdbId = Number(String(row.media_id).replace(/^(?:m|s|tv)_/i, '') || 0);
+          decrypted = local?.item
+            ? { ...local.item, updated_at: fallbackTs }
+            : {
+                title: '',
+                media_type:
+                  String(row.media_id).startsWith('tv_') || String(row.media_id).startsWith('s_')
+                    ? 'tv'
+                    : 'movie',
+                tmdb_id: parsedTmdbId > 0 ? parsedTmdbId : undefined,
+                added_at: fallbackTs,
+                updated_at: fallbackTs,
+              };
+        }
         const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
-        const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
 
         const shouldApplyServerWatchlist =
           !local ||
@@ -3185,6 +3422,9 @@ export class TelePortCatalogSyncEngine {
     }
 
     this.userStateSyncedOnce = true;
+    if (watchlistMerged > 0) {
+      this.emitWatchlistUpdatedEvent();
+    }
     return { ok: true, progressMerged, watchlistMerged };
   }
 

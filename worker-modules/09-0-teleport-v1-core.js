@@ -630,7 +630,10 @@ async function tpV1ResolveActiveBotUsername(env) {
       }
     }
   } catch {}
-  return tpV1BotUsernameCache.username || envFallback;
+  return (
+    (tpV1BotUsernameCache.tokenSig === tokenPrefix ? tpV1BotUsernameCache.username : "") ||
+    envFallback
+  );
 }
 
 function tpV1EvaluateSeriesScrapingBudget(userHash, mediaId) {
@@ -1288,12 +1291,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .toUpperCase();
     const wrappedUserKey = String(body?.wrapped_user_key_b64u || "").trim();
     let wrappedAppKeysMap = {};
-    if (body?.wrapped_app_keys && typeof body.wrapped_app_keys === "object") {
+    if (body?.wrapped_app_keys && typeof body.wrapped_app_keys === "object" && !Array.isArray(body.wrapped_app_keys)) {
       wrappedAppKeysMap = body.wrapped_app_keys;
+    } else if (
+      body?.wrapped_app_keys_b64u &&
+      typeof body.wrapped_app_keys_b64u === "object" &&
+      !Array.isArray(body.wrapped_app_keys_b64u)
+    ) {
+      wrappedAppKeysMap = body.wrapped_app_keys_b64u;
     } else if (typeof body?.wrapped_app_keys_b64u === "string" && body.wrapped_app_keys_b64u) {
       try {
         const parsed = JSON.parse(body.wrapped_app_keys_b64u);
-        if (parsed && typeof parsed === "object") wrappedAppKeysMap = parsed;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          wrappedAppKeysMap = parsed;
+        }
       } catch {
         wrappedAppKeysMap = { [String(caller.current_key_version)]: body.wrapped_app_keys_b64u };
       }
@@ -1356,7 +1367,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         403
       );
     }
-    if (Number(quotaRow?.recent_revocations || 0) > TP_V1_MAX_REVOCATIONS_30D) {
+    if (Number(quotaRow?.recent_revocations || 0) >= TP_V1_MAX_REVOCATIONS_30D) {
       return tpV1JsonResponse(
         request,
         url,
@@ -1659,6 +1670,51 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .bind(now, String(ticket.uh), String(ticket.did))
       .run();
 
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const activeEnvsRes = await rawDb
+      .prepare(
+        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active' ORDER BY key_version ASC"
+      )
+      .bind(row.user_hash, row.device_id)
+      .all();
+
+    const envByVersion = new Map();
+    for (const envRow of activeEnvsRes?.results || []) {
+      const kv = Number(envRow.key_version || 0);
+      const wrapped = String(envRow.wrapped_app_key_b64u || "").trim();
+      if (!Number.isInteger(kv) || kv <= 0 || !wrapped) continue;
+      const existing = envByVersion.get(kv);
+      // Prefer exact device_id envelope over wildcard '*'
+      if (!existing || (existing.device_id === "*" && envRow.device_id === row.device_id)) {
+        envByVersion.set(kv, {
+          device_id: String(envRow.device_id || row.device_id),
+          key_version: kv,
+          status: String(envRow.status || "active"),
+          wrapped_app_key_b64u: wrapped,
+          updated_at: Number(envRow.updated_at || 0),
+        });
+      }
+    }
+    const currentKeyVer = Number(row.current_key_version || 1);
+    if (!envByVersion.has(currentKeyVer) && String(row.wrapped_app_key_b64u || "").trim()) {
+      envByVersion.set(currentKeyVer, {
+        device_id: row.device_id,
+        key_version: currentKeyVer,
+        status: "active",
+        wrapped_app_key_b64u: String(row.wrapped_app_key_b64u).trim(),
+        updated_at: now,
+      });
+    }
+    const envelopesList = Array.from(envByVersion.values()).sort(
+      (a, b) => a.key_version - b.key_version
+    );
+    const wrappedAppKeysMap = {};
+    for (const envItem of envelopesList) {
+      wrappedAppKeysMap[String(envItem.key_version)] = envItem.wrapped_app_key_b64u;
+    }
+    const currentWrappedAppKey =
+      wrappedAppKeysMap[String(currentKeyVer)] || String(row.wrapped_app_key_b64u || "").trim();
+
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: row.user_hash,
@@ -1675,10 +1731,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       device_id: row.device_id,
       role: row.role,
       db_epoch_id: row.db_epoch_id || "",
-      current_key_version: Number(row.current_key_version || 1),
+      current_key_version: currentKeyVer,
       min_write_key_version: Number(row.min_write_key_version || 1),
       wrapped_user_key_b64u: row.wrapped_user_key_b64u,
-      wrapped_app_key_b64u: row.wrapped_app_key_b64u || "",
+      wrapped_app_key_b64u: currentWrappedAppKey,
+      wrapped_app_keys: wrappedAppKeysMap,
+      envelopes: envelopesList,
     });
   }
 
@@ -2798,18 +2856,31 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       updated_at: Number(r.updated_at || 0),
     }));
 
+    rows.sort((a, b) => {
+      if (a.season !== b.season) return a.season - b.season;
+      if (a.episode !== b.episode) return a.episode - b.episode;
+      const aExact = a.media_id === mediaId ? 1 : 0;
+      const bExact = b.media_id === mediaId ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      if (a.revision_id !== b.revision_id) return b.revision_id - a.revision_id;
+      return b.updated_at - a.updated_at;
+    });
+
+    const singleRow = rows.length === 1 ? rows[0] : null;
+
     return tpV1JsonResponse(request, url, env, {
       ok: true,
-      media_id: mediaId,
+      media_id: singleRow ? singleRow.media_id : mediaId,
+      requested_media_id: mediaId,
       season: seasonParam < 0 ? 0 : seasonParam,
       episode: episodeParam,
       items: rows,
       sources: rows,
-      ...(rows.length === 1
+      ...(singleRow
         ? {
-            revision_id: rows[0].revision_id,
-            key_version: rows[0].key_version,
-            encrypted_sources_b64u: rows[0].encrypted_sources_b64u,
+            revision_id: singleRow.revision_id,
+            key_version: singleRow.key_version,
+            encrypted_sources_b64u: singleRow.encrypted_sources_b64u,
           }
         : {}),
     });
@@ -2973,32 +3044,73 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .bind(caller.user_hash, profileId, sinceRevision)
       .all();
 
-    return tpV1JsonResponse(request, url, env, {
-      ok: true,
-      user_hash: caller.user_hash,
-      profile_id: profileId,
-      db_epoch_id: caller.db_epoch_id,
-      current_key_version: caller.current_key_version,
-      watch_progress: (progressRes?.results || []).map((r) => ({
-        profile_id: String(r.profile_id || "default"),
-        media_id: String(r.media_id),
-        season: Number(r.season || 0),
-        episode: Number(r.episode || 0),
-        revision_id: Number(r.revision_id),
-        key_version: Number(r.key_version),
-        encrypted_state_b64u: String(r.encrypted_state_b64u || ""),
-        updated_at: Number(r.updated_at || 0),
-      })),
-      watchlist: (watchlistRes?.results || []).map((r) => ({
-        profile_id: String(r.profile_id || "default"),
-        media_id: String(r.media_id),
-        revision_id: Number(r.revision_id),
-        key_version: Number(r.key_version),
-        is_deleted: Number(r.is_deleted || 0),
-        encrypted_item_b64u: String(r.encrypted_item_b64u || ""),
-        updated_at: Number(r.updated_at || 0),
-      })),
-    });
+    const progressRows = (progressRes?.results || []).map((r) => ({
+      profile_id: String(r.profile_id || "default"),
+      media_id: String(r.media_id),
+      season: Number(r.season || 0),
+      episode: Number(r.episode || 0),
+      revision_id: Number(r.revision_id),
+      key_version: Number(r.key_version),
+      encrypted_state_b64u: String(r.encrypted_state_b64u || ""),
+      updated_at: Number(r.updated_at || 0),
+    }));
+
+    const watchlistRows = (watchlistRes?.results || []).map((r) => ({
+      profile_id: String(r.profile_id || "default"),
+      media_id: String(r.media_id),
+      revision_id: Number(r.revision_id),
+      key_version: Number(r.key_version),
+      is_deleted: Number(r.is_deleted || 0),
+      encrypted_item_b64u: String(r.encrypted_item_b64u || ""),
+      updated_at: Number(r.updated_at || 0),
+    }));
+
+    let latestRevisionId = sinceRevision;
+    for (const r of progressRows) {
+      if (r.revision_id > latestRevisionId) latestRevisionId = r.revision_id;
+    }
+    for (const r of watchlistRows) {
+      if (r.revision_id > latestRevisionId) latestRevisionId = r.revision_id;
+    }
+
+    const userStateEtag = `W/"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-${latestRevisionId}"`;
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
+    if (
+      progressRows.length === 0 &&
+      watchlistRows.length === 0 &&
+      ifNoneMatch &&
+      (ifNoneMatch === userStateEtag || normIfNoneMatch === userStateEtag.replace(/^W\//, ""))
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": userStateEtag,
+        }),
+      });
+    }
+
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: true,
+        user_hash: caller.user_hash,
+        profile_id: profileId,
+        db_epoch_id: caller.db_epoch_id,
+        current_key_version: caller.current_key_version,
+        latest_revision_id: latestRevisionId,
+        watch_progress: progressRows,
+        watchlist: watchlistRows,
+      },
+      200,
+      {
+        "Cache-Control": "private, no-store",
+        "ETag": userStateEtag,
+      }
+    );
   }
 
   if (
@@ -3130,7 +3242,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         );
       }
 
-      const newRev = serverRev + 1;
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const maxRevRow = await rawDb
+        .prepare(
+          "SELECT MAX(COALESCE((SELECT MAX(revision_id) FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2), 0)) AS max_rev"
+        )
+        .bind(caller.user_hash, profileId)
+        .first();
+      const newRev = Math.max(serverRev, Number(maxRevRow?.max_rev || 0)) + 1;
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
         .prepare(
@@ -3211,7 +3330,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         );
       }
 
-      const newRev = serverRev + 1;
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const maxRevRow = await rawDb
+        .prepare(
+          "SELECT MAX(COALESCE((SELECT MAX(revision_id) FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2), 0)) AS max_rev"
+        )
+        .bind(caller.user_hash, profileId)
+        .first();
+      const newRev = Math.max(serverRev, Number(maxRevRow?.max_rev || 0)) + 1;
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
         .prepare(

@@ -87,7 +87,11 @@
         const vip = String(cardEl.getAttribute("data-card-vip") || "").trim();
         const mediaLabel = String(cardEl.getAttribute("data-card-media-label") || (tc === "s" ? "Serie" : "Film")).trim();
         const wlUid = String(cardEl.getAttribute("data-wl-uid") || "").trim();
-        const isSaved = cardEl.getAttribute("data-card-saved") === "1" || cardEl.classList.contains("card-saved") || (rawKey && typeof savedKeysSet !== "undefined" && savedKeysSet.has(rawKey));
+        const isSaved = cardEl.getAttribute("data-card-saved") === "1" ||
+          cardEl.classList.contains("card-saved") ||
+          (typeof isMediaSavedInWatchlistClient === "function"
+            ? isMediaSavedInWatchlistClient(tc, idNum)
+            : (rawKey && typeof savedKeysSet !== "undefined" && savedKeysSet.has(rawKey)));
         return { tc, id: idNum, key: rawKey, title, year, rating, vip, mediaLabel, wlUid, isSaved };
       }
 

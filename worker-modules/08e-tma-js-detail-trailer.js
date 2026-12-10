@@ -1869,8 +1869,10 @@
             state.genres = type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
           }
           syncSearchGenreSelectDom();
-          if (Array.isArray(res.savedKeys) && !(typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient())) {
-            savedKeysSet = new Set(res.savedKeys);
+          if (typeof syncWishlistFromTelePortV1Client === "function" && window.TelePortCatalog && typeof window.TelePortCatalog.getActiveWatchlist === "function") {
+            syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
+          } else if (Array.isArray(res.savedKeys) && !(typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient())) {
+            savedKeysSet = new Set(res.savedKeys.map(k => (typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(k) : k)));
             if (state.isAuthenticated && chatId && chatId !== "guest") {
               savedKeysHydratedChatId = String(chatId);
             }
@@ -2268,7 +2270,9 @@
         const itemPageNum = Math.max(1, Number(it._pageNum) || defaultPageNum);
         const tc = it.media_type === "tv" ? "s" : it.media_type === "movie" ? "m" : state.type;
         const cardKey = tc + "_" + it.id;
-        const isCardSaved = savedKeysSet.has(cardKey);
+        const isCardSaved = typeof isMediaSavedInWatchlistClient === "function"
+          ? isMediaSavedInWatchlistClient(tc, it.id)
+          : savedKeysSet.has(cardKey);
         const rankHtml = (showTop10Ranks && idx < 10) ? ('<span class="card-rank-badge">#' + (idx + 1) + '</span>') : "";
         const vipQualityText = (vipAllowed && it.vipQuality) ? String(it.vipQuality) : "";
         const vipQualityHtml = vipQualityText
@@ -3539,27 +3543,53 @@
       }
 
       let saveCollectionInFlight = false;
-      async function saveWholeCollectionOrUniverseTma(kind, refId) {
-        if (!state.isAuthenticated) { openAccountModal(); return; }
+      async function saveWholeCollectionOrUniverseTma(kind, _refId) {
+        const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
+          ? isTelePortV1WatchlistAccessAllowedClient()
+          : Boolean(state.isAuthenticated);
+        if (!canUseWl) { openAccountModal(); return; }
         if (saveCollectionInFlight) return;
+        const itemsToSave = Array.isArray(state.items) ? state.items.filter(it => it && it.id) : [];
+        if (itemsToSave.length === 0 || !window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
+          showHudToast("⚠️ Keine Titel zum Speichern geladen.");
+          return;
+        }
         saveCollectionInFlight = true;
-        setBusyState(true, "💾 Speichere " + (kind === "col" ? "Filmreihe" : "Filmuniversum") + " als eigenen Ordner in deiner Merkliste...");
+        const isLocalZeroWorker = Boolean(
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        );
+        setBusyState(true, "💾 Speichere " + (kind === "col" ? "Filmreihe" : "Filmuniversum") + " in deiner E2E-Merkliste...");
         try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              chatId,
-              action: kind === "col" ? "save_collection" : "save_universe",
-              refId
-            })
-          });
-          if (r && r.ok) {
-            if (typeof window.invalidateClientWishlistCache === "function") window.invalidateClientWishlistCache();
-            showHudToast("✅ " + (r.addedCount || 0) + " Filme in Ordner „" + (r.folderName || "") + "“ gespeichert!");
-          } else {
-            showHudToast("⚠️ " + (r?.error || "Speichern fehlgeschlagen."));
+          let addedCount = 0;
+          for (let i = 0; i < itemsToSave.length; i++) {
+            const it = itemsToSave[i];
+            const normType = (it.media_type === "tv" || it.typeCode === "s") ? "s" : "m";
+            const canonicalMediaId = typeof toCanonicalMediaIdClient === "function"
+              ? toCanonicalMediaIdClient(normType, it.id)
+              : ((normType === "s" ? "tv_" : "m_") + it.id);
+            await window.TelePortCatalog.setWatchlistItem({
+              media_id: canonicalMediaId,
+              is_deleted: 0,
+              item: {
+                title: String(it.title || it.name || ("Titel #" + it.id)),
+                media_type: normType === "s" ? "tv" : "movie",
+                tmdb_id: Number(it.id || 0),
+                year: String(it.release_date || it.first_air_date || it.year || "").slice(0, 4),
+                poster_path: String(it.poster_path || it.poster || ""),
+                vote_average: Number(it.vote_average || it.rating || 0) || 0,
+                genres: Array.isArray(it.genres) ? it.genres.join(", ") : String(it.genres || "")
+              }
+            }, !isLocalZeroWorker);
+            if (typeof syncCardWishlistBadgeInDom === "function") {
+              syncCardWishlistBadgeInDom(normType, it.id, true, false);
+            }
+            addedCount++;
           }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            syncWishlistFromTelePortV1Client();
+          }
+          showHudToast("✅ " + addedCount + " Titel E2E-verschlüsselt in deiner Merkliste gespeichert!");
         } catch (err) {
           showHudToast("⚠️ " + (err?.message || "Speichern fehlgeschlagen."));
         } finally {
@@ -6633,9 +6663,10 @@
           : [];
         const relDate = String(meta.release_date || meta.first_air_date || "");
         const yearNum = Number(meta.year || (relDate.length >= 4 ? relDate.slice(0, 4) : 0)) || 0;
-        const isSavedLocal =
-          (typeof savedKeysSet !== "undefined" && savedKeysSet.has(typeCode + "_" + tmdbId)) ||
-          Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(mediaId));
+        const isSavedLocal = typeof isMediaSavedInWatchlistClient === "function"
+          ? isMediaSavedInWatchlistClient(typeCode, tmdbId)
+          : ((typeof savedKeysSet !== "undefined" && (savedKeysSet.has(mediaId) || savedKeysSet.has(typeCode + "_" + tmdbId))) ||
+              Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(mediaId)));
         const resolvedPoster = typeof pickTmdbPosterRawClient === "function"
           ? (pickTmdbPosterRawClient(meta) || pickTmdbPosterRawClient(entry) || "")
           : String(meta.poster_path || meta.poster || meta.poster_url || "");
@@ -7564,7 +7595,9 @@
           universe: null,
           telegraphUrl: "",
           tmdbDeUrl: "https://www.themoviedb.org/" + (tc === "m" ? "movie" : "tv") + "/" + idStr + "?language=de-DE",
-          isSaved: typeof savedKeysSet !== "undefined" && savedKeysSet.has(cardKey),
+          isSaved: typeof isMediaSavedInWatchlistClient === "function"
+            ? isMediaSavedInWatchlistClient(tc, idStr)
+            : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(cardKey)),
           trailers: null,
           files: [],
           downloads: [],

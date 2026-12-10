@@ -1315,7 +1315,10 @@ export class TelePortClientKeyring {
       user_hash?: string;
       role?: UserRole;
       db_epoch_id?: string;
+      current_key_version?: number;
       wrapped_user_key_b64u?: string;
+      wrapped_app_key_b64u?: string;
+      wrapped_app_keys?: Record<string, string>;
       envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
     } | null;
 
@@ -1327,7 +1330,24 @@ export class TelePortClientKeyring {
     if (verData.user_hash) this.meta.user_hash = verData.user_hash;
     if (verData.role) this.meta.role = verData.role;
     if (verData.db_epoch_id) this.handleDbEpochCheck(verData.db_epoch_id);
-    await this.unwrapReceivedEnvelopes(verData.wrapped_user_key_b64u, verData.envelopes);
+
+    let appEnvelopesInput:
+      | Array<{ key_version: number; wrapped_app_key_b64u: string }>
+      | Record<string, string>
+      | undefined =
+      Array.isArray(verData.envelopes) && verData.envelopes.length > 0
+        ? verData.envelopes
+        : verData.wrapped_app_keys &&
+            typeof verData.wrapped_app_keys === 'object' &&
+            Object.keys(verData.wrapped_app_keys).length > 0
+          ? verData.wrapped_app_keys
+          : undefined;
+    if (!appEnvelopesInput && verData.wrapped_app_key_b64u) {
+      const kv = Math.max(1, Number(verData.current_key_version || this.meta.highest_seen_key_version || 1));
+      appEnvelopesInput = [{ key_version: kv, wrapped_app_key_b64u: verData.wrapped_app_key_b64u }];
+    }
+
+    await this.unwrapReceivedEnvelopes(verData.wrapped_user_key_b64u, appEnvelopesInput);
     await this.persistToHardwareStorage();
     return true;
   }
@@ -1785,9 +1805,18 @@ export class TelePortClientKeyring {
       keySlot: 'user',
     });
 
-    const wrapped_app_keys_b64u: Record<string, string> = {};
+    if (this.liveAppKeys.size === 0) {
+      await this.refreshSelfEnvelopes().catch(() => false);
+    }
+    if (this.liveAppKeys.size === 0) {
+      throw new Error(
+        'Keine Live-App-Keys auf diesem Gerät vorhanden. Bitte zuerst Schlüssel vom Admin freigeben lassen oder synchronisieren.'
+      );
+    }
+
+    const wrapped_app_keys: Record<string, string> = {};
     for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
-      wrapped_app_keys_b64u[String(kv)] = await wrapKeyForDeviceX25519({
+      wrapped_app_keys[String(kv)] = await wrapKeyForDeviceX25519({
         rawKeyToWrap: keyBytes,
         recipientEncPubKey: target.device_enc_pub_key,
         userHash,
@@ -1801,7 +1830,8 @@ export class TelePortClientKeyring {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         pairing_code: target.pairing_code,
-        wrapped_app_keys_b64u,
+        wrapped_app_keys,
+        wrapped_app_keys_b64u: wrapped_app_keys,
         wrapped_user_key_b64u,
       }),
     });

@@ -1694,6 +1694,14 @@
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
             try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
           }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+          }
+        });
+        window.addEventListener("tp:v1-watchlist-updated", () => {
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+          }
         });
         window.addEventListener("tp:v1-tg-api-creds-changed", () => {
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
@@ -4554,13 +4562,18 @@
       const inFlightSimilarFetchMap = new Map();
 
       function isLocalSavedKeysHydratedClient() {
-        return Boolean(
-          typeof savedKeysHydratedChatId === "string" &&
-          savedKeysHydratedChatId &&
-          state &&
-          state.isAuthenticated &&
-          String(chatId || "") === savedKeysHydratedChatId
-        );
+        if (typeof savedKeysHydratedChatId !== "string" || !savedKeysHydratedChatId) return false;
+        if (state && state.isAuthenticated && String(chatId || "") === savedKeysHydratedChatId) {
+          return true;
+        }
+        if (
+          typeof isTelePortV1WatchlistAccessAllowedClient === "function" &&
+          isTelePortV1WatchlistAccessAllowedClient() &&
+          savedKeysHydratedChatId === String(chatId || "v1")
+        ) {
+          return true;
+        }
+        return false;
       }
 
       function isLocalSettingsHydratedClient() {
@@ -4575,12 +4588,13 @@
 
       function fetchMediaDetailsDedupClient(typeCode, id) {
         const tc = typeCode === "s" ? "s" : "m";
-        const vipAllowed = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
+        const v1Hit = Boolean(typeof window.lookupTelePortV1CatalogEntryClient === "function" && window.lookupTelePortV1CatalogEntryClient(tc, id));
+        const vipAllowed = (typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false) || v1Hit;
         const cacheKey = tc + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         const cached = clientDetailsCache.get(cacheKey);
         if (cached && (Date.now() - cached.ts < CLIENT_DETAILS_TTL_MS)) {
           if (cached.data && isLocalSavedKeysHydratedClient()) {
-            cached.data.isSaved = savedKeysSet.has(tc + "_" + (cached.data.id || id));
+            cached.data.isSaved = isMediaSavedInWatchlistClient(tc, cached.data.id || id);
           }
           setLruMapEntryClient(clientDetailsCache, cacheKey, cached, CLIENT_DETAILS_CACHE_MAX);
           return Promise.resolve(cached.data);
@@ -4592,7 +4606,7 @@
           .then((d) => {
             if (d && d.ok !== false) {
               if ((d.savedSkipped || isLocalSavedKeysHydratedClient()) && typeof savedKeysSet !== "undefined") {
-                d.isSaved = savedKeysSet.has(tc + "_" + (d.id || id));
+                d.isSaved = isMediaSavedInWatchlistClient(tc, d.id || id);
               }
               setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
               schedulePersistDetailsCacheClient();
@@ -4648,7 +4662,8 @@
       }
 
       function fetchSeasonDedupClient(seriesId, seasonNum, forceRefresh = false) {
-        const vipAllowed = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
+        const v1Hit = Boolean(typeof window.lookupTelePortV1CatalogEntryClient === "function" && window.lookupTelePortV1CatalogEntryClient("s", seriesId));
+        const vipAllowed = (typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false) || v1Hit;
         const cacheKey = seriesId + "_" + seasonNum + "_" + (vipAllowed ? "vip" : "std");
         const applyLocalEpisodeSavedFlags = (seasonObj) => {
           if (seasonObj && Array.isArray(seasonObj.episodes) && isLocalSavedKeysHydratedClient()) {
@@ -4879,6 +4894,173 @@
       let savedKeysHydratedChatId = "";
       let settingsHydratedChatId = "";
 
+      function toCanonicalMediaIdClient(typeCodeOrMediaId, id) {
+        if (id !== undefined && id !== null && String(id).trim() !== "") {
+          const cleanId = String(id).trim().replace(/^(?:m|s|tv)_/i, "");
+          const t = String(typeCodeOrMediaId || "").toLowerCase();
+          const prefix = (t === "s" || t === "tv" || t === "series") ? "tv" : "m";
+          return prefix + "_" + cleanId;
+        }
+        const raw = String(typeCodeOrMediaId || "").trim();
+        const seriesMatch = raw.match(/^(?:s|tv)_(\\d+)$/i);
+        if (seriesMatch) return "tv_" + seriesMatch[1];
+        const movieMatch = raw.match(/^m_(\\d+)$/i);
+        if (movieMatch) return "m_" + movieMatch[1];
+        return raw;
+      }
+
+      function toDomCardKeyClient(typeCodeOrMediaId, id) {
+        const canonical = toCanonicalMediaIdClient(typeCodeOrMediaId, id);
+        if (canonical.startsWith("tv_")) return "s_" + canonical.slice(3);
+        return canonical;
+      }
+
+      function isMediaSavedInWatchlistClient(typeCodeOrMediaId, id) {
+        const canonical = toCanonicalMediaIdClient(typeCodeOrMediaId, id);
+        if (!canonical) return false;
+        const isToggleInFlight = typeof wishlistTogglesInFlight !== "undefined" && wishlistTogglesInFlight && wishlistTogglesInFlight.has(canonical);
+        if (!isToggleInFlight && window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function") {
+          return Boolean(window.TelePortCatalog.isInWatchlist(canonical));
+        }
+        if (typeof savedKeysSet !== "undefined" && savedKeysSet) {
+          if (savedKeysSet.has(canonical)) return true;
+          if (canonical.startsWith("tv_") && savedKeysSet.has("s_" + canonical.slice(3))) return true;
+          if (isToggleInFlight) return false;
+        }
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function") {
+          return Boolean(window.TelePortCatalog.isInWatchlist(canonical));
+        }
+        return false;
+      }
+
+      function isTelePortV1WatchlistAccessAllowedClient() {
+        const hasCatalog = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.getActiveWatchlist === "function" &&
+          typeof window.TelePortCatalog.setWatchlistItem === "function"
+        );
+        if (!hasCatalog) return Boolean(state && state.isAuthenticated);
+        if (state && state.isAuthenticated) return true;
+        if (
+          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+        ) {
+          return true;
+        }
+        try {
+          if (window.TelePortNative) {
+            if (typeof window.TelePortNative.isPaired === "function" && window.TelePortNative.isPaired()) return true;
+            if (typeof window.TelePortCatalog.getNativeConnectionStatus === "function") {
+              const ns = window.TelePortCatalog.getNativeConnectionStatus();
+              if (ns && (ns.paired || ns.has_user_key || ns.has_app_key || ns.tdlib_authorized)) return true;
+            }
+          }
+        } catch (_e) {}
+        try {
+          if (window.TelePortKeyring) {
+            if (typeof window.TelePortKeyring.hasUserPrivateKey === "function" && window.TelePortKeyring.hasUserPrivateKey()) return true;
+            if (typeof window.TelePortKeyring.getSessionToken === "function" && window.TelePortKeyring.getSessionToken()) return true;
+            if (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) return true;
+            if (typeof window.TelePortKeyring.getMeta === "function" && window.TelePortKeyring.getMeta()?.user_hash) return true;
+          }
+        } catch (_e) {}
+        try {
+          if (window.TelePortCatalog.getActiveWatchlist().length > 0) return true;
+          if (typeof window.TelePortCatalog.getCatalogCount === "function" && window.TelePortCatalog.getCatalogCount() > 0) return true;
+        } catch (_e) {}
+        return false;
+      }
+
+      function mapV1WatchlistRecordsToUiItemsClient(records) {
+        const arr = Array.isArray(records) ? records : [];
+        return arr.map((rec) => {
+          const canonicalId = toCanonicalMediaIdClient(rec.media_id);
+          const item = (rec && rec.item && typeof rec.item === "object") ? rec.item : {};
+          const isTv = item.media_type === "tv" || canonicalId.startsWith("tv_");
+          const tmdbNum = Number(item.tmdb_id || canonicalId.replace(/^(?:m|s|tv)_/i, "") || 0);
+          let catEntry = null;
+          try {
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function") {
+              catEntry = window.TelePortCatalog.getCatalogItem(canonicalId) || (isTv ? window.TelePortCatalog.getCatalogItem("s_" + tmdbNum) : null);
+            }
+          } catch (_e) {}
+          const catMeta = (catEntry && catEntry.meta && typeof catEntry.meta === "object") ? catEntry.meta : {};
+          const rawPoster = String(
+            item.poster_path ||
+            catMeta.poster_path ||
+            catMeta.poster ||
+            catMeta.poster_url ||
+            ""
+          ).trim();
+          const rawYear = String(
+            item.year ||
+            catMeta.year ||
+            catMeta.release_date ||
+            catMeta.first_air_date ||
+            ""
+          ).trim().slice(0, 4);
+          const ratingNum = Number(item.vote_average ?? catMeta.vote_average ?? 0) || 0;
+          const genresStr = Array.isArray(catMeta.genres)
+            ? catMeta.genres.join(", ")
+            : String(item.genres || catMeta.genres || "").trim();
+          const titleStr = String(item.title || catMeta.title || catMeta.name || ("Titel #" + tmdbNum)).trim();
+          return {
+            uid: canonicalId,
+            media_id: canonicalId,
+            contentType: isTv ? "series" : "movie",
+            tmdbId: tmdbNum || canonicalId,
+            folderId: isTv ? "cat_series" : "cat_movies",
+            title: titleStr,
+            year: rawYear || "K. A.",
+            fsk: String(catMeta.fsk || "").trim(),
+            vote_average: ratingNum,
+            rating: ratingNum,
+            poster_path: rawPoster,
+            poster: rawPoster,
+            genres: genresStr,
+            addedAt: Number(item.added_at || rec.updated_at || 0),
+            savedAt: Number(rec.updated_at || item.updated_at || 0)
+          };
+        });
+      }
+
+      function syncWishlistFromTelePortV1Client(opts = {}) {
+        if (!window.TelePortCatalog || typeof window.TelePortCatalog.getActiveWatchlist !== "function") {
+          return [];
+        }
+        const activeRecords = window.TelePortCatalog.getActiveWatchlist();
+        const mappedItems = mapV1WatchlistRecordsToUiItemsClient(activeRecords);
+        state.cachedWishlistItems = mappedItems;
+        state.cachedWishlistFolders = [];
+        const preservedEpKeys = [];
+        savedKeysSet.forEach((k) => {
+          if (String(k || "").startsWith("ep_")) preservedEpKeys.push(k);
+        });
+        savedKeysSet.clear();
+        preservedEpKeys.forEach((k) => savedKeysSet.add(k));
+        mappedItems.forEach((it) => {
+          if (it && it.media_id) savedKeysSet.add(it.media_id);
+        });
+        savedKeysHydratedChatId = String(chatId || "v1");
+        if (typeof syncRightMenuBadgesClient === "function") {
+          syncRightMenuBadgesClient();
+        }
+        if (state.rightMenuTab === "wishlist" && typeof renderRightMenuSubPanelEntriesOnlyClient === "function") {
+          renderRightMenuSubPanelEntriesOnlyClient(false);
+        }
+        if (!opts.skipWishlistViewRender && state.currentView === "wishlist" && typeof renderWishlistViewDomOnly === "function") {
+          renderWishlistViewDomOnly();
+        }
+        return mappedItems;
+      }
+
+      window.toCanonicalMediaIdClient = toCanonicalMediaIdClient;
+      window.toDomCardKeyClient = toDomCardKeyClient;
+      window.isMediaSavedInWatchlistClient = isMediaSavedInWatchlistClient;
+      window.isTelePortV1WatchlistAccessAllowedClient = isTelePortV1WatchlistAccessAllowedClient;
+      window.mapV1WatchlistRecordsToUiItemsClient = mapV1WatchlistRecordsToUiItemsClient;
+      window.syncWishlistFromTelePortV1Client = syncWishlistFromTelePortV1Client;
+
       function addRecentViewedItem(d, typeCode) {
         if (!d || !d.id) return;
         let posterUrl = "";
@@ -4962,9 +5144,14 @@
       function syncRightMenuBadgesClient() {
         const wlBadge = document.getElementById("tvElevBadgeWishlist");
         const recBadge = document.getElementById("tvElevBadgeRecent");
-        const wlCount = (Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0)
-          ? state.cachedWishlistItems.length
-          : savedKeysSet.size;
+        const v1WlCount = (window.TelePortCatalog && typeof window.TelePortCatalog.getActiveWatchlist === "function")
+          ? window.TelePortCatalog.getActiveWatchlist().length
+          : -1;
+        const wlCount = v1WlCount >= 0
+          ? v1WlCount
+          : ((Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0)
+              ? state.cachedWishlistItems.length
+              : savedKeysSet.size);
         const recCount = Array.isArray(recentViewedList) ? recentViewedList.length : 0;
         if (wlBadge) {
           wlBadge.textContent = String(wlCount);
@@ -5285,8 +5472,8 @@
         state.rightMenuTab = tabName;
         ensureRightMenuFilterStateClient();
         state.rmRenderLimit = getRightMenuPageSizeClient();
-        if (tabName === "wishlist" && state.isAuthenticated && typeof window.hydrateWishlistFromStorageSyncClient === "function") {
-          window.hydrateWishlistFromStorageSyncClient(String(chatId || ""));
+        if (tabName === "wishlist" && typeof syncWishlistFromTelePortV1Client === "function") {
+          syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
         }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
@@ -5294,11 +5481,9 @@
         renderRightMenuSubPanelContentClient(shouldAutoJump && shouldUseAutoSpatialFocusClient());
         syncTelegramBackButtonClient();
 
-        if (tabName === "wishlist" && state.isAuthenticated) {
-          const curCid = String(chatId || "");
+        if (tabName === "wishlist" && isTelePortV1WatchlistAccessAllowedClient()) {
           if (typeof window.ensureWishlistDataCachedClient === "function") {
             const res = await window.ensureWishlistDataCachedClient({
-              cid: curCid,
               onUpdated: () => {
                 syncRightMenuBadgesClient();
                 if (state.rightMenuTab === "wishlist") {
@@ -5308,37 +5493,6 @@
             });
             if (res && res.ok && !res.changed) {
               syncRightMenuBadgesClient();
-            }
-          } else {
-            const isWlFresh = (typeof window.isClientWishlistCacheFresh === "function")
-              ? window.isClientWishlistCacheFresh(curCid)
-              : false;
-            if (!isWlFresh) {
-              try {
-                const r = await apiFetchJson(API_BASE + "/wishlist");
-                if (r && Array.isArray(r.items)) {
-                  state.cachedWishlistItems = r.items;
-                  state.cachedWishlistFolders = r.folders || [];
-                  if (typeof window.markClientWishlistCacheFresh === "function") {
-                    window.markClientWishlistCacheFresh(curCid);
-                  }
-                  savedKeysSet.clear();
-                  r.items.forEach(it => {
-                    if (it.contentType === "movie" && it.tmdbId) savedKeysSet.add("m_" + it.tmdbId);
-                    else if (it.contentType === "series" && it.tmdbId) savedKeysSet.add("s_" + it.tmdbId);
-                    else if (it.contentType === "episode" && it.seriesId != null && it.seasonNumber != null && it.episodeNumber != null) {
-                      savedKeysSet.add("ep_" + it.seriesId + "_" + Number(it.seasonNumber) + "_" + Number(it.episodeNumber));
-                    }
-                  });
-                  if (state.isAuthenticated && chatId && chatId !== "guest") {
-                    savedKeysHydratedChatId = String(chatId);
-                  }
-                  syncRightMenuBadgesClient();
-                  if (state.rightMenuTab === "wishlist") {
-                    renderRightMenuSubPanelEntriesOnlyClient(true);
-                  }
-                }
-              } catch (e) {}
             }
           }
         }
@@ -5951,7 +6105,7 @@
           window._rmLastRenderedCount = 0;
           return '<div style="padding:18px 12px;text-align:center;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border-radius:10px;border:1px dashed var(--border-subtle)">' +
             (tabMode === "wishlist"
-              ? (state.isAuthenticated ? 'Keine passenden Einträge in deiner Merkliste gefunden.' : '🔒 Bitte logge dich ein oder nutze die Mini-App in Telegram, um deine Merkliste zu nutzen.')
+              ? (isTelePortV1WatchlistAccessAllowedClient() ? 'Keine passenden Einträge in deiner Merkliste gefunden.' : '🔒 Richte dein TelePort-V1-Gerät ein oder logge dich ein, um deine Merkliste zu nutzen.')
               : 'Keine passenden Einträge unter „Zuletzt gesehen“ gefunden.') +
           '</div>';
         }
@@ -6490,9 +6644,16 @@
 
       // Live-Synchronisation des Favoriten-Badges (🔖 / ✓) zwischen Detail-Modal, Hintergrund-Grid & Cache (#6)
       function syncCardWishlistBadgeInDom(typeCode, id, isSaved, triggerPop = false) {
-        const key = (typeCode === "s" ? "s" : "m") + "_" + id;
-        if (isSaved) savedKeysSet.add(key);
-        else savedKeysSet.delete(key);
+        const normType = (typeCode === "s" || typeCode === "tv" || typeCode === "series") ? "s" : "m";
+        const key = normType + "_" + id;
+        const canonicalKey = toCanonicalMediaIdClient(normType, id);
+        if (isSaved) {
+          savedKeysSet.add(canonicalKey);
+          if (normType === "s") savedKeysSet.delete("s_" + id);
+        } else {
+          savedKeysSet.delete(canonicalKey);
+          if (normType === "s") savedKeysSet.delete("s_" + id);
+        }
         document.querySelectorAll('.card[data-card-key="' + key + '"]').forEach(cardEl => {
           cardEl.classList.toggle("card-saved", Boolean(isSaved));
           cardEl.setAttribute("data-card-saved", isSaved ? "1" : "0");
@@ -6521,7 +6682,7 @@
           heroWlBtn.setAttribute("title", isSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
         }
         // Detail-Modal Buttons mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
-        if (state && state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === typeCode) {
+        if (state && state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === normType) {
           state.activeDetails.isSaved = Boolean(isSaved);
           const modalBtn = document.getElementById("modalWishlistBtn");
           if (modalBtn) {
@@ -6616,74 +6777,49 @@
           typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
           window.TelePortCatalog.isLocalZeroWorkerEnvironment()
         );
-        if (!state.isAuthenticated && !isLocalZeroWorker) { openAccountModal(); return; }
+        if (!isTelePortV1WatchlistAccessAllowedClient()) { openAccountModal(); return; }
 
-        const cardKey = (typeCode === "s" ? "s" : "m") + "_" + id;
-        if (wishlistTogglesInFlight.has(cardKey)) return;
-        wishlistTogglesInFlight.add(cardKey);
+        const normType = (typeCode === "s" || typeCode === "tv" || typeCode === "series") ? "s" : "m";
+        const canonicalMediaId = toCanonicalMediaIdClient(normType, id);
+        if (wishlistTogglesInFlight.has(canonicalMediaId)) return;
+        wishlistTogglesInFlight.add(canonicalMediaId);
 
         const resolvedTitle = titleText || (ev?.target?.closest?.(".card")?.getAttribute("data-card-title")) || "";
-        const prevSaved = savedKeysSet.has(cardKey);
+        const prevSaved = isMediaSavedInWatchlistClient(normType, id);
         const nextSaved = !prevSaved;
-        const clientMeta = nextSaved ? buildClientWishlistMetaPayload(typeCode, id, resolvedTitle) : null;
+        const clientMeta = nextSaved ? buildClientWishlistMetaPayload(normType, id, resolvedTitle) : null;
 
         // 1. Sofortiges optimistisches UI-Update und Pop-Animation auf dem Cover
-        syncCardWishlistBadgeInDom(typeCode, id, nextSaved, true);
+        syncCardWishlistBadgeInDom(normType, id, nextSaved, true);
         showHudToast((nextSaved ? "💾 Gespeichert: " : "🗑️ Entfernt: ") + (resolvedTitle || "Titel"));
 
         // 2. Sofortiges Haptik-Feedback (Android-APK, Telegram & Browser vereinheitlicht)
         triggerTmaHapticClient("medium");
 
-        // 2b. TelePort V1 IndexedDB + E2E/OCC Watchlist Sync (auch im lokalen 0-Worker-Modus)
-        if (window.TelePortCatalog && typeof window.TelePortCatalog.setWatchlistItem === "function") {
-          window.TelePortCatalog.setWatchlistItem({
-            media_id: cardKey,
+        // 3. Ausschließlich TelePort V1 IndexedDB + E2E/OCC Watchlist Sync (kein Klartext-POST an Legacy /api/tma/wishlist)
+        try {
+          if (!window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
+            throw new Error("TelePortCatalog nicht verfügbar");
+          }
+          await window.TelePortCatalog.setWatchlistItem({
+            media_id: canonicalMediaId,
             is_deleted: nextSaved ? 0 : 1,
             item: {
               title: resolvedTitle || (clientMeta && clientMeta.title) || "",
-              media_type: typeCode === "s" ? "tv" : "movie",
+              media_type: normType === "s" ? "tv" : "movie",
               tmdb_id: Number(id || 0),
               year: clientMeta ? clientMeta.year : "",
               poster_path: clientMeta ? clientMeta.poster_path : "",
               vote_average: clientMeta ? clientMeta.vote_average : 0,
               genres: clientMeta ? clientMeta.genres : ""
             }
-          }, !isLocalZeroWorker).catch(function() {});
-        }
-        if (isLocalZeroWorker && !state.isAuthenticated) {
-          setTimeout(() => wishlistTogglesInFlight.delete(cardKey), 250);
-          return;
-        }
-
-        // 3. Im Hintergrund synchronisieren mit automatischem Rollback im Fehlerfall
-        try {
-          const payload = { chatId, action: "toggle_item", type: typeCode, id };
-          if (clientMeta) payload.meta = clientMeta;
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          const serverSaved = Boolean(r && r.saved);
-          if (typeof window.patchLocalWishlistToggleClient === "function") {
-            window.patchLocalWishlistToggleClient({
-              kind: "item",
-              type: typeCode,
-              id,
-              saved: serverSaved,
-              meta: clientMeta
-            });
-          } else if (typeof window.invalidateClientWishlistCache === "function") {
-            window.invalidateClientWishlistCache();
-          }
-          if (serverSaved !== nextSaved) {
-            syncCardWishlistBadgeInDom(typeCode, id, serverSaved, false);
-          }
+          }, !isLocalZeroWorker);
+          syncWishlistFromTelePortV1Client();
         } catch (e) {
-          syncCardWishlistBadgeInDom(typeCode, id, prevSaved, false);
+          syncCardWishlistBadgeInDom(normType, id, prevSaved, false);
           showHudToast("⚠️ Fehler beim Aktualisieren der Merkliste");
         } finally {
-          setTimeout(() => wishlistTogglesInFlight.delete(cardKey), 400);
+          setTimeout(() => wishlistTogglesInFlight.delete(canonicalMediaId), 250);
         }
       }
 
@@ -6730,7 +6866,8 @@
         if (!id || typeof apiFetchJson !== "function") return;
         if (typeof backupImportJob !== "undefined" && backupImportJob && backupImportJob.running) return;
         const tc = typeCode === "s" ? "s" : "m";
-        const vipAllowed = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
+        const v1Hit = Boolean(typeof window.lookupTelePortV1CatalogEntryClient === "function" && window.lookupTelePortV1CatalogEntryClient(tc, id));
+        const vipAllowed = (typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false) || v1Hit;
         const cacheKey = tc + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         if (typeof clientDetailsCache !== "undefined" && clientDetailsCache instanceof Map) {
           const existing = clientDetailsCache.get(cacheKey);

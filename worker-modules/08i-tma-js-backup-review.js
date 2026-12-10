@@ -3330,7 +3330,7 @@
 
               let errJson = null;
               try { errJson = await res.clone().json(); } catch (_e) {}
-              const errCode = String(errJson?.error_code || errJson?.code || "");
+              const errCode = String(errJson?.error_code || errJson?.code || errJson?.error || "");
 
               if (res.status === 429) {
                 const retryAfterSec = Number(res.headers.get("Retry-After") || 0);

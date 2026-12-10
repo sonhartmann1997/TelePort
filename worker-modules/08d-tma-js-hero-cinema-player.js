@@ -3482,7 +3482,9 @@
         const hasRealBackdropInit = Boolean(String(hero.backdrop_path || "").trim());
         const posterUrl = (isDesktopLandscapeHeroInit && hasRealBackdropInit && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
         const heroCardKey = heroType + "_" + hero.id;
-        const isHeroSaved = typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey);
+        const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
+          ? isMediaSavedInWatchlistClient(heroType, hero.id)
+          : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
         const cachedAmbi = (!isTvDeviceHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
           ? heroAmbilightColorCache.get(backdropUrl)
           : null;
@@ -3786,7 +3788,9 @@
             const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
             const posterUrl = (isDesktopLandscapeHero && hasRealBackdrop && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
             const heroCardKey = heroType + "_" + hero.id;
-            const isHeroSaved = typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey);
+            const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
+              ? isMediaSavedInWatchlistClient(heroType, hero.id)
+              : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
 
             // 1. Dynamisches Ambilight (Farb-Extraktion + Backdrop/Poster-Halo hinter der Top-Leiste + Helligkeits-Check) + 0,5s Crossfade
             if (!isTvDeviceHero) {
