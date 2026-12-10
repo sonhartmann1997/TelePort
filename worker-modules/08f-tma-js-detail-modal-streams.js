@@ -3163,6 +3163,7 @@
           poster_url: String(metaObj.posterUrl || (activeMatchesTid ? (state.activeDetails?.poster || state.activeDetails?.poster_path) : "") || ""),
           backdrop_url: String(metaObj.backdropUrl || (activeMatchesTid ? (state.activeDetails?.backdrop || state.activeDetails?.backdrop_path) : "") || ""),
           resume_position_sec: resumePositionSec,
+          preferred_source_id: String(metaObj.preferredSourceId || ""),
           source: selectedSource,
           sources: allSources
         };
@@ -3243,13 +3244,19 @@
           window.TelePortCatalog.getLocalCatalogEntryByTmdb(resolvedTid, resolvedTc === "s" ? "tv" : "movie")
         );
         if (!isSubtitleOnly && (isExplicitTpV1 || Boolean(window.TelePortNative) || hasLocalV1Entry)) {
-          const v1Res = await resolveTelePortV1PlaySourcesClient(resolvedTc, resolvedTid, metaObj.season || 0, metaObj.episode || 0, {
-            preferredResolution: quality || "",
-            preferredSourceId: metaObj.preferredSourceId || "",
-            preferredLanguage: metaObj.preferredLanguage || ""
-          }).catch(function(err) {
-            return { ok: false, error: String(err?.message || err || "") };
-          });
+          setBusyState(true, "🔐 Entschlüssle Stream-Quellen...");
+          let v1Res = null;
+          try {
+            v1Res = await resolveTelePortV1PlaySourcesClient(resolvedTc, resolvedTid, metaObj.season || 0, metaObj.episode || 0, {
+              preferredResolution: quality || "",
+              preferredSourceId: metaObj.preferredSourceId || "",
+              preferredLanguage: metaObj.preferredLanguage || ""
+            }).catch(function(err) {
+              return { ok: false, error: String(err?.message || err || "") };
+            });
+          } finally {
+            setBusyState(false);
+          }
           if (v1Res && v1Res.ok && v1Res.selection && v1Res.selection.preferred) {
             window.__lastResolvedTelePortV1Source = v1Res.selection.preferred;
             if (typeof window.onTelePortV1SourceSelected === "function") {

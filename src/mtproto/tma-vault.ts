@@ -2307,6 +2307,7 @@ function showBotChatNotStartedDialog(
     return;
   }
 
+  setWebStreamLoadingStatus(null);
   document.getElementById("tpBotNotStartedModal")?.remove();
   const backdrop = document.createElement("div");
   backdrop.id = "tpBotNotStartedModal";
@@ -3999,6 +4000,19 @@ export function showTelePortBanner(message: string, level: "warn" | "error" | "i
   });
 }
 
+function setWebStreamLoadingStatus(message: string | null): void {
+  if (typeof window === "undefined") return;
+  const win = window as any;
+  if (typeof win.setBusyState !== "function") return;
+  try {
+    if (message) {
+      win.setBusyState(true, message);
+    } else {
+      win.setBusyState(false);
+    }
+  } catch (_e) {}
+}
+
 function escapeHtml(str: string): string {
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -4018,6 +4032,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
   workerReachable?: boolean;
 }): Promise<TelePortVaultConfig | null> {
   if (typeof document === "undefined") return null;
+  setWebStreamLoadingStatus(null);
   document.getElementById("tpEmergencyVaultConfigOverlay")?.remove();
   const existingCustom = await getCustomTgApiCredentials();
   return new Promise((resolve) => {
@@ -4170,6 +4185,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
   if (typeof document === "undefined") {
     throw new Error("MTProto-Login benötigt eine Browser-Umgebung.");
   }
+  setWebStreamLoadingStatus(null);
   document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
   const customCreds = await getCustomTgApiCredentials();
 
@@ -4663,7 +4679,8 @@ function scoreWebBrowserCodecCompatibility(source: TelePortStreamSource): number
 function buildOrderedWebStreamCandidates(
   primary: TelePortStreamSource,
   extraSources?: TelePortStreamSource[],
-  excludeIds?: Set<string>
+  excludeIds?: Set<string>,
+  preferredSourceId?: string
 ): TelePortStreamSource[] {
   const seen = new Set<string>();
   const rawList: TelePortStreamSource[] = [];
@@ -4674,10 +4691,17 @@ function buildOrderedWebStreamCandidates(
     seen.add(cand.source_id);
     rawList.push(normalizeSourceChunksOrdered(cand));
   }
+  const explicitPreferredId = String(preferredSourceId || "").trim();
   return rawList.sort((a, b) => {
     const aPlayable = checkBrowserCanPlaySource(a).playable ? 1 : 0;
     const bPlayable = checkBrowserCanPlaySource(b).playable ? 1 : 0;
     if (aPlayable !== bPlayable) return bPlayable - aPlayable;
+    // Explizite manuelle Qualitätswahl aus der GUI respektieren (solange browser-abspielbar)
+    if (explicitPreferredId) {
+      const aPref = a.source_id === explicitPreferredId ? 1 : 0;
+      const bPref = b.source_id === explicitPreferredId ? 1 : 0;
+      if (aPref !== bPref) return bPref - aPref;
+    }
     // Verschlüsselte V1-Quellen (aes-256-ctr) strikt vor unverschlüsseltem Altbestand (stream_enc: null) priorisieren
     const aEnc = a.stream_enc === "aes-256-ctr" ? 1 : 0;
     const bEnc = b.stream_enc === "aes-256-ctr" ? 1 : 0;
@@ -4699,6 +4723,7 @@ export async function playWebStream(payload: {
   season?: number;
   episode?: number;
   resume_position_sec?: number;
+  preferred_source_id?: string;
 }): Promise<{ ok: boolean; error?: string }> {
   const win = window as any;
 
@@ -4726,8 +4751,13 @@ export async function playWebStream(payload: {
     return { ok: false, error: "Ungültiges Stream-Source-Manifest." };
   }
 
-  // 1. Browser-/PWA-Codec-Auswahl: Bevorzuge automatisch verschlüsselte V1-Quellen & mp4/h264/aac vor mkv/hevc/ac3
-  const orderedCandidates = buildOrderedWebStreamCandidates(rawSource, payload.sources);
+  // 1. Browser-/PWA-Codec-Auswahl: Respektiert manuelle Qualitätswahl, sonst verschlüsselte V1-Quellen & mp4/h264/aac bevorzugt
+  const orderedCandidates = buildOrderedWebStreamCandidates(
+    rawSource,
+    payload.sources,
+    undefined,
+    payload.preferred_source_id
+  );
   const playableCandidates = orderedCandidates.filter((cand) => checkBrowserCanPlaySource(cand).playable);
 
   if (playableCandidates.length === 0) {
@@ -4760,6 +4790,7 @@ export async function playWebStream(payload: {
     }
 
     // 3. MTProto-Client verbinden & ggf. einmaligen Login-Dialog öffnen
+    setWebStreamLoadingStatus("📡 Verbinde mit Telegram...");
     await ensureMtprotoClientConnectedAndAuthorized();
     if (myPlaySeq !== _playWebStreamSeq) {
       return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
@@ -4771,6 +4802,11 @@ export async function playWebStream(payload: {
       const candidate = playableCandidates[idx];
       lastRegisteredSourceId = candidate.source_id;
       try {
+        setWebStreamLoadingStatus(
+          candidate.stream_enc === "aes-256-ctr"
+            ? "🔐 Bereite verschlüsselten Direkt-Stream vor..."
+            : "📡 Bereite Direkt-Stream vor..."
+        );
         const registeredSw = await registerStreamWithServiceWorker(candidate);
         if (myPlaySeq !== _playWebStreamSeq) {
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
@@ -4806,6 +4842,7 @@ export async function playWebStream(payload: {
             "info"
           );
         }
+        setWebStreamLoadingStatus(null);
         openInAppWebStreamPlayerOverlay({
           ...payload,
           source: candidate,
@@ -4859,6 +4896,10 @@ export async function playWebStream(payload: {
       releaseSingleTabStreamLock();
     }
     throw err;
+  } finally {
+    if (myPlaySeq === _playWebStreamSeq) {
+      setWebStreamLoadingStatus(null);
+    }
   }
 }
 
@@ -4889,12 +4930,19 @@ function openInAppWebStreamPlayerOverlay(payload: {
     .filter(Boolean)
     .join(" · ");
 
+  const isE2eEncrypted = source.stream_enc === "aes-256-ctr";
+  const encBadgeHtml = isE2eEncrypted
+    ? `<span style="flex-shrink:0;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)">🔐 E2E</span>`
+    : `<span style="flex-shrink:0;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.18);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35)">🔓 Passthrough</span>`;
+
   overlay.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2">
-      <div style="font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-        🎬 ${escapeHtml(headerTitle)} <span style="font-size:11.5px;color:#38bdf8;margin-left:8px">${escapeHtml(source.resolution || "1080p")}</span>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2">
+      <div style="min-width:0;flex:1;display:flex;align-items:center;gap:8px">
+        <span style="font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🎬 ${escapeHtml(headerTitle)}</span>
+        <span style="flex-shrink:0;font-size:11.5px;font-weight:700;color:#38bdf8">${escapeHtml(source.resolution || "1080p")}</span>
+        ${encBadgeHtml}
       </div>
-      <button type="button" id="tpWebStreamCloseBtn" style="background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.35);color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">✕ Schließen</button>
+      <button type="button" id="tpWebStreamCloseBtn" style="flex-shrink:0;background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.35);color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">✕ Schließen</button>
     </div>
     <div style="position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000">
       <video id="tpWebStreamVideoEl" controls autoplay playsinline preload="auto" style="width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>

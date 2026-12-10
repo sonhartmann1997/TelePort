@@ -312,9 +312,13 @@ async function testEncryptedCustomTgApiCredentialsVaultAndMigration(): Promise<v
     // 4b. Tampering with ciphertext while keeping api_id & updated_at unchanged must bypass RAM cache and fail GCM auth
     store.set('tp_v1_custom_tg_api_credentials_v1', rawStored);
     assert.equal((await vault.getCustomTgApiCredentials())?.custom_tg_api_hash, apiHash);
-    const flippedLastChar = parsed.encrypted_api_hash_b64u.endsWith('A') ? 'B' : 'A';
+    // Mutate a guaranteed non-padding Base64URL character (final char of 61-byte envelope has 4 unused LSB padding bits)
+    const targetIdx = parsed.encrypted_api_hash_b64u.length - 4;
+    const flippedChar = parsed.encrypted_api_hash_b64u[targetIdx] === 'A' ? 'B' : 'A';
     const tamperedCipher =
-      parsed.encrypted_api_hash_b64u.slice(0, -1) + flippedLastChar;
+      parsed.encrypted_api_hash_b64u.slice(0, targetIdx) +
+      flippedChar +
+      parsed.encrypted_api_hash_b64u.slice(targetIdx + 1);
     store.set(
       'tp_v1_custom_tg_api_credentials_v1',
       JSON.stringify({ ...parsed, encrypted_api_hash_b64u: tamperedCipher })

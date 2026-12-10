@@ -808,6 +808,36 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     });
   }
 
+  // 1b. Serve authoritative V1 Service Worker (public/sw.js -> dist/sw.js) from ASSETS
+  // so legacy /sw.js & /service-worker.js inline stubs never shadow AES-256-CTR streaming.
+  if (
+    (method === "GET" || method === "HEAD") &&
+    (pathname === "/sw.js" || pathname === "/service-worker.js") &&
+    env?.ASSETS &&
+    typeof env.ASSETS.fetch === "function"
+  ) {
+    try {
+      const swAssetUrl = new URL("/sw.js", url.origin);
+      const swAssetReq = new Request(swAssetUrl.toString(), {
+        method,
+        headers: request.headers,
+      });
+      const swAssetRes = await env.ASSETS.fetch(swAssetReq);
+      if (swAssetRes && swAssetRes.ok) {
+        const swHeaders = new Headers(swAssetRes.headers);
+        swHeaders.set("Content-Type", "application/javascript; charset=utf-8");
+        swHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate");
+        swHeaders.set("Service-Worker-Allowed", "/");
+        swHeaders.set("X-Content-Type-Options", "nosniff");
+        swHeaders.set("Referrer-Policy", "no-referrer");
+        return new Response(method === "HEAD" ? null : swAssetRes.body, {
+          status: swAssetRes.status,
+          headers: swHeaders,
+        });
+      }
+    } catch {}
+  }
+
   // 2. Two-tier Health Endpoint (GET /health & GET /api/v1/health)
   if (
     (method === "GET" || method === "HEAD") &&
@@ -905,8 +935,26 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ""
     ).trim();
     const botToken = env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
-    const verifiedTg = await tpV1VerifyTelegramInitData(initDataRaw, botToken);
-    if (!verifiedTg) {
+    const verifiedTg = initDataRaw ? await tpV1VerifyTelegramInitData(initDataRaw, botToken) : null;
+    let verifiedTelegramId = verifiedTg ? String(verifiedTg.telegramId) : "";
+    if (!verifiedTelegramId && typeof verifyTmaSessionToken === "function") {
+      const authHdr = String(request.headers.get("Authorization") || "").trim();
+      const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+      const webTok = String(
+        request.headers.get("X-TMA-Session") ||
+          body?.tma_session_token ||
+          body?.web_session_token ||
+          bearerTok ||
+          ""
+      ).trim();
+      if (webTok && !webTok.startsWith("tp1s.")) {
+        const verifiedWeb = await verifyTmaSessionToken(webTok, env);
+        if (verifiedWeb && /^\d{1,20}$/.test(String(verifiedWeb.telegramId || ""))) {
+          verifiedTelegramId = String(verifiedWeb.telegramId);
+        }
+      }
+    }
+    if (!verifiedTelegramId) {
       return tpV1JsonResponse(
         request,
         url,
@@ -916,13 +964,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
+    const userHash = await tpV1ComputeUserHash(env, verifiedTelegramId);
     const now = Date.now();
-    const adminIds = String(env?.ADMIN_ID || env?.OWNER_ID || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (adminIds.includes(verifiedTg.telegramId)) {
+    const adminIdSet =
+      typeof getConfiguredAdminIdSet === "function"
+        ? getConfiguredAdminIdSet(env)
+        : new Set(
+            [env?.ADMIN_IDS, env?.ADMIN_ID, env?.TELEGRAM_ADMIN_IDS, env?.TELEGRAM_ADMIN_ID, env?.OWNER_ID]
+              .filter((v) => v != null)
+              .flatMap((v) => String(v).replace(/[\[\]"']/g, " ").split(/[\s,;]+/))
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+    if (adminIdSet.has(String(verifiedTelegramId))) {
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb
@@ -937,7 +991,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
       )
       .bind(userHash)
       .first();
@@ -953,9 +1007,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const activeDevices = Number(row.active_device_count || 0);
-    const activeKeys = Number(row.active_key_count || 0);
+    const totalKeyEnvelopes = Number(row.total_key_envelopes || 0);
+    const hasKeyVersion1 = totalKeyEnvelopes > 0;
     const needsBootstrap =
-      activeDevices === 0 || (row.role === "admin" && activeKeys === 0);
+      activeDevices === 0 || (row.role === "admin" && !hasKeyVersion1);
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
@@ -976,6 +1031,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       current_key_version: Number(row.current_key_version || 1),
       min_write_key_version: Number(row.min_write_key_version || 1),
       active_device_count: activeDevices,
+      has_key_version_1: hasKeyVersion1,
       needs_bootstrap: needsBootstrap,
     });
   }
@@ -1068,7 +1124,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ),
     ];
 
+    let bootstrappedKeyVersion1 = false;
     if (caller.role === "admin" && totalEnvs === 0 && wrappedAppKey) {
+      bootstrappedKeyVersion1 = true;
       stmts.push(
         rawDb
           .prepare(
@@ -1093,6 +1151,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       device_id: deviceId,
       role: caller.role,
       current_key_version: caller.current_key_version,
+      bootstrapped_key_version_1: bootstrappedKeyVersion1,
       session_token: sessionToken,
       expires_at: expiresAt,
     });

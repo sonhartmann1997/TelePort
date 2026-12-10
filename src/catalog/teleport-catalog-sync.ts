@@ -1040,6 +1040,37 @@ class CatalogIdbStorage {
       }
     });
   }
+
+  /**
+   * Explicit Logout Wipe: Clears catalog, watch progress, watchlist, and sync cursors
+   * so no decrypted titles or personal user state remain accessible after sign-out.
+   */
+  public async clearAllStores(): Promise<void> {
+    this.ramCatalog.clear();
+    this.ramProgress.clear();
+    this.ramWatchlist.clear();
+    this.ramMeta.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const storeNames = [
+          CATALOG_IDB_STORES.MEDIA_CATALOG,
+          CATALOG_IDB_STORES.WATCH_PROGRESS,
+          CATALOG_IDB_STORES.WATCHLIST,
+          CATALOG_IDB_STORES.SYNC_META,
+        ];
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
 }
 
 // ============================================================================
@@ -1070,6 +1101,20 @@ export class TelePortCatalogSyncEngine {
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
+  }
+
+  public async clearUserSessionState(): Promise<void> {
+    this.catalogMap.clear();
+    this.progressMap.clear();
+    this.watchlistMap.clear();
+    this.lastLocalProgressWriteMs.clear();
+    this.userStateSyncedOnce = false;
+    await this.storage.clearAllStores();
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('tp:v1-watchlist-updated', { detail: { watchlistCount: 0 } }));
+      } catch (_e) {}
+    }
   }
 
   // --------------------------------------------------------------------------

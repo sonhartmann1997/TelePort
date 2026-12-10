@@ -687,8 +687,10 @@
             if (data.type === "TP_GET_STREAM_META") {
               const streamId = String(data.streamId || "").trim();
               const source = _tpActiveStreamsMap.get(streamId) || null;
-              if (replyPort) {
-                replyPort.postMessage(source ? { ok: true, streamId: streamId, source: source } : { ok: false, error: "STREAM_NOT_FOUND" });
+              if (source && replyPort) {
+                replyPort.postMessage({ ok: true, streamId: streamId, source: source });
+              } else if (!window.TelePortVault && replyPort) {
+                replyPort.postMessage({ ok: false, error: "STREAM_NOT_FOUND" });
               }
               return;
             }
@@ -704,6 +706,19 @@
             }
 
             if (data.type === "TP_FETCH_CHUNK_RANGE" && replyPort) {
+              const downloader = (window.TelePortStreamBridge && typeof window.TelePortStreamBridge.chunkDownloader === "function")
+                ? window.TelePortStreamBridge.chunkDownloader
+                : (window.TelePortMTProto && typeof window.TelePortMTProto.fetchChunkRange === "function"
+                  ? window.TelePortMTProto.fetchChunkRange.bind(window.TelePortMTProto)
+                  : null);
+
+              if (!downloader) {
+                // Wenn TelePortVault (tma-vault.ts) aktiv ist, bedient dessen eigener SW-Listener den replyPort exklusiv.
+                if (window.TelePortVault) return;
+                replyPort.postMessage({ ok: false, error: "MTPROTO_DOWNLOADER_UNAVAILABLE" });
+                return;
+              }
+
               const reqId = String(data.requestId || "");
               const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
               if (reqId && abortCtrl) _tpInFlightChunkAborts.set(reqId, abortCtrl);
@@ -717,18 +732,6 @@
                   }
                 }
               };
-
-              const downloader = (window.TelePortStreamBridge && typeof window.TelePortStreamBridge.chunkDownloader === "function")
-                ? window.TelePortStreamBridge.chunkDownloader
-                : (window.TelePortMTProto && typeof window.TelePortMTProto.fetchChunkRange === "function"
-                  ? window.TelePortMTProto.fetchChunkRange.bind(window.TelePortMTProto)
-                  : null);
-
-              if (!downloader) {
-                _tpInFlightChunkAborts.delete(reqId);
-                replyPort.postMessage({ ok: false, error: "MTPROTO_DOWNLOADER_UNAVAILABLE" });
-                return;
-              }
 
               Promise.resolve(downloader({
                 streamId: data.streamId,
@@ -2984,6 +2987,13 @@
           const m = document.getElementById("modalRoot");
           if (m) m.innerHTML = "";
           showHudToast("✅ Via Telegram Login-Widget als " + (r.user.tgUsername ? "@" + r.user.tgUsername : r.user.firstName || r.user.telegramId) + " angemeldet!");
+          if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+            window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
+              if (v1Res && v1Res.ok && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalog === "function") {
+                return window.TelePortCatalog.syncCatalog({ force: true }).catch(() => {});
+              }
+            }).catch(() => {});
+          }
           loadDiscover(state.type, state.genreId, state.mode, state.sort);
         } catch (err) {
           if (fb) {
@@ -3184,6 +3194,13 @@
             const m = document.getElementById("modalRoot");
             if (m) m.innerHTML = "";
             showHudToast("✅ Telegram Bot-Login erfolgreich bestätigt!");
+            if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+              window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
+                if (v1Res && v1Res.ok && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalog === "function") {
+                  return window.TelePortCatalog.syncCatalog({ force: true }).catch(() => {});
+                }
+              }).catch(() => {});
+            }
             loadDiscover(state.type, state.genreId, state.mode, state.sort);
             return "confirmed";
           }
@@ -4299,6 +4316,13 @@
           clearClientMediaCaches();
           updateSyncBadge();
           document.getElementById("modalRoot").innerHTML = "";
+          if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+            window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
+              if (v1Res && v1Res.ok && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalog === "function") {
+                return window.TelePortCatalog.syncCatalog({ force: true }).catch(() => {});
+              }
+            }).catch(() => {});
+          }
           loadDiscover(state.type, state.genreId, state.mode, state.sort);
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
@@ -4380,6 +4404,12 @@
           state.authUser = null;
           chatId = "guest";
           if (typeof savedKeysSet !== "undefined" && savedKeysSet && typeof savedKeysSet.clear === "function") savedKeysSet.clear();
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.clearUserSession === "function") {
+            try { window.TelePortKeyring.clearUserSession().catch(() => {}); } catch (_e) {}
+          }
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.clearUserSessionState === "function") {
+            try { window.TelePortCatalog.clearUserSessionState().catch(() => {}); } catch (_e) {}
+          }
         }
         savedKeysHydratedChatId = "";
         settingsHydratedChatId = "";

@@ -628,11 +628,46 @@ export class TelePortClientKeyring {
     try {
       if (this.sessionToken) {
         localStorage.setItem(KEYRING_SESSION_KEY, this.sessionToken);
-        localStorage.setItem('tma_session_token', this.sessionToken);
+        const existingLegacy = String(localStorage.getItem('tma_session_token') || '').trim();
+        if (!existingLegacy || existingLegacy.startsWith('tp1s.')) {
+          localStorage.setItem('tma_session_token', this.sessionToken);
+        }
       } else {
         localStorage.removeItem(KEYRING_SESSION_KEY);
       }
     } catch (_e) {}
+  }
+
+  /**
+   * Clears user-bound V1 session & cryptographic key material from RAM and storage on explicit logout,
+   * so reload cannot silently re-authenticate the logged-out user via Ed25519 challenge-response
+   * and switching accounts cannot bleed keys between users.
+   */
+  public async clearUserSession(opts: { clearDeviceKeys?: boolean } = {}): Promise<void> {
+    this.stopNewDevicePairingPoll();
+    this.activePairingLookup = null;
+    this.activeTvPairingState = null;
+    this.initDataExchanged = false;
+    this.setSessionToken('');
+    this.userPrivateKey = null;
+    this.liveAppKeys.clear();
+    if (opts.clearDeviceKeys) {
+      this.deviceKeys = null;
+    }
+    this.meta = {
+      ...this.meta,
+      db_epoch_id: '',
+      highest_seen_key_version: 0,
+      user_hash: '',
+      role: 'member',
+      updated_at: Date.now(),
+    };
+    await Promise.all([
+      secureStorageRemove(KEYRING_SECURE_KEYS.KEYRING),
+      secureStorageRemove(KEYRING_SECURE_KEYS.USER_KEY),
+      opts.clearDeviceKeys ? secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_KEYS) : Promise.resolve(),
+      deviceStorageSet(KEYRING_META_KEY, JSON.stringify(this.meta)),
+    ]);
   }
 
   public getMeta(): Readonly<TeleportKeyringMeta> {
@@ -1045,6 +1080,21 @@ export class TelePortClientKeyring {
       }
     }
 
+    // Browser-Telegram-Login (Widget / 1-Klick Bot-Code): gültiges tma_session_token nahtlos in V1-Session tauschen
+    let savedWebTok = '';
+    try {
+      const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
+      if (rawTok && !rawTok.startsWith('tp1s.')) {
+        savedWebTok = rawTok;
+      }
+    } catch (_e) {}
+    if (savedWebTok) {
+      const webRes = await this.authenticateWebSession(savedWebTok, dev).catch(() => ({ ok: false as const, mode: 'tma' as const }));
+      if (webRes.ok) {
+        return webRes;
+      }
+    }
+
     return {
       ok: false,
       mode: 'unpaired_pwa',
@@ -1075,8 +1125,19 @@ export class TelePortClientKeyring {
         }
         return res.ok;
       }
-      if (this.deviceKeys) {
-        return this.authenticateStandaloneChallengeResponse();
+      // Browser-Web-Session Fallback (Telegram Widget / Bot-Code / Passwort-Login)
+      let savedWebTok = '';
+      try {
+        const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
+        if (rawTok && !rawTok.startsWith('tp1s.')) {
+          savedWebTok = rawTok;
+        }
+      } catch (_e) {}
+      if (savedWebTok) {
+        const webRes = await this.authenticateWebSession(savedWebTok, dev).catch(() => ({ ok: false as const }));
+        if (webRes.ok) {
+          return true;
+        }
       }
       return false;
     })();
@@ -1141,6 +1202,11 @@ export class TelePortClientKeyring {
       this.setSessionToken(token);
     }
     if (data.user_hash) {
+      if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+        this.userPrivateKey = null;
+        this.liveAppKeys.clear();
+        this.meta.highest_seen_key_version = 0;
+      }
       this.meta.user_hash = data.user_hash;
     }
     if (data.role) {
@@ -1164,6 +1230,109 @@ export class TelePortClientKeyring {
       });
     } else {
       await this.refreshSelfEnvelopes().catch(() => {});
+    }
+
+    this.initDataExchanged = true;
+    await this.fetchVaultConfigAndPinTofu().catch(() => {});
+    await this.persistToHardwareStorage();
+
+    return {
+      ok: true,
+      mode: 'tma',
+      user_hash: this.meta.user_hash,
+      role: this.meta.role,
+      bootstrapped_tag0: bootstrappedTag0,
+    };
+  }
+
+  public async authenticateWebSession(
+    webSessionToken: string,
+    dev?: TeleportDeviceKeys
+  ): Promise<{
+    ok: boolean;
+    mode: 'tma';
+    user_hash?: string;
+    role?: UserRole;
+    bootstrapped_tag0?: boolean;
+  }> {
+    const cleanTok = String(webSessionToken || '').trim();
+    if (!cleanTok || cleanTok.startsWith('tp1s.')) {
+      return { ok: false, mode: 'tma' };
+    }
+    await this.init();
+    await this.syncClockOffsetOnce();
+    const deviceKeys = dev || (await this.ensureDeviceKeypair());
+    const res = await fetch('/api/auth/tma-session', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-TMA-Session': cleanTok,
+        'X-Device-Id': deviceKeys.device_id,
+      },
+      body: JSON.stringify({
+        tma_session_token: cleanTok,
+        device_id: deviceKeys.device_id,
+        platform: deviceKeys.platform,
+        device_name: deviceKeys.device_name,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      session_token?: string;
+      sessionToken?: string;
+      user_hash?: string;
+      role?: UserRole;
+      db_epoch_id?: string;
+      current_key_version?: number;
+      needs_bootstrap?: boolean;
+      has_key_version_1?: boolean;
+      admin_ed25519_pubkey?: string;
+      wrapped_user_key_b64u?: string;
+      envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
+    } | null;
+
+    if (!res.ok || !data || !data.ok) {
+      return { ok: false, mode: 'tma' };
+    }
+
+    const token = data.session_token || data.sessionToken || '';
+    if (token) {
+      this.setSessionToken(token);
+    }
+    if (data.user_hash) {
+      if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+        this.userPrivateKey = null;
+        this.liveAppKeys.clear();
+        this.meta.highest_seen_key_version = 0;
+      }
+      this.meta.user_hash = data.user_hash;
+    }
+    if (data.role) {
+      this.meta.role = data.role;
+    }
+    if (data.db_epoch_id) {
+      this.handleDbEpochCheck(data.db_epoch_id);
+    }
+    if (data.admin_ed25519_pubkey) {
+      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+    }
+
+    await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+
+    let bootstrappedTag0 = false;
+    if (data.needs_bootstrap) {
+      bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+        userHash: this.meta.user_hash,
+        role: this.meta.role,
+        hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+      });
+    } else {
+      await this.refreshSelfEnvelopes().catch(() => {});
+    }
+
+    if (this.meta.user_hash && this.deviceKeys) {
+      await this.authenticateStandaloneChallengeResponse().catch(() => false);
     }
 
     this.initDataExchanged = true;
@@ -1211,10 +1380,19 @@ export class TelePortClientKeyring {
 
     let wrapped_app_key_v1_b64u: string | undefined;
     const wrapped_app_keys: Record<string, string> = {};
+    let pendingInitialLiveAppKeyV1: Uint8Array | null = null;
 
     if (params.role === 'admin' && !params.hasExistingKeyVersion1 && !this.liveAppKeys.has(1)) {
-      const initialLiveAppKeyV1 = randomBytes(32);
-      this.setMonotonicLiveAppKey(1, initialLiveAppKeyV1);
+      pendingInitialLiveAppKeyV1 = randomBytes(32);
+      const wrappedPendingV1 = await wrapKeyForDeviceX25519({
+        rawKeyToWrap: pendingInitialLiveAppKeyV1,
+        recipientEncPubKey: dev.x25519_pub_b64u,
+        userHash,
+        deviceId: dev.device_id,
+        keySlot: '1',
+      });
+      wrapped_app_keys['1'] = wrappedPendingV1;
+      wrapped_app_key_v1_b64u = wrappedPendingV1;
     }
 
     for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
@@ -1253,12 +1431,17 @@ export class TelePortClientKeyring {
       session_token?: string;
       user_hash?: string;
       current_key_version?: number;
+      bootstrapped_key_version_1?: boolean;
       wrapped_user_key_b64u?: string;
       envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
     } | null;
 
     if (!res.ok || !data || !data.ok) {
       return false;
+    }
+
+    if (pendingInitialLiveAppKeyV1 && data.bootstrapped_key_version_1 === true) {
+      this.setMonotonicLiveAppKey(1, pendingInitialLiveAppKeyV1);
     }
 
     if (data.session_token) {
