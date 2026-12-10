@@ -934,12 +934,87 @@
       let activeDetailReqSeq = 0;
       let activeSeasonReqSeq = 0;
 
+      function buildTelePortV1DetailObjectClient(type, id, v1Hit, seedItem, preTitle, prePoster) {
+        if (!v1Hit || !v1Hit.entry) return null;
+        const ent = v1Hit.entry;
+        const meta = (ent.meta && typeof ent.meta === "object") ? ent.meta : {};
+        const v1Qual = (Array.isArray(ent.quality_badges) && ent.quality_badges[0]) || String(meta.quality || "1080p");
+        const genresArr = Array.isArray(meta.genres)
+          ? meta.genres.map(String).filter(Boolean)
+          : typeof meta.genres === "string"
+            ? meta.genres.split(",").map(s => s.trim()).filter(Boolean)
+            : [];
+        const relDate = String(meta.release_date || meta.first_air_date || "");
+        const yearStr = meta.year ? String(meta.year) : (relDate.length >= 4 ? relDate.slice(0, 4) : "K.A.");
+        const epIdxObj = (meta.episodes_index && typeof meta.episodes_index === "object") ? meta.episodes_index : null;
+        const indexedSeasons = extractSeasonsFromEpisodesIndexClient(epIdxObj);
+        const v1SeasonCounts = {};
+        if (epIdxObj) {
+          for (const sk of Object.keys(epIdxObj)) {
+            if (Array.isArray(epIdxObj[sk]) && epIdxObj[sk].length > 0) {
+              v1SeasonCounts[sk] = epIdxObj[sk].length;
+            }
+          }
+        }
+        const resolvedPoster = typeof pickTmdbPosterRawClient === "function"
+          ? (pickTmdbPosterRawClient(meta) || pickTmdbPosterRawClient(ent) || seedItem?.poster_path || prePoster || "")
+          : String(meta.poster_path || meta.poster || meta.poster_url || seedItem?.poster_path || prePoster || "");
+        const resolvedBackdrop = typeof pickTmdbBackdropRawClient === "function"
+          ? (pickTmdbBackdropRawClient(meta) || pickTmdbBackdropRawClient(ent) || seedItem?.backdrop_path || "")
+          : String(meta.backdrop_path || meta.backdrop || meta.backdrop_url || seedItem?.backdrop_path || "");
+        const positiveIndexedSeasons = indexedSeasons.filter(n => n > 0);
+        const firstSeasonPick = positiveIndexedSeasons.length > 0
+          ? positiveIndexedSeasons[0]
+          : (indexedSeasons.length > 0 ? indexedSeasons[0] : 1);
+        return {
+          ...(seedItem || {}),
+          ok: true,
+          id: Number(id),
+          tmdb_id: Number(id),
+          typeCode: type,
+          media_id: v1Hit.mediaId,
+          _tpV1MediaId: v1Hit.mediaId,
+          _isSeedStageOnly: false,
+          _isPureV1Detail: true,
+          title: String(meta.title || meta.name || seedItem?.title || preTitle || ("Titel #" + id)),
+          original_title: String(meta.original_title || ""),
+          year: yearStr || "K.A.",
+          releaseDate: relDate,
+          overview: String(meta.overview || seedItem?.overview || "Keine deutsche Beschreibung hinterlegt."),
+          poster_path: resolvedPoster,
+          backdrop_path: resolvedBackdrop,
+          episodes_index: epIdxObj || undefined,
+          seasonCounts: type === "s" ? v1SeasonCounts : undefined,
+          vote: Number(meta.vote_average || seedItem?.vote_average || 0) > 0 ? Number(meta.vote_average || seedItem?.vote_average || 0).toFixed(1) : "0.0",
+          vote_average: Number(meta.vote_average || seedItem?.vote_average || 0),
+          fsk: String(meta.fsk || seedItem?.fsk || "FSK Keine Angabe"),
+          genres: genresArr.length > 0 ? genresArr.join(", ") : String(seedItem?.genres || "Keine Angabe"),
+          vipQuality: v1Qual,
+          vipStreamCount: Math.max(1, Number(meta.source_count || 1)),
+          isSaved: (typeof savedKeysSet !== "undefined" && savedKeysSet.has(type + "_" + id)) ||
+            Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(v1Hit.mediaId)),
+          seasons: type === "s" ? (indexedSeasons.length > 0 ? indexedSeasons : [1]) : undefined,
+          firstVipSeason: type === "s" ? firstSeasonPick : undefined,
+          files: type === "m" ? [{
+            telegram_file_id: "tpv1:" + v1Hit.mediaId,
+            quality: v1Qual,
+            codec: "E2E",
+            tags: "Teleport V1 Direct-Stream",
+            versionLabel: "Teleport V1 Direct-Stream",
+            _isTelePortV1Synthetic: true,
+            _tpV1MediaId: v1Hit.mediaId
+          }] : []
+        };
+      }
+
       async function openDetails(type, id, autoOpenTrailer = false, preTitle = "", prePoster = "", forceSeasonNum = null) {
         if (typeof lastCardLongPressAt !== "undefined" && Date.now() - lastCardLongPressAt < 650) {
           return;
         }
         const reqSeq = ++activeDetailReqSeq;
         activeSeasonReqSeq++;
+        activeSeasonCacheEpisodes = [];
+        activeSeasonCacheSeriesId = null;
         detailAutoOpenTrailerCancelled = false;
         if (typeof modalDeliveryConfigExpanded !== "undefined") {
           modalDeliveryConfigExpanded = false;
@@ -972,22 +1047,11 @@
           ? (typeof pickTmdbBackdropRawClient === "function" ? (pickTmdbBackdropRawClient(v1ImmediateMeta) || pickTmdbBackdropRawClient(v1ImmediateHit.entry)) : (v1ImmediateMeta.backdrop_path || v1ImmediateMeta.backdrop || v1ImmediateMeta.backdrop_url || ""))
           : "";
         let seedItem = findPreloadedSeedItemClient(type, id, preTitle || v1ImmediateMeta?.title || v1ImmediateMeta?.name || "", prePoster || v1ImmediatePoster);
-        if (v1ImmediateHit && v1ImmediateMeta) {
-          const indexedSeasons = extractSeasonsFromEpisodesIndexClient(v1ImmediateMeta.episodes_index);
-          seedItem = {
-            ...(seedItem || {}),
-            id: Number(id),
-            tmdb_id: Number(id),
-            title: String(seedItem?.title || v1ImmediateMeta.title || v1ImmediateMeta.name || preTitle || ("Titel #" + id)),
-            poster_path: String(seedItem?.poster_path || v1ImmediatePoster || prePoster || ""),
-            backdrop_path: String(seedItem?.backdrop_path || v1ImmediateBackdrop || ""),
-            overview: String(seedItem?.overview || v1ImmediateMeta.overview || ""),
-            episodes_index: v1ImmediateMeta.episodes_index || seedItem?.episodes_index,
-            seasons: indexedSeasons.length > 0 ? indexedSeasons : seedItem?.seasons,
-            firstVipSeason: indexedSeasons.length > 0 ? indexedSeasons[0] : seedItem?.firstVipSeason,
-            _tpV1MediaId: v1ImmediateHit.mediaId,
-            _isSeedStageOnly: true
-          };
+        const v1ImmediateDetail = (v1ImmediateHit && v1ImmediateHit.entry)
+          ? buildTelePortV1DetailObjectClient(type, id, v1ImmediateHit, seedItem, preTitle, prePoster)
+          : null;
+        if (v1ImmediateDetail) {
+          seedItem = v1ImmediateDetail;
         }
         if (seedItem) {
           addRecentViewedItem(seedItem, type);
@@ -1014,6 +1078,18 @@
           setBusyState(true, "⏳ Lade Details...");
         }
 
+        // Reine V1-Datenbank ohne Server-Klartext/TMDB: Sofort fertig ohne unnötige 404-Server-Wartezeit!
+        if (!hasValidCache && v1ImmediateDetail && (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
+          if (window._pendingModalAdminAction === "poster") {
+            window._pendingModalAdminAction = null;
+            toggleModalPosterPicker(type, v1ImmediateDetail.id || id);
+          } else if (window._pendingModalAdminAction === "remap") {
+            window._pendingModalAdminAction = null;
+            toggleModalRemapBox(type, v1ImmediateDetail.id || id);
+          }
+          return;
+        }
+
         try {
           const d = hasValidCache
             ? cachedEntry.data
@@ -1025,6 +1101,12 @@
           }
           if (!d.backdrop_path && v1ImmediateBackdrop) d.backdrop_path = v1ImmediateBackdrop;
           if (!d.poster_path && v1ImmediatePoster) d.poster_path = v1ImmediatePoster;
+          if (v1ImmediateDetail && v1ImmediateDetail.episodes_index && !d.episodes_index) {
+            d.episodes_index = v1ImmediateDetail.episodes_index;
+          }
+          if (v1ImmediateDetail && v1ImmediateDetail.seasonCounts) {
+            d.seasonCounts = { ...v1ImmediateDetail.seasonCounts, ...(d.seasonCounts || {}) };
+          }
           if (!hasValidCache) {
             if (typeof setLruMapEntryClient === "function") {
               setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
@@ -1067,6 +1149,13 @@
           }
         } catch (err) {
           clientDetailsCache.delete(cacheKey);
+          const errStatus = Number(err?.httpStatus || 0);
+          const errMsgStr = String(err?.message || "");
+          if (v1ImmediateDetail && (errStatus === 404 || errStatus === 501 || /tmdb_api_key|kein tmdb|no tmdb|not found|nicht gefunden/i.test(errMsgStr))) {
+            if (state._v1OnlyDiscoverMode || state._v1OnlySearchMode || /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr)) {
+              window._tpServerDetailsUnavailable = true;
+            }
+          }
           const v1OfflineHit = v1ImmediateHit || (typeof window.lookupTelePortV1CatalogEntryClient === "function"
             ? window.lookupTelePortV1CatalogEntryClient(type, id)
             : (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function"
@@ -1077,63 +1166,15 @@
                   })()
                 : null));
           if (reqSeq === activeDetailReqSeq && v1OfflineHit && v1OfflineHit.entry) {
-            const ent = v1OfflineHit.entry;
-            const meta = (ent.meta && typeof ent.meta === "object") ? ent.meta : {};
-            const v1Qual = (Array.isArray(ent.quality_badges) && ent.quality_badges[0]) || String(meta.quality || "1080p");
-            const genresArr = Array.isArray(meta.genres)
-              ? meta.genres.map(String).filter(Boolean)
-              : typeof meta.genres === "string"
-                ? meta.genres.split(",").map(s => s.trim()).filter(Boolean)
-                : [];
-            const relDate = String(meta.release_date || meta.first_air_date || "");
-            const yearStr = meta.year ? String(meta.year) : (relDate.length >= 4 ? relDate.slice(0, 4) : "K.A.");
-            const indexedSeasons = extractSeasonsFromEpisodesIndexClient(meta.episodes_index);
-            const resolvedOfflinePoster = typeof pickTmdbPosterRawClient === "function"
-              ? (pickTmdbPosterRawClient(meta) || pickTmdbPosterRawClient(ent) || seedItem?.poster_path || prePoster || "")
-              : String(meta.poster_path || meta.poster || meta.poster_url || seedItem?.poster_path || prePoster || "");
-            const resolvedOfflineBackdrop = typeof pickTmdbBackdropRawClient === "function"
-              ? (pickTmdbBackdropRawClient(meta) || pickTmdbBackdropRawClient(ent) || seedItem?.backdrop_path || "")
-              : String(meta.backdrop_path || meta.backdrop || meta.backdrop_url || seedItem?.backdrop_path || "");
-            const offlineDetail = {
-              ...(seedItem || {}),
-              ok: true,
-              id: Number(id),
-              tmdb_id: Number(id),
-              typeCode: type,
-              media_id: v1OfflineHit.mediaId,
-              _tpV1MediaId: v1OfflineHit.mediaId,
-              _isSeedStageOnly: false,
-              title: String(meta.title || meta.name || seedItem?.title || preTitle || ("Titel #" + id)),
-              original_title: String(meta.original_title || ""),
-              year: yearStr || "K.A.",
-              releaseDate: relDate,
-              overview: String(meta.overview || seedItem?.overview || "Keine deutsche Beschreibung hinterlegt."),
-              poster_path: resolvedOfflinePoster,
-              backdrop_path: resolvedOfflineBackdrop,
-              episodes_index: meta.episodes_index || undefined,
-              vote: Number(meta.vote_average || seedItem?.vote_average || 0) > 0 ? Number(meta.vote_average || seedItem?.vote_average || 0).toFixed(1) : "0.0",
-              vote_average: Number(meta.vote_average || seedItem?.vote_average || 0),
-              fsk: String(meta.fsk || seedItem?.fsk || "FSK Keine Angabe"),
-              genres: genresArr.length > 0 ? genresArr.join(", ") : String(seedItem?.genres || "Keine Angabe"),
-              vipQuality: v1Qual,
-              vipStreamCount: Math.max(1, Number(meta.source_count || 1)),
-              isSaved: (typeof savedKeysSet !== "undefined" && savedKeysSet.has(type + "_" + id)) ||
-                Boolean(window.TelePortCatalog && typeof window.TelePortCatalog.isInWatchlist === "function" && window.TelePortCatalog.isInWatchlist(v1OfflineHit.mediaId)),
-              seasons: type === "s" ? (indexedSeasons.length > 0 ? indexedSeasons : [1]) : undefined,
-              firstVipSeason: type === "s" ? (indexedSeasons.length > 0 ? indexedSeasons[0] : 1) : undefined,
-              files: type === "m" ? [{
-                telegram_file_id: "tpv1:" + v1OfflineHit.mediaId,
-                quality: v1Qual,
-                codec: "E2E",
-                tags: "Teleport V1 Direct-Stream",
-                versionLabel: "Teleport V1 Direct-Stream",
-                _isTelePortV1Synthetic: true,
-                _tpV1MediaId: v1OfflineHit.mediaId
-              }] : []
-            };
-            state.activeDetails = offlineDetail;
-            addRecentViewedItem(offlineDetail, type);
-            renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, false);
+            // Falls bereits über v1ImmediateDetail sofort gerendert, kein unnötiges Neu-Rendern
+            if (!v1ImmediateDetail) {
+              const offlineDetail = buildTelePortV1DetailObjectClient(type, id, v1OfflineHit, seedItem, preTitle, prePoster);
+              if (offlineDetail) {
+                state.activeDetails = offlineDetail;
+                addRecentViewedItem(offlineDetail, type);
+                renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, false);
+              }
+            }
           } else if (reqSeq === activeDetailReqSeq && !seedItem) {
             showHudToast("⚠️ Details konnten nicht geladen werden: " + (err?.message || "Server nicht erreichbar."));
           }
@@ -2808,16 +2849,32 @@
         const fid = String(btn.getAttribute("data-fid") || "").trim();
         const title = String(btn.getAttribute("data-title") || state.activeDetails?.title || "Stream").trim();
         const qual = String(btn.getAttribute("data-qual") || "1080p").trim();
-        const sid = btn.getAttribute("data-sid") ? Number(btn.getAttribute("data-sid")) : (state.activeDetails?.id || undefined);
+        const rawSidAttr = btn.getAttribute("data-sid");
+        const explicitSid = rawSidAttr ? Number(rawSidAttr) : undefined;
         const season = btn.getAttribute("data-sn") !== null && btn.getAttribute("data-sn") !== "" ? Number(btn.getAttribute("data-sn")) : undefined;
         const episode = btn.getAttribute("data-en") !== null && btn.getAttribute("data-en") !== "" ? Number(btn.getAttribute("data-en")) : undefined;
         const epName = String(btn.getAttribute("data-epname") || "").trim();
         const fileSize = String(btn.getAttribute("data-size") || "").trim();
         const tags = String(btn.getAttribute("data-tags") || "").trim();
         const isTpV1 = fid.startsWith("tpv1:");
+        const fidMatch = fid.match(/^tpv1:(m|tv|s)_(\\d+)$/i);
+        const btnTypeCode = fidMatch
+          ? (fidMatch[1].toLowerCase() === "m" ? "m" : "s")
+          : (explicitSid || season !== undefined || episode !== undefined)
+            ? "s"
+            : (state.activeDetails?.typeCode === "s" ? "s" : "m");
+        const btnTmdbId = Number(
+          (fidMatch ? fidMatch[2] : 0) ||
+          btn.getAttribute("data-tmdb-id") ||
+          explicitSid ||
+          state.activeDetails?.id ||
+          0
+        ) || undefined;
         requestTelegramStream(fid, title, isTpV1 ? (qual || "auto") : qual, {
           ...(isTpV1 ? { useTelePortV1Sources: true } : {}),
-          seriesId: sid,
+          typeCode: btnTypeCode,
+          tmdbId: btnTmdbId,
+          ...(btnTypeCode === "s" ? { seriesId: explicitSid || btnTmdbId } : {}),
           season,
           episode,
           epName,
@@ -3017,12 +3074,16 @@
         const preferred = v1Res?.selection?.preferred || v1Res?.source || v1Res;
         if (!preferred || !preferred.source_id) return false;
         const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
-        const tc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
-        const tid = Number(metaObj.seriesId || state.activeDetails?.id || v1Res?.tmdb_id || 0);
+        const v1MidRaw = String(v1Res?.media_id || "");
+        const v1MidTc = (v1MidRaw.startsWith("tv_") || v1MidRaw.startsWith("s_")) ? "s" : (v1MidRaw.startsWith("m_") ? "m" : "");
+        const rawMetaTc = metaObj.typeCode ? ((metaObj.typeCode === "s" || metaObj.typeCode === "tv") ? "s" : "m") : "";
+        const tc = rawMetaTc || v1MidTc || (metaObj.seriesId ? "s" : "") || state.activeDetails?.typeCode || "m";
+        const tid = Number(metaObj.tmdbId || v1Res?.tmdb_id || metaObj.seriesId || state.activeDetails?.id || 0);
         const mediaId = String(v1Res?.media_id || ((tc === "s" ? "tv_" : "m_") + tid));
         const seasonNum = Number(metaObj.season ?? v1Res?.season ?? 0);
         const episodeNum = Number(metaObj.episode ?? v1Res?.episode ?? 0);
-        const titleStr = String(state.activeDetails?.title || metaObj.title || "Stream");
+        const activeMatchesTid = Boolean(state.activeDetails && tid > 0 && Number(state.activeDetails.id || 0) === tid);
+        const titleStr = String(metaObj.title || (activeMatchesTid ? state.activeDetails?.title : "") || "Stream");
         const epTitleStr = String(metaObj.epName || "");
         let selectedSource = preferred;
         let allSources =
@@ -3048,11 +3109,14 @@
 
         window.__saveFocusBeforeStreamClient();
 
-        // 2. Browser Vorab-Format-Check & SW-Controller-Check:
+        // 2. Browser Vorab-Format-Check & asynchroner SW-Controller-Auto-Ready-Check:
         //    Bevorzuge automatisch verschlüsselte V1-Quellen (aes-256-ctr) vor Altbestand (stream_enc: null)
-        //    sowie MP4/H.264/AAC im Browser/PWA; zeige bei fehlendem SW-Controller den "Im Browser öffnen"-Dialog.
+        //    sowie MP4/H.264/AAC im Browser/PWA; registriere & warte bis 4s auf /sw.js Controller bevor der Dialog erscheint.
         if (!Boolean(window.TelePortNative)) {
-          if (typeof ensureTelePortWebPlaySupportedClient === "function" && !ensureTelePortWebPlaySupportedClient()) {
+          const swReadyOk = typeof ensureTelePortWebPlayReadyClient === "function"
+            ? await ensureTelePortWebPlayReadyClient(4000)
+            : (typeof ensureTelePortWebPlaySupportedClient === "function" ? Boolean(await ensureTelePortWebPlaySupportedClient()) : true);
+          if (!swReadyOk) {
             return true;
           }
           if (!metaObj.preferredSourceId && allSources.length > 1) {
@@ -3092,8 +3156,8 @@
           episode: episodeNum,
           title: titleStr,
           episode_title: epTitleStr,
-          poster_url: String(state.activeDetails?.poster || state.activeDetails?.poster_path || ""),
-          backdrop_url: String(state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || ""),
+          poster_url: String(metaObj.posterUrl || (activeMatchesTid ? (state.activeDetails?.poster || state.activeDetails?.poster_path) : "") || ""),
+          backdrop_url: String(metaObj.backdropUrl || (activeMatchesTid ? (state.activeDetails?.backdrop || state.activeDetails?.backdrop_path) : "") || ""),
           resume_position_sec: resumePositionSec,
           source: selectedSource,
           sources: allSources
@@ -3161,8 +3225,12 @@
         // wird GET /api/media/:media_id/sources?season=S&episode=E STRIKT erst hier abgerufen
         // (automatische Bevorzugung von stream_enc === "aes-256-ctr" mit Fallback auf null).
         const isExplicitTpV1 = Boolean(metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:"));
-        const resolvedTc = state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m");
-        const resolvedTid = metaObj.seriesId || state.activeDetails?.id || "";
+        const tpV1FidMatch = String(fileId || "").match(/^tpv1:(m|tv|s)_(\\d+)$/i);
+        const fidTc = tpV1FidMatch ? (tpV1FidMatch[1].toLowerCase() === "m" ? "m" : "s") : "";
+        const fidTid = tpV1FidMatch ? Number(tpV1FidMatch[2]) : 0;
+        const rawMetaTc = metaObj.typeCode ? ((metaObj.typeCode === "s" || metaObj.typeCode === "tv") ? "s" : "m") : "";
+        const resolvedTc = rawMetaTc || fidTc || (metaObj.seriesId ? "s" : "") || state.activeDetails?.typeCode || "m";
+        const resolvedTid = Number(metaObj.tmdbId || fidTid || metaObj.seriesId || state.activeDetails?.id || 0) || "";
         const hasLocalV1Entry = Boolean(
           !isSubtitleOnly &&
           resolvedTid &&
@@ -3184,7 +3252,12 @@
               window.onTelePortV1SourceSelected(v1Res);
               return;
             }
-            const handled = await startTelePortV1DecryptedStreamClient(v1Res, { ...metaObj, title: cleanTitle });
+            const handled = await startTelePortV1DecryptedStreamClient(v1Res, {
+              ...metaObj,
+              typeCode: resolvedTc,
+              tmdbId: Number(resolvedTid || 0),
+              title: cleanTitle
+            });
             if (handled) return;
           }
           if (isExplicitTpV1) {
@@ -3259,10 +3332,10 @@
               sourceBridgeChatId: prefs.sourceBridgeChatId || "",
               customBotToken: prefs.customBotToken || "",
               customBotUsername: prefs.customBotUsername || "",
-              typeCode: state.activeDetails?.typeCode || (metaObj.seriesId ? "s" : "m"),
-              tmdbId: metaObj.seriesId || state.activeDetails?.id || null,
-              posterUrl: state.activeDetails?.poster || state.activeDetails?.poster_path || "",
-              backdropUrl: state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || "",
+              typeCode: resolvedTc,
+              tmdbId: resolvedTid || null,
+              posterUrl: metaObj.posterUrl || state.activeDetails?.poster || state.activeDetails?.poster_path || "",
+              backdropUrl: metaObj.backdropUrl || state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || "",
               season: (metaObj.season !== undefined && metaObj.season !== null && metaObj.season !== "") ? Number(metaObj.season) : null,
               episode: metaObj.episode || null
             })
@@ -3959,6 +4032,10 @@
         }
         const handled = await startTelePortV1DecryptedStreamClient(v1Payload, {
           title: titleStr,
+          typeCode: "m",
+          tmdbId: Number(tmdbId),
+          season: 0,
+          episode: 0,
           preferredSourceId: chosen.source_id
         });
         if (!handled) {
@@ -4114,6 +4191,7 @@
 
       // Optimierung #14: Ganze Staffel für VIPs nacheinander an das gewählte Ziel senden
       let activeSeasonCacheEpisodes = [];
+      let activeSeasonCacheSeriesId = null;
       const selectedEpisodeVersionMap = {};
       const selectedSeasonPreferredProfileMap = {}; // pro seriesId_seasonNum: 'auto' oder spezifisches Profil
       const seasonOptionsOpenMap = {};
@@ -4364,12 +4442,21 @@
                 })()
               : null);
         const vipAllowed = isCurrentUserVip() || Boolean(v1SeasonHit);
+        const v1EpIdx = v1SeasonHit?.entry?.meta?.episodes_index || state.activeDetails?.episodes_index || null;
         const buildV1IndexedSeasonFallbackClient = () => {
-          const epIdx = v1SeasonHit?.entry?.meta?.episodes_index || state.activeDetails?.episodes_index || null;
+          const epIdx = v1EpIdx;
           const seasonEps = (epIdx && Array.isArray(epIdx[String(parsedSeasonNum)]))
             ? epIdx[String(parsedSeasonNum)].map(Number).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b)
             : [];
           const allIndexedSeasons = extractSeasonsFromEpisodesIndexClient(epIdx);
+          const v1SeasonCounts = {};
+          if (epIdx && typeof epIdx === "object") {
+            for (const sk of Object.keys(epIdx)) {
+              if (Array.isArray(epIdx[sk]) && epIdx[sk].length > 0) {
+                v1SeasonCounts[sk] = epIdx[sk].length;
+              }
+            }
+          }
           const epNumbers = seasonEps.length > 0
             ? seasonEps
             : Array.from({ length: Math.max(1, Number(v1SeasonHit?.entry?.meta?.number_of_episodes || 8) || 8) }, (_, idx) => idx + 1);
@@ -4377,6 +4464,7 @@
             ok: true,
             season_number: parsedSeasonNum,
             seasons: allIndexedSeasons.length > 0 ? allIndexedSeasons : [parsedSeasonNum],
+            seasonCounts: v1SeasonCounts,
             episodes: epNumbers.map((epNum) => ({
               episode_number: epNum,
               season_number: parsedSeasonNum,
@@ -4389,22 +4477,41 @@
           };
         };
 
+        const hasV1IndexedEpisodesForSeason = Boolean(
+          v1SeasonHit && v1EpIdx && Array.isArray(v1EpIdx[String(parsedSeasonNum)]) && v1EpIdx[String(parsedSeasonNum)].length > 0
+        );
+        const shouldFastPathPureV1Season = Boolean(
+          v1SeasonHit &&
+          !forceRefresh &&
+          (state.activeDetails?._isPureV1Detail || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) &&
+          (hasV1IndexedEpisodesForSeason || Boolean(v1EpIdx))
+        );
+
         let s = null;
-        try {
-          s = typeof fetchSeasonDedupClient === "function"
-            ? await fetchSeasonDedupClient(seriesId, parsedSeasonNum, forceRefresh)
-            : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
-        } catch (err) {
-          if (seasonReqSeq !== activeSeasonReqSeq) return;
-          if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
-          if (v1SeasonHit && v1SeasonHit.entry) {
-            s = buildV1IndexedSeasonFallbackClient();
-          } else {
-            const errBox = document.getElementById("seasonBox");
-            if (errBox) {
-              errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:#ccc;margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+        if (shouldFastPathPureV1Season) {
+          s = buildV1IndexedSeasonFallbackClient();
+        } else {
+          try {
+            s = typeof fetchSeasonDedupClient === "function"
+              ? await fetchSeasonDedupClient(seriesId, parsedSeasonNum, forceRefresh)
+              : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
+          } catch (err) {
+            if (seasonReqSeq !== activeSeasonReqSeq) return;
+            if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
+            if (v1SeasonHit && v1SeasonHit.entry) {
+              const errStatus = Number(err?.httpStatus || 0);
+              const errMsgStr = String(err?.message || "");
+              if ((errStatus === 404 || errStatus === 501) && (state._v1OnlyDiscoverMode || state._v1OnlySearchMode || /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr))) {
+                window._tpServerDetailsUnavailable = true;
+              }
+              s = buildV1IndexedSeasonFallbackClient();
+            } else {
+              const errBox = document.getElementById("seasonBox");
+              if (errBox) {
+                errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:#ccc;margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+              }
+              return;
             }
-            return;
           }
         }
         // Race-Condition-Schutz: Veraltete Staffel-Antwort verwerfen, falls inzwischen eine andere Staffel oder Serie geöffnet wurde
@@ -4528,6 +4635,7 @@
           : rawEpisodesArray;
         const episodes = finalEpisodesList;
         activeSeasonCacheEpisodes = episodes;
+        activeSeasonCacheSeriesId = Number(seriesId);
 
         const prog = getSeriesProgress(seriesId);
         const seasonStreamableCount = vipAllowed
@@ -4565,10 +4673,30 @@
           ? userPrefProfile
           : (sortedSeasonProfiles[0]?.key || "");
 
-        const sCounts = (s.seasonCounts && typeof s.seasonCounts === "object") ? s.seasonCounts : (state.activeDetails?.seasonCounts || {});
-        const sBtns = (s.seasons || [1]).map(n => {
+        const baseCounts = (s.seasonCounts && typeof s.seasonCounts === "object") ? s.seasonCounts : (state.activeDetails?.seasonCounts || {});
+        const sCounts = { ...baseCounts };
+        if (v1EpIdx && typeof v1EpIdx === "object") {
+          for (const sk of Object.keys(v1EpIdx)) {
+            const epArr = v1EpIdx[sk];
+            if (Array.isArray(epArr) && epArr.length > 0) {
+              const curCnt = Number(sCounts[sk] || sCounts[Number(sk)] || 0);
+              if (curCnt <= 0) {
+                sCounts[sk] = epArr.length;
+              }
+            }
+          }
+        }
+        const mergedSeasonNumsSet = new Set(Array.isArray(s.seasons) && s.seasons.length > 0 ? s.seasons.map(Number) : [1]);
+        if (v1EpIdx && typeof v1EpIdx === "object") {
+          for (const indexedS of extractSeasonsFromEpisodesIndexClient(v1EpIdx)) {
+            mergedSeasonNumsSet.add(indexedS);
+          }
+        }
+        const allSeasonTabNums = Array.from(mergedSeasonNumsSet).filter(n => Number.isFinite(n) && n >= 0).sort((a, b) => a - b);
+        const sBtns = (allSeasonTabNums.length > 0 ? allSeasonTabNums : [1]).map(n => {
           const isProgSeason = prog && Number(prog.season) === Number(n);
-          const rawCnt = vipAllowed ? Number(sCounts[n] || sCounts[String(n)] || 0) : 0;
+          const indexedEpFallbackCnt = (v1EpIdx && Array.isArray(v1EpIdx[String(n)])) ? v1EpIdx[String(n)].length : 0;
+          const rawCnt = vipAllowed ? Number(sCounts[n] || sCounts[String(n)] || indexedEpFallbackCnt || 0) : 0;
           const vipEpCnt = (n === seasonNum && maxAllowedEpisodes > 0) ? Math.min(rawCnt, maxAllowedEpisodes) : rawCnt;
           const vipBadgeTxt = vipEpCnt > 0 ? (' · ' + vipEpCnt) : '';
           const sLabel = n === 0 ? 'Specials' : ('Staffel ' + n);

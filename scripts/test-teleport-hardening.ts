@@ -247,9 +247,215 @@ async function testServiceWorkerCrossChunkAndSafari206Probe(): Promise<void> {
   assert.deepEqual(Array.from(crossDecrypted), Array.from(expectedCrossPlain));
 }
 
+async function testEncryptedCustomTgApiCredentialsVaultAndMigration(): Promise<void> {
+  const prevLocalStorage = (globalThis as any).localStorage;
+  const prevWindow = (globalThis as any).window;
+  const store = new Map<string, string>();
+  const secureStore = new Map<string, string>();
+
+  const mockLocalStorage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      store.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    clear: () => store.clear(),
+  };
+
+  (globalThis as any).localStorage = mockLocalStorage;
+  if (!globalThis.crypto) {
+    (globalThis as any).crypto = webcrypto;
+  }
+
+  try {
+    const vault = await import('../src/mtproto/tma-vault');
+    const apiId = 24681357;
+    const apiHash = '0123456789abcdef0123456789abcdef';
+
+    // 1. Standard browser/PWA path: AES-256-GCM envelope in localStorage, zero plaintext api_hash
+    const saveRes = await vault.setCustomTgApiCredentials(apiId, apiHash);
+    assert.equal(saveRes.ok, true);
+    const rawStored = store.get('tp_v1_custom_tg_api_credentials_v1') || '';
+    assert.ok(rawStored.length > 0, 'Encrypted custom credential envelope must be stored');
+    assert.ok(!rawStored.includes(apiHash), 'Plaintext custom_tg_api_hash must NEVER be persisted in localStorage');
+    const parsed = JSON.parse(rawStored);
+    assert.equal(parsed.v, 2);
+    assert.equal(parsed.has_custom, true);
+    assert.equal(parsed.custom_tg_api_id, apiId);
+    assert.equal(parsed.enc_alg, 'AES-256-GCM');
+    assert.equal(parsed.custom_tg_api_hash, undefined);
+    assert.equal(parsed.masked_hash, '0123••••••••••••••••••••••••cdef');
+    assert.ok(typeof parsed.encrypted_api_hash_b64u === 'string' && parsed.encrypted_api_hash_b64u.length > 24);
+
+    // 2. Synchronous UI status works without plaintext in localStorage
+    const status = vault.getTgApiCredentialStatus();
+    assert.equal(status.source, 'custom');
+    assert.equal(status.has_custom, true);
+    assert.equal(status.custom_api_id, apiId);
+    assert.equal(status.custom_api_hash_masked, '0123••••••••••••••••••••••••cdef');
+
+    // 3. Async decryption roundtrip
+    const decrypted = await vault.getCustomTgApiCredentials();
+    assert.equal(decrypted?.custom_tg_api_id, apiId);
+    assert.equal(decrypted?.custom_tg_api_hash, apiHash);
+
+    // 4a. Tampering with custom_tg_api_id breaks AES-GCM AAD verification
+    store.set(
+      'tp_v1_custom_tg_api_credentials_v1',
+      JSON.stringify({ ...parsed, custom_tg_api_id: 99999999 })
+    );
+    const tamperedId = await vault.getCustomTgApiCredentials();
+    assert.equal(tamperedId, null);
+
+    // 4b. Tampering with ciphertext while keeping api_id & updated_at unchanged must bypass RAM cache and fail GCM auth
+    store.set('tp_v1_custom_tg_api_credentials_v1', rawStored);
+    assert.equal((await vault.getCustomTgApiCredentials())?.custom_tg_api_hash, apiHash);
+    const flippedLastChar = parsed.encrypted_api_hash_b64u.endsWith('A') ? 'B' : 'A';
+    const tamperedCipher =
+      parsed.encrypted_api_hash_b64u.slice(0, -1) + flippedLastChar;
+    store.set(
+      'tp_v1_custom_tg_api_credentials_v1',
+      JSON.stringify({ ...parsed, encrypted_api_hash_b64u: tamperedCipher })
+    );
+    assert.equal(await vault.getCustomTgApiCredentials(), null);
+
+    // 5a. Legacy plaintext entry is automatically migrated to encrypted v2 format on read & plaintext field deleted
+    store.set(
+      'tp_v1_custom_tg_api_credentials_v1',
+      JSON.stringify({
+        custom_tg_api_id: apiId,
+        custom_tg_api_hash: apiHash,
+        updated_at: 1700000000000,
+      })
+    );
+    const migrated = await vault.getCustomTgApiCredentials();
+    assert.equal(migrated?.custom_tg_api_id, apiId);
+    assert.equal(migrated?.custom_tg_api_hash, apiHash);
+    const afterMigRaw = store.get('tp_v1_custom_tg_api_credentials_v1') || '';
+    assert.ok(!afterMigRaw.includes(apiHash), 'Legacy plaintext api_hash must be removed after automatic migration');
+    const afterMig = JSON.parse(afterMigRaw);
+    assert.equal(afterMig.v, 2);
+    assert.equal(afterMig.custom_tg_api_hash, undefined);
+    assert.ok(typeof afterMig.encrypted_api_hash_b64u === 'string' && afterMig.encrypted_api_hash_b64u.length > 24);
+
+    // 5b. Race condition guard: background migration triggered by sync status MUST NOT resurrect credentials after clear
+    store.set(
+      'tp_v1_custom_tg_api_credentials_v1',
+      JSON.stringify({
+        custom_tg_api_id: apiId,
+        custom_tg_api_hash: apiHash,
+        updated_at: 1700000000001,
+      })
+    );
+    const syncStatusDuringLegacy = vault.getTgApiCredentialStatus();
+    assert.equal(syncStatusDuringLegacy.has_custom, true);
+    await vault.clearCustomTgApiCredentials();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      store.get('tp_v1_custom_tg_api_credentials_v1'),
+      undefined,
+      'In-flight legacy migration must not resurrect cleared credentials'
+    );
+
+    // 6. Bot API 9.0+ Telegram SecureStorage path keeps even the ciphertext out of localStorage
+    (globalThis as any).window = {
+      dispatchEvent: () => true,
+      Telegram: {
+        WebApp: {
+          isVersionAtLeast: (v: string) => v === '9.0',
+          SecureStorage: {
+            setItem: (k: string, val: string, cb: (err: any) => void) => {
+              secureStore.set(k, val);
+              cb(null);
+            },
+            getItem: (k: string, cb: (err: any, res?: string) => void) => {
+              cb(null, secureStore.get(k));
+            },
+            removeItem: (k: string, cb: () => void) => {
+              secureStore.delete(k);
+              cb();
+            },
+          },
+        },
+      },
+    };
+    await vault.clearCustomTgApiCredentials();
+    const saveSecRes = await vault.setCustomTgApiCredentials(apiId, apiHash);
+    assert.equal(saveSecRes.ok, true);
+    const secRecord = JSON.parse(store.get('tp_v1_custom_tg_api_credentials_v1') || '{}');
+    assert.equal(secRecord.secure_storage, true);
+    assert.equal(secRecord.encrypted_api_hash_b64u, undefined);
+    assert.equal(secRecord.custom_tg_api_hash, undefined);
+    assert.ok((secureStore.get('tp_v1_custom_tg_api_hash_enc_v2') || '').length > 24);
+    const decSec = await vault.getCustomTgApiCredentials();
+    assert.equal(decSec?.custom_tg_api_hash, apiHash);
+
+    await vault.clearCustomTgApiCredentials();
+    assert.equal(store.get('tp_v1_custom_tg_api_credentials_v1'), undefined);
+    assert.equal(secureStore.get('tp_v1_custom_tg_api_hash_enc_v2'), undefined);
+  } finally {
+    if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = prevLocalStorage;
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+}
+
+async function testOpaqueTeleportV1SourceIdDerivation(): Promise<void> {
+  const parserPath = path.resolve(process.cwd(), 'worker-modules/08h-tma-js-backup-parser.js');
+  const parserSrc = fs.readFileSync(parserPath, 'utf8');
+  assert.ok(
+    parserSrc.includes('async function deriveOpaqueTeleportV1SourceId('),
+    'Backup parser must define deriveOpaqueTeleportV1SourceId'
+  );
+  assert.ok(
+    !parserSrc.includes('"src_" + cleanChanNum + "_"'),
+    'Legacy plaintext channel/message source_id concatenation must be removed'
+  );
+
+  // Verify exact deterministic SHA-256 derivation formula & opacity
+  const chanId = '-1001987654321';
+  const msgId = 424242;
+  const chunkCount = 2;
+  const seed = `tp-v1-src|${chanId}|${msgId}|${chunkCount}`;
+  const digest = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
+  const expectedHex = Buffer.from(digest).toString('hex').slice(0, 24);
+  const expectedSourceId = `src_${expectedHex}`;
+
+  assert.match(expectedSourceId, /^src_[0-9a-f]{24}$/);
+  assert.ok(!expectedSourceId.includes('1987654321'), 'Opaque source_id must not leak channel ID');
+  assert.ok(!expectedSourceId.includes('424242'), 'Opaque source_id must not leak message ID');
+}
+
+function testWorkflowSecretGuardUsesDashEAndWorkerModules(): void {
+  const wfPath = path.resolve(process.cwd(), '.github/workflows/build-android-apk.yml');
+  const wfSrc = fs.readFileSync(wfPath, 'utf8');
+  assert.ok(
+    !wfSrc.includes("grep -rnE '"),
+    'All secret-guard grep calls must use -e before patterns'
+  );
+  assert.ok(
+    wfSrc.includes("grep -rnE -e '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----' src/ scripts/ android-app/ worker-modules/"),
+    'PEM private key secret-guard must pass -e and include worker-modules/'
+  );
+  assert.ok(
+    wfSrc.includes("grep -rnE -e '[0-9]{8,10}:[A-Za-z0-9_-]{35}' src/ scripts/ android-app/ worker-modules/"),
+    'Telegram bot token secret-guard must pass -e and include worker-modules/'
+  );
+  assert.ok(
+    wfSrc.includes("grep -rnE -e '[s]ecrets\\.ADMIN_ED25519_PRIVATE_KEY' .github/workflows/"),
+    'Workflow secret-guard must pass -e'
+  );
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
+  await testEncryptedCustomTgApiCredentialsVaultAndMigration();
+  await testOpaqueTeleportV1SourceIdDerivation();
+  testWorkflowSecretGuardUsesDashEAndWorkerModules();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

@@ -126,7 +126,7 @@ class AesCtrMultiChunkDataSource(
         const val STALL_WATCHDOG_TIMEOUT_MS: Long = 6_000L // 6-second stall watchdog
         const val UPDATE_WAIT_POLL_SLICE_MS: Long = 250L
         const val MAX_STALL_RETRIES_PER_READ: Int = 5
-        const val LOOKAHEAD_TRIGGER_NUMERATOR: Long = 80L
+        const val LOOKAHEAD_TRIGGER_NUMERATOR: Long = 70L
         const val LOOKAHEAD_TRIGGER_DENOMINATOR: Long = 100L
         const val MAX_LOCAL_CACHED_CHUNKS: Int = 2 // strictly k and k-1; k-2 is evicted via DeleteFile(oldFileId)
         const val SMALL_PROBE_TAIL_MIN_LIMIT_BYTES: Long = 256L * 1024L // 256 KB tight limit for MP4 moov tail probes

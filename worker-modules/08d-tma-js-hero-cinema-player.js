@@ -1538,6 +1538,9 @@
             }
           }
         }
+        if (typeof window !== "undefined" && (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
+          return applyAvailability([]);
+        }
         try {
           const d = typeof fetchMediaDetailsDedupClient === "function"
             ? await fetchMediaDetailsDedupClient(tc, hero.id)
@@ -1867,7 +1870,8 @@
         }
         startHeroRotationTimer();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        const trBtn = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
+        const playBtnHero = document.getElementById("heroBtnPlay");
+        const trBtn = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
         if (trBtn && typeof jumpSpatialFocus === "function" && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
           jumpSpatialFocus(trBtn, false);
         }
@@ -2248,7 +2252,8 @@
             const topEl = document.getElementById("searchInput") || document.getElementById("sidebarToggleBtn");
             if (topEl && typeof jumpSpatialFocus === "function") jumpSpatialFocus(topEl, false, "up");
           } else {
-            const heroTarget = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails") || document.getElementById("heroBtnWishlist");
+            const playBtnHero = document.getElementById("heroBtnPlay");
+            const heroTarget = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails") || document.getElementById("heroBtnWishlist");
             if (heroTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(heroTarget, false, "up");
           }
           if (typeof syncSmartPageIndicatorDomClient === "function") {
@@ -2345,7 +2350,8 @@
         state.heroActionsEngaged = true;
         updateHeroBannerDomOnly();
         startHeroRotationTimer();
-        const trBtn = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
+        const playBtnHero = document.getElementById("heroBtnPlay");
+        const trBtn = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
         if (trBtn && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(trBtn, false);
         }
@@ -3463,7 +3469,7 @@
         if (state.isSearchMode && (!Array.isArray(state.items) || state.items.length < 2)) return "";
         const hero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (!hero) return "";
-        const heroType = hero.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const heroType = (hero.typeCode === "m" || hero.media_type === "movie") ? "m" : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
         const isMovie = heroType === "m";
         const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
         const voteStr = hero.vote_average ? hero.vote_average.toFixed(1) : "–";
@@ -3558,7 +3564,17 @@
                         alwaysRenderTranslateBtn: true
                       }) +
                       '<div id="heroActionsBox" class="hero-actions-box ' + (state.heroActionsEngaged ? 'engaged' : '') + '">' +
-                        '<button type="button" id="heroBtnTrailer" class="hero-btn-play hero-action-btn' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? ' is-trailer-unavailable' : '') + '" onclick="enterHeroForegroundTrailerModeClient(event,false)" title="' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? 'Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen' : 'Trailer direkt im Hauptslider einblenden') + '">' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer') + '</button>' +
+                        (function() {
+                          const v1HeroInfo = typeof resolveHeroSlideV1PlayInfoClient === "function"
+                            ? resolveHeroSlideV1PlayInfoClient(hero, heroType)
+                            : null;
+                          const hasV1HeroPlay = Boolean(v1HeroInfo);
+                          const heroPlayLabel = hasV1HeroPlay ? v1HeroInfo.label : "Abspielen";
+                          const heroPlayTitle = hasV1HeroPlay ? v1HeroInfo.tooltip : "Direkt abspielen";
+                          const trailerBtnCls = hasV1HeroPlay ? "hero-btn-info hero-action-btn" : "hero-btn-play hero-action-btn";
+                          return '<button type="button" id="heroBtnPlay" class="hero-btn-play hero-action-btn"' + (hasV1HeroPlay ? '' : ' style="display:none"') + ' onclick="triggerHeroSlidePrimaryPlayClient(event)" title="' + esc(heroPlayTitle) + '"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(heroPlayLabel) + '</button>' +
+                            '<button type="button" id="heroBtnTrailer" class="' + trailerBtnCls + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? ' is-trailer-unavailable' : '') + '" onclick="enterHeroForegroundTrailerModeClient(event,false)" title="' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? 'Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen' : 'Trailer direkt im Hauptslider einblenden') + '">' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer') + '</button>';
+                        })() +
                         '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>Details</button>' +
                         '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '">' + (isHeroSaved ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
                       '</div>' +
@@ -3587,6 +3603,154 @@
         '</div>';
       }
 
+      function resolveHeroSlideV1PlayInfoClient(hero, heroType) {
+        if (!hero || !hero.id) return null;
+        const cleanType = (hero.typeCode === "m" || hero.media_type === "movie")
+          ? "m"
+          : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s")
+              ? "s"
+              : (heroType === "s" ? "s" : "m"));
+        const cleanId = Number(hero.id || hero.tmdb_id || 0);
+        if (!cleanId) return null;
+        const v1Lookup = typeof window.lookupTelePortV1CatalogEntryClient === "function"
+          ? window.lookupTelePortV1CatalogEntryClient(cleanType, cleanId)
+          : null;
+        if (!v1Lookup || !v1Lookup.entry) return null;
+        const meta = (v1Lookup.entry.meta && typeof v1Lookup.entry.meta === "object") ? v1Lookup.entry.meta : {};
+        const title = String(hero.title || hero.name || meta.title || meta.name || ("Titel #" + cleanId));
+        if (cleanType === "m") {
+          return {
+            isV1: true,
+            typeCode: "m",
+            tmdbId: cleanId,
+            mediaId: v1Lookup.mediaId,
+            season: 0,
+            episode: 0,
+            title,
+            label: "Abspielen",
+            tooltip: "Film direkt im integrierten Player abspielen"
+          };
+        }
+
+        let targetSeason = null;
+        let targetEpisode = null;
+        let hasResume = false;
+        const catalogApi = window.TelePortCatalog;
+        if (catalogApi && typeof catalogApi.getAllWatchProgress === "function") {
+          try {
+            const allProg = catalogApi.getAllWatchProgress() || [];
+            const matchRec = allProg.find((rec) => {
+              if (!rec) return false;
+              const recMid = String(rec.media_id || "");
+              const midMatches = recMid === v1Lookup.mediaId || recMid === ("tv_" + cleanId) || recMid === ("s_" + cleanId);
+              return midMatches && Number(rec.episode || 0) > 0;
+            });
+            if (matchRec) {
+              const sVal = Number(matchRec.season || 0);
+              const eVal = Number(matchRec.episode || 1);
+              const verified = typeof catalogApi.getWatchProgress === "function"
+                ? (catalogApi.getWatchProgress(matchRec.media_id || v1Lookup.mediaId, sVal, eVal) || matchRec)
+                : matchRec;
+              targetSeason = Number(verified.season ?? sVal);
+              targetEpisode = Number(verified.episode || eVal);
+              hasResume = true;
+            }
+          } catch (_e) {}
+        }
+        if (!hasResume && typeof getSeriesProgress === "function") {
+          const localProg = getSeriesProgress(cleanId);
+          if (localProg && localProg.season !== undefined && localProg.season !== null && Number(localProg.episode || 0) > 0) {
+            targetSeason = Number(localProg.season);
+            targetEpisode = Number(localProg.episode);
+            hasResume = true;
+          }
+        }
+        if (targetSeason === null || targetEpisode === null) {
+          const epIdx = (meta.episodes_index && typeof meta.episodes_index === "object")
+            ? meta.episodes_index
+            : ((hero.episodes_index && typeof hero.episodes_index === "object") ? hero.episodes_index : null);
+          const indexedSeasons = epIdx
+            ? Object.keys(epIdx)
+                .map(k => Number(k))
+                .filter(n => Number.isFinite(n) && n >= 0 && Array.isArray(epIdx[String(n)]) && epIdx[String(n)].length > 0)
+                .sort((a, b) => a - b)
+            : [];
+          const positiveSeasons = indexedSeasons.filter(n => n > 0);
+          const preferredSeasons = positiveSeasons.length > 0 ? positiveSeasons : indexedSeasons;
+          const fallbackSeason = Number(hero.firstVipSeason || 0) > 0
+            ? Number(hero.firstVipSeason)
+            : (preferredSeasons.length > 0 ? preferredSeasons[0] : 1);
+          targetSeason = fallbackSeason;
+          const seasonEpArr = (epIdx && Array.isArray(epIdx[String(targetSeason)]))
+            ? epIdx[String(targetSeason)].map(Number).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => a - b)
+            : [];
+          targetEpisode = seasonEpArr.length > 0 ? seasonEpArr[0] : 1;
+        }
+        const epCode = "S" + String(targetSeason).padStart(2, "0") + "E" + String(targetEpisode).padStart(2, "0");
+        return {
+          isV1: true,
+          typeCode: "s",
+          tmdbId: cleanId,
+          mediaId: v1Lookup.mediaId,
+          season: targetSeason,
+          episode: targetEpisode,
+          title,
+          epCode,
+          label: hasResume ? ("Weiter: " + epCode) : "Abspielen",
+          tooltip: "Serie direkt abspielen (" + epCode + ")"
+        };
+      }
+      window.resolveHeroSlideV1PlayInfoClient = resolveHeroSlideV1PlayInfoClient;
+
+      function triggerHeroSlidePrimaryPlayClient(ev) {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+        const hero = (state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0])) || null;
+        if (!hero || !hero.id) return;
+        const heroType = (hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s" || (!hero.typeCode && !hero.media_type && state.type === "s")) ? "s" : "m";
+        const playInfo = resolveHeroSlideV1PlayInfoClient(hero, heroType);
+        if (!playInfo) {
+          enterHeroForegroundTrailerModeClient(ev, false);
+          return;
+        }
+        if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+        if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
+        if (typeof requestTelegramStream !== "function") {
+          openDetails(playInfo.typeCode, playInfo.tmdbId);
+          return;
+        }
+        const posterRaw = String(hero.poster_path || hero.poster || "");
+        const backdropRaw = String(hero.backdrop_path || hero.backdrop || "");
+        if (playInfo.typeCode === "m") {
+          requestTelegramStream("tpv1:" + playInfo.mediaId, playInfo.title, hero.vipQuality || "auto", {
+            useTelePortV1Sources: true,
+            typeCode: "m",
+            tmdbId: playInfo.tmdbId,
+            season: 0,
+            episode: 0,
+            posterUrl: posterRaw,
+            backdropUrl: backdropRaw
+          });
+          return;
+        }
+        if (typeof setSeriesProgress === "function") {
+          setSeriesProgress(playInfo.tmdbId, playInfo.season, playInfo.episode, "");
+        }
+        requestTelegramStream("tpv1:" + playInfo.mediaId, playInfo.title + " " + playInfo.epCode, hero.vipQuality || "auto", {
+          useTelePortV1Sources: true,
+          typeCode: "s",
+          tmdbId: playInfo.tmdbId,
+          seriesId: playInfo.tmdbId,
+          season: playInfo.season,
+          episode: playInfo.episode,
+          seasonNumber: playInfo.season,
+          episodeNumber: playInfo.episode,
+          posterUrl: posterRaw,
+          backdropUrl: backdropRaw
+        });
+      }
+      window.triggerHeroSlidePrimaryPlayClient = triggerHeroSlidePrimaryPlayClient;
+
       function updateHeroBannerDomOnly(forceFullRebuild) {
         syncHeroExpandedBodyClass();
         syncHeroSearchPlaceholderAndToggleBtnClient();
@@ -3609,7 +3773,7 @@
         if (!forceFullRebuild && state.heroSlides.length > 0 && (!state.isSearchMode || (Array.isArray(state.items) && state.items.length >= 2)) && existingStage && layerA && layerB) {
           const hero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
           if (hero) {
-            const heroType = hero.media_type === "tv" || state.type === "s" ? "s" : "m";
+            const heroType = (hero.typeCode === "m" || hero.media_type === "movie") ? "m" : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
             const isMovie = heroType === "m";
             const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
             const voteStr = hero.vote_average ? hero.vote_average.toFixed(1) : "–";
@@ -3718,8 +3882,21 @@
               transBtn.innerHTML = isCurrentlyTranslated ? "🇬🇧 Original anzeigen" : "🌐 Auf Deutsch übersetzen";
               transBtn.setAttribute("onclick", "translateOverviewTextClient(event,'" + heroCardKey + "','heroDescEl','heroDescTextEl','heroDescTranslateBtn')");
             }
+            const v1HeroInfoDom = resolveHeroSlideV1PlayInfoClient(hero, heroType);
+            const hasV1HeroPlayDom = Boolean(v1HeroInfoDom);
+            const playBtnDom = document.getElementById("heroBtnPlay");
+            if (playBtnDom) {
+              playBtnDom.style.display = hasV1HeroPlayDom ? "" : "none";
+              if (hasV1HeroPlayDom) {
+                playBtnDom.setAttribute("onclick", "triggerHeroSlidePrimaryPlayClient(event)");
+                playBtnDom.setAttribute("title", v1HeroInfoDom.tooltip);
+                playBtnDom.innerHTML = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(v1HeroInfoDom.label);
+              }
+            }
             const trBtn = document.getElementById("heroBtnTrailer");
             if (trBtn) {
+              trBtn.classList.toggle("hero-btn-play", !hasV1HeroPlayDom);
+              trBtn.classList.toggle("hero-btn-info", hasV1HeroPlayDom);
               trBtn.setAttribute("onclick", "enterHeroForegroundTrailerModeClient(event,false)");
               syncHeroTrailerAvailabilityButtonClient(
                 hero._trailerChecked ? (hero._hasEmbeddableTrailer ? "available" : "none") : "checking",
@@ -3782,7 +3959,7 @@
         container.innerHTML = buildHeroBannerInnerHtml();
         const curHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (curHero) {
-          const curHeroType = curHero.media_type === "tv" || state.type === "s" ? "s" : "m";
+          const curHeroType = (curHero.typeCode === "m" || curHero.media_type === "movie") ? "m" : ((curHero.typeCode === "s" || curHero.media_type === "tv" || curHero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
           applyDynamicHeroAmbilightClient(resolveHeroSlideBackdropUrlClient(curHero));
           ensureHeroSlideClearLogoClient(curHero, curHeroType);
         }
@@ -3791,7 +3968,14 @@
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(container), 40);
         }
-        if (prevHeroFocusId === "heroBtnDetails") {
+        if (prevHeroFocusId === "heroBtnPlay") {
+          const b = document.getElementById("heroBtnPlay");
+          if (b && b.style.display !== "none") setSpatialFocus(b, false);
+          else {
+            const fb = document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
+            if (fb) setSpatialFocus(fb, false);
+          }
+        } else if (prevHeroFocusId === "heroBtnDetails") {
           const b = document.getElementById("heroBtnDetails");
           if (b) setSpatialFocus(b, false);
         } else if (prevHeroFocusId === "heroBtnWishlist") {

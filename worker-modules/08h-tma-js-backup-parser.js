@@ -2892,9 +2892,27 @@
         return 0;
       }
 
+      async function deriveOpaqueTeleportV1SourceId(channelId, messageId, chunkCount) {
+        const seed = "tp-v1-src|" + String(channelId) + "|" + String(messageId) + "|" + String(chunkCount);
+        if (typeof window !== "undefined" && window.TelePortCrypto && typeof window.TelePortCrypto.sha256Hex === "function") {
+          const hex = await window.TelePortCrypto.sha256Hex(seed);
+          return "src_" + String(hex).slice(0, 24);
+        }
+        if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+          const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed));
+          const bytes = new Uint8Array(buf);
+          let hex = "";
+          for (let i = 0; i < bytes.length; i++) {
+            hex += bytes[i].toString(16).padStart(2, "0");
+          }
+          return "src_" + hex.slice(0, 24);
+        }
+        throw new Error("WebCrypto SHA-256 nicht verfügbar – opake source_id kann nicht abgeleitet werden.");
+      }
+
       // Erzeugt ein verbindliches Passthrough sources[]-Manifest nach docs/CONTRACT.md Abschnitt 2
       // Unterstützt Einzel-Dateien sowie mehrteilige CD1/CD2-Splits mit kumulierten chunks[].offset-Werten!
-      function buildTeleportV1PassthroughSourcesManifest(tmdbId, mediaType, season, episode, groupedEntries, options = {}) {
+      async function buildTeleportV1PassthroughSourcesManifest(tmdbId, mediaType, season, episode, groupedEntries, options = {}) {
         const normChannelId = normalizeTelegramV1ChannelId(
           options.channelId || backupImportJob.verifiedChannelId || backupImportJob.backupChatId || "",
           "supergroup"
@@ -2974,8 +2992,7 @@
           if (chunks.length === 0) continue;
 
           const firstPart = grp.parts[0];
-          const cleanChanNum = String(firstPart.channelId).replace(/[^0-9A-Za-z]/g, "");
-          const sourceId = "src_" + cleanChanNum + "_" + String(firstPart.messageId) + (chunks.length > 1 ? ("_p" + chunks.length) : "");
+          const sourceId = await deriveOpaqueTeleportV1SourceId(firstPart.channelId, firstPart.messageId, chunks.length);
 
           sources.push({
             source_id: sourceId,
@@ -3664,7 +3681,7 @@
           if (typeof options.shouldAbort === "function" && options.shouldAbort()) {
             throw new Error("ENCRYPT_PAUSED");
           }
-          const manifest = buildTeleportV1PassthroughSourcesManifest(
+          const manifest = await buildTeleportV1PassthroughSourcesManifest(
             sg.tmdb_id,
             sg.media_type,
             sg.season,
@@ -4083,6 +4100,7 @@
           normalizeTelegramV1ChannelId,
           extractMigratedChatIdFromTelegramExport,
           resolveClientOrigMimeType,
+          deriveOpaqueTeleportV1SourceId,
           buildTeleportV1PassthroughSourcesManifest,
           createTeleportTmdbTokenBucketQueue,
           matchEntryWithLocalTmdbClient,

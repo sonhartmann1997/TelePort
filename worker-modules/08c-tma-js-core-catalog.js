@@ -508,13 +508,106 @@
         return false;
       }
 
+      function isTelePortServiceWorkerEnvironmentSupportedClient() {
+        if (typeof window !== "undefined" && window.TelePortNative) return true;
+        if (typeof window === "undefined" || !window.isSecureContext) return false;
+        if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !navigator.serviceWorker) return false;
+        return true;
+      }
+
+      async function ensureTelePortWebPlayReadyClient(timeoutMs = 4000) {
+        if (typeof window !== "undefined" && window.TelePortNative) return true;
+        if (!isTelePortServiceWorkerEnvironmentSupportedClient()) {
+          return showTelePortBrowserStreamRequiredDialogClient();
+        }
+        const swContainer = navigator.serviceWorker;
+        if (Boolean(swContainer.controller)) {
+          return true;
+        }
+
+        try {
+          const existingReg = await swContainer.getRegistration("/").catch(function() { return undefined; })
+            || await swContainer.getRegistration().catch(function() { return undefined; });
+          if (!existingReg) {
+            await swContainer.register("/sw.js", { scope: "/" }).catch(function() { return null; });
+          } else if (existingReg.waiting && !existingReg.active) {
+            try { existingReg.waiting.postMessage({ type: "TP_SKIP_WAITING" }); } catch (_e) {}
+          } else if (existingReg.active && !swContainer.controller) {
+            try { existingReg.active.postMessage({ type: "TP_CLAIM_CLIENTS" }); } catch (_e) {}
+          }
+        } catch (_regErr) {}
+
+        if (Boolean(swContainer.controller)) {
+          return true;
+        }
+
+        const waitBudgetMs = Math.max(500, Number(timeoutMs) || 4000);
+        const controllerReady = await new Promise(function(resolve) {
+          let settled = false;
+          let timerId = null;
+          let pollId = null;
+
+          const finish = function(ok) {
+            if (settled) return;
+            settled = true;
+            if (timerId) clearTimeout(timerId);
+            if (pollId) clearInterval(pollId);
+            try { swContainer.removeEventListener("controllerchange", onControllerChange); } catch (_e) {}
+            resolve(Boolean(ok));
+          };
+
+          const onControllerChange = function() {
+            if (Boolean(swContainer.controller)) {
+              finish(true);
+            }
+          };
+
+          try {
+            swContainer.addEventListener("controllerchange", onControllerChange);
+          } catch (_e) {}
+
+          timerId = setTimeout(function() {
+            finish(Boolean(swContainer.controller));
+          }, waitBudgetMs);
+
+          pollId = setInterval(function() {
+            if (Boolean(swContainer.controller)) {
+              finish(true);
+            }
+          }, 120);
+
+          Promise.resolve(swContainer.ready).then(function(reg) {
+            if (Boolean(swContainer.controller)) {
+              finish(true);
+              return;
+            }
+            if (reg && reg.waiting && !reg.active) {
+              try { reg.waiting.postMessage({ type: "TP_SKIP_WAITING" }); } catch (_e) {}
+            } else if (reg && reg.active && !swContainer.controller) {
+              try { reg.active.postMessage({ type: "TP_CLAIM_CLIENTS" }); } catch (_e) {}
+            }
+          }).catch(function() {});
+        });
+
+        if (controllerReady || Boolean(swContainer.controller)) {
+          return true;
+        }
+        return showTelePortBrowserStreamRequiredDialogClient();
+      }
+
       function ensureTelePortWebPlaySupportedClient() {
         if (typeof window !== "undefined" && window.TelePortNative) return true;
-        if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
+        if (!isTelePortServiceWorkerEnvironmentSupportedClient()) {
           return showTelePortBrowserStreamRequiredDialogClient();
+        }
+        if (!Boolean(navigator.serviceWorker.controller)) {
+          try {
+            navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
+          } catch (_e) {}
         }
         return true;
       }
+      window.ensureTelePortWebPlayReadyClient = ensureTelePortWebPlayReadyClient;
       window.ensureTelePortWebPlaySupportedClient = ensureTelePortWebPlaySupportedClient;
       window.showTelePortBrowserStreamRequiredDialogClient = showTelePortBrowserStreamRequiredDialogClient;
 
@@ -534,20 +627,31 @@
 
       window.TelePortStreamBridge = {
         ensureWebPlaySupported: ensureTelePortWebPlaySupportedClient,
+        ensureWebPlayReady: ensureTelePortWebPlayReadyClient,
         registerStream: function(streamId, sourceMeta) {
           if (!ensureTelePortWebPlaySupportedClient()) return null;
           const id = String(streamId || (sourceMeta && sourceMeta.source_id) || "").trim();
           if (!id || !sourceMeta) return null;
           _tpActiveStreamsMap.set(id, sourceMeta);
-          try {
-            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-              navigator.serviceWorker.controller.postMessage({
+          const postRegister = function(ctrl) {
+            if (!ctrl) return;
+            try {
+              ctrl.postMessage({
                 type: "TP_REGISTER_STREAM",
                 streamId: id,
                 source: sourceMeta
               });
-            }
-          } catch (_e) {}
+            } catch (_e) {}
+          };
+          if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+            postRegister(navigator.serviceWorker.controller);
+          } else {
+            ensureTelePortWebPlayReadyClient(4000).then(function(ok) {
+              if (ok && navigator.serviceWorker && navigator.serviceWorker.controller) {
+                postRegister(navigator.serviceWorker.controller);
+              }
+            }).catch(function() {});
+          }
           return "/__tp_stream/" + encodeURIComponent(id);
         },
         unregisterStream: function(streamId) {
@@ -667,15 +771,19 @@
             }
           });
 
-          window.addEventListener("load", function() {
+          const registerSwEarlyClient = function() {
             if (window.TelePortNative) {
               navigator.serviceWorker.getRegistrations().then(function(r) {
                 r.forEach(function(x) { x.unregister(); });
               }).catch(function() {});
               return;
             }
-            navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
-          });
+            if (window.isSecureContext) {
+              navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
+            }
+          };
+          registerSwEarlyClient();
+          window.addEventListener("load", registerSwEarlyClient);
         }
       }
 
@@ -3342,8 +3450,12 @@
       }
 
       const TP_CUSTOM_TG_API_STORAGE_KEY = "tp_v1_custom_tg_api_credentials_v1";
+      const TP_CUSTOM_TG_API_SECURE_STORAGE_KEY = "tp_v1_custom_tg_api_hash_enc_v2";
+      const TP_EMERGENCY_VAULT_SEED_KEY = "tp_v1_emergency_vault_seed";
       const TP_MTPROTO_SESSION_API_ID_KEY = "tp_v1_mtproto_session_api_id";
       const TP_DELIVERY_BOT_PEER_CACHE_KEY = "tp_v1_delivery_bot_peer_cache";
+      let _tpCustomTgApiMutationGen = 0;
+      let _tpLegacyCustomTgApiMigrationPromise = null;
       window._tpServerTgApiConfigState = window._tpServerTgApiConfigState || {
         fetched: false,
         fetching: false,
@@ -3392,16 +3504,208 @@
         return s.slice(0, 4) + "••••••••••••••••••••••••" + s.slice(-4);
       }
 
-      function readLocalCustomTgApiCredsClient() {
+      function isTgBotApi90SecureStorageAvailableClient() {
+        try {
+          const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+          if (!liveTg || !liveTg.SecureStorage || typeof liveTg.isVersionAtLeast !== "function") return false;
+          return Boolean(liveTg.isVersionAtLeast("9.0"));
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgSecureStorageSetClient(key, value) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return false;
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          return await new Promise((resolve) => {
+            try {
+              ss.setItem(key, value, function(err) { resolve(!err); });
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgSecureStorageRemoveClient(key) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return;
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          await new Promise((resolve) => {
+            try {
+              ss.removeItem(key, function() { resolve(); });
+            } catch (_e) {
+              resolve();
+            }
+          });
+        } catch (_e) {}
+      }
+
+      function getOrCreateStableLocalVaultSeedClient() {
+        try {
+          const persisted = localStorage.getItem(TP_EMERGENCY_VAULT_SEED_KEY);
+          if (persisted && persisted.trim()) return persisted.trim();
+          const keyringDeviceId =
+            window.TelePortKeyring && typeof window.TelePortKeyring.getDeviceId === "function"
+              ? String(window.TelePortKeyring.getDeviceId() || "").trim()
+              : "";
+          const existingDeviceId = keyringDeviceId || String(localStorage.getItem("tp_v1_device_id") || "").trim();
+          if (existingDeviceId) {
+            localStorage.setItem(TP_EMERGENCY_VAULT_SEED_KEY, existingDeviceId);
+            return existingDeviceId;
+          }
+          const rand = new Uint8Array(24);
+          crypto.getRandomValues(rand);
+          let hex = "";
+          for (let i = 0; i < rand.length; i++) hex += rand[i].toString(16).padStart(2, "0");
+          localStorage.setItem(TP_EMERGENCY_VAULT_SEED_KEY, hex);
+          return hex;
+        } catch (_e) {
+          return "teleport-v1-local-vault";
+        }
+      }
+
+      async function deriveLocalVaultAesKeyClient() {
+        if (typeof crypto === "undefined" || !crypto.subtle) return null;
+        try {
+          const rawSeed = getOrCreateStableLocalVaultSeedClient();
+          const seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
+          const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes);
+          return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      async function encryptCustomTgApiHashEnvelopeClient(apiId, apiHash) {
+        const key = await deriveLocalVaultAesKeyClient();
+        if (!key || typeof crypto === "undefined" || !crypto.subtle) return null;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = new TextEncoder().encode(JSON.stringify({
+          custom_tg_api_id: apiId,
+          custom_tg_api_hash: apiHash
+        }));
+        const aad = new TextEncoder().encode("tp-v1-custom-tg-api-creds:" + String(apiId));
+        const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, key, plain);
+        const combined = new Uint8Array(12 + cipherBuf.byteLength);
+        combined.set(iv, 0);
+        combined.set(new Uint8Array(cipherBuf), 12);
+        let bin = "";
+        for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
+        return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+      }
+
+      async function saveEncryptedCustomTgApiRecordClient(apiId, apiHash, updatedAt, opts) {
+        const cipherB64u = await encryptCustomTgApiHashEnvelopeClient(apiId, apiHash);
+        if (!cipherB64u) {
+          throw new Error("Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um API-Zugangsdaten lokal zu speichern.");
+        }
+        const isLegacyRecordStillPresent = function() {
+          try {
+            const curRaw = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
+            if (!curRaw) return false;
+            const curParsed = JSON.parse(curRaw);
+            return Boolean(
+              curParsed &&
+              typeof curParsed === "object" &&
+              curParsed.v !== 2 &&
+              typeof curParsed.custom_tg_api_hash === "string" &&
+              curParsed.custom_tg_api_hash.trim()
+            );
+          } catch (_e) {
+            return false;
+          }
+        };
+        if (opts && opts.expectedMutationGen !== undefined && _tpCustomTgApiMutationGen !== opts.expectedMutationGen) {
+          return false;
+        }
+        if (opts && opts.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent()) {
+          return false;
+        }
+        const ts = Number(updatedAt || 0) || Date.now();
+        const storedInSecureStorage = await tgSecureStorageSetClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
+        if (
+          (opts && opts.expectedMutationGen !== undefined && _tpCustomTgApiMutationGen !== opts.expectedMutationGen) ||
+          (opts && opts.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent())
+        ) {
+          return false;
+        }
+        const record = {
+          v: 2,
+          has_custom: true,
+          custom_tg_api_id: apiId,
+          masked_hash: maskTgApiHashClient(apiHash),
+          enc_alg: "AES-256-GCM",
+          updated_at: ts
+        };
+        if (storedInSecureStorage) {
+          record.secure_storage = true;
+        } else {
+          record.encrypted_api_hash_b64u = cipherB64u;
+        }
+        localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify(record));
+        return true;
+      }
+
+      function scheduleLegacyCustomTgApiMigrationClient(apiId, apiHash, updatedAt) {
+        if (_tpLegacyCustomTgApiMigrationPromise) return;
+        const startGen = _tpCustomTgApiMutationGen;
+        _tpLegacyCustomTgApiMigrationPromise = saveEncryptedCustomTgApiRecordClient(apiId, apiHash, updatedAt, {
+          onlyIfLegacyUnchanged: true,
+          expectedMutationGen: startGen
+        })
+          .catch(function() {})
+          .finally(function() {
+            _tpLegacyCustomTgApiMigrationPromise = null;
+          });
+      }
+
+      function readLocalCustomTgApiCredsClient(skipMigration) {
         try {
           const raw = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
           if (!raw) return null;
           const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object") return null;
+
+          // 1. Neues verschlüsseltes v2-Format: nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-Verweis
+          const hasEncryptedBacking = Boolean(
+            (typeof parsed.encrypted_api_hash_b64u === "string" && parsed.encrypted_api_hash_b64u.trim().length > 16) ||
+            parsed.secure_storage === true
+          );
+          const idStr = String(parsed.custom_tg_api_id == null ? "" : parsed.custom_tg_api_id).trim();
+          if (parsed.v === 2 && parsed.has_custom === true && hasEncryptedBacking && /^\\d{4,12}$/.test(idStr)) {
+            const parsedId = Number.parseInt(idStr, 10);
+            if (!Number.isSafeInteger(parsedId) || parsedId <= 0) return null;
+            if (Object.prototype.hasOwnProperty.call(parsed, "custom_tg_api_hash")) {
+              try {
+                const sanitized = Object.assign({}, parsed);
+                delete sanitized.custom_tg_api_hash;
+                localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify(sanitized));
+              } catch (_e) {}
+            }
+            return {
+              has_custom: true,
+              custom_tg_api_id: parsedId,
+              masked_hash: String(parsed.masked_hash || "").trim(),
+              updated_at: Number(parsed.updated_at || 0) || 0
+            };
+          }
+
+          // 2. Legacy-Klartext-Eintrag (v1): einmalig beim Lesen automatisch verschlüsseln & Klartextfeld löschen
           const v = validateTgApiCredsClient(parsed && parsed.custom_tg_api_id, parsed && parsed.custom_tg_api_hash);
           if (!v.valid) return null;
+          const updatedAt = Number(parsed && parsed.updated_at ? parsed.updated_at : 0) || Date.now();
+          if (!skipMigration) {
+            scheduleLegacyCustomTgApiMigrationClient(v.parsedId, v.cleanHash, updatedAt);
+          }
           return {
+            has_custom: true,
             custom_tg_api_id: v.parsedId,
-            custom_tg_api_hash: v.cleanHash
+            masked_hash: maskTgApiHashClient(v.cleanHash),
+            updated_at: updatedAt
           };
         } catch (_e) {
           return null;
@@ -3436,14 +3740,18 @@
           }
         } catch (_e) {}
 
-        const localCustom = readLocalCustomTgApiCredsClient();
+        const localCustom = readLocalCustomTgApiCredsClient(Boolean(vaultStatus && vaultStatus.has_custom));
         const serverState = window._tpServerTgApiConfigState || {};
         const hasCustom = Boolean(
           (vaultStatus && vaultStatus.has_custom) ||
           localCustom
         );
         const customApiId = (vaultStatus && (vaultStatus.custom_tg_api_id || vaultStatus.custom_api_id)) || (localCustom ? localCustom.custom_tg_api_id : null);
-        const customHashMasked = localCustom ? maskTgApiHashClient(localCustom.custom_tg_api_hash) : "";
+        const customHashMasked = String(
+          (vaultStatus && vaultStatus.custom_api_hash_masked) ||
+          (localCustom && localCustom.masked_hash) ||
+          ""
+        );
         const serverConfigured = vaultStatus && typeof vaultStatus.server_configured === "boolean" && vaultStatus.server_configured
           ? true
           : Boolean(serverState.tg_api_configured === true);
@@ -3655,14 +3963,14 @@
             }
             sessionReset = Boolean(res.sessionReset);
           } else {
-            const prevStatus = getTgApiCredsStatusClient();
+            _tpCustomTgApiMutationGen++;
+            const prevLocal = readLocalCustomTgApiCredsClient(true);
+            const prevServerId = (window._tpServerTgApiConfigState && window._tpServerTgApiConfigState.tg_api_configured)
+              ? Number(window._tpServerTgApiConfigState.server_api_id || 0)
+              : 0;
             const prevSessionApiId = Number(localStorage.getItem(TP_MTPROTO_SESSION_API_ID_KEY) || 0);
-            const prevEffective = prevStatus.effective_api_id || prevSessionApiId || 0;
-            localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify({
-              custom_tg_api_id: v.parsedId,
-              custom_tg_api_hash: v.cleanHash,
-              updated_at: Date.now()
-            }));
+            const prevEffective = (prevLocal ? prevLocal.custom_tg_api_id : prevServerId) || prevSessionApiId || 0;
+            await saveEncryptedCustomTgApiRecordClient(v.parsedId, v.cleanHash, Date.now());
             if (prevEffective > 0 && prevEffective !== v.parsedId) {
               await clearLocalMtprotoIndexedDbFallbackClient();
               sessionReset = true;
@@ -3709,8 +4017,10 @@
             }
             sessionReset = Boolean(res.sessionReset);
           } else {
-            const prevCustom = readLocalCustomTgApiCredsClient();
+            _tpCustomTgApiMutationGen++;
+            const prevCustom = readLocalCustomTgApiCredsClient(true);
             localStorage.removeItem(TP_CUSTOM_TG_API_STORAGE_KEY);
+            await tgSecureStorageRemoveClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY);
             const serverId = (window._tpServerTgApiConfigState && window._tpServerTgApiConfigState.server_api_id) || 0;
             if (prevCustom && prevCustom.custom_tg_api_id !== serverId) {
               await clearLocalMtprotoIndexedDbFallbackClient();
@@ -4512,6 +4822,7 @@
         if (m) m.innerHTML = "";
         if (state) state.activeDetails = null;
         if (typeof activeSeasonCacheEpisodes !== "undefined") activeSeasonCacheEpisodes = [];
+        if (typeof activeSeasonCacheSeriesId !== "undefined") activeSeasonCacheSeriesId = null;
         if (typeof activePersonSpotlightItemsCache !== "undefined") activePersonSpotlightItemsCache = [];
         window._activeModalArchiveDownloads = [];
         if (typeof window.syncNativeKeepScreenOnClient === "function") {

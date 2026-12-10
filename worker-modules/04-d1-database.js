@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 let Ze=!1,Se=null,Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_5d_2026_teleport_contract_14_tables_tombstones_bot_username";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_5e_2026_teleport_contract_14_tables_full_idempotent_alter_dedup";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -19,7 +19,7 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS watchlist (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL DEFAULT 'default',media_id TEXT NOT NULL,revision_id INTEGER NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),encrypted_item_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id,media_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS admin_nonces (nonce TEXT PRIMARY KEY,admin_user_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS active_stream_chunks (source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,channel_id TEXT NOT NULL,bot_api_message_id INTEGER NOT NULL,tdlib_message_id INTEGER NOT NULL,byte_offset INTEGER NOT NULL,byte_size INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (source_id,chunk_index))",
-  "CREATE TABLE IF NOT EXISTS active_delivery_chunks (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,target_chat_hash TEXT NOT NULL,source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,correlation_tag TEXT NOT NULL,bot_username TEXT NOT NULL DEFAULT '',delivered_bot_msg_id INTEGER NOT NULL,last_used_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,source_id,chunk_index),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS active_delivery_chunks (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,target_chat_hash TEXT NOT NULL,source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,correlation_tag TEXT NOT NULL,bot_username TEXT NOT NULL DEFAULT '',source_channel_id TEXT NOT NULL DEFAULT '',source_msg_id INTEGER NOT NULL DEFAULT 0,delivered_bot_msg_id INTEGER NOT NULL,last_used_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,source_id,chunk_index),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE INDEX IF NOT EXISTS idx_media_catalog_revision ON media_catalog (revision_id,media_id,tmdb_id,media_type,key_version,is_deleted)",
   "CREATE INDEX IF NOT EXISTS idx_media_catalog_tmdb ON media_catalog (tmdb_id,media_type,media_id,revision_id,key_version)",
   "CREATE INDEX IF NOT EXISTS idx_media_sources_tmdb ON media_sources (tmdb_id,season,episode,media_id,revision_id,key_version)",
@@ -27,7 +27,8 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE INDEX IF NOT EXISTS idx_user_devices_covering ON user_devices (user_hash,device_id,platform,last_seen_at)",
   "CREATE INDEX IF NOT EXISTS idx_watch_progress_media_user ON watch_progress (media_id,user_hash,profile_id,season,episode,revision_id,key_version)",
   "CREATE INDEX IF NOT EXISTS idx_watchlist_media_user ON watchlist (media_id,user_hash,profile_id,revision_id,key_version,is_deleted)",
-  "CREATE INDEX IF NOT EXISTS idx_active_delivery_lru ON active_delivery_chunks (user_hash,device_id,last_used_at ASC)"
+  "CREATE INDEX IF NOT EXISTS idx_active_delivery_lru ON active_delivery_chunks (user_hash,device_id,last_used_at ASC)",
+  "CREATE INDEX IF NOT EXISTS idx_active_delivery_source_dedup ON active_delivery_chunks (target_chat_hash,bot_username,source_channel_id,source_msg_id,created_at DESC)"
 ];
 const TELEPORT_V1_HOT_QUERIES=[
   {id:"auth_join_1query",label:"1-Query-Auth-JOIN",sql:"SELECT u.user_hash,u.role,u.status,d.device_id,d.platform,d.device_pubkey_b64u,d.wrapped_user_key_b64u,d.last_seen_at,k.wrapped_app_key_b64u,m.db_epoch_id,m.current_key_version,m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version WHERE u.user_hash = ?1"},
@@ -108,108 +109,191 @@ async function ensureTeleportV1Schema(env){
     }
   }catch{}
   const now=A(),epoch=`ep_${new Date(now).toISOString().slice(0,10).replace(/-/g,"_")}_${now.toString(36)}`;
-  await d1BatchChunked(rawDb,TELEPORT_V1_DDL_STATEMENTS.map(q=>rawDb.prepare(q)));
-  try{
+  const tableDdlStmts=TELEPORT_V1_DDL_STATEMENTS.filter(q=>!q.startsWith("CREATE INDEX")).map(q=>rawDb.prepare(q));
+  const indexDdlStmts=TELEPORT_V1_DDL_STATEMENTS.filter(q=>q.startsWith("CREATE INDEX")).map(q=>rawDb.prepare(q));
+  await d1BatchChunked(rawDb,tableDdlStmts);
+  j();
+  const masterRes=await rawDb.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all();
+  const sqlMap=new Map();
+  for(const row of masterRes?.results||[]){
+    if(row?.name&&row?.sql)sqlMap.set(_(row.name),_(row.sql));
+  }
+  const alterColumns=[
+    ["schema_migrations","name","ALTER TABLE schema_migrations ADD COLUMN name TEXT NOT NULL DEFAULT ''"],
+    ["schema_migrations","applied_at","ALTER TABLE schema_migrations ADD COLUMN applied_at INTEGER NOT NULL DEFAULT 0"],
+    ["schema_migrations","checksum_sha256","ALTER TABLE schema_migrations ADD COLUMN checksum_sha256 TEXT NOT NULL DEFAULT ''"],
+    ["system_meta","schema_version","ALTER TABLE system_meta ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"],
+    ["system_meta","db_epoch_id","ALTER TABLE system_meta ADD COLUMN db_epoch_id TEXT NOT NULL DEFAULT ''"],
+    ["system_meta","current_key_version","ALTER TABLE system_meta ADD COLUMN current_key_version INTEGER NOT NULL DEFAULT 1"],
+    ["system_meta","min_write_key_version","ALTER TABLE system_meta ADD COLUMN min_write_key_version INTEGER NOT NULL DEFAULT 1"],
+    ["system_meta","catalog_revision_id","ALTER TABLE system_meta ADD COLUMN catalog_revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["system_meta","min_supported_app_version","ALTER TABLE system_meta ADD COLUMN min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0'"],
+    ["system_meta","client_api_version","ALTER TABLE system_meta ADD COLUMN client_api_version INTEGER NOT NULL DEFAULT 1"],
+    ["system_meta","ingest_pub_key","ALTER TABLE system_meta ADD COLUMN ingest_pub_key TEXT NOT NULL DEFAULT ''"],
+    ["system_meta","beacon_chat_id","ALTER TABLE system_meta ADD COLUMN beacon_chat_id TEXT NOT NULL DEFAULT ''"],
+    ["system_meta","updated_at","ALTER TABLE system_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["allowed_users","role","ALTER TABLE allowed_users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"],
+    ["allowed_users","status","ALTER TABLE allowed_users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"],
+    ["allowed_users","created_at","ALTER TABLE allowed_users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["allowed_users","updated_at","ALTER TABLE allowed_users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["user_devices","platform","ALTER TABLE user_devices ADD COLUMN platform TEXT NOT NULL DEFAULT 'web'"],
+    ["user_devices","device_name","ALTER TABLE user_devices ADD COLUMN device_name TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","device_pubkey_b64u","ALTER TABLE user_devices ADD COLUMN device_pubkey_b64u TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","enc_pub_key","ALTER TABLE user_devices ADD COLUMN enc_pub_key TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","enc_key_sig_b64u","ALTER TABLE user_devices ADD COLUMN enc_key_sig_b64u TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","wrapped_user_key_b64u","ALTER TABLE user_devices ADD COLUMN wrapped_user_key_b64u TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","delivery_tg_hash","ALTER TABLE user_devices ADD COLUMN delivery_tg_hash TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","revoked_at","ALTER TABLE user_devices ADD COLUMN revoked_at INTEGER DEFAULT NULL"],
+    ["user_devices","last_seen_at","ALTER TABLE user_devices ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0"],
+    ["user_devices","created_at","ALTER TABLE user_devices ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["pairing_sessions","device_id","ALTER TABLE pairing_sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","platform","ALTER TABLE pairing_sessions ADD COLUMN platform TEXT NOT NULL DEFAULT 'android_tv'"],
+    ["pairing_sessions","device_name","ALTER TABLE pairing_sessions ADD COLUMN device_name TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","device_pubkey_b64u","ALTER TABLE pairing_sessions ADD COLUMN device_pubkey_b64u TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","device_enc_pub_key","ALTER TABLE pairing_sessions ADD COLUMN device_enc_pub_key TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","enc_key_sig_b64u","ALTER TABLE pairing_sessions ADD COLUMN enc_key_sig_b64u TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","phone_enc_pub_key","ALTER TABLE pairing_sessions ADD COLUMN phone_enc_pub_key TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","user_hash","ALTER TABLE pairing_sessions ADD COLUMN user_hash TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","wrapped_app_keys_b64u","ALTER TABLE pairing_sessions ADD COLUMN wrapped_app_keys_b64u TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","wrapped_user_key_b64u","ALTER TABLE pairing_sessions ADD COLUMN wrapped_user_key_b64u TEXT NOT NULL DEFAULT ''"],
+    ["pairing_sessions","attempts","ALTER TABLE pairing_sessions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"],
+    ["pairing_sessions","status","ALTER TABLE pairing_sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"],
+    ["pairing_sessions","expires_at","ALTER TABLE pairing_sessions ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"],
+    ["pairing_sessions","created_at","ALTER TABLE pairing_sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["key_envelopes","status","ALTER TABLE key_envelopes ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"],
+    ["key_envelopes","wrapped_app_key_b64u","ALTER TABLE key_envelopes ADD COLUMN wrapped_app_key_b64u TEXT NOT NULL DEFAULT ''"],
+    ["key_envelopes","updated_at","ALTER TABLE key_envelopes ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["key_envelopes","created_at","ALTER TABLE key_envelopes ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["storage_channels","role","ALTER TABLE storage_channels ADD COLUMN role TEXT NOT NULL DEFAULT 'storage'"],
+    ["storage_channels","zone","ALTER TABLE storage_channels ADD COLUMN zone TEXT NOT NULL DEFAULT 'eu-central'"],
+    ["storage_channels","account_slot","ALTER TABLE storage_channels ADD COLUMN account_slot INTEGER NOT NULL DEFAULT 1"],
+    ["storage_channels","dc_id","ALTER TABLE storage_channels ADD COLUMN dc_id INTEGER NOT NULL DEFAULT 2"],
+    ["storage_channels","is_active","ALTER TABLE storage_channels ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"],
+    ["storage_channels","health_status","ALTER TABLE storage_channels ADD COLUMN health_status TEXT NOT NULL DEFAULT 'healthy'"],
+    ["storage_channels","fail_count","ALTER TABLE storage_channels ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0"],
+    ["storage_channels","created_at","ALTER TABLE storage_channels ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["media_catalog","tmdb_id","ALTER TABLE media_catalog ADD COLUMN tmdb_id INTEGER NOT NULL DEFAULT 0"],
+    ["media_catalog","media_type","ALTER TABLE media_catalog ADD COLUMN media_type TEXT NOT NULL DEFAULT 'movie'"],
+    ["media_catalog","revision_id","ALTER TABLE media_catalog ADD COLUMN revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["media_catalog","key_version","ALTER TABLE media_catalog ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1"],
+    ["media_catalog","is_deleted","ALTER TABLE media_catalog ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"],
+    ["media_catalog","deleted_at","ALTER TABLE media_catalog ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0"],
+    ["media_catalog","encrypted_meta_b64u","ALTER TABLE media_catalog ADD COLUMN encrypted_meta_b64u TEXT NOT NULL DEFAULT ''"],
+    ["media_catalog","updated_at","ALTER TABLE media_catalog ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["media_sources","tmdb_id","ALTER TABLE media_sources ADD COLUMN tmdb_id INTEGER NOT NULL DEFAULT 0"],
+    ["media_sources","revision_id","ALTER TABLE media_sources ADD COLUMN revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["media_sources","key_version","ALTER TABLE media_sources ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1"],
+    ["media_sources","is_deleted","ALTER TABLE media_sources ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"],
+    ["media_sources","deleted_at","ALTER TABLE media_sources ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0"],
+    ["media_sources","encrypted_sources_b64u","ALTER TABLE media_sources ADD COLUMN encrypted_sources_b64u TEXT NOT NULL DEFAULT ''"],
+    ["media_sources","updated_at","ALTER TABLE media_sources ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["watch_progress","revision_id","ALTER TABLE watch_progress ADD COLUMN revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["watch_progress","key_version","ALTER TABLE watch_progress ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1"],
+    ["watch_progress","encrypted_state_b64u","ALTER TABLE watch_progress ADD COLUMN encrypted_state_b64u TEXT NOT NULL DEFAULT ''"],
+    ["watch_progress","updated_at","ALTER TABLE watch_progress ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["watchlist","revision_id","ALTER TABLE watchlist ADD COLUMN revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["watchlist","key_version","ALTER TABLE watchlist ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1"],
+    ["watchlist","is_deleted","ALTER TABLE watchlist ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"],
+    ["watchlist","encrypted_item_b64u","ALTER TABLE watchlist ADD COLUMN encrypted_item_b64u TEXT NOT NULL DEFAULT ''"],
+    ["watchlist","updated_at","ALTER TABLE watchlist ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["admin_nonces","admin_user_hash","ALTER TABLE admin_nonces ADD COLUMN admin_user_hash TEXT NOT NULL DEFAULT 'admin'"],
+    ["admin_nonces","expires_at","ALTER TABLE admin_nonces ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"],
+    ["admin_nonces","created_at","ALTER TABLE admin_nonces ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["active_stream_chunks","channel_id","ALTER TABLE active_stream_chunks ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''"],
+    ["active_stream_chunks","bot_api_message_id","ALTER TABLE active_stream_chunks ADD COLUMN bot_api_message_id INTEGER NOT NULL DEFAULT 0"],
+    ["active_stream_chunks","tdlib_message_id","ALTER TABLE active_stream_chunks ADD COLUMN tdlib_message_id INTEGER NOT NULL DEFAULT 0"],
+    ["active_stream_chunks","byte_offset","ALTER TABLE active_stream_chunks ADD COLUMN byte_offset INTEGER NOT NULL DEFAULT 0"],
+    ["active_stream_chunks","byte_size","ALTER TABLE active_stream_chunks ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0"],
+    ["active_stream_chunks","sha256","ALTER TABLE active_stream_chunks ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''"],
+    ["active_stream_chunks","created_at","ALTER TABLE active_stream_chunks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["active_delivery_chunks","target_chat_hash","ALTER TABLE active_delivery_chunks ADD COLUMN target_chat_hash TEXT NOT NULL DEFAULT ''"],
+    ["active_delivery_chunks","correlation_tag","ALTER TABLE active_delivery_chunks ADD COLUMN correlation_tag TEXT NOT NULL DEFAULT ''"],
+    ["active_delivery_chunks","bot_username","ALTER TABLE active_delivery_chunks ADD COLUMN bot_username TEXT NOT NULL DEFAULT ''"],
+    ["active_delivery_chunks","source_channel_id","ALTER TABLE active_delivery_chunks ADD COLUMN source_channel_id TEXT NOT NULL DEFAULT ''"],
+    ["active_delivery_chunks","source_msg_id","ALTER TABLE active_delivery_chunks ADD COLUMN source_msg_id INTEGER NOT NULL DEFAULT 0"],
+    ["active_delivery_chunks","delivered_bot_msg_id","ALTER TABLE active_delivery_chunks ADD COLUMN delivered_bot_msg_id INTEGER NOT NULL DEFAULT 0"],
+    ["active_delivery_chunks","last_used_at","ALTER TABLE active_delivery_chunks ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0"],
+    ["active_delivery_chunks","created_at","ALTER TABLE active_delivery_chunks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"]
+  ];
+  const tableColsMap=new Map();
+  for(const tbl of new Set(alterColumns.map(x=>x[0]))){
     j();
-    const masterRes=await rawDb.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all();
-    const sqlMap=new Map();
-    for(const row of masterRes?.results||[]){
-      if(row?.name&&row?.sql)sqlMap.set(_(row.name),_(row.sql));
+    const infoRes=await rawDb.prepare(`PRAGMA table_info(${tbl})`).all();
+    if(I(infoRes?.results)&&infoRes.results.length>0){
+      tableColsMap.set(tbl,new Set(infoRes.results.map(r=>_(r?.name||"").toLowerCase())));
     }
-    const alterColumns=[
-      ["system_meta","schema_version","ALTER TABLE system_meta ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"],
-      ["system_meta","min_supported_app_version","ALTER TABLE system_meta ADD COLUMN min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0'"],
-      ["system_meta","client_api_version","ALTER TABLE system_meta ADD COLUMN client_api_version INTEGER NOT NULL DEFAULT 1"],
-      ["system_meta","ingest_pub_key","ALTER TABLE system_meta ADD COLUMN ingest_pub_key TEXT NOT NULL DEFAULT ''"],
-      ["system_meta","beacon_chat_id","ALTER TABLE system_meta ADD COLUMN beacon_chat_id TEXT NOT NULL DEFAULT ''"],
-      ["storage_channels","health_status","ALTER TABLE storage_channels ADD COLUMN health_status TEXT NOT NULL DEFAULT 'healthy'"],
-      ["storage_channels","fail_count","ALTER TABLE storage_channels ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0"],
-      ["user_devices","device_name","ALTER TABLE user_devices ADD COLUMN device_name TEXT NOT NULL DEFAULT ''"],
-      ["user_devices","enc_pub_key","ALTER TABLE user_devices ADD COLUMN enc_pub_key TEXT NOT NULL DEFAULT ''"],
-      ["user_devices","enc_key_sig_b64u","ALTER TABLE user_devices ADD COLUMN enc_key_sig_b64u TEXT NOT NULL DEFAULT ''"],
-      ["user_devices","delivery_tg_hash","ALTER TABLE user_devices ADD COLUMN delivery_tg_hash TEXT NOT NULL DEFAULT ''"],
-      ["user_devices","revoked_at","ALTER TABLE user_devices ADD COLUMN revoked_at INTEGER DEFAULT NULL"],
-      ["media_catalog","deleted_at","ALTER TABLE media_catalog ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0"],
-      ["media_sources","deleted_at","ALTER TABLE media_sources ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0"],
-      ["active_delivery_chunks","bot_username","ALTER TABLE active_delivery_chunks ADD COLUMN bot_username TEXT NOT NULL DEFAULT ''"]
-    ];
-    const tableColsMap=new Map();
-    for(const tbl of new Set(alterColumns.map(x=>x[0]))){
-      try{
-        j();
-        const infoRes=await rawDb.prepare(`PRAGMA table_info(${tbl})`).all();
-        if(I(infoRes?.results)&&infoRes.results.length>0){
-          tableColsMap.set(tbl,new Set(infoRes.results.map(r=>_(r?.name||"").toLowerCase())));
-        }
-      }catch{}
+  }
+  const missingAlterDdls=[];
+  for(const[tbl,col,ddl]of alterColumns){
+    const colSet=tableColsMap.get(tbl);
+    if(colSet){
+      if(!colSet.has(col.toLowerCase()))missingAlterDdls.push(ddl);
+    }else{
+      const tSql=sqlMap.get(tbl)||"";
+      if(tSql&&!new RegExp(`\\b${col}\\b`,"i").test(tSql))missingAlterDdls.push(ddl);
     }
-    const alterStmts=[];
-    for(const[tbl,col,ddl]of alterColumns){
-      const colSet=tableColsMap.get(tbl);
-      if(colSet){
-        if(!colSet.has(col.toLowerCase()))alterStmts.push(rawDb.prepare(ddl));
-      }else{
-        const tSql=sqlMap.get(tbl)||"";
-        if(tSql&&!new RegExp(`\\b${col}\\b`,"i").test(tSql))alterStmts.push(rawDb.prepare(ddl));
-      }
+  }
+  for(const ddl of missingAlterDdls){
+    try{
+      await d1WriteWithRetry(async()=>(j(),await rawDb.prepare(ddl).run()));
+    }catch(alterErr){
+      const errMsg=_(alterErr?.message||alterErr?.cause?.message||alterErr||"");
+      if(!/duplicate column name/i.test(errMsg))throw alterErr;
     }
-    if(alterStmts.length>0)await d1BatchChunked(rawDb,alterStmts);
-    const auSql=sqlMap.get("allowed_users")||"";
-    const scSql=sqlMap.get("storage_channels")||"";
-    const psSql=sqlMap.get("pairing_sessions")||"";
-    const keSql=sqlMap.get("key_envelopes")||"";
-    const rebuildAu=Boolean(auSql&&(!/'trusted'/i.test(auSql)||!/'shadow_quarantine'/i.test(auSql)));
-    const rebuildSc=Boolean(scSql&&!/'airlock'/i.test(scSql));
-    const rebuildPs=Boolean(psSql&&(!/'sas_ready'/i.test(psSql)||!/\bwrapped_app_keys_b64u\b/i.test(psSql)||!/\bphone_enc_pub_key\b/i.test(psSql)));
-    const rebuildKe=Boolean(keSql&&(!/\bdevice_id\b/i.test(keSql)||!/'staged'/i.test(keSql)));
-    if(rebuildAu||rebuildSc||rebuildPs||rebuildKe){
-      const rbStmts=[rawDb.prepare("PRAGMA defer_foreign_keys = ON")];
-      if(rebuildAu){
-        rbStmts.push(
-          rawDb.prepare("DROP TABLE IF EXISTS allowed_users_v2"),
-          rawDb.prepare("CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"),
-          rawDb.prepare("INSERT INTO allowed_users_v2 (user_hash,role,status,created_at,updated_at) SELECT user_hash,role,status,created_at,updated_at FROM allowed_users"),
-          rawDb.prepare("DROP TABLE allowed_users"),
-          rawDb.prepare("ALTER TABLE allowed_users_v2 RENAME TO allowed_users")
-        );
-      }
-      if(rebuildSc){
-        rbStmts.push(
-          rawDb.prepare("DROP TABLE IF EXISTS storage_channels_v2"),
-          rawDb.prepare("CREATE TABLE storage_channels_v2 (channel_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK (role IN ('storage','admin','airlock')),zone TEXT NOT NULL DEFAULT 'eu-central',account_slot INTEGER NOT NULL DEFAULT 1,dc_id INTEGER NOT NULL DEFAULT 2,is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),health_status TEXT NOT NULL DEFAULT 'healthy',fail_count INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL)"),
-          rawDb.prepare("INSERT INTO storage_channels_v2 (channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at) SELECT channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at FROM storage_channels"),
-          rawDb.prepare("DROP TABLE storage_channels"),
-          rawDb.prepare("ALTER TABLE storage_channels_v2 RENAME TO storage_channels")
-        );
-      }
-      if(rebuildPs){
-        const hasPlat=/\bplatform\b/i.test(psSql),hasName=/\bdevice_name\b/i.test(psSql),hasDevEnc=/\bdevice_enc_pub_key\b/i.test(psSql),hasSig=/\benc_key_sig_b64u\b/i.test(psSql),hasPhone=/\bphone_enc_pub_key\b/i.test(psSql),hasAppKeys=/\bwrapped_app_keys_b64u\b/i.test(psSql),hasLegacyWrap=/\bwrapped_key_payload_b64u\b/i.test(psSql),hasUserKey=/\bwrapped_user_key_b64u\b/i.test(psSql),hasAtt=/\battempts\b/i.test(psSql);
-        rbStmts.push(
-          rawDb.prepare("DROP TABLE IF EXISTS pairing_sessions_v2"),
-          rawDb.prepare("CREATE TABLE pairing_sessions_v2 (pairing_code TEXT PRIMARY KEY,device_id TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'android_tv',device_name TEXT NOT NULL DEFAULT '',device_pubkey_b64u TEXT NOT NULL,device_enc_pub_key TEXT NOT NULL DEFAULT '',enc_key_sig_b64u TEXT NOT NULL DEFAULT '',phone_enc_pub_key TEXT NOT NULL DEFAULT '',user_hash TEXT NOT NULL DEFAULT '',wrapped_app_keys_b64u TEXT NOT NULL DEFAULT '',wrapped_user_key_b64u TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sas_ready','approved','expired')),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)"),
-          rawDb.prepare(`INSERT INTO pairing_sessions_v2 (pairing_code,device_id,platform,device_name,device_pubkey_b64u,device_enc_pub_key,enc_key_sig_b64u,phone_enc_pub_key,user_hash,wrapped_app_keys_b64u,wrapped_user_key_b64u,attempts,status,expires_at,created_at) SELECT pairing_code,device_id,${hasPlat?"platform":"'android_tv'"},${hasName?"device_name":"''"},device_pubkey_b64u,${hasDevEnc?"device_enc_pub_key":"''"},${hasSig?"enc_key_sig_b64u":"''"},${hasPhone?"phone_enc_pub_key":"''"},user_hash,${hasAppKeys?"wrapped_app_keys_b64u":hasLegacyWrap?"wrapped_key_payload_b64u":"''"},${hasUserKey?"wrapped_user_key_b64u":"''"},${hasAtt?"attempts":"0"},status,expires_at,created_at FROM pairing_sessions`),
-          rawDb.prepare("DROP TABLE pairing_sessions"),
-          rawDb.prepare("ALTER TABLE pairing_sessions_v2 RENAME TO pairing_sessions")
-        );
-      }
-      if(rebuildKe){
-        const hasDevId=/\bdevice_id\b/i.test(keSql),hasSt=/\bstatus\b/i.test(keSql),hasUpd=/\bupdated_at\b/i.test(keSql);
-        rbStmts.push(
-          rawDb.prepare("DROP TABLE IF EXISTS key_envelopes_v2"),
-          rawDb.prepare("CREATE TABLE key_envelopes_v2 (user_hash TEXT NOT NULL,device_id TEXT NOT NULL DEFAULT '*',key_version INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('staged','active')),wrapped_app_key_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,key_version),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"),
-          rawDb.prepare(`INSERT INTO key_envelopes_v2 (user_hash,device_id,key_version,status,wrapped_app_key_b64u,updated_at,created_at) SELECT user_hash,${hasDevId?"device_id":"'*'"},key_version,${hasSt?"status":"'active'"},wrapped_app_key_b64u,${hasUpd?"updated_at":"created_at"},created_at FROM key_envelopes`),
-          rawDb.prepare("DROP TABLE key_envelopes"),
-          rawDb.prepare("ALTER TABLE key_envelopes_v2 RENAME TO key_envelopes")
-        );
-      }
-      for(const stmtSql of TELEPORT_V1_DDL_STATEMENTS){
-        if(stmtSql.startsWith("CREATE INDEX"))rbStmts.push(rawDb.prepare(stmtSql));
-      }
-      await d1BatchChunked(rawDb,rbStmts);
+  }
+  const auSql=sqlMap.get("allowed_users")||"";
+  const scSql=sqlMap.get("storage_channels")||"";
+  const psSql=sqlMap.get("pairing_sessions")||"";
+  const keSql=sqlMap.get("key_envelopes")||"";
+  const rebuildAu=Boolean(auSql&&(!/'trusted'/i.test(auSql)||!/'shadow_quarantine'/i.test(auSql)));
+  const rebuildSc=Boolean(scSql&&!/'airlock'/i.test(scSql));
+  const rebuildPs=Boolean(psSql&&(!/'sas_ready'/i.test(psSql)||!/\bwrapped_app_keys_b64u\b/i.test(psSql)||!/\bphone_enc_pub_key\b/i.test(psSql)));
+  const rebuildKe=Boolean(keSql&&(!/\bdevice_id\b/i.test(keSql)||!/'staged'/i.test(keSql)));
+  if(rebuildAu||rebuildSc||rebuildPs||rebuildKe){
+    const rbStmts=[rawDb.prepare("PRAGMA defer_foreign_keys = ON")];
+    if(rebuildAu){
+      rbStmts.push(
+        rawDb.prepare("DROP TABLE IF EXISTS allowed_users_v2"),
+        rawDb.prepare("CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"),
+        rawDb.prepare("INSERT INTO allowed_users_v2 (user_hash,role,status,created_at,updated_at) SELECT user_hash,role,status,created_at,updated_at FROM allowed_users"),
+        rawDb.prepare("DROP TABLE allowed_users"),
+        rawDb.prepare("ALTER TABLE allowed_users_v2 RENAME TO allowed_users")
+      );
     }
-  }catch{}
+    if(rebuildSc){
+      rbStmts.push(
+        rawDb.prepare("DROP TABLE IF EXISTS storage_channels_v2"),
+        rawDb.prepare("CREATE TABLE storage_channels_v2 (channel_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK (role IN ('storage','admin','airlock')),zone TEXT NOT NULL DEFAULT 'eu-central',account_slot INTEGER NOT NULL DEFAULT 1,dc_id INTEGER NOT NULL DEFAULT 2,is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),health_status TEXT NOT NULL DEFAULT 'healthy',fail_count INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL)"),
+        rawDb.prepare("INSERT INTO storage_channels_v2 (channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at) SELECT channel_id,role,zone,account_slot,dc_id,is_active,health_status,fail_count,created_at FROM storage_channels"),
+        rawDb.prepare("DROP TABLE storage_channels"),
+        rawDb.prepare("ALTER TABLE storage_channels_v2 RENAME TO storage_channels")
+      );
+    }
+    if(rebuildPs){
+      const hasPlat=/\bplatform\b/i.test(psSql),hasName=/\bdevice_name\b/i.test(psSql),hasDevEnc=/\bdevice_enc_pub_key\b/i.test(psSql),hasSig=/\benc_key_sig_b64u\b/i.test(psSql),hasPhone=/\bphone_enc_pub_key\b/i.test(psSql),hasAppKeys=/\bwrapped_app_keys_b64u\b/i.test(psSql),hasLegacyWrap=/\bwrapped_key_payload_b64u\b/i.test(psSql),hasUserKey=/\bwrapped_user_key_b64u\b/i.test(psSql),hasAtt=/\battempts\b/i.test(psSql);
+      rbStmts.push(
+        rawDb.prepare("DROP TABLE IF EXISTS pairing_sessions_v2"),
+        rawDb.prepare("CREATE TABLE pairing_sessions_v2 (pairing_code TEXT PRIMARY KEY,device_id TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'android_tv',device_name TEXT NOT NULL DEFAULT '',device_pubkey_b64u TEXT NOT NULL,device_enc_pub_key TEXT NOT NULL DEFAULT '',enc_key_sig_b64u TEXT NOT NULL DEFAULT '',phone_enc_pub_key TEXT NOT NULL DEFAULT '',user_hash TEXT NOT NULL DEFAULT '',wrapped_app_keys_b64u TEXT NOT NULL DEFAULT '',wrapped_user_key_b64u TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sas_ready','approved','expired')),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)"),
+        rawDb.prepare(`INSERT INTO pairing_sessions_v2 (pairing_code,device_id,platform,device_name,device_pubkey_b64u,device_enc_pub_key,enc_key_sig_b64u,phone_enc_pub_key,user_hash,wrapped_app_keys_b64u,wrapped_user_key_b64u,attempts,status,expires_at,created_at) SELECT pairing_code,device_id,${hasPlat?"platform":"'android_tv'"},${hasName?"device_name":"''"},device_pubkey_b64u,${hasDevEnc?"device_enc_pub_key":"''"},${hasSig?"enc_key_sig_b64u":"''"},${hasPhone?"phone_enc_pub_key":"''"},user_hash,${hasAppKeys?"wrapped_app_keys_b64u":hasLegacyWrap?"wrapped_key_payload_b64u":"''"},${hasUserKey?"wrapped_user_key_b64u":"''"},${hasAtt?"attempts":"0"},status,expires_at,created_at FROM pairing_sessions`),
+        rawDb.prepare("DROP TABLE pairing_sessions"),
+        rawDb.prepare("ALTER TABLE pairing_sessions_v2 RENAME TO pairing_sessions")
+      );
+    }
+    if(rebuildKe){
+      const hasDevId=/\bdevice_id\b/i.test(keSql),hasSt=/\bstatus\b/i.test(keSql),hasUpd=/\bupdated_at\b/i.test(keSql);
+      rbStmts.push(
+        rawDb.prepare("DROP TABLE IF EXISTS key_envelopes_v2"),
+        rawDb.prepare("CREATE TABLE key_envelopes_v2 (user_hash TEXT NOT NULL,device_id TEXT NOT NULL DEFAULT '*',key_version INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('staged','active')),wrapped_app_key_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,key_version),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"),
+        rawDb.prepare(`INSERT INTO key_envelopes_v2 (user_hash,device_id,key_version,status,wrapped_app_key_b64u,updated_at,created_at) SELECT user_hash,${hasDevId?"device_id":"'*'"},key_version,${hasSt?"status":"'active'"},wrapped_app_key_b64u,${hasUpd?"updated_at":"created_at"},created_at FROM key_envelopes`),
+        rawDb.prepare("DROP TABLE key_envelopes"),
+        rawDb.prepare("ALTER TABLE key_envelopes_v2 RENAME TO key_envelopes")
+      );
+    }
+    await d1BatchChunked(rawDb,rbStmts);
+  }
+  await d1BatchChunked(rawDb,indexDdlStmts);
   await d1BatchChunked(rawDb,[
-    rawDb.prepare("INSERT INTO schema_migrations (version,name,applied_at,checksum_sha256) VALUES (?1,?2,?3,?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name,applied_at = excluded.applied_at,checksum_sha256 = excluded.checksum_sha256").bind(TELEPORT_V1_SCHEMA_VERSION,"teleport_v1_5b_contract_rebuild",now,TELEPORT_V1_SCHEMA_CHECKSUM),
+    rawDb.prepare("INSERT INTO schema_migrations (version,name,applied_at,checksum_sha256) VALUES (?1,?2,?3,?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name,applied_at = excluded.applied_at,checksum_sha256 = excluded.checksum_sha256").bind(TELEPORT_V1_SCHEMA_VERSION,"teleport_v1_5e_full_idempotent_alter",now,TELEPORT_V1_SCHEMA_CHECKSUM),
     rawDb.prepare("INSERT INTO system_meta (id,schema_version,db_epoch_id,current_key_version,min_write_key_version,catalog_revision_id,updated_at) VALUES (1,?1,?2,1,1,0,?3) ON CONFLICT(id) DO UPDATE SET schema_version = excluded.schema_version,updated_at = excluded.updated_at").bind(TELEPORT_V1_SCHEMA_VERSION,epoch,now)
   ]);
   __tpV1SchemaReady=!0;

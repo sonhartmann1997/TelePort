@@ -12,6 +12,7 @@ const COLLECTION_SWR_FRESH_MS = 5 * 60 * 1000;
 const STREAM_PATH_PREFIX = "/__tp_stream/";
 const STREAM_WINDOW_CAP_BYTES = 2 * 1024 * 1024; // 2 MB harter Deckel für offene Ranges oder >4 MB
 const STREAM_MAX_EXPLICIT_WINDOW_BYTES = 4 * 1024 * 1024; // 4 MB Obergrenze für geschlossene Range-Fenster
+const STREAM_PULL_SLICE_BYTES = 512 * 1024; // 512 KB Streaming-Fenster je ReadableStream-Pull (16-Byte AES-CTR-aligned)
 const STREAM_REHYDRATE_TIMEOUT_MS = 1500;
 const STREAM_META_TIMEOUT_MS = STREAM_REHYDRATE_TIMEOUT_MS;
 const STREAM_CHUNK_TIMEOUT_MS = 30000;
@@ -296,6 +297,13 @@ self.addEventListener("message", (event) => {
       self.skipWaiting();
     } else {
       _skipWaitingRequested = true;
+    }
+    return;
+  }
+
+  if (data.type === "TP_CLAIM_CLIENTS") {
+    if (_activeStreamCount === 0 && self.clients && typeof self.clients.claim === "function") {
+      event.waitUntil(self.clients.claim().catch(() => {}));
     }
     return;
   }
@@ -741,9 +749,36 @@ function parseStreamByteRange(rangeHeader, totalSize) {
   return { valid: true, start, end, length: end - start + 1 };
 }
 
+async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, sliceStart, sliceLen, signal) {
+  let sliceBytes;
+  if (meta.stream_enc === "aes-256-ctr") {
+    const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, sliceStart);
+    const alignedReadLength = intraBlockSkip + sliceLen;
+    const alignedCipherBytes = await assembleRangeAcrossChunks(
+      event,
+      streamId,
+      meta,
+      alignedOffset,
+      alignedReadLength,
+      signal
+    );
+    sliceBytes = await decryptAes256CtrAlignedSlice(
+      cryptoKey,
+      meta._ivBytes,
+      alignedCipherBytes,
+      sliceStart,
+      sliceLen
+    );
+  } else {
+    // stream_enc === null -> direkter 1:1-Passthrough ohne WebCrypto-Overhead
+    sliceBytes = await assembleRangeAcrossChunks(event, streamId, meta, sliceStart, sliceLen, signal);
+  }
+  return sliceBytes.byteLength > sliceLen ? sliceBytes.subarray(0, sliceLen) : sliceBytes;
+}
+
 async function handleTeleportStreamFetch(event, url) {
   const req = event.request;
-  const signal = req.signal;
+  const reqSignal = req.signal;
   const rawStreamId = decodeURIComponent(url.pathname.slice(STREAM_PATH_PREFIX.length).split("/")[0] || "").trim();
   const noStoreHeaders = {
     "Accept-Ranges": "bytes",
@@ -756,6 +791,26 @@ async function handleTeleportStreamFetch(event, url) {
   }
 
   enterActiveStream();
+  let transferredToReadableStream = false;
+  const streamAbortCtrl = new AbortController();
+  const onReqAbort = () => {
+    try {
+      streamAbortCtrl.abort();
+    } catch (_e) {}
+  };
+  if (reqSignal) {
+    if (reqSignal.aborted) {
+      streamAbortCtrl.abort();
+    } else if (typeof reqSignal.addEventListener === "function") {
+      reqSignal.addEventListener("abort", onReqAbort, { once: true });
+    }
+  }
+  const cleanupAbortBridge = () => {
+    if (reqSignal && typeof reqSignal.removeEventListener === "function") {
+      reqSignal.removeEventListener("abort", onReqAbort);
+    }
+  };
+
   try {
     const meta = await resolveStreamMetaStateless(event, rawStreamId);
     if (!meta || !(meta.total_size > 0)) {
@@ -792,48 +847,154 @@ async function handleTeleportStreamFetch(event, url) {
     }
 
     const { start, end, length } = parsedRange;
-    let outputBytes;
-
+    let cryptoKey = null;
     if (meta.stream_enc === "aes-256-ctr") {
       if (!meta._ivBytes) {
         return new Response("Missing stream IV", { status: 502, headers: noStoreHeaders });
       }
-      const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, start);
-      const alignedReadLength = intraBlockSkip + length;
-      const [cryptoKey, alignedCipherBytes] = await Promise.all([
-        getOrImportStreamCryptoKey(meta),
-        assembleRangeAcrossChunks(event, rawStreamId, meta, alignedOffset, alignedReadLength, signal)
-      ]);
-      outputBytes = await decryptAes256CtrAlignedSlice(
+      cryptoKey = await getOrImportStreamCryptoKey(meta);
+    }
+
+    // Kurze Probes (z. B. Safari/iOS Range: bytes=0-1 oder <= 512 KB) direkt & exakt liefern
+    if (length <= STREAM_PULL_SLICE_BYTES) {
+      const outputBytes = await fetchAndDecryptStreamSlice(
+        event,
+        rawStreamId,
+        meta,
         cryptoKey,
-        meta._ivBytes,
-        alignedCipherBytes,
         start,
-        length
+        length,
+        streamAbortCtrl.signal
       );
-    } else {
-      // stream_enc === null -> direkter 1:1-Passthrough ohne WebCrypto-Overhead
-      outputBytes = await assembleRangeAcrossChunks(event, rawStreamId, meta, start, length, signal);
+      const actualLength = outputBytes.byteLength;
+      if (!(actualLength > 0)) {
+        return new Response("Empty stream range", { status: 502, headers: noStoreHeaders });
+      }
+      const actualEnd = start + actualLength - 1;
+      return new Response(outputBytes, {
+        status: 206,
+        headers: {
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+          "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
+          "Content-Length": String(actualLength),
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff"
+        }
+      });
     }
 
-    // Strikte Längengarantie (wichtig u. a. für Safari/iOS Range: bytes=0-1 -> exakt 2 Bytes!)
-    if (outputBytes.byteLength > length) {
-      outputBytes = outputBytes.subarray(0, length);
-    }
-
-    const actualLength = outputBytes.byteLength;
-    if (!(actualLength > 0)) {
+    // Größere 206-Fenster (z. B. offene Ranges bytes=X- oder 2–4 MB Fenster):
+    // Ersten 512-KB-Slice vorab prüfen (sauberer HTTP-Fehler statt kaputtem 206), Rest RAM-schonend via ReadableStream mit cancel()->AbortController
+    const firstSliceLen = Math.min(STREAM_PULL_SLICE_BYTES, length);
+    const firstSliceBytes = await fetchAndDecryptStreamSlice(
+      event,
+      rawStreamId,
+      meta,
+      cryptoKey,
+      start,
+      firstSliceLen,
+      streamAbortCtrl.signal
+    );
+    if (!(firstSliceBytes.byteLength > 0)) {
       return new Response("Empty stream range", { status: 502, headers: noStoreHeaders });
     }
-    const actualEnd = start + actualLength - 1;
+    if (firstSliceBytes.byteLength < firstSliceLen) {
+      const actualEnd = start + firstSliceBytes.byteLength - 1;
+      return new Response(firstSliceBytes, {
+        status: 206,
+        headers: {
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+          "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
+          "Content-Length": String(firstSliceBytes.byteLength),
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff"
+        }
+      });
+    }
 
-    return new Response(outputBytes, {
+    const endExclusive = start + length;
+    let cursor = start + firstSliceBytes.byteLength;
+    let gateReleased = false;
+    const releaseStreamGateOnce = () => {
+      if (gateReleased) return;
+      gateReleased = true;
+      cleanupAbortBridge();
+      leaveActiveStream();
+    };
+
+    const bodyStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(firstSliceBytes);
+        if (cursor >= endExclusive) {
+          releaseStreamGateOnce();
+          controller.close();
+        }
+      },
+      async pull(controller) {
+        if (streamAbortCtrl.signal.aborted || cursor >= endExclusive) {
+          releaseStreamGateOnce();
+          try {
+            controller.close();
+          } catch (_e) {}
+          return;
+        }
+        const nextLen = Math.min(STREAM_PULL_SLICE_BYTES, endExclusive - cursor);
+        try {
+          const slice = await fetchAndDecryptStreamSlice(
+            event,
+            rawStreamId,
+            meta,
+            cryptoKey,
+            cursor,
+            nextLen,
+            streamAbortCtrl.signal
+          );
+          if (streamAbortCtrl.signal.aborted) {
+            releaseStreamGateOnce();
+            try {
+              controller.close();
+            } catch (_e) {}
+            return;
+          }
+          if (slice.byteLength > 0) {
+            controller.enqueue(slice);
+            cursor += slice.byteLength;
+          }
+          if (slice.byteLength < nextLen || cursor >= endExclusive) {
+            releaseStreamGateOnce();
+            controller.close();
+          }
+        } catch (err) {
+          releaseStreamGateOnce();
+          if (err && err.name === "AbortError") {
+            try {
+              controller.close();
+            } catch (_e) {}
+          } else {
+            try {
+              controller.error(err);
+            } catch (_e) {}
+          }
+        }
+      },
+      cancel() {
+        try {
+          streamAbortCtrl.abort();
+        } catch (_e) {}
+        releaseStreamGateOnce();
+      }
+    });
+
+    transferredToReadableStream = true;
+    return new Response(bodyStream, {
       status: 206,
       headers: {
         "Content-Type": contentType,
         "Accept-Ranges": "bytes",
-        "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
-        "Content-Length": String(actualLength),
+        "Content-Range": "bytes " + start + "-" + end + "/" + totalSize,
+        "Content-Length": String(length),
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff"
       }
@@ -844,7 +1005,10 @@ async function handleTeleportStreamFetch(event, url) {
     }
     return new Response("Stream range error", { status: 502, headers: noStoreHeaders });
   } finally {
-    leaveActiveStream();
+    if (!transferredToReadableStream) {
+      cleanupAbortBridge();
+      leaveActiveStream();
+    }
   }
 }
 

@@ -2,7 +2,7 @@
 // @ANCHOR: TMA_BACKEND_API
 
 const TP_V1_CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Signature, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key";
+  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
 const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
 const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TP_V1_PAIRING_TTL_MS = 120 * 1000;
@@ -427,7 +427,10 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
     request.headers.get("X-Teleport-Session") || bearerToken || bodyObj?.session_token || ""
   ).trim();
   const reqDeviceId = String(
-    request.headers.get("X-Device-Id") || bodyObj?.device_id || ""
+    request.headers.get("X-Device-Id") ||
+      request.headers.get("X-TP-Device-Id") ||
+      bodyObj?.device_id ||
+      ""
   ).trim();
 
   if (sessionHeader) {
@@ -513,7 +516,7 @@ const TP_V1_CATALOG_SNAP_RAM_MAX_ENTRIES = 64;
 const TP_V1_BOT_USERNAME_TTL_MS = 10 * 60 * 1000; // 10 min
 const TP_V1_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 min
 const TP_V1_DELIVERY_LRU_MAX = 3;
-const TP_V1_DELIVERY_TTL_MS = 6 * 60 * 60 * 1000; // 6h
+const TP_V1_DELIVERY_TTL_MS = 36 * 60 * 60 * 1000; // 36h (< 48h Telegram deleteMessages limit)
 const TP_V1_CHANNEL_WRITE_MIN_INTERVAL_MS = 3200; // >= 3.2s channel pacing
 
 let tpV1CatalogHeadCache = {
@@ -689,9 +692,17 @@ function tpV1SetIdempotentResponse(cacheScopeKey, status, payload) {
 }
 
 async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes) {
-  const tsHeader = String(request.headers.get("X-Admin-Timestamp") || "").trim();
+  const tsHeader = String(
+    request.headers.get("X-Admin-Timestamp") ||
+      request.headers.get("X-TP-Timestamp") ||
+      ""
+  ).trim();
   const nonceHeader = String(request.headers.get("X-Admin-Nonce") || "").trim();
-  const sigHeader = String(request.headers.get("X-Admin-Signature") || "").trim();
+  const sigHeader = String(
+    request.headers.get("X-Admin-Signature") ||
+      request.headers.get("X-TP-Signature") ||
+      ""
+  ).trim();
   if (!tsHeader || !nonceHeader || !sigHeader) {
     return { ok: false, status: 401, error: "ADMIN_HEADERS_MISSING" };
   }
@@ -1798,6 +1809,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const deviceId = String(
       caller.device_id ||
         request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
         url.searchParams.get("device_id") ||
         "*"
     ).trim();
@@ -2872,7 +2884,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
     const deviceId = String(
-      caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || ""
+      caller.device_id ||
+        body?.device_id ||
+        request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        ""
     ).trim();
     const deliveryTgIdRaw = String(
       body?.delivery_tg_id ?? body?.delivery_tg_user_id ?? body?.tg_user_id ?? ""
@@ -3007,7 +3023,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const isProgress = pathname.endsWith("/progress");
     const idemKey = String(
-      request.headers.get("X-Idempotency-Key") || body?.idempotency_key || ""
+      request.headers.get("X-Idempotency-Key") ||
+        request.headers.get("X-TP-Idempotency-Key") ||
+        body?.idempotency_key ||
+        ""
     ).trim();
     const idemCacheKey = idemKey
       ? `${caller.user_hash}:${isProgress ? "progress" : "watchlist"}:${idemKey}`
@@ -3261,7 +3280,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const targetChatId = String(body?.target_chat_id || "").trim();
     const forceRedeliver = body?.force_redeliver === true;
     const deviceId = String(
-      caller.device_id || body?.device_id || request.headers.get("X-Device-Id") || "default"
+      caller.device_id ||
+        body?.device_id ||
+        request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        "default"
     ).trim();
 
     if (
@@ -3371,11 +3394,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
     const activeBotNorm = tpV1NormalizeBotUsername(activeBotUsername);
 
-    // 3. LRU-3 Idempotency on (user_hash, device_id, source_id, chunk_index) — strictly bound to activeBotUsername
+    // 3. LRU-3 + Source-Tuple (< 36h) Idempotency — strictly bound to activeBotUsername & target_chat_hash
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingChunk = await rawDb
       .prepare(
-        "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
+        "SELECT correlation_tag, bot_username, target_chat_hash, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4"
       )
       .bind(caller.user_hash, deviceId, sourceId, chunkIndex)
       .first();
@@ -3396,9 +3419,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
         .prepare(
-          "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = ?5"
+          "UPDATE active_delivery_chunks SET last_used_at = ?1, source_channel_id = ?2, source_msg_id = ?3 WHERE user_hash = ?4 AND device_id = ?5 AND source_id = ?6 AND chunk_index = ?7"
         )
-        .bind(now, caller.user_hash, deviceId, sourceId, chunkIndex)
+        .bind(now, sourceChatId, sourceMessageId, caller.user_hash, deviceId, sourceId, chunkIndex)
         .run();
 
       return tpV1JsonResponse(request, url, env, {
@@ -3407,6 +3430,53 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         bot_username: String(existingChunk.bot_username || activeBotUsername),
         reused: true,
       });
+    }
+
+    // 3b. Cross-device / reload deduplication by (target_chat_hash, bot_username, source_channel_id, source_msg_id) < 36h
+    if (!forceRedeliver && activeBotUsername) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const dedupRow = await rawDb
+        .prepare(
+          "SELECT correlation_tag, bot_username, delivered_bot_msg_id, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND target_chat_hash = ?2 AND LOWER(bot_username) = ?3 AND source_channel_id = ?4 AND source_msg_id = ?5 AND created_at > ?6 ORDER BY created_at DESC LIMIT 1"
+        )
+        .bind(
+          caller.user_hash,
+          targetChatHash,
+          activeBotNorm,
+          sourceChatId,
+          sourceMessageId,
+          now - TP_V1_DELIVERY_TTL_MS
+        )
+        .first();
+      if (dedupRow && dedupRow.correlation_tag && Number(dedupRow.delivered_bot_msg_id || 0) > 0) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+          )
+          .bind(
+            caller.user_hash,
+            deviceId,
+            targetChatHash,
+            sourceId,
+            chunkIndex,
+            String(dedupRow.correlation_tag),
+            String(dedupRow.bot_username || activeBotUsername),
+            sourceChatId,
+            sourceMessageId,
+            Number(dedupRow.delivered_bot_msg_id),
+            now,
+            Number(dedupRow.created_at || now)
+          )
+          .run();
+
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          correlation_tag: String(dedupRow.correlation_tag),
+          bot_username: String(dedupRow.bot_username || activeBotUsername),
+          reused: true,
+        });
+      }
     }
 
     // 4. 429 Circuit-Breaker & Pacing (>= 3.2s for channel writes + Isolate Anti-Spam slot)
@@ -3569,7 +3639,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     await rawDb
       .prepare(
-        "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+        "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
       )
       .bind(
         caller.user_hash,
@@ -3579,6 +3649,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         chunkIndex,
         correlationTag,
         activeBotUsername,
+        sourceChatId,
+        sourceMessageId,
         deliveredBotMsgId,
         now
       )
@@ -3631,7 +3703,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           await d1BatchChunked(rawDb, delStmts);
         }
 
-        const msgIdSet = new Set(
+        const candidateMsgIdSet = new Set(
           rowsToEvict
             .filter(
               (r) =>
@@ -3647,9 +3719,25 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           previousTargetChatHash === targetChatHash &&
           matchesActiveBot
         ) {
-          msgIdSet.add(previousDeliveredBotMsgId);
+          candidateMsgIdSet.add(previousDeliveredBotMsgId);
         }
-        const msgIdsToDelete = Array.from(msgIdSet);
+        candidateMsgIdSet.delete(deliveredBotMsgId);
+        let msgIdsToDelete = Array.from(candidateMsgIdSet);
+
+        if (msgIdsToDelete.length > 0) {
+          // Never delete a bot message ID that is still referenced by another active row in the same bot chat
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const activeRefsRes = await rawDb
+            .prepare(
+              "SELECT DISTINCT delivered_bot_msg_id FROM active_delivery_chunks WHERE target_chat_hash = ?1 AND LOWER(bot_username) = ?2"
+            )
+            .bind(targetChatHash, activeBotNorm)
+            .all();
+          const stillReferencedIds = new Set(
+            (activeRefsRes?.results || []).map((r) => Number(r.delivered_bot_msg_id || 0))
+          );
+          msgIdsToDelete = msgIdsToDelete.filter((id) => !stillReferencedIds.has(id));
+        }
 
         if (msgIdsToDelete.length > 0) {
           try {

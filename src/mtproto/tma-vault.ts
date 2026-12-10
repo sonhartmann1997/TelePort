@@ -47,11 +47,19 @@ export interface CustomTgApiCredentials {
   updated_at?: number;
 }
 
+export interface CustomTgApiCredentialMetadata {
+  has_custom: boolean;
+  custom_tg_api_id: number;
+  masked_hash: string;
+  updated_at?: number;
+}
+
 export interface TgApiCredentialStatus {
   source: "custom" | "server" | "none";
   has_custom: boolean;
   custom_tg_api_id: number | null;
   custom_api_id: number | null;
+  custom_api_hash_masked: string;
   server_loaded: boolean;
   server_configured: boolean;
   server_api_id: number | null;
@@ -104,6 +112,7 @@ const DEFAULT_SLICE_LIMIT = 524288; // 512 KB (Teiler von 1048576)
 const BLOCK_CACHE_MAX_ENTRIES = 24; // ~12 MB RAM-Block-Cache für nahtlose SW-Range-Probes
 const EMERGENCY_PROFILE_STORAGE_KEY = "tp_v1_emergency_vault_profile_enc";
 const CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY = "tp_v1_custom_tg_api_credentials_v1";
+const CUSTOM_TG_API_SECURE_STORAGE_KEY = "tp_v1_custom_tg_api_hash_enc_v2";
 const LAST_MTPROTO_API_ID_STORAGE_KEY = "tp_v1_mtproto_session_api_id";
 const BOT_PEER_CACHE_STORAGE_KEY = "tp_v1_delivery_bot_peer_cache";
 const LAST_ACTIVE_BOT_USERNAME_STORAGE_KEY = "tp_v1_last_active_bot_username";
@@ -756,18 +765,416 @@ export function validateCustomTgApiCredentials(
   return { ok: true, apiId: parsedId, apiHash: hashStr };
 }
 
-export function getCustomTgApiCredentials(): CustomTgApiCredentials | null {
+let _cachedCustomTgApiCreds: CustomTgApiCredentials | null = null;
+let _cachedCustomTgApiCipherKey = "";
+let _customTgApiMutationGen = 0;
+let _legacyCustomTgApiMigrationPromise: Promise<void> | null = null;
+
+function maskTgApiHash(hash: string | null | undefined): string {
+  const s = String(hash || "").trim();
+  if (s.length < 10) return "";
+  return s.slice(0, 4) + "••••••••••••••••••••••••" + s.slice(-4);
+}
+
+function isTgBotApi90SecureStorageAvailable(): boolean {
+  try {
+    if (typeof window === "undefined") return false;
+    const tg = (window as any).Telegram?.WebApp;
+    if (!tg || !tg.SecureStorage || typeof tg.isVersionAtLeast !== "function") return false;
+    return Boolean(tg.isVersionAtLeast("9.0"));
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function tgSecureStorageSet(key: string, value: string): Promise<boolean> {
+  if (!isTgBotApi90SecureStorageAvailable()) return false;
+  try {
+    const ss = (window as any).Telegram.WebApp.SecureStorage;
+    return await new Promise<boolean>((resolve) => {
+      try {
+        ss.setItem(key, value, (err: any) => resolve(!err));
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function tgSecureStorageGet(key: string): Promise<string | null> {
+  if (!isTgBotApi90SecureStorageAvailable()) return null;
+  try {
+    const ss = (window as any).Telegram.WebApp.SecureStorage;
+    const direct = await new Promise<string | null>((resolve) => {
+      try {
+        ss.getItem(key, (err: any, res: any) => resolve(err || !res ? null : String(res)));
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+    if (direct) return direct;
+    if (typeof ss.restoreItem === "function") {
+      const restored = await new Promise<boolean>((resolve) => {
+        try {
+          ss.restoreItem(key, (err: any, ok: any) => resolve(!err && Boolean(ok)));
+        } catch (_e) {
+          resolve(false);
+        }
+      });
+      if (restored) {
+        return await new Promise<string | null>((resolve) => {
+          try {
+            ss.getItem(key, (err: any, res: any) => resolve(err || !res ? null : String(res)));
+          } catch (_e) {
+            resolve(null);
+          }
+        });
+      }
+    }
+  } catch (_e) {}
+  return null;
+}
+
+async function tgSecureStorageRemove(key: string): Promise<void> {
+  if (!isTgBotApi90SecureStorageAvailable()) return;
+  try {
+    const ss = (window as any).Telegram.WebApp.SecureStorage;
+    await new Promise<void>((resolve) => {
+      try {
+        ss.removeItem(key, () => resolve());
+      } catch (_e) {
+        resolve();
+      }
+    });
+  } catch (_e) {}
+}
+
+function buildCustomTgApiAad(apiId: number): Uint8Array {
+  return new TextEncoder().encode(`tp-v1-custom-tg-api-creds:${String(apiId)}`);
+}
+
+async function encryptCustomTgApiHashEnvelope(apiId: number, apiHash: string): Promise<string | null> {
+  const key = await deriveLocalEmergencyAesKey();
+  if (!key || typeof crypto === "undefined" || !crypto.subtle) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(
+    JSON.stringify({
+      custom_tg_api_id: apiId,
+      custom_tg_api_hash: apiHash
+    })
+  );
+  const aad = buildCustomTgApiAad(apiId);
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
+    key,
+    plain as BufferSource
+  );
+  const combined = new Uint8Array(12 + cipherBuf.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(cipherBuf), 12);
+  let bin = "";
+  for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function decryptCustomTgApiHashEnvelope(
+  rawB64: string,
+  expectedApiId: number
+): Promise<{ apiId: number; apiHash: string; migratedSeed: boolean } | null> {
+  if (!rawB64 || typeof crypto === "undefined" || !crypto.subtle) return null;
+  try {
+    const stdB64 = rawB64.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = (4 - (stdB64.length % 4)) % 4;
+    const bin = atob(stdB64 + "=".repeat(pad));
+    if (bin.length <= 12) return null;
+    const raw = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i) & 0xff;
+    const iv = raw.subarray(0, 12);
+    const cipher = raw.subarray(12);
+    const aad = buildCustomTgApiAad(expectedApiId);
+
+    const tryDecryptWith = async (legacySeed?: string): Promise<{ apiId: number; apiHash: string } | null> => {
+      const key = await deriveLocalEmergencyAesKey(legacySeed);
+      if (!key) return null;
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
+        key,
+        cipher as BufferSource
+      );
+      const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+      const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id ?? expectedApiId, parsed?.custom_tg_api_hash);
+      if (!v.ok || !v.apiId || !v.apiHash || v.apiId !== expectedApiId) return null;
+      return { apiId: v.apiId, apiHash: v.apiHash };
+    };
+
+    try {
+      const primary = await tryDecryptWith();
+      if (primary) return { ...primary, migratedSeed: false };
+    } catch (_primaryErr) {
+      const win = typeof window !== "undefined" ? (window as any) : {};
+      const fallbackSeeds: string[] = [];
+      const keyringDeviceId =
+        win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
+          ? String(win.TelePortKeyring.getDeviceId() || "").trim()
+          : "";
+      if (keyringDeviceId) fallbackSeeds.push(keyringDeviceId);
+      try {
+        const legacyDevId = String(localStorage.getItem("tp_v1_device_id") || "").trim();
+        if (legacyDevId && !fallbackSeeds.includes(legacyDevId)) fallbackSeeds.push(legacyDevId);
+      } catch (_e) {}
+      if (typeof navigator !== "undefined" && navigator.userAgent && !fallbackSeeds.includes(navigator.userAgent)) {
+        fallbackSeeds.push(navigator.userAgent);
+      }
+      for (const seed of fallbackSeeds) {
+        try {
+          const recovered = await tryDecryptWith(seed);
+          if (recovered) return { ...recovered, migratedSeed: true };
+        } catch (_fallbackErr) {}
+      }
+    }
+  } catch (_e) {}
+  return null;
+}
+
+async function persistEncryptedCustomTgApiCredentials(
+  apiId: number,
+  apiHash: string,
+  updatedAt?: number,
+  options?: { onlyIfLegacyUnchanged?: boolean; expectedMutationGen?: number }
+): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+  const cipherB64u = await encryptCustomTgApiHashEnvelope(apiId, apiHash);
+  if (!cipherB64u) {
+    return {
+      ok: false,
+      error: "Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um API-Zugangsdaten lokal zu speichern."
+    };
+  }
+
+  const isLegacyRecordStillPresent = (): boolean => {
+    try {
+      const currentRaw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+      if (!currentRaw) return false;
+      const currentParsed = JSON.parse(currentRaw);
+      return Boolean(
+        currentParsed &&
+          typeof currentParsed === "object" &&
+          currentParsed.v !== 2 &&
+          typeof currentParsed.custom_tg_api_hash === "string" &&
+          currentParsed.custom_tg_api_hash.trim()
+      );
+    } catch (_e) {
+      return false;
+    }
+  };
+
+  if (options?.expectedMutationGen !== undefined && _customTgApiMutationGen !== options.expectedMutationGen) {
+    return { ok: false, aborted: true };
+  }
+  if (options?.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent()) {
+    return { ok: false, aborted: true };
+  }
+
+  const ts = Number(updatedAt || 0) || Date.now();
+  const storedInSecureStorage = await tgSecureStorageSet(CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
+
+  if (
+    (options?.expectedMutationGen !== undefined && _customTgApiMutationGen !== options.expectedMutationGen) ||
+    (options?.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent())
+  ) {
+    // Niemals SecureStorage pauschal löschen, da ein konkurrierendes setCustomTgApiCredentials dort bereits neu geschrieben haben kann
+    return { ok: false, aborted: true };
+  }
+
+  const record: Record<string, any> = {
+    v: 2,
+    has_custom: true,
+    custom_tg_api_id: apiId,
+    masked_hash: maskTgApiHash(apiHash),
+    enc_alg: "AES-256-GCM",
+    updated_at: ts
+  };
+  if (storedInSecureStorage) {
+    record.secure_storage = true;
+  } else {
+    record.encrypted_api_hash_b64u = cipherB64u;
+  }
+
+  try {
+    localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
+  } catch (_e) {
+    return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
+  }
+
+  _cachedCustomTgApiCreds = {
+    custom_tg_api_id: apiId,
+    custom_tg_api_hash: apiHash,
+    updated_at: ts
+  };
+  _cachedCustomTgApiCipherKey = `${storedInSecureStorage ? "sec" : "ls"}:${cipherB64u}`;
+  return { ok: true };
+}
+
+function scheduleLegacyPlaintextCustomTgApiMigration(apiId: number, apiHash: string, updatedAt?: number): void {
+  if (_legacyCustomTgApiMigrationPromise) return;
+  const startGen = _customTgApiMutationGen;
+  _legacyCustomTgApiMigrationPromise = persistEncryptedCustomTgApiCredentials(apiId, apiHash, updatedAt, {
+    onlyIfLegacyUnchanged: true,
+    expectedMutationGen: startGen
+  })
+    .then(() => {})
+    .catch(() => {})
+    .finally(() => {
+      _legacyCustomTgApiMigrationPromise = null;
+    });
+}
+
+export function getCustomTgApiCredentialMetadata(options?: {
+  skipMigration?: boolean;
+}): CustomTgApiCredentialMetadata | null {
   try {
     const raw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+
+    // 1. Neues verschlüsseltes Format (v2): nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-Verweis
+    const hasEncryptedBacking = Boolean(
+      (typeof parsed.encrypted_api_hash_b64u === "string" && parsed.encrypted_api_hash_b64u.trim().length > 16) ||
+        parsed.secure_storage === true
+    );
+    const rawIdStr = String(parsed.custom_tg_api_id ?? "").trim();
+    if (parsed.v === 2 && parsed.has_custom === true && hasEncryptedBacking && TG_API_ID_REGEX.test(rawIdStr)) {
+      const parsedId = Number(rawIdStr);
+      if (!Number.isSafeInteger(parsedId) || parsedId <= 0) return null;
+      // Falls unerwartet noch ein altes Klartextfeld am v2-Objekt hängt, sofort entfernen
+      if (Object.prototype.hasOwnProperty.call(parsed, "custom_tg_api_hash")) {
+        try {
+          const sanitized = { ...parsed };
+          delete sanitized.custom_tg_api_hash;
+          localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, JSON.stringify(sanitized));
+        } catch (_e) {}
+      }
+      return {
+        has_custom: true,
+        custom_tg_api_id: parsedId,
+        masked_hash: String(parsed.masked_hash || "").trim(),
+        updated_at: Number(parsed.updated_at || 0) || undefined
+      };
+    }
+
+    // 2. Legacy-Klartext-Eintrag (v1): erkennen und einmalig automatisch ins verschlüsselte v2-Format migrieren
     const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id, parsed?.custom_tg_api_hash);
     if (!v.ok || !v.apiId || !v.apiHash) return null;
+    const updatedAt = Number(parsed?.updated_at || 0) || Date.now();
+    if (!options?.skipMigration) {
+      scheduleLegacyPlaintextCustomTgApiMigration(v.apiId, v.apiHash, updatedAt);
+    }
     return {
+      has_custom: true,
       custom_tg_api_id: v.apiId,
-      custom_tg_api_hash: v.apiHash,
-      updated_at: Number(parsed?.updated_at || 0) || undefined
+      masked_hash: maskTgApiHash(v.apiHash),
+      updated_at: updatedAt
     };
+  } catch (_e) {
+    return null;
+  }
+}
+
+export async function getCustomTgApiCredentials(): Promise<CustomTgApiCredentials | null> {
+  try {
+    const raw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    if (!raw) {
+      _cachedCustomTgApiCreds = null;
+      _cachedCustomTgApiCipherKey = "";
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+
+    // 1. Legacy-Klartext-Eintrag (v1) einmalig beim Lesen in verschlüsseltes v2-Format migrieren & Klartextfeld löschen
+    if (parsed.v !== 2 && typeof parsed.custom_tg_api_hash === "string" && parsed.custom_tg_api_hash.trim()) {
+      const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id, parsed?.custom_tg_api_hash);
+      if (!v.ok || !v.apiId || !v.apiHash) return null;
+      const updatedAt = Number(parsed?.updated_at || 0) || Date.now();
+      const startGen = _customTgApiMutationGen;
+      await persistEncryptedCustomTgApiCredentials(v.apiId, v.apiHash, updatedAt, {
+        onlyIfLegacyUnchanged: true,
+        expectedMutationGen: startGen
+      });
+      return {
+        custom_tg_api_id: v.apiId,
+        custom_tg_api_hash: v.apiHash,
+        updated_at: updatedAt
+      };
+    }
+
+    // 2. Verschlüsseltes v2-Envelope (AES-256-GCM über lokalen Geräteschlüssel / Telegram SecureStorage)
+    const rawIdStr = String(parsed.custom_tg_api_id ?? "").trim();
+    if (parsed.v !== 2 || parsed.has_custom !== true || !TG_API_ID_REGEX.test(rawIdStr)) {
+      _cachedCustomTgApiCreds = null;
+      _cachedCustomTgApiCipherKey = "";
+      return null;
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, "custom_tg_api_hash")) {
+      try {
+        const sanitized = { ...parsed };
+        delete sanitized.custom_tg_api_hash;
+        localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, JSON.stringify(sanitized));
+      } catch (_e) {}
+    }
+    const parsedId = Number(rawIdStr);
+    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) return null;
+    const updatedAt = Number(parsed.updated_at || 0) || undefined;
+
+    let cipherB64u = "";
+    let backingPrefix = "ls";
+    if (parsed.secure_storage === true) {
+      cipherB64u = (await tgSecureStorageGet(CUSTOM_TG_API_SECURE_STORAGE_KEY)) || "";
+      if (cipherB64u) backingPrefix = "sec";
+    }
+    if (!cipherB64u && typeof parsed.encrypted_api_hash_b64u === "string") {
+      cipherB64u = parsed.encrypted_api_hash_b64u.trim();
+      backingPrefix = "ls";
+    }
+    if (!cipherB64u) {
+      _cachedCustomTgApiCreds = null;
+      _cachedCustomTgApiCipherKey = "";
+      return null;
+    }
+
+    const cipherKey = `${backingPrefix}:${cipherB64u}`;
+    if (
+      _cachedCustomTgApiCreds &&
+      _cachedCustomTgApiCipherKey === cipherKey &&
+      _cachedCustomTgApiCreds.custom_tg_api_id === parsedId &&
+      _cachedCustomTgApiCreds.updated_at === updatedAt
+    ) {
+      return _cachedCustomTgApiCreds;
+    }
+
+    const seedMigGen = _customTgApiMutationGen;
+    const decrypted = await decryptCustomTgApiHashEnvelope(cipherB64u, parsedId);
+    if (!decrypted) {
+      _cachedCustomTgApiCreds = null;
+      _cachedCustomTgApiCipherKey = "";
+      return null;
+    }
+    if (decrypted.migratedSeed) {
+      void persistEncryptedCustomTgApiCredentials(decrypted.apiId, decrypted.apiHash, updatedAt, {
+        expectedMutationGen: seedMigGen
+      });
+    }
+
+    const result: CustomTgApiCredentials = {
+      custom_tg_api_id: decrypted.apiId,
+      custom_tg_api_hash: decrypted.apiHash,
+      updated_at: updatedAt
+    };
+    _cachedCustomTgApiCreds = result;
+    _cachedCustomTgApiCipherKey = cipherKey;
+    return result;
   } catch (_e) {
     return null;
   }
@@ -864,8 +1271,8 @@ function getLastUsedOrActiveApiId(): number {
     const saved = Number(localStorage.getItem(LAST_MTPROTO_API_ID_STORAGE_KEY) || 0);
     if (saved > 0) return saved;
   } catch (_e) {}
-  const custom = getCustomTgApiCredentials();
-  if (custom) return custom.custom_tg_api_id;
+  const customMeta = getCustomTgApiCredentialMetadata({ skipMigration: true });
+  if (customMeta) return customMeta.custom_tg_api_id;
   if (_serverVaultConfigSnapshot.api_id && _serverVaultConfigSnapshot.api_id > 0) {
     return _serverVaultConfigSnapshot.api_id;
   }
@@ -912,6 +1319,7 @@ export async function setCustomTgApiCredentials(
     return { ok: false, error: valid.error || "Ungültige Telegram API-Zugangsdaten." };
   }
 
+  _customTgApiMutationGen++;
   const prevApiId = getLastUsedOrActiveApiId();
   const sessionReset = prevApiId > 0 && prevApiId !== valid.apiId;
 
@@ -922,17 +1330,9 @@ export async function setCustomTgApiCredentials(
     _vaultConfigLoadedAt = 0;
   }
 
-  try {
-    localStorage.setItem(
-      CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY,
-      JSON.stringify({
-        custom_tg_api_id: valid.apiId,
-        custom_tg_api_hash: valid.apiHash,
-        updated_at: Date.now()
-      })
-    );
-  } catch (_e) {
-    return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
+  const persistRes = await persistEncryptedCustomTgApiCredentials(valid.apiId, valid.apiHash, Date.now());
+  if (!persistRes.ok) {
+    return { ok: false, error: persistRes.error || "Lokaler Browser-Speicher ist nicht verfügbar." };
   }
 
   notifyTgApiCredentialsChanged();
@@ -943,10 +1343,14 @@ export async function clearCustomTgApiCredentials(): Promise<{
   ok: boolean;
   sessionReset?: boolean;
 }> {
+  _customTgApiMutationGen++;
   const prevApiId = getLastUsedOrActiveApiId();
+  _cachedCustomTgApiCreds = null;
+  _cachedCustomTgApiCipherKey = "";
   try {
     localStorage.removeItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
   } catch (_e) {}
+  await tgSecureStorageRemove(CUSTOM_TG_API_SECURE_STORAGE_KEY);
 
   const nextServerApiId = _serverVaultConfigSnapshot.tg_api_configured
     ? Number(_serverVaultConfigSnapshot.api_id || 0)
@@ -965,28 +1369,29 @@ export async function clearCustomTgApiCredentials(): Promise<{
 }
 
 export function getTgApiCredentialStatus(): TgApiCredentialStatus {
-  const custom = getCustomTgApiCredentials();
+  const customMeta = getCustomTgApiCredentialMetadata();
   const serverConfigured = Boolean(
     _serverVaultConfigSnapshot.tg_api_configured &&
       _serverVaultConfigSnapshot.api_id &&
       _serverVaultConfigSnapshot.api_hash
   );
-  const source: "custom" | "server" | "none" = custom
+  const source: "custom" | "server" | "none" = customMeta
     ? "custom"
     : serverConfigured
       ? "server"
       : "none";
-  const activeApiId = custom
-    ? custom.custom_tg_api_id
+  const activeApiId = customMeta
+    ? customMeta.custom_tg_api_id
     : serverConfigured
       ? _serverVaultConfigSnapshot.api_id
       : null;
 
   return {
     source,
-    has_custom: Boolean(custom),
-    custom_tg_api_id: custom ? custom.custom_tg_api_id : null,
-    custom_api_id: custom ? custom.custom_tg_api_id : null,
+    has_custom: Boolean(customMeta),
+    custom_tg_api_id: customMeta ? customMeta.custom_tg_api_id : null,
+    custom_api_id: customMeta ? customMeta.custom_tg_api_id : null,
+    custom_api_hash_masked: customMeta ? customMeta.masked_hash : "",
     server_loaded: Boolean(_serverVaultConfigSnapshot.loaded),
     server_configured: serverConfigured,
     server_api_id: serverConfigured ? _serverVaultConfigSnapshot.api_id : null,
@@ -1077,7 +1482,7 @@ export async function fetchTelePortVaultConfig(options?: {
   const EMERGENCY_CONFIG_RETRY_TTL_MS = 30_000;
 
   // Prüfe vorab, ob lokal eigene BYO-Zugangsdaten gesetzt wurden (Priorität 1)
-  const customCredsNow = getCustomTgApiCredentials();
+  const customCredsNow = await getCustomTgApiCredentials();
   if (
     !options?.forceRefreshServer &&
     _vaultConfig &&
@@ -1097,7 +1502,7 @@ export async function fetchTelePortVaultConfig(options?: {
   const botUsername = _serverVaultConfigSnapshot.active_bot_username || "";
 
   // Priorität 1: Nutzer-eigene lokal gespeicherte custom_tg_api_id & custom_tg_api_hash
-  const customCreds = getCustomTgApiCredentials();
+  const customCreds = await getCustomTgApiCredentials();
   if (customCreds) {
     _vaultConfig = {
       api_id: customCreds.custom_tg_api_id,
@@ -3058,7 +3463,7 @@ function maybeTrigger80PercentNextChunkPreload(
   if (!(effectiveSize > 0)) return;
 
   const progressRatio = (byteOffset + byteLength) / effectiveSize;
-  if (progressRatio < 0.8) return; // Erst ab >= 80 % von Chunk k
+  if (progressRatio < 0.7) return; // Ab >= 70 % von Chunk k nächsten Chunk k+1 vorwärmen
 
   const currentKey = `${sourceId}::${chunkIndex}`;
   const currentHandle = _resolvedChunksSync.get(currentKey);
@@ -3341,7 +3746,7 @@ function showOpenInBrowserRequiredDialog(): void {
   } catch (_e) {}
 }
 
-async function waitForServiceWorkerReadyWithTimeout(timeoutMs = 3500): Promise<ServiceWorkerRegistration | null> {
+async function waitForServiceWorkerControllerReady(timeoutMs = 4000): Promise<ServiceWorker | null> {
   if (typeof window !== "undefined" && Boolean((window as any).TelePortNative)) {
     if (typeof navigator !== "undefined" && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === "function") {
       navigator.serviceWorker.getRegistrations().then((regs) => {
@@ -3350,49 +3755,110 @@ async function waitForServiceWorkerReadyWithTimeout(timeoutMs = 3500): Promise<S
     }
     return null;
   }
-  if (typeof navigator === "undefined" || !navigator.serviceWorker) return null;
+  if (
+    typeof window === "undefined" ||
+    !window.isSecureContext ||
+    typeof navigator === "undefined" ||
+    !navigator.serviceWorker
+  ) {
+    return null;
+  }
+  const swContainer = navigator.serviceWorker;
+  if (swContainer.controller) {
+    return swContainer.controller;
+  }
   try {
-    const existingReg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
+    const existingReg =
+      (await swContainer.getRegistration("/").catch(() => undefined)) ||
+      (await swContainer.getRegistration().catch(() => undefined));
     if (!existingReg) {
-      await navigator.serviceWorker.register("/sw.js").catch(() => null);
+      await swContainer.register("/sw.js", { scope: "/" }).catch(() => null);
+    } else if (existingReg.waiting && !existingReg.active) {
+      try {
+        existingReg.waiting.postMessage({ type: "TP_SKIP_WAITING" });
+      } catch (_e) {}
+    } else if (existingReg.active && !swContainer.controller) {
+      try {
+        existingReg.active.postMessage({ type: "TP_CLAIM_CLIENTS" });
+      } catch (_e) {}
     }
   } catch (_e) {}
 
-  let timer: any = null;
-  try {
-    return await Promise.race([
-      navigator.serviceWorker.ready.catch(() => null),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
-      })
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+  if (swContainer.controller) {
+    return swContainer.controller;
   }
+
+  const budgetMs = Math.max(500, Number(timeoutMs) || 4000);
+  return await new Promise<ServiceWorker | null>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let poll: ReturnType<typeof setInterval> | null = null;
+
+    const finish = (ctrl: ServiceWorker | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      try {
+        swContainer.removeEventListener("controllerchange", onControllerChange);
+      } catch (_e) {}
+      resolve(ctrl);
+    };
+
+    const onControllerChange = () => {
+      if (swContainer.controller) {
+        finish(swContainer.controller);
+      }
+    };
+
+    try {
+      swContainer.addEventListener("controllerchange", onControllerChange);
+    } catch (_e) {}
+
+    timer = setTimeout(() => {
+      finish(swContainer.controller || null);
+    }, budgetMs);
+
+    poll = setInterval(() => {
+      if (swContainer.controller) {
+        finish(swContainer.controller);
+      }
+    }, 120);
+
+    Promise.resolve(swContainer.ready)
+      .then((reg) => {
+        if (swContainer.controller) {
+          finish(swContainer.controller);
+          return;
+        }
+        if (reg && reg.waiting && !reg.active) {
+          try {
+            reg.waiting.postMessage({ type: "TP_SKIP_WAITING" });
+          } catch (_e) {}
+        } else if (reg && reg.active && !swContainer.controller) {
+          try {
+            reg.active.postMessage({ type: "TP_CLAIM_CLIENTS" });
+          } catch (_e) {}
+        }
+      })
+      .catch(() => {});
+  });
 }
 
-async function registerStreamWithServiceWorker(source: TelePortStreamSource): Promise<void> {
+async function registerStreamWithServiceWorker(source: TelePortStreamSource): Promise<ServiceWorker> {
   _activeStreamSources.set(source.source_id, source);
   bindServiceWorkerStreamBridge();
 
-  if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
+  const activeSw = await waitForServiceWorkerControllerReady(4000);
+  if (!activeSw || !navigator.serviceWorker?.controller) {
     showOpenInBrowserRequiredDialog();
     throw new Error(
       "Aktiver Service Worker fehlt (z. B. eingeschränkte Telegram Mini App) – bitte TelePort im Browser öffnen."
     );
   }
 
-  const reg = await waitForServiceWorkerReadyWithTimeout(3500);
-  const sw = navigator.serviceWorker.controller || reg?.active;
-  if (!sw || !Boolean(navigator.serviceWorker?.controller)) {
-    showOpenInBrowserRequiredDialog();
-    throw new Error(
-      "Aktiver Service Worker fehlt – bitte TelePort im Browser öffnen."
-    );
-  }
-
   // Nach controllerchange stets den aktuell kontrollierenden Service Worker ansprechen
-  const activeSw = navigator.serviceWorker.controller || sw;
+  const controllerSw = navigator.serviceWorker.controller;
 
   await new Promise<void>((resolve, reject) => {
     const chan = new MessageChannel();
@@ -3417,7 +3883,7 @@ async function registerStreamWithServiceWorker(source: TelePortStreamSource): Pr
       resolve();
     };
     try {
-      activeSw.postMessage(
+      controllerSw.postMessage(
         {
           type: "TP_REGISTER_STREAM",
           streamId: source.source_id,
@@ -3433,6 +3899,8 @@ async function registerStreamWithServiceWorker(source: TelePortStreamSource): Pr
       reject(postErr);
     }
   });
+
+  return controllerSw;
 }
 
 export async function unregisterStreamAndCleanupBotMessages(sourceId: string): Promise<void> {
@@ -3551,8 +4019,8 @@ async function promptCustomTgApiCredentialsModal(opts?: {
 }): Promise<TelePortVaultConfig | null> {
   if (typeof document === "undefined") return null;
   document.getElementById("tpEmergencyVaultConfigOverlay")?.remove();
+  const existingCustom = await getCustomTgApiCredentials();
   return new Promise((resolve) => {
-    const existingCustom = getCustomTgApiCredentials();
     const overlay = document.createElement("div");
     overlay.id = "tpEmergencyVaultConfigOverlay";
     overlay.style.cssText =
@@ -3703,6 +4171,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     throw new Error("MTProto-Login benötigt eine Browser-Umgebung.");
   }
   document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
+  const customCreds = await getCustomTgApiCredentials();
 
   return new Promise<string>((resolve, reject) => {
     let qrPollTimer: any = null;
@@ -3719,7 +4188,6 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
     };
 
-    const customCreds = getCustomTgApiCredentials();
     const isCustomActive = Boolean(customCreds);
     const activeSourceBadge = isCustomActive
       ? `<span style="display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(56,189,248,0.18);color:#38bdf8;border:1px solid rgba(56,189,248,0.4)">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
@@ -4242,8 +4710,10 @@ export async function playWebStream(payload: {
     return { ok: true };
   }
 
-  // TMA-/SW-Feature-Check vor verschlüsseltem Web-Playback: fehlt navigator.serviceWorker.controller, sofort deutschen Dialog anzeigen
-  if (typeof navigator === "undefined" || !Boolean(navigator.serviceWorker?.controller)) {
+  // TMA-/SW-Feature-Check vor verschlüsseltem Web-Playback:
+  // Falls SW im Secure Context gerade erst initialisiert (z. B. Erstbesuch), aktiv /sw.js registrieren & bis 4s warten.
+  const initialSwController = await waitForServiceWorkerControllerReady(4000);
+  if (!initialSwController) {
     showOpenInBrowserRequiredDialog();
     return {
       ok: false,
@@ -4301,7 +4771,7 @@ export async function playWebStream(payload: {
       const candidate = playableCandidates[idx];
       lastRegisteredSourceId = candidate.source_id;
       try {
-        await registerStreamWithServiceWorker(candidate);
+        const registeredSw = await registerStreamWithServiceWorker(candidate);
         if (myPlaySeq !== _playWebStreamSeq) {
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
         }
@@ -4310,6 +4780,13 @@ export async function playWebStream(payload: {
         });
         if (myPlaySeq !== _playWebStreamSeq) {
           return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+        }
+        // Sicherstellen, dass TP_REGISTER_STREAM vor Setzen von /__tp_stream/<sourceId> am aktuell aktiven Controller vorliegt
+        if (navigator.serviceWorker?.controller !== registeredSw) {
+          await registerStreamWithServiceWorker(candidate);
+          if (myPlaySeq !== _playWebStreamSeq) {
+            return { ok: false, error: "Durch neueren Stream-Start ersetzt." };
+          }
         }
         // Bei Multi-Chunk-Dateien: zusätzlich NUR den letzten Chunk N-1 (MP4-moov / MKV-Cues) on-demand vorwärmen;
         // niemals alle Chunks auf einmal zustellen (schützt vor Telegram-429 & Cloudflare-Subrequest-Limit).
@@ -4713,6 +5190,7 @@ const TelePortVaultApi = {
   releaseSingleTabStreamLock,
   fetchTelePortVaultConfig,
   validateCustomTgApiCredentials,
+  getCustomTgApiCredentialMetadata,
   getCustomTgApiCredentials,
   setCustomTgApiCredentials,
   clearCustomTgApiCredentials,

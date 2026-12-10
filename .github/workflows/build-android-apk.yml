@@ -18,6 +18,7 @@ on:
       - "android-app/gradle.properties"
       - "src/**"
       - "scripts/**"
+      - "worker-modules/**"
       - ".github/workflows/build-android-apk.yml"
 
 permissions:
@@ -43,25 +44,46 @@ jobs:
           echo "Prüfe Repository auf versehentlich eingecheckte Bot-Tokens oder Private-Keys..."
 
           # 1. Verbot echter Telegram Bot-Tokens (Format: 8-10 Ziffern : 35 Base64URL-Zeichen)
-          if grep -rnE '[0-9]{8,10}:[A-Za-z0-9_-]{35}' src/ scripts/ android-app/ 2>/dev/null; then
+          rc=0
+          grep -rnE -e '[0-9]{8,10}:[A-Za-z0-9_-]{35}' src/ scripts/ android-app/ worker-modules/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "::error::SICHERHEITSVERSTOSS: Echter Telegram-Bot-Token im Quellcode gefunden!"
             exit 1
+          elif [ "$rc" -gt 1 ]; then
+            echo "::error::Secret-Guard grep Fehler (Exit ${rc}) bei Telegram-Bot-Token-Prüfung!"
+            exit "$rc"
           fi
 
           # 2. Verbot von PEM Private-Keys im Repo
-          if grep -rnE '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----' src/ scripts/ android-app/ 2>/dev/null; then
+          rc=0
+          grep -rnE -e '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----' src/ scripts/ android-app/ worker-modules/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "::error::SICHERHEITSVERSTOSS: PEM Private-Key im Quellcode gefunden!"
             exit 1
+          elif [ "$rc" -gt 1 ]; then
+            echo "::error::Secret-Guard grep Fehler (Exit ${rc}) bei PEM-Private-Key-Prüfung!"
+            exit "$rc"
           fi
 
-          # 3. Verbot von ADMIN_ED25519_PRIVATE_KEY in der Android-APK oder GitHub-Workflows
-          if grep -rnE 'ADMIN_ED25519_PRIVATE_KEY\s*=\s*["'\''][A-Za-z0-9_-]{32,}["'\'']' src/ scripts/ android-app/ 2>/dev/null; then
+          # 3. Verbot von ADMIN_ED25519_PRIVATE_KEY in der Android-APK, Worker-Modulen oder GitHub-Workflows
+          rc=0
+          grep -rnE -e 'ADMIN_ED25519_PRIVATE_KEY\s*=\s*["'\''][A-Za-z0-9_-]{32,}["'\'']' src/ scripts/ android-app/ worker-modules/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "::error::SICHERHEITSVERSTOSS: Hardcodierter ADMIN_ED25519_PRIVATE_KEY gefunden!"
             exit 1
+          elif [ "$rc" -gt 1 ]; then
+            echo "::error::Secret-Guard grep Fehler (Exit ${rc}) bei ADMIN_ED25519_PRIVATE_KEY-Prüfung!"
+            exit "$rc"
           fi
-          if grep -rnE '[s]ecrets\.ADMIN_ED25519_PRIVATE_KEY' .github/workflows/ 2>/dev/null; then
+
+          rc=0
+          grep -rnE -e '[s]ecrets\.ADMIN_ED25519_PRIVATE_KEY' .github/workflows/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "::error::SICHERHEITSVERSTOSS: ADMIN_ED25519_PRIVATE_KEY darf NIEMALS in GitHub Secrets/Workflows verwendet werden!"
             exit 1
+          elif [ "$rc" -gt 1 ]; then
+            echo "::error::Secret-Guard grep Fehler (Exit ${rc}) bei Workflow-Secret-Prüfung!"
+            exit "$rc"
           fi
 
           echo "Secret-Guard erfolgreich bestanden (0 Tokens / 0 Private-Keys im Repo)."

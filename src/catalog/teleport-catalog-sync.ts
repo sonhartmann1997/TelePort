@@ -1861,7 +1861,7 @@ export class TelePortCatalogSyncEngine {
   ): DecryptedCatalogEntry[] {
     const mediaTypeFilter = opts.mediaType || 'all';
     const genreFilterNorm = opts.genre ? normalizeSearchText(opts.genre) : '';
-    const limit = Math.max(1, Math.min(200, Number(opts.limit || 60)));
+    const limit = Math.max(1, Math.min(10000, Number(opts.limit || 60)));
     const offset = Math.max(0, Number(opts.offset || 0));
 
     const qNorm = normalizeSearchText(query);
