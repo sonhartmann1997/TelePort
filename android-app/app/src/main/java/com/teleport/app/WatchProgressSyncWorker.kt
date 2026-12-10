@@ -87,7 +87,7 @@ class WatchProgressSyncWorker(
             val uniqueWorkName = "$WORK_NAME_PREFIX${cleanProfileId}_${cleanMediaId}_${season}_$episode"
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 uniqueWorkName,
-                ExistingWorkPolicy.REPLACE,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
                 workRequest
             )
         }
@@ -242,20 +242,26 @@ class WatchProgressSyncWorker(
             val respJson = response.json
             if (response.statusCode in 200..299 && (respJson == null || respJson.optBoolean("ok", true))) {
                 val newRevisionId = respJson?.optLong("revision_id", baseRevisionId + 1L) ?: (baseRevisionId + 1L)
-                catalogDb.upsertWatchProgress(
+                val fullyCaughtUp = catalogDb.commitSyncedWatchProgress(
                     userHash = userHash,
                     profileId = initialRow.profileId,
                     mediaId = initialRow.mediaId,
                     season = initialRow.season,
                     episode = initialRow.episode,
-                    revisionId = newRevisionId,
+                    syncedRevisionId = newRevisionId,
                     keyVersion = activeKv,
-                    positionSec = positionSec,
-                    durationSec = durationSec,
-                    updatedAt = updatedAt,
+                    syncedPositionSec = positionSec,
+                    syncedDurationSec = durationSec,
+                    syncedUpdatedAt = updatedAt,
                     explicitEncryptedB64u = encryptedB64u
                 )
-                return SyncOutcome.SUCCESS
+                if (fullyCaughtUp) {
+                    return SyncOutcome.SUCCESS
+                }
+                // User scrubbed locally while HTTP POST was in flight -> rebase onto newRevisionId and sync newer state
+                baseRevisionId = maxOf(baseRevisionId, newRevisionId)
+                idempotencyKey = "wp_${UUID.randomUUID()}"
+                continue
             }
 
             // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
@@ -297,21 +303,27 @@ class WatchProgressSyncWorker(
                     }
 
                     if (serverUpdatedAt >= updatedAt) {
-                        // Server wins LWW -> persist server state locally and finish
-                        catalogDb.upsertWatchProgress(
+                        // Server wins LWW against the sent snapshot; commitSyncedWatchProgress atomically
+                        // preserves any even newer local scrub that happened while the 409 was in flight.
+                        val acceptedServer = catalogDb.commitSyncedWatchProgress(
                             userHash = userHash,
                             profileId = initialRow.profileId,
                             mediaId = initialRow.mediaId,
                             season = initialRow.season,
                             episode = initialRow.episode,
-                            revisionId = serverRevId,
+                            syncedRevisionId = serverRevId,
                             keyVersion = serverKv,
-                            positionSec = serverPosSec,
-                            durationSec = serverDurSec,
-                            updatedAt = serverUpdatedAt,
+                            syncedPositionSec = serverPosSec,
+                            syncedDurationSec = serverDurSec,
+                            syncedUpdatedAt = serverUpdatedAt,
                             explicitEncryptedB64u = serverEncB64u.ifEmpty { null }
                         )
-                        return SyncOutcome.SUCCESS
+                        if (acceptedServer) {
+                            return SyncOutcome.SUCCESS
+                        }
+                        baseRevisionId = serverRevId
+                        idempotencyKey = "wp_${UUID.randomUUID()}"
+                        continue
                     } else {
                         // Local wins LWW -> rebase base_revision_id onto serverRow.revision_id and retry
                         baseRevisionId = serverRevId

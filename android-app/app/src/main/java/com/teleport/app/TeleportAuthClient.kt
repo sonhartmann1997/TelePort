@@ -3,11 +3,15 @@ package com.teleport.app
 import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.security.KeyStore
@@ -22,6 +26,8 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Teleport V1 – TV/APK Authentication, 2-Step-SAS-Pairing, Clock-Offset & Key-Refresh Client.
@@ -258,19 +264,18 @@ class TeleportAuthClient(
             .header("Accept", "application/json")
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            val localNowMs = System.currentTimeMillis()
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException("GET /health fehlgeschlagen (HTTP ${response.code})")
-            }
-            val json = JSONObject(bodyStr)
-            val serverTimeMs = json.optLong("server_time_ms", 0L)
-            if (serverTimeMs <= 0L) {
-                throw IOException("GET /health lieferte kein gültiges server_time_ms")
-            }
-            updateClockOffsetFromServerTime(serverTimeMs, localNowMs)
+        val rawResp = executeCancellableCall(request)
+        val localNowMs = System.currentTimeMillis()
+        val bodyStr = rawResp.bodyText
+        if (!rawResp.isSuccessful) {
+            throw IOException("GET /health fehlgeschlagen (HTTP ${rawResp.statusCode})")
         }
+        val json = JSONObject(bodyStr)
+        val serverTimeMs = json.optLong("server_time_ms", 0L)
+        if (serverTimeMs <= 0L) {
+            throw IOException("GET /health lieferte kein gültiges server_time_ms")
+        }
+        updateClockOffsetFromServerTime(serverTimeMs, localNowMs)
     }
 
     // =========================================================================
@@ -848,10 +853,11 @@ class TeleportAuthClient(
             .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            recordServerDateHeader(response.header("Date"))
-            val bodyStr = response.body?.string().orEmpty()
-            if (response.isSuccessful && bodyStr.isNotBlank()) {
+        val rawResp = executeCancellableCall(request)
+        run {
+            recordServerDateHeader(rawResp.dateHeader)
+            val bodyStr = rawResp.bodyText
+            if (rawResp.isSuccessful && bodyStr.isNotBlank()) {
                 val json = JSONObject(bodyStr)
                 val currentKv = json.optInt("current_key_version", 1)
                 val unwrapped = mutableMapOf<Int, ByteArray>()
@@ -1011,7 +1017,7 @@ class TeleportAuthClient(
         return first
     }
 
-    private fun executeRawJsonPost(
+    private suspend fun executeRawJsonPost(
         url: String,
         payload: JSONObject,
         bearerToken: String?
@@ -1019,7 +1025,7 @@ class TeleportAuthClient(
         return executeRawRequest("POST", url, payload, bearerToken)
     }
 
-    private fun executeRawRequest(
+    private suspend fun executeRawRequest(
         method: String,
         url: String,
         payload: JSONObject?,
@@ -1050,25 +1056,75 @@ class TeleportAuthClient(
             reqBuilder.method(upperMethod, bodyBytes.toRequestBody(JSON_MEDIA_TYPE))
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { response ->
-            recordServerDateHeader(response.header("Date"))
-            val bodyStr = response.body?.string().orEmpty()
-            val parsedJson = if (bodyStr.trim().startsWith("{")) {
-                try {
-                    JSONObject(bodyStr)
-                } catch (_e: Exception) {
-                    null
-                }
-            } else {
+        val rawResp = executeCancellableCall(reqBuilder.build())
+        recordServerDateHeader(rawResp.dateHeader)
+        val bodyStr = rawResp.bodyText
+        val parsedJson = if (bodyStr.trim().startsWith("{")) {
+            try {
+                JSONObject(bodyStr)
+            } catch (_e: Exception) {
                 null
             }
-            return ApiResponse(
-                statusCode = response.code,
-                bodyText = bodyStr,
-                json = parsedJson
-            )
+        } else {
+            null
         }
+        return ApiResponse(
+            statusCode = rawResp.statusCode,
+            bodyText = bodyStr,
+            json = parsedJson
+        )
     }
+
+    private data class RawHttpResult(
+        val statusCode: Int,
+        val isSuccessful: Boolean,
+        val dateHeader: String?,
+        val bodyText: String
+    )
+
+    /**
+     * Executes an OkHttp request cooperatively with Kotlin coroutine cancellation:
+     * invokes `call.cancel()` immediately on cancellation/timeout so sockets and IO threads
+     * never stay blocked on half-open connections during network drops or player shutdown.
+     */
+    private suspend fun executeCancellableCall(request: Request): RawHttpResult =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            val resumed = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_e: Throwable) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            val result = RawHttpResult(
+                                statusCode = resp.code,
+                                isSuccessful = resp.isSuccessful,
+                                dateHeader = resp.header("Date"),
+                                bodyText = resp.body?.string().orEmpty()
+                            )
+                            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(result)
+                            }
+                        }
+                    } catch (err: Throwable) {
+                        if (resumed.compareAndSet(false, true) && cont.isActive) {
+                            cont.resumeWithException(err)
+                        }
+                    }
+                }
+            })
+        }
 
     private class HttpUnauthorizedException(message: String) : IOException(message)
 }

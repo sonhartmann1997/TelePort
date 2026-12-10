@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONArray
@@ -88,6 +90,7 @@ class TeleportLocalCatalogDb(
 
     private val appContext = context.applicationContext
     private val dbLock = Any()
+    private val deltaSyncMutex = Mutex()
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -391,6 +394,13 @@ class TeleportLocalCatalogDb(
      * - Exponential Backoff with Jitter (`Retry-After`)
      */
     suspend fun runDeltaSync(
+        serverUrl: String? = null,
+        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
+    ): DeltaSyncResult = deltaSyncMutex.withLock {
+        runDeltaSyncLocked(serverUrl = serverUrl, batchLimit = batchLimit)
+    }
+
+    private suspend fun runDeltaSyncLocked(
         serverUrl: String? = null,
         batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
     ): DeltaSyncResult = withContext(Dispatchers.IO) {
@@ -1897,6 +1907,85 @@ class TeleportLocalCatalogDb(
             put("updated_at", updatedAt)
         }
         writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Atomically commits a synced or server-merged watch_progress state under `dbLock`.
+     * If `PlayerActivity` saved a newer local position (`existing.updatedAt > syncedUpdatedAt`) while the
+     * network request was in flight, preserves the newer local playback state and only advances
+     * `revision_id`/`key_version` (returning `false` so the caller immediately syncs the newer local scrub).
+     */
+    fun commitSyncedWatchProgress(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        syncedRevisionId: Long,
+        keyVersion: Int,
+        syncedPositionSec: Int,
+        syncedDurationSec: Int,
+        syncedUpdatedAt: Long,
+        explicitEncryptedB64u: String? = null
+    ): Boolean {
+        return synchronized(dbLock) {
+            val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
+            val cleanProfileId = profileId.trim().ifEmpty { "default" }
+            val existing = getWatchProgressRowLocked(
+                userHash = cleanUserHash,
+                profileId = cleanProfileId,
+                mediaId = mediaId,
+                season = season,
+                episode = episode
+            )
+            if (existing != null && existing.updatedAt > syncedUpdatedAt) {
+                val mergedRev = maxOf(existing.revisionId, syncedRevisionId)
+                val mergedKv = maxOf(existing.keyVersion, keyVersion)
+                val cv = ContentValues().apply {
+                    put("revision_id", mergedRev)
+                    put("key_version", mergedKv)
+                }
+                writableDatabase.update(
+                    "watch_progress",
+                    cv,
+                    "user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?",
+                    arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
+                )
+                false
+            } else {
+                val stateJson = JSONObject().apply {
+                    put("media_id", mediaId)
+                    put("season", season)
+                    put("episode", episode)
+                    put("position_sec", syncedPositionSec)
+                    put("duration_sec", syncedDurationSec)
+                    put("updated_at", syncedUpdatedAt)
+                }.toString()
+                val userKey = keystoreVault.getUserPrivateKey()
+                val encryptedB64u = explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
+                    val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
+                    TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+                } else {
+                    ""
+                }
+                val cv = ContentValues().apply {
+                    put("user_hash", cleanUserHash)
+                    put("profile_id", cleanProfileId)
+                    put("media_id", mediaId)
+                    put("season", season)
+                    put("episode", episode)
+                    put("revision_id", syncedRevisionId)
+                    put("key_version", keyVersion)
+                    put("encrypted_state_b64u", encryptedB64u)
+                    put("decrypted_state_json", stateJson)
+                    put("position_sec", syncedPositionSec)
+                    put("duration_sec", syncedDurationSec)
+                    put("updated_at", syncedUpdatedAt)
+                }
+                writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                true
+            }
+        }
     }
 
     fun getWatchProgressPositionSec(

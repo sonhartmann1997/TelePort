@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 let Ze=!1,Se=null,Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_5e_2026_teleport_contract_14_tables_full_idempotent_alter_dedup";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_6_2026_teleport_contract_16_tables_atomic_occ_idempotency";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -17,6 +17,8 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS media_sources (media_id TEXT NOT NULL,tmdb_id INTEGER NOT NULL,season INTEGER NOT NULL DEFAULT 0,episode INTEGER NOT NULL DEFAULT 0,revision_id INTEGER NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),deleted_at INTEGER NOT NULL DEFAULT 0,encrypted_sources_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (media_id,season,episode))",
   "CREATE TABLE IF NOT EXISTS watch_progress (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL DEFAULT 'default',media_id TEXT NOT NULL,season INTEGER NOT NULL DEFAULT 0,episode INTEGER NOT NULL DEFAULT 0,revision_id INTEGER NOT NULL,key_version INTEGER NOT NULL,encrypted_state_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id,media_id,season,episode),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS watchlist (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL DEFAULT 'default',media_id TEXT NOT NULL,revision_id INTEGER NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),encrypted_item_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id,media_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS user_state_revisions (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL DEFAULT 'default',head_revision_id INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS user_state_idempotency (idem_key TEXT PRIMARY KEY,status_code INTEGER NOT NULL DEFAULT 200,response_json TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS admin_nonces (nonce TEXT PRIMARY KEY,admin_user_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS active_stream_chunks (source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,channel_id TEXT NOT NULL,bot_api_message_id INTEGER NOT NULL,tdlib_message_id INTEGER NOT NULL,byte_offset INTEGER NOT NULL,byte_size INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (source_id,chunk_index))",
   "CREATE TABLE IF NOT EXISTS active_delivery_chunks (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,target_chat_hash TEXT NOT NULL,source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,correlation_tag TEXT NOT NULL,bot_username TEXT NOT NULL DEFAULT '',source_channel_id TEXT NOT NULL DEFAULT '',source_msg_id INTEGER NOT NULL DEFAULT 0,delivered_bot_msg_id INTEGER NOT NULL,last_used_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,source_id,chunk_index),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
@@ -27,6 +29,7 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE INDEX IF NOT EXISTS idx_user_devices_covering ON user_devices (user_hash,device_id,platform,last_seen_at)",
   "CREATE INDEX IF NOT EXISTS idx_watch_progress_media_user ON watch_progress (media_id,user_hash,profile_id,season,episode,revision_id,key_version)",
   "CREATE INDEX IF NOT EXISTS idx_watchlist_media_user ON watchlist (media_id,user_hash,profile_id,revision_id,key_version,is_deleted)",
+  "CREATE INDEX IF NOT EXISTS idx_user_state_idempotency_exp ON user_state_idempotency (expires_at ASC)",
   "CREATE INDEX IF NOT EXISTS idx_active_delivery_lru ON active_delivery_chunks (user_hash,device_id,last_used_at ASC)",
   "CREATE INDEX IF NOT EXISTS idx_active_delivery_source_dedup ON active_delivery_chunks (target_chat_hash,bot_username,source_channel_id,source_msg_id,created_at DESC)"
 ];
@@ -196,6 +199,12 @@ async function ensureTeleportV1Schema(env){
     ["watchlist","is_deleted","ALTER TABLE watchlist ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"],
     ["watchlist","encrypted_item_b64u","ALTER TABLE watchlist ADD COLUMN encrypted_item_b64u TEXT NOT NULL DEFAULT ''"],
     ["watchlist","updated_at","ALTER TABLE watchlist ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["user_state_revisions","head_revision_id","ALTER TABLE user_state_revisions ADD COLUMN head_revision_id INTEGER NOT NULL DEFAULT 0"],
+    ["user_state_revisions","updated_at","ALTER TABLE user_state_revisions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
+    ["user_state_idempotency","status_code","ALTER TABLE user_state_idempotency ADD COLUMN status_code INTEGER NOT NULL DEFAULT 200"],
+    ["user_state_idempotency","response_json","ALTER TABLE user_state_idempotency ADD COLUMN response_json TEXT NOT NULL DEFAULT '{}'"],
+    ["user_state_idempotency","expires_at","ALTER TABLE user_state_idempotency ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"],
+    ["user_state_idempotency","created_at","ALTER TABLE user_state_idempotency ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
     ["admin_nonces","admin_user_hash","ALTER TABLE admin_nonces ADD COLUMN admin_user_hash TEXT NOT NULL DEFAULT 'admin'"],
     ["admin_nonces","expires_at","ALTER TABLE admin_nonces ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"],
     ["admin_nonces","created_at","ALTER TABLE admin_nonces ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],

@@ -16,6 +16,8 @@ const STREAM_PULL_SLICE_BYTES = 512 * 1024; // 512 KB Streaming-Fenster je Reada
 const STREAM_REHYDRATE_TIMEOUT_MS = 1500;
 const STREAM_META_TIMEOUT_MS = STREAM_REHYDRATE_TIMEOUT_MS;
 const STREAM_CHUNK_TIMEOUT_MS = 30000;
+const STREAM_PULL_IDLE_GATE_RELEASE_MS = 45000; // Nach 45s Pause/Idle Gate freigeben, ohne Stream hart abzubrechen
+const STREAM_PULL_RETRY_DELAYS_MS = [600, 1500];
 const MASK_128 = (1n << 128n) - 1n;
 
 const APP_SHELL = [
@@ -221,6 +223,40 @@ self.addEventListener("activate", (event) => {
 // ============================================================================
 const _streamMetaMap = new Map();
 const _streamMetaEpochMap = new Map();
+const _activeStreamHandlesByStreamId = new Map();
+
+function registerActiveStreamHandle(streamId, handle) {
+  if (!streamId || !handle) return;
+  let set = _activeStreamHandlesByStreamId.get(streamId);
+  if (!set) {
+    set = new Set();
+    _activeStreamHandlesByStreamId.set(streamId, set);
+  }
+  set.add(handle);
+}
+
+function unregisterActiveStreamHandle(streamId, handle) {
+  if (!streamId || !handle) return;
+  const set = _activeStreamHandlesByStreamId.get(streamId);
+  if (!set) return;
+  set.delete(handle);
+  if (set.size === 0) {
+    _activeStreamHandlesByStreamId.delete(streamId);
+  }
+}
+
+function abortAllActiveStreamsForId(streamId) {
+  if (!streamId) return;
+  const set = _activeStreamHandlesByStreamId.get(streamId);
+  if (!set || set.size === 0) return;
+  const snapshot = Array.from(set);
+  _activeStreamHandlesByStreamId.delete(streamId);
+  for (const handle of snapshot) {
+    try {
+      handle.abortAndClose();
+    } catch (_e) {}
+  }
+}
 
 function bumpStreamMetaEpoch(streamId) {
   if (!streamId) return 0;
@@ -350,6 +386,7 @@ self.addEventListener("message", (event) => {
     if (streamId) {
       bumpStreamMetaEpoch(streamId);
       _streamMetaMap.delete(streamId);
+      abortAllActiveStreamsForId(streamId);
     }
     if (event.ports && event.ports[0]) {
       event.ports[0].postMessage({ ok: true, streamId });
@@ -810,6 +847,52 @@ async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, slic
   return sliceBytes.byteLength > sliceLen ? sliceBytes.subarray(0, sliceLen) : sliceBytes;
 }
 
+function isRetryableStreamPullError(err) {
+  if (!err) return false;
+  if (err.name === "AbortError" || err instanceof RangeError) return false;
+  const msg = String((err && err.message) || err || "").toUpperCase();
+  if (
+    msg.includes("BOT_CHAT_NOT_STARTED") ||
+    msg.includes("MESSAGE_NOT_FOUND") ||
+    msg.includes("CHANNEL_PRIVATE") ||
+    msg.includes("FEHLENDER STREAM") ||
+    msg.includes("UNGÜLTIG")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function waitAbortableSwDelay(delayMs, signal) {
+  if (signal && signal.aborted) {
+    return Promise.reject(new DOMException("Stream-Request abgebrochen", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(new DOMException("Stream-Request abgebrochen", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    }, delayMs);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 async function handleTeleportStreamFetch(event, url) {
   const req = event.request;
   const reqSignal = req.signal;
@@ -825,28 +908,78 @@ async function handleTeleportStreamFetch(event, url) {
   }
 
   enterActiveStream();
-  let gateReleased = false;
+  let gateHeld = true;
+  let streamClosed = false;
   let transferredToReadableStream = false;
+  let idleGateTimer = null;
+  let activeController = null;
   const streamAbortCtrl = new AbortController();
-  function onReqAbort() {
-    try {
-      streamAbortCtrl.abort();
-    } catch (_e) {}
-    if (transferredToReadableStream) {
-      releaseStreamGateOnce();
+
+  const clearIdleGateTimer = () => {
+    if (idleGateTimer !== null) {
+      clearTimeout(idleGateTimer);
+      idleGateTimer = null;
     }
-  }
+  };
+  const acquireStreamGateIfNeeded = () => {
+    if (streamClosed || gateHeld) return;
+    gateHeld = true;
+    enterActiveStream();
+  };
+  const releaseStreamGateIfHeld = () => {
+    if (!gateHeld) return;
+    gateHeld = false;
+    leaveActiveStream();
+  };
   const cleanupAbortBridge = () => {
     if (reqSignal && typeof reqSignal.removeEventListener === "function") {
       reqSignal.removeEventListener("abort", onReqAbort);
     }
   };
-  const releaseStreamGateOnce = () => {
-    if (gateReleased) return;
-    gateReleased = true;
-    cleanupAbortBridge();
-    leaveActiveStream();
+  const activeStreamHandle = {
+    abortAndClose() {
+      try {
+        streamAbortCtrl.abort();
+      } catch (_e) {}
+      closeStreamGatePermanently();
+      if (activeController) {
+        try {
+          activeController.close();
+        } catch (_e) {}
+        activeController = null;
+      }
+    }
   };
+  const closeStreamGatePermanently = () => {
+    if (streamClosed) return;
+    streamClosed = true;
+    clearIdleGateTimer();
+    cleanupAbortBridge();
+    unregisterActiveStreamHandle(rawStreamId, activeStreamHandle);
+    releaseStreamGateIfHeld();
+  };
+  const armIdleGateReleaseTimer = () => {
+    clearIdleGateTimer();
+    if (streamClosed) return;
+    idleGateTimer = setTimeout(() => {
+      idleGateTimer = null;
+      if (streamClosed) return;
+      // Bei Pause/Idle >45s das SW-Update-Gate freigeben; falls der Stream abgemeldet wurde, verwaisten Stream hart schließen.
+      if (!_streamMetaMap.has(rawStreamId)) {
+        activeStreamHandle.abortAndClose();
+      } else {
+        releaseStreamGateIfHeld();
+      }
+    }, STREAM_PULL_IDLE_GATE_RELEASE_MS);
+  };
+  function onReqAbort() {
+    try {
+      streamAbortCtrl.abort();
+    } catch (_e) {}
+    if (transferredToReadableStream) {
+      closeStreamGatePermanently();
+    }
+  }
   if (reqSignal) {
     if (reqSignal.aborted) {
       streamAbortCtrl.abort();
@@ -854,12 +987,14 @@ async function handleTeleportStreamFetch(event, url) {
       reqSignal.addEventListener("abort", onReqAbort, { once: true });
     }
   }
+  registerActiveStreamHandle(rawStreamId, activeStreamHandle);
 
   try {
     const meta = await resolveStreamMetaStateless(event, rawStreamId);
     if (!meta || !(meta.total_size > 0)) {
       return new Response("Stream metadata unavailable", { status: 404, headers: noStoreHeaders });
     }
+    const streamEpochAtStart = _streamMetaEpochMap.get(rawStreamId) || 0;
 
     const totalSize = meta.total_size;
     const contentType = meta.orig_mime_type || "video/mp4";
@@ -967,67 +1102,124 @@ async function handleTeleportStreamFetch(event, url) {
 
     const bodyStream = new ReadableStream({
       start(controller) {
+        activeController = controller;
         controller.enqueue(firstSliceBytes);
         if (cursor >= endExclusive) {
-          releaseStreamGateOnce();
+          closeStreamGatePermanently();
+          activeController = null;
           controller.close();
+        } else {
+          armIdleGateReleaseTimer();
         }
       },
       async pull(controller) {
+        activeController = controller;
+        clearIdleGateTimer();
         if (streamAbortCtrl.signal.aborted || cursor >= endExclusive) {
-          releaseStreamGateOnce();
+          closeStreamGatePermanently();
+          activeController = null;
           try {
             controller.close();
           } catch (_e) {}
           return;
         }
+        acquireStreamGateIfNeeded();
         const nextLen = Math.min(STREAM_PULL_SLICE_BYTES, endExclusive - cursor);
-        try {
-          const slice = await fetchAndDecryptStreamSlice(
-            event,
-            rawStreamId,
-            meta,
-            cryptoKey,
-            cursor,
-            nextLen,
-            streamAbortCtrl.signal
-          );
+        let lastErr = null;
+        for (let attempt = 0; attempt <= STREAM_PULL_RETRY_DELAYS_MS.length; attempt++) {
           if (streamAbortCtrl.signal.aborted) {
-            releaseStreamGateOnce();
+            closeStreamGatePermanently();
+            activeController = null;
             try {
               controller.close();
             } catch (_e) {}
             return;
           }
-          if (slice.byteLength > 0) {
-            controller.enqueue(slice);
-            cursor += slice.byteLength;
-          }
-          if (cursor >= endExclusive) {
-            releaseStreamGateOnce();
-            controller.close();
-          } else if (slice.byteLength < nextLen) {
-            releaseStreamGateOnce();
-            controller.error(new Error("Short read on stream range at offset " + cursor));
-          }
-        } catch (err) {
-          releaseStreamGateOnce();
-          if (streamAbortCtrl.signal.aborted) {
-            try {
+          try {
+            const slice = await fetchAndDecryptStreamSlice(
+              event,
+              rawStreamId,
+              meta,
+              cryptoKey,
+              cursor,
+              nextLen,
+              streamAbortCtrl.signal
+            );
+            if (streamAbortCtrl.signal.aborted) {
+              closeStreamGatePermanently();
+              activeController = null;
+              try {
+                controller.close();
+              } catch (_e) {}
+              return;
+            }
+            if (slice.byteLength > 0) {
+              controller.enqueue(slice);
+              cursor += slice.byteLength;
+            }
+            if (cursor >= endExclusive) {
+              closeStreamGatePermanently();
+              activeController = null;
               controller.close();
-            } catch (_e) {}
-          } else {
-            try {
-              controller.error(err);
-            } catch (_e) {}
+            } else if (slice.byteLength < nextLen) {
+              closeStreamGatePermanently();
+              activeController = null;
+              controller.error(new Error("Short read on stream range at offset " + cursor));
+            } else {
+              armIdleGateReleaseTimer();
+            }
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (streamAbortCtrl.signal.aborted) {
+              closeStreamGatePermanently();
+              activeController = null;
+              try {
+                controller.close();
+              } catch (_e) {}
+              return;
+            }
+            const streamUnregisteredOrChanged =
+              !_streamMetaMap.has(rawStreamId) ||
+              ((_streamMetaEpochMap.get(rawStreamId) || 0) !== streamEpochAtStart);
+            if (
+              attempt < STREAM_PULL_RETRY_DELAYS_MS.length &&
+              !streamUnregisteredOrChanged &&
+              isRetryableStreamPullError(err)
+            ) {
+              try {
+                await waitAbortableSwDelay(STREAM_PULL_RETRY_DELAYS_MS[attempt], streamAbortCtrl.signal);
+                continue;
+              } catch (_abortWaitErr) {
+                closeStreamGatePermanently();
+                activeController = null;
+                try {
+                  controller.close();
+                } catch (_e) {}
+                return;
+              }
+            }
+            break;
           }
+        }
+        closeStreamGatePermanently();
+        activeController = null;
+        if (streamAbortCtrl.signal.aborted) {
+          try {
+            controller.close();
+          } catch (_e) {}
+        } else {
+          try {
+            controller.error(lastErr || new Error("Stream range pull error"));
+          } catch (_e) {}
         }
       },
       cancel() {
         try {
           streamAbortCtrl.abort();
         } catch (_e) {}
-        releaseStreamGateOnce();
+        activeController = null;
+        closeStreamGatePermanently();
       }
     });
 
@@ -1050,7 +1242,7 @@ async function handleTeleportStreamFetch(event, url) {
     return new Response("Stream range error", { status: 502, headers: noStoreHeaders });
   } finally {
     if (!transferredToReadableStream) {
-      releaseStreamGateOnce();
+      closeStreamGatePermanently();
     }
   }
 }

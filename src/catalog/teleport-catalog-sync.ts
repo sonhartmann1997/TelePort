@@ -1092,6 +1092,13 @@ export class TelePortCatalogSyncEngine {
   private workerReachable: boolean | null = null;
   private syncInFlight: Promise<CatalogSyncResult> | null = null;
   private initInFlight: Promise<void> | null = null;
+  private userStatePullInFlight: Promise<{
+    ok: boolean;
+    progressMerged: number;
+    watchlistMerged: number;
+  }> | null = null;
+  private progressSyncInFlight = new Map<string, Promise<boolean>>();
+  private watchlistSyncInFlight = new Map<string, Promise<boolean>>();
   private userStateSyncedOnce = false;
 
   // TV D-Pad Focus Restore State
@@ -1108,6 +1115,9 @@ export class TelePortCatalogSyncEngine {
     this.progressMap.clear();
     this.watchlistMap.clear();
     this.lastLocalProgressWriteMs.clear();
+    this.progressSyncInFlight.clear();
+    this.watchlistSyncInFlight.clear();
+    this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     await this.storage.clearAllStores();
     if (typeof window !== 'undefined') {
@@ -2796,32 +2806,65 @@ export class TelePortCatalogSyncEngine {
     opts: { keepalive?: boolean } = {},
     conflictDepth = 0
   ): Promise<boolean> {
+    if (conflictDepth === 0) {
+      const existingInFlight = this.progressSyncInFlight.get(record.progress_key);
+      if (existingInFlight) {
+        await existingInFlight.catch(() => false);
+        const latestAfterWait = this.progressMap.get(record.progress_key);
+        if (!latestAfterWait || !latestAfterWait.dirty) {
+          return true;
+        }
+        record = latestAfterWait;
+      }
+      const runPromise = this._executeSingleWatchProgressSync(record, opts, 0);
+      this.progressSyncInFlight.set(record.progress_key, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        if (this.progressSyncInFlight.get(record.progress_key) === runPromise) {
+          this.progressSyncInFlight.delete(record.progress_key);
+        }
+      }
+    }
+    return this._executeSingleWatchProgressSync(record, opts, conflictDepth);
+  }
+
+  private async _executeSingleWatchProgressSync(
+    record: WatchProgressRecord,
+    opts: { keepalive?: boolean } = {},
+    conflictDepth = 0
+  ): Promise<boolean> {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
 
+    const currentRecord = this.progressMap.get(record.progress_key) || record;
+    const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.state.updated_at || 0);
+    const sentRevisionId = Number(currentRecord.revision_id || 0);
+    const sentStateSnapshot: WatchProgressPayload = { ...currentRecord.state };
+
     const userKey = this.keyring.getUserPrivateKey();
-    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, record.key_version || 1);
+    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, currentRecord.key_version || 1);
     const aad = buildProgressAad(
       userHash,
-      record.profile_id,
-      record.media_id,
-      record.season,
-      record.episode,
+      currentRecord.profile_id,
+      currentRecord.media_id,
+      currentRecord.season,
+      currentRecord.episode,
       kv
     );
-    const encrypted_state_b64u = await encryptGcmJson(userKey, record.state, aad);
-    const idempotencyKey = record.idempotency_key || generateIdempotencyKey();
-    record.idempotency_key = idempotencyKey;
+    const encrypted_state_b64u = await encryptGcmJson(userKey, sentStateSnapshot, aad);
+    const idempotencyKey = currentRecord.idempotency_key || generateIdempotencyKey();
+    currentRecord.idempotency_key = idempotencyKey;
 
     const bodyJson = JSON.stringify({
-      profile_id: record.profile_id,
-      media_id: record.media_id,
-      season: record.season,
-      episode: record.episode,
-      base_revision_id: record.revision_id,
+      profile_id: currentRecord.profile_id,
+      media_id: currentRecord.media_id,
+      season: currentRecord.season,
+      episode: currentRecord.episode,
+      base_revision_id: sentRevisionId,
       key_version: kv,
       encrypted_state_b64u,
-      updated_at: record.updated_at,
+      updated_at: sentUpdatedAt,
     });
 
     const res = await executeWithExponentialBackoff(
@@ -2852,52 +2895,60 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      const newRevisionId = Number(data.revision_id ?? record.revision_id + 1);
-      const latest = this.progressMap.get(record.progress_key);
-      if (latest && latest !== record && latest.updated_at > record.updated_at) {
+      const newRevisionId = Number(data.revision_id ?? sentRevisionId + 1);
+      const latest = this.progressMap.get(currentRecord.progress_key);
+      if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Fortschritt gespeichert -> niemals überschreiben!
         latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        latest.dirty = true;
         this.progressMap.set(latest.progress_key, latest);
         await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latest);
+        if (!opts.keepalive && conflictDepth < 2) {
+          latest.idempotency_key = generateIdempotencyKey();
+          return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);
+        }
         return true;
       }
-      record.revision_id = newRevisionId;
-      record.key_version = kv;
-      record.dirty = false;
-      record.pending_encrypted_b64u = undefined;
-      record.pending_key_version = undefined;
-      this.progressMap.set(record.progress_key, record);
-      await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+      const target = latest || currentRecord;
+      target.revision_id = Math.max(target.revision_id, newRevisionId);
+      target.key_version = kv;
+      target.dirty = false;
+      target.pending_encrypted_b64u = undefined;
+      target.pending_key_version = undefined;
+      this.progressMap.set(target.progress_key, target);
+      await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, target);
       return true;
     }
 
     // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
     if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
       await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      const latest = this.progressMap.get(currentRecord.progress_key) || currentRecord;
       const minServerKv = Number(
         (data as { min_write_key_version?: number; current_key_version?: number })
           ?.min_write_key_version ??
           (data as { current_key_version?: number })?.current_key_version ??
           0
       );
-      if (Number.isInteger(minServerKv) && minServerKv > record.key_version) {
-        record.key_version = minServerKv;
+      if (Number.isInteger(minServerKv) && minServerKv > latest.key_version) {
+        latest.key_version = minServerKv;
       }
-      record.idempotency_key = generateIdempotencyKey();
-      return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
+      latest.idempotency_key = generateIdempotencyKey();
+      return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);
     }
 
     // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
     if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 2) {
+      const latest = this.progressMap.get(currentRecord.progress_key) || currentRecord;
       const serverRow = data.server_row;
       if (serverRow && serverRow.encrypted_state_b64u) {
         try {
           const srvAad = buildProgressAad(
             userHash,
-            record.profile_id,
-            record.media_id,
-            record.season,
-            record.episode,
+            latest.profile_id,
+            latest.media_id,
+            latest.season,
+            latest.episode,
             Number(serverRow.key_version || 1)
           );
           const serverState = await decryptGcmJson<WatchProgressPayload>(
@@ -2906,32 +2957,36 @@ export class TelePortCatalogSyncEngine {
             srvAad
           );
           const serverTs = Number(serverState.updated_at || serverRow.updated_at || 0);
-          const localTs = Number(record.state.updated_at || record.updated_at || 0);
+          const latestAfterDecrypt = this.progressMap.get(currentRecord.progress_key) || latest;
+          const localTs = Math.max(
+            sentUpdatedAt,
+            Number(latestAfterDecrypt.state.updated_at || latestAfterDecrypt.updated_at || 0)
+          );
 
           if (serverTs >= localTs) {
-            // Server wins LWW
-            record.state = serverState;
-            record.updated_at = serverTs;
-            record.revision_id = Number(serverRow.revision_id);
-            record.key_version = Number(serverRow.key_version || kv);
-            record.dirty = false;
-            record.pending_encrypted_b64u = undefined;
-            this.progressMap.set(record.progress_key, record);
-            await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+            // Server wins LWW (auch gegenüber eventuellen lokalen Updates während des Requests)
+            latestAfterDecrypt.state = serverState;
+            latestAfterDecrypt.updated_at = serverTs;
+            latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+            latestAfterDecrypt.key_version = Number(serverRow.key_version || kv);
+            latestAfterDecrypt.dirty = false;
+            latestAfterDecrypt.pending_encrypted_b64u = undefined;
+            this.progressMap.set(latestAfterDecrypt.progress_key, latestAfterDecrypt);
+            await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latestAfterDecrypt);
             return true;
           }
 
           // Local wins LWW -> rebase base_revision_id onto serverRow.revision_id and retry
-          record.revision_id = Number(serverRow.revision_id);
-          record.idempotency_key = generateIdempotencyKey();
-          return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
+          latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+          latestAfterDecrypt.idempotency_key = generateIdempotencyKey();
+          return this._executeSingleWatchProgressSync(latestAfterDecrypt, opts, conflictDepth + 1);
         } catch (_mergeErr) {
           return false;
         }
       } else if (typeof data.server_revision_id === 'number') {
-        record.revision_id = data.server_revision_id;
-        record.idempotency_key = generateIdempotencyKey();
-        return this.syncSingleWatchProgressRecord(record, opts, conflictDepth + 1);
+        latest.revision_id = data.server_revision_id;
+        latest.idempotency_key = generateIdempotencyKey();
+        return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);
       }
     }
 
@@ -3115,24 +3170,58 @@ export class TelePortCatalogSyncEngine {
     opts: { keepalive?: boolean } = {},
     conflictDepth = 0
   ): Promise<boolean> {
+    if (conflictDepth === 0) {
+      const existingInFlight = this.watchlistSyncInFlight.get(record.watchlist_key);
+      if (existingInFlight) {
+        await existingInFlight.catch(() => false);
+        const latestAfterWait = this.watchlistMap.get(record.watchlist_key);
+        if (!latestAfterWait || !latestAfterWait.dirty) {
+          return true;
+        }
+        record = latestAfterWait;
+      }
+      const runPromise = this._executeSingleWatchlistSync(record, opts, 0);
+      this.watchlistSyncInFlight.set(record.watchlist_key, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        if (this.watchlistSyncInFlight.get(record.watchlist_key) === runPromise) {
+          this.watchlistSyncInFlight.delete(record.watchlist_key);
+        }
+      }
+    }
+    return this._executeSingleWatchlistSync(record, opts, conflictDepth);
+  }
+
+  private async _executeSingleWatchlistSync(
+    record: WatchlistRecord,
+    opts: { keepalive?: boolean } = {},
+    conflictDepth = 0
+  ): Promise<boolean> {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
 
+    const currentRecord = this.watchlistMap.get(record.watchlist_key) || record;
+    const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.item.updated_at || 0);
+    const sentRevisionId = Number(currentRecord.revision_id || 0);
+    const sentIsDeleted = currentRecord.is_deleted;
+    const sentItemSnapshot: WatchlistItemPayload = { ...currentRecord.item };
+
     const userKey = this.keyring.getUserPrivateKey();
-    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, record.key_version || 1);
-    const aad = buildWatchlistAad(userHash, record.profile_id, record.media_id, kv);
-    const encrypted_item_b64u = await encryptGcmJson(userKey, record.item, aad);
-    const idempotencyKey = record.idempotency_key || generateIdempotencyKey();
-    record.idempotency_key = idempotencyKey;
+    const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, currentRecord.key_version || 1);
+    const aad = buildWatchlistAad(userHash, currentRecord.profile_id, currentRecord.media_id, kv);
+    const encrypted_item_b64u = await encryptGcmJson(userKey, sentItemSnapshot, aad);
+    const idempotencyKey = currentRecord.idempotency_key || generateIdempotencyKey();
+    currentRecord.idempotency_key = idempotencyKey;
 
     const bodyJson = JSON.stringify({
-      profile_id: record.profile_id,
-      media_id: record.media_id,
-      base_revision_id: record.revision_id,
+      profile_id: currentRecord.profile_id,
+      media_id: currentRecord.media_id,
+      base_revision_id: sentRevisionId,
       key_version: kv,
-      is_deleted: record.is_deleted,
+      is_deleted: sentIsDeleted,
       encrypted_item_b64u,
-      updated_at: record.updated_at,
+      updated_at: sentUpdatedAt,
     });
 
     const res = await executeWithExponentialBackoff(
@@ -3164,50 +3253,58 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      const newRevisionId = Number(data.revision_id ?? record.revision_id + 1);
-      const latest = this.watchlistMap.get(record.watchlist_key);
-      if (latest && latest !== record && latest.updated_at > record.updated_at) {
+      const newRevisionId = Number(data.revision_id ?? sentRevisionId + 1);
+      const latest = this.watchlistMap.get(currentRecord.watchlist_key);
+      if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Watchlist-Stand gespeichert -> niemals überschreiben!
         latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        latest.dirty = true;
         this.watchlistMap.set(latest.watchlist_key, latest);
         await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
+        if (!opts.keepalive && conflictDepth < 2) {
+          latest.idempotency_key = generateIdempotencyKey();
+          return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
+        }
         return true;
       }
-      record.revision_id = newRevisionId;
-      record.key_version = kv;
-      record.dirty = false;
-      record.pending_encrypted_b64u = undefined;
-      record.pending_key_version = undefined;
-      this.watchlistMap.set(record.watchlist_key, record);
-      await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
+      const target = latest || currentRecord;
+      target.revision_id = Math.max(target.revision_id, newRevisionId);
+      target.key_version = kv;
+      target.dirty = false;
+      target.pending_encrypted_b64u = undefined;
+      target.pending_key_version = undefined;
+      this.watchlistMap.set(target.watchlist_key, target);
+      await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, target);
       return true;
     }
 
     // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
     if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
       await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const minServerKv = Number(
         (data as { min_write_key_version?: number; current_key_version?: number })
           ?.min_write_key_version ??
           (data as { current_key_version?: number })?.current_key_version ??
           0
       );
-      if (Number.isInteger(minServerKv) && minServerKv > record.key_version) {
-        record.key_version = minServerKv;
+      if (Number.isInteger(minServerKv) && minServerKv > latest.key_version) {
+        latest.key_version = minServerKv;
       }
-      record.idempotency_key = generateIdempotencyKey();
-      return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
+      latest.idempotency_key = generateIdempotencyKey();
+      return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
     }
 
     // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
     if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 2) {
+      const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const serverRow = data.server_row;
       if (serverRow && serverRow.encrypted_item_b64u) {
         try {
           const srvAad = buildWatchlistAad(
             userHash,
-            record.profile_id,
-            record.media_id,
+            latest.profile_id,
+            latest.media_id,
             Number(serverRow.key_version || 1)
           );
           const serverItem = await decryptGcmJson<WatchlistItemPayload>(
@@ -3216,32 +3313,36 @@ export class TelePortCatalogSyncEngine {
             srvAad
           );
           const serverTs = Number(serverItem.updated_at || serverRow.updated_at || 0);
-          const localTs = Number(record.item.updated_at || record.updated_at || 0);
+          const latestAfterDecrypt = this.watchlistMap.get(currentRecord.watchlist_key) || latest;
+          const localTs = Math.max(
+            sentUpdatedAt,
+            Number(latestAfterDecrypt.item.updated_at || latestAfterDecrypt.updated_at || 0)
+          );
 
           if (serverTs >= localTs) {
-            record.item = serverItem;
-            record.is_deleted = Number(serverRow.is_deleted) === 1 || serverRow.is_deleted === true ? 1 : 0;
-            record.updated_at = serverTs;
-            record.revision_id = Number(serverRow.revision_id);
-            record.key_version = Number(serverRow.key_version || kv);
-            record.dirty = false;
-            record.pending_encrypted_b64u = undefined;
-            this.watchlistMap.set(record.watchlist_key, record);
-            await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, record);
+            latestAfterDecrypt.item = serverItem;
+            latestAfterDecrypt.is_deleted = Number(serverRow.is_deleted) === 1 || serverRow.is_deleted === true ? 1 : 0;
+            latestAfterDecrypt.updated_at = serverTs;
+            latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+            latestAfterDecrypt.key_version = Number(serverRow.key_version || kv);
+            latestAfterDecrypt.dirty = false;
+            latestAfterDecrypt.pending_encrypted_b64u = undefined;
+            this.watchlistMap.set(latestAfterDecrypt.watchlist_key, latestAfterDecrypt);
+            await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latestAfterDecrypt);
             this.emitWatchlistUpdatedEvent();
             return true;
           }
 
-          record.revision_id = Number(serverRow.revision_id);
-          record.idempotency_key = generateIdempotencyKey();
-          return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
+          latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+          latestAfterDecrypt.idempotency_key = generateIdempotencyKey();
+          return this._executeSingleWatchlistSync(latestAfterDecrypt, opts, conflictDepth + 1);
         } catch (_mergeErr) {
           return false;
         }
       } else if (typeof data.server_revision_id === 'number') {
-        record.revision_id = data.server_revision_id;
-        record.idempotency_key = generateIdempotencyKey();
-        return this.syncSingleWatchlistRecord(record, opts, conflictDepth + 1);
+        latest.revision_id = data.server_revision_id;
+        latest.idempotency_key = generateIdempotencyKey();
+        return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
       }
     }
 
@@ -3253,6 +3354,25 @@ export class TelePortCatalogSyncEngine {
   // --------------------------------------------------------------------------
 
   public async pullUserStateOnce(force = false): Promise<{
+    ok: boolean;
+    progressMerged: number;
+    watchlistMerged: number;
+  }> {
+    if (this.userStatePullInFlight) {
+      return this.userStatePullInFlight;
+    }
+    const task = this._runPullUserStateOnce(force);
+    this.userStatePullInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.userStatePullInFlight === task) {
+        this.userStatePullInFlight = null;
+      }
+    }
+  }
+
+  private async _runPullUserStateOnce(force = false): Promise<{
     ok: boolean;
     progressMerged: number;
     watchlistMerged: number;

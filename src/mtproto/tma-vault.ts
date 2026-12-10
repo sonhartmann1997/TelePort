@@ -273,6 +273,7 @@ let _activeTabLockHeld = false;
 let _releaseTabLockFn: (() => void) | null = null;
 let _tabLockAcquireInFlight: Promise<{ ok: boolean; notice?: string }> | null = null;
 let _tabLockReleaseRequested = false;
+let _mtReconnectInFlight: Promise<boolean> | null = null;
 let _swBridgeBound = false;
 let _activeOverlayCleanupFn: ((releaseLock?: boolean) => Promise<void>) | null = null;
 let _playWebStreamSeq = 0;
@@ -754,9 +755,178 @@ async function normalizeWorkerHttpResponse(res: Response): Promise<any> {
   return res.ok ? { _httpStatus: res.status } : { ok: false, error: `HTTP_${res.status}`, _httpStatus: res.status };
 }
 
+const WORKER_FETCH_TIMEOUT_MS = 12_000;
+const MTPROTO_CONNECT_TIMEOUT_MS = 12_000;
+const MTPROTO_RPC_TIMEOUT_MS = 15_000;
+const MTPROTO_META_RPC_TIMEOUT_MS = 10_000;
+
+function withTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  timeoutMessage = "Netzwerk-Timeout"
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    let timer: ReturnType<typeof setTimeout> | null =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const err: any = new Error(timeoutMessage);
+            err.name = "TimeoutError";
+            err.code = "NETWORK_TIMEOUT";
+            reject(err);
+          }, timeoutMs)
+        : null;
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
+function isLikelyTelegramAuthRejectedError(err: any): boolean {
+  const code = Number(err?.code ?? err?.errorCode ?? 0);
+  const msg = String(err?.errorMessage || err?.error_message || err?.message || err || "").toUpperCase();
+  if (code === 401) return true;
+  return (
+    msg.includes("AUTH_KEY_UNREGISTERED") ||
+    msg.includes("AUTH_KEY_INVALID") ||
+    msg.includes("AUTH_KEY_EMPTY") ||
+    msg.includes("SESSION_REVOKED") ||
+    msg.includes("SESSION_EXPIRED") ||
+    msg.includes("USER_DEACTIVATED") ||
+    msg.includes("UNAUTHORIZED") ||
+    msg.includes("NOT AUTHORIZED")
+  );
+}
+
+function isLikelyNetworkOrTransportError(err: any): boolean {
+  if (!err) return false;
+  if (err.name === "AbortError") return false;
+  if (err.name === "TimeoutError" || err.code === "NETWORK_TIMEOUT") return true;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  const msg = String(err?.errorMessage || err?.error_message || err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("network") ||
+    msg.includes("offline") ||
+    msg.includes("connection") ||
+    msg.includes("websocket") ||
+    msg.includes("not connected") ||
+    msg.includes("disconnected") ||
+    msg.includes("socket") ||
+    msg.includes("econnreset") ||
+    msg.includes("econnrefused") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("transport")
+  );
+}
+
+function waitForBrowserOnlineAndDelay(delayMs: number, signal?: AbortSignal, maxOfflineWaitMs = 12_000): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let delayTimer: ReturnType<typeof setTimeout> | null = null;
+    let offlineCapTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (delayTimer !== null) {
+        clearTimeout(delayTimer);
+        delayTimer = null;
+      }
+      if (offlineCapTimer !== null) {
+        clearTimeout(offlineCapTimer);
+        offlineCapTimer = null;
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const scheduleDelay = () => {
+      if (settled) return;
+      if (delayMs <= 0) {
+        finish();
+        return;
+      }
+      delayTimer = setTimeout(finish, delayMs);
+    };
+    const onOnline = () => {
+      if (offlineCapTimer !== null) {
+        clearTimeout(offlineCapTimer);
+        offlineCapTimer = null;
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      scheduleDelay();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false && typeof window !== "undefined") {
+      window.addEventListener("online", onOnline, { once: true });
+      offlineCapTimer = setTimeout(finish, maxOfflineWaitMs);
+    } else {
+      scheduleDelay();
+    }
+  });
+}
+
 async function fetchWorkerJsonWithAuth(
   path: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  timeoutMs = WORKER_FETCH_TIMEOUT_MS
 ): Promise<any> {
   const win = window as any;
   const mergedHeaders: Record<string, string> = {
@@ -764,45 +934,99 @@ async function fetchWorkerJsonWithAuth(
     ...((init.headers as Record<string, string>) || {})
   };
 
-  // Bevorzuge TelePortKeyring.fetchWithKeyringAuth (Ed25519 + Session-Refresh + X-Device-Id)
-  if (win.TelePortKeyring && typeof win.TelePortKeyring.fetchWithKeyringAuth === "function") {
-    try {
-      const krRes: Response = await win.TelePortKeyring.fetchWithKeyringAuth(path, {
-        ...init,
-        headers: mergedHeaders
-      });
-      return await normalizeWorkerHttpResponse(krRes);
-    } catch (krErr: any) {
-      // Bei echtem Netzwerk-/Offline- oder Abort-Fehler nicht doppelt über Fallback-Fetch anfragen
-      if (krErr instanceof TypeError || krErr?.name === "AbortError") {
-        throw krErr;
-      }
-      // Nur bei Keyring-Laufzeitfehler auf Standard-Fetch zurückfallen
-    }
+  const callerSignal = init.signal;
+  if (callerSignal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
   }
 
-  if (typeof win.apiFetchJson === "function") {
+  const timeoutCtrl = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => {
     try {
-      return await win.apiFetchJson(path, { ...init, headers: mergedHeaders });
-    } catch (apiErr: any) {
-      if (apiErr?.httpStatus === 429) {
-        return {
-          ok: false,
-          error: "RATE_LIMITED",
-          retry_after_ms: Math.max(1000, Number(apiErr?.retryAfterMs || 2000)),
-          _httpStatus: 429
-        };
-      }
-      throw apiErr;
-    }
+      timeoutCtrl.abort();
+    } catch (_e) {}
+  };
+  if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            timeoutCtrl.abort();
+          } catch (_e) {}
+        }, timeoutMs)
+      : null;
 
-  const httpRes = await fetch(path, {
+  const effectiveInit: RequestInit = {
     ...init,
     headers: mergedHeaders,
-    credentials: "same-origin"
-  });
-  return await normalizeWorkerHttpResponse(httpRes);
+    signal: timeoutCtrl.signal
+  };
+
+  try {
+    // Bevorzuge TelePortKeyring.fetchWithKeyringAuth (Ed25519 + Session-Refresh + X-Device-Id)
+    if (win.TelePortKeyring && typeof win.TelePortKeyring.fetchWithKeyringAuth === "function") {
+      try {
+        const krRes: Response = await win.TelePortKeyring.fetchWithKeyringAuth(path, effectiveInit);
+        return await normalizeWorkerHttpResponse(krRes);
+      } catch (krErr: any) {
+        if (timedOut) {
+          const timeoutErr: any = new Error(`Worker-Anfrage Timeout (${path})`);
+          timeoutErr.name = "TimeoutError";
+          timeoutErr.code = "NETWORK_TIMEOUT";
+          throw timeoutErr;
+        }
+        // Bei echtem Netzwerk-/Offline- oder Abort-Fehler nicht doppelt über Fallback-Fetch anfragen
+        if (krErr instanceof TypeError || krErr?.name === "AbortError") {
+          throw krErr;
+        }
+        // Nur bei Keyring-Laufzeitfehler auf Standard-Fetch zurückfallen
+      }
+    }
+
+    if (typeof win.apiFetchJson === "function") {
+      try {
+        return await win.apiFetchJson(path, effectiveInit);
+      } catch (apiErr: any) {
+        if (timedOut) {
+          const timeoutErr: any = new Error(`Worker-Anfrage Timeout (${path})`);
+          timeoutErr.name = "TimeoutError";
+          timeoutErr.code = "NETWORK_TIMEOUT";
+          throw timeoutErr;
+        }
+        if (apiErr?.httpStatus === 429) {
+          return {
+            ok: false,
+            error: "RATE_LIMITED",
+            retry_after_ms: Math.max(1000, Number(apiErr?.retryAfterMs || 2000)),
+            _httpStatus: 429
+          };
+        }
+        throw apiErr;
+      }
+    }
+
+    const httpRes = await fetch(path, {
+      ...effectiveInit,
+      credentials: "same-origin"
+    });
+    return await normalizeWorkerHttpResponse(httpRes);
+  } catch (err: any) {
+    if (timedOut) {
+      const timeoutErr: any = new Error(`Worker-Anfrage Timeout (${path})`);
+      timeoutErr.name = "TimeoutError";
+      timeoutErr.code = "NETWORK_TIMEOUT";
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
 }
 
 export function validateCustomTgApiCredentials(
@@ -1998,36 +2222,126 @@ async function migrateMainClientToDcForQrLogin(client: any, targetDcId: number):
 }
 
 async function checkMtkrutoAuthorized(client: any): Promise<{ authorized: boolean; userId: string }> {
+  let sawExplicitAuthRejection = false;
+  let lastTransportErr: any = null;
+
   if (typeof client.getMe === "function") {
     try {
-      const me = await client.getMe();
+      const me = await withTimeoutAndAbort(
+        Promise.resolve(client.getMe()),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto getMe Timeout"
+      );
       if (me && me.id) {
         return { authorized: true, userId: String(me.id) };
       }
-    } catch (_e) {}
+    } catch (e: any) {
+      if (isLikelyTelegramAuthRejectedError(e)) {
+        sawExplicitAuthRejection = true;
+      } else if (isLikelyNetworkOrTransportError(e)) {
+        lastTransportErr = e;
+      }
+    }
   }
 
   if (typeof client.invoke === "function") {
     try {
-      const users = await client.invoke({
-        _: "users.getUsers",
-        id: [{ _: "inputUserSelf" }]
-      });
+      const users = await withTimeoutAndAbort(
+        Promise.resolve(
+          client.invoke({
+            _: "users.getUsers",
+            id: [{ _: "inputUserSelf" }]
+          })
+        ),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto users.getUsers Timeout"
+      );
       const selfUser = Array.isArray(users) ? users[0] : users;
       if (selfUser && selfUser.id) {
         const persistedId = await persistQrLoginAuthorizationState(client, { user: selfUser });
         // Nach Persistierung von storage.auth noch einmal getMe() anstoßen, damit MTKruto Update-State initialisiert
         if (typeof client.getMe === "function") {
           try {
-            await client.getMe();
+            await withTimeoutAndAbort(
+              Promise.resolve(client.getMe()),
+              MTPROTO_META_RPC_TIMEOUT_MS,
+              undefined,
+              "MTProto getMe Post-Sync Timeout"
+            );
           } catch (_e) {}
         }
         return { authorized: true, userId: persistedId || String(selfUser.id) };
       }
-    } catch (_e) {}
+    } catch (e: any) {
+      if (isLikelyTelegramAuthRejectedError(e)) {
+        sawExplicitAuthRejection = true;
+      } else if (isLikelyNetworkOrTransportError(e)) {
+        lastTransportErr = e;
+      }
+    }
+  }
+
+  // Bei reinem Netzwerk-/Timeout-Fehler NIEMALS fälschlich den Login-Dialog öffnen!
+  if (!sawExplicitAuthRejection && lastTransportErr) {
+    throw lastTransportErr;
   }
 
   return { authorized: false, userId: "" };
+}
+
+async function reconnectMtprotoClientForTransportRecovery(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  if (_mtReconnectInFlight) {
+    return awaitWithAbortSignal(_mtReconnectInFlight, signal);
+  }
+  const client = _mtClient;
+  if (!client || !_activeTabLockHeld) {
+    return false;
+  }
+
+  const task = (async (): Promise<boolean> => {
+    _dcAuthCache.clear();
+    try {
+      if (typeof client.disconnect === "function") {
+        await withTimeoutAndAbort(
+          Promise.resolve(client.disconnect()).catch(() => {}),
+          2_500
+        ).catch(() => {});
+      }
+    } catch (_e) {}
+
+    // Falls Browser aktuell offline ist, kurz auf "online" warten statt ins Leere zu verbinden
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      await waitForBrowserOnlineAndDelay(200, undefined, 10_000).catch(() => {});
+    }
+
+    if (!_activeTabLockHeld || _mtClient !== client) {
+      return false;
+    }
+    if (typeof client.connect === "function") {
+      await withTimeoutAndAbort(
+        Promise.resolve(client.connect()),
+        MTPROTO_CONNECT_TIMEOUT_MS,
+        undefined,
+        "MTProto Reconnect Timeout"
+      );
+      return true;
+    }
+    return false;
+  })();
+
+  _mtReconnectInFlight = task;
+  try {
+    return await awaitWithAbortSignal(task, signal);
+  } finally {
+    if (_mtReconnectInFlight === task) {
+      _mtReconnectInFlight = null;
+    }
+  }
 }
 
 export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
@@ -2056,6 +2370,7 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
     return _connectAuthInFlight;
   }
 
+  const heldLockBefore = _activeTabLockHeld;
   const task = (async () => {
     // Multi-Tab-Schutz gegen AUTH_KEY_DUPLICATED VOR dem Verbinden der MTProto-Session erzwingen!
     const tabLock = await acquireSingleTabStreamLock();
@@ -2097,7 +2412,12 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
 
     const isAlreadyConnected = Boolean(_mtClient.isConnected && !_mtClient.isDisconnected);
     if (typeof _mtClient.connect === "function" && !isAlreadyConnected) {
-      await _mtClient.connect();
+      await withTimeoutAndAbort(
+        Promise.resolve(_mtClient.connect()),
+        MTPROTO_CONNECT_TIMEOUT_MS,
+        undefined,
+        "MTProto-Verbindung zu Telegram hat das Zeitlimit überschritten."
+      );
     }
 
     if (isAlreadyConnected && _myMtprotoUserId && /^\d+$/.test(_myMtprotoUserId)) {
@@ -2133,6 +2453,11 @@ export async function ensureMtprotoClientConnectedAndAuthorized(): Promise<{
   _connectAuthInFlight = task;
   try {
     return await task;
+  } catch (err) {
+    if (!heldLockBefore && _activeStreamSources.size === 0) {
+      releaseSingleTabStreamLock();
+    }
+    throw err;
   } finally {
     if (_connectAuthInFlight === task) {
       _connectAuthInFlight = null;
@@ -2266,11 +2591,19 @@ async function scanLast10BotMessagesForTag(
   correlationTag: string
 ): Promise<RingBufferEntry | null> {
   const normalizedBotChatId = normalizeMtkrutoChatId(botPeer.id || botPeer.username);
+  let anyHistoryReadSucceeded = false;
+  let lastTransportErr: any = null;
 
   // Fallback laut Vertrag: letzte 10 Nachrichten im Bot-Chat abrufen
   try {
     if (typeof client.getHistory === "function") {
-      const history = await client.getHistory(normalizedBotChatId, { limit: 10 });
+      const history = await withTimeoutAndAbort(
+        Promise.resolve(client.getHistory(normalizedBotChatId, { limit: 10 })),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto getHistory Timeout"
+      );
+      anyHistoryReadSucceeded = true;
       const list = Array.isArray(history) ? history : [];
       for (const msg of list) {
         const entry = recordIncomingMessageInRingBuffer(msg, msg?._raw);
@@ -2279,7 +2612,12 @@ async function scanLast10BotMessagesForTag(
         }
       }
     }
-  } catch (_e) {}
+  } catch (e: any) {
+    if (e?.name === "AbortError") throw e;
+    if (isLikelyNetworkOrTransportError(e)) {
+      lastTransportErr = e;
+    }
+  }
 
   try {
     if (typeof client.invoke === "function") {
@@ -2292,20 +2630,33 @@ async function scanLast10BotMessagesForTag(
         };
       }
       if (!peer && typeof client.getInputPeer === "function") {
-        peer = await client.getInputPeer(normalizedBotChatId);
+        peer = await withTimeoutAndAbort(
+          Promise.resolve(client.getInputPeer(normalizedBotChatId)),
+          MTPROTO_META_RPC_TIMEOUT_MS,
+          undefined,
+          "MTProto getInputPeer Timeout"
+        );
       }
       if (peer) {
-        const res = await client.invoke({
-          _: "messages.getHistory",
-          peer,
-          offset_id: 0,
-          offset_date: 0,
-          add_offset: 0,
-          limit: 10,
-          max_id: 0,
-          min_id: 0,
-          hash: 0n
-        });
+        const res = await withTimeoutAndAbort(
+          Promise.resolve(
+            client.invoke({
+              _: "messages.getHistory",
+              peer,
+              offset_id: 0,
+              offset_date: 0,
+              add_offset: 0,
+              limit: 10,
+              max_id: 0,
+              min_id: 0,
+              hash: 0n
+            })
+          ),
+          MTPROTO_META_RPC_TIMEOUT_MS,
+          undefined,
+          "MTProto messages.getHistory Timeout"
+        );
+        anyHistoryReadSucceeded = true;
         const rawMessages = Array.isArray(res?.messages) ? res.messages : [];
         for (const rawMsg of rawMessages) {
           const entry = recordIncomingMessageInRingBuffer(rawMsg, rawMsg);
@@ -2315,10 +2666,23 @@ async function scanLast10BotMessagesForTag(
         }
       }
     }
-  } catch (_e) {}
+  } catch (e: any) {
+    if (e?.name === "AbortError") throw e;
+    if (isLikelyNetworkOrTransportError(e)) {
+      lastTransportErr = e;
+    }
+  }
 
   const fallback = getRingBufferEntryForTag(correlationTag, normalizedBotChatId);
-  return ringBufferEntryMatchesExpectedBot(fallback, normalizedBotChatId) ? fallback : null;
+  if (ringBufferEntryMatchesExpectedBot(fallback, normalizedBotChatId)) {
+    return fallback;
+  }
+  // Transport-/Timeout-Fehler niemals stillschweigend als "Nachricht nicht vorhanden" tarnen,
+  // sonst lösen Aufrufer fälschlich force_redeliver oder MESSAGE_NOT_FOUND aus!
+  if (!anyHistoryReadSucceeded && lastTransportErr) {
+    throw lastTransportErr;
+  }
+  return null;
 }
 
 const PROPAGATION_RETRY_DELAYS_MS = [250, 600, 1200] as const;
@@ -2597,21 +2961,35 @@ async function ensureDcAuthorizedAndCached(client: any, targetDcId: number): Pro
 
   const authTask = (async () => {
     try {
-      const exported = await client.invoke({
-        _: "auth.exportAuthorization",
-        dc_id: dcNum
-      });
+      const exported = await withTimeoutAndAbort(
+        Promise.resolve(
+          client.invoke({
+            _: "auth.exportAuthorization",
+            dc_id: dcNum
+          })
+        ),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto auth.exportAuthorization Timeout"
+      );
       if (exported && exported.id !== undefined && exported.bytes) {
-        await client.invoke(
-          {
-            _: "auth.importAuthorization",
-            id: exported.id,
-            bytes: exported.bytes
-          },
-          {
-            dc: resolveMtkrutoDc(dcNum),
-            type: "download" as const
-          }
+        await withTimeoutAndAbort(
+          Promise.resolve(
+            client.invoke(
+              {
+                _: "auth.importAuthorization",
+                id: exported.id,
+                bytes: exported.bytes
+              },
+              {
+                dc: resolveMtkrutoDc(dcNum),
+                type: "download" as const
+              }
+            )
+          ),
+          MTPROTO_META_RPC_TIMEOUT_MS,
+          undefined,
+          "MTProto auth.importAuthorization Timeout"
         );
       }
       _dcAuthCache.set(dcNum, { dcId: dcNum, authorizedAt: Date.now() });
@@ -2647,7 +3025,12 @@ async function reloadMessageByLocalMsgIdOnce(
   // Ausschließlich über die eigene localMsgId (bzw. Kanal-Message-ID bei direct_mtproto) nachladen!
   if (typeof client.getMessages === "function") {
     try {
-      const msgs = await client.getMessages(normalizedPeer, [localMsgId]);
+      const msgs = await withTimeoutAndAbort(
+        Promise.resolve(client.getMessages(normalizedPeer, [localMsgId])),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto getMessages Timeout"
+      );
       const msg = Array.isArray(msgs) ? msgs[0] : msgs;
       const loc = extractDocumentLocationFromMessage(msg, msg?._raw);
       if (loc) {
@@ -2668,10 +3051,16 @@ async function reloadMessageByLocalMsgIdOnce(
       let inputChannel: any = { _: "inputChannel", channel_id: BigInt(cleanChannelId || "0"), access_hash: 0n };
       try {
         if (typeof client.getInputChannel === "function") {
-          const ic = await client.getInputChannel(normalizedPeer);
+          const ic = await withTimeoutAndAbort(
+            Promise.resolve(client.getInputChannel(normalizedPeer)),
+            MTPROTO_META_RPC_TIMEOUT_MS
+          );
           if (ic) inputChannel = ic;
         } else if (typeof client.getInputPeer === "function") {
-          const ip = await client.getInputPeer(normalizedPeer);
+          const ip = await withTimeoutAndAbort(
+            Promise.resolve(client.getInputPeer(normalizedPeer)),
+            MTPROTO_META_RPC_TIMEOUT_MS
+          );
           if (ip && ip._ === "inputPeerChannel") {
             inputChannel = {
               _: "inputChannel",
@@ -2681,11 +3070,18 @@ async function reloadMessageByLocalMsgIdOnce(
           }
         }
       } catch (_e) {}
-      const res = await client.invoke({
-        _: "channels.getMessages",
-        channel: inputChannel,
-        id: [{ _: "inputMessageID", id: Number(localMsgId) }]
-      });
+      const res = await withTimeoutAndAbort(
+        Promise.resolve(
+          client.invoke({
+            _: "channels.getMessages",
+            channel: inputChannel,
+            id: [{ _: "inputMessageID", id: Number(localMsgId) }]
+          })
+        ),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto channels.getMessages Timeout"
+      );
       const rawMsg = Array.isArray(res?.messages) ? res.messages[0] : null;
       if (rawMsg && rawMsg._ === "messageEmpty") {
         const emptyErr: any = new Error(`MESSAGE_NOT_FOUND (localMsgId=${localMsgId})`);
@@ -2697,10 +3093,17 @@ async function reloadMessageByLocalMsgIdOnce(
         return { message: rawMsg, rawMessage: rawMsg, location: loc };
       }
     } else {
-      const res = await client.invoke({
-        _: "messages.getMessages",
-        id: [{ _: "inputMessageID", id: Number(localMsgId) }]
-      });
+      const res = await withTimeoutAndAbort(
+        Promise.resolve(
+          client.invoke({
+            _: "messages.getMessages",
+            id: [{ _: "inputMessageID", id: Number(localMsgId) }]
+          })
+        ),
+        MTPROTO_META_RPC_TIMEOUT_MS,
+        undefined,
+        "MTProto messages.getMessages Timeout"
+      );
       const rawMsg = Array.isArray(res?.messages) ? res.messages[0] : null;
       if (rawMsg && rawMsg._ === "messageEmpty") {
         const emptyErr: any = new Error(`MESSAGE_NOT_FOUND (localMsgId=${localMsgId})`);
@@ -3063,34 +3466,56 @@ export async function ensureChunkMessageResolved(
         invalidateDeliveryCacheOnBotSwitch(botUsername, peer.id);
       }
 
-      let hit: RingBufferEntry | null = null;
       const expectedBotChatId = peer?.id;
+      const scanBotHistoryWithTransportRecovery = async (): Promise<RingBufferEntry | null> => {
+        for (let transportAttempt = 0; transportAttempt <= 2; transportAttempt++) {
+          const activeClient = _mtClient || client;
+          try {
+            return await scanLast10BotMessagesForTag(activeClient, peer, tag);
+          } catch (scanErr: any) {
+            if (scanErr?.name === "AbortError") throw scanErr;
+            if (!isLikelyNetworkOrTransportError(scanErr) || transportAttempt >= 2) {
+              throw scanErr;
+            }
+            await waitForBrowserOnlineAndDelay(1000 * (transportAttempt + 1), undefined, 10_000);
+            await reconnectMtprotoClientForTransportRecovery().catch(() => false);
+            pruneRingBuffer();
+            const postReconnectHit = getRingBufferEntryForTag(tag, expectedBotChatId);
+            if (ringBufferEntryMatchesExpectedBot(postReconnectHit, expectedBotChatId)) {
+              return postReconnectHit;
+            }
+          }
+        }
+        return null;
+      };
+
+      let hit: RingBufferEntry | null = null;
       if (resp.reused === true) {
         // Bei reused=true kommt kein neues Push-Event -> erst RAM-Ringpuffer (mit Bot-Chat-Prüfung), dann sofort Bot-Chat-Scan (keine 2,2s Wartezeit!)
         pruneRingBuffer();
         const cachedHit = getRingBufferEntryForTag(tag, expectedBotChatId);
         hit = ringBufferEntryMatchesExpectedBot(cachedHit, expectedBotChatId) ? cachedHit : null;
         if (!hit) {
-          hit = await scanLast10BotMessagesForTag(client, peer, tag);
+          hit = await scanBotHistoryWithTransportRecovery();
         }
       } else {
         // 1. ZUERST im 60-Sekunden-Ringpuffer nach correlation_tag schauen (mit Absender-Validierung)!
         hit = await waitForCorrelationTagInRingBuffer(tag, 2200, expectedBotChatId);
-        // 2. Fallback: letzte 10 Nachrichten im Bot-Chat abrufen
+        // 2. Fallback: letzte 10 Nachrichten im Bot-Chat abrufen (inkl. Transport-Reconnect bei kurzem Netzabbruch)
         if (!hit) {
-          hit = await scanLast10BotMessagesForTag(client, peer, tag);
+          hit = await scanBotHistoryWithTransportRecovery();
         }
-        // 3. Kurzer DC-Propagation-Backoff-Retry (250ms -> 600ms -> 1200ms) direkt nach frischem copyMessage
+        // 3. Kurzer DC-Propagation-Backoff-Retry (250ms -> 600ms -> 1200ms, online-aware) direkt nach frischem copyMessage
         if (!hit) {
           for (const delayMs of PROPAGATION_RETRY_DELAYS_MS) {
-            await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+            await waitForBrowserOnlineAndDelay(delayMs, undefined, 10_000);
             pruneRingBuffer();
             const delayedCached = getRingBufferEntryForTag(tag, expectedBotChatId);
             if (ringBufferEntryMatchesExpectedBot(delayedCached, expectedBotChatId)) {
               hit = delayedCached;
               break;
             }
-            hit = await scanLast10BotMessagesForTag(client, peer, tag);
+            hit = await scanBotHistoryWithTransportRecovery();
             if (hit) break;
           }
         }
@@ -3148,7 +3573,7 @@ export async function ensureChunkMessageResolved(
     let location = ringHit.fileLocation;
     if (!location) {
       const reloaded = await reloadMessageByLocalMsgId(
-        client,
+        _mtClient || client,
         "bot_bridge",
         botPeer.id || botPeer.username,
         ringHit.localMsgId,
@@ -3404,7 +3829,10 @@ async function executeSingleAlignedUploadGetFile(
     signalState.abortCtrl.signal.aborted || areAllInFlightSignalsAborted(signalState);
 
   const downloadPromise = (async (): Promise<Uint8Array> => {
-    const { client } = await ensureMtprotoClientConnectedAndAuthorized();
+    let { client } = await awaitWithAbortSignal(
+      ensureMtprotoClientConnectedAndAuthorized(),
+      signalState.abortCtrl.signal
+    );
 
     const MAX_ATTEMPTS = 6;
     let botRedeliverAttempted = false;
@@ -3433,16 +3861,24 @@ async function executeSingleAlignedUploadGetFile(
           dc: resolveMtkrutoDc(targetDcId),
           type: "download" as const
         };
-        const res = await client.invoke(
-          {
-            _: "upload.getFile",
-            location: inputLocation,
-            offset: BigInt(alignedOffset),
-            limit: Number(limit),
-            precise: true,
-            cdn_supported: false
-          },
-          invokeOpts
+        // Harter RPC-Timeout + Abort-Kopplung: verhindert dauerhafte DC-Slot-Leaks bei Half-Open-WebSockets!
+        const res = await withTimeoutAndAbort(
+          Promise.resolve(
+            client.invoke(
+              {
+                _: "upload.getFile",
+                location: inputLocation,
+                offset: BigInt(alignedOffset),
+                limit: Number(limit),
+                precise: true,
+                cdn_supported: false
+              },
+              invokeOpts
+            )
+          ),
+          MTPROTO_RPC_TIMEOUT_MS,
+          signalState.abortCtrl.signal,
+          "MTProto upload.getFile Timeout"
         );
 
         if (!res || (res._ && res._ !== "upload.file") || res.bytes == null) {
@@ -3617,6 +4053,23 @@ async function executeSingleAlignedUploadGetFile(
         }
 
         if (attempt === MAX_ATTEMPTS - 1) throw err;
+
+        // Transport-/Netzwerk-/Timeout-Fehler: Backoff + ggf. Online-Wait & serialisierter MTProto-Reconnect
+        const backoffMs = Math.min(4_000, 350 * Math.pow(2, attempt));
+        await waitForBrowserOnlineAndDelay(backoffMs, signalState.abortCtrl.signal, 12_000);
+        if (!_activeStreamSources.has(handle.sourceId) || areAllRequestingSignalsAborted()) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (isLikelyNetworkOrTransportError(err) || !client?.isConnected || client?.isDisconnected) {
+          try {
+            await reconnectMtprotoClientForTransportRecovery(signalState.abortCtrl.signal);
+            if (_mtClient) {
+              client = _mtClient;
+            }
+          } catch (_reconnectErr: any) {
+            if (_reconnectErr?.name === "AbortError") throw _reconnectErr;
+          }
+        }
       } finally {
         if (releaseDcSlot) {
           releaseDcSlot();
@@ -5276,8 +5729,15 @@ function openInAppWebStreamPlayerOverlay(payload: {
     });
   });
 
+  let networkResumeAttempts = 0;
+  let waitingForReconnect = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectOnlineHandler: (() => void) | null = null;
+  let savedReconnectPositionSec = 0;
+
   const onVideoPlaying = () => {
     userManuallyPaused = false;
+    networkResumeAttempts = 0;
     hideManualPlayOverlay();
     if (videoEl && !videoEl.muted) {
       hideUnmutePrompt();
@@ -5322,17 +5782,107 @@ function openInAppWebStreamPlayerOverlay(payload: {
   videoEl?.addEventListener("canplay", () => { void attemptAutoPlay(); }, { once: true });
   void attemptAutoPlay();
 
+  const clearReconnectWaiters = () => {
+    waitingForReconnect = false;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (reconnectOnlineHandler) {
+      window.removeEventListener("online", reconnectOnlineHandler);
+      reconnectOnlineHandler = null;
+    }
+  };
+
+  const resumeCurrentSourceAfterNetworkDrop = async () => {
+    if (cleanedUp || failoverTriggered || !videoEl) return;
+    clearReconnectWaiters();
+    showTelePortBanner("Netzwerk wiederhergestellt – setze Stream fort...", "info");
+    try {
+      await reconnectMtprotoClientForTransportRecovery().catch(() => false);
+      if (cleanedUp) return;
+      await registerStreamWithServiceWorker(source).catch(() => null);
+      if (cleanedUp) return;
+      const targetPos = savedReconnectPositionSec;
+      if (targetPos > 2) {
+        videoEl.addEventListener(
+          "loadedmetadata",
+          () => {
+            try {
+              const dur = videoEl.duration;
+              if (Number.isFinite(dur) && dur > 10) {
+                const clamped = targetPos >= dur - 5 ? 0 : Math.max(0, Math.min(targetPos, dur - 5));
+                if (clamped > 2) videoEl.currentTime = clamped;
+              } else {
+                videoEl.currentTime = targetPos;
+              }
+            } catch (_e) {}
+            void attemptAutoPlay();
+          },
+          { once: true }
+        );
+      }
+      videoEl.src = `${streamUrl}?r=${Date.now()}`;
+      videoEl.load();
+      void attemptAutoPlay();
+    } catch (_resumeErr) {
+      if (!cleanedUp) {
+        showTelePortBanner(
+          "Wiederverbindung fehlgeschlagen – warte auf stabiles Netzwerk oder bitte erneut abspielen.",
+          "warn"
+        );
+      }
+    }
+  };
+
   const onVideoError = () => {
     if (cleanedUp || failoverTriggered) return;
+    const mediaErrCode = videoEl?.error?.code || 0;
+    const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
+    const isNetworkError = isOfflineNow || mediaErrCode === 2;
+
+    // Bei Netzwerktrennung / MEDIA_ERR_NETWORK NICHT offline alle Backup-Quellen verbrennen,
+    // sondern Verbindung halten und bei Reconnect an aktueller Position fortsetzen!
+    if (isNetworkError && (isOfflineNow || networkResumeAttempts < 2)) {
+      if (waitingForReconnect) return;
+      waitingForReconnect = true;
+      savedReconnectPositionSec =
+        videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 2
+          ? Math.floor(videoEl.currentTime)
+          : Math.max(savedReconnectPositionSec, Number(payload.resume_position_sec || 0));
+
+      if (isOfflineNow) {
+        showTelePortBanner(
+          "Netzwerkverbindung unterbrochen – Stream wird automatisch fortgesetzt, sobald du wieder online bist...",
+          "warn"
+        );
+        reconnectOnlineHandler = () => {
+          void resumeCurrentSourceAfterNetworkDrop();
+        };
+        window.addEventListener("online", reconnectOnlineHandler, { once: true });
+      } else {
+        networkResumeAttempts += 1;
+        showTelePortBanner(
+          `Netzwerkstörung erkannt – verbinde Stream erneut (Versuch ${networkResumeAttempts}/2)...`,
+          "warn"
+        );
+        reconnectTimer = setTimeout(() => {
+          void resumeCurrentSourceAfterNetworkDrop();
+        }, 2500);
+      }
+      return;
+    }
+
     const remainingSources = Array.isArray(payload.sources)
       ? payload.sources.filter((s) => s && s.source_id && s.source_id !== source.source_id)
       : [];
     if (remainingSources.length > 0) {
       failoverTriggered = true;
+      clearReconnectWaiters();
       const resumeAtSec =
         videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 2
           ? Math.floor(videoEl.currentTime)
-          : Number(payload.resume_position_sec || 0);
+          : Math.max(savedReconnectPositionSec, Number(payload.resume_position_sec || 0));
       showTelePortBanner(
         "Wiedergabefehler / beschädigter Chunk erkannt – wechsle automatisch zur nächsten Quelle...",
         "warn"
@@ -5366,7 +5916,6 @@ function openInAppWebStreamPlayerOverlay(payload: {
       return;
     }
 
-    const mediaErrCode = videoEl?.error?.code || 0;
     const reason =
       mediaErrCode === 3 || mediaErrCode === 4
         ? "Video-Format oder Stream-Quelle konnte vom Browser nicht dekodiert werden. Bei MKV/HEVC/AC3 nutze bitte die TelePort Android- oder Fire-TV-App."
@@ -5427,6 +5976,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
   const closeAndCleanup = async (shouldReleaseLock = true): Promise<void> => {
     if (cleanedUp) return;
     cleanedUp = true;
+    clearReconnectWaiters();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("pagehide", onPageHide);
     videoEl?.removeEventListener("error", onVideoError);

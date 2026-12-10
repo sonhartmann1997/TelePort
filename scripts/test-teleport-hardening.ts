@@ -454,12 +454,230 @@ function testWorkflowSecretGuardUsesDashEAndWorkerModules(): void {
   );
 }
 
+function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
+  const dbPath = path.resolve(process.cwd(), 'worker-modules/04-d1-database.js');
+  const corePath = path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js');
+  const dbSrc = fs.readFileSync(dbPath, 'utf8');
+  const coreSrc = fs.readFileSync(corePath, 'utf8');
+
+  // 1. Schema & idempotent ALTER coverage for new concurrency tables
+  assert.ok(
+    dbSrc.includes('CREATE TABLE IF NOT EXISTS user_state_revisions'),
+    'D1 DDL must define user_state_revisions for atomic cross-table user revisions'
+  );
+  assert.ok(
+    dbSrc.includes('CREATE TABLE IF NOT EXISTS user_state_idempotency'),
+    'D1 DDL must define user_state_idempotency for cross-isolate idempotency'
+  );
+  assert.ok(
+    dbSrc.includes('idx_user_state_idempotency_exp'),
+    'D1 DDL must index user_state_idempotency(expires_at) for scheduled cleanup'
+  );
+  assert.ok(
+    dbSrc.includes('["user_state_revisions","head_revision_id"'),
+    'ensureTeleportV1Schema alterColumns must register user_state_revisions columns'
+  );
+  assert.ok(
+    dbSrc.includes('["user_state_idempotency","response_json"'),
+    'ensureTeleportV1Schema alterColumns must register user_state_idempotency columns'
+  );
+
+  // 2. Kollision 2: atomic admin/batch revision increment + monotonic upsert guard + catalog/sync cache-poisoning protection
+  assert.ok(
+    coreSrc.includes(
+      'WHERE excluded.revision_id >= media_catalog.revision_id'
+    ),
+    'media_catalog upsert must guard against out-of-order batch regression'
+  );
+  assert.ok(
+    coreSrc.includes(
+      'WHERE excluded.revision_id >= media_sources.revision_id'
+    ),
+    'media_sources upsert must guard against out-of-order batch regression'
+  );
+  assert.ok(
+    coreSrc.includes('const MAX_ATOMIC_REV_DATA_STMTS = 48;') &&
+      coreSrc.includes('await tpV1RunD1BatchWithRetry(rawDb, atomicTx);'),
+    'admin/batch must commit system_meta catalog_revision_id increment + data upserts in one atomic D1 batch'
+  );
+  assert.ok(
+    coreSrc.includes('AND revision_id <= ?4 ORDER BY revision_id ASC, media_id ASC LIMIT ?3'),
+    'catalog/sync must cap SQL snapshot at catalogHeadRev to avoid mixing future revisions into cached pages'
+  );
+  assert.ok(
+    coreSrc.includes(
+      '!(rows.length === 0 && sinceRevision < catalogHeadRev && !rawCursorId)'
+    ),
+    'catalog/sync must refuse to cache empty delta snapshots for stale sinceRevision in Cloudflare caches.default'
+  );
+
+  // 3. Kollision 1: consistent user/state snapshot + atomic OCC + cross-isolate idempotency
+  assert.ok(
+    coreSrc.includes('const [progressRes, watchlistRes] = await rawDb.batch(['),
+    'GET /api/user/state must read watch_progress and watchlist in one consistent D1 batch snapshot'
+  );
+  assert.ok(
+    coreSrc.includes('INSERT INTO user_state_revisions (user_hash, profile_id, head_revision_id, updated_at)'),
+    'POST /api/user/progress and /watchlist must allocate strictly monotonic profile revisions via user_state_revisions'
+  );
+  assert.ok(
+    coreSrc.includes(
+      'WHERE watch_progress.revision_id = 0 AND watch_progress.updated_at <= excluded.updated_at'
+    ) &&
+      coreSrc.includes(
+        'AND revision_id = ?9 AND updated_at <= ?8'
+      ),
+    'POST /api/user/progress must enforce conditional atomic OCC in SQL without read-modify-write lost updates'
+  );
+  assert.ok(
+    coreSrc.includes('WHERE watchlist.revision_id = 0') &&
+      coreSrc.includes('AND revision_id = ?8'),
+    'POST /api/user/watchlist must enforce conditional atomic OCC in SQL without read-modify-write lost updates'
+  );
+  assert.ok(
+    coreSrc.includes('await tpV1LookupIdempotentResponse(rawDb, idemCacheKey)') &&
+      coreSrc.includes('await tpV1PersistIdempotentResponse(rawDb, idemCacheKey, 200, respPayload)') &&
+      coreSrc.includes('DELETE FROM user_state_idempotency WHERE expires_at < ?1'),
+    'User state idempotency must be backed by D1 across isolates and cleaned up in scheduled ticks'
+  );
+}
+
+function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
+  const corePath = path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js');
+  const coreSrc = fs.readFileSync(corePath, 'utf8');
+
+  // 1. Pairing lookup conditional atomic claim (prevents double-claim & reverting approved/expired sessions)
+  assert.ok(
+    coreSrc.includes(
+      "WHERE pairing_code = ?3 AND expires_at >= ?4 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
+    ),
+    'pairing/lookup must atomically guard status and expiry when claiming a pairing_code'
+  );
+
+  // 2. Pairing commit atomic state transition + embedded device/revocation quota check + gated device/envelope inserts
+  assert.ok(
+    coreSrc.includes(
+      "SET wrapped_app_keys_b64u = ?1, wrapped_user_key_b64u = ?2, status = 'approved' WHERE pairing_code = ?3 AND user_hash = ?4 AND status = 'sas_ready' AND expires_at >= ?5 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NULL AND device_id != pairing_sessions.device_id) < ?6"
+    ) &&
+      coreSrc.includes('const commitRes = await tpV1RunD1BatchWithRetry(rawDb, primaryBatch);'),
+    'pairing/commit must enforce quota and status transition atomically in one D1 batch'
+  );
+
+  // 3. devices/remove atomic 30d revocation churn check + envelope deletion in one D1 batch
+  assert.ok(
+    coreSrc.includes(
+      'UPDATE user_devices SET revoked_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NOT NULL AND revoked_at > ?4) < ?5'
+    ) &&
+      coreSrc.includes(
+        'DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)'
+      ),
+    'devices/remove must atomically enforce 30d revocation quota and delete key_envelopes in one D1 batch'
+  );
+
+  // 4. admin/key-rotation commit atomic 2PC (no lockout of concurrently paired devices + monotonic key_version)
+  assert.ok(
+    coreSrc.includes(
+      'UPDATE system_meta SET current_key_version = ?1, min_write_key_version = MAX(min_write_key_version, ?2), updated_at = ?3 WHERE id = 1 AND current_key_version <= ?1 AND (?4 = 1 OR NOT EXISTS'
+    ) &&
+      coreSrc.includes(
+        "UPDATE key_envelopes SET status = 'active', updated_at = ?1 WHERE key_version = ?2 AND EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND current_key_version >= ?2)"
+      ),
+    'admin/key-rotation commit must atomically verify envelope completeness and prevent key_version regression'
+  );
+
+  // 5. stream/request-chunk singleflight coalescing, CAS overwrite, atomic forceRedeliver capture, and race-safe conditional LRU eviction
+  assert.ok(
+    coreSrc.includes('const tpV1ChunkDeliveryInflightMap = new Map();') &&
+      coreSrc.includes('if (inflightKey && tpV1ChunkDeliveryInflightMap.has(inflightKey))'),
+    'stream/request-chunk must coalesce parallel same-chunk requests within an isolate'
+  );
+  assert.ok(
+    coreSrc.includes(
+      'DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4 AND last_used_at = ?5 AND delivered_bot_msg_id = ?6'
+    ) && coreSrc.includes('const actuallyEvictedRows = [];'),
+    'LRU eviction must conditionally delete on (last_used_at, delivered_bot_msg_id) and only deleteMessages for confirmed evicted rows'
+  );
+  assert.ok(
+    coreSrc.includes(
+      'WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4 AND last_used_at = ?12 AND delivered_bot_msg_id = ?13'
+    ),
+    'Expired chunk overwrite must use optimistic CAS to avoid clobbering concurrent fresh deliveries'
+  );
+}
+
+function testWebAndAndroidClientSyncConcurrency(): void {
+  const webSyncPath = path.resolve(process.cwd(), 'src/catalog/teleport-catalog-sync.ts');
+  const webSyncSrc = fs.readFileSync(webSyncPath, 'utf8');
+
+  // 1. Web client per-key serialization for watch_progress & watchlist + singleflight user/state pull
+  assert.ok(
+    webSyncSrc.includes('private progressSyncInFlight = new Map<string, Promise<boolean>>();') &&
+      webSyncSrc.includes('private watchlistSyncInFlight = new Map<string, Promise<boolean>>();') &&
+      webSyncSrc.includes('private userStatePullInFlight: Promise<{'),
+    'TelePortCatalogSyncEngine must maintain per-key in-flight maps and a singleflight userStatePullInFlight guard'
+  );
+  assert.ok(
+    webSyncSrc.includes('this.progressSyncInFlight.clear();') &&
+      webSyncSrc.includes('this.watchlistSyncInFlight.clear();') &&
+      webSyncSrc.includes('this.userStatePullInFlight = null;'),
+    'clearUserSessionState must reset in-flight sync tracking maps'
+  );
+  assert.ok(
+    webSyncSrc.includes('if (latest && Number(latest.updated_at || 0) > sentUpdatedAt)') &&
+      webSyncSrc.includes('return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);') &&
+      webSyncSrc.includes('return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);'),
+    'Web 200 OK handlers must preserve newer local edits made while POST was in flight and trigger follow-up sync'
+  );
+  assert.ok(
+    webSyncSrc.includes('const latestAfterDecrypt = this.progressMap.get(currentRecord.progress_key) || latest;') &&
+      webSyncSrc.includes('const latestAfterDecrypt = this.watchlistMap.get(currentRecord.watchlist_key) || latest;'),
+    'Web 409 VERSION_CONFLICT LWW merge must compare server_row against latestAfterDecrypt so newer in-flight edits are never overwritten'
+  );
+
+  // 2. Android TeleportLocalCatalogDb delta-sync Mutex + atomic commitSyncedWatchProgress
+  const androidDbPath = path.resolve(
+    process.cwd(),
+    'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'
+  );
+  const androidDbSrc = fs.readFileSync(androidDbPath, 'utf8');
+  assert.ok(
+    androidDbSrc.includes('private val deltaSyncMutex = Mutex()') &&
+      androidDbSrc.includes('): DeltaSyncResult = deltaSyncMutex.withLock {'),
+    'Android TeleportLocalCatalogDb.runDeltaSync must serialize concurrent sync calls via deltaSyncMutex'
+  );
+  assert.ok(
+    androidDbSrc.includes('fun commitSyncedWatchProgress(') &&
+      androidDbSrc.includes('return synchronized(dbLock) {') &&
+      androidDbSrc.includes('if (existing != null && existing.updatedAt > syncedUpdatedAt)'),
+    'Android TeleportLocalCatalogDb must provide atomic commitSyncedWatchProgress using block synchronized(dbLock) syntax'
+  );
+
+  // 3. Android WatchProgressSyncWorker non-cancelling WorkManager policy + atomic commit usage
+  const androidWorkerPath = path.resolve(
+    process.cwd(),
+    'android-app/app/src/main/java/com/teleport/app/WatchProgressSyncWorker.kt'
+  );
+  const androidWorkerSrc = fs.readFileSync(androidWorkerPath, 'utf8');
+  assert.ok(
+    androidWorkerSrc.includes('ExistingWorkPolicy.APPEND_OR_REPLACE'),
+    'WatchProgressSyncWorker must use ExistingWorkPolicy.APPEND_OR_REPLACE so rapid scrubbing does not cancel in-flight POSTs'
+  );
+  assert.ok(
+    androidWorkerSrc.includes('val fullyCaughtUp = catalogDb.commitSyncedWatchProgress(') &&
+      androidWorkerSrc.includes('val acceptedServer = catalogDb.commitSyncedWatchProgress('),
+    'WatchProgressSyncWorker must commit both 200 OK and 409 LWW outcomes atomically via commitSyncedWatchProgress'
+  );
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
   await testEncryptedCustomTgApiCredentialsVaultAndMigration();
   await testOpaqueTeleportV1SourceIdDerivation();
   testWorkflowSecretGuardUsesDashEAndWorkerModules();
+  testWorkerAtomicCatalogBatchAndUserStateOcc();
+  testWorkerPairingKeyRotationAndChunkDeliveryRaces();
+  testWebAndAndroidClientSyncConcurrency();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

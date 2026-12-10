@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -95,6 +96,15 @@ class BotChatNotStartedException(
     message: String
 ) : IOException(message)
 
+/**
+ * Thrown when playback cannot proceed because the device is offline or TDLib is reconnecting.
+ * Signals `PlayerActivity` to wait for connectivity instead of blacklisting backup sources.
+ */
+class NetworkOfflineException(
+    message: String,
+    cause: Throwable? = null
+) : IOException(message, cause)
+
 @UnstableApi
 class AesCtrMultiChunkDataSource(
     private val tdLibManager: TdLibManager,
@@ -129,6 +139,7 @@ class AesCtrMultiChunkDataSource(
         const val IO_SCRATCH_BUFFER_BYTES: Int = 64 * 1024 // 64 KB reusable zero-alloc read buffer
         const val FINAL_CHUNK_TAIL_CACHE_MAX_BYTES: Int = 64 * 1024 // 64 KB RAM cache for MP4 moov / MKV Cues
         const val STALL_WATCHDOG_TIMEOUT_MS: Long = 6_000L // 6-second stall watchdog
+        const val MAX_OFFLINE_WAIT_MS: Long = 45_000L // wait up to 45s for network reconnect before failing
         const val UPDATE_WAIT_POLL_SLICE_MS: Long = 250L
         const val MAX_STALL_RETRIES_PER_READ: Int = 5
         const val LOOKAHEAD_TRIGGER_NUMERATOR: Long = 70L
@@ -601,6 +612,16 @@ class AesCtrMultiChunkDataSource(
     private val prefetchJobs = ConcurrentHashMap<Int, Job>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isReleased = AtomicBoolean(false)
+    private val unregisterNetworkRestoredListener: () -> Unit =
+        tdLibManager.registerNetworkRestoredListener {
+            val now = System.currentTimeMillis()
+            for ((_, handle) in chunkHandles) {
+                synchronized(handle.fileUpdateMonitor) {
+                    handle.lastProgressAtMs = now
+                    handle.fileUpdateMonitor.notifyAll()
+                }
+            }
+        }
 
     @Volatile
     private var boundDeliveryBotUsername: String = tdLibManager.getCachedBotUsername()
@@ -949,6 +970,10 @@ class AesCtrMultiChunkDataSource(
      */
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
+        try {
+            unregisterNetworkRestoredListener()
+        } catch (_e: Exception) {
+        }
         val fileIdsToCancel = try {
             for ((_, job) in prefetchJobs) {
                 job.cancel()
@@ -967,7 +992,9 @@ class AesCtrMultiChunkDataSource(
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 for (fileId in fileIdsToCancel) {
                     try {
-                        tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                        withTimeoutOrNull(2_000L) {
+                            tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                        }
                     } catch (_e: Exception) {
                     }
                 }
@@ -1305,6 +1332,7 @@ class AesCtrMultiChunkDataSource(
     ): Int {
         var stallRetryCount = 0
         var cacheEvictionRetryCount = 0
+        var offlineWaitStartedAtMs = 0L
 
         while (true) {
             checkNotInterrupted()
@@ -1351,47 +1379,68 @@ class AesCtrMultiChunkDataSource(
                     }
                 }
 
-                // Wait for UpdateFile with 6-second Stall Watchdog & clean InterruptedIOException handling
+                // Wait for UpdateFile with offline-aware 6-second Stall Watchdog & clean InterruptedIOException handling
                 val now = System.currentTimeMillis()
-                val elapsedSinceProgress = now - handle.lastProgressAtMs
-                if (elapsedSinceProgress >= STALL_WATCHDOG_TIMEOUT_MS) {
-                    stallRetryCount++
-                    if (stallRetryCount > MAX_STALL_RETRIES_PER_READ) {
-                        throw IOException(
-                            "TDLib-Download-Watchdog: Chunk ${handle.spec.index} (Offset $localOffset) nach $stallRetryCount Versuchen blockiert."
+                val isOfflineNow = tdLibManager.isOfflineOrReconnecting()
+                if (isOfflineNow) {
+                    if (offlineWaitStartedAtMs == 0L) {
+                        offlineWaitStartedAtMs = now
+                    }
+                    // Während Offline-/Reconnect-Phase weder Download abbrechen noch force_redeliver/Stall-Retries verbrennen!
+                    handle.lastProgressAtMs = now
+                    if (now - offlineWaitStartedAtMs >= MAX_OFFLINE_WAIT_MS) {
+                        throw NetworkOfflineException(
+                            "Netzwerkverbindung unterbrochen – Timeout nach ${MAX_OFFLINE_WAIT_MS / 1000L}s Wartezeit."
                         )
                     }
-                    // 6-Second Stall Watchdog: Cancel stalled download, refresh file reference via GetMessage,
-                    // or force_redeliver via Worker if the Bot-DM message was deleted/evicted!
-                    handle.isDownloadActive = false
-                    cancelTdDownloadBlocking(handle.tdFile.id)
-                    val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
-                    val effectiveLimit = computeDownloadWindowLimit(
-                        localAlignedOffset = alignedOffset,
-                        chunkSize = handle.spec.size,
-                        requestedLength = currentRequestedSpanLength,
-                        slidingWindowBytes = slidingWindowBytes
-                    )
-                    try {
-                        renewExpiredFileReferenceAndRestartDownload(
-                            handle = handle,
+                } else {
+                    offlineWaitStartedAtMs = 0L
+                    val elapsedSinceProgress = now - handle.lastProgressAtMs
+                    if (elapsedSinceProgress >= STALL_WATCHDOG_TIMEOUT_MS) {
+                        stallRetryCount++
+                        if (stallRetryCount > MAX_STALL_RETRIES_PER_READ) {
+                            throw IOException(
+                                "TDLib-Download-Watchdog: Chunk ${handle.spec.index} (Offset $localOffset) nach $stallRetryCount Versuchen blockiert."
+                            )
+                        }
+                        // 6-Second Stall Watchdog: Cancel stalled download, refresh file reference via GetMessage,
+                        // or force_redeliver via Worker if the Bot-DM message was deleted/evicted!
+                        handle.isDownloadActive = false
+                        cancelTdDownloadBlocking(handle.tdFile.id)
+                        val alignedOffset = computeLocalAlignedOffset(localOffset, handle.spec)
+                        val effectiveLimit = computeDownloadWindowLimit(
                             localAlignedOffset = alignedOffset,
-                            windowLimit = effectiveLimit
+                            chunkSize = handle.spec.size,
+                            requestedLength = currentRequestedSpanLength,
+                            slidingWindowBytes = slidingWindowBytes
                         )
-                    } catch (interrupted: InterruptedIOException) {
-                        throw interrupted
-                    } catch (_renewErr: Exception) {
                         try {
-                            redeliverChunkHandleAndRestartDownload(handle, alignedOffset)
+                            renewExpiredFileReferenceAndRestartDownload(
+                                handle = handle,
+                                localAlignedOffset = alignedOffset,
+                                windowLimit = effectiveLimit
+                            )
                         } catch (interrupted: InterruptedIOException) {
                             throw interrupted
-                        } catch (botNotStarted: BotChatNotStartedException) {
-                            throw botNotStarted
-                        } catch (_redeliverErr: Exception) {
-                            startSlidingWindowDownload(handle, alignedOffset)
+                        } catch (_renewErr: Exception) {
+                            if (tdLibManager.isOfflineOrReconnecting()) {
+                                handle.lastProgressAtMs = System.currentTimeMillis()
+                                continue
+                            }
+                            try {
+                                redeliverChunkHandleAndRestartDownload(handle, alignedOffset)
+                            } catch (interrupted: InterruptedIOException) {
+                                throw interrupted
+                            } catch (botNotStarted: BotChatNotStartedException) {
+                                throw botNotStarted
+                            } catch (offlineErr: NetworkOfflineException) {
+                                throw offlineErr
+                            } catch (_redeliverErr: Exception) {
+                                startSlidingWindowDownload(handle, alignedOffset)
+                            }
                         }
+                        continue
                     }
-                    continue
                 }
 
                 // Wait on fileUpdateMonitor for up to UPDATE_WAIT_POLL_SLICE_MS
@@ -1718,6 +1767,12 @@ class AesCtrMultiChunkDataSource(
             } catch (interrupted: InterruptedIOException) {
                 throw interrupted
             } catch (fallbackErr: Throwable) {
+                if (tdLibManager.isOfflineOrReconnecting()) {
+                    throw NetworkOfflineException(
+                        "Netzwerkverbindung unterbrochen – Chunk ${spec.index} konnte nicht geladen werden.",
+                        fallbackErr
+                    )
+                }
                 throw IOException(
                     "Worker-Chunk-Anfrage fehlgeschlagen (${workerBridgeError?.message}) und 0-Worker-Direkt-Kanal-Fallback " +
                         "für ${spec.uri} nicht verfügbar (${fallbackErr.message}).",
@@ -1726,6 +1781,12 @@ class AesCtrMultiChunkDataSource(
             }
         }
 
+        if (tdLibManager.isOfflineOrReconnecting()) {
+            throw NetworkOfflineException(
+                "Netzwerkverbindung unterbrochen – Chunk ${spec.index} konnte nicht geladen werden.",
+                workerBridgeError
+            )
+        }
         throw IOException(
             "Chunk ${spec.index} (${spec.uri}) konnte nicht über POST /api/stream/request-chunk aufgelöst werden: " +
                 (workerBridgeError?.message ?: "Unbekannter Fehler"),
@@ -2278,7 +2339,9 @@ class AesCtrMultiChunkDataSource(
         val wasInterrupted = Thread.interrupted()
         try {
             runBlocking(Dispatchers.IO) {
-                tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                withTimeoutOrNull(2_000L) {
+                    tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                }
             }
         } catch (_e: Exception) {
         } finally {

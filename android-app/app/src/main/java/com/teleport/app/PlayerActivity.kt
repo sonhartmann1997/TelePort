@@ -183,6 +183,8 @@ class PlayerActivity : Activity() {
 
     private var keepScreenOnActive: Boolean = false
     private var userChangedTextTrackManually: Boolean = false
+    private var waitingForNetworkReconnect: Boolean = false
+    private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -245,6 +247,20 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private val retryAfterNetworkReconnectRunnable = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        if (!waitingForNetworkReconnect) return@Runnable
+        waitingForNetworkReconnect = false
+        shouldPlayWhenReady = true
+        Toast.makeText(
+            this@PlayerActivity,
+            "Netzwerk wiederhergestellt – Wiedergabe wird fortgesetzt…",
+            Toast.LENGTH_SHORT
+        ).show()
+        releaseMediaSessionAndPlayerInOnStop()
+        initializeExoPlayerAndMediaSession()
+    }
+
     // =========================================================================
     // 1. Lifecycle: `onCreate`, `onStart`, `onStop` (Immediate Decoder Release!) & `onDestroy`
     // =========================================================================
@@ -283,6 +299,16 @@ class PlayerActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        unregisterNetworkRestoredListener?.invoke()
+        unregisterNetworkRestoredListener = tdLibManager.registerNetworkRestoredListener {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (waitingForNetworkReconnect) {
+                    mainHandler.removeCallbacks(retryAfterNetworkReconnectRunnable)
+                    retryAfterNetworkReconnectRunnable.run()
+                }
+            }
+        }
         initializeExoPlayerAndMediaSession()
         mainHandler.removeCallbacks(periodicProgressTickRunnable)
         mainHandler.postDelayed(periodicProgressTickRunnable, PROGRESS_LOCAL_SAVE_INTERVAL_MS)
@@ -300,6 +326,10 @@ class PlayerActivity : Activity() {
      *      single 4K hardware decoder slot is freed on app switch / Home button press.
      */
     override fun onStop() {
+        waitingForNetworkReconnect = false
+        mainHandler.removeCallbacks(retryAfterNetworkReconnectRunnable)
+        unregisterNetworkRestoredListener?.invoke()
+        unregisterNetworkRestoredListener = null
         mainHandler.removeCallbacks(periodicProgressTickRunnable)
         mainHandler.removeCallbacks(hudUpdateRunnable)
         mainHandler.removeCallbacks(hideHudRunnable)
@@ -668,6 +698,35 @@ class PlayerActivity : Activity() {
                 .firstOrNull()
             if (botNotStarted != null) {
                 showBotChatNotStartedDialog(botNotStarted)
+                showHudOverlay(autoHide = false)
+                return
+            }
+
+            // Netzwerktrennung: NICHT offline durch alle Ersatzquellen rotieren & sperren,
+            // sondern Position merken und automatisch fortsetzen, sobald Netz/TDLib wieder verbunden ist!
+            val isOfflineError = generateSequence<Throwable>(error) { it.cause }
+                .any { it is NetworkOfflineException } || tdLibManager.isOfflineOrReconnecting()
+            if (isOfflineError) {
+                exoPlayer?.let { p ->
+                    val pos = p.currentPosition
+                    if (pos > 0L) currentPositionMs = pos
+                }
+                val alreadyWaiting = waitingForNetworkReconnect
+                waitingForNetworkReconnect = true
+                bufferingSpinner.visibility = View.VISIBLE
+                if (!tdLibManager.isOfflineOrReconnecting()) {
+                    // Race-Guard: Falls das Netz bereits kurz vor onPlayerError zurückkam,
+                    // hat der networkRestoredListener evtl. schon gefeuert -> verzögerten Auto-Resume anstoßen!
+                    mainHandler.removeCallbacks(retryAfterNetworkReconnectRunnable)
+                    mainHandler.postDelayed(retryAfterNetworkReconnectRunnable, 1_500L)
+                }
+                if (!alreadyWaiting) {
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        "Netzwerkverbindung unterbrochen – Wiedergabe wird automatisch fortgesetzt, sobald das Netz zurück ist…",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 showHudOverlay(autoHide = false)
                 return
             }

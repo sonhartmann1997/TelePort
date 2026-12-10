@@ -21,9 +21,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
@@ -37,6 +39,7 @@ import java.io.IOException
 import java.security.KeyStore
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -49,7 +52,6 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 import kotlin.math.ceil
 
 /**
@@ -107,6 +109,7 @@ class TdLibManager private constructor(
         const val RING_BUFFER_TTL_MS = 60_000L
         private const val RING_BUFFER_MAX_ENTRIES = 256
         private const val DEFAULT_TAG_AWAIT_TIMEOUT_MS = 3_500L
+        private const val DEFAULT_RPC_TIMEOUT_MS = 20_000L
         private const val STALE_CACHE_FILE_MAX_AGE_MS = 15 * 60 * 1000L // 15 minutes
         const val BOT_API_MSG_ID_SHIFT = 20
         val PROPAGATION_RETRY_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
@@ -278,6 +281,35 @@ class TdLibManager private constructor(
     private val networkCallbackRegistered = AtomicBoolean(false)
     private val lastActiveNetworkHandle = AtomicLong(0L)
     private val loggedInTgUserId = AtomicLong(0L)
+    private val isDefaultNetworkOnline = AtomicBoolean(true)
+
+    @Volatile
+    private var latestConnectionState: TdApi.ConnectionState? = null
+    private val networkRestoredListeners = CopyOnWriteArraySet<() -> Unit>()
+
+    fun isOfflineOrReconnecting(): Boolean {
+        if (!isDefaultNetworkOnline.get()) return true
+        val conn = latestConnectionState ?: return false
+        return conn is TdApi.ConnectionStateWaitingForNetwork ||
+            conn is TdApi.ConnectionStateConnecting ||
+            conn is TdApi.ConnectionStateConnectingToProxy
+    }
+
+    fun registerNetworkRestoredListener(listener: () -> Unit): () -> Unit {
+        networkRestoredListeners.add(listener)
+        return {
+            networkRestoredListeners.remove(listener)
+        }
+    }
+
+    private fun notifyNetworkRestoredListeners() {
+        for (listener in networkRestoredListeners) {
+            try {
+                listener()
+            } catch (_e: Exception) {
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 1. Strict Fire-TV Path Separation
@@ -670,20 +702,20 @@ class TdLibManager private constructor(
     }
 
     private suspend fun sendOnClientSuspend(client: Client, query: TdApi.Function<*>): TdApi.Object? {
-        return suspendCoroutine { cont ->
+        return suspendCancellableCoroutine { cont ->
             val resumed = AtomicBoolean(false)
             try {
                 client.send(query, { obj ->
-                    if (resumed.compareAndSet(false, true)) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
                         cont.resume(obj)
                     }
                 }, { err ->
-                    if (resumed.compareAndSet(false, true)) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
                         cont.resumeWithException(err ?: IOException("TDLib Fehler"))
                     }
                 })
             } catch (e: Exception) {
-                if (resumed.compareAndSet(false, true)) {
+                if (resumed.compareAndSet(false, true) && cont.isActive) {
                     cont.resumeWithException(e)
                 }
             }
@@ -718,6 +750,17 @@ class TdLibManager private constructor(
         when (obj) {
             is TdApi.UpdateAuthorizationState -> {
                 handleAuthorizationState(obj.authorizationState)
+            }
+
+            is TdApi.UpdateConnectionState -> {
+                val prev = latestConnectionState
+                latestConnectionState = obj.state
+                val wasDisconnected = prev is TdApi.ConnectionStateWaitingForNetwork ||
+                    prev is TdApi.ConnectionStateConnecting ||
+                    prev is TdApi.ConnectionStateConnectingToProxy
+                if (obj.state is TdApi.ConnectionStateReady && wasDisconnected) {
+                    notifyNetworkRestoredListeners()
+                }
             }
 
             is TdApi.UpdateNewMessage -> {
@@ -2280,41 +2323,56 @@ class TdLibManager private constructor(
     fun registerNetworkCallback() {
         if (!networkCallbackRegistered.compareAndSet(false, true)) return
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        isDefaultNetworkOnline.set(resolveTdNetworkType() !is TdApi.NetworkTypeNone)
         try {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-
-            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+            val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         network.networkHandle
                     } else {
                         network.hashCode().toLong()
                     }
+                    val wasOffline = !isDefaultNetworkOnline.getAndSet(true)
                     val prevHandle = lastActiveNetworkHandle.getAndSet(handle)
-                    if (prevHandle != 0L && prevHandle != handle) {
-                        // Network switched: evict stale sockets from OkHttp ConnectionPool
+                    if (wasOffline || (prevHandle != 0L && prevHandle != handle)) {
+                        // Network switched or recovered: evict stale sockets from OkHttp ConnectionPool
                         try {
                             authClient.httpClient.connectionPool.evictAll()
                         } catch (_e: Exception) {
                         }
                     }
                     applyCurrentNetworkTypeToTdLib()
+                    if (wasOffline || (prevHandle != 0L && prevHandle != handle)) {
+                        notifyNetworkRestoredListeners()
+                    }
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val wasOffline = !isDefaultNetworkOnline.getAndSet(hasInternet)
                     applyCurrentNetworkTypeToTdLib(networkCapabilities)
+                    if (wasOffline && hasInternet) {
+                        notifyNetworkRestoredListeners()
+                    }
                 }
 
                 override fun onLost(network: Network) {
+                    isDefaultNetworkOnline.set(false)
                     try {
                         authClient.httpClient.connectionPool.evictAll()
                     } catch (_e: Exception) {
                     }
-                    applyCurrentNetworkTypeToTdLib()
+                    applyExplicitNetworkTypeToTdLib(TdApi.NetworkTypeNone())
                 }
-            })
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(request, callback)
+            }
         } catch (_e: Exception) {
             networkCallbackRegistered.set(false)
         }
@@ -2351,13 +2409,18 @@ class TdLibManager private constructor(
         }
     }
 
-    private fun applyCurrentNetworkTypeToTdLib(explicitCaps: NetworkCapabilities? = null) {
+    private fun applyExplicitNetworkTypeToTdLib(netType: TdApi.NetworkType) {
         val client = tdClient ?: return
-        val netType = resolveTdNetworkType(explicitCaps)
         try {
             client.send(TdApi.SetNetworkType(netType), { })
         } catch (_e: Exception) {
         }
+    }
+
+    private fun applyCurrentNetworkTypeToTdLib(explicitCaps: NetworkCapabilities? = null) {
+        val netType = resolveTdNetworkType(explicitCaps)
+        isDefaultNetworkOnline.set(netType !is TdApi.NetworkTypeNone)
+        applyExplicitNetworkTypeToTdLib(netType)
     }
 
     /**
@@ -2521,7 +2584,8 @@ class TdLibManager private constructor(
     @Suppress("UNCHECKED_CAST")
     suspend fun <T : TdApi.Object> executeTdFunction(
         function: TdApi.Function<*>,
-        methodKey: String = function.javaClass.simpleName
+        methodKey: String = function.javaClass.simpleName,
+        timeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS
     ): T {
         val waitMs = getRemainingFloodWaitMs(methodKey)
         if (waitMs > 0L) {
@@ -2539,53 +2603,77 @@ class TdLibManager private constructor(
         val activeClient = tdClient
             ?: throw IllegalStateException("TDLib-Singleton ist noch nicht gestartet.")
 
-        return suspendCoroutine { cont ->
-            activeClient.send(function) { result ->
-                when (result) {
-                    is TdApi.Error -> {
-                        val unblockAt = RecordFloodWaitIfApplicable(methodKey, result.code, result.message.orEmpty())
-                        if (isDatabaseBrokenError(result.code, result.message.orEmpty())) {
-                            scope.launch { recoverFromBrokenDatabaseAndRestart() }
-                        }
-                        if (unblockAt > 0L) {
-                            val rem = maxOf(0L, unblockAt - System.currentTimeMillis())
-                            cont.resumeWithException(
-                                TdLibFloodWaitException(
-                                    methodKey = methodKey,
-                                    retryAfterMs = rem,
-                                    unblockAtEpochMs = unblockAt
+        suspend fun invokeCancellable(): T = suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            try {
+                activeClient.send(function, { result ->
+                    if (!resumed.compareAndSet(false, true) || !cont.isActive) return@send
+                    when (result) {
+                        is TdApi.Error -> {
+                            val unblockAt = RecordFloodWaitIfApplicable(methodKey, result.code, result.message.orEmpty())
+                            if (isDatabaseBrokenError(result.code, result.message.orEmpty())) {
+                                scope.launch { recoverFromBrokenDatabaseAndRestart() }
+                            }
+                            if (unblockAt > 0L) {
+                                val rem = maxOf(0L, unblockAt - System.currentTimeMillis())
+                                cont.resumeWithException(
+                                    TdLibFloodWaitException(
+                                        methodKey = methodKey,
+                                        retryAfterMs = rem,
+                                        unblockAtEpochMs = unblockAt
+                                    )
                                 )
-                            )
-                        } else {
-                            cont.resumeWithException(
-                                TdLibRpcException(
-                                    code = result.code,
-                                    message = result.message ?: "Unbekannter TDLib-Fehler"
+                            } else {
+                                cont.resumeWithException(
+                                    TdLibRpcException(
+                                        code = result.code,
+                                        message = result.message ?: "Unbekannter TDLib-Fehler"
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }
 
-                    null -> {
-                        cont.resumeWithException(
-                            TdLibRpcException(code = -1, message = "Leere TDLib-Antwort für $methodKey")
-                        )
-                    }
-
-                    else -> {
-                        try {
-                            cont.resume(result as T)
-                        } catch (castErr: ClassCastException) {
+                        null -> {
                             cont.resumeWithException(
-                                TdLibRpcException(
-                                    code = -2,
-                                    message = "Unerwarteter TDLib-Rückgabetyp ${result.javaClass.simpleName} für $methodKey"
-                                )
+                                TdLibRpcException(code = -1, message = "Leere TDLib-Antwort für $methodKey")
                             )
                         }
+
+                        else -> {
+                            try {
+                                cont.resume(result as T)
+                            } catch (castErr: ClassCastException) {
+                                cont.resumeWithException(
+                                    TdLibRpcException(
+                                        code = -2,
+                                        message = "Unerwarteter TDLib-Rückgabetyp ${result.javaClass.simpleName} für $methodKey"
+                                    )
+                                )
+                            }
+                        }
                     }
+                }, { err ->
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resumeWithException(err ?: IOException("TDLib Fehler bei $methodKey"))
+                    }
+                })
+            } catch (sendErr: Exception) {
+                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resumeWithException(sendErr)
                 }
             }
+        }
+
+        return if (timeoutMs > 0L) {
+            try {
+                withTimeout(timeoutMs) {
+                    invokeCancellable()
+                }
+            } catch (timeoutErr: kotlinx.coroutines.TimeoutCancellationException) {
+                throw IOException("TDLib RPC Timeout (${timeoutMs}ms) für $methodKey", timeoutErr)
+            }
+        } else {
+            invokeCancellable()
         }
     }
 
