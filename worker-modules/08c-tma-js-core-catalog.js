@@ -40,12 +40,18 @@
             h.className = "tp-overlay-title";
             h.style.color = "#f87171";
             h.textContent = "HTTPS-Verbindung erforderlich";
+            const dismissGuard = function() {
+              backdrop.remove();
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+            };
             const closeBtn = document.createElement("button");
+            closeBtn.id = "tpSecureCtxDismissBtn";
             closeBtn.type = "button";
             closeBtn.className = "btn close-slate";
             closeBtn.style.cssText = "padding:5px 10px;font-size:12px";
             closeBtn.textContent = "✕ Schließen";
-            closeBtn.addEventListener("click", function() { backdrop.remove(); });
+            closeBtn.addEventListener("click", dismissGuard);
             header.appendChild(h);
             header.appendChild(closeBtn);
             const p = document.createElement("p");
@@ -65,13 +71,13 @@
             btn.type = "button";
             btn.className = "btn";
             btn.textContent = "Verstanden";
-            btn.addEventListener("click", function() { backdrop.remove(); });
+            btn.addEventListener("click", dismissGuard);
             actions.appendChild(btn);
             card.appendChild(header);
             card.appendChild(p);
             card.appendChild(actions);
             backdrop.appendChild(card);
-            backdrop.addEventListener("click", function(ev) { if (ev.target === backdrop) backdrop.remove(); });
+            backdrop.addEventListener("click", function(ev) { if (ev.target === backdrop) dismissGuard(); });
             document.body.appendChild(backdrop);
           };
           if (document.body) renderWarn();
@@ -281,6 +287,16 @@
 
       function hasAnyTelePortBackTargetClient() {
         try {
+          if (
+            document.getElementById("tpSecureContextGuardModal") ||
+            document.getElementById("tpEmergencyVaultConfigOverlay") ||
+            document.getElementById("tpMtprotoLoginModalOverlay") ||
+            document.getElementById("tpBotNotStartedModal") ||
+            document.getElementById("tpVaultOpenBrowserModal") ||
+            document.getElementById("tpWebCodecHintOverlay") ||
+            document.getElementById("tpWebStreamPlayerOverlay") ||
+            document.getElementById("tpV1KeyringModalOverlay")
+          ) return true;
           const detailStage = document.getElementById("detailHeroStageEl");
           const heroStage = document.getElementById("heroStageEl");
           if (
@@ -2086,6 +2102,9 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
         if (activeCustomDialogResolver) {
           const fn = activeCustomDialogResolver;
           activeCustomDialogResolver = null;
@@ -2094,15 +2113,22 @@
         if (lastCustomDialogTriggerEl && document.body.contains(lastCustomDialogTriggerEl) && typeof jumpSpatialFocus === "function") {
           const restoreEl = lastCustomDialogTriggerEl;
           lastCustomDialogTriggerEl = null;
-          setTimeout(() => jumpSpatialFocus(restoreEl, false), 20);
+          setTimeout(() => {
+            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+          }, 20);
         }
       }
 
       function showCustomConfirm(messageText, confirmLabel = "✅ Bestätigen") {
+        if (activeCustomDialogResolver) {
+          const staleResolve = activeCustomDialogResolver;
+          activeCustomDialogResolver = null;
+          try { staleResolve(false); } catch (_e) {}
+        }
         return new Promise((resolve) => {
           activeCustomDialogResolver = resolve;
           const root = document.getElementById("customDialogRoot");
-          if (!root) { resolve(true); return; }
+          if (!root) { activeCustomDialogResolver = null; resolve(true); return; }
           const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
           if (curEl && curEl !== document.body && !root.contains(curEl)) {
             lastCustomDialogTriggerEl = curEl;
@@ -2124,6 +2150,9 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
           setTimeout(() => {
             const okBtn = document.getElementById("customConfirmOkBtn");
             if (okBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(okBtn, false);
@@ -2133,10 +2162,15 @@
       }
 
       function showCustomPrompt(titleText, defaultValue = "") {
+        if (activeCustomDialogResolver) {
+          const staleResolve = activeCustomDialogResolver;
+          activeCustomDialogResolver = null;
+          try { staleResolve(null); } catch (_e) {}
+        }
         return new Promise((resolve) => {
           activeCustomDialogResolver = resolve;
           const root = document.getElementById("customDialogRoot");
-          if (!root) { resolve(defaultValue || null); return; }
+          if (!root) { activeCustomDialogResolver = null; resolve(defaultValue || null); return; }
           const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
           if (curEl && curEl !== document.body && !root.contains(curEl)) {
             lastCustomDialogTriggerEl = curEl;
@@ -2157,9 +2191,17 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
           setTimeout(() => {
             const inp = document.getElementById("customPromptInp");
-            if (inp) { inp.focus(); inp.select(); }
+            if (inp) {
+              if (typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+                jumpSpatialFocus(inp, false);
+              }
+              try { inp.focus({ preventScroll: true }); inp.select(); } catch (_e) {}
+            }
           }, 40);
         });
       }
@@ -3308,9 +3350,45 @@
         }
       }
 
+      let _lastAccountModalTriggerEl = null;
+
+      function closeAccountModalClient(restoreFocus = true) {
+        if (typeof stopBotCodePollClient === "function") {
+          stopBotCodePollClient();
+        }
+        const m = document.getElementById("modalRoot");
+        if (m) m.innerHTML = "";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (restoreFocus && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+          const restoreEl = _lastAccountModalTriggerEl;
+          _lastAccountModalTriggerEl = null;
+          setTimeout(() => {
+            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+          }, 20);
+        } else if (!restoreFocus) {
+          _lastAccountModalTriggerEl = null;
+        }
+      }
+
       function openAccountModal() {
         const m = document.getElementById("modalRoot");
         if (!m) return;
+        const alreadyAccountOpen = Boolean(m.querySelector("#accountModalCloseBtn"));
+        if (!alreadyAccountOpen) {
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+          if (curEl && curEl !== document.body && !m.contains(curEl)) {
+            _lastAccountModalTriggerEl = curEl;
+          }
+          if (m.querySelector(".modal-backdrop")) {
+            if (typeof stopDetailBackgroundVideoTeaserClient === "function") stopDetailBackgroundVideoTeaserClient();
+            if (document.body) document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
+          }
+        }
         const isAuth = Boolean(state.isAuthenticated && state.authUser);
         const u = state.authUser || {};
         const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && u.hasPasswordAccount));
@@ -3341,7 +3419,7 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                 '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("settings", "ui-ico-sm") + 'Passwort &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
-                (u.isAdmin ? '<button class="btn amber" onclick="document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
+                (u.isAdmin ? '<button class="btn amber" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
               '</div>' +
               '<button class="btn danger" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
@@ -3487,17 +3565,20 @@
           '</div>';
         }
 
-        m.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this){stopBotCodePollClient();this.parentElement.innerHTML=\\'\\';if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache();}">' +
+        m.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
           '<div class="tp-overlay-card is-wide">' +
             '<div class="tp-overlay-header">' +
               '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
-              '<button type="button" id="accountModalCloseBtn" class="btn close-slate" onclick="stopBotCodePollClient();document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache();">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+              '<button type="button" id="accountModalCloseBtn" class="btn close-slate" onclick="closeAccountModalClient(true)">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
             '</div>' +
             bodyHtml +
           '</div>' +
         '</div>';
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
         }
 
         if (typeof refreshServerTgApiConfigStatusClient === "function") {
@@ -3510,6 +3591,11 @@
             const uInp = document.getElementById("loginUsernameInp");
             if (uInp) uInp.focus();
           }, 40);
+        } else if (isTvDev && !alreadyAccountOpen) {
+          setTimeout(() => {
+            const targetBtn = m.querySelector(".tp-overlay-card .btn.green, #accountModalCloseBtn");
+            if (targetBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(targetBtn, false);
+          }, 30);
         }
       }
 
@@ -4906,6 +4992,10 @@
         }
         const heroStageEl = document.getElementById("heroStageEl");
         const m = document.getElementById("modalRoot");
+        if (m && m.querySelector("#accountModalCloseBtn") && typeof closeAccountModalClient === "function") {
+          closeAccountModalClient(true);
+          return;
+        }
         if ((!m || !m.firstElementChild) && heroStageEl && heroStageEl.classList.contains("is-trailer-foreground-mode") && typeof exitHeroForegroundTrailerModeClient === "function") {
           exitHeroForegroundTrailerModeClient();
           return;
@@ -4938,6 +5028,9 @@
           stopBotCodePollClient();
         }
         if (m) m.innerHTML = "";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (state) state.activeDetails = null;
         if (typeof activeSeasonCacheEpisodes !== "undefined") activeSeasonCacheEpisodes = [];
         if (typeof activeSeasonCacheSeriesId !== "undefined") activeSeasonCacheSeriesId = null;

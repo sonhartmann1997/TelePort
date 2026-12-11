@@ -2171,10 +2171,10 @@
         if (pyEl) pyEl.textContent = snippets.pyCmd;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        if (typeof focusSpatialElement === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+        if (typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
           setTimeout(() => {
             const closeBtn = document.getElementById("howToLargeJsonCloseBtn");
-            if (closeBtn) focusSpatialElement(closeBtn);
+            if (closeBtn) jumpSpatialFocus(closeBtn, false);
           }, 40);
         }
       }

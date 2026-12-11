@@ -794,9 +794,15 @@
           manualNoTmdbLivePreviewTimer = null;
         }
         const el = document.getElementById("manualNoTmdbConfirmModalOverlay");
-        if (el) el.style.display = "none";
+        if (el) el.remove();
         activeManualNoTmdbContext = null;
         manualNoTmdbQueueState.active = false;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
       }
 
       function toggleManualNoTmdbSeriesFieldsClient() {
@@ -1015,6 +1021,12 @@
         const isQueueActive = Boolean(manualNoTmdbQueueState.active);
 
         overlay.style.display = "flex";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
         overlay.innerHTML =
           '<div class="tp-overlay-card is-wide" style="max-width:560px">' +
             '<div class="tp-overlay-header" style="align-items:flex-start">' +

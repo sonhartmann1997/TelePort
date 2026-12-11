@@ -7463,13 +7463,29 @@
         statusMsg: ""
       };
 
+      let _tpV1ModalOpen = false;
+      let _tpV1ModalTriggerEl = null;
+
       async function openTeleportV1KeyringModalClient(initialTab = "devices", prefillPairCode = "") {
-        _tpV1ModalState.tab = initialTab || "devices";
+        const wasOpen = Boolean(_tpV1ModalOpen && document.getElementById("tpV1KeyringModalOverlay"));
+        if (!wasOpen) {
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+          if (curEl && curEl !== document.body) {
+            _tpV1ModalTriggerEl = curEl;
+          }
+        }
+        _tpV1ModalOpen = true;
+        const nextTab = prefillPairCode ? "pair_phone" : (initialTab || "devices");
+        if (nextTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
+          window.TelePortKeyring.stopNewDevicePairingPoll();
+        }
+        _tpV1ModalState.tab = nextTab;
         _tpV1ModalState.statusMsg = "";
-        renderTeleportV1KeyringModalDom(true);
+        renderTeleportV1KeyringModalDom({ create: true, autoFocus: !wasOpen, focusKey: "tab:" + nextTab });
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
         if (prefillPairCode) {
-          _tpV1ModalState.tab = "pair_phone";
-          renderTeleportV1KeyringModalDom();
           await runTpV1PhoneLookupClient(prefillPairCode);
           return;
         }
@@ -7482,8 +7498,24 @@
         }
       }
 
-      function closeTeleportV1KeyringModalClient() {
-        if (window.TelePortKeyring) {
+      function switchTpV1KeyringTabClient(nextTab) {
+        if (!_tpV1ModalOpen) return;
+        if (nextTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
+          window.TelePortKeyring.stopNewDevicePairingPoll();
+        }
+        _tpV1ModalState.tab = nextTab || "devices";
+        _tpV1ModalState.statusMsg = "";
+        renderTeleportV1KeyringModalDom({ focusKey: "tab:" + _tpV1ModalState.tab });
+        if (_tpV1ModalState.tab === "devices") {
+          refreshTpV1MyDevicesClient();
+        } else if (_tpV1ModalState.tab === "pair_tv") {
+          startTpV1TvPairingModeClient();
+        }
+      }
+
+      function closeTeleportV1KeyringModalClient(restoreFocus = true) {
+        _tpV1ModalOpen = false;
+        if (window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           window.TelePortKeyring.stopNewDevicePairingPoll();
         }
         const el = document.getElementById("tpV1KeyringModalOverlay");
@@ -7491,21 +7523,52 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (restoreFocus && _tpV1ModalTriggerEl && document.body.contains(_tpV1ModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+          const restoreEl = _tpV1ModalTriggerEl;
+          _tpV1ModalTriggerEl = null;
+          setTimeout(() => {
+            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+          }, 20);
+        } else if (!restoreFocus) {
+          _tpV1ModalTriggerEl = null;
+        }
       }
 
       function copyTpV1TextClient(rawText, toastLabel = "Kopiert") {
         const str = String(rawText || "").trim();
         if (!str) return;
+        const execCopyFallback = () => {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = str;
+            ta.setAttribute("readonly", "readonly");
+            ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, str.length);
+            const ok = Boolean(document.execCommand && document.execCommand("copy"));
+            ta.remove();
+            if (ok) {
+              showHudToast("✅ " + toastLabel + " in die Zwischenablage kopiert.");
+              return true;
+            }
+          } catch (_e) {}
+          showHudToast("⚠️ Zwischenablage blockiert – bitte manuell markieren & kopieren.");
+          return false;
+        };
         try {
           if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
             navigator.clipboard.writeText(str).then(
               () => showHudToast("✅ " + toastLabel + " in die Zwischenablage kopiert."),
-              () => showHudToast("⚠️ Kopieren blockiert – bitte manuell markieren.")
+              () => execCopyFallback()
             );
             return;
           }
         } catch (_e) {}
-        showHudToast("⚠️ Zwischenablage nicht verfügbar – bitte manuell kopieren.");
+        execCopyFallback();
       }
 
       async function refreshTpV1MyDevicesClient() {
@@ -7545,7 +7608,7 @@
       }
 
       async function startTpV1TvPairingModeClient() {
-        if (!window.TelePortKeyring) return;
+        if (!window.TelePortKeyring || !_tpV1ModalOpen) return;
         _tpV1ModalState.tab = "pair_tv";
         _tpV1ModalState.statusMsg = "⏳ Erzeuge 8-stelligen Kopplungscode & Ed25519-TP_ENC_BIND-Signatur...";
         renderTeleportV1KeyringModalDom();
@@ -7559,13 +7622,19 @@
                 window.TelePortCatalog.bootstrap().catch(() => {});
               }
             }
-            renderTeleportV1KeyringModalDom();
+            if (_tpV1ModalOpen && _tpV1ModalState.tab === "pair_tv") {
+              renderTeleportV1KeyringModalDom();
+            }
           });
-          _tpV1ModalState.statusMsg = "";
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "pair_tv") {
+            _tpV1ModalState.statusMsg = "";
+            renderTeleportV1KeyringModalDom();
+          }
         } catch (err) {
-          _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplung konnte nicht gestartet werden.");
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "pair_tv") {
+            _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplung konnte nicht gestartet werden.");
+            renderTeleportV1KeyringModalDom();
+          }
         }
       }
 
@@ -7662,9 +7731,15 @@
         }
       }
 
-      function renderTeleportV1KeyringModalDom(shouldAutoFocus = false) {
+      function renderTeleportV1KeyringModalDom(renderOpts = false) {
+        const opts = (typeof renderOpts === "boolean")
+          ? { create: renderOpts, autoFocus: renderOpts, focusKey: "" }
+          : (renderOpts || {});
+        const allowCreate = Boolean(opts.create);
+        const shouldAutoFocus = Boolean(opts.autoFocus);
         let overlay = document.getElementById("tpV1KeyringModalOverlay");
         if (!overlay) {
+          if (!allowCreate || !_tpV1ModalOpen) return;
           overlay = document.createElement("div");
           overlay.id = "tpV1KeyringModalOverlay";
           overlay.className = "tp-overlay-backdrop";
@@ -7673,10 +7748,21 @@
           overlay.setAttribute("aria-label", "TelePort V1 Hardware-Keyring und TV-Kopplung");
           overlay.style.zIndex = "9999";
           overlay.addEventListener("click", (ev) => {
-            if (ev.target === overlay) closeTeleportV1KeyringModalClient();
+            if (ev.target === overlay) closeTeleportV1KeyringModalClient(true);
           });
           document.body.appendChild(overlay);
+        } else if (!_tpV1ModalOpen) {
+          return;
         }
+        const prevCardEl = overlay.querySelector(".tp-overlay-card");
+        const prevScrollTop = prevCardEl ? prevCardEl.scrollTop : 0;
+        const activeFocusNow = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlay.contains(currentSpatialEl))
+          ? currentSpatialEl
+          : (document.activeElement && overlay.contains(document.activeElement) ? document.activeElement : null);
+        const preservedFocusId = activeFocusNow && activeFocusNow.id ? activeFocusNow.id : "";
+        const preservedFocusKey = opts.focusKey || (activeFocusNow && activeFocusNow.getAttribute ? (activeFocusNow.getAttribute("data-tp-focus-key") || "") : "");
+        const hadFocusInsideOverlay = Boolean(activeFocusNow);
+
         const kr = window.TelePortKeyring;
         const hasHwSec = typeof window.isBotApi90SecureStorageAvailable === "function" && window.isBotApi90SecureStorageAvailable();
         const meta = kr ? kr.getMeta() : { highest_seen_key_version: 0, pinned_admin_ed25519_pubkey: "" };
@@ -7712,14 +7798,14 @@
                   '<span class="tp-overlay-badge">Key-Version v' + Number(meta.highest_seen_key_version || 1) + '</span>' +
                 '</div>' +
               '</div>' +
-              '<button type="button" id="tpV1KeyringCloseBtn" class="btn close-slate" style="flex-shrink:0" onclick="closeTeleportV1KeyringModalClient()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+              '<button type="button" id="tpV1KeyringCloseBtn" class="btn close-slate" style="flex-shrink:0" onclick="closeTeleportV1KeyringModalClient(true)">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
             '</div>' +
 
             '<div class="tp-keyring-tabs" role="tablist">' +
-              '<button type="button" role="tab" aria-selected="' + (tab === 'devices' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'devices' ? 'is-active' : '') + '" onclick="openTeleportV1KeyringModalClient(\\'devices\\')">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Geräte (' + _tpV1ModalState.myDevices.length + '/' + _tpV1ModalState.maxDevices + ')</span></button>' +
-              '<button type="button" role="tab" aria-selected="' + (tab === 'pair_phone' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_phone' ? 'is-active' : '') + '" onclick="_tpV1ModalState.tab=\\'pair_phone\\';renderTeleportV1KeyringModalDom()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>TV freigeben</span></button>' +
-              '<button type="button" role="tab" aria-selected="' + (tab === 'pair_tv' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_tv' ? 'is-active' : '') + '" onclick="startTpV1TvPairingModeClient()">' + uiIcoClient("link", "ui-ico-xs") + '<span>Code erzeugen</span></button>' +
-              '<button type="button" role="tab" aria-selected="' + (tab === 'recovery' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'recovery' ? 'is-active' : '') + '" onclick="_tpV1ModalState.tab=\\'recovery\\';renderTeleportV1KeyringModalDom()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Backup</span></button>' +
+              '<button type="button" role="tab" data-tp-focus-key="tab:devices" aria-selected="' + (tab === 'devices' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'devices' ? 'is-active' : '') + '" onclick="switchTpV1KeyringTabClient(\\'devices\\')">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Geräte (' + _tpV1ModalState.myDevices.length + '/' + _tpV1ModalState.maxDevices + ')</span></button>' +
+              '<button type="button" role="tab" data-tp-focus-key="tab:pair_phone" aria-selected="' + (tab === 'pair_phone' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_phone' ? 'is-active' : '') + '" onclick="switchTpV1KeyringTabClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>TV freigeben</span></button>' +
+              '<button type="button" role="tab" data-tp-focus-key="tab:pair_tv" aria-selected="' + (tab === 'pair_tv' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_tv' ? 'is-active' : '') + '" onclick="switchTpV1KeyringTabClient(\\'pair_tv\\')">' + uiIcoClient("link", "ui-ico-xs") + '<span>Code erzeugen</span></button>' +
+              '<button type="button" role="tab" data-tp-focus-key="tab:recovery" aria-selected="' + (tab === 'recovery' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'recovery' ? 'is-active' : '') + '" onclick="switchTpV1KeyringTabClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-xs") + '<span>Backup</span></button>' +
             '</div>' +
 
             (statusMsgText ? (
@@ -7775,7 +7861,7 @@
                     '<div class="tp-v1-sas-code-box">' + esc(lk.sas_code) + '</div>' +
                     '<div class="tp-overlay-actions" style="justify-content:center;margin-top:4px">' +
                       '<button type="button" class="btn green" style="padding:9px 16px;font-size:13px" onclick="confirmTpV1SasAndCommitClient()">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ja, Schlüssel übertragen</span></button>' +
-                      '<button type="button" class="btn danger" onclick="_tpV1ModalState.phoneLookupResult=null;renderTeleportV1KeyringModalDom()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Abbrechen</span></button>' +
+                      '<button type="button" class="btn danger" onclick="_tpV1ModalState.phoneLookupResult=null;renderTeleportV1KeyringModalDom({focusKey:\\'tab:pair_phone\\'})">' + uiIcoClient("x", "ui-ico-sm") + '<span>Abbrechen</span></button>' +
                     '</div>' +
                   '</div>'
                 ) : '') +
@@ -7839,20 +7925,35 @@
             )) +
 
             '<div class="tp-keyring-footer">' +
-              '<button type="button" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="closeTeleportV1KeyringModalClient();if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
-              '<button type="button" class="btn close-slate" style="font-size:11.5px;padding:6px 12px" onclick="closeTeleportV1KeyringModalClient()">Fertig</button>' +
+              '<button type="button" id="tpV1KeyringTgApiBtn" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
+              '<button type="button" id="tpV1KeyringDoneBtn" class="btn close-slate" style="font-size:11.5px;padding:6px 12px" onclick="closeTeleportV1KeyringModalClient(true)">Fertig</button>' +
             '</div>' +
           '</div>';
 
+        const nextCardEl = overlay.querySelector(".tp-overlay-card");
+        if (nextCardEl && prevScrollTop > 0 && !opts.focusKey) {
+          nextCardEl.scrollTop = prevScrollTop;
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (shouldAutoFocus) {
+        const hasDialogAbove = Boolean(document.getElementById("customDialogRoot")?.firstElementChild);
+        if (!hasDialogAbove && (shouldAutoFocus || hadFocusInsideOverlay || Boolean(opts.focusKey))) {
           setTimeout(() => {
-            const targetEl = overlay.querySelector(".tp-keyring-tab.is-active, #tpV1KeyringCloseBtn");
-            if (targetEl && typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+            if (!_tpV1ModalOpen || !document.body.contains(overlay)) return;
+            if (document.getElementById("customDialogRoot")?.firstElementChild) return;
+            const targetEl =
+              (preservedFocusKey && overlay.querySelector('[data-tp-focus-key="' + preservedFocusKey + '"]')) ||
+              (preservedFocusId && document.getElementById(preservedFocusId)) ||
+              overlay.querySelector(".tp-keyring-tab.is-active, #tpV1KeyringCloseBtn");
+            if (!targetEl) return;
+            const useSpatial = typeof jumpSpatialFocus === "function" && (
+              (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient()) ||
+              (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive)
+            );
+            if (useSpatial) {
               jumpSpatialFocus(targetEl, false);
-            } else if (targetEl && typeof targetEl.focus === "function") {
+            } else if (typeof targetEl.focus === "function") {
               try { targetEl.focus({ preventScroll: true }); } catch (_e) {}
             }
           }, 20);
@@ -7861,6 +7962,7 @@
 
       if (typeof window !== "undefined") {
         window.openTeleportV1KeyringModalClient = openTeleportV1KeyringModalClient;
+        window.switchTpV1KeyringTabClient = switchTpV1KeyringTabClient;
         window.closeTeleportV1KeyringModalClient = closeTeleportV1KeyringModalClient;
         window.copyTpV1TextClient = copyTpV1TextClient;
         window.refreshTpV1MyDevicesClient = refreshTpV1MyDevicesClient;

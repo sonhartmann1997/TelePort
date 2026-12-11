@@ -36,6 +36,20 @@
         return Boolean(el && el.style.display && el.style.display !== "none");
       }
 
+      function getTopTpVaultOverlayClient() {
+        return (
+          document.getElementById("tpSecureContextGuardModal") ||
+          document.getElementById("tpEmergencyVaultConfigOverlay") ||
+          document.getElementById("tpMtprotoLoginModalOverlay") ||
+          document.getElementById("tpBotNotStartedModal") ||
+          document.getElementById("tpVaultOpenBrowserModal") ||
+          document.getElementById("tpWebCodecHintOverlay") ||
+          document.getElementById("tpWebStreamPlayerOverlay") ||
+          document.getElementById("tpV1KeyringModalOverlay") ||
+          null
+        );
+      }
+
       function isHeroSliderBlockingCardBarClient() {
         if (typeof isUserInHeroSliderFront === "function" && isUserInHeroSliderFront()) return true;
         if (document.body) {
@@ -55,6 +69,7 @@
         );
         return Boolean(
           getActiveForegroundCinemaContextClient() ||
+          getTopTpVaultOverlayClient() ||
           (state && state.sidebarOpen) ||
           isRightOverlayOpen ||
           isManualNoTmdbModalOpenClient() ||
@@ -381,6 +396,7 @@
           elev && (elev.classList.contains("has-subpanel") || elev.classList.contains("is-hover-expanded"))
         );
         const isBlockedByOverlay = Boolean(
+          getTopTpVaultOverlayClient() ||
           (state && state.sidebarOpen) ||
           isRightOverlayOpen ||
           isManualNoTmdbModalOpenClient() ||
@@ -1226,6 +1242,28 @@
               return didMutateScroll;
             }
 
+            const tpOverlayCard = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-card") : null);
+            const tpOverlayBackdrop = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-backdrop") : null);
+            if (tpOverlayCard || tpOverlayBackdrop) {
+              if (tpOverlayCard && tpOverlayCard.scrollHeight > tpOverlayCard.clientHeight + 2) {
+                const cardRect = tpOverlayCard.getBoundingClientRect();
+                const r = el.getBoundingClientRect();
+                const topBoundary = cardRect.top + 14;
+                const botBoundary = cardRect.bottom - 14;
+                const prevTop = tpOverlayCard.scrollTop;
+                if (r.top < topBoundary) {
+                  tpOverlayCard.scrollTop += (r.top - topBoundary);
+                } else if (r.bottom > botBoundary) {
+                  tpOverlayCard.scrollTop += (r.bottom - botBoundary);
+                }
+                if (Math.abs(tpOverlayCard.scrollTop - prevTop) > 1) {
+                  invalidateSpatialTickRectCache();
+                  return true;
+                }
+              }
+              return didMutateScroll;
+            }
+
             if (acBox || dialogBox) {
               if (typeof el.scrollIntoView === "function") {
                 el.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -1976,6 +2014,7 @@
           if (isGridParent) {
             const elevHoverFast = document.getElementById("tvQuickJumpElevator");
             const hasBlockingFastOverlay = Boolean(
+              getTopTpVaultOverlayClient() ||
               (elevHoverFast && elevHoverFast.classList.contains("is-hover-expanded")) ||
               isManualNoTmdbModalOpenClient() ||
               document.getElementById("customDialogRoot")?.firstElementChild ||
@@ -2297,7 +2336,8 @@
             currentSpatialEl.closest("#subModalOverlayRoot") ||
             currentSpatialEl.closest("#personSpotlightOverlayRoot") ||
             currentSpatialEl.closest("#lightboxRoot") ||
-            currentSpatialEl.closest("#manualNoTmdbConfirmModalOverlay")
+            currentSpatialEl.closest("#manualNoTmdbConfirmModalOverlay") ||
+            currentSpatialEl.closest(".tp-overlay-backdrop")
           ))
         );
         const _curRecoveryRect = _isCurFixedOrOverlay ? null : currentSpatialEl.getBoundingClientRect();
@@ -2352,6 +2392,7 @@
         const isSidebarTopLayer = Boolean(
           state.sidebarOpen &&
           document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
+          !getTopTpVaultOverlayClient() &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
@@ -5479,6 +5520,7 @@
           !isTypingInInput &&
           state.sidebarOpen &&
           document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
+          !getTopTpVaultOverlayClient() &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
@@ -5596,6 +5638,7 @@
             elevForKeys.classList.contains("is-hover-expanded") ||
             (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))
           ) &&
+          !getTopTpVaultOverlayClient() &&
           !document.getElementById("modalRoot")?.firstElementChild &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
