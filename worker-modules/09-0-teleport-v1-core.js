@@ -12,6 +12,10 @@ const TP_V1_MAX_ACTIVE_DEVICES = 4;
 const TP_V1_MAX_REVOCATIONS_30D = 2;
 const TP_V1_PAIRING_MAX_ATTEMPTS = 10;
 const TP_V1_THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const TP_V1_MAX_JSON_BODY_BYTES = 64 * 1024;
+const TP_V1_MAX_USER_STATE_ENVELOPE_B64U = 32 * 1024;
+const TP_V1_MAX_IDEM_KEY_LEN = 128;
+const TP_V1_MAX_ID_LEN = 64;
 
 const tpV1IpRateMap = new Map();
 
@@ -378,12 +382,8 @@ async function tpV1VerifyTelegramInitData(initDataRaw, botToken) {
   }
 }
 
-function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000) {
-  const ip =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For") ||
-    "0.0.0.0";
-  const key = `${bucketKey}:${ip}`;
+function tpV1CheckScopedRateLimit(scopeKey, maxHits = 60, windowMs = 60000) {
+  const key = String(scopeKey || "default");
   const now = Date.now();
   if (tpV1IpRateMap.size >= 512) {
     for (const [k, v] of tpV1IpRateMap.entries()) {
@@ -406,6 +406,66 @@ function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000
   }
   entry.count += 1;
   return { ok: true, retryAfterSec: 0 };
+}
+
+function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000) {
+  const ip =
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For") ||
+    "0.0.0.0";
+  return tpV1CheckScopedRateLimit(`${bucketKey}:${ip}`, maxHits, windowMs);
+}
+
+function tpV1ParseNonNegInt(raw, fallback = 0) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    if (!/^\d{1,12}$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  return null;
+}
+
+function tpV1IsValidTelegramUserId(raw) {
+  return /^\d{4,20}$/.test(String(raw ?? "").trim());
+}
+
+async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_BYTES) {
+  const contentLenRaw = request.headers.get("Content-Length");
+  if (contentLenRaw !== null && String(contentLenRaw).trim() !== "") {
+    const contentLen = Number(contentLenRaw);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
+    }
+  }
+  try {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
+    }
+    if (buf.byteLength === 0) {
+      return { ok: true, status: 200, error: "", maxBytes, body: {} };
+    }
+    const text = new TextDecoder().decode(buf);
+    if (!text.trim()) {
+      return { ok: true, status: 200, error: "", maxBytes, body: {} };
+    }
+    const parsed = JSON.parse(text);
+    return {
+      ok: true,
+      status: 200,
+      error: "",
+      maxBytes,
+      body: parsed && typeof parsed === "object" ? parsed : {},
+    };
+  } catch {
+    return { ok: true, status: 200, error: "", maxBytes, body: {} };
+  }
 }
 
 function tpV1GeneratePairingCode(length = 8) {
@@ -843,14 +903,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
-  // Webhook Clone Guard: never consume the original request body on POST / or POST /webhook
+  // Webhook Pass-Through: never pre-buffer or parse POST / or POST /webhook before secret verification
   if (method === "POST" && (pathname === "/" || pathname === "/webhook" || pathname === "/webhook/")) {
-    const expectedWebhookSecret = tpV1GetWebhookSecret(env);
-    void expectedWebhookSecret;
-    try {
-      const clonedPayload = await request.clone().json();
-      void clonedPayload;
-    } catch {}
     return null;
   }
 
@@ -1019,10 +1073,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const initDataRaw = String(
       request.headers.get("X-Telegram-Init-Data") ||
         body?.initData ||
@@ -1148,10 +1209,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -1315,10 +1383,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const deviceId = String(body?.device_id || "").trim();
     const platformRaw = String(body?.platform || "android_tv").trim();
     const platform = ["web", "android_tv", "android_mobile"].includes(platformRaw)
@@ -1409,10 +1484,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -1571,10 +1653,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -1805,10 +1894,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const pairingCode = String(body?.pairing_code || "")
       .trim()
       .toUpperCase();
@@ -1963,10 +2059,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         { "Retry-After": String(chRl.retryAfterSec) }
       );
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const userHash = String(body?.user_hash || "").trim();
     const deviceId = String(body?.device_id || "").trim();
     if (!userHash || !deviceId) {
@@ -2011,10 +2114,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const challengeToken = String(body?.challenge_token || "").trim();
     const signatureB64u = String(body?.signature_b64u || body?.signature || "").trim();
     if (!challengeToken || !signatureB64u) {
@@ -2219,10 +2329,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -2547,8 +2664,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       for (const src of sourceItems) {
         if (!src || typeof src !== "object") continue;
         const tmdbId = Number(src.tmdb_id || 0);
-        const season = Math.max(0, Number(src.season || 0));
-        const episode = Math.max(0, Number(src.episode || 0));
+        const season = tpV1ParseNonNegInt(src.season, 0);
+        const episode = tpV1ParseNonNegInt(src.episode, 0);
+        if (season === null || episode === null) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SEASON_OR_EPISODE", media_id: String(src.media_id || "") },
+            400
+          );
+        }
         const mediaId = String(
           src.media_id || (season > 0 || episode > 0 ? `tv_${tmdbId}` : `m_${tmdbId}`)
         ).trim();
@@ -2659,6 +2785,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         sourcesUpserted += 1;
       }
 
+      const configuredBatchChannelAllowlist = tpV1GetConfiguredStorageChannelAllowlist(env);
       for (const chunk of activeStreamChunks) {
         if (!chunk || typeof chunk !== "object") continue;
         const sourceId = String(chunk.source_id || "").trim();
@@ -2676,8 +2803,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           tdlibMsgIdRaw % 1048576 === 0
             ? tdlibMsgIdRaw
             : botApiMsgId * 1048576;
-        const byteOffset = Math.max(0, Number(chunk.byte_offset ?? 0));
-        const byteSize = Math.max(0, Number(chunk.byte_size ?? 0));
+        const byteOffset = tpV1ParseNonNegInt(chunk.byte_offset, 0);
+        const byteSize = tpV1ParseNonNegInt(chunk.byte_size, 0);
+        if (byteOffset === null || byteSize === null) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_CHUNK_BOUNDS", source_id: sourceId },
+            400
+          );
+        }
         const sha256 = String(chunk.sha256 || "").trim();
         const createdAt = Number(chunk.created_at ?? chunk.updated_at ?? now);
         if (
@@ -2689,6 +2825,18 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           botApiMsgId <= 0
         ) {
           continue;
+        }
+        if (
+          configuredBatchChannelAllowlist.size > 0 &&
+          !configuredBatchChannelAllowlist.has(channelId)
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "FORBIDDEN_SOURCE_CHANNEL", channel_id: channelId },
+            403
+          );
         }
         nonRevStmts.push(
           rawDb
@@ -2960,6 +3108,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               .bind(uh, did, targetKeyVersion, wrapped, now)
           );
         }
+        if (stmts.length === 0) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "NO_VALID_ENVELOPES" },
+            400
+          );
+        }
         await d1BatchChunked(rawDb, stmts);
         return tpV1JsonResponse(request, url, env, {
           ok: true,
@@ -2972,8 +3129,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (phase === "commit") {
         const forceCommit = body?.force === true ? 1 : 0;
         const minWriteVersion = Number(
-          body?.min_write_key_version || targetKeyVersion
+          body?.min_write_key_version ?? targetKeyVersion
         );
+        if (
+          !Number.isInteger(minWriteVersion) ||
+          minWriteVersion < 1 ||
+          minWriteVersion > targetKeyVersion
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_MIN_WRITE_KEY_VERSION" },
+            400
+          );
+        }
         // Atomarer 2-Phase-Commit: Vollständigkeitsprüfung + monotoner system_meta-Switch + Envelope-Aktivierung in EINER D1-Transaktion
         const rotTx = await tpV1RunD1BatchWithRetry(rawDb, [
           rawDb
@@ -3057,14 +3227,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
 
-    const sinceRevision = Math.max(0, Number(url.searchParams.get("since_revision") || 0));
+    const sinceRevision = tpV1ParseNonNegInt(url.searchParams.get("since_revision"), 0) ?? 0;
     const cursorRevParam =
       url.searchParams.get("cursor_rev") ??
       url.searchParams.get("cursor_revision_id") ??
       url.searchParams.get("after_revision_id");
     const hasCursorRev = cursorRevParam !== null && String(cursorRevParam).trim() !== "";
     const rawCursorRev = hasCursorRev
-      ? Math.max(0, Number(cursorRevParam || 0))
+      ? (tpV1ParseNonNegInt(cursorRevParam, 0) ?? 0)
       : 0;
 
     const cursorIdParam =
@@ -3239,12 +3409,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     };
     const jsonString = JSON.stringify(snapshotPayload);
 
-    // Leere Delta-Antworten bei sinceRevision < catalogHeadRev oder unbestätigtem Head
+    // Leere Delta-Antworten bei boundRev < catalogHeadRev oder unbestätigtem Head
     // niemals 24h in Cloudflare caches.default / RAM einfrieren (verhindert Edge-Cache-Poisoning)!
     const safeToCacheSnapshot =
       catalogHeadRev > 0 &&
       effectiveHeadRev === catalogHeadRev &&
-      !(rows.length === 0 && sinceRevision < catalogHeadRev && !rawCursorId);
+      !(rows.length === 0 && boundRev < catalogHeadRev);
 
     if (safeToCacheSnapshot) {
       tpV1PutCatalogSnapRam(cacheKey, jsonString, responseEtag);
@@ -3316,10 +3486,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const hasSeason = url.searchParams.has("season");
-    const seasonParam = hasSeason ? Number(url.searchParams.get("season")) : -1;
-    const episodeParam = url.searchParams.has("episode")
-      ? Number(url.searchParams.get("episode"))
+    const parsedSeason = hasSeason ? tpV1ParseNonNegInt(url.searchParams.get("season"), -1) : -1;
+    const parsedEpisode = url.searchParams.has("episode")
+      ? tpV1ParseNonNegInt(url.searchParams.get("episode"), 0)
       : 0;
+    if (parsedSeason === null || parsedEpisode === null) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_SEASON_OR_EPISODE" },
+        400
+      );
+    }
+    const seasonParam = parsedSeason;
+    const episodeParam = parsedEpisode;
 
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, {
@@ -3443,17 +3624,44 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     (pathname === "/api/devices/self/delivery-target" ||
       pathname === "/api/v1/devices/self/delivery-target")
   ) {
+    const dtRl = tpV1CheckIpRateLimit(request, "delivery_target", 20, 60000);
+    if (!dtRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: dtRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(dtRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
     }
     const deviceId = String(
       caller.device_id ||
@@ -3471,6 +3679,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "DEVICE_ID_AND_DELIVERY_TG_ID_REQUIRED" },
+        400
+      );
+    }
+    if (!tpV1IsValidTelegramUserId(deliveryTgIdRaw)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DELIVERY_TG_ID" },
         400
       );
     }
@@ -3519,15 +3736,13 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const profileId =
-      String(url.searchParams.get("profile_id") || "default").trim() || "default";
-    const sinceRevision = Math.max(
-      0,
-      Number(
-        url.searchParams.get("since_revision") ||
-          url.searchParams.get("cursor_rev") ||
-          0
-      )
-    );
+      String(url.searchParams.get("profile_id") || "default").trim().slice(0, TP_V1_MAX_ID_LEN) ||
+      "default";
+    const sinceRevision =
+      tpV1ParseNonNegInt(
+        url.searchParams.get("since_revision") ?? url.searchParams.get("cursor_rev"),
+        0
+      ) ?? 0;
 
     // Beide User-State-Tabellen in einem einzigen konsistenten D1-Batch-Snapshot lesen
     if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -3624,13 +3839,40 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+    const stateRl = tpV1CheckScopedRateLimit(`user_state:${caller.user_hash}`, 120, 60000);
+    if (!stateRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: stateRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(stateRl.retryAfterSec) }
+      );
     }
 
     const isProgress = pathname.endsWith("/progress");
@@ -3640,6 +3882,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         body?.idempotency_key ||
         ""
     ).trim();
+    if (idemKey.length > TP_V1_MAX_IDEM_KEY_LEN) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_IDEMPOTENCY_KEY" },
+        400
+      );
+    }
     const idemCacheKey = idemKey
       ? `${caller.user_hash}:${isProgress ? "progress" : "watchlist"}:${idemKey}`
       : "";
@@ -3652,17 +3903,42 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const profileId = String(body?.profile_id || "default").trim() || "default";
     const mediaId = String(body?.media_id || "").trim();
-    const keyVersion = Number(body?.key_version || caller.current_key_version || 1);
+    const keyVersion = Number(body?.key_version ?? caller.current_key_version ?? 1);
     const baseRevisionId = Number(
       body?.base_revision_id ?? body?.client_base_revision_id ?? 0
     );
 
-    if (!mediaId || !Number.isInteger(baseRevisionId) || baseRevisionId < 0) {
+    if (
+      !mediaId ||
+      mediaId.length > TP_V1_MAX_ID_LEN ||
+      profileId.length > TP_V1_MAX_ID_LEN ||
+      !Number.isInteger(baseRevisionId) ||
+      baseRevisionId < 0
+    ) {
       return tpV1JsonResponse(
         request,
         url,
         env,
         { ok: false, error: "INVALID_USER_STATE_FIELDS" },
+        400
+      );
+    }
+
+    if (
+      !Number.isInteger(keyVersion) ||
+      keyVersion <= 0 ||
+      keyVersion > Number(caller.current_key_version || 1)
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "INVALID_KEY_VERSION",
+          current_key_version: caller.current_key_version,
+          min_write_key_version: caller.min_write_key_version,
+        },
         400
       );
     }
@@ -3703,9 +3979,27 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .bind(caller.user_hash, profileId);
 
     if (isProgress) {
-      const season = Math.max(0, Number(body?.season || 0));
-      const episode = Math.max(0, Number(body?.episode || 0));
+      const season = tpV1ParseNonNegInt(body?.season, 0);
+      const episode = tpV1ParseNonNegInt(body?.episode, 0);
+      if (season === null || episode === null) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_SEASON_OR_EPISODE" },
+          400
+        );
+      }
       const encryptedState = String(body?.encrypted_state_b64u || "").trim();
+      if (encryptedState.length > TP_V1_MAX_USER_STATE_ENVELOPE_B64U) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_MAX_USER_STATE_ENVELOPE_B64U },
+          413
+        );
+      }
       if (!tpV1IsValidGcmEnvelopeB64u(encryptedState)) {
         return tpV1JsonResponse(
           request,
@@ -3820,6 +4114,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     } else {
       const isDeleted = body?.is_deleted === 1 || body?.is_deleted === true ? 1 : 0;
       const encryptedItem = String(body?.encrypted_item_b64u || "").trim();
+      if (encryptedItem.length > TP_V1_MAX_USER_STATE_ENVELOPE_B64U) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_MAX_USER_STATE_ENVELOPE_B64U },
+          413
+        );
+      }
       if ((!isDeleted && !tpV1IsValidGcmEnvelopeB64u(encryptedItem)) || (isDeleted && encryptedItem && !tpV1IsValidGcmEnvelopeB64u(encryptedItem))) {
         return tpV1JsonResponse(
           request,
@@ -3934,10 +4237,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {}
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -3966,6 +4276,31 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         "default"
     ).trim();
 
+    const chunkRl = tpV1CheckScopedRateLimit(`req_chunk:${caller.user_hash}`, 90, 60000);
+    if (!chunkRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: chunkRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(chunkRl.retryAfterSec) }
+      );
+    }
+    if (forceRedeliver) {
+      const forceRl = tpV1CheckScopedRateLimit(`req_chunk_force:${caller.user_hash}`, 6, 60000);
+      if (!forceRl.ok) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "RATE_LIMITED", retry_after_ms: forceRl.retryAfterSec * 1000 },
+          429,
+          { "Retry-After": String(forceRl.retryAfterSec) }
+        );
+      }
+    }
+
     if (
       !sourceId ||
       !Number.isInteger(chunkIndex) ||
@@ -3981,6 +4316,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "REQUEST_CHUNK_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidTelegramUserId(targetChatId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_TARGET_CHAT_ID" },
         400
       );
     }

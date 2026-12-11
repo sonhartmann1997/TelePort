@@ -2115,11 +2115,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
     if (value === null || value === undefined) return value;
     const str = String(value);
     if (!str || str.startsWith(D1_AT_REST_PREFIX)) return str;
+    const secrets = d1AtRestGetCandidateSecrets(env);
+    if (secrets.length === 0) return str;
     try {
-      const secrets = d1AtRestGetCandidateSecrets(env);
-      if (secrets.length === 0) return str;
       const key = await d1AtRestDeriveKeyFromSecret(secrets[0]);
-      if (!key) return str;
+      if (!key) throw new Error("D1_AT_REST_KEY_DERIVE_FAILED");
       const iv = new Uint8Array(12);
       crypto.getRandomValues(iv);
       const aad = D1_AT_REST_ENC.encode("tp1d1:" + String(aadContext || "default"));
@@ -2134,7 +2134,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
       packed.set(ctBytes, 12);
       return D1_AT_REST_PREFIX + d1AtRestBytesToB64u(packed);
     } catch {
-      return str;
+      throw new Error("D1_AT_REST_ENCRYPT_FAILED");
     }
   }
 

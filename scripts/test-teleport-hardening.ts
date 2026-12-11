@@ -513,9 +513,9 @@ function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
   );
   assert.ok(
     coreSrc.includes(
-      '!(rows.length === 0 && sinceRevision < catalogHeadRev && !rawCursorId)'
+      '!(rows.length === 0 && boundRev < catalogHeadRev)'
     ),
-    'catalog/sync must refuse to cache empty delta snapshots for stale sinceRevision in Cloudflare caches.default'
+    'catalog/sync must refuse to cache empty delta snapshots for stale boundRev in Cloudflare caches.default'
   );
 
   // 3. Kollision 1: consistent user/state snapshot + atomic OCC + cross-isolate idempotency
@@ -1764,6 +1764,476 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
   }
 }
 
+async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
+  const cryptoMod = await import('../src/crypto/teleport-crypto.ts');
+  const { DatabaseSync } = await import('node:sqlite');
+  const sqlite = new DatabaseSync(':memory:');
+
+  const fakeD1 = {
+    prepare(sql: string) {
+      let boundArgs: any[] = [];
+      const stmtObj: any = {
+        _sql: sql,
+        bind(...args: any[]) {
+          boundArgs = args;
+          return stmtObj;
+        },
+        async first() {
+          const row = sqlite.prepare(sql).get(...boundArgs);
+          return row === undefined ? null : row;
+        },
+        async all() {
+          const rows = sqlite.prepare(sql).all(...boundArgs);
+          return { results: rows, success: true, meta: { changes: 0 } };
+        },
+        async run() {
+          const info = sqlite.prepare(sql).run(...boundArgs);
+          return { success: true, meta: { changes: Number(info.changes || 0) } };
+        },
+      };
+      return stmtObj;
+    },
+    async batch(stmts: any[]) {
+      sqlite.exec('BEGIN');
+      try {
+        const out: any[] = [];
+        for (const st of stmts) {
+          if (/^\s*SELECT\b/i.test(String(st._sql || ''))) {
+            out.push(await st.all());
+          } else {
+            out.push(await st.run());
+          }
+        }
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+
+  const assembledP3 = assembleWorkerFromModules();
+  assert.ok(typeof assembledP3 === 'string' && assembledP3.length > 10000);
+  const tmpP3Path = path.join(os.tmpdir(), `tp-p3-audit-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpP3Path, assembledP3, 'utf8');
+  let workerFetch: (request: Request, env: Record<string, any>, ctx: any) => Promise<Response>;
+  try {
+    const workerMod = (await import(pathToFileURL(tmpP3Path).href)) as {
+      default: { fetch: typeof workerFetch };
+    };
+    workerFetch = workerMod.default.fetch;
+  } finally {
+    try {
+      fs.unlinkSync(tmpP3Path);
+    } catch {}
+  }
+
+  const adminKp = cryptoMod.generateEd25519Keypair();
+  const SESSION_SECRET = 'tp_v1_phase3_secret_abc';
+  const USER_ID_PEPPER = 'tp_v1_phase3_pepper_abc';
+  const BOT_TOKEN = '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQr';
+  const ALLOWED_STORAGE_CH = '-1002222333344';
+
+  const env: Record<string, any> = {
+    DB: fakeD1,
+    ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
+    TELEPORT_SESSION_SECRET: SESSION_SECRET,
+    USER_ID_PEPPER,
+    BOT_TOKEN,
+    STORAGE_CHANNEL_IDS: ALLOWED_STORAGE_CH,
+    WEBAPP_URL: 'https://teleport.example.com',
+  };
+
+  const callW = async (
+    method: string,
+    pathname: string,
+    opts: { body?: any; rawBody?: string; headers?: Record<string, string>; ip?: string; envOverride?: Record<string, any> } = {}
+  ) => {
+    const headers = new Headers(opts.headers || {});
+    if (opts.ip) headers.set('CF-Connecting-IP', opts.ip);
+    const bodyStr = opts.rawBody !== undefined ? opts.rawBody : opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    if (bodyStr !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const req = new Request(`https://teleport.example.com${pathname}`, {
+      method,
+      headers,
+      body: bodyStr,
+    });
+    const res = await workerFetch(req, opts.envOverride || env, { waitUntil: () => {} });
+    const json = await res.json().catch(() => null);
+    return { status: res.status, json, headers: res.headers };
+  };
+
+  const signAdmin = async (method: string, pathname: string, bodyObj: any, ip: string) => {
+    const bodyStr = JSON.stringify(bodyObj);
+    const signed = await cryptoMod.signCanonicalAdminRequest(adminKp.privateKeyBytes, {
+      method,
+      pathnameWithSearch: pathname,
+      rawBody: bodyStr,
+    });
+    return callW(method, pathname, {
+      ip,
+      rawBody: bodyStr,
+      headers: {
+        'X-Admin-Timestamp': String(signed.timestamp),
+        'X-Admin-Nonce': signed.nonce,
+        'X-Admin-Signature': signed.signatureB64u,
+      },
+    });
+  };
+
+  // Initialize V1 schema
+  await callW('GET', '/health', { ip: '198.51.100.10', headers: { 'X-Health-Secret': '' } });
+  const envInitCheck = await callW('GET', '/api/v1/catalog/sync', { ip: '198.51.100.11' });
+  assert.equal(envInitCheck.status, 401);
+
+  // Seed active user, quarantined user, devices & valid session tokens
+  const nowMs = Date.now();
+  const uhKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes(USER_ID_PEPPER), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const computeUh = async (tgId: string) =>
+    cryptoMod.bytesToBase64Url(new Uint8Array(await webcrypto.subtle.sign('HMAC', uhKey, cryptoMod.utf8ToBytes(tgId))));
+  const signSession = async (uh: string, did: string) => {
+    const payloadB64 = cryptoMod.bytesToBase64Url(cryptoMod.utf8ToBytes(JSON.stringify({ uh, did, exp: nowMs + 3600_000 })));
+    const sKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes(SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sigB64 = cryptoMod.bytesToBase64Url(new Uint8Array(await webcrypto.subtle.sign('HMAC', sKey, cryptoMod.utf8ToBytes(`tp1s.${payloadB64}`))));
+    return `tp1s.${payloadB64}.${sigB64}`;
+  };
+
+  const activeTgId = '77712345';
+  const activeUh = await computeUh(activeTgId);
+  const quarUh = await computeUh('77799999');
+
+  sqlite.prepare(`INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`).run(activeUh, nowMs, nowMs);
+  sqlite.prepare(`INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'shadow_quarantine', ?, ?)`).run(quarUh, nowMs, nowMs);
+  sqlite
+    .prepare(
+      `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+       VALUES (?, 'dev_p3_ok', 'web', 'OK', 'pk', 'ek', 'sig', 'wuk', '', NULL, ?, ?)`
+    )
+    .run(activeUh, nowMs, nowMs);
+  sqlite
+    .prepare(
+      `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+       VALUES (?, 'dev_p3_q', 'web', 'Quar', 'pk', 'ek', 'sig', 'wuk', '', NULL, ?, ?)`
+    )
+    .run(quarUh, nowMs, nowMs);
+
+  const activeTok = await signSession(activeUh, 'dev_p3_ok');
+  const quarTok = await signSession(quarUh, 'dev_p3_q');
+
+  const validGcmKey = cryptoMod.randomBytes(32);
+  const validUserStateEnv = await cryptoMod.encryptGcmJson(
+    validGcmKey,
+    { pos: 120 },
+    cryptoMod.buildProgressAad(activeUh, 'default', 'm_550', 0, 0, 1)
+  );
+
+  // 1. delivery-target rejects negative channel/group IDs & shadow_quarantine, accepts positive user ID
+  {
+    const badChannel = await callW('POST', '/api/devices/self/delivery-target', {
+      ip: '198.51.100.20',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { device_id: 'dev_p3_ok', delivery_tg_id: '-1001234567890' },
+    });
+    assert.equal(badChannel.status, 400);
+    assert.equal(badChannel.json.error, 'INVALID_DELIVERY_TG_ID');
+
+    const badShort = await callW('POST', '/api/devices/self/delivery-target', {
+      ip: '198.51.100.21',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { device_id: 'dev_p3_ok', delivery_tg_id: '@somechannel' },
+    });
+    assert.equal(badShort.status, 400);
+    assert.equal(badShort.json.error, 'INVALID_DELIVERY_TG_ID');
+
+    const quarBlocked = await callW('POST', '/api/devices/self/delivery-target', {
+      ip: '198.51.100.22',
+      headers: { Authorization: `Bearer ${quarTok}` },
+      body: { device_id: 'dev_p3_q', delivery_tg_id: '88812345' },
+    });
+    assert.equal(quarBlocked.status, 403);
+    assert.equal(quarBlocked.json.error, 'SHADOW_QUARANTINE');
+
+    const goodTarget = await callW('POST', '/api/devices/self/delivery-target', {
+      ip: '198.51.100.23',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { device_id: 'dev_p3_ok', delivery_tg_id: '88812345' },
+    });
+    assert.equal(goodTarget.status, 200);
+    assert.equal(goodTarget.json.ok, true);
+  }
+
+  // 2. Global 64 KB JSON body size limit on non-admin V1 POST routes
+  {
+    const bigPayload = JSON.stringify({ device_id: 'dev_big', pad: 'A'.repeat(70 * 1024) });
+    const bigStart = await callW('POST', '/api/v1/pairing/start', {
+      ip: '198.51.100.30',
+      rawBody: bigPayload,
+    });
+    assert.equal(bigStart.status, 413);
+    assert.equal(bigStart.json.error, 'PAYLOAD_TOO_LARGE');
+
+    const bigProgress = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.31',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      rawBody: bigPayload,
+    });
+    assert.equal(bigProgress.status, 413);
+    assert.equal(bigProgress.json.error, 'PAYLOAD_TOO_LARGE');
+  }
+
+  // 3. user/progress & user/watchlist validation: shadow_quarantine, season/episode NaN/float, key_version bounds, oversized envelope
+  {
+    const quarProg = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.40',
+      headers: { Authorization: `Bearer ${quarTok}` },
+      body: { media_id: 'm_550', encrypted_state_b64u: validUserStateEnv },
+    });
+    assert.equal(quarProg.status, 403);
+    assert.equal(quarProg.json.error, 'SHADOW_QUARANTINE');
+
+    const badSeason = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.41',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'tv_100', season: 'abc', episode: 1, encrypted_state_b64u: validUserStateEnv },
+    });
+    assert.equal(badSeason.status, 400);
+    assert.equal(badSeason.json.error, 'INVALID_SEASON_OR_EPISODE');
+
+    const floatEp = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.42',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'tv_100', season: 1, episode: 1.5, encrypted_state_b64u: validUserStateEnv },
+    });
+    assert.equal(floatEp.status, 400);
+    assert.equal(floatEp.json.error, 'INVALID_SEASON_OR_EPISODE');
+
+    for (const badKv of [0, -1, 999, 'abc']) {
+      const badKvRes = await callW('POST', '/api/user/progress', {
+        ip: '198.51.100.43',
+        headers: { Authorization: `Bearer ${activeTok}` },
+        body: { media_id: 'm_550', key_version: badKv, encrypted_state_b64u: validUserStateEnv },
+      });
+      assert.equal(badKvRes.status, 400, `key_version=${badKv} must fail with 400`);
+      assert.equal(badKvRes.json.error, 'INVALID_KEY_VERSION');
+    }
+
+    const hugeEnvRes = await callW('POST', '/api/user/watchlist', {
+      ip: '198.51.100.44',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_550', encrypted_item_b64u: 'A'.repeat(35_000) },
+    });
+    assert.equal(hugeEnvRes.status, 413);
+    assert.equal(hugeEnvRes.json.error, 'PAYLOAD_TOO_LARGE');
+
+    const okProg = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.45',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_550', season: 0, episode: 0, key_version: 1, base_revision_id: 0, encrypted_state_b64u: validUserStateEnv },
+    });
+    assert.equal(okProg.status, 200);
+    assert.equal(okProg.json.ok, true);
+  }
+
+  // 4. catalog/sync & media/:id/sources integer validation
+  {
+    const syncNan = await callW('GET', '/api/v1/catalog/sync?since_revision=abc&cursor_rev=NaN', {
+      ip: '198.51.100.50',
+      headers: { Authorization: `Bearer ${activeTok}` },
+    });
+    assert.equal(syncNan.status, 200);
+    assert.equal(syncNan.json.ok, true);
+
+    const badSrcSeason = await callW('GET', '/api/v1/media/tv_100/sources?season=abc&episode=1', {
+      ip: '198.51.100.51',
+      headers: { Authorization: `Bearer ${activeTok}` },
+    });
+    assert.equal(badSrcSeason.status, 400);
+    assert.equal(badSrcSeason.json.error, 'INVALID_SEASON_OR_EPISODE');
+  }
+
+  // 5. stream/request-chunk: rejects negative target_chat_id & enforces force_redeliver rate limit (6/60s)
+  {
+    const negTarget = await callW('POST', '/api/stream/request-chunk', {
+      ip: '198.51.100.60',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: {
+        source_id: 'src_0123456789abcdef01234567',
+        chunk_index: 0,
+        source_chat_id: ALLOWED_STORAGE_CH,
+        source_message_id: 100,
+        target_chat_id: '-1009876543210',
+      },
+    });
+    assert.equal(negTarget.status, 400);
+    assert.equal(negTarget.json.error, 'INVALID_TARGET_CHAT_ID');
+
+    // Hit force_redeliver 7 times -> 7th must be 429 RATE_LIMITED
+    let seventhStatus = 0;
+    let seventhErr = '';
+    for (let i = 1; i <= 7; i++) {
+      const res = await callW('POST', '/api/stream/request-chunk', {
+        ip: '198.51.100.61',
+        headers: { Authorization: `Bearer ${activeTok}` },
+        body: {
+          source_id: 'src_0123456789abcdef01234567',
+          chunk_index: 0,
+          source_chat_id: ALLOWED_STORAGE_CH,
+          source_message_id: 100,
+          target_chat_id: activeTgId,
+          force_redeliver: true,
+        },
+      });
+      if (i === 7) {
+        seventhStatus = res.status;
+        seventhErr = String(res.json?.error || '');
+      }
+    }
+    assert.equal(seventhStatus, 429, '7th force_redeliver within 60s must be rate-limited');
+    assert.equal(seventhErr, 'RATE_LIMITED');
+  }
+
+  // 6. admin/key-rotation & admin/batch hardening
+  {
+    const invalidStage = await signAdmin(
+      'POST',
+      '/api/v1/admin/key-rotation',
+      { phase: 'stage', key_version: 2, envelopes: [{ user_hash: '', wrapped_app_key_b64u: '' }] },
+      '198.51.100.70'
+    );
+    assert.equal(invalidStage.status, 400);
+    assert.equal(invalidStage.json.error, 'NO_VALID_ENVELOPES');
+
+    const badMinWrite = await signAdmin(
+      'POST',
+      '/api/v1/admin/key-rotation',
+      { phase: 'commit', key_version: 2, min_write_key_version: 5, force: true },
+      '198.51.100.71'
+    );
+    assert.equal(badMinWrite.status, 400);
+    assert.equal(badMinWrite.json.error, 'INVALID_MIN_WRITE_KEY_VERSION');
+
+    const badBatchChannel = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        key_version: 1,
+        active_stream_chunks: [
+          {
+            source_id: 'src_bad_channel_0000000000',
+            chunk_index: 0,
+            channel_id: '-1009999888877',
+            bot_api_message_id: 12,
+            byte_offset: 0,
+            byte_size: 1024,
+          },
+        ],
+      },
+      '198.51.100.72'
+    );
+    assert.equal(badBatchChannel.status, 403);
+    assert.equal(badBatchChannel.json.error, 'FORBIDDEN_SOURCE_CHANNEL');
+
+    const badBatchSeason = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        key_version: 1,
+        media_sources: [
+          {
+            media_id: 'tv_999',
+            tmdb_id: 999,
+            season: 'abc',
+            episode: 1,
+            encrypted_sources_b64u: validUserStateEnv,
+          },
+        ],
+      },
+      '198.51.100.73'
+    );
+    assert.equal(badBatchSeason.status, 400);
+    assert.equal(badBatchSeason.json.error, 'INVALID_SEASON_OR_EPISODE');
+  }
+
+  // 7. Legacy /api/tma/stream & /api/tma/stream-batch tg_export_* D1 whitelist check for non-admin VIP
+  {
+    const vipChatId = '66654321';
+    const legacyAuthDate = Math.floor(Date.now() / 1000);
+    const legacyUserJson = JSON.stringify({ id: Number(vipChatId), first_name: 'VipUser', username: 'vipuser' });
+    const dataCheck = `auth_date=${legacyAuthDate}\nuser=${legacyUserJson}`;
+    const webAppKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes('WebAppData'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const secretKeyBytes = new Uint8Array(await webcrypto.subtle.sign('HMAC', webAppKey, cryptoMod.utf8ToBytes(BOT_TOKEN)));
+    const initHmacKey = await webcrypto.subtle.importKey('raw', secretKeyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const initHashHex = Buffer.from(await webcrypto.subtle.sign('HMAC', initHmacKey, cryptoMod.utf8ToBytes(dataCheck))).toString('hex');
+    const vipInitData = `auth_date=${legacyAuthDate}&user=${encodeURIComponent(legacyUserJson)}&hash=${initHashHex}`;
+
+    // Trigger legacy D1 schema creation using a different bootstrap user so vipChatId is not negatively cached
+    const bootstrapUserJson = JSON.stringify({ id: 66654320, first_name: 'InitUser', username: 'inituser' });
+    const bootstrapCheck = `auth_date=${legacyAuthDate}\nuser=${bootstrapUserJson}`;
+    const bootstrapHashHex = Buffer.from(
+      await webcrypto.subtle.sign('HMAC', initHmacKey, cryptoMod.utf8ToBytes(bootstrapCheck))
+    ).toString('hex');
+    const bootstrapInitData = `auth_date=${legacyAuthDate}&user=${encodeURIComponent(bootstrapUserJson)}&hash=${bootstrapHashHex}`;
+    await callW('GET', '/api/tma/settings', {
+      ip: '198.51.100.80',
+      headers: { 'X-Telegram-Init-Data': bootstrapInitData, 'User-Agent': 'Mozilla/5.0' },
+    });
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_vip, is_admin, created_at, last_seen_at)
+         VALUES (?, 'vipuser', 'VipUser', 1, 0, ?, ?)`
+      )
+      .run(vipChatId, nowMs, nowMs);
+
+    const unindexedStream = await callW('POST', '/api/tma/stream', {
+      ip: '198.51.100.81',
+      headers: { 'X-Telegram-Init-Data': vipInitData, 'User-Agent': 'Mozilla/5.0' },
+      body: {
+        fileId: 'tg_export_-1009999999999_42',
+        sourceBridgeChatId: '-1009999999999',
+        title: 'Secret Oracle',
+      },
+    });
+    assert.equal(unindexedStream.status, 403, 'Non-admin VIP must not stream unindexed tg_export_* references');
+    assert.equal(unindexedStream.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    const unindexedBatch = await callW('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.82',
+      headers: { 'X-Telegram-Init-Data': vipInitData, 'User-Agent': 'Mozilla/5.0' },
+      body: {
+        items: [{ fileId: 'tg_export_-1009999999999_43', title: 'Batch Oracle' }],
+      },
+    });
+    assert.equal(unindexedBatch.status, 403, 'Non-admin VIP must not batch-stream unindexed tg_export_* references');
+    assert.equal(unindexedBatch.json.code, 'FORBIDDEN_STREAM_SOURCE');
+  }
+
+  // 8. Static Audit Guards (no pre-auth webhook clone, no unbounded request.json, neutralized $f, fail-closed D1 at-rest encrypt)
+  {
+    const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    assert.ok(!coreSrc.includes('request.clone().json()'), 'Webhook path must not pre-buffer via request.clone().json()');
+    assert.ok(!coreSrc.includes('await request.json()'), 'All non-admin V1 POST routes must use tpV1ReadJsonBodyLimited');
+    assert.ok(
+      coreSrc.includes('!(rows.length === 0 && boundRev < catalogHeadRev)'),
+      'catalog/sync edge-cache guard must check boundRev < catalogHeadRev for empty pages'
+    );
+
+    const routerSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-tma-api-worker-export.js'), 'utf8');
+    assert.ok(
+      routerSrc.includes('async function $f(a,e,v,F){return typeof handleTeleportV1CoreRequest==="function"?handleTeleportV1CoreRequest(a,e,v,F):null}'),
+      'Dead legacy $f prototype must delegate cleanly to handleTeleportV1CoreRequest'
+    );
+
+    const cfgSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/01-config-catalog.js'), 'utf8');
+    assert.ok(
+      cfgSrc.includes('throw new Error("D1_AT_REST_ENCRYPT_FAILED")'),
+      'd1EncryptAtRestText must fail closed when encryption fails with configured secrets'
+    );
+  }
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -1775,6 +2245,7 @@ async function main(): Promise<void> {
   testWebAndAndroidClientSyncConcurrency();
   await testPhase1AuthAndSessionHardening();
   await testPhase2ZeroKnowledgeCryptoAndPairingHardening();
+  await testPhase3WorkerD1OccAndBotBridgeHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 
