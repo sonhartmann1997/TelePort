@@ -1,5 +1,5 @@
 import { ed25519, x25519 } from '@noble/curves/ed25519';
-import { deflateSync, inflateSync } from 'fflate';
+import { deflateSync, Inflate } from 'fflate';
 
 export const TELEPORT_ENVELOPE_VERSION = 0x01;
 export const GCM_BLOCK_PAD_MULTIPLE = 256;
@@ -103,9 +103,42 @@ export function deflateRawSync(input: Uint8Array): Uint8Array {
 }
 
 export function inflateRawSync(input: Uint8Array): Uint8Array {
-  const out = inflateSync(input);
-  if (out.byteLength > MAX_INFLATE_BYTES) {
-    throw new Error(`Inflated payload exceeds ${MAX_INFLATE_BYTES} byte safety limit`);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overflowError: Error | null = null;
+  const inflater = new Inflate((chunk) => {
+    if (overflowError) return;
+    if (chunk && chunk.byteLength > 0) {
+      total += chunk.byteLength;
+      if (total > MAX_INFLATE_BYTES) {
+        overflowError = new Error(`Inflated payload exceeds ${MAX_INFLATE_BYTES} byte safety limit`);
+        return;
+      }
+      chunks.push(chunk);
+    }
+  });
+
+  const SLICE_BYTES = 16 * 1024;
+  for (let offset = 0; offset < input.byteLength; offset += SLICE_BYTES) {
+    const end = Math.min(offset + SLICE_BYTES, input.byteLength);
+    const isFinal = end >= input.byteLength;
+    inflater.push(input.subarray(offset, end), isFinal);
+    if (overflowError) {
+      throw overflowError;
+    }
+  }
+  if (input.byteLength === 0) {
+    inflater.push(input, true);
+  }
+  if (overflowError) {
+    throw overflowError;
+  }
+
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
   }
   return out;
 }
@@ -769,39 +802,47 @@ export async function wrapKeyForDeviceX25519(params: {
 }): Promise<string> {
   const keyToWrapBytes = normalizeKeyBytes(params.rawKeyToWrap, 32, 'rawKeyToWrap');
   const recipientPubBytes = normalizeKeyBytes(params.recipientEncPubKey, 32, 'recipientEncPubKey');
+  const shouldZeroKeyCopy = typeof params.rawKeyToWrap === 'string';
 
   const ephPriv = randomBytes(32);
-  const ephPub = x25519.getPublicKey(ephPriv);
-  const sharedSecret = x25519.getSharedSecret(ephPriv, recipientPubBytes);
-  if (sharedSecret.every((b) => b === 0)) {
-    throw new Error("X25519 all-zero shared secret rejected");
+  let sharedSecret: Uint8Array | null = null;
+  try {
+    const ephPub = x25519.getPublicKey(ephPriv);
+    sharedSecret = x25519.getSharedSecret(ephPriv, recipientPubBytes);
+    if (sharedSecret.every((b) => b === 0)) {
+      throw new Error("X25519 all-zero shared secret rejected");
+    }
+
+    const hkdfSalt = randomBytes(16);
+    const gcmNonce = randomBytes(12);
+    const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
+
+    const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['encrypt']);
+    const cipherBuf = await crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(gcmNonce),
+        additionalData: toExactArrayBuffer(infoBytes),
+        tagLength: 128,
+      },
+      wrapKey,
+      toExactArrayBuffer(keyToWrapBytes)
+    );
+    const cipherBytes = new Uint8Array(cipherBuf);
+
+    const envelope = new Uint8Array(1 + 32 + 16 + 12 + cipherBytes.byteLength);
+    envelope[0] = TELEPORT_ENVELOPE_VERSION;
+    envelope.set(ephPub, 1);
+    envelope.set(hkdfSalt, 33);
+    envelope.set(gcmNonce, 49);
+    envelope.set(cipherBytes, 61);
+
+    return bytesToBase64Url(envelope);
+  } finally {
+    ephPriv.fill(0);
+    if (sharedSecret) sharedSecret.fill(0);
+    if (shouldZeroKeyCopy) keyToWrapBytes.fill(0);
   }
-
-  const hkdfSalt = randomBytes(16);
-  const gcmNonce = randomBytes(12);
-  const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
-
-  const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['encrypt']);
-  const cipherBuf = await crypto.subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: toExactArrayBuffer(gcmNonce),
-      additionalData: toExactArrayBuffer(infoBytes),
-      tagLength: 128,
-    },
-    wrapKey,
-    toExactArrayBuffer(keyToWrapBytes)
-  );
-  const cipherBytes = new Uint8Array(cipherBuf);
-
-  const envelope = new Uint8Array(1 + 32 + 16 + 12 + cipherBytes.byteLength);
-  envelope[0] = TELEPORT_ENVELOPE_VERSION;
-  envelope.set(ephPub, 1);
-  envelope.set(hkdfSalt, 33);
-  envelope.set(gcmNonce, 49);
-  envelope.set(cipherBytes, 61);
-
-  return bytesToBase64Url(envelope);
 }
 
 export async function unwrapKeyForDeviceX25519(params: {
@@ -825,24 +866,36 @@ export async function unwrapKeyForDeviceX25519(params: {
   const cipherWithTag = envelope.subarray(61);
 
   const recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
-  const sharedSecret = x25519.getSharedSecret(recipientPrivBytes, ephPub);
-  if (sharedSecret.every((b) => b === 0)) {
-    throw new Error("X25519 all-zero shared secret rejected");
-  }
-  const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
+  const shouldZeroPrivCopy = typeof params.recipientEncPrivKey === 'string';
+  let sharedSecret: Uint8Array | null = null;
+  try {
+    sharedSecret = x25519.getSharedSecret(recipientPrivBytes, ephPub);
+    if (sharedSecret.every((b) => b === 0)) {
+      throw new Error("X25519 all-zero shared secret rejected");
+    }
+    const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
 
-  const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['decrypt']);
-  const plainBuf = await crypto.subtle.decrypt(
-    {
-      name: 'AES-GCM',
-      iv: toExactArrayBuffer(gcmNonce),
-      additionalData: toExactArrayBuffer(infoBytes),
-      tagLength: 128,
-    },
-    wrapKey,
-    toExactArrayBuffer(cipherWithTag)
-  );
-  return new Uint8Array(plainBuf);
+    const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['decrypt']);
+    const plainBuf = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(gcmNonce),
+        additionalData: toExactArrayBuffer(infoBytes),
+        tagLength: 128,
+      },
+      wrapKey,
+      toExactArrayBuffer(cipherWithTag)
+    );
+    const plain = new Uint8Array(plainBuf);
+    if (plain.byteLength !== 32) {
+      plain.fill(0);
+      throw new Error(`Unwrapped X25519 key has invalid length: expected 32 bytes, got ${plain.byteLength}`);
+    }
+    return plain;
+  } finally {
+    if (sharedSecret) sharedSecret.fill(0);
+    if (shouldZeroPrivCopy) recipientPrivBytes.fill(0);
+  }
 }
 
 /**
@@ -862,20 +915,27 @@ export async function derivePairingSasCode(params: {
 }): Promise<string> {
   const myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
   const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
-  const ikm = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
-  if (ikm.every((b) => b === 0)) {
-    throw new Error("X25519 all-zero shared secret rejected");
-  }
+  const shouldZeroPrivCopy = typeof params.myEncPrivKey === 'string';
+  let ikm: Uint8Array | null = null;
+  try {
+    ikm = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
+    if (ikm.every((b) => b === 0)) {
+      throw new Error("X25519 all-zero shared secret rejected");
+    }
 
-  const salt = utf8ToBytes(String(params.pairingCode).trim().toUpperCase());
-  const info = utf8ToBytes(`tp-v1-sas-v1|${params.deviceEncPubB64u}|${params.phoneEncPubB64u}`);
-  const hkdfBytes = await hkdfSha256Bytes(ikm, salt, info, 5);
+    const salt = utf8ToBytes(String(params.pairingCode).trim().toUpperCase());
+    const info = utf8ToBytes(`tp-v1-sas-v1|${params.deviceEncPubB64u}|${params.phoneEncPubB64u}`);
+    const hkdfBytes = await hkdfSha256Bytes(ikm, salt, info, 5);
 
-  let sas = '';
-  for (let i = 0; i < 5; i++) {
-    sas += SAS_ALPHABET[hkdfBytes[i] & 31];
+    let sas = '';
+    for (let i = 0; i < 5; i++) {
+      sas += SAS_ALPHABET[hkdfBytes[i] & 31];
+    }
+    return sas;
+  } finally {
+    if (ikm) ikm.fill(0);
+    if (shouldZeroPrivCopy) myPrivBytes.fill(0);
   }
-  return sas;
 }
 
 // ============================================================================
@@ -978,7 +1038,12 @@ export async function decryptAdminPrivateKeyWithPassphrase(
     aesKey,
     toExactArrayBuffer(cipherWithTag)
   );
-  return new Uint8Array(plainBuf);
+  const plain = new Uint8Array(plainBuf);
+  if (plain.byteLength !== 32) {
+    plain.fill(0);
+    throw new Error(`Decrypted Admin Ed25519 key has invalid length: expected 32 bytes, got ${plain.byteLength}`);
+  }
+  return plain;
 }
 
 export const TelePortCrypto = {

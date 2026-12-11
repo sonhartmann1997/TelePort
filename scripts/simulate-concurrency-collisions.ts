@@ -657,9 +657,17 @@ async function main(): Promise<void> {
   // KOLLISION 3: Pairing Lookup Double-Claim & Pairing Commit Device-Quota Race
   // ==========================================================================
   {
-    const startPairing = async (deviceId: string) => {
+    const makeValidX25519PubB64u = (seedByte: number): string => {
+      const b = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) b[i] = ((seedByte * 31 + i + 1) & 0xff) || 1;
+      return bytesToBase64Url(b);
+    };
+    const phonePubA = makeValidX25519PubB64u(11);
+    const phonePubB = makeValidX25519PubB64u(22);
+
+    const startPairing = async (deviceId: string, seedByte: number) => {
       const devKp = await generateEd25519Pair();
-      const encPub = `x25519_pub_${deviceId}`;
+      const encPub = makeValidX25519PubB64u(seedByte);
       const bindSig = await devKp.sign(`TP_ENC_BIND:${deviceId}:${encPub}`);
       const res = await callWorker('POST', '/api/v1/pairing/start', {
         ip: `198.51.100.${Math.floor(Math.random() * 200) + 1}`,
@@ -677,17 +685,17 @@ async function main(): Promise<void> {
     };
 
     // 3a. Parallel pairing/lookup by User A and User B on the SAME pairing_code
-    const raceCode = await startPairing('tv_race_lookup');
+    const raceCode = await startPairing('tv_race_lookup', 33);
     const [luA, luB] = await Promise.all([
       callWorker('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.11',
         headers: { Authorization: `Bearer ${tokenA}` },
-        body: { pairing_code: raceCode, phone_enc_pub_key: 'phone_pub_a' },
+        body: { pairing_code: raceCode, phone_enc_pub_key: phonePubA },
       }),
       callWorker('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.12',
         headers: { Authorization: `Bearer ${tokenB}` },
-        body: { pairing_code: raceCode, phone_enc_pub_key: 'phone_pub_b' },
+        body: { pairing_code: raceCode, phone_enc_pub_key: phonePubB },
       }),
     ]);
     const luStatuses = [luA.status, luB.status].sort((a, b) => a - b);
@@ -697,17 +705,17 @@ async function main(): Promise<void> {
     // User A already has 1 active device ('dev_a1'). Seed 2 more -> 3 active devices (1 slot left).
     registerDevice(userHashA, 'dev_a2');
     registerDevice(userHashA, 'dev_a3');
-    const codeSlot4a = await startPairing('tv_slot4_a');
-    const codeSlot4b = await startPairing('tv_slot4_b');
+    const codeSlot4a = await startPairing('tv_slot4_a', 44);
+    const codeSlot4b = await startPairing('tv_slot4_b', 55);
     await callWorker('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.21',
       headers: { Authorization: `Bearer ${tokenA}` },
-      body: { pairing_code: codeSlot4a, phone_enc_pub_key: 'phone_pub_a' },
+      body: { pairing_code: codeSlot4a, phone_enc_pub_key: phonePubA },
     });
     await callWorker('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.22',
       headers: { Authorization: `Bearer ${tokenA}` },
-      body: { pairing_code: codeSlot4b, phone_enc_pub_key: 'phone_pub_a' },
+      body: { pairing_code: codeSlot4b, phone_enc_pub_key: phonePubA },
     });
 
     const [cm1, cm2] = await Promise.all([

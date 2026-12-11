@@ -347,9 +347,17 @@ class TeleportAuthClient(
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         val cleanCode = pairingCode.trim().uppercase()
 
+        val pollTs = adjustedCurrentTimeMillis()
+        val pollSigB64u = TeleportCrypto.signEd25519B64u(
+            privateKey32 = identity.ed25519PrivateKey,
+            message = "TP_PAIR_POLL:$cleanCode:${identity.deviceId}:$pollTs".toByteArray(Charsets.UTF_8)
+        )
+
         val reqJson = JSONObject().apply {
             put("pairing_code", cleanCode)
             put("device_id", identity.deviceId)
+            put("poll_ts", pollTs)
+            put("poll_sig_b64u", pollSigB64u)
         }
 
         val resp = executeJsonPostWithClockRetry(
@@ -443,11 +451,13 @@ class TeleportAuthClient(
                     authenticateWithEd25519Challenge(serverUrl = serverUrl).sessionToken
                 }
 
-                // Best-effort TOFU config sync (`GET /api/tma/vault/config`)
+                // Best-effort TOFU config sync (`GET /api/tma/vault/config`) — NEVER swallow TOFU/rollback SecurityException
                 try {
                     fetchAndPinTofuVaultConfig(serverUrl = serverUrl)
+                } catch (se: SecurityException) {
+                    throw se
                 } catch (_e: Exception) {
-                    // May be fetched lazily before TDLib starts
+                    // Transient network failure: may be fetched lazily before TDLib starts
                 }
 
                 PairingPollState.Approved(
@@ -567,6 +577,9 @@ class TeleportAuthClient(
         val vJson = verifyResp.json
         val sessionToken = vJson.getString("session_token").trim()
         val currentKv = vJson.optInt("current_key_version", keystoreVault.getSnapshot().currentKeyVersion)
+        if (vJson.has("current_key_version") && currentKv >= 1) {
+            keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
+        }
         val dbEpochId = vJson.optString("db_epoch_id", "").ifBlank { null }
 
         // If /verify also includes updated wrapped_app_keys, unwrap and store them immediately
@@ -651,6 +664,11 @@ class TeleportAuthClient(
             rawApiId != null && rawApiHash != null
         }
 
+        val serverKv = json.optInt("current_key_version", 0)
+        if (serverKv >= 1) {
+            keystoreVault.verifyAndUpdateMonotonicKeyVersion(serverKv)
+        }
+
         keystoreVault.pinOrVerifyTofuVaultConfig(
             adminEd25519PubkeyB64u = adminPub,
             beaconChatId = beaconChatId,
@@ -723,6 +741,11 @@ class TeleportAuthClient(
                 "active_bot_username",
                 json.optString("bot_username", "")
             ).trim().removePrefix("@").ifEmpty { null }
+
+            val serverKv = json.optInt("current_key_version", 0)
+            if (serverKv >= 1) {
+                keystoreVault.verifyAndUpdateMonotonicKeyVersion(serverKv)
+            }
 
             if (adminPub.isNotEmpty()) {
                 keystoreVault.pinOrVerifyTofuVaultConfig(
@@ -860,6 +883,9 @@ class TeleportAuthClient(
             if (rawResp.isSuccessful && bodyStr.isNotBlank()) {
                 val json = JSONObject(bodyStr)
                 val currentKv = json.optInt("current_key_version", 1)
+                if (json.has("current_key_version") && currentKv >= 1) {
+                    keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
+                }
                 val unwrapped = mutableMapOf<Int, ByteArray>()
 
                 val envelopesArray = json.optJSONArray("envelopes")

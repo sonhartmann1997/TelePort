@@ -3152,7 +3152,6 @@
         const dropPending = dropChk ? Boolean(dropChk.checked) : true;
 
         const workerParams = new URLSearchParams();
-        if (effectiveSecret) workerParams.set("secret", effectiveSecret);
         if (dropPending) workerParams.set("drop_pending_updates", "1");
         workerParams.set("max_connections", String(maxConnections));
         const workerSetWebhookUrl = originBase + "/setwebhook?" + workerParams.toString();
@@ -4112,7 +4111,7 @@
           const webhookPwPreview = String(botSetup.webhookPasswordPreview || "");
           const webhookMaxConn = Number(botSetup.webhookMaxConnections || 8);
           const activeWhSecretRaw = String(botSetup.activeWebhookSecret || "");
-          const fallbackWorkerSetUrl = String(botSetup.manualSetWebhookWorkerUrl || (officialWebhookUrl.replace(/\\/webhook$/i, "") + "/setwebhook?" + (activeWhSecretRaw ? ("secret=" + encodeURIComponent(activeWhSecretRaw) + "&") : "") + "drop_pending_updates=1&max_connections=" + webhookMaxConn));
+          const fallbackWorkerSetUrl = String(botSetup.manualSetWebhookWorkerUrl || (officialWebhookUrl.replace(/\\/webhook$/i, "") + "/setwebhook?drop_pending_updates=1&max_connections=" + webhookMaxConn));
           const fallbackTgApiSetUrl = String(botSetup.manualTelegramApiTemplateUrl || ("https://api.telegram.org/bot<DEIN_BOT_TOKEN>/setWebhook?url=" + encodeURIComponent(officialWebhookUrl) + "&max_connections=" + webhookMaxConn + "&drop_pending_updates=true" + (activeWhSecretRaw ? ("&secret_token=" + encodeURIComponent(activeWhSecretRaw)) : "")));
 
           const botAndSettingsDedicatedPageHtml =

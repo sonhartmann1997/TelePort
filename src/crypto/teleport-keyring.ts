@@ -107,6 +107,33 @@ export interface PairingStartState {
   sas_code?: string;
 }
 
+export class TeleportSecurityError extends Error {
+  public readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'TeleportSecurityError';
+    this.code = code;
+  }
+}
+
+export class TofuViolationError extends TeleportSecurityError {
+  constructor(message: string) {
+    super('TOFU_VIOLATION', message);
+    this.name = 'TofuViolationError';
+  }
+}
+
+export class KeyVersionRollbackError extends TeleportSecurityError {
+  constructor(message: string) {
+    super('KEY_VERSION_ROLLBACK', message);
+    this.name = 'KeyVersionRollbackError';
+  }
+}
+
+export function isTeleportSecurityError(err: unknown): err is TeleportSecurityError {
+  return err instanceof TeleportSecurityError;
+}
+
 export interface RegisteredDeviceItem {
   device_id: string;
   platform: DevicePlatform;
@@ -413,11 +440,12 @@ async function deriveRecoveryAesGcmKey(
   passphrase: string,
   salt: Uint8Array,
   usages: KeyUsage[],
-  iterations = ADMIN_PBKDF2_ITERATIONS
+  iterations = ADMIN_PBKDF2_ITERATIONS,
+  minLength = 10
 ): Promise<CryptoKey> {
   const clean = String(passphrase || '').trim();
-  if (clean.length < 6) {
-    throw new Error('Recovery-Passwort/Code muss mindestens 6 Zeichen lang sein.');
+  if (clean.length < minLength) {
+    throw new Error(`Recovery-Passwort/Code muss mindestens ${minLength} Zeichen lang sein.`);
   }
   const baseKey = await crypto.subtle.importKey(
     'raw',
@@ -446,7 +474,7 @@ export async function encryptRecoveryBundleWithPassphrase(
 ): Promise<string> {
   const salt = randomBytes(16);
   const iv = randomBytes(12);
-  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['encrypt']);
+  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['encrypt'], ADMIN_PBKDF2_ITERATIONS, 10);
   const plainBytes = utf8ToBytes(JSON.stringify(payload));
   const cipherBuf = await crypto.subtle.encrypt(
     {
@@ -482,7 +510,7 @@ export async function decryptRecoveryBundleWithPassphrase(
   const salt = env.subarray(1, 17);
   const iv = env.subarray(17, 29);
   const cipherWithTag = env.subarray(29);
-  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['decrypt']);
+  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['decrypt'], ADMIN_PBKDF2_ITERATIONS, 6);
   const plainBuf = await crypto.subtle.decrypt(
     {
       name: 'AES-GCM',
@@ -868,10 +896,13 @@ export class TelePortClientKeyring {
 
   public verifyAndUpdateMonotonicKeyVersion(serverKeyVersion: number): boolean {
     if (!Number.isSafeInteger(serverKeyVersion) || serverKeyVersion < 1) return false;
-    if (serverKeyVersion < this.meta.highest_seen_key_version) {
-      throw new Error(
+    if (this.meta.highest_seen_key_version > 0 && serverKeyVersion < this.meta.highest_seen_key_version) {
+      throw new KeyVersionRollbackError(
         `Sicherheitswarnung: Rollback-Angriff erkannt! Server meldet key_version=${serverKeyVersion}, lokal bekannt ist bereits v${this.meta.highest_seen_key_version}.`
       );
+    }
+    if (serverKeyVersion > this.meta.highest_seen_key_version) {
+      this.meta.highest_seen_key_version = serverKeyVersion;
     }
     return this.liveAppKeys.has(serverKeyVersion);
   }
@@ -909,10 +940,22 @@ export class TelePortClientKeyring {
       }
     } catch (_e) {}
     if (canonicalPinned !== canonicalIncoming) {
-      throw new Error(
+      throw new TofuViolationError(
         'TOFU-Sicherheitsalarm: Der gepinnte Admin-Ed25519-Public-Key stimmt nicht mit dem Server-Key überein!'
       );
     }
+  }
+
+  public pinBeaconChatIdTofu(serverBeaconChatId: string): void {
+    const clean = String(serverBeaconChatId || '').trim();
+    if (!clean) return;
+    const existing = String(this.meta.beacon_chat_id || '').trim();
+    if (existing && existing !== clean) {
+      throw new TofuViolationError(
+        `TOFU-Sicherheitsalarm: Die gepinnte beacon_chat_id hat sich unerwartet geändert (${existing} != ${clean})!`
+      );
+    }
+    this.meta.beacon_chat_id = clean;
   }
 
   // --------------------------------------------------------------------------
@@ -1042,7 +1085,10 @@ export class TelePortClientKeyring {
         this.initDataExchanged = true;
         // Einmaligen Boot-Tausch in gerätesignierte V1-Session abschließen, falls Gerät bereits registriert ist
         if (this.meta.user_hash && this.deviceKeys) {
-          await this.authenticateStandaloneChallengeResponse().catch(() => false);
+          await this.authenticateStandaloneChallengeResponse().catch((err) => {
+            if (isTeleportSecurityError(err)) throw err;
+            return false;
+          });
         }
         return tmaResult;
       }
@@ -1051,8 +1097,12 @@ export class TelePortClientKeyring {
         const fallbackChallengeOk = await this.authenticateStandaloneChallengeResponse();
         if (fallbackChallengeOk) {
           this.initDataExchanged = true;
-          await this.fetchVaultConfigAndPinTofu().catch(() => {});
-          await this.refreshSelfEnvelopes().catch(() => {});
+          await this.fetchVaultConfigAndPinTofu().catch((err) => {
+            if (isTeleportSecurityError(err)) throw err;
+          });
+          await this.refreshSelfEnvelopes().catch((err) => {
+            if (isTeleportSecurityError(err)) throw err;
+          });
           return {
             ok: true,
             mode: 'tma',
@@ -1069,8 +1119,12 @@ export class TelePortClientKeyring {
     if (this.meta.user_hash && this.hasUserPrivateKey() && this.liveAppKeys.size > 0) {
       const challengeOk = await this.authenticateStandaloneChallengeResponse();
       if (challengeOk) {
-        await this.fetchVaultConfigAndPinTofu().catch(() => {});
-        await this.refreshSelfEnvelopes().catch(() => {});
+        await this.fetchVaultConfigAndPinTofu().catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+        });
+        await this.refreshSelfEnvelopes().catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+        });
         return {
           ok: true,
           mode: 'standalone_apk',
@@ -1089,7 +1143,10 @@ export class TelePortClientKeyring {
       }
     } catch (_e) {}
     if (savedWebTok) {
-      const webRes = await this.authenticateWebSession(savedWebTok, dev).catch(() => ({ ok: false as const, mode: 'tma' as const }));
+      const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return { ok: false as const, mode: 'tma' as const };
+      });
       if (webRes.ok) {
         return webRes;
       }
@@ -1111,7 +1168,10 @@ export class TelePortClientKeyring {
       // ZUERST gerätesignierte Ed25519 V1-Session erneuern, damit lange Film-Sessions
       // niemals am kurzen Telegram-initData-Timeout (401) scheitern!
       if (this.deviceKeys && this.meta.user_hash) {
-        const challengeOk = await this.authenticateStandaloneChallengeResponse().catch(() => false);
+        const challengeOk = await this.authenticateStandaloneChallengeResponse().catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return false;
+        });
         if (challengeOk) {
           this.initDataExchanged = true;
           return true;
@@ -1134,7 +1194,10 @@ export class TelePortClientKeyring {
         }
       } catch (_e) {}
       if (savedWebTok) {
-        const webRes = await this.authenticateWebSession(savedWebTok, dev).catch(() => ({ ok: false as const }));
+        const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return { ok: false as const };
+        });
         if (webRes.ok) {
           return true;
         }
@@ -1215,6 +1278,9 @@ export class TelePortClientKeyring {
     if (data.db_epoch_id) {
       this.handleDbEpochCheck(data.db_epoch_id);
     }
+    if (typeof data.current_key_version === 'number') {
+      this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+    }
     if (data.admin_ed25519_pubkey) {
       this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
     }
@@ -1229,11 +1295,15 @@ export class TelePortClientKeyring {
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
     } else {
-      await this.refreshSelfEnvelopes().catch(() => {});
+      await this.refreshSelfEnvelopes().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+      });
     }
 
     this.initDataExchanged = true;
-    await this.fetchVaultConfigAndPinTofu().catch(() => {});
+    await this.fetchVaultConfigAndPinTofu().catch((err) => {
+      if (isTeleportSecurityError(err)) throw err;
+    });
     await this.persistToHardwareStorage();
 
     return {
@@ -1314,6 +1384,9 @@ export class TelePortClientKeyring {
     if (data.db_epoch_id) {
       this.handleDbEpochCheck(data.db_epoch_id);
     }
+    if (typeof data.current_key_version === 'number') {
+      this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+    }
     if (data.admin_ed25519_pubkey) {
       this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
     }
@@ -1328,15 +1401,22 @@ export class TelePortClientKeyring {
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
     } else {
-      await this.refreshSelfEnvelopes().catch(() => {});
+      await this.refreshSelfEnvelopes().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+      });
     }
 
     if (this.meta.user_hash && this.deviceKeys) {
-      await this.authenticateStandaloneChallengeResponse().catch(() => false);
+      await this.authenticateStandaloneChallengeResponse().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return false;
+      });
     }
 
     this.initDataExchanged = true;
-    await this.fetchVaultConfigAndPinTofu().catch(() => {});
+    await this.fetchVaultConfigAndPinTofu().catch((err) => {
+      if (isTeleportSecurityError(err)) throw err;
+    });
     await this.persistToHardwareStorage();
 
     return {
@@ -1513,6 +1593,9 @@ export class TelePortClientKeyring {
     if (verData.user_hash) this.meta.user_hash = verData.user_hash;
     if (verData.role) this.meta.role = verData.role;
     if (verData.db_epoch_id) this.handleDbEpochCheck(verData.db_epoch_id);
+    if (typeof verData.current_key_version === 'number') {
+      this.verifyAndUpdateMonotonicKeyVersion(verData.current_key_version);
+    }
 
     let appEnvelopesInput:
       | Array<{ key_version: number; wrapped_app_key_b64u: string }>
@@ -1542,10 +1625,8 @@ export class TelePortClientKeyring {
   private handleDbEpochCheck(serverEpochId: string): void {
     const clean = String(serverEpochId || '').trim();
     if (!clean) return;
-    if (this.meta.db_epoch_id && this.meta.db_epoch_id !== clean) {
-      // Server D1 reset detected -> reset monotonic key version tracker for new epoch
-      this.meta.highest_seen_key_version = 0;
-    }
+    // Security invariant: NEVER reset highest_seen_key_version on server db_epoch_id changes,
+    // otherwise a compromised server could bypass monotonic key_version rollback protection.
     this.meta.db_epoch_id = clean;
   }
 
@@ -1570,6 +1651,9 @@ export class TelePortClientKeyring {
       if (data.admin_ed25519_pubkey) {
         this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
       }
+      if (typeof data.beacon_chat_id === 'string' && data.beacon_chat_id.trim()) {
+        this.pinBeaconChatIdTofu(data.beacon_chat_id);
+      }
       if (data.tg_api_configured === false) {
         this.meta.api_id = 0;
         this.meta.api_hash = '';
@@ -1584,14 +1668,11 @@ export class TelePortClientKeyring {
       if (typeof data.active_bot_username === 'string') {
         this.meta.active_bot_username = data.active_bot_username;
       }
-      if (typeof data.beacon_chat_id === 'string') {
-        this.meta.beacon_chat_id = data.beacon_chat_id;
-      }
-      if (
-        typeof data.current_key_version === 'number' &&
-        data.current_key_version > this.meta.highest_seen_key_version
-      ) {
-        await this.refreshSelfEnvelopes();
+      if (typeof data.current_key_version === 'number') {
+        const hasServerKey = this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+        if (!hasServerKey) {
+          await this.refreshSelfEnvelopes();
+        }
       }
       await this.persistToHardwareStorage();
     }
@@ -1635,6 +1716,9 @@ export class TelePortClientKeyring {
 
       if (!res.ok || !data || !data.ok) return false;
       if (data.user_hash) this.meta.user_hash = data.user_hash;
+      if (typeof data.current_key_version === 'number') {
+        this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+      }
       await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
       await this.persistToHardwareStorage();
       return true;
@@ -1652,10 +1736,11 @@ export class TelePortClientKeyring {
   private async unwrapReceivedEnvelopes(
     wrappedUserKeyB64u?: string,
     envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }> | Record<string, string>
-  ): Promise<void> {
+  ): Promise<{ userKeyUnwrapped: boolean; appKeysUnwrapped: number; errors: number }> {
+    const result = { userKeyUnwrapped: false, appKeysUnwrapped: 0, errors: 0 };
     const dev = await this.ensureDeviceKeypair();
     const userHash = this.meta.user_hash;
-    if (!userHash) return;
+    if (!userHash) return result;
 
     if (wrappedUserKeyB64u && typeof wrappedUserKeyB64u === 'string') {
       try {
@@ -1668,8 +1753,13 @@ export class TelePortClientKeyring {
         });
         if (rawUserKey.byteLength === 32) {
           this.userPrivateKey = rawUserKey;
+          result.userKeyUnwrapped = true;
+        } else {
+          result.errors++;
         }
-      } catch (_err) {}
+      } catch (_err) {
+        result.errors++;
+      }
     }
 
     if (Array.isArray(envelopes)) {
@@ -1686,7 +1776,10 @@ export class TelePortClientKeyring {
             keySlot: String(kv),
           });
           this.setMonotonicLiveAppKey(kv, rawAppKey);
-        } catch (_err) {}
+          result.appKeysUnwrapped++;
+        } catch (_err) {
+          result.errors++;
+        }
       }
     } else if (envelopes && typeof envelopes === 'object') {
       for (const [kvStr, wrapped] of Object.entries(envelopes)) {
@@ -1701,9 +1794,13 @@ export class TelePortClientKeyring {
             keySlot: String(kv),
           });
           this.setMonotonicLiveAppKey(kv, rawAppKey);
-        } catch (_err) {}
+          result.appKeysUnwrapped++;
+        } catch (_err) {
+          result.errors++;
+        }
       }
     }
+    return result;
   }
 
   // --------------------------------------------------------------------------
@@ -1719,6 +1816,7 @@ export class TelePortClientKeyring {
     onStatusChange?: (state: PairingStartState) => void
   ): Promise<PairingStartState> {
     this.stopNewDevicePairingPoll();
+    await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
     const res = await fetch('/api/v1/pairing/start', {
       method: 'POST',
@@ -1781,6 +1879,7 @@ export class TelePortClientKeyring {
   }
 
   public async pollNewDevicePairing(pairingCode?: string): Promise<PairingStartState> {
+    await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
     const code = String(pairingCode || this.activeTvPairingState?.pairing_code || '')
       .trim()
@@ -1789,12 +1888,20 @@ export class TelePortClientKeyring {
       throw new Error('Kein aktiver Kopplungscode vorhanden.');
     }
 
+    const pollTs = Math.round(this.getServerNowMs());
+    const pollSigB64u = ed25519Sign(
+      dev.ed25519_priv_b64u,
+      `TP_PAIR_POLL:${code}:${dev.device_id}:${pollTs}`
+    );
+
     const res = await fetch('/api/v1/pairing/poll', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         pairing_code: code,
         device_id: dev.device_id,
+        poll_ts: pollTs,
+        poll_sig_b64u: pollSigB64u,
       }),
     });
 
@@ -1838,7 +1945,23 @@ export class TelePortClientKeyring {
         phoneEncPubB64u: data.phone_enc_pub_key,
       });
     } else if (data.status === 'approved') {
-      if (data.user_hash) this.meta.user_hash = data.user_hash;
+      if (data.device_id && data.device_id !== dev.device_id) {
+        throw new TeleportSecurityError(
+          'PAIRING_DEVICE_MISMATCH',
+          `Sicherheitsalarm: Pairing-Antwort gehört zu einer anderen device_id (${data.device_id} != ${dev.device_id}).`
+        );
+      }
+      if (data.user_hash) {
+        if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+          this.userPrivateKey = null;
+          this.liveAppKeys.clear();
+          this.meta.highest_seen_key_version = 0;
+        }
+        this.meta.user_hash = data.user_hash;
+      }
+      if (typeof data.current_key_version === 'number') {
+        this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+      }
       if (data.session_token) this.setSessionToken(data.session_token);
 
       let appKeysMap: Record<string, string> = {};
@@ -1852,9 +1975,18 @@ export class TelePortClientKeyring {
         appKeysMap = data.wrapped_app_keys_b64u;
       }
 
-      await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, appKeysMap);
+      const unwrapRes = await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, appKeysMap);
+      if (!unwrapRes.userKeyUnwrapped || unwrapRes.appKeysUnwrapped === 0 || !this.hasUserPrivateKey() || this.liveAppKeys.size === 0) {
+        throw new TeleportSecurityError(
+          'PAIRING_ENVELOPE_UNWRAP_FAILED',
+          'Kopplung fehlgeschlagen: Schlüssel-Umschläge konnten nicht vollständig entschlüsselt werden.'
+        );
+      }
       await this.persistToHardwareStorage();
-      await this.authenticateStandaloneChallengeResponse().catch(() => false);
+      await this.authenticateStandaloneChallengeResponse().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return false;
+      });
     }
 
     this.activeTvPairingState = current;
@@ -1907,6 +2039,13 @@ export class TelePortClientKeyring {
     const devicePubKey = String(data.device_pubkey_b64u || '');
     const deviceEncPubKey = String(data.device_enc_pub_key || '');
     const encKeySig = String(data.enc_key_sig_b64u || '');
+
+    if (this.meta.user_hash && data.user_hash && data.user_hash !== this.meta.user_hash) {
+      throw new TeleportSecurityError(
+        'PAIRING_USER_MISMATCH',
+        'Sicherheitsalarm: Der Kopplungs-Account (user_hash) stimmt nicht mit dem lokalen Konto überein!'
+      );
+    }
 
     // Mandatory Ed25519 verification of TP_ENC_BIND:<device_id>:<device_enc_pub_key>
     const sigValid = verifyDeviceEncKeyBind(

@@ -82,7 +82,10 @@ class TdLibSinglePassUploader(
         private const val STAGING_SUBDIR_NAME = "upload_staging"
 
         private const val ADMIN_VAULT_FILE_NAME = "admin_ed25519_local_passphrase_vault_v1.enc"
-        private const val ADMIN_PBKDF2_ITERATIONS = 210_000
+        private const val ADMIN_VAULT_MAGIC_V1: Byte = 0x01
+        private const val ADMIN_VAULT_MAGIC_V2: Byte = 0x02
+        private const val ADMIN_PBKDF2_ITERATIONS_V1 = 210_000
+        private const val ADMIN_PBKDF2_ITERATIONS_V2 = 600_000
         private const val ADMIN_SALT_BYTES = 16
         private const val ADMIN_IV_BYTES = 12
         private val ADMIN_VAULT_AAD = "tp-v1-admin-ed25519-local-passphrase-vault".toByteArray(Charsets.UTF_8)
@@ -684,7 +687,7 @@ class TdLibSinglePassUploader(
 
             val salt = TeleportCrypto.randomBytes(ADMIN_SALT_BYTES)
             val iv = TeleportCrypto.randomBytes(ADMIN_IV_BYTES)
-            val wrapKey = derivePassphraseWrapKey(passphrase, salt)
+            val wrapKey = derivePassphraseWrapKey(passphrase, salt, ADMIN_PBKDF2_ITERATIONS_V2)
 
             try {
                 val pubBytes = TeleportCrypto.deriveEd25519PublicKey(privBytes)
@@ -696,7 +699,7 @@ class TdLibSinglePassUploader(
                 val cipherWithTag = cipher.doFinal(privBytes)
 
                 val envelope = ByteArray(1 + ADMIN_SALT_BYTES + ADMIN_IV_BYTES + cipherWithTag.size)
-                envelope[0] = CHECKPOINT_MAGIC_V1
+                envelope[0] = ADMIN_VAULT_MAGIC_V2
                 System.arraycopy(salt, 0, envelope, 1, ADMIN_SALT_BYTES)
                 System.arraycopy(iv, 0, envelope, 1 + ADMIN_SALT_BYTES, ADMIN_IV_BYTES)
                 System.arraycopy(cipherWithTag, 0, envelope, 1 + ADMIN_SALT_BYTES + ADMIN_IV_BYTES, cipherWithTag.size)
@@ -738,14 +741,19 @@ class TdLibSinglePassUploader(
             }
             val envelope = file.readBytes()
             val headerLen = 1 + ADMIN_SALT_BYTES + ADMIN_IV_BYTES
-            require(envelope.size >= headerLen + 32 + 16 && envelope[0] == CHECKPOINT_MAGIC_V1) {
+            val iterations = when (envelope.firstOrNull()) {
+                ADMIN_VAULT_MAGIC_V2 -> ADMIN_PBKDF2_ITERATIONS_V2
+                ADMIN_VAULT_MAGIC_V1 -> ADMIN_PBKDF2_ITERATIONS_V1
+                else -> throw IllegalArgumentException("Ungültiges Format des lokalen Admin-Schlüssel-Tresors.")
+            }
+            require(envelope.size == headerLen + 32 + 16) {
                 "Ungültiges Format des lokalen Admin-Schlüssel-Tresors."
             }
 
             val salt = envelope.copyOfRange(1, 1 + ADMIN_SALT_BYTES)
             val iv = envelope.copyOfRange(1 + ADMIN_SALT_BYTES, headerLen)
             val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
-            val wrapKey = derivePassphraseWrapKey(passphrase, salt)
+            val wrapKey = derivePassphraseWrapKey(passphrase, salt, iterations)
 
             try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -810,8 +818,12 @@ class TdLibSinglePassUploader(
             }
         }
 
-        private fun derivePassphraseWrapKey(passphrase: CharArray, salt: ByteArray): ByteArray {
-            val spec = PBEKeySpec(passphrase, salt, ADMIN_PBKDF2_ITERATIONS, 256)
+        private fun derivePassphraseWrapKey(
+            passphrase: CharArray,
+            salt: ByteArray,
+            iterations: Int = ADMIN_PBKDF2_ITERATIONS_V2
+        ): ByteArray {
+            val spec = PBEKeySpec(passphrase, salt, iterations, 256)
             try {
                 val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                 val pbkdf2Bytes = factory.generateSecret(spec).encoded

@@ -59,14 +59,17 @@
   }
 
   function timingSafeEqualStr(a, b) {
-    const strA = String(a || "");
-    const strB = String(b || "");
-    if (!strA || !strB || strA.length !== strB.length) return false;
-    let diff = 0;
-    for (let i = 0; i < strA.length; i++) {
-      diff |= (strA.charCodeAt(i) ^ strB.charCodeAt(i));
+    const strA = String(a ?? "");
+    const strB = String(b ?? "");
+    const enc = new TextEncoder();
+    const ba = enc.encode(strA);
+    const bb = enc.encode(strB);
+    const len = Math.max(ba.byteLength, bb.byteLength);
+    let diff = ba.byteLength ^ bb.byteLength;
+    for (let i = 0; i < len; i++) {
+      diff |= (ba[i] || 0) ^ (bb[i] || 0);
     }
-    return diff === 0;
+    return diff === 0 && strA.length > 0;
   }
 
   async function computeCustomBotWebhookSecret(env, botToken) {
@@ -108,10 +111,11 @@
 
       if (!effectiveBotToken) return { ok: false, reasonCode: "MISSING_BOT_TOKEN", error: "Fehlendes Bot-Token" };
 
-      // Replay-Schutz: auth_date Validierung (maximal 24 Stunden = 86400 Sekunden alt)
+      // Replay-Schutz: auth_date Validierung (maximal 24 Stunden alt, maximal +300s Clock-Skew in die Zukunft)
       const authDate = Number(params.get("auth_date") || 0);
-      if (!authDate || Math.abs(Math.floor(Date.now() / 1000) - authDate) > 86400) {
-        return { ok: false, reasonCode: "INIT_DATA_EXPIRED", error: "Telegram initData ist abgelaufen (> 24h). Bitte Mini-App kurz neu über Telegram öffnen." };
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(authDate) || authDate <= 0 || (nowSec - authDate) > 86400 || authDate > (nowSec + 300)) {
+        return { ok: false, reasonCode: "INIT_DATA_EXPIRED", error: "Telegram initData ist abgelaufen (> 24h) oder ungültig. Bitte Mini-App kurz neu über Telegram öffnen." };
       }
 
       const pairs = [];
@@ -192,7 +196,8 @@
       }
 
       const authDate = Number(widgetData.auth_date || 0);
-      if (!authDate || Math.abs(Math.floor(Date.now() / 1000) - authDate) > 86400) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(authDate) || authDate <= 0 || (nowSec - authDate) > 86400 || authDate > (nowSec + 300)) {
         return { ok: false, error: "Telegram Login-Widget Sitzung fehlt oder ist abgelaufen (> 24h). Bitte erneut anmelden." };
       }
 
@@ -358,8 +363,11 @@
   }
 
   async function getSessionSigningSecret(env) {
-    const configured = String(env?.JWT_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim();
-    if (configured) return configured;
+    // Domain-Isolation: TELEGRAM_WEBHOOK_SECRET darf niemals zum Signieren von Nutzer-/Admin-Sessions verwendet werden.
+    const jwtSecret = String(env?.JWT_SECRET || "").trim();
+    if (jwtSecret) return jwtSecret;
+    const botFallback = String(env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim();
+    if (botFallback) return `tma-session-v1:${botFallback}`;
     if (globalThis.__persistentTmaSessionSecret) {
       return globalThis.__persistentTmaSessionSecret;
     }
@@ -444,12 +452,13 @@
       if (s && !list.includes(s)) list.push(s);
     };
     pushUnique(primary);
-    // Fallback bei nachträglichem Setzen von JWT_SECRET / TELEGRAM_WEBHOOK_SECRET:
-    // Bestehende 30-Tage-Sessions bleiben gültig, wenn sie zuvor mit TELEGRAM_BOT_TOKEN signiert wurden.
-    pushUnique(env?.JWT_SECRET);
-    pushUnique(env?.TELEGRAM_WEBHOOK_SECRET);
-    pushUnique(env?.TELEGRAM_BOT_TOKEN);
-    pushUnique(env?.BOT_TOKEN);
+    // Wenn JWT_SECRET gesetzt ist, kein dauerhafter Fallback auf Bot-Tokens oder Webhook-Secrets!
+    // Nur bei explizitem Migrations-Flag (ALLOW_LEGACY_BOT_TOKEN_SESSION_FALLBACK === "true") oder ohne JWT_SECRET Legacy-Bot-Token-Signaturen prüfen.
+    const hasJwtSecret = Boolean(String(env?.JWT_SECRET || "").trim());
+    if (!hasJwtSecret || String(env?.ALLOW_LEGACY_BOT_TOKEN_SESSION_FALLBACK || "").trim() === "true") {
+      pushUnique(env?.TELEGRAM_BOT_TOKEN);
+      pushUnique(env?.BOT_TOKEN);
+    }
     return list;
   }
 

@@ -105,6 +105,7 @@ class TeleportKeystoreVault(context: Context) {
         val x25519PublicKey: ByteArray,
         val liveAppKeys: Map<Int, ByteArray>,
         val currentKeyVersion: Int,
+        val highestSeenKeyVersion: Int = 0,
         val userPrivateKey: ByteArray?,
         val sessionToken: String?,
         val userHash: String?,
@@ -207,6 +208,29 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     fun getCurrentKeyVersion(): Int = getSnapshot().currentKeyVersion
+
+    fun getHighestSeenKeyVersion(): Int = getSnapshot().highestSeenKeyVersion
+
+    /**
+     * Enforces monotonic `key_version` progression against server rollback/downgrade attacks.
+     * Throws `SecurityException` if `serverKeyVersion < highestSeenKeyVersion`.
+     * Returns `true` if the local vault already holds the Live-App-Key for `serverKeyVersion`.
+     */
+    fun verifyAndUpdateMonotonicKeyVersion(serverKeyVersion: Int): Boolean {
+        if (serverKeyVersion < 1) return false
+        return synchronized(lock) {
+            val current = getSnapshot()
+            if (current.highestSeenKeyVersion > 0 && serverKeyVersion < current.highestSeenKeyVersion) {
+                throw SecurityException(
+                    "Key-version rollback detected: server reported v$serverKeyVersion, local highest seen is v${current.highestSeenKeyVersion}"
+                )
+            }
+            if (serverKeyVersion > current.highestSeenKeyVersion) {
+                persistSnapshotLocked(current.copy(highestSeenKeyVersion = serverKeyVersion))
+            }
+            current.liveAppKeys.containsKey(serverKeyVersion)
+        }
+    }
 
     fun getAllLiveAppKeys(): Map<Int, ByteArray> = synchronized(lock) {
         getSnapshot().liveAppKeys.mapValues { it.value.copyOf() }
@@ -337,55 +361,75 @@ class TeleportKeystoreVault(context: Context) {
         currentKeyVersion: Int,
         unwrappedAppKeys: Map<Int, ByteArray>,
         unwrappedUserPrivateKey: ByteArray
-    ) = synchronized(lock) {
-        require(userHash.isNotBlank()) { "userHash must not be blank" }
-        require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
-            "User-Private-Key must be 32 bytes"
-        }
-        val current = getSnapshot()
-        val mergedAppKeys = current.liveAppKeys.toMutableMap()
-        for ((kv, keyBytes) in unwrappedAppKeys) {
-            require(kv >= 1) { "Invalid key_version: $kv" }
-            require(keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                "Live-App-Key v$kv must be 32 bytes"
+    ) {
+        synchronized(lock) {
+            require(userHash.isNotBlank()) { "userHash must not be blank" }
+            require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
+                "User-Private-Key must be 32 bytes"
             }
-            mergedAppKeys[kv] = keyBytes.copyOf()
+            val current = getSnapshot()
+            val isSameUser = current.userHash.isNullOrBlank() || current.userHash == userHash
+            val baselineHighest = if (isSameUser) current.highestSeenKeyVersion else 0
+            if (baselineHighest > 0 && currentKeyVersion in 1 until baselineHighest) {
+                throw SecurityException(
+                    "Key-version rollback detected during pairing: server reported v$currentKeyVersion, local highest seen is v$baselineHighest"
+                )
+            }
+            val mergedAppKeys = if (isSameUser) current.liveAppKeys.toMutableMap() else mutableMapOf()
+            for ((kv, keyBytes) in unwrappedAppKeys) {
+                require(kv >= 1) { "Invalid key_version: $kv" }
+                require(keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
+                    "Live-App-Key v$kv must be 32 bytes"
+                }
+                mergedAppKeys[kv] = keyBytes.copyOf()
+            }
+            val effectiveKv = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
+            val updated = current.copy(
+                userHash = userHash,
+                sessionToken = if (!sessionToken.isNullOrBlank()) sessionToken else current.sessionToken,
+                currentKeyVersion = effectiveKv,
+                highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
+                liveAppKeys = mergedAppKeys,
+                userPrivateKey = unwrappedUserPrivateKey.copyOf()
+            )
+            persistSnapshotLocked(updated)
         }
-        val updated = current.copy(
-            userHash = userHash,
-            sessionToken = if (!sessionToken.isNullOrBlank()) sessionToken else current.sessionToken,
-            currentKeyVersion = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1),
-            liveAppKeys = mergedAppKeys,
-            userPrivateKey = unwrappedUserPrivateKey.copyOf()
-        )
-        persistSnapshotLocked(updated)
     }
 
     fun saveLiveAppKeys(
         newAppKeys: Map<Int, ByteArray>,
         currentKeyVersion: Int? = null,
         unwrappedUserPrivateKey: ByteArray? = null
-    ) = synchronized(lock) {
-        val current = getSnapshot()
-        val merged = current.liveAppKeys.toMutableMap()
-        for ((kv, keyBytes) in newAppKeys) {
-            require(kv >= 1 && keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                "Invalid Live-App-Key for version $kv"
+    ) {
+        synchronized(lock) {
+            val current = getSnapshot()
+            if (currentKeyVersion != null && current.highestSeenKeyVersion > 0 && currentKeyVersion in 1 until current.highestSeenKeyVersion) {
+                throw SecurityException(
+                    "Key-version rollback detected: server reported v$currentKeyVersion, local highest seen is v${current.highestSeenKeyVersion}"
+                )
             }
-            merged[kv] = keyBytes.copyOf()
-        }
-        if (unwrappedUserPrivateKey != null) {
-            require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
-                "User-Private-Key must be 32 bytes"
+            val merged = current.liveAppKeys.toMutableMap()
+            for ((kv, keyBytes) in newAppKeys) {
+                require(kv >= 1 && keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
+                    "Invalid Live-App-Key for version $kv"
+                }
+                merged[kv] = keyBytes.copyOf()
             }
+            if (unwrappedUserPrivateKey != null) {
+                require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
+                    "User-Private-Key must be 32 bytes"
+                }
+            }
+            val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
+            val effectiveKv = maxOf(current.currentKeyVersion, maxKv)
+            val updated = current.copy(
+                liveAppKeys = merged,
+                currentKeyVersion = effectiveKv,
+                highestSeenKeyVersion = maxOf(current.highestSeenKeyVersion, effectiveKv),
+                userPrivateKey = unwrappedUserPrivateKey?.copyOf() ?: current.userPrivateKey
+            )
+            persistSnapshotLocked(updated)
         }
-        val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
-        val updated = current.copy(
-            liveAppKeys = merged,
-            currentKeyVersion = maxOf(current.currentKeyVersion, maxKv),
-            userPrivateKey = unwrappedUserPrivateKey?.copyOf() ?: current.userPrivateKey
-        )
-        persistSnapshotLocked(updated)
     }
 
     fun updateSessionToken(sessionToken: String, dbEpochId: String? = null) = synchronized(lock) {
@@ -470,6 +514,7 @@ class TeleportKeystoreVault(context: Context) {
                 x25519PublicKey = current.x25519PublicKey,
                 liveAppKeys = emptyMap(),
                 currentKeyVersion = 1,
+                highestSeenKeyVersion = 0,
                 userPrivateKey = null,
                 sessionToken = null,
                 userHash = null,
@@ -556,6 +601,7 @@ class TeleportKeystoreVault(context: Context) {
             x25519PublicKey = xPair.publicKey,
             liveAppKeys = emptyMap(),
             currentKeyVersion = 1,
+            highestSeenKeyVersion = 0,
             userPrivateKey = null,
             sessionToken = null,
             userHash = null,
@@ -600,6 +646,7 @@ class TeleportKeystoreVault(context: Context) {
         root.put("ed25519_priv_b64u", TeleportCrypto.encodeBase64Url(s.ed25519PrivateKey))
         root.put("x25519_priv_b64u", TeleportCrypto.encodeBase64Url(s.x25519PrivateKey))
         root.put("current_key_version", s.currentKeyVersion)
+        root.put("highest_seen_key_version", s.highestSeenKeyVersion)
 
         val appKeysObj = JSONObject()
         for ((kv, keyBytes) in s.liveAppKeys) {
@@ -685,6 +732,16 @@ class TeleportKeystoreVault(context: Context) {
         )
         val customPairValid = rawCustomApiId != null && rawCustomApiHash != null
 
+        val defaultHighestKv = maxOf(
+            if (appKeys.isNotEmpty()) currentKv else 0,
+            appKeys.keys.maxOrNull() ?: 0
+        )
+        val highestSeenKv = if (root.has("highest_seen_key_version") && !root.isNull("highest_seen_key_version")) {
+            maxOf(root.optInt("highest_seen_key_version", defaultHighestKv), defaultHighestKv)
+        } else {
+            defaultHighestKv
+        }
+
         return VaultSnapshot(
             deviceId = deviceId,
             ed25519PrivateKey = edPriv,
@@ -693,6 +750,7 @@ class TeleportKeystoreVault(context: Context) {
             x25519PublicKey = xPub,
             liveAppKeys = appKeys,
             currentKeyVersion = currentKv,
+            highestSeenKeyVersion = highestSeenKv,
             userPrivateKey = userKey,
             sessionToken = root.optString("session_token", "").ifBlank { null },
             userHash = root.optString("user_hash", "").ifBlank { null },

@@ -602,25 +602,103 @@ export function releaseSingleTabStreamLock(): void {
 // 3. VAULT-CONFIG LADEN (`GET /api/tma/vault/config` + LOKALES NOTFALL-PROFIL)
 // ============================================================================
 const EMERGENCY_SEED_STORAGE_KEY = "tp_v1_emergency_vault_seed";
+const DEVICE_WRAP_KEY_IDB_NAME = "teleport_v1_device_wrap_keys";
+const DEVICE_WRAP_KEY_IDB_STORE = "keys";
+const DEVICE_WRAP_KEY_IDB_SLOT = "byo_wrap_v1";
 
-function getOrCreateStableEmergencySeed(): string {
+let _deviceWrapKeyIdbPromise: Promise<IDBDatabase | null> | null = null;
+let _cachedNonExtractableWrapKey: CryptoKey | null = null;
+
+function openDeviceWrapKeyIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  if (_deviceWrapKeyIdbPromise) return _deviceWrapKeyIdbPromise;
+  _deviceWrapKeyIdbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DEVICE_WRAP_KEY_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(DEVICE_WRAP_KEY_IDB_STORE)) {
+          db.createObjectStore(DEVICE_WRAP_KEY_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        _deviceWrapKeyIdbPromise = null;
+        resolve(null);
+      };
+    } catch (_e) {
+      _deviceWrapKeyIdbPromise = null;
+      resolve(null);
+    }
+  });
+  return _deviceWrapKeyIdbPromise;
+}
+
+async function readExistingNonExtractableWrapKey(): Promise<CryptoKey | null> {
+  if (_cachedNonExtractableWrapKey) return _cachedNonExtractableWrapKey;
+  if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  const db = await openDeviceWrapKeyIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(DEVICE_WRAP_KEY_IDB_STORE, "readonly");
+      const store = tx.objectStore(DEVICE_WRAP_KEY_IDB_STORE);
+      const req = store.get(DEVICE_WRAP_KEY_IDB_SLOT);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (val && typeof val === "object" && "type" in val && "algorithm" in val) {
+          _cachedNonExtractableWrapKey = val as CryptoKey;
+          resolve(val as CryptoKey);
+          return;
+        }
+        resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    } catch (_e) {
+      resolve(null);
+    }
+  });
+}
+
+async function getOrCreateNonExtractableWrapKey(): Promise<CryptoKey | null> {
+  const existing = await readExistingNonExtractableWrapKey();
+  if (existing) return existing;
+  if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  const db = await openDeviceWrapKeyIdb();
+  if (!db) return null;
   try {
-    // 1. Zuerst bereits persistierten Seed laden, damit sich der AES-Key nicht nachträglich ändert,
-    //    wenn TelePortKeyring erst später initialisiert wird (Seed-Drift-Schutz).
+    const freshKey = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    const stored = await new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction(DEVICE_WRAP_KEY_IDB_STORE, "readwrite");
+        const store = tx.objectStore(DEVICE_WRAP_KEY_IDB_STORE);
+        store.put(freshKey, DEVICE_WRAP_KEY_IDB_SLOT);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+    if (!stored) return null;
+    _cachedNonExtractableWrapKey = freshKey;
+    return freshKey;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function getOrCreateStableEmergencySeed(): string | null {
+  try {
     const persisted = localStorage.getItem(EMERGENCY_SEED_STORAGE_KEY);
     if (persisted && persisted.trim()) return persisted.trim();
 
-    const win = window as any;
-    const keyringDeviceId =
-      win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
-        ? String(win.TelePortKeyring.getDeviceId() || "").trim()
-        : "";
-    const existingDeviceId = keyringDeviceId || String(localStorage.getItem("tp_v1_device_id") || "").trim();
-    if (existingDeviceId) {
-      localStorage.setItem(EMERGENCY_SEED_STORAGE_KEY, existingDeviceId);
-      return existingDeviceId;
+    if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+      return null;
     }
-
     const rand = new Uint8Array(24);
     crypto.getRandomValues(rand);
     let hex = "";
@@ -628,14 +706,15 @@ function getOrCreateStableEmergencySeed(): string {
     localStorage.setItem(EMERGENCY_SEED_STORAGE_KEY, hex);
     return hex;
   } catch (_e) {
-    return "teleport-v1-local-vault";
+    return null;
   }
 }
 
-async function deriveLocalEmergencyAesKey(legacySeedOverride?: string): Promise<CryptoKey | null> {
+async function deriveLegacySeedEmergencyAesKey(legacySeedOverride?: string): Promise<CryptoKey | null> {
   if (typeof crypto === "undefined" || !crypto.subtle) return null;
   try {
-    const rawSeed = legacySeedOverride ?? getOrCreateStableEmergencySeed();
+    const rawSeed = legacySeedOverride !== undefined ? legacySeedOverride : getOrCreateStableEmergencySeed();
+    if (!rawSeed || !String(rawSeed).trim()) return null;
     const seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
     const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes as BufferSource);
     return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
@@ -644,27 +723,66 @@ async function deriveLocalEmergencyAesKey(legacySeedOverride?: string): Promise<
   }
 }
 
+async function resolvePrimaryLocalWrapKey(): Promise<{ key: CryptoKey; mode: "idb_non_extractable" | "seed_fallback" } | null> {
+  const idbKey = await getOrCreateNonExtractableWrapKey();
+  if (idbKey) {
+    return { key: idbKey, mode: "idb_non_extractable" };
+  }
+  const seedKey = await deriveLegacySeedEmergencyAesKey();
+  if (seedKey) {
+    return { key: seedKey, mode: "seed_fallback" };
+  }
+  return null;
+}
+
+function cleanupLegacyEmergencySeedIfSafe(): void {
+  try {
+    const rawCustom = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    if (rawCustom) {
+      const parsed = JSON.parse(rawCustom);
+      if (parsed && parsed.key_mode !== "idb_non_extractable") {
+        return;
+      }
+    }
+    const rawEmergency = localStorage.getItem(EMERGENCY_PROFILE_STORAGE_KEY);
+    if (rawEmergency && !rawEmergency.startsWith("idb1:")) {
+      return;
+    }
+    localStorage.removeItem(EMERGENCY_SEED_STORAGE_KEY);
+  } catch (_e) {}
+}
+
 export async function saveEmergencyVaultProfileEncrypted(cfg: TelePortVaultConfig): Promise<void> {
   try {
-    const key = await deriveLocalEmergencyAesKey();
-    if (!key) return;
+    const resolved = await resolvePrimaryLocalWrapKey();
+    if (!resolved) return;
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const plain = new TextEncoder().encode(JSON.stringify(cfg));
-    const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, plain as BufferSource);
+    const cipherBuf = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      resolved.key,
+      plain as BufferSource
+    );
     const combined = new Uint8Array(12 + cipherBuf.byteLength);
     combined.set(iv, 0);
     combined.set(new Uint8Array(cipherBuf), 12);
     let bin = "";
     for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
     const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    localStorage.setItem(EMERGENCY_PROFILE_STORAGE_KEY, b64);
+    const storedValue = resolved.mode === "idb_non_extractable" ? `idb1:${b64}` : b64;
+    localStorage.setItem(EMERGENCY_PROFILE_STORAGE_KEY, storedValue);
+    if (resolved.mode === "idb_non_extractable") {
+      cleanupLegacyEmergencySeedIfSafe();
+    }
   } catch (_e) {}
 }
 
 export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaultConfig | null> {
   try {
-    const rawB64 = localStorage.getItem(EMERGENCY_PROFILE_STORAGE_KEY);
-    if (!rawB64) return null;
+    const rawStored = localStorage.getItem(EMERGENCY_PROFILE_STORAGE_KEY);
+    if (!rawStored) return null;
+    const isIdbTagged = rawStored.startsWith("idb1:");
+    const rawB64 = isIdbTagged ? rawStored.slice(5) : rawStored;
     const stdB64 = rawB64.replace(/-/g, "+").replace(/_/g, "/");
     const pad = (4 - (stdB64.length % 4)) % 4;
     const bin = atob(stdB64 + "=".repeat(pad));
@@ -674,8 +792,7 @@ export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaul
     const iv = raw.subarray(0, 12);
     const cipher = raw.subarray(12);
 
-    const tryDecryptWith = async (legacySeed?: string): Promise<TelePortVaultConfig | null> => {
-      const key = await deriveLocalEmergencyAesKey(legacySeed);
+    const decryptWithKey = async (key: CryptoKey | null): Promise<TelePortVaultConfig | null> => {
       if (!key) return null;
       const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, cipher as BufferSource);
       const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
@@ -690,33 +807,40 @@ export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaul
       return null;
     };
 
-    try {
-      const primary = await tryDecryptWith();
-      if (primary) return primary;
-    } catch (_primaryErr) {
-      // Abwärtskompatibilität: Ältere Profile wurden ggf. mit Keyring-Device-ID, tp_v1_device_id oder navigator.userAgent verschlüsselt -> migrieren
-      const win = window as any;
-      const fallbackSeeds: string[] = [];
-      const keyringDeviceId =
-        win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
-          ? String(win.TelePortKeyring.getDeviceId() || "").trim()
-          : "";
-      if (keyringDeviceId) fallbackSeeds.push(keyringDeviceId);
-      const legacyDevId = String(localStorage.getItem("tp_v1_device_id") || "").trim();
-      if (legacyDevId && !fallbackSeeds.includes(legacyDevId)) fallbackSeeds.push(legacyDevId);
-      if (typeof navigator !== "undefined" && navigator.userAgent && !fallbackSeeds.includes(navigator.userAgent)) {
-        fallbackSeeds.push(navigator.userAgent);
-      }
+    // 1. Primary path: non-extractable IndexedDB CryptoKey
+    const idbKey = await readExistingNonExtractableWrapKey();
+    if (idbKey) {
+      try {
+        const fromIdb = await decryptWithKey(idbKey);
+        if (fromIdb) return fromIdb;
+      } catch (_idbErr) {}
+    }
 
-      for (const seed of fallbackSeeds) {
-        try {
-          const migrated = await tryDecryptWith(seed);
-          if (migrated) {
-            void saveEmergencyVaultProfileEncrypted(migrated);
-            return migrated;
-          }
-        } catch (_fallbackErr) {}
-      }
+    // 2. Legacy seed fallback & transparent migration to non-extractable IDB key
+    const persistedSeed = String(localStorage.getItem(EMERGENCY_SEED_STORAGE_KEY) || "").trim();
+    const fallbackSeeds: string[] = [];
+    if (persistedSeed) fallbackSeeds.push(persistedSeed);
+    const win = typeof window !== "undefined" ? (window as any) : {};
+    const keyringDeviceId =
+      win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
+        ? String(win.TelePortKeyring.getDeviceId() || "").trim()
+        : "";
+    if (keyringDeviceId && !fallbackSeeds.includes(keyringDeviceId)) fallbackSeeds.push(keyringDeviceId);
+    const legacyDevId = String(localStorage.getItem("tp_v1_device_id") || "").trim();
+    if (legacyDevId && !fallbackSeeds.includes(legacyDevId)) fallbackSeeds.push(legacyDevId);
+    if (typeof navigator !== "undefined" && navigator.userAgent && !fallbackSeeds.includes(navigator.userAgent)) {
+      fallbackSeeds.push(navigator.userAgent);
+    }
+
+    for (const seed of fallbackSeeds) {
+      try {
+        const legacyKey = await deriveLegacySeedEmergencyAesKey(seed);
+        const migrated = await decryptWithKey(legacyKey);
+        if (migrated) {
+          void saveEmergencyVaultProfileEncrypted(migrated);
+          return migrated;
+        }
+      } catch (_fallbackErr) {}
     }
   } catch (_e) {}
   return null;
@@ -1150,9 +1274,12 @@ function buildCustomTgApiAad(apiId: number): Uint8Array {
   return new TextEncoder().encode(`tp-v1-custom-tg-api-creds:${String(apiId)}`);
 }
 
-async function encryptCustomTgApiHashEnvelope(apiId: number, apiHash: string): Promise<string | null> {
-  const key = await deriveLocalEmergencyAesKey();
-  if (!key || typeof crypto === "undefined" || !crypto.subtle) return null;
+async function encryptCustomTgApiHashEnvelope(
+  apiId: number,
+  apiHash: string
+): Promise<{ cipherB64u: string; keyMode: "idb_non_extractable" | "seed_fallback" } | null> {
+  const resolved = await resolvePrimaryLocalWrapKey();
+  if (!resolved || typeof crypto === "undefined" || !crypto.subtle) return null;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plain = new TextEncoder().encode(
     JSON.stringify({
@@ -1163,7 +1290,7 @@ async function encryptCustomTgApiHashEnvelope(apiId: number, apiHash: string): P
   const aad = buildCustomTgApiAad(apiId);
   const cipherBuf = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
-    key,
+    resolved.key,
     plain as BufferSource
   );
   const combined = new Uint8Array(12 + cipherBuf.byteLength);
@@ -1171,7 +1298,10 @@ async function encryptCustomTgApiHashEnvelope(apiId: number, apiHash: string): P
   combined.set(new Uint8Array(cipherBuf), 12);
   let bin = "";
   for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return {
+    cipherB64u: btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+    keyMode: resolved.mode
+  };
 }
 
 async function decryptCustomTgApiHashEnvelope(
@@ -1190,8 +1320,7 @@ async function decryptCustomTgApiHashEnvelope(
     const cipher = raw.subarray(12);
     const aad = buildCustomTgApiAad(expectedApiId);
 
-    const tryDecryptWith = async (legacySeed?: string): Promise<{ apiId: number; apiHash: string } | null> => {
-      const key = await deriveLocalEmergencyAesKey(legacySeed);
+    const decryptWithKey = async (key: CryptoKey | null): Promise<{ apiId: number; apiHash: string } | null> => {
       if (!key) return null;
       const plainBuf = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
@@ -1204,30 +1333,46 @@ async function decryptCustomTgApiHashEnvelope(
       return { apiId: v.apiId, apiHash: v.apiHash };
     };
 
-    try {
-      const primary = await tryDecryptWith();
-      if (primary) return { ...primary, migratedSeed: false };
-    } catch (_primaryErr) {
-      const win = typeof window !== "undefined" ? (window as any) : {};
-      const fallbackSeeds: string[] = [];
-      const keyringDeviceId =
-        win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
-          ? String(win.TelePortKeyring.getDeviceId() || "").trim()
-          : "";
-      if (keyringDeviceId) fallbackSeeds.push(keyringDeviceId);
+    // 1. Primary: non-extractable IndexedDB CryptoKey
+    const idbKey = await readExistingNonExtractableWrapKey();
+    if (idbKey) {
       try {
-        const legacyDevId = String(localStorage.getItem("tp_v1_device_id") || "").trim();
-        if (legacyDevId && !fallbackSeeds.includes(legacyDevId)) fallbackSeeds.push(legacyDevId);
-      } catch (_e) {}
-      if (typeof navigator !== "undefined" && navigator.userAgent && !fallbackSeeds.includes(navigator.userAgent)) {
-        fallbackSeeds.push(navigator.userAgent);
-      }
-      for (const seed of fallbackSeeds) {
-        try {
-          const recovered = await tryDecryptWith(seed);
-          if (recovered) return { ...recovered, migratedSeed: true };
-        } catch (_fallbackErr) {}
-      }
+        const fromIdb = await decryptWithKey(idbKey);
+        if (fromIdb) return { ...fromIdb, migratedSeed: false };
+      } catch (_idbErr) {}
+    }
+
+    // 2. Fallback: legacy seed-based keys (auto-migrates to non-extractable IDB key when available)
+    const fallbackSeeds: string[] = [];
+    let persistedSeed = "";
+    try {
+      persistedSeed = String(localStorage.getItem(EMERGENCY_SEED_STORAGE_KEY) || "").trim();
+      if (persistedSeed) fallbackSeeds.push(persistedSeed);
+    } catch (_e) {}
+    const win = typeof window !== "undefined" ? (window as any) : {};
+    const keyringDeviceId =
+      win.TelePortKeyring && typeof win.TelePortKeyring.getDeviceId === "function"
+        ? String(win.TelePortKeyring.getDeviceId() || "").trim()
+        : "";
+    if (keyringDeviceId && !fallbackSeeds.includes(keyringDeviceId)) fallbackSeeds.push(keyringDeviceId);
+    try {
+      const legacyDevId = String(localStorage.getItem("tp_v1_device_id") || "").trim();
+      if (legacyDevId && !fallbackSeeds.includes(legacyDevId)) fallbackSeeds.push(legacyDevId);
+    } catch (_e) {}
+    if (typeof navigator !== "undefined" && navigator.userAgent && !fallbackSeeds.includes(navigator.userAgent)) {
+      fallbackSeeds.push(navigator.userAgent);
+    }
+
+    const canUpgradeToIdb = typeof indexedDB !== "undefined";
+    for (const seed of fallbackSeeds) {
+      try {
+        const legacyKey = await deriveLegacySeedEmergencyAesKey(seed);
+        const recovered = await decryptWithKey(legacyKey);
+        if (recovered) {
+          const shouldMigrate = canUpgradeToIdb || seed !== persistedSeed;
+          return { ...recovered, migratedSeed: shouldMigrate };
+        }
+      } catch (_fallbackErr) {}
     }
   } catch (_e) {}
   return null;
@@ -1239,13 +1384,14 @@ async function persistEncryptedCustomTgApiCredentials(
   updatedAt?: number,
   options?: { onlyIfLegacyUnchanged?: boolean; expectedMutationGen?: number }
 ): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
-  const cipherB64u = await encryptCustomTgApiHashEnvelope(apiId, apiHash);
-  if (!cipherB64u) {
+  const encRes = await encryptCustomTgApiHashEnvelope(apiId, apiHash);
+  if (!encRes) {
     return {
       ok: false,
       error: "Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um API-Zugangsdaten lokal zu speichern."
     };
   }
+  const { cipherB64u, keyMode } = encRes;
 
   const isLegacyRecordStillPresent = (): boolean => {
     try {
@@ -1288,6 +1434,7 @@ async function persistEncryptedCustomTgApiCredentials(
     custom_tg_api_id: apiId,
     masked_hash: maskTgApiHash(apiHash),
     enc_alg: "AES-256-GCM",
+    key_mode: keyMode,
     updated_at: ts
   };
   if (storedInSecureStorage) {
@@ -1298,6 +1445,9 @@ async function persistEncryptedCustomTgApiCredentials(
 
   try {
     localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
+    if (keyMode === "idb_non_extractable") {
+      cleanupLegacyEmergencySeedIfSafe();
+    }
   } catch (_e) {
     return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
   }

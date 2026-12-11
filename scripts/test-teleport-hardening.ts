@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { webcrypto } from 'node:crypto';
 import {
+  bytesToBase64Url,
   computeCtrCounterBlock,
   hexToBytes,
   xcryptCtrChunkAtOffset,
 } from '../src/crypto/teleport-crypto';
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore - ESM build script
+import { assembleWorkerFromModules } from './build-worker.mjs';
 
 const CHUNK_200MB = 200 * 1024 * 1024; // 209_715_200 bytes
 
@@ -546,12 +553,12 @@ function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
   const corePath = path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js');
   const coreSrc = fs.readFileSync(corePath, 'utf8');
 
-  // 1. Pairing lookup conditional atomic claim (prevents double-claim & reverting approved/expired sessions)
+  // 1. Pairing lookup conditional atomic claim (prevents double-claim, enforces attempts cap & prevents reverting approved/expired sessions)
   assert.ok(
     coreSrc.includes(
-      "WHERE pairing_code = ?3 AND expires_at >= ?4 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
+      "WHERE pairing_code = ?3 AND expires_at >= ?4 AND attempts < ?5 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
     ),
-    'pairing/lookup must atomically guard status and expiry when claiming a pairing_code'
+    'pairing/lookup must atomically guard status, expiry and attempts cap when claiming a pairing_code'
   );
 
   // 2. Pairing commit atomic state transition + embedded device/revocation quota check + gated device/envelope inserts
@@ -669,6 +676,1094 @@ function testWebAndAndroidClientSyncConcurrency(): void {
   );
 }
 
+async function testPhase1AuthAndSessionHardening(): Promise<void> {
+  if (!globalThis.crypto || !globalThis.crypto.subtle) {
+    Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
+  }
+  const req = createRequire(import.meta.url);
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { DatabaseSync } = req('node:sqlite') as {
+    DatabaseSync: new (location: string) => {
+      exec(sql: string): void;
+      prepare(sql: string): {
+        run(...args: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+        get(...args: unknown[]): Record<string, unknown> | undefined;
+        all(...args: unknown[]): Record<string, unknown>[];
+      };
+    };
+  };
+
+  const sqlite = new DatabaseSync(':memory:');
+  const normalizeArg = (val: unknown): unknown => {
+    if (val === undefined) return null;
+    if (typeof val === 'boolean') return val ? 1 : 0;
+    return val;
+  };
+  const makeStmt = (sql: string, boundArgs: unknown[] = []) => ({
+    _sql: sql,
+    _args: boundArgs,
+    bind(...args: unknown[]) {
+      return makeStmt(sql, args.map(normalizeArg));
+    },
+    async first<T = Record<string, unknown>>(col?: string): Promise<T | null> {
+      const row = sqlite.prepare(sql).get(...boundArgs);
+      if (!row) return null;
+      if (col) return (row[col] as T) ?? null;
+      return { ...row } as T;
+    },
+    async all<T = Record<string, unknown>>() {
+      const trimmed = sql.trim().toUpperCase();
+      const returnsRows =
+        trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING');
+      if (returnsRows) {
+        return { success: true, results: sqlite.prepare(sql).all(...boundArgs).map((r) => ({ ...r })) as T[], meta: { changes: 0 } };
+      }
+      const info = sqlite.prepare(sql).run(...boundArgs);
+      return { success: true, results: [] as T[], meta: { changes: Number(info.changes) } };
+    },
+    async run() {
+      const info = sqlite.prepare(sql).run(...boundArgs);
+      return { success: true, results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
+    },
+  });
+  const d1 = {
+    prepare(sql: string) {
+      return makeStmt(sql, []);
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+    async batch(stmts: Array<{ _sql: string; _args: unknown[] }>) {
+      const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        for (const st of stmts) {
+          const trimmed = st._sql.trim().toUpperCase();
+          const returnsRows =
+            trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING');
+          if (returnsRows) {
+            out.push({ success: true, results: sqlite.prepare(st._sql).all(...st._args).map((r) => ({ ...r })), meta: { changes: 0 } });
+          } else {
+            const info = sqlite.prepare(st._sql).run(...st._args);
+            out.push({ success: true, results: [], meta: { changes: Number(info.changes) } });
+          }
+        }
+        sqlite.exec('COMMIT');
+      } catch (err) {
+        try { sqlite.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+      return out;
+    },
+  };
+
+  const assembled = assembleWorkerFromModules();
+  assert.ok(typeof assembled === 'string' && assembled.length > 10000, 'assembleWorkerFromModules() must return worker source');
+  const tmpPath = path.join(os.tmpdir(), `tp-p1-audit-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+  let worker: {
+    fetch(
+      request: Request,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
+    ): Promise<Response>;
+  };
+  try {
+    const mod = (await import(pathToFileURL(tmpPath).href)) as { default: typeof worker };
+    worker = mod.default;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+
+  const enc = new TextEncoder();
+  const toHex = (buf: ArrayBuffer | Uint8Array): string =>
+    Array.from(buf instanceof Uint8Array ? buf : new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  const hmacSha256 = async (keyData: string | Uint8Array, msg: string): Promise<Uint8Array> => {
+    const rawKey = typeof keyData === 'string' ? enc.encode(keyData) : keyData;
+    const key = await crypto.subtle.importKey('raw', rawKey as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
+  };
+  const sha256Hex = async (msg: string): Promise<string> =>
+    toHex(await crypto.subtle.digest('SHA-256', enc.encode(msg)));
+  const genEd25519 = async () => {
+    const kp = (await crypto.subtle.generateKey({ name: 'Ed25519' } as unknown as AlgorithmIdentifier, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const pub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+    return {
+      publicKeyB64u: bytesToBase64Url(pub),
+      async sign(msg: string): Promise<string> {
+        const s = await crypto.subtle.sign({ name: 'Ed25519' } as unknown as AlgorithmIdentifier, kp.privateKey, enc.encode(msg));
+        return bytesToBase64Url(new Uint8Array(s));
+      },
+    };
+  };
+  const signV1Session = async (secret: string, payload: Record<string, unknown>): Promise<string> => {
+    const body = bytesToBase64Url(enc.encode(JSON.stringify(payload)));
+    const input = `tp1s.${body}`;
+    return `${input}.${bytesToBase64Url(await hmacSha256(secret, input))}`;
+  };
+  const signLegacyTmaToken = async (secret: string, payload: Record<string, unknown>): Promise<string> => {
+    const payloadHex = toHex(enc.encode(JSON.stringify(payload)));
+    const sigHex = toHex(await hmacSha256(secret, payloadHex));
+    return `${payloadHex}.${sigHex}`;
+  };
+  const buildSignedInitData = async (botToken: string, userId: number, authDateSec: number): Promise<string> => {
+    const userJson = JSON.stringify({ id: userId, first_name: 'Audit', username: 'audit_user' });
+    const params = new URLSearchParams();
+    params.set('auth_date', String(authDateSec));
+    params.set('query_id', 'AAHdF6IQAAAAAN0XohDhrOrc');
+    params.set('user', userJson);
+    const pairs = Array.from(params.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .sort();
+    const secretKey = await hmacSha256('WebAppData', botToken);
+    const hashHex = toHex(await hmacSha256(secretKey, pairs.join('\n')));
+    params.set('hash', hashHex);
+    return params.toString();
+  };
+
+  const adminKp = await genEd25519();
+  const BOT_TOKEN = '999888:AUDIT_BOT_TOKEN_12345';
+  const WEBHOOK_SECRET = 'wh_super_secret_token_9876543210';
+  const JWT_SECRET = 'jwt_prod_secret_0123456789abcdef';
+  const SESSION_SECRET = 'tp_v1_prod_session_secret_0123456789';
+  const USER_ID_PEPPER = 'tp_v1_prod_pepper_0123456789';
+  const ORIGIN = 'https://prod.teleport.edge';
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith(`https://api.telegram.org/bot${BOT_TOKEN}/`)) {
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const baseEnv: Record<string, unknown> = {
+      DB: d1,
+      BOT_TOKEN,
+      TELEGRAM_BOT_TOKEN: BOT_TOKEN,
+      WEBHOOK_SECRET_TOKEN: WEBHOOK_SECRET,
+      TELEGRAM_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      JWT_SECRET,
+      USER_ID_PEPPER,
+      TELEPORT_SESSION_SECRET: SESSION_SECRET,
+      ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
+      ADMIN_IDS: '777001',
+    };
+    const ctx = {
+      waitUntil(_p: Promise<unknown>) {},
+      passThroughOnException() {},
+    };
+    const call = async (
+      method: string,
+      pathAndQuery: string,
+      opts: {
+        envOverride?: Record<string, unknown>;
+        headers?: Record<string, string>;
+        body?: unknown;
+        adminSign?: boolean;
+        ip?: string;
+      } = {}
+    ) => {
+      const rawBody =
+        opts.body === undefined ? '' : typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      const hdrs: Record<string, string> = {
+        'CF-Connecting-IP': opts.ip || '198.51.100.55',
+        ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+      };
+      if (opts.adminSign) {
+        const ts = String(Date.now());
+        const nonce = `p1_${crypto.randomUUID()}`;
+        const canonical = [method.toUpperCase(), pathAndQuery, await sha256Hex(rawBody), ts, nonce].join('\n');
+        hdrs['X-Admin-Timestamp'] = ts;
+        hdrs['X-Admin-Nonce'] = nonce;
+        hdrs['X-Admin-Signature'] = await adminKp.sign(canonical);
+      }
+      const reqObj = new Request(`${ORIGIN}${pathAndQuery}`, {
+        method,
+        headers: hdrs,
+        ...(method !== 'GET' && method !== 'HEAD' ? { body: rawBody } : {}),
+      });
+      const envToUse = opts.envOverride ? { ...baseEnv, ...opts.envOverride } : baseEnv;
+      const res = await worker.fetch(reqObj, envToUse, ctx);
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      try { json = JSON.parse(text) as Record<string, unknown>; } catch {}
+      return { status: res.status, json, headers: res.headers, text };
+    };
+
+    // Bootstrap D1 schemas
+    await call('GET', '/health');
+    await call('GET', '/api/user/state');
+
+    // 1. Webhook Fail-Closed, No Query Secret, and Env-Secret Floor over D1
+    {
+      const noSecretEnv = { WEBHOOK_SECRET_TOKEN: '', TELEGRAM_WEBHOOK_SECRET: '', WEBHOOK_SECRET: '' };
+      const resFailClosed = await call('POST', '/webhook', {
+        envOverride: noSecretEnv,
+        body: { update_id: 1 },
+      });
+      assert.equal(resFailClosed.status, 401, 'POST /webhook without configured secret must fail closed (401)');
+
+      const resQueryRejected = await call('POST', `/webhook?secret=${encodeURIComponent(WEBHOOK_SECRET)}`, {
+        body: { update_id: 2 },
+      });
+      assert.equal(resQueryRejected.status, 401, 'POST /webhook?secret=... query param must be rejected (401)');
+
+      // Seed malicious/disabled D1 webhook config attempting to clear envSecret
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO entity_cache (cache_key, entity_type, data_json, updated_at) VALUES (?, 'config', ?, ?)`
+        )
+        .run('TG_WEBHOOK_SECURITY_CONFIG_V1', JSON.stringify({ secretToken: '', explicitlyDisabled: true }), Date.now());
+      const resStillProtected = await call('POST', '/webhook', {
+        body: { update_id: 3 },
+      });
+      assert.equal(
+        resStillProtected.status,
+        401,
+        'D1 explicitlyDisabled/empty secretToken must NOT override env.WEBHOOK_SECRET_TOKEN'
+      );
+
+      const resHeaderOk = await call('POST', '/webhook', {
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': WEBHOOK_SECRET },
+        body: { update_id: 4 },
+      });
+      assert.equal(resHeaderOk.status, 200, 'POST /webhook with valid X-Telegram-Bot-Api-Secret-Token must succeed');
+    }
+
+    // 2. /setwebhook Query Auth Removed + Header Auth Enforced
+    {
+      const swQuerySecret = await call('GET', `/setwebhook?secret=${encodeURIComponent(WEBHOOK_SECRET)}`);
+      assert.equal(swQuerySecret.status, 401, 'GET /setwebhook?secret=... must be rejected (401)');
+
+      const swQueryToken = await call('GET', `/setwebhook?token=${encodeURIComponent(WEBHOOK_SECRET)}`);
+      assert.equal(swQueryToken.status, 401, 'GET /setwebhook?token=... must be rejected (401)');
+
+      const swHeaderOk = await call('POST', '/setwebhook', {
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': WEBHOOK_SECRET },
+      });
+      assert.equal(swHeaderOk.status, 200, 'POST /setwebhook with valid secret header must succeed');
+    }
+
+    // 3. Domain Separation for Session Tokens (Legacy TMA + V1 Fallback)
+    {
+      const nowMs = Date.now();
+      const adminPayload = { uid: '777001', username: 'admin', isAdmin: true, iat: nowMs, exp: nowMs + 3600_000 };
+      const webhookSignedToken = await signLegacyTmaToken(WEBHOOK_SECRET, adminPayload);
+      const resWhToken = await call('POST', '/setwebhook', {
+        headers: { Authorization: `Bearer ${webhookSignedToken}` },
+      });
+      assert.equal(resWhToken.status, 401, 'Legacy session signed with TELEGRAM_WEBHOOK_SECRET must be rejected');
+
+      const botSignedToken = await signLegacyTmaToken(BOT_TOKEN, adminPayload);
+      const resBotTokenWhenJwtSet = await call('POST', '/setwebhook', {
+        headers: { Authorization: `Bearer ${botSignedToken}` },
+      });
+      assert.equal(
+        resBotTokenWhenJwtSet.status,
+        401,
+        'Legacy session signed with BOT_TOKEN must be rejected when JWT_SECRET is set'
+      );
+
+      // V1 session secret fallback separation when TELEPORT_SESSION_SECRET is unset
+      const uhFallback = bytesToBase64Url(await hmacSha256(USER_ID_PEPPER, '880001'));
+      sqlite
+        .prepare(`INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+        .run(uhFallback, nowMs, nowMs);
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+           VALUES (?, 'dev_fb1', 'web', 'FB', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+        )
+        .run(uhFallback, nowMs, nowMs);
+
+      const rawPepperToken = await signV1Session(USER_ID_PEPPER, { uh: uhFallback, did: 'dev_fb1', exp: nowMs + 3600_000 });
+      const resRawPepper = await call('GET', '/api/v1/items', {
+        envOverride: { TELEPORT_SESSION_SECRET: '', SESSION_HMAC_SECRET: '' },
+        headers: { Authorization: `Bearer ${rawPepperToken}` },
+      });
+      assert.equal(resRawPepper.status, 404, 'V1 token signed with raw USER_ID_PEPPER (no domain prefix) must be rejected');
+
+      const prefixedPepperToken = await signV1Session(`tp_v1_session_hmac_v1:${USER_ID_PEPPER}`, {
+        uh: uhFallback,
+        did: 'dev_fb1',
+        exp: nowMs + 3600_000,
+      });
+      const resPrefixedPepper = await call('GET', '/api/v1/items', {
+        envOverride: { TELEPORT_SESSION_SECRET: '', SESSION_HMAC_SECRET: '' },
+        headers: { Authorization: `Bearer ${prefixedPepperToken}` },
+      });
+      assert.equal(resPrefixedPepper.status, 200, 'V1 token signed with domain-separated pepper fallback must succeed');
+    }
+
+    // 4. Atomic bootstrap-device Race, Revocation Churn Limit & Revoked Device-ID Resurrection Guard
+    {
+      const nowMs = Date.now();
+      const uhBoot = bytesToBase64Url(await hmacSha256(USER_ID_PEPPER, '880002'));
+      sqlite
+        .prepare(`INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+        .run(uhBoot, nowMs, nowMs);
+      const bootToken = await signV1Session(SESSION_SECRET, { uh: uhBoot, did: '', tma: true, exp: nowMs + 3600_000 });
+
+      const makeValidX25519Pub = (seed: number): string => {
+        const b = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) b[i] = ((seed * 37 + i + 3) & 0xff) || 1;
+        return bytesToBase64Url(b);
+      };
+      const [kp1, kp2] = await Promise.all([genEd25519(), genEd25519()]);
+      const enc1 = makeValidX25519Pub(1);
+      const enc2 = makeValidX25519Pub(2);
+      const sig1 = await kp1.sign(`TP_ENC_BIND:dev_boot_1:${enc1}`);
+      const sig2 = await kp2.sign(`TP_ENC_BIND:dev_boot_2:${enc2}`);
+
+      const [b1, b2] = await Promise.all([
+        call('POST', '/api/v1/auth/bootstrap-device', {
+          ip: '198.51.100.61',
+          headers: { Authorization: `Bearer ${bootToken}` },
+          body: {
+            device_id: 'dev_boot_1',
+            platform: 'web',
+            device_name: 'Boot 1',
+            device_pubkey_b64u: kp1.publicKeyB64u,
+            enc_pub_key: enc1,
+            enc_key_sig_b64u: sig1,
+            wrapped_user_key_b64u: 'wuk_1',
+          },
+        }),
+        call('POST', '/api/v1/auth/bootstrap-device', {
+          ip: '198.51.100.62',
+          headers: { Authorization: `Bearer ${bootToken}` },
+          body: {
+            device_id: 'dev_boot_2',
+            platform: 'web',
+            device_name: 'Boot 2',
+            device_pubkey_b64u: kp2.publicKeyB64u,
+            enc_pub_key: enc2,
+            enc_key_sig_b64u: sig2,
+            wrapped_user_key_b64u: 'wuk_2',
+          },
+        }),
+      ]);
+      const bootStatuses = [b1.status, b2.status].sort((a, b) => a - b);
+      assert.deepEqual(bootStatuses, [200, 409], `Parallel bootstrap-device must yield [200, 409], got ${bootStatuses}`);
+
+      // Revoke the winning device and attempt to resurrect the exact same revoked device_id -> 409 DEVICE_ID_ALREADY_REVOKED
+      const winningDevId = b1.status === 200 ? 'dev_boot_1' : 'dev_boot_2';
+      const winningKp = b1.status === 200 ? kp1 : kp2;
+      const winningEnc = b1.status === 200 ? enc1 : enc2;
+      const winningSig = b1.status === 200 ? sig1 : sig2;
+      sqlite
+        .prepare('UPDATE user_devices SET revoked_at = ? WHERE user_hash = ? AND device_id = ?')
+        .run(nowMs - 5000, uhBoot, winningDevId);
+
+      const resurrectRes = await call('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.63',
+        headers: { Authorization: `Bearer ${bootToken}` },
+        body: {
+          device_id: winningDevId,
+          platform: 'web',
+          device_name: 'Resurrect Attempt',
+          device_pubkey_b64u: winningKp.publicKeyB64u,
+          enc_pub_key: winningEnc,
+          enc_key_sig_b64u: winningSig,
+          wrapped_user_key_b64u: 'wuk_res',
+        },
+      });
+      assert.equal(resurrectRes.status, 409, 'Reusing a revoked device_id in bootstrap-device must be rejected (409)');
+      assert.equal(resurrectRes.json.error, 'DEVICE_ID_ALREADY_REVOKED');
+
+      // Seed a second revocation in 30d window (total 2 = TP_V1_MAX_REVOCATIONS_30D) -> bootstrap-device must return 403 churn limit
+      sqlite
+        .prepare(
+          `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+           VALUES (?, 'dev_rev_churn_2', 'web', 'Rev2', 'pk', 'ek', 'sig', 'wuk', 'tgh', ?, ?, ?)`
+        )
+        .run(uhBoot, nowMs - 2000, nowMs - 3000, nowMs - 4000);
+
+      const kp3 = await genEd25519();
+      const enc3 = makeValidX25519Pub(3);
+      const sig3 = await kp3.sign(`TP_ENC_BIND:dev_boot_fresh:${enc3}`);
+      const churnRes = await call('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.64',
+        headers: { Authorization: `Bearer ${bootToken}` },
+        body: {
+          device_id: 'dev_boot_fresh',
+          platform: 'web',
+          device_name: 'Fresh After Churn',
+          device_pubkey_b64u: kp3.publicKeyB64u,
+          enc_pub_key: enc3,
+          enc_key_sig_b64u: sig3,
+          wrapped_user_key_b64u: 'wuk_3',
+        },
+      });
+      assert.equal(churnRes.status, 403, 'bootstrap-device must enforce 30d revocation churn limit (403)');
+      assert.equal(churnRes.json.error, 'REVOCATION_CHURN_LIMIT_EXCEEDED');
+    }
+
+    // 5. Hardened pairing/poll (POST-only + Ed25519 PoP + Active User Check) & admin/users Revoke Cascades to pairing_sessions
+    {
+      const nowMs = Date.now();
+      const uhPair = bytesToBase64Url(await hmacSha256(USER_ID_PEPPER, '880003'));
+      sqlite
+        .prepare(`INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+        .run(uhPair, nowMs, nowMs);
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+           VALUES (?, 'dev_pair_host', 'web', 'Host', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+        )
+        .run(uhPair, nowMs, nowMs);
+      const hostToken = await signV1Session(SESSION_SECRET, { uh: uhPair, did: 'dev_pair_host', exp: nowMs + 3600_000 });
+
+      const makeValidX25519PubP1 = (seed: number): string => {
+        const b = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) b[i] = ((seed * 53 + i + 7) & 0xff) || 1;
+        return bytesToBase64Url(b);
+      };
+      const tvKp = await genEd25519();
+      const wrongKp = await genEd25519();
+      const tvDevId = 'tv_p1_audit';
+      const tvEncPub = makeValidX25519PubP1(11);
+      const tvBindSig = await tvKp.sign(`TP_ENC_BIND:${tvDevId}:${tvEncPub}`);
+
+      const startRes = await call('POST', '/api/v1/pairing/start', {
+        ip: '198.51.100.71',
+        body: {
+          device_id: tvDevId,
+          platform: 'android_tv',
+          device_name: 'Audit TV',
+          device_pubkey_b64u: tvKp.publicKeyB64u,
+          device_enc_pub_key: tvEncPub,
+          enc_key_sig_b64u: tvBindSig,
+        },
+      });
+      assert.equal(startRes.status, 200);
+      const code = String(startRes.json.pairing_code);
+
+      // GET /api/v1/pairing/poll must be rejected (404)
+      const getPoll = await call('GET', `/api/v1/pairing/poll?pairing_code=${encodeURIComponent(code)}&device_id=${tvDevId}`);
+      assert.equal(getPoll.status, 404, 'GET /api/v1/pairing/poll must be rejected (POST-only)');
+
+      // POST without signature -> 400
+      const noSigPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.72',
+        body: { pairing_code: code, device_id: tvDevId },
+      });
+      assert.equal(noSigPoll.status, 400, 'POST /api/v1/pairing/poll without poll_ts/poll_sig_b64u must fail (400)');
+
+      // POST with wrong Ed25519 key signature -> 403
+      const pollTs = Date.now();
+      const badSig = await wrongKp.sign(`TP_PAIR_POLL:${code}:${tvDevId}:${pollTs}`);
+      const badSigPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.73',
+        body: { pairing_code: code, device_id: tvDevId, poll_ts: pollTs, poll_sig_b64u: badSig },
+      });
+      assert.equal(badSigPoll.status, 403, 'POST /api/v1/pairing/poll with wrong Ed25519 signature must fail (403)');
+      assert.equal(badSigPoll.json.error, 'PAIRING_POLL_SIGNATURE_INVALID');
+
+      // Lookup & Commit pairing
+      const luRes = await call('POST', '/api/v1/pairing/lookup', {
+        ip: '198.51.100.74',
+        headers: { Authorization: `Bearer ${hostToken}` },
+        body: { pairing_code: code, phone_enc_pub_key: makeValidX25519PubP1(12) },
+      });
+      assert.equal(luRes.status, 200);
+      const cmRes = await call('POST', '/api/v1/pairing/commit', {
+        ip: '198.51.100.75',
+        headers: { Authorization: `Bearer ${hostToken}` },
+        body: {
+          pairing_code: code,
+          wrapped_user_key_b64u: 'wuk_tv_p1',
+          wrapped_app_keys: { '1': 'wak_tv_p1' },
+        },
+      });
+      assert.equal(cmRes.status, 200);
+
+      // Valid Ed25519 signature poll -> 200 + session_token
+      const validTs = Date.now();
+      const validSig = await tvKp.sign(`TP_PAIR_POLL:${code}:${tvDevId}:${validTs}`);
+      const goodPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.76',
+        body: { pairing_code: code, device_id: tvDevId, poll_ts: validTs, poll_sig_b64u: validSig },
+      });
+      assert.equal(goodPoll.status, 200, `Valid Ed25519 poll failed: ${JSON.stringify(goodPoll.json)}`);
+      assert.equal(goodPoll.json.status, 'approved');
+      assert.ok(typeof goodPoll.json.session_token === 'string' && String(goodPoll.json.session_token).startsWith('tp1s.'));
+
+      // Start a second approved pairing session, then revoke user via admin/users -> pairing_sessions must be atomically wiped!
+      const tvKp2 = await genEd25519();
+      const tvDevId2 = 'tv_p1_revoked_user';
+      const tvEncPub2 = makeValidX25519PubP1(13);
+      const startRes2 = await call('POST', '/api/v1/pairing/start', {
+        ip: '198.51.100.77',
+        body: {
+          device_id: tvDevId2,
+          platform: 'android_tv',
+          device_name: 'Audit TV 2',
+          device_pubkey_b64u: tvKp2.publicKeyB64u,
+          device_enc_pub_key: tvEncPub2,
+          enc_key_sig_b64u: await tvKp2.sign(`TP_ENC_BIND:${tvDevId2}:${tvEncPub2}`),
+        },
+      });
+      const code2 = String(startRes2.json.pairing_code);
+      await call('POST', '/api/v1/pairing/lookup', {
+        ip: '198.51.100.78',
+        headers: { Authorization: `Bearer ${hostToken}` },
+        body: { pairing_code: code2, phone_enc_pub_key: makeValidX25519PubP1(14) },
+      });
+      await call('POST', '/api/v1/pairing/commit', {
+        ip: '198.51.100.79',
+        headers: { Authorization: `Bearer ${hostToken}` },
+        body: {
+          pairing_code: code2,
+          wrapped_user_key_b64u: 'wuk_tv_p2',
+          wrapped_app_keys: { '1': 'wak_tv_p2' },
+        },
+      });
+
+      const revokeAdminRes = await call('POST', '/api/v1/admin/users', {
+        adminSign: true,
+        ip: '198.51.100.80',
+        body: { user_hash: uhPair, status: 'revoked' },
+      });
+      assert.equal(revokeAdminRes.status, 200);
+      const wipedRow = sqlite
+        .prepare('SELECT status, wrapped_app_keys_b64u, wrapped_user_key_b64u FROM pairing_sessions WHERE pairing_code = ?')
+        .get(code2) as { status: string; wrapped_app_keys_b64u: string; wrapped_user_key_b64u: string };
+      assert.equal(wipedRow.status, 'expired', 'admin/users revoke must atomically expire open pairing_sessions');
+      assert.equal(wipedRow.wrapped_app_keys_b64u, '');
+      assert.equal(wipedRow.wrapped_user_key_b64u, '');
+
+      // Even if a session row were still 'approved' in DB for a revoked user, pairing/poll must block minting session_token
+      sqlite
+        .prepare(`UPDATE pairing_sessions SET status = 'approved', wrapped_app_keys_b64u = '{"1":"x"}' WHERE pairing_code = ?`)
+        .run(code2);
+      const revTs = Date.now();
+      const revPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.81',
+        body: {
+          pairing_code: code2,
+          device_id: tvDevId2,
+          poll_ts: revTs,
+          poll_sig_b64u: await tvKp2.sign(`TP_PAIR_POLL:${code2}:${tvDevId2}:${revTs}`),
+        },
+      });
+      assert.equal(revPoll.status, 403, 'pairing/poll must block revoked user from minting a session_token');
+      assert.equal(revPoll.json.error, 'USER_REVOKED_OR_INACTIVE');
+    }
+
+    // 6. CORS Origin Hardening
+    {
+      const httpTgCors = await call('OPTIONS', '/api/v1/health', {
+        headers: { Origin: 'http://web.telegram.org' },
+      });
+      assert.equal(
+        httpTgCors.headers.get('Access-Control-Allow-Origin'),
+        null,
+        'CORS must reject insecure http://web.telegram.org'
+      );
+
+      const localhostProdCors = await call('OPTIONS', '/api/v1/health', {
+        headers: { Origin: 'http://localhost:3000' },
+      });
+      assert.equal(
+        localhostProdCors.headers.get('Access-Control-Allow-Origin'),
+        null,
+        'CORS must reject http://localhost:3000 in production'
+      );
+
+      const httpsTgCors = await call('OPTIONS', '/api/v1/health', {
+        headers: { Origin: 'https://web.telegram.org' },
+      });
+      assert.equal(
+        httpsTgCors.headers.get('Access-Control-Allow-Origin'),
+        'https://web.telegram.org',
+        'CORS must allow https://web.telegram.org'
+      );
+    }
+
+    // 7. shadow_quarantine Enforcement on Device & Pairing Mutations
+    {
+      const nowMs = Date.now();
+      const uhQ = bytesToBase64Url(await hmacSha256(USER_ID_PEPPER, '880004'));
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at)
+           VALUES (?, 'member', 'shadow_quarantine', ?, ?)`
+        )
+        .run(uhQ, nowMs, nowMs);
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+           VALUES (?, 'dev_q1', 'web', 'Q1', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+        )
+        .run(uhQ, nowMs, nowMs);
+      const qToken = await signV1Session(SESSION_SECRET, { uh: uhQ, did: 'dev_q1', exp: nowMs + 3600_000 });
+
+      for (const [ep, body] of [
+        ['/api/v1/auth/bootstrap-device', { device_id: 'dev_q2' }],
+        ['/api/v1/pairing/lookup', { pairing_code: 'AAA-BBB', phone_enc_pub_key: 'pk' }],
+        ['/api/v1/pairing/commit', { pairing_code: 'AAA-BBB', wrapped_user_key_b64u: 'x', wrapped_app_keys: { '1': 'y' } }],
+        ['/api/v1/devices/remove', { device_id: 'dev_q1' }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const res = await call('POST', ep, {
+          ip: '198.51.100.88',
+          headers: { Authorization: `Bearer ${qToken}` },
+          body,
+        });
+        assert.equal(res.status, 403, `shadow_quarantine must block ${ep} with 403, got ${res.status}`);
+        assert.equal(res.json.error, 'ACCOUNT_RESTRICTED');
+      }
+    }
+
+    // 8. GET /api/v1/items Production Guard & IP Rate-Limiting on Sensitive Auth Routes
+    {
+      const unauthItems = await call('GET', '/api/v1/items', { ip: '198.51.100.90' });
+      assert.equal(unauthItems.status, 404, 'Unauthenticated GET /api/v1/items must return 404 in production');
+
+      let saw429 = false;
+      for (let i = 0; i < 12; i++) {
+        const rlRes = await call('POST', '/api/v1/auth/bootstrap-device', {
+          ip: '198.51.100.99',
+          body: {},
+        });
+        if (rlRes.status === 429) {
+          saw429 = true;
+          break;
+        }
+      }
+      assert.ok(saw429, 'POST /api/v1/auth/bootstrap-device must enforce IP rate limiting (429)');
+    }
+
+    // 9. Telegram initData Future auth_date Skew Guard (+300s cap)
+    {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const futureInitData = await buildSignedInitData(BOT_TOKEN, 880005, nowSec + 600);
+      const futureRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.95',
+        body: { initData: futureInitData },
+      });
+      assert.equal(futureRes.status, 401, 'Telegram initData with auth_date +600s in future must be rejected (401)');
+
+      const currentInitData = await buildSignedInitData(BOT_TOKEN, 880005, nowSec);
+      const validRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.96',
+        body: { initData: currentInitData },
+      });
+      // User 880005 is not in allowed_users yet, so valid HMAC proceeds past 401 to 403 USER_NOT_AUTHORIZED
+      assert.equal(
+        validRes.status,
+        403,
+        `Valid current initData must pass HMAC verification and reach allowlist check (403), got ${validRes.status}`
+      );
+      assert.equal(validRes.json.error, 'USER_NOT_AUTHORIZED');
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void> {
+  const cryptoMod = await import('../src/crypto/teleport-crypto');
+  const keyringMod = await import('../src/crypto/teleport-keyring');
+
+  // 1. Streaming Deflate-Bomb Guard in inflateRawSync (aborts >16 MB without full allocation)
+  {
+    const bombPlain = new Uint8Array(17 * 1024 * 1024); // 17 MB of zeros compresses to ~17 KB
+    const compressedBomb = cryptoMod.deflateRawSync(bombPlain);
+    assert.ok(compressedBomb.byteLength < 64 * 1024, 'Sanity check: 17 MB zero buffer should compress tightly');
+    assert.throws(
+      () => cryptoMod.inflateRawSync(compressedBomb),
+      /safety limit/,
+      'inflateRawSync must abort immediately on >16 MB deflate bomb'
+    );
+    const small = cryptoMod.utf8ToBytes('teleport-v1-ok');
+    assert.deepEqual(
+      Array.from(cryptoMod.inflateRawSync(cryptoMod.deflateRawSync(small))),
+      Array.from(small),
+      'inflateRawSync must still inflate valid payloads cleanly'
+    );
+  }
+
+  // 2. Monotonic key_version Rollback Protection & db_epoch_id Immunity + TOFU Pinning (admin_ed25519_pubkey & beacon_chat_id)
+  {
+    const prevFetch = globalThis.fetch;
+    const prevLocalStorage = (globalThis as any).localStorage;
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => store.set(k, String(v)),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    };
+    try {
+      const kr = new keyringMod.TelePortClientKeyring();
+      const key1 = cryptoMod.randomBytes(32);
+      const key2 = cryptoMod.randomBytes(32);
+      kr.setMonotonicLiveAppKey(1, key1);
+      kr.setMonotonicLiveAppKey(2, key2);
+
+      // Rollback from v2 -> v1 must throw KeyVersionRollbackError
+      assert.throws(
+        () => kr.verifyAndUpdateMonotonicKeyVersion(1),
+        (err: unknown) => err instanceof keyringMod.KeyVersionRollbackError,
+        'verifyAndUpdateMonotonicKeyVersion must throw KeyVersionRollbackError on downgrade'
+      );
+
+      // TOFU pinning for admin_ed25519_pubkey & beacon_chat_id
+      const adminKp1 = cryptoMod.generateEd25519Keypair();
+      const adminKp2 = cryptoMod.generateEd25519Keypair();
+      kr.pinAdminEd25519PubKeyTofu(adminKp1.publicKeyB64u);
+      kr.pinAdminEd25519PubKeyTofu(adminKp1.publicKeyB64u); // idempotent
+      assert.throws(
+        () => kr.pinAdminEd25519PubKeyTofu(adminKp2.publicKeyB64u),
+        (err: unknown) => err instanceof keyringMod.TofuViolationError,
+        'Changing pinned admin_ed25519_pubkey must throw TofuViolationError'
+      );
+
+      kr.pinBeaconChatIdTofu('-1001234567890');
+      kr.pinBeaconChatIdTofu('-1001234567890'); // idempotent
+      assert.throws(
+        () => kr.pinBeaconChatIdTofu('-1009999999999'),
+        (err: unknown) => err instanceof keyringMod.TofuViolationError,
+        'Changing pinned beacon_chat_id must throw TofuViolationError'
+      );
+
+      // Server changing db_epoch_id AND attempting key_version downgrade via /api/tma/vault/config MUST throw KeyVersionRollbackError
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.endsWith('/health')) {
+          return new Response(JSON.stringify({ ok: true, server_time_ms: Date.now() }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.includes('/api/tma/vault/config')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              db_epoch_id: 'attacker-forged-epoch-999',
+              admin_ed25519_pubkey: adminKp1.publicKeyB64u,
+              beacon_chat_id: '-1001234567890',
+              current_key_version: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => kr.fetchVaultConfigAndPinTofu(),
+        (err: unknown) => err instanceof keyringMod.KeyVersionRollbackError,
+        'Changing db_epoch_id must NOT reset highest_seen_key_version or bypass rollback detection'
+      );
+
+      // Server returning a different admin_ed25519_pubkey during authenticateWebSession MUST NOT be swallowed!
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.endsWith('/health')) {
+          return new Response(JSON.stringify({ ok: true, server_time_ms: Date.now() }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.includes('/api/auth/tma-session')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              session_token: 'tp1s.test.sig',
+              user_hash: 'uh_tofu_test',
+              role: 'member',
+              current_key_version: 2,
+              admin_ed25519_pubkey: adminKp1.publicKeyB64u,
+              needs_bootstrap: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/api/tma/vault/config')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              admin_ed25519_pubkey: adminKp2.publicKeyB64u,
+              beacon_chat_id: '-1001234567890',
+              current_key_version: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => kr.authenticateWebSession('legacy_web_tok_123'),
+        (err: unknown) => err instanceof keyringMod.TofuViolationError,
+        'TOFU violation inside authenticateWebSession -> fetchVaultConfigAndPinTofu must NOT be swallowed'
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+      else (globalThis as any).localStorage = prevLocalStorage;
+    }
+  }
+
+  // 3. Recovery Passphrase Minimum Length (10 chars for new backups, 6 chars kept for legacy decryption)
+  {
+    const samplePayload: import('../src/crypto/teleport-keyring').TeleportRecoveryPayload = {
+      schema: 'teleport-v1-recovery',
+      exported_at: Date.now(),
+      user_hash: 'uh_rec_test',
+      highest_seen_key_version: 1,
+      admin_ed25519_pubkey: cryptoMod.generateEd25519Keypair().publicKeyB64u,
+      live_app_keys: { '1': cryptoMod.bytesToBase64Url(cryptoMod.randomBytes(32)) },
+      user_private_key_b64u: cryptoMod.bytesToBase64Url(cryptoMod.randomBytes(32)),
+    };
+    await assert.rejects(
+      () => keyringMod.encryptRecoveryBundleWithPassphrase(samplePayload, 'short8ch'),
+      /mindestens 10 Zeichen/,
+      'New recovery backups must enforce at least 10 characters'
+    );
+    const encStrong = await keyringMod.encryptRecoveryBundleWithPassphrase(samplePayload, 'StrongPass123!');
+    const decStrong = await keyringMod.decryptRecoveryBundleWithPassphrase(encStrong, 'StrongPass123!');
+    assert.equal(decStrong.user_hash, 'uh_rec_test');
+
+    // Verify legacy 6-character recovery backup remains decryptable
+    const salt = cryptoMod.randomBytes(16);
+    const iv = cryptoMod.randomBytes(12);
+    const baseKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes('leg6pw'), 'PBKDF2', false, ['deriveKey']);
+    const legacyAesKey = await webcrypto.subtle.deriveKey(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: cryptoMod.ADMIN_PBKDF2_ITERATIONS },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt']
+    );
+    const cBuf = await webcrypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: cryptoMod.utf8ToBytes('tp-v1-recovery-backup-pbkdf2-sha256-v1'), tagLength: 128 },
+      legacyAesKey,
+      cryptoMod.utf8ToBytes(JSON.stringify(samplePayload))
+    );
+    const cBytes = new Uint8Array(cBuf);
+    const legacyEnv = new Uint8Array(1 + 16 + 12 + cBytes.byteLength);
+    legacyEnv[0] = cryptoMod.TELEPORT_ENVELOPE_VERSION;
+    legacyEnv.set(salt, 1);
+    legacyEnv.set(iv, 17);
+    legacyEnv.set(cBytes, 29);
+    const decLegacy = await keyringMod.decryptRecoveryBundleWithPassphrase(
+      'TPR1-' + cryptoMod.bytesToBase64Url(legacyEnv),
+      'leg6pw'
+    );
+    assert.equal(decLegacy.user_hash, 'uh_rec_test', 'Legacy 6-char recovery backups must remain restorable');
+  }
+
+  // 4. Worker Pairing X25519 Key Validation (32B non-zero) & pairing_sessions.attempts Cap (10)
+  {
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    const fakeD1 = {
+      prepare(sql: string) {
+        let boundArgs: any[] = [];
+        const stmtObj: any = {
+          bind(...args: any[]) {
+            boundArgs = args;
+            return stmtObj;
+          },
+          async first() {
+            const row = sqlite.prepare(sql).get(...boundArgs);
+            return row === undefined ? null : row;
+          },
+          async all() {
+            const rows = sqlite.prepare(sql).all(...boundArgs);
+            return { results: rows, success: true, meta: { changes: 0 } };
+          },
+          async run() {
+            const info = sqlite.prepare(sql).run(...boundArgs);
+            return { success: true, meta: { changes: Number(info.changes || 0) } };
+          },
+        };
+        return stmtObj;
+      },
+      async batch(stmts: any[]) {
+        sqlite.exec('BEGIN');
+        try {
+          const out: any[] = [];
+          for (const st of stmts) out.push(await st.run());
+          sqlite.exec('COMMIT');
+          return out;
+        } catch (err) {
+          sqlite.exec('ROLLBACK');
+          throw err;
+        }
+      },
+    };
+    const assembledP2 = assembleWorkerFromModules();
+    assert.ok(typeof assembledP2 === 'string' && assembledP2.length > 10000);
+    const tmpP2Path = path.join(os.tmpdir(), `tp-p2-audit-${process.pid}-${Date.now()}.mjs`);
+    fs.writeFileSync(tmpP2Path, assembledP2, 'utf8');
+    let workerFetch: (request: Request, env: Record<string, any>, ctx: any) => Promise<Response>;
+    try {
+      const workerMod = (await import(pathToFileURL(tmpP2Path).href)) as {
+        default: { fetch: typeof workerFetch };
+      };
+      workerFetch = workerMod.default.fetch;
+    } finally {
+      try { fs.unlinkSync(tmpP2Path); } catch {}
+    }
+    const SESSION_SECRET = 'tp_v1_phase2_secret_xyz';
+    const USER_ID_PEPPER = 'tp_v1_phase2_pepper_xyz';
+    const env: Record<string, any> = {
+      DB: fakeD1,
+      ADMIN_ED25519_PUBLIC_KEY: cryptoMod.generateEd25519Keypair().publicKeyB64u,
+      TELEPORT_SESSION_SECRET: SESSION_SECRET,
+      USER_ID_PEPPER,
+      BOT_TOKEN: '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQr',
+      WEBAPP_URL: 'https://teleport.example.com',
+    };
+    const callW = async (method: string, pathname: string, opts: { body?: any; headers?: Record<string, string>; ip?: string } = {}) => {
+      const headers = new Headers(opts.headers || {});
+      if (opts.ip) headers.set('CF-Connecting-IP', opts.ip);
+      if (opts.body !== undefined) headers.set('Content-Type', 'application/json');
+      const req = new Request(`https://teleport.example.com${pathname}`, {
+        method,
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const res = await workerFetch(req, env, { waitUntil: () => {} });
+      const json = await res.json().catch(() => null);
+      return { status: res.status, json };
+    };
+
+    // Init schema via /health
+    await callW('GET', '/health', { ip: '198.51.100.201' });
+
+    const edKp = cryptoMod.generateEd25519Keypair();
+    const zero32B64u = cryptoMod.bytesToBase64Url(new Uint8Array(32));
+    const validX = cryptoMod.generateX25519Keypair();
+
+    // 4a. Reject short/garbage & all-zero X25519 pubkey on /api/v1/pairing/start
+    for (const badKey of ['not_a_32_byte_key', zero32B64u]) {
+      const badStart = await callW('POST', '/api/v1/pairing/start', {
+        ip: '198.51.100.202',
+        body: {
+          device_id: 'tv_bad_x25519',
+          platform: 'android_tv',
+          device_name: 'Bad Key TV',
+          device_pubkey_b64u: edKp.publicKeyB64u,
+          device_enc_pub_key: badKey,
+          enc_key_sig_b64u: cryptoMod.signDeviceEncKeyBind(edKp.privateKeyBytes, 'tv_bad_x25519', badKey),
+        },
+      });
+      assert.equal(badStart.status, 400, `Invalid X25519 key '${badKey}' must be rejected with 400`);
+      assert.equal(badStart.json.error, 'INVALID_X25519_PUBLIC_KEY');
+    }
+
+    // 4b. Start valid pairing session & verify attempts cap = 10 in /api/v1/pairing/lookup
+    const okStart = await callW('POST', '/api/v1/pairing/start', {
+      ip: '198.51.100.203',
+      body: {
+        device_id: 'tv_attempts_cap',
+        platform: 'android_tv',
+        device_name: 'Attempts TV',
+        device_pubkey_b64u: edKp.publicKeyB64u,
+        device_enc_pub_key: validX.publicKeyB64u,
+        enc_key_sig_b64u: cryptoMod.signDeviceEncKeyBind(edKp.privateKeyBytes, 'tv_attempts_cap', validX.publicKeyB64u),
+      },
+    });
+    assert.equal(okStart.status, 200);
+    const pairCode = String(okStart.json.pairing_code);
+
+    // Seed active user + session
+    const nowMs = Date.now();
+    const uhKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes(USER_ID_PEPPER), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const uhP2 = cryptoMod.bytesToBase64Url(new Uint8Array(await webcrypto.subtle.sign('HMAC', uhKey, cryptoMod.utf8ToBytes('990001'))));
+    sqlite
+      .prepare(`INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+      .run(uhP2, nowMs, nowMs);
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+         VALUES (?, 'dev_p2_host', 'web', 'Host', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+      )
+      .run(uhP2, nowMs, nowMs);
+    const payloadB64 = cryptoMod.bytesToBase64Url(
+      cryptoMod.utf8ToBytes(JSON.stringify({ uh: uhP2, did: 'dev_p2_host', exp: nowMs + 3600_000 }))
+    );
+    const sKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes(SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sigB64 = cryptoMod.bytesToBase64Url(new Uint8Array(await webcrypto.subtle.sign('HMAC', sKey, cryptoMod.utf8ToBytes(`tp1s.${payloadB64}`))));
+    const hostTok = `tp1s.${payloadB64}.${sigB64}`;
+
+    // All-zero phone_enc_pub_key must be rejected with 400
+    const badLookup = await callW('POST', '/api/v1/pairing/lookup', {
+      ip: '198.51.100.204',
+      headers: { Authorization: `Bearer ${hostTok}` },
+      body: { pairing_code: pairCode, phone_enc_pub_key: zero32B64u },
+    });
+    assert.equal(badLookup.status, 400);
+    assert.equal(badLookup.json.error, 'INVALID_X25519_PUBLIC_KEY');
+
+    // 10 valid lookups succeed, 11th hits PAIRING_MAX_ATTEMPTS_EXCEEDED (429) and expires session
+    const phoneX = cryptoMod.generateX25519Keypair();
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const lu = await callW('POST', '/api/v1/pairing/lookup', {
+        ip: `198.51.100.${210 + attempt}`,
+        headers: { Authorization: `Bearer ${hostTok}` },
+        body: { pairing_code: pairCode, phone_enc_pub_key: phoneX.publicKeyB64u },
+      });
+      assert.equal(lu.status, 200, `Attempt ${attempt}/10 should succeed, got ${lu.status}`);
+    }
+    const cappedLookup = await callW('POST', '/api/v1/pairing/lookup', {
+      ip: '198.51.100.230',
+      headers: { Authorization: `Bearer ${hostTok}` },
+      body: { pairing_code: pairCode, phone_enc_pub_key: phoneX.publicKeyB64u },
+    });
+    assert.equal(cappedLookup.status, 429, '11th lookup must be rejected with 429 PAIRING_MAX_ATTEMPTS_EXCEEDED');
+    assert.equal(cappedLookup.json.error, 'PAIRING_MAX_ATTEMPTS_EXCEEDED');
+    const rowAfterCap = sqlite.prepare('SELECT status, attempts FROM pairing_sessions WHERE pairing_code = ?').get(pairCode) as {
+      status: string;
+      attempts: number;
+    };
+    assert.equal(rowAfterCap.attempts, 10);
+    assert.equal(rowAfterCap.status, 'expired');
+  }
+
+  // 5. Static Audit Guards for Non-Extractable IDB Wrap Key, No Hardcoded Seed, and Android 600k PBKDF2
+  {
+    const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+    assert.ok(
+      !vaultSrc.includes('"teleport-v1-local-vault"'),
+      'Hardcoded fallback seed "teleport-v1-local-vault" must be completely removed from tma-vault.ts'
+    );
+    assert.ok(
+      vaultSrc.includes('getOrCreateNonExtractableWrapKey') && vaultSrc.includes('idb_non_extractable'),
+      'tma-vault.ts must prefer a non-extractable IndexedDB CryptoKey for BYO credentials'
+    );
+    const adminClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-admin-client.ts'), 'utf8');
+    assert.ok(
+      adminClientSrc.includes('localStorage.removeItem(`admin_idb_${key}`)'),
+      'adminIdbSet must clear localStorage mirror once IndexedDB persistence succeeds'
+    );
+    const androidUploaderSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TdLibSinglePassUploader.kt'),
+      'utf8'
+    );
+    assert.ok(
+      androidUploaderSrc.includes('ADMIN_PBKDF2_ITERATIONS_V2 = 600_000') &&
+        androidUploaderSrc.includes('ADMIN_VAULT_MAGIC_V2'),
+      'Android Admin key vault must write new envelopes with 600,000 PBKDF2 iterations'
+    );
+  }
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -678,6 +1773,8 @@ async function main(): Promise<void> {
   testWorkerAtomicCatalogBatchAndUserStateOcc();
   testWorkerPairingKeyRotationAndChunkDeliveryRaces();
   testWebAndAndroidClientSyncConcurrency();
+  await testPhase1AuthAndSessionHardening();
+  await testPhase2ZeroKnowledgeCryptoAndPairingHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

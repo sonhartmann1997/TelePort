@@ -7745,3 +7745,60 @@
           }
         }, { passive: true });
       }
+
+      function extractSeasonsFromEpisodesIndexClient(episodesIndex) {
+        if (!episodesIndex || typeof episodesIndex !== "object") return [];
+        return Object.keys(episodesIndex)
+          .map(k => Number(k))
+          .filter(n => Number.isFinite(n) && n >= 0 && Array.isArray(episodesIndex[String(n)]) && episodesIndex[String(n)].length > 0)
+          .sort((a, b) => a - b);
+      }
+
+      function isTelePortV1ArchiveFileClient(f) {
+        if (!f || typeof f !== "object") return false;
+        const fn = String(f.raw_filename || f.file_name || "");
+        return Boolean(
+          f.is_download_only ||
+          f.isArchive ||
+          f.type === "archive" ||
+          String(f.codec || "").toUpperCase() === "RAR" ||
+          /^RAR/i.test(String(f.part || "")) ||
+          /\\.(?:rar|zip|7z|iso|tar|gz|r\\d{2}|z\\d{2})$|\\.(?:7z|zip|rar)\\.\\d{3}$/i.test(fn)
+        );
+      }
+
+      function isTelePortV1TitleObjClient(d, typeOverride = "", idOverride = null, v1HitOverride = null) {
+        if (v1HitOverride) return true;
+        if (!d || typeof d !== "object") return false;
+        if (d._tpV1MediaId) return true;
+        const tc = typeOverride || d.typeCode || (d.seasons ? "s" : "m");
+        const tid = idOverride !== null && idOverride !== undefined && idOverride !== "" ? idOverride : (d.id || d.tmdb_id);
+        if (tid && typeof window.lookupTelePortV1CatalogEntryClient === "function") {
+          if (window.lookupTelePortV1CatalogEntryClient(tc, tid)) return true;
+        }
+        if (tid && window.TelePortCatalog && typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function") {
+          if (window.TelePortCatalog.getLocalCatalogEntryByTmdb(tid, tc === "s" ? "tv" : "movie")) return true;
+        }
+        if (Array.isArray(d.files) && d.files.some(f => f && (f._isTelePortV1Synthetic || String(f.telegram_file_id || "").startsWith("tpv1:")))) {
+          return true;
+        }
+        if (Array.isArray(d.allStreamFiles) && d.allStreamFiles.some(f => f && (f._isTelePortV1Synthetic || String(f.telegram_file_id || "").startsWith("tpv1:")))) {
+          return true;
+        }
+        return false;
+      }
+
+      function isTelePortV1StreamFileClient(f, d) {
+        if (!f || typeof f !== "object") return false;
+        if (isTelePortV1ArchiveFileClient(f)) return false;
+        const fid = String(f.telegram_file_id || f.file_id || "");
+        if (fid.startsWith("tpv1:") || f._isTelePortV1Synthetic || f._tpV1MediaId) return true;
+        return isTelePortV1TitleObjClient(d);
+      }
+
+      function hasActiveDetailArchiveDownloadsClient(d) {
+        if (!d || typeof d !== "object") return false;
+        if (Array.isArray(d.downloads) && d.downloads.length > 0) return true;
+        if (Array.isArray(d.files) && d.files.some(isTelePortV1ArchiveFileClient)) return true;
+        return false;
+      }

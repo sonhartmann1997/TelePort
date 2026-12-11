@@ -10,6 +10,7 @@ const TP_V1_CHALLENGE_TTL_MS = 60 * 1000;
 const TP_V1_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const TP_V1_MAX_ACTIVE_DEVICES = 4;
 const TP_V1_MAX_REVOCATIONS_30D = 2;
+const TP_V1_PAIRING_MAX_ATTEMPTS = 10;
 const TP_V1_THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const tpV1IpRateMap = new Map();
@@ -178,6 +179,22 @@ async function tpV1VerifyEd25519B64u(pubKeyB64u, messageStr, sigB64u) {
   }
 }
 
+function tpV1IsValidX25519PubKeyB64u(rawKey) {
+  const s = String(rawKey || "").trim();
+  if (!s || !/^[A-Za-z0-9_-]{42,44}$/.test(s)) return false;
+  try {
+    const bytes = tpV1B64uToBytes(s);
+    if (bytes.byteLength !== 32) return false;
+    let nonZero = 0;
+    for (let i = 0; i < 32; i++) {
+      nonZero |= bytes[i];
+    }
+    return nonZero !== 0;
+  } catch {
+    return false;
+  }
+}
+
 function tpV1IsValidGcmEnvelopeB64u(rawStr) {
   const s = String(rawStr || "").trim();
   // Minimum V1 envelope per docs/CONTRACT.md §4.2:
@@ -212,12 +229,16 @@ function tpV1ResolveCorsOrigin(request, url, env) {
   }
   try {
     const parsed = new URL(reqOrigin);
-    if (
-      parsed.hostname === "localhost" ||
-      parsed.hostname === "127.0.0.1" ||
-      parsed.hostname.endsWith(".telegram.org") ||
-      parsed.hostname.endsWith(".teleport.edge")
-    ) {
+    const isHttps = parsed.protocol === "https:";
+    const isDevOrLocalHost = Boolean(
+      (env && (env.ENVIRONMENT === "development" || env.DEV_MODE === "true" || env.ENABLE_SIMULATOR === "true")) ||
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1"
+    );
+    if (isHttps && (parsed.hostname.endsWith(".telegram.org") || parsed.hostname.endsWith(".teleport.edge"))) {
+      return reqOrigin;
+    }
+    if (isDevOrLocalHost && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
       return reqOrigin;
     }
   } catch {}
@@ -263,17 +284,16 @@ function tpV1GetUserIdPepper(env) {
 }
 
 function tpV1GetSessionSecret(env) {
-  const secret = String(
+  const dedicated = String(
     env?.TELEPORT_SESSION_SECRET ||
       env?.SESSION_HMAC_SECRET ||
-      env?.USER_ID_PEPPER ||
-      env?.USER_HASH_PEPPER ||
       ""
   ).trim();
-  if (!secret) {
-    return tpV1GetUserIdPepper(env);
+  if (dedicated) {
+    return dedicated;
   }
-  return secret;
+  // Domain-Separation beim Fallback auf USER_ID_PEPPER: niemals denselben rohen Key für User-Hashing und Session-HMAC teilen.
+  return `tp_v1_session_hmac_v1:${tpV1GetUserIdPepper(env)}`;
 }
 
 function tpV1GetWebhookSecret(env) {
@@ -960,8 +980,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
   }
 
-  // 3. TestRunnerModal stub: GET /api/v1/items
+  // 3. TestRunnerModal stub: GET /api/v1/items (nur lokal/Dev oder authentifiziert)
   if (method === "GET" && pathname === "/api/v1/items") {
+    const isLocalOrDev = Boolean(
+      (typeof window !== "undefined" && typeof document !== "undefined") ||
+        (env && (env.ENVIRONMENT === "development" || env.DEV_MODE === "true" || env.ENABLE_SIMULATOR === "true"))
+    );
+    if (!isLocalOrDev) {
+      const rawDb = await tpV1GetReadyDb(env);
+      const caller = rawDb ? await tpV1ResolveAuthenticatedCaller(request, env, rawDb) : null;
+      if (!caller) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "NOT_FOUND" }, 404);
+      }
+    }
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       items: [],
@@ -973,6 +1004,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     method === "POST" &&
     (pathname === "/api/auth/tma-session" || pathname === "/api/v1/auth/tma")
   ) {
+    const tmaRl = tpV1CheckIpRateLimit(request, "tma_session", 20, 60000);
+    if (!tmaRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: tmaRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(tmaRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1091,6 +1133,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
   // 5. Day-0 First-Device & Admin Bootstrap (POST /api/v1/auth/bootstrap-device)
   if (method === "POST" && pathname === "/api/v1/auth/bootstrap-device") {
+    const bootRl = tpV1CheckIpRateLimit(request, "bootstrap_device", 10, 60000);
+    if (!bootRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: bootRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(bootRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1102,6 +1155,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
     }
 
     const deviceId = String(body?.device_id || "").trim();
@@ -1125,6 +1181,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         400
       );
     }
+    if (!tpV1IsValidX25519PubKeyB64u(encPubKey)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
+        400
+      );
+    }
 
     const bindMsg = `TP_ENC_BIND:${deviceId}:${encPubKey}`;
     const validBind = await tpV1VerifyEd25519B64u(devicePubKey, bindMsg, encKeySig);
@@ -1138,17 +1203,69 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const counts = await rawDb
-      .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS dev_cnt, (SELECT COUNT(1) FROM key_envelopes) AS env_cnt"
-      )
-      .bind(caller.user_hash)
-      .first();
+    const now = Date.now();
+    const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
+    const isAdminFlag = caller.role === "admin" ? 1 : 0;
 
-    const activeDevs = Number(counts?.dev_cnt || 0);
-    const totalEnvs = Number(counts?.env_cnt || 0);
-    if (activeDevs > 0 && !(caller.role === "admin" && totalEnvs === 0)) {
+    // Atomarer Day-0-Bootstrap: verhindert TOCTOU-Doppelregistrierung, erzwingt 30-Tage-Revocation-Churn-Limit
+    // und verhindert die Wiederbelebung bereits widerrufener device_ids (Löschen aus der Churn-Historie).
+    const upsertBootstrapDevStmt = rawDb
+      .prepare(
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?10 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0)) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?11) < ?12 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+      )
+      .bind(
+        caller.user_hash,
+        deviceId,
+        platform,
+        deviceName,
+        devicePubKey,
+        encPubKey,
+        encKeySig,
+        wrappedUserKey,
+        now,
+        isAdminFlag,
+        thirtyDaysAgo,
+        TP_V1_MAX_REVOCATIONS_30D
+      );
+
+    const stmts = [upsertBootstrapDevStmt];
+    if (caller.role === "admin" && wrappedAppKey) {
+      stmts.push(
+        rawDb
+          .prepare(
+            "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, ?2, 1, 'active', ?3, ?4, ?4 WHERE (SELECT COUNT(1) FROM key_envelopes) = 0 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'active', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+          )
+          .bind(caller.user_hash, deviceId, wrappedAppKey, now)
+      );
+    }
+
+    const bootRes = await tpV1RunD1BatchWithRetry(rawDb, stmts);
+    if (Number(bootRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const diag = await rawDb
+        .prepare(
+          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked"
+        )
+        .bind(caller.user_hash, thirtyDaysAgo, deviceId)
+        .first();
+      if (Number(diag?.recent_revocations || 0) >= TP_V1_MAX_REVOCATIONS_30D) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "REVOCATION_CHURN_LIMIT_EXCEEDED" },
+          403
+        );
+      }
+      if (Number(diag?.same_dev_revoked || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_ID_ALREADY_REVOKED" },
+          409
+        );
+      }
       return tpV1JsonResponse(
         request,
         url,
@@ -1158,38 +1275,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    const now = Date.now();
-    const stmts = [
-      rawDb
-        .prepare(
-          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, revoked_at = NULL, last_seen_at = excluded.last_seen_at"
-        )
-        .bind(
-          caller.user_hash,
-          deviceId,
-          platform,
-          deviceName,
-          devicePubKey,
-          encPubKey,
-          encKeySig,
-          wrappedUserKey,
-          now
-        ),
-    ];
-
-    let bootstrappedKeyVersion1 = false;
-    if (caller.role === "admin" && totalEnvs === 0 && wrappedAppKey) {
-      bootstrappedKeyVersion1 = true;
-      stmts.push(
-        rawDb
-          .prepare(
-            "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, 1, 'active', ?3, ?4, ?4) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'active', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
-          )
-          .bind(caller.user_hash, deviceId, wrappedAppKey, now)
-      );
-    }
-
-    await d1BatchChunked(rawDb, stmts);
+    const bootstrappedKeyVersion1 = Boolean(
+      caller.role === "admin" && wrappedAppKey && Number(bootRes?.[1]?.meta?.changes ?? 0) === 1
+    );
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: caller.user_hash,
@@ -1249,6 +1337,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "PAIRING_START_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidX25519PubKeyB64u(deviceEncPubKey)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
         400
       );
     }
@@ -1320,6 +1417,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
+    }
 
     const pairingCode = String(body?.pairing_code || "")
       .trim()
@@ -1331,6 +1431,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "PAIRING_LOOKUP_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidX25519PubKeyB64u(phoneEncPubKey)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
         400
       );
     }
@@ -1351,7 +1460,28 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         410
       );
     }
+    if (Number(session.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
+        .bind(pairingCode)
+        .run();
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
+        429
+      );
+    }
     if (session.status !== "pending" && session.user_hash !== caller.user_hash) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "UPDATE pairing_sessions SET attempts = attempts + 1, status = CASE WHEN attempts + 1 >= ?2 AND status != 'approved' THEN 'expired' ELSE status END WHERE pairing_code = ?1"
+        )
+        .bind(pairingCode, TP_V1_PAIRING_MAX_ATTEMPTS)
+        .run();
       return tpV1JsonResponse(
         request,
         url,
@@ -1364,14 +1494,14 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const claimRes = await rawDb
       .prepare(
-        "UPDATE pairing_sessions SET phone_enc_pub_key = ?1, user_hash = ?2, status = 'sas_ready' WHERE pairing_code = ?3 AND expires_at >= ?4 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
+        "UPDATE pairing_sessions SET phone_enc_pub_key = ?1, user_hash = ?2, status = 'sas_ready', attempts = attempts + 1 WHERE pairing_code = ?3 AND expires_at >= ?4 AND attempts < ?5 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
       )
-      .bind(phoneEncPubKey, caller.user_hash, pairingCode, now)
+      .bind(phoneEncPubKey, caller.user_hash, pairingCode, now, TP_V1_PAIRING_MAX_ATTEMPTS)
       .run();
     if (Number(claimRes?.meta?.changes ?? 0) !== 1) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const latestSession = await rawDb
-        .prepare("SELECT status, expires_at FROM pairing_sessions WHERE pairing_code = ?1")
+        .prepare("SELECT status, expires_at, attempts FROM pairing_sessions WHERE pairing_code = ?1")
         .bind(pairingCode)
         .first();
       if (
@@ -1385,6 +1515,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           env,
           { ok: false, error: "PAIRING_SESSION_EXPIRED" },
           410
+        );
+      }
+      if (Number(latestSession.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
+          .bind(pairingCode)
+          .run();
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
+          429
         );
       }
       return tpV1JsonResponse(
@@ -1412,6 +1556,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   }
 
   if (method === "POST" && pathname === "/api/v1/pairing/commit") {
+    const commitRl = tpV1CheckIpRateLimit(request, "pairing_commit", 20, 60000);
+    if (!commitRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: commitRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(commitRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1423,6 +1578,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
     }
 
     const pairingCode = String(body?.pairing_code || "")
@@ -1524,7 +1682,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const claimApproveStmt = rawDb
       .prepare(
-        "UPDATE pairing_sessions SET wrapped_app_keys_b64u = ?1, wrapped_user_key_b64u = ?2, status = 'approved' WHERE pairing_code = ?3 AND user_hash = ?4 AND status = 'sas_ready' AND expires_at >= ?5 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NULL AND device_id != pairing_sessions.device_id) < ?6 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NOT NULL AND revoked_at > ?7) < ?8"
+        "UPDATE pairing_sessions SET wrapped_app_keys_b64u = ?1, wrapped_user_key_b64u = ?2, status = 'approved' WHERE pairing_code = ?3 AND user_hash = ?4 AND status = 'sas_ready' AND expires_at >= ?5 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NULL AND device_id != pairing_sessions.device_id) < ?6 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NOT NULL AND revoked_at > ?7) < ?8 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?4 AND device_id = pairing_sessions.device_id AND revoked_at IS NOT NULL)"
       )
       .bind(
         wrappedAppKeysJson,
@@ -1539,7 +1697,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const upsertDeviceStmt = rawDb
       .prepare(
-        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM pairing_sessions WHERE pairing_code = ?10 AND user_hash = ?1 AND status = 'approved' AND wrapped_user_key_b64u = ?8 AND wrapped_app_keys_b64u = ?11) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, revoked_at = NULL, last_seen_at = excluded.last_seen_at"
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM pairing_sessions WHERE pairing_code = ?10 AND user_hash = ?1 AND status = 'approved' AND wrapped_user_key_b64u = ?8 AND wrapped_app_keys_b64u = ?11) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
       )
       .bind(
         caller.user_hash,
@@ -1579,7 +1737,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const latestQuota = await rawDb
         .prepare(
-          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_other_devices, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3) AS recent_revocations"
+          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_other_devices, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_dev_revoked"
         )
         .bind(caller.user_hash, session.device_id, thirtyDaysAgo)
         .first();
@@ -1599,6 +1757,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           env,
           { ok: false, error: "REVOCATION_CHURN_LIMIT_EXCEEDED" },
           403
+        );
+      }
+      if (Number(latestQuota?.same_dev_revoked || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_ID_ALREADY_REVOKED" },
+          409
         );
       }
       return tpV1JsonResponse(
@@ -1622,7 +1789,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     });
   }
 
-  if ((method === "POST" || method === "GET") && pathname === "/api/v1/pairing/poll") {
+  if (method === "POST" && pathname === "/api/v1/pairing/poll") {
     const rl = tpV1CheckIpRateLimit(request, "pairing_poll", 60, 60000);
     if (!rl.ok) {
       return tpV1JsonResponse(
@@ -1639,21 +1806,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
     let body = {};
-    if (method === "POST") {
-      try {
-        body = await request.json();
-      } catch {}
-    }
-    const pairingCode = String(
-      body?.pairing_code || url.searchParams.get("pairing_code") || ""
-    )
+    try {
+      body = await request.json();
+    } catch {}
+    const pairingCode = String(body?.pairing_code || "")
       .trim()
       .toUpperCase();
-    const deviceId = String(
-      body?.device_id || url.searchParams.get("device_id") || ""
-    ).trim();
+    const deviceId = String(body?.device_id || "").trim();
+    const pollTsRaw = Number(body?.poll_ts || 0);
+    const pollSigB64u = String(body?.poll_sig_b64u || "").trim();
 
-    if (!pairingCode || !deviceId) {
+    if (!pairingCode || !deviceId || !Number.isFinite(pollTsRaw) || pollTsRaw <= 0 || !pollSigB64u) {
       return tpV1JsonResponse(
         request,
         url,
@@ -1664,10 +1827,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const now = Date.now();
+    if (Math.abs(now - pollTsRaw) > 120000) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_POLL_TIMESTAMP_OUT_OF_WINDOW" },
+        401
+      );
+    }
+
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const session = await rawDb
       .prepare(
-        "SELECT p.*, m.current_key_version FROM pairing_sessions p LEFT JOIN system_meta m ON m.id = 1 WHERE p.pairing_code = ?1"
+        "SELECT p.*, m.current_key_version, u.status AS user_status FROM pairing_sessions p LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN allowed_users u ON u.user_hash = p.user_hash WHERE p.pairing_code = ?1"
       )
       .bind(pairingCode)
       .first();
@@ -1681,6 +1854,24 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         404
       );
     }
+
+    // Proof-of-Possession: nur das Gerät mit dem passenden Ed25519-Private-Key darf poll-Antworten & Session-Token abrufen.
+    const pollMsg = `TP_PAIR_POLL:${pairingCode}:${deviceId}:${pollTsRaw}`;
+    const validPollSig = await tpV1VerifyEd25519B64u(
+      session.device_pubkey_b64u,
+      pollMsg,
+      pollSigB64u
+    );
+    if (!validPollSig) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_POLL_SIGNATURE_INVALID" },
+        403
+      );
+    }
+
     if (Number(session.expires_at || 0) < now || session.status === "expired") {
       return tpV1JsonResponse(
         request,
@@ -1706,7 +1897,24 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       });
     }
 
-    // status === 'approved' -> deliver once & wipe sensitive fields
+    // status === 'approved' -> Nutzerstatus prüfen, einmalig ausliefern & sensible Felder leeren
+    if (session.user_status !== "active") {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "UPDATE pairing_sessions SET wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', status = 'expired' WHERE pairing_code = ?1"
+        )
+        .bind(pairingCode)
+        .run();
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, status: "expired", error: "USER_REVOKED_OR_INACTIVE" },
+        403
+      );
+    }
+
     let wrappedAppKeys = {};
     try {
       wrappedAppKeys = JSON.parse(session.wrapped_app_keys_b64u || "{}");
@@ -1744,6 +1952,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
   // 7. Stateless Multi-Isolate APK/PWA Device Challenge & Verify
   if (method === "POST" && pathname === "/api/v1/auth/apk/challenge") {
+    const chRl = tpV1CheckIpRateLimit(request, "apk_challenge", 30, 60000);
+    if (!chRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: chRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(chRl.retryAfterSec) }
+      );
+    }
     let body = {};
     try {
       body = await request.json();
@@ -1777,6 +1996,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   }
 
   if (method === "POST" && pathname === "/api/v1/auth/apk/verify") {
+    const verRl = tpV1CheckIpRateLimit(request, "apk_verify", 30, 60000);
+    if (!verRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: verRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(verRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1974,6 +2204,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     (method === "POST" || method === "DELETE") &&
     pathname === "/api/v1/devices/remove"
   ) {
+    const rmRl = tpV1CheckIpRateLimit(request, "devices_remove", 15, 60000);
+    if (!rmRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: rmRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(rmRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1985,6 +2226,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
     }
     const targetDeviceId = String(
       body?.device_id || url.searchParams.get("device_id") || ""
@@ -2118,6 +2362,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
   // 9. Admin Ed25519 Gate, Member Grant, 2-Phase Key Rotation & Signed Batch Ingest
   if (pathname.startsWith("/api/v1/admin/")) {
+    const adminRl = tpV1CheckIpRateLimit(request, "v1_admin", 120, 60000);
+    if (!adminRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: adminRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(adminRl.retryAfterSec) }
+      );
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -2601,7 +2856,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               "UPDATE user_devices SET revoked_at = ?1 WHERE user_hash = ?2 AND revoked_at IS NULL"
             )
             .bind(now, userHash),
-          rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1").bind(userHash)
+          rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1").bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '' WHERE user_hash = ?1 AND status != 'expired'"
+            )
+            .bind(userHash)
         );
       }
       await d1BatchChunked(rawDb, stmts);

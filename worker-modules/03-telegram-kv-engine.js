@@ -1381,12 +1381,16 @@
 
     const applyStoredObj = (obj, srcLabel) => {
       if (!obj || typeof obj !== "object") return false;
-      if (obj.secretToken !== undefined) secretToken = sanitizeWebhookSecretToken(obj.secretToken);
+      if (obj.secretToken !== undefined) {
+        const storedTok = sanitizeWebhookSecretToken(obj.secretToken);
+        // Env-Secret ist verbindliche Mindestgrenze: D1 darf ein konfiguriertes envSecret nicht leeren/deaktivieren.
+        secretToken = storedTok || envSecret;
+      }
       if (obj.previousSecretToken !== undefined) previousSecretToken = sanitizeWebhookSecretToken(obj.previousSecretToken);
       if (obj.previousSecretExpiresAt) previousSecretExpiresAt = Number(obj.previousSecretExpiresAt) || 0;
       if (obj.maxConnections) maxConnections = Math.min(40, Math.max(1, Number(obj.maxConnections) || 8));
-      if (obj.explicitlyDisabled !== undefined) explicitlyDisabled = Boolean(obj.explicitlyDisabled);
-      else if (obj.secretToken === "") explicitlyDisabled = true;
+      if (obj.explicitlyDisabled !== undefined) explicitlyDisabled = envSecret ? false : Boolean(obj.explicitlyDisabled);
+      else if (obj.secretToken === "") explicitlyDisabled = !envSecret;
       updatedAt = Number(obj.updatedAt || 0);
       source = srcLabel;
       return true;
@@ -1408,6 +1412,12 @@
         }
       }
     } catch (e) {}
+
+    // Sicherheits-Invariante: Wenn envSecret gesetzt ist, darf es niemals auf leer/deaktiviert zurückfallen.
+    if (envSecret && !secretToken) {
+      secretToken = envSecret;
+      explicitlyDisabled = false;
+    }
 
     // Expire stale previousSecretToken cleanly
     if (previousSecretExpiresAt && Date.now() > previousSecretExpiresAt) {
@@ -1440,9 +1450,13 @@
   }
 
   // 0-IO Fast-Path für Telegram Webhook-Secret Prüfung mit konsistentem Cold-Start/Warm-Cache-Verhalten,
-  // Dual-Secret-Grace-Window (Rotation ohne 401) & rate-limitierter Mismatch-Revalidierung (max. 1x / 10s).
+  // Dual-Secret-Grace-Window (Rotation ohne 401), Fail-Closed-Guard in Produktion & rate-limitierter Mismatch-Revalidierung (max. 1x / 10s).
   async function verifyWebhookSecretFast(request, url, env, options = {}) {
-    const allowQuerySecret = options.allowQuerySecret !== false;
+    const allowQuerySecret = options.allowQuerySecret === true;
+    const isDevOrSandbox = Boolean(
+      (typeof window !== "undefined" && typeof localStorage !== "undefined") ||
+      (env && (env.ENVIRONMENT === "development" || env.ENABLE_SIMULATOR === "true" || env.DEV_MODE === "true"))
+    );
     const incomingHeader = String(request?.headers?.get("X-Telegram-Bot-Api-Secret-Token") || "").trim();
     const incomingQuery = allowQuerySecret ? String(url?.searchParams?.get("secret") || "").trim() : "";
     const hasHeader = Boolean(incomingHeader);
@@ -1460,7 +1474,8 @@
       const prevSec = String(cfg.previousSecretToken || "").trim();
       const prevValid = Boolean(prevSec && Number(cfg.previousSecretExpiresAt || 0) > Date.now());
       if (!curSec) {
-        return { ok: true, hasSecret: false, matchedPrev: false };
+        // Fail-Closed in Produktion: ohne konfiguriertes Webhook-Secret keine Updates akzeptieren!
+        return { ok: isDevOrSandbox, hasSecret: false, matchedPrev: false };
       }
       if (matchesCandidate(curSec)) {
         return { ok: true, hasSecret: true, matchedPrev: false };
@@ -1480,7 +1495,7 @@
       if (check.ok) {
         return {
           ok: true,
-          fastPath: !check.hasSecret ? "cache_open" : (check.matchedPrev ? "cache_prev_grace" : "cache_match"),
+          fastPath: !check.hasSecret ? "cache_open_dev" : (check.matchedPrev ? "cache_prev_grace" : "cache_match"),
           hasSecret: check.hasSecret,
           hasHeader,
           hasQuery,
@@ -1488,7 +1503,7 @@
         };
       }
       // Bei Mismatch einmalig frisch aus D1/KV revalidieren (rate-limitiert auf max. 1x pro 10s gegen Scanner-Floods),
-      // damit Secret-Änderungen oder Passwort-Deaktivierungen auf anderen Isolates sofort greifen!
+      // damit Secret-Änderungen auf anderen Isolates sofort greifen!
       const now = Date.now();
       const lastReval = Number(globalThis.__WEBHOOK_SECRET_LAST_REVAL_AT || 0);
       if ((now - lastReval) >= WEBHOOK_MISMATCH_REVAL_MIN_INTERVAL_MS) {
@@ -1497,7 +1512,7 @@
         const freshCheck = matchesCfg(freshCfg);
         return {
           ok: freshCheck.ok,
-          fastPath: freshCheck.ok ? (freshCheck.hasSecret ? "revalidated_match" : "revalidated_open") : "revalidated_reject",
+          fastPath: freshCheck.ok ? (freshCheck.hasSecret ? "revalidated_match" : "revalidated_open_dev") : (freshCheck.hasSecret ? "revalidated_reject" : "revalidated_unconfigured_reject"),
           hasSecret: freshCheck.hasSecret,
           hasHeader,
           hasQuery,
@@ -1506,8 +1521,8 @@
       }
       return {
         ok: false,
-        fastPath: "cache_reject",
-        hasSecret: true,
+        fastPath: check.hasSecret ? "cache_reject" : "cache_unconfigured_reject",
+        hasSecret: check.hasSecret,
         hasHeader,
         hasQuery,
         configSource: cachedCfg.source || "cache"
@@ -1521,7 +1536,7 @@
     return {
       ok: storageCheck.ok,
       fastPath: !storageCheck.hasSecret
-        ? "storage_open"
+        ? (storageCheck.ok ? "storage_open_dev" : "storage_unconfigured_reject")
         : (storageCheck.ok ? (storageCheck.matchedPrev ? "storage_prev_grace" : "storage_match") : "storage_reject"),
       hasSecret: storageCheck.hasSecret,
       hasHeader,
@@ -1536,11 +1551,16 @@
     const rawToken = isConfigObj ? secretOrConfig.secretToken : secretOrConfig;
     const rawMaxConn = isConfigObj ? secretOrConfig.maxConnections : maxConnectionsArg;
     const dropPendingDefault = isConfigObj ? Boolean(secretOrConfig.dropPendingDefault) : true;
-    const cleanToken = sanitizeWebhookSecretToken(rawToken);
+    const envSecret = sanitizeWebhookSecretToken(env?.WEBHOOK_SECRET_TOKEN || env?.WEBHOOK_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || "");
+    const requestedToken = sanitizeWebhookSecretToken(rawToken);
+    // Wenn ein Env-Secret gesetzt ist, darf das Speichern in D1 dieses nicht auf leer/deaktiviert zurücksetzen.
+    const cleanToken = requestedToken || envSecret;
     const cleanMaxConn = Math.min(40, Math.max(1, Number(rawMaxConn) || 8));
-    const explicitlyDisabled = isConfigObj && secretOrConfig.explicitlyDisabled !== undefined
-      ? Boolean(secretOrConfig.explicitlyDisabled)
-      : !cleanToken;
+    const explicitlyDisabled = envSecret
+      ? false
+      : (isConfigObj && secretOrConfig.explicitlyDisabled !== undefined
+          ? Boolean(secretOrConfig.explicitlyDisabled)
+          : !cleanToken);
 
     let previousSecretToken = "";
     let previousSecretExpiresAt = 0;
@@ -1553,7 +1573,6 @@
     }
 
     const now = Date.now();
-    const envSecret = sanitizeWebhookSecretToken(env?.WEBHOOK_SECRET_TOKEN || env?.WEBHOOK_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || "");
     const payload = {
       secretToken: cleanToken,
       previousSecretToken,
@@ -1828,7 +1847,7 @@
       const payloadHex = Array.from(enc.encode(JSON.stringify(dataObj))).map(b => b.toString(16).padStart(2, "0")).join("");
       const secret = typeof getSessionSigningSecret === "function"
         ? await getSessionSigningSecret(env)
-        : String(env?.JWT_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || getBotToken(env) || "").trim();
+        : String(env?.JWT_SECRET || getBotToken(env) || "").trim();
       if (!secret) return "";
       const key = await crypto.subtle.importKey(
         "raw",
@@ -1858,7 +1877,7 @@
       const enc = new TextEncoder();
       const secrets = typeof getVerificationSigningSecrets === "function"
         ? await getVerificationSigningSecrets(env)
-        : [String(env?.JWT_SECRET || env?.TELEGRAM_WEBHOOK_SECRET || env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim()].filter(Boolean);
+        : [String(env?.JWT_SECRET || env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim()].filter(Boolean);
       if (!secrets.length) return { ok: false, error: "Signatur-Schlüssel nicht konfiguriert" };
       let sigMatches = false;
       for (const secret of secrets) {

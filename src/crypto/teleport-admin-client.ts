@@ -121,18 +121,33 @@ async function adminIdbGet(key: string): Promise<string | null> {
 
 async function adminIdbSet(key: string, value: string): Promise<void> {
   const db = await openAdminIdb();
-  try {
-    localStorage.setItem(`admin_idb_${key}`, value);
-  } catch (_e) {}
-  if (!db) return;
+  if (!db) {
+    try {
+      localStorage.setItem(`admin_idb_${key}`, value);
+    } catch (_e) {}
+    return;
+  }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(ADMIN_IDB_STORE, 'readwrite');
       const store = tx.objectStore(ADMIN_IDB_STORE);
       store.put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => {
+        try {
+          localStorage.removeItem(`admin_idb_${key}`);
+        } catch (_e) {}
+        resolve();
+      };
+      tx.onerror = () => {
+        try {
+          localStorage.setItem(`admin_idb_${key}`, value);
+        } catch (_e) {}
+        resolve();
+      };
     } catch (_e) {
+      try {
+        localStorage.setItem(`admin_idb_${key}`, value);
+      } catch (_lsErr) {}
       resolve();
     }
   });
