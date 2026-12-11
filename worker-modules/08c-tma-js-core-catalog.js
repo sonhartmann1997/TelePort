@@ -4786,10 +4786,30 @@
         }
       }
 
-      // Prüft strikt, ob der aktuelle Nutzer VIP-Mitglied (oder Admin) ist:
-      // Qualitäten & Streams werden ausschließlich VIP-Mitgliedern angezeigt!
+      // Prüft strikt, ob der aktuelle Nutzer VIP-Mitglied (oder Admin) oder ein authentifizierter TelePort-V1-Nutzer ist:
+      // Qualitäten & Streams werden ausschließlich VIP-Mitgliedern bzw. freigeschalteten V1-Geräten angezeigt!
       function isCurrentUserVip() {
-        return Boolean(state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin));
+        if (state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin)) {
+          return true;
+        }
+        try {
+          if (window.TelePortKeyring) {
+            if (typeof window.TelePortKeyring.hasUserPrivateKey === "function" && window.TelePortKeyring.hasUserPrivateKey()) return true;
+            const v1Tok = typeof window.TelePortKeyring.getSessionToken === "function" ? String(window.TelePortKeyring.getSessionToken() || "") : "";
+            if (v1Tok.startsWith("tp1s.")) return true;
+            if (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) return true;
+          }
+        } catch (_e) {}
+        try {
+          if (window.TelePortNative) {
+            if (typeof window.TelePortNative.isPaired === "function" && window.TelePortNative.isPaired()) return true;
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function") {
+              const ns = window.TelePortCatalog.getNativeConnectionStatus();
+              if (ns && (ns.paired || ns.has_app_key || ns.has_user_key)) return true;
+            }
+          }
+        } catch (_e) {}
+        return false;
       }
 
       function saveModalReturnFocusTarget(typeCode, id) {

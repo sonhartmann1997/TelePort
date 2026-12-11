@@ -1131,11 +1131,11 @@
           if ((d.savedSkipped || (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient())) && typeof savedKeysSet !== "undefined") {
             d.isSaved = typeof isMediaSavedInWatchlistClient === "function"
               ? isMediaSavedInWatchlistClient(type, d.id || id)
-              : savedKeysSet.has(type + "_" + (d.id || id));
+              : (savedKeysSet.has((type === "s" ? "tv_" : "m_") + (d.id || id)) || (type === "s" && savedKeysSet.has("s_" + (d.id || id))));
           }
           state.activeDetails = { ...d, typeCode: type, id: d.id || id };
           if (d.botUsername) state.botUsername = d.botUsername;
-          if (d.isSaved) savedKeysSet.add(typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(type, d.id || id) : (type + "_" + (d.id || id)));
+          if (d.isSaved) savedKeysSet.add(typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(type, d.id || id) : ((type === "s" ? "tv_" : "m_") + (d.id || id)));
           addRecentViewedItem(d, type);
 
           renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem));
