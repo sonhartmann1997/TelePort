@@ -7049,9 +7049,9 @@
       }
       body[data-device="tv"] .card.spatial-focus .card-poster-wrap {
         transform: none !important;
-        border-color: #38bdf8 !important;
+        border-color: var(--tp-focus-ring, #38bdf8) !important;
         box-shadow: none !important;
-        outline: 3px solid #38bdf8 !important;
+        outline: 3px solid var(--tp-focus-ring, #38bdf8) !important;
         outline-offset: -3px !important;
       }
       body[data-device="tv"] .card.spatial-focus .card-poster-wrap img {
@@ -7110,8 +7110,8 @@
         content-visibility: auto !important;
         box-shadow: none !important;
         transform: none !important;
-        outline: 2.5px solid #38bdf8 !important;
-        outline-offset: -2.5px !important;
+        outline: 3px solid var(--tp-focus-ring, #38bdf8) !important;
+        outline-offset: -3px !important;
       }
       body[data-device="tv"] .detail-cast-photo,
       body[data-device="tv"] .detail-cast-card.spatial-focus .detail-cast-photo {
@@ -7173,7 +7173,7 @@
       body[data-device="tv"] .detail-kicker-link.spatial-focus {
         transform: none !important;
         box-shadow: none !important;
-        outline: 2.5px solid #38bdf8 !important;
+        outline: 3px solid var(--tp-focus-ring, #38bdf8) !important;
         outline-offset: 2px !important;
       }
       body[data-device="tv"] .detail-section-heading::before {
@@ -8547,16 +8547,98 @@
       body[data-theme="light"] .tp-overlay-card [style*="color:#fca5a5"] {
         color: #dc2626 !important;
       }
+      :root {
+        --tp-focus-ring: #38bdf8;
+        --tp-focus-ring-gap: #080c14;
+      }
+      body[data-theme="light"] {
+        --tp-focus-ring: #0369a1;
+        --tp-focus-ring-gap: #ffffff;
+      }
+      /* Barrierefreie Hochkontrast-Fokusindikatoren (WCAG 2.1 AA/AAA >= 3:1 in Dark & Light, 0ms Lite-GPU-tauglich auf TV) */
+      .tp-keyring-tab.spatial-focus,
+      .tp-keyring-tab:focus-visible,
+      .tp-admin-primary-tab.spatial-focus,
+      .tp-admin-primary-tab:focus-visible,
+      .tp-overlay-card .btn.spatial-focus,
+      .tp-overlay-card .btn:focus-visible,
+      .tp-overlay-card .tma-input.spatial-focus,
+      .tp-overlay-card .tma-input:focus-visible,
+      .tp-overlay-card .tma-select.spatial-focus,
+      .tp-overlay-card .tma-select:focus-visible,
+      .tp-overlay-card input[type="checkbox"].spatial-focus,
+      .tp-overlay-card input[type="checkbox"]:focus-visible,
+      .tp-overlay-card summary.spatial-focus,
+      .tp-overlay-card summary:focus-visible,
+      .tp-status-ampel-banner .btn.spatial-focus,
+      .tp-status-ampel-banner .btn:focus-visible,
+      .backup-input.spatial-focus,
+      .backup-input:focus-visible,
+      .tma-select.spatial-focus,
+      .tma-select:focus-visible,
+      .detail-version-select.spatial-focus,
+      .detail-version-select:focus-visible,
+      .rm-ctrl-select.spatial-focus,
+      .rm-ctrl-select:focus-visible,
+      .rm-ctrl-input.spatial-focus,
+      .rm-ctrl-input:focus-visible,
+      .tv-sofa-btn.spatial-focus,
+      .tv-sofa-btn:focus-visible,
+      #appRoot details > summary.spatial-focus,
+      #appRoot details > summary:focus-visible,
+      #appRoot input[type="checkbox"].spatial-focus,
+      #appRoot input[type="checkbox"]:focus-visible {
+        outline: 3px solid var(--tp-focus-ring) !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 2px var(--tp-focus-ring-gap), 0 0 0 5px var(--tp-focus-ring) !important;
+      }
       body[data-device="tv"] .tp-overlay-card .btn:focus-visible,
       body[data-device="tv"] .tp-overlay-card .btn.spatial-focus,
       body[data-device="tv"] .tp-overlay-card .tp-keyring-tab:focus-visible,
       body[data-device="tv"] .tp-overlay-card .tp-keyring-tab.spatial-focus,
       body[data-device="tv"] .tp-overlay-card .tma-input:focus,
       body[data-device="tv"] .tp-overlay-card .tma-input.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card .tma-select:focus,
+      body[data-device="tv"] .tp-overlay-card .tma-select.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] .tp-overlay-card summary.spatial-focus,
+      body[data-device="tv"] .tp-admin-primary-tab.spatial-focus,
       body[data-device="tv"] .tp-status-ampel-banner .btn.spatial-focus,
-      body[data-device="tv"] .tp-status-ampel-banner .btn:focus-visible {
-        outline: 3px solid #38bdf8 !important;
+      body[data-device="tv"] .tp-status-ampel-banner .btn:focus-visible,
+      body[data-device="tv"] .tp-kb-help-close-btn.spatial-focus,
+      body[data-device="tv"] .backup-input.spatial-focus,
+      body[data-device="tv"] .tma-select.spatial-focus,
+      body[data-device="tv"] .detail-version-select.spatial-focus,
+      body[data-device="tv"] .rm-ctrl-select.spatial-focus,
+      body[data-device="tv"] .rm-ctrl-input.spatial-focus,
+      body[data-device="tv"] .tv-sofa-btn.spatial-focus,
+      body[data-device="tv"] #appRoot details > summary.spatial-focus,
+      body[data-device="tv"] #appRoot input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] .cinema-dock-btn.spatial-focus,
+      body[data-device="tv"] .cinema-dock-scrubber.spatial-focus,
+      body[data-device="tv"] .cinema-top-hud-close.spatial-focus,
+      body[data-device="tv"] .cinema-pause-center-btn.spatial-focus,
+      body[data-device="tv"] .cinema-overlay-btn.spatial-focus {
+        outline: 3px solid var(--tp-focus-ring) !important;
         outline-offset: 2px !important;
+        box-shadow: none !important;
+      }
+      /* Universeller TV- & Tastatur-Sicherheitsring: Kein fokussiertes Element darf jemals unsichtbar bleiben */
+      body[data-device="tv"] .spatial-focus:not(.card):not(.detail-cast-card):not(.detail-sim-card):not(.media-mode-tab),
+      body.kb-nav-active .spatial-focus:not(.card):not(.detail-cast-card):not(.detail-sim-card):not(.media-mode-tab) {
+        outline: 3px solid var(--tp-focus-ring) !important;
+        outline-offset: 2px !important;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .spatial-focus,
+        .card,
+        .btn,
+        .tp-overlay-card,
+        .tp-keyring-tab,
+        .tp-admin-primary-tab {
+          transition: none !important;
+          animation: none !important;
+        }
       }
 
       .tp-admin-primary-tabs {

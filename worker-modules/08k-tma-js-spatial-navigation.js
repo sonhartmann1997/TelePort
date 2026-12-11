@@ -2,7 +2,7 @@
       // SPATIAL NAVIGATION: PFEILTASTEN, ANDROID-TV REMOTE, GAMEPAD, MAUS-HOVER & TYPE-TO-SEARCH
       // Inklusive Select-then-Jump Regel & Hero-Slider Rotations-Navigation!
       // =========================================================================
-      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-info-focus-box, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp";
+      const FOCUSABLE_SELECTOR = ".brand-logo, .btn, .tp-keyring-tab, .tp-admin-primary-tab, .tp-kb-help-close-btn, .tv-sofa-btn, .wl-az-btn, .desc-translate-btn, .backup-input, .sidebar-collapse-btn, .sidebar-menu-row, .top-adj-nav-btn, #topBarBackBtn, .return-last-detail-chip, .detail-collapse-btn, .detail-back-btn, .detail-adj-btn, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-info-focus-box, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-cast-card, .detail-sim-card, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-ghost-btn, .delivery-pill-btn, .tma-input, .tma-select, #seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, .person-spotlight-bio, .media-mode-tab, .card, .ff-tab-btn, .f-pill, .sort-chip, .sort-select, .mode-filter-select, .new-filter-select, .df-btn, .ep-title, .expandable-desc-box.is-long-desc, .expandable-desc-box.is-expanded, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-meta-year, .hero-meta-genre, .hero-circle-arrow, .hero-dot, .hero-hide-btn, .cinema-dock-btn, .cinema-dock-scrubber, .cinema-top-hud-close, .cinema-pause-center-btn, .cinema-overlay-btn, .world-portal-card, .worlds-search-input, .ac-item, .search-scope-select, .search-genre-trigger-btn, .mobile-search-collapse-btn, .genre-overlay-chip, .genre-overlay-type-btn, .genre-overlay-close-btn, #searchInput, .search-clear-btn, .search-submit-btn, .recent-chip, .recent-strip-scroll-btn, .page-counter-pill, #smartPageIndicatorBtn, .tv-elevator-btn, .rm-entry-card, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .page-jump-btn, .page-step-btn, .page-jump-slider, .page-jump-number-inp, .tp-overlay-card input[type='checkbox'], .tp-overlay-card summary, #appRoot details > summary, #appRoot input[type='checkbox']";
       const CARD_SUB_SELECTOR = ".card-quick-save, .card-hover-play-btn";
       let currentSpatialEl = null;
       let lastSelectJumpAt = 0;
@@ -877,6 +877,13 @@
           const minDim = (cl && cl.contains("hero-dot")) ? 2 : 4;
           if (r.width <= minDim || r.height <= minDim) return false;
           if (hasOffsetParent) return true;
+          if (el.style.opacity === "0") return false;
+          if (
+            scopeRoot !== document.body ||
+            (el.closest && el.closest("#topUnifiedBar, .tp-overlay-backdrop, #modalRoot, #customDialogRoot, #filterSidebarDrawer, #tvQuickJumpElevator"))
+          ) {
+            return true;
+          }
           const style = window.getComputedStyle(el);
           if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
           return true;
@@ -1986,13 +1993,13 @@
 
       function moveSpatialFocus(dir, suppressScroll = false, isRepeatEvent = false) {
         // Anti-Nachlauf auf Android TV / Fire TV: Bei gedrückter Pfeiltaste (ev.repeat) max. 1 Schritt alle 55ms
-        // verhindert Event-Stau in der WebView-Queue, während einzelne Klicks (!isRepeatEvent) 0ms sofort reagieren!
+        // verhindert Event-Stau in der WebView-Queue, während einzelne Klicks (!isRepeatEvent) & Multi-Step-Sprünge (suppressScroll) 0ms sofort reagieren!
         const isTvNavDev = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-        if (isRepeatEvent && isTvNavDev) {
+        if (isRepeatEvent && isTvNavDev && !suppressScroll) {
           const nowRep = Date.now();
           if (nowRep - _tvLastRepeatStepAt < 55) return;
           _tvLastRepeatStepAt = nowRep;
-        } else {
+        } else if (!suppressScroll) {
           _tvLastRepeatStepAt = Date.now();
         }
         engageKeyboardNavMode();
@@ -2280,7 +2287,17 @@
         }
 
         const elevElForHoverCheck = document.getElementById("tvQuickJumpElevator");
+        const hasModalAboveElevator = Boolean(
+          getTopTpVaultOverlayClient() ||
+          document.getElementById("customDialogRoot")?.firstElementChild ||
+          isManualNoTmdbModalOpenClient() ||
+          document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+          document.getElementById("lightboxRoot")?.firstElementChild ||
+          document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+          document.getElementById("modalRoot")?.firstElementChild
+        );
         if (
+          !hasModalAboveElevator &&
           elevElForHoverCheck &&
           !elevElForHoverCheck.classList.contains("is-dismissed") &&
           (elevElForHoverCheck.classList.contains("is-hover-expanded") || elevElForHoverCheck.classList.contains("has-subpanel")) &&
@@ -4280,8 +4297,8 @@
             ? cand.closest(".detail-cast-track, .detail-similar-track")
             : null;
           if (candHorizTrack && candHorizTrack !== curHorizTrack) {
-            const trRect = candHorizTrack.getBoundingClientRect();
-            const cRect = cand.getBoundingClientRect();
+            const trRect = getCachedSpatialRect(candHorizTrack);
+            const cRect = getCachedSpatialRect(cand);
             const isHorizVisible = (cRect.right > trRect.left + 24) && (cRect.left < trRect.right - 24);
             if (!isHorizVisible) {
               const firstCard = candHorizTrack.querySelector(".detail-cast-card, .detail-sim-card");
@@ -5563,13 +5580,13 @@
           if (ev.key === "PageDown" || ev.key === "ChannelDown") {
             ev.preventDefault();
             ev.stopPropagation();
-            for (let s = 0; s < 6; s++) moveSpatialFocus("down", false, true);
+            for (let s = 0; s < 6; s++) moveSpatialFocus("down", s < 5, false);
             return;
           }
           if (ev.key === "PageUp" || ev.key === "ChannelUp") {
             ev.preventDefault();
             ev.stopPropagation();
-            for (let s = 0; s < 6; s++) moveSpatialFocus("up", false, true);
+            for (let s = 0; s < 6; s++) moveSpatialFocus("up", s < 5, false);
             return;
           }
           const isSbSpaceKey = (ev.code === "Space" || ev.key === " ") && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
@@ -5704,7 +5721,7 @@
             ev.preventDefault();
             ev.stopPropagation();
             if (inRmSubKey) {
-              for (let s = 0; s < 6; s++) moveSpatialFocus("down", false, true);
+              for (let s = 0; s < 6; s++) moveSpatialFocus("down", s < 5, false);
             } else if (rmColItems.length > 0) {
               setSpatialFocus(rmColItems[rmColItems.length - 1], false, "down");
             }
@@ -5723,17 +5740,18 @@
                     setSpatialFocus(firstEntry, true, "up");
                     break;
                   }
-                  moveSpatialFocus("up", false, true);
+                  moveSpatialFocus("up", s < 5, false);
                   if (currentSpatialEl && !rmEntriesMount.contains(currentSpatialEl)) {
                     setSpatialFocus(firstEntry, true, "up");
                     break;
                   }
                 }
+                if (currentSpatialEl) useSpatialScrollIntoView(currentSpatialEl, "up");
                 return;
               }
             }
             if (inRmSubKey) {
-              for (let s = 0; s < 6; s++) moveSpatialFocus("up", false, true);
+              for (let s = 0; s < 6; s++) moveSpatialFocus("up", s < 5, false);
             } else if (rmColItems.length > 0) {
               setSpatialFocus(rmColItems[0], false, "up");
             }
@@ -5925,8 +5943,8 @@
           return;
         }
 
-        // Nahtlose Pfeiltasten-Navigation auch aus dem Suchfeld heraus (inkl. ruhigem 450ms Gedrückthalten im Detail-Modal ohne Fokus-Herumspringen)
-        if (ev.key === "ArrowRight") {
+        // Nahtlose Pfeiltasten-Navigation auch aus Eingabefeldern & für Android TV / Fire TV Hardware-D-Pad-Keycodes (21/22)
+        if (ev.key === "ArrowRight" || ev.key === "Right" || ev.keyCode === 39 || ev.keyCode === 22) {
           resetVerticalTurboStreakClient();
           if (currentSpatialEl && currentSpatialEl.id === "pageJumpRangeSlider" && typeof adjustPageJumpModalValueClient === "function") {
             ev.preventDefault();
@@ -5939,10 +5957,8 @@
             const nextBtn = document.getElementById("modalAdjNextBtn");
             if (nextBtn) { ev.preventDefault(); nextBtn.click(); return; }
           }
-          const isRmInputFocused = Boolean(
-            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
-          );
-          if (isSearchInpFocused || isRmInputFocused) {
+          const isSingleLineInputFocused = Boolean(isTypingInInput && activeTag === "INPUT");
+          if (isSearchInpFocused || isSingleLineInputFocused) {
             const valLen = (activeEl.value || "").length;
             let atEnd = valLen === 0;
             if (!atEnd) {
@@ -5974,7 +5990,7 @@
           moveSpatialFocus("right", false, Boolean(ev.repeat));
           return;
         }
-        if (ev.key === "ArrowLeft") {
+        if (ev.key === "ArrowLeft" || ev.key === "Left" || ev.keyCode === 37 || ev.keyCode === 21) {
           resetVerticalTurboStreakClient();
           if (currentSpatialEl && currentSpatialEl.id === "pageJumpRangeSlider" && typeof adjustPageJumpModalValueClient === "function") {
             ev.preventDefault();
@@ -5987,10 +6003,8 @@
             const prevBtn = document.getElementById("modalAdjPrevBtn");
             if (prevBtn) { ev.preventDefault(); prevBtn.click(); return; }
           }
-          const isRmInputFocused = Boolean(
-            isTypingInInput && activeEl && activeEl.closest && activeEl.closest("#rightMenuSubPanel")
-          );
-          if (isSearchInpFocused || isRmInputFocused) {
+          const isSingleLineInputFocusedLeft = Boolean(isTypingInInput && activeTag === "INPUT");
+          if (isSearchInpFocused || isSingleLineInputFocusedLeft) {
             const valLen = (activeEl.value || "").length;
             let atStart = valLen === 0;
             if (!atStart) {
@@ -6570,32 +6584,55 @@
             }
             gamepadBtnAPrevPressed = rawBtnA;
 
-            const dynamicGamepadInterval = 180;
-            if (now - lastGamepadStepAt > dynamicGamepadInterval) {
-              const up = upHeld;
-              const down = downHeld;
-              const left = gp.buttons?.[14]?.pressed || axX < -0.55;
-              const right = gp.buttons?.[15]?.pressed || axX > 0.55;
-              const btnA = rawBtnA && !gamepadBtnACardEl;
-              const btnB = gp.buttons?.[1]?.pressed;
-              const btnX = gp.buttons?.[2]?.pressed;
-              const btnY = gp.buttons?.[3]?.pressed;
-              const btnLB = gp.buttons?.[4]?.pressed;
-              const btnRB = gp.buttons?.[5]?.pressed;
-              const btnStart = gp.buttons?.[9]?.pressed;
-              const btnR3 = gp.buttons?.[11]?.pressed;
+            const up = upHeld;
+            const down = downHeld;
+            const left = Boolean(gp.buttons?.[14]?.pressed || axX < -0.55);
+            const right = Boolean(gp.buttons?.[15]?.pressed || axX > 0.55);
+            const curDirHeld = up ? "up" : down ? "down" : left ? "left" : right ? "right" : "";
+            if (!curDirHeld) {
+              window._tpGpLastHeldDir = "";
+              window._tpGpDirHoldStartAt = 0;
+            }
+            const isFreshDirEdge = Boolean(curDirHeld && curDirHeld !== window._tpGpLastHeldDir);
+            const isDirRepeatReady = Boolean(
+              curDirHeld &&
+              !isFreshDirEdge &&
+              (now - (window._tpGpDirHoldStartAt || 0) >= 210) &&
+              (now - lastGamepadStepAt >= 105)
+            );
+            const btnA = rawBtnA && !gamepadBtnACardEl;
+            const btnB = Boolean(gp.buttons?.[1]?.pressed);
+            const btnX = Boolean(gp.buttons?.[2]?.pressed);
+            const btnY = Boolean(gp.buttons?.[3]?.pressed);
+            const btnLB = Boolean(gp.buttons?.[4]?.pressed);
+            const btnRB = Boolean(gp.buttons?.[5]?.pressed);
+            const btnStart = Boolean(gp.buttons?.[9]?.pressed);
+            const btnR3 = Boolean(gp.buttons?.[11]?.pressed);
+            const anyActionBtn = btnA || btnB || btnX || btnY || btnLB || btnRB || btnStart || btnR3;
+            const isActionBtnReady = Boolean(anyActionBtn && (now - lastGamepadStepAt >= 150));
 
-              if (up || down || left || right || btnA || btnB || btnX || btnY || btnLB || btnRB || btnStart || btnR3) {
-                lastGamepadActivityAt = now;
-                engageKeyboardNavMode();
-                syncControllerHudBarClient(gp);
+            if (isFreshDirEdge || isDirRepeatReady || isActionBtnReady) {
+              lastGamepadActivityAt = now;
+              engageKeyboardNavMode();
+              syncControllerHudBarClient(gp);
+              const hasTopOverlayGp = Boolean(
+                getTopTpVaultOverlayClient() ||
+                document.getElementById("customDialogRoot")?.firstElementChild ||
+                isManualNoTmdbModalOpenClient()
+              );
+
+              if (curDirHeld && (isFreshDirEdge || isDirRepeatReady)) {
+                if (isFreshDirEdge) {
+                  window._tpGpLastHeldDir = curDirHeld;
+                  window._tpGpDirHoldStartAt = now;
+                }
+                if (curDirHeld === "up") { handleVerticalDirectionStepWithTurboClient("up", !isFreshDirEdge); }
+                else if (curDirHeld === "down") { handleVerticalDirectionStepWithTurboClient("down", !isFreshDirEdge); }
+                else if (curDirHeld === "left") { resetVerticalTurboStreakClient(); moveSpatialFocus("left", false, !isFreshDirEdge); }
+                else if (curDirHeld === "right") { resetVerticalTurboStreakClient(); moveSpatialFocus("right", false, !isFreshDirEdge); }
+                lastGamepadStepAt = now;
               }
-
-              if (up) { handleVerticalDirectionStepWithTurboClient("up", verticalTurboDir === "up"); lastGamepadStepAt = now; }
-              else if (down) { handleVerticalDirectionStepWithTurboClient("down", verticalTurboDir === "down"); lastGamepadStepAt = now; }
-              else if (left) { resetVerticalTurboStreakClient(); moveSpatialFocus("left", false, true); lastGamepadStepAt = now; }
-              else if (right) { resetVerticalTurboStreakClient(); moveSpatialFocus("right", false, true); lastGamepadStepAt = now; }
-              else if (btnStart && isCatalogCardDirectlyActiveClient()) {
+              else if (btnStart && !hasTopOverlayGp && isCatalogCardDirectlyActiveClient()) {
                 resetVerticalTurboStreakClient();
                 triggerCardTrailerByElClient(currentSpatialEl, null);
                 lastGamepadStepAt = now + 220;
@@ -6616,7 +6653,7 @@
                 }
                 lastGamepadStepAt = now + 150;
               }
-              else if (btnX) {
+              else if (btnX && !hasTopOverlayGp) {
                 const modalWlBtn = document.getElementById("modalWishlistBtn");
                 if (modalWlBtn && document.getElementById("modalRoot")?.firstElementChild) {
                   modalWlBtn.click();
@@ -6632,7 +6669,7 @@
                 }
                 lastGamepadStepAt = now + 180;
               }
-              else if (btnY) {
+              else if (btnY && !hasTopOverlayGp) {
                 if (state.sidebarOpen) closeFilterSidebar();
                 const sInp = document.getElementById("searchInput");
                 if (sInp) {
@@ -6646,16 +6683,16 @@
                 resetUiScale();
                 lastGamepadStepAt = now + 220;
               }
-              else if (btnLB) {
-                if (document.getElementById("modalRoot")?.firstElementChild) {
+              else if (btnLB && !hasTopOverlayGp) {
+                if (document.getElementById("modalRoot")?.firstElementChild && document.getElementById("modalAdjPrevBtn")) {
                   navigateDetailModalAdjacent(-1);
                 } else {
                   setHeroSlideIndex(state.heroIndex - 1);
                 }
                 lastGamepadStepAt = now + 160;
               }
-              else if (btnRB) {
-                if (document.getElementById("modalRoot")?.firstElementChild) {
+              else if (btnRB && !hasTopOverlayGp) {
+                if (document.getElementById("modalRoot")?.firstElementChild && document.getElementById("modalAdjNextBtn")) {
                   navigateDetailModalAdjacent(1);
                 } else {
                   setHeroSlideIndex(state.heroIndex + 1);
