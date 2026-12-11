@@ -2,12 +2,15 @@ package com.teleport.app
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -482,15 +485,65 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
+    fun resetTofuPinForServerSwitch() {
+        synchronized(lock) {
+            val current = getSnapshot()
+            if (current.adminEd25519PubkeyB64u == null && current.beaconChatId == null) {
+                return
+            }
+            persistSnapshotLocked(
+                current.copy(
+                    adminEd25519PubkeyB64u = null,
+                    beaconChatId = null
+                )
+            )
+        }
+    }
+
     private fun loadFromDiskOrCreateNewLocked(): VaultSnapshot {
         val file = vaultFile()
         if (file.exists() && file.length() > 0L) {
+            var lastTransientErr: Exception? = null
+            var isPermanentCorruption = false
+            for (attempt in 0..2) {
+                try {
+                    val encryptedBytes = file.readBytes()
+                    val decryptedBytes = decryptWithHardwareKey(encryptedBytes)
+                    return parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
+                } catch (e: Exception) {
+                    val permanent = e is AEADBadTagException ||
+                        e is KeyPermanentlyInvalidatedException ||
+                        e is IllegalArgumentException ||
+                        e is JSONException
+                    if (permanent) {
+                        isPermanentCorruption = true
+                        break
+                    }
+                    lastTransientErr = e
+                    if (attempt < 2) {
+                        try {
+                            Thread.sleep(150L)
+                        } catch (_ie: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw e
+                        }
+                    }
+                }
+            }
+            if (!isPermanentCorruption && lastTransientErr != null) {
+                throw lastTransientErr
+            }
+            // Genuine cryptographic/structural corruption: back up old file before recreating vault
             try {
-                val encryptedBytes = file.readBytes()
-                val decryptedBytes = decryptWithHardwareKey(encryptedBytes)
-                return parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
-            } catch (_e: Exception) {
-                // Corrupt or unreadable hardware key state: fall through to fresh identity generation
+                val backupFile = File(
+                    appContext.noBackupFilesDir,
+                    "teleport_v1_keystore_vault.bin.corrupt.${System.currentTimeMillis()}.bak"
+                )
+                if (!file.renameTo(backupFile)) {
+                    file.copyTo(backupFile, overwrite = true)
+                    file.delete()
+                }
+            } catch (_bakErr: Exception) {
             }
         }
         val edPair = TeleportCrypto.generateEd25519KeyPair()

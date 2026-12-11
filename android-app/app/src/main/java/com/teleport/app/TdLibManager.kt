@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.telephony.TelephonyManager
 import kotlinx.coroutines.CancellationException
@@ -46,6 +47,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -1525,59 +1527,6 @@ class TdLibManager private constructor(
         )
     }
 
-    /**
-     * Resolves a Bot-API `message_id` inside the 1:1 bot chat by converting `botApiMsgId shl 20`,
-     * resolving an unknown bot chat automatically via `TdApi.SearchPublicChat(activeBotUsername)`,
-     * and retrying `MESSAGE_NOT_FOUND` after a fresh `copyMessage` with `250ms -> 600ms -> 1200ms` backoff.
-     */
-    suspend fun resolveBotChatMessageByBotApiId(
-        botApiMsgId: Long,
-        activeBotUsername: String? = null,
-        isFreshCopy: Boolean = true
-    ): ResolvedChunkMessage = withContext(Dispatchers.IO) {
-        val tdlibMsgId = botApiMessageIdToTdLib(botApiMsgId)
-        val botChatId = resolveBotChatId(activeBotUsername)
-        val retryDelays = if (isFreshCopy) PROPAGATION_RETRY_DELAYS_MS else LongArray(0)
-
-        var lastErr: Throwable? = null
-        for (attempt in 0..retryDelays.size) {
-            if (attempt > 0) {
-                delay(retryDelays[attempt - 1])
-            }
-            try {
-                val msg = executeTdFunction<TdApi.Message>(
-                    TdApi.GetMessage(botChatId, tdlibMsgId),
-                    methodKey = "getBotChatMessageByBotApiId"
-                )
-                val extracted = extractPolymorphicMedia(msg.content)
-                    ?: throw IOException("MESSAGE_NOT_FOUND: Bot-Nachricht $botApiMsgId enthält kein unterstütztes Medium.")
-                fileStateById[extracted.file.id] = extracted.file
-                val captionTag = extracted.captionText.trim().ifEmpty { "botmsg:$botApiMsgId" }
-                val resolved = ResolvedChunkMessage(
-                    correlationTag = captionTag,
-                    chatId = msg.chatId,
-                    localMsgId = msg.id,
-                    file = extracted.file,
-                    receivedAtMs = System.currentTimeMillis()
-                )
-                if (captionTag.startsWith("tp:")) {
-                    putInRingBuffer(captionTag, resolved)
-                }
-                return@withContext resolved
-            } catch (err: Exception) {
-                lastErr = err
-                if (attempt < retryDelays.size && isMessageNotFoundError(err)) {
-                    continue
-                }
-                throw err
-            }
-        }
-        throw IOException(
-            "MESSAGE_NOT_FOUND: Bot-Nachricht botApiMsgId=$botApiMsgId (tdlibId=$tdlibMsgId) nicht gefunden.",
-            lastErr
-        )
-    }
-
     // =========================================================================
     // 9. File Updates, Download Management & Local Message Cleanup
     // =========================================================================
@@ -1932,8 +1881,24 @@ class TdLibManager private constructor(
                     TdApi.GetChat(channelId),
                     methodKey = "getChatUploadTarget"
                 )
-            } catch (_e: Exception) {
-                // Proceed to SendMessage; TDLib will return a clear RPC error if channel is inaccessible
+            } catch (_firstChatErr: Exception) {
+                // Automatic LoadChats + GetChat retry on Chat not found / cold TDLib chat cache
+                try {
+                    executeTdFunction<TdApi.Ok>(
+                        TdApi.LoadChats(TdApi.ChatListMain(), 100),
+                        methodKey = "loadChatsUploadTargetFallback"
+                    )
+                } catch (_loadErr: Exception) {
+                    // 404 from LoadChats simply means all chats are already loaded
+                }
+                try {
+                    executeTdFunction<TdApi.Chat>(
+                        TdApi.GetChat(channelId),
+                        methodKey = "getChatUploadTargetRetry"
+                    )
+                } catch (_chatRetryErr: Exception) {
+                    // Proceed to SendMessage; TDLib will return a clear RPC error if channel is inaccessible
+                }
             }
 
             val wrappedDoc = TdApi.InputDocument(
@@ -2157,12 +2122,37 @@ class TdLibManager private constructor(
     private fun getOrCreateDatabaseEncryptionKey(): ByteArray {
         val savedB64u = prefs.getString(KEY_DB_ENC_KEY_BLOB_B64U, null)
         if (!savedB64u.isNullOrBlank()) {
-            try {
-                val decrypted = decryptWithSnapshotKey(TeleportCrypto.decodeBase64Url(savedB64u))
-                if (decrypted.size == 32) {
-                    return decrypted
+            var lastTransientErr: Exception? = null
+            var isPermanentCorruption = false
+            for (attempt in 0..2) {
+                try {
+                    val decrypted = decryptWithSnapshotKey(TeleportCrypto.decodeBase64Url(savedB64u))
+                    if (decrypted.size == 32) {
+                        return decrypted
+                    }
+                    isPermanentCorruption = true
+                    break
+                } catch (e: Exception) {
+                    val permanent = e is AEADBadTagException ||
+                        e is KeyPermanentlyInvalidatedException ||
+                        e is IllegalArgumentException
+                    if (permanent) {
+                        isPermanentCorruption = true
+                        break
+                    }
+                    lastTransientErr = e
+                    if (attempt < 2) {
+                        try {
+                            Thread.sleep(150L)
+                        } catch (_ie: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw e
+                        }
+                    }
                 }
-            } catch (_e: Exception) {
+            }
+            if (!isPermanentCorruption && lastTransientErr != null) {
+                throw lastTransientErr
             }
         }
         val freshKey = TeleportCrypto.randomBytes(32)

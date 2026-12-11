@@ -1,9 +1,7 @@
 const CACHE_NAME = "teleport-v4";
 const ASSET_CACHE = "teleport-assets-v1";
-const IMG_CACHE = "teleport-img-v2";
 const LOGO_CACHE = "teleport-logo-v1";
 const STORY_CACHE = "teleport-story-v1";
-const MAX_IMG = 150;
 const MAX_LOGOS = 120;
 const MAX_STORIES = 80;
 const MAX_ASSETS = 32;
@@ -211,7 +209,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== IMG_CACHE && k !== LOGO_CACHE && k !== STORY_CACHE)
+          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== LOGO_CACHE && k !== STORY_CACHE)
           .map((k) => caches.delete(k))
       )
     ).then(() => waitForZeroActiveStreams()).then(() => self.clients.claim())
@@ -853,6 +851,8 @@ function isRetryableStreamPullError(err) {
   const msg = String((err && err.message) || err || "").toUpperCase();
   if (
     msg.includes("BOT_CHAT_NOT_STARTED") ||
+    msg.includes("CHUNK_SOURCE_MISSING") ||
+    msg.includes("HTTP 410") ||
     msg.includes("MESSAGE_NOT_FOUND") ||
     msg.includes("CHANNEL_PRIVATE") ||
     msg.includes("FEHLENDER STREAM") ||

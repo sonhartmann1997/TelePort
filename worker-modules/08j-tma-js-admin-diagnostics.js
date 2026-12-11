@@ -7466,7 +7466,7 @@
       async function openTeleportV1KeyringModalClient(initialTab = "devices", prefillPairCode = "") {
         _tpV1ModalState.tab = initialTab || "devices";
         _tpV1ModalState.statusMsg = "";
-        renderTeleportV1KeyringModalDom();
+        renderTeleportV1KeyringModalDom(true);
         if (prefillPairCode) {
           _tpV1ModalState.tab = "pair_phone";
           renderTeleportV1KeyringModalDom();
@@ -7488,6 +7488,24 @@
         }
         const el = document.getElementById("tpV1KeyringModalOverlay");
         if (el) el.remove();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function copyTpV1TextClient(rawText, toastLabel = "Kopiert") {
+        const str = String(rawText || "").trim();
+        if (!str) return;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(str).then(
+              () => showHudToast("✅ " + toastLabel + " in die Zwischenablage kopiert."),
+              () => showHudToast("⚠️ Kopieren blockiert – bitte manuell markieren.")
+            );
+            return;
+          }
+        } catch (_e) {}
+        showHudToast("⚠️ Zwischenablage nicht verfügbar – bitte manuell kopieren.");
       }
 
       async function refreshTpV1MyDevicesClient() {
@@ -7644,13 +7662,19 @@
         }
       }
 
-      function renderTeleportV1KeyringModalDom() {
+      function renderTeleportV1KeyringModalDom(shouldAutoFocus = false) {
         let overlay = document.getElementById("tpV1KeyringModalOverlay");
         if (!overlay) {
           overlay = document.createElement("div");
           overlay.id = "tpV1KeyringModalOverlay";
-          overlay.className = "modal-backdrop open";
+          overlay.className = "tp-overlay-backdrop";
+          overlay.setAttribute("role", "dialog");
+          overlay.setAttribute("aria-modal", "true");
+          overlay.setAttribute("aria-label", "TelePort V1 Hardware-Keyring und TV-Kopplung");
           overlay.style.zIndex = "9999";
+          overlay.addEventListener("click", (ev) => {
+            if (ev.target === overlay) closeTeleportV1KeyringModalClient();
+          });
           document.body.appendChild(overlay);
         }
         const kr = window.TelePortKeyring;
@@ -7659,52 +7683,73 @@
         const tab = _tpV1ModalState.tab;
         const tvSt = _tpV1ModalState.tvPairingState;
         const lk = _tpV1ModalState.phoneLookupResult;
+        const statusMsgText = String(_tpV1ModalState.statusMsg || "");
+        const statusBannerTone = statusMsgText.startsWith("✅")
+          ? "is-ok"
+          : (statusMsgText.startsWith("⛔") || statusMsgText.startsWith("⚠️"))
+            ? "is-err"
+            : "";
+        const tvStatusLabel = tvSt
+          ? (tvSt.status === "approved"
+              ? "Erfolgreich gekoppelt"
+              : tvSt.status === "sas_ready"
+                ? "SAS-Code bereit zur Bestätigung"
+                : tvSt.status === "expired"
+                  ? "Code abgelaufen"
+                  : "Warte auf Handy-Scan")
+          : "";
 
         overlay.innerHTML =
-          '<div class="modal" style="max-width:660px;width:94%;max-height:88vh;overflow-y:auto;padding:18px">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">' +
-              '<div>' +
-                '<div style="font-size:16px;font-weight:900;color:var(--text)">🛡️ Teleport V1 Hardware-Keyring & TV-Kopplung</div>' +
-                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">' +
+          '<div class="tp-overlay-card is-wide">' +
+            '<div class="tp-overlay-header" style="align-items:flex-start">' +
+              '<div style="min-width:0">' +
+                '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico") + '<span>TelePort V1 · Hardware-Keyring &amp; TV-Kopplung</span></div>' +
+                '<div class="tp-overlay-subtitle-row">' +
                   '<span class="tp-v1-hardware-badge">' +
-                    (hasHwSec ? '🔒 Bot API 9.0+ Hardware-SecureStorage (Keychain/Keystore)' : '💾 IndexedDB + DeviceStorage aktiv') +
+                    uiIcoClient(hasHwSec ? "lock" : "save", "ui-ico-xs") +
+                    '<span>' + (hasHwSec ? 'Bot API 9.0 Hardware-Keystore' : 'IndexedDB + DeviceStorage') + '</span>' +
                   '</span>' +
-                  '<span style="font-size:11px;color:var(--muted)">Key-Version: <b>v' + Number(meta.highest_seen_key_version || 1) + '</b></span>' +
+                  '<span class="tp-overlay-badge">Key-Version v' + Number(meta.highest_seen_key_version || 1) + '</span>' +
                 '</div>' +
               '</div>' +
-              '<button type="button" class="btn close-slate" onclick="closeTeleportV1KeyringModalClient()">✕ Schließen</button>' +
+              '<button type="button" id="tpV1KeyringCloseBtn" class="btn close-slate" style="flex-shrink:0" onclick="closeTeleportV1KeyringModalClient()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
             '</div>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">' +
-              '<button type="button" class="btn ' + (tab === 'devices' ? 'active' : '') + '" onclick="openTeleportV1KeyringModalClient(\\'devices\\')">📱 Meine Geräte (' + _tpV1ModalState.myDevices.length + '/' + _tpV1ModalState.maxDevices + ')</button>' +
-              '<button type="button" class="btn ' + (tab === 'pair_phone' ? 'active' : 'blue') + '" onclick="_tpV1ModalState.tab=\\'pair_phone\\';renderTeleportV1KeyringModalDom()">📺 Fernseher verbinden (Handy)</button>' +
-              '<button type="button" class="btn ' + (tab === 'pair_tv' ? 'active' : '') + '" onclick="startTpV1TvPairingModeClient()">🖥️ Auf diesem TV/PWA koppeln</button>' +
-              '<button type="button" class="btn ' + (tab === 'recovery' ? 'active' : 'amber') + '" onclick="_tpV1ModalState.tab=\\'recovery\\';renderTeleportV1KeyringModalDom()">🔑 Mein Schlüssel-Backup</button>' +
-              '<button type="button" class="btn" onclick="closeTeleportV1KeyringModalClient();if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">⚙️ Telegram API (api_id / api_hash)</button>' +
+
+            '<div class="tp-keyring-tabs" role="tablist">' +
+              '<button type="button" role="tab" aria-selected="' + (tab === 'devices' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'devices' ? 'is-active' : '') + '" onclick="openTeleportV1KeyringModalClient(\\'devices\\')">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Geräte (' + _tpV1ModalState.myDevices.length + '/' + _tpV1ModalState.maxDevices + ')</span></button>' +
+              '<button type="button" role="tab" aria-selected="' + (tab === 'pair_phone' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_phone' ? 'is-active' : '') + '" onclick="_tpV1ModalState.tab=\\'pair_phone\\';renderTeleportV1KeyringModalDom()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>TV freigeben</span></button>' +
+              '<button type="button" role="tab" aria-selected="' + (tab === 'pair_tv' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'pair_tv' ? 'is-active' : '') + '" onclick="startTpV1TvPairingModeClient()">' + uiIcoClient("link", "ui-ico-xs") + '<span>Code erzeugen</span></button>' +
+              '<button type="button" role="tab" aria-selected="' + (tab === 'recovery' ? 'true' : 'false') + '" class="tp-keyring-tab ' + (tab === 'recovery' ? 'is-active' : '') + '" onclick="_tpV1ModalState.tab=\\'recovery\\';renderTeleportV1KeyringModalDom()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Backup</span></button>' +
             '</div>' +
-            (_tpV1ModalState.statusMsg ? (
-              '<div style="padding:9px 12px;border-radius:8px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.4);font-size:12px;color:var(--text);margin-bottom:12px">' +
-                esc(_tpV1ModalState.statusMsg) +
+
+            (statusMsgText ? (
+              '<div class="tp-keyring-status-banner ' + statusBannerTone + '">' +
+                esc(statusMsgText) +
               '</div>'
             ) : '') +
+
             (tab === "devices" ? (
-              '<div style="display:flex;flex-direction:column;gap:8px">' +
-                '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">' +
-                  'Bis zu <b>' + _tpV1ModalState.maxDevices + ' Geräte</b> gleichzeitig nutzbar. Verbleibende Geräte-Wechsel in diesem 30-Tage-Zeitraum: <b>' + _tpV1ModalState.remainingRevocations + '</b>.' +
+              '<div style="display:flex;flex-direction:column;gap:10px">' +
+                '<div class="tp-overlay-guide" style="margin-bottom:0">' +
+                  'Bis zu <b>' + _tpV1ModalState.maxDevices + ' aktive Geräte</b> gleichzeitig nutzbar · Verbleibende Geräte-Wechsel in diesem 30-Tage-Zeitraum: <b>' + _tpV1ModalState.remainingRevocations + '</b>.' +
                 '</div>' +
-                (_tpV1ModalState.myDevices.length === 0 ? (
-                  '<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">Keine registrierten Geräte gefunden.</div>'
+                (_tpV1ModalState.loading ? (
+                  '<div class="tp-keyring-empty">Lade registrierte Geräte…</div>'
+                ) : _tpV1ModalState.myDevices.length === 0 ? (
+                  '<div class="tp-keyring-empty">Noch keine registrierten Geräte vorhanden. Kopple einen Fernseher oder melde dich an.</div>'
                 ) : (
                   _tpV1ModalState.myDevices.map(d =>
                     '<div class="tp-v1-device-card">' +
-                      '<div>' +
-                        '<div style="font-size:13px;font-weight:800;color:var(--text)">' +
-                          (d.platform === 'android_tv' ? '📺 ' : '📱 ') + esc(d.device_name || d.platform) +
-                          (d.is_current ? ' <span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:#10b981;margin-left:6px">Dieses Gerät</span>' : '') +
+                      '<div style="min-width:0;flex:1">' +
+                        '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);gap:6px">' +
+                          uiIcoClient(d.platform === 'android_tv' ? "tv" : "phone", "ui-ico-xs") +
+                          '<span>' + esc(d.device_name || d.platform) + '</span>' +
+                          (d.is_current ? '<span class="tp-overlay-badge is-ok" style="padding:1px 7px;font-size:10.5px">Dieses Gerät</span>' : '') +
                         '</div>' +
-                        '<div style="font-size:11px;color:var(--muted);margin-top:2px">ID: <code>' + esc(d.device_id) + '</code> • Zuletzt aktiv: ' + (d.last_seen_at ? new Date(Number(d.last_seen_at)).toLocaleString('de-DE') : '–') + '</div>' +
+                        '<div style="font-size:11px;color:var(--muted);margin-top:3px">ID: <code>' + esc(d.device_id) + '</code> · Zuletzt aktiv: ' + (d.last_seen_at ? new Date(Number(d.last_seen_at)).toLocaleString('de-DE') : '–') + '</div>' +
                       '</div>' +
                       (!d.is_current ? (
-                        '<button type="button" class="btn danger" style="font-size:11px;padding:5px 10px" onclick="removeTpV1DeviceClient(\\'' + escJs(d.device_id) + '\\')">🗑️ Entfernen</button>'
+                        '<button type="button" class="btn danger" style="font-size:11.5px;padding:6px 10px" onclick="removeTpV1DeviceClient(\\'' + escJs(d.device_id) + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Entfernen</span></button>'
                       ) : '') +
                     '</div>'
                   ).join("")
@@ -7712,76 +7757,112 @@
               '</div>'
             ) : tab === "pair_phone" ? (
               '<div style="display:flex;flex-direction:column;gap:12px">' +
-                '<div style="font-size:12.5px;color:var(--text);line-height:1.5">' +
-                  '<b>1-Scan-Freigabe ohne Tippen:</b> Scanne den QR-Code auf deinem Fernseher oder gib den 8-stelligen Code ein. Dein Handy prüft zuerst die kryptografische Gerätesignatur (<code>TP_ENC_BIND</code>) und zeigt dir den <b>5-stelligen Sicherheitscode (SAS)</b> zum Vergleich.' +
+                '<div class="tp-overlay-guide" style="margin-bottom:0">' +
+                  '<b>1-Scan-Freigabe ohne Tippen:</b> Scanne den QR-Code auf deinem Fernseher oder gib den 8-stelligen Code ein. Dein Handy prüft zuerst die kryptografische Gerätesignatur (<code>TP_ENC_BIND</code>) und zeigt den <b>5-stelligen SAS-Vergleichscode</b>.' +
                 '</div>' +
-                '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                  '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="8-stelliger TV-Code (z.B. K7M9P2X4)" maxlength="64" style="flex:1;min-width:180px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase" />' +
-                  '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">🔍 Code prüfen</button>' +
-                  '<button type="button" class="btn green" onclick="scanTpV1QrWithTelegramClient()">📷 QR-Code scannen</button>' +
+                '<div class="tp-keyring-section is-sky">' +
+                  '<label class="tp-overlay-label" for="tpV1PhonePairCodeInp">8-stelliger TV-Kopplungscode</label>' +
+                  '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="z. B. K7M9P2X4" maxlength="64" onkeydown="if(event.key===\\'Enter\\')runTpV1PhoneLookupClient()" style="flex:1;min-width:170px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase;letter-spacing:1px" />' +
+                    '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Code prüfen</span></button>' +
+                    '<button type="button" class="btn green" onclick="scanTpV1QrWithTelegramClient()">' + uiIcoClient("phone", "ui-ico-xs") + '<span>QR scannen</span></button>' +
+                  '</div>' +
                 '</div>' +
                 (lk ? (
-                  '<div style="padding:14px;border-radius:12px;background:rgba(16,185,129,0.1);border:2px solid #10b981;display:flex;flex-direction:column;gap:10px">' +
-                    '<div style="font-size:13px;font-weight:800;color:#10b981">✅ Ed25519-Gerätesignatur (TP_ENC_BIND) verifiziert: ' + esc(lk.device_name) + '</div>' +
-                    '<div style="font-size:13px;color:var(--text);font-weight:700;text-align:center">Stimmt der Sicherheitscode mit deinem Fernseher überein?</div>' +
+                  '<div class="tp-keyring-sas-card">' +
+                    '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ed25519-Gerätesignatur verifiziert: ' + esc(lk.device_name) + '</span></div>' +
+                    '<div style="font-size:12.5px;color:var(--text);font-weight:700;text-align:center">Stimmt dieser 5-stellige Sicherheitscode mit deinem Fernseher überein?</div>' +
                     '<div class="tp-v1-sas-code-box">' + esc(lk.sas_code) + '</div>' +
-                    '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">' +
-                      '<button type="button" class="btn green" style="padding:9px 16px;font-size:13px" onclick="confirmTpV1SasAndCommitClient()">✅ Ja, stimmt überein (Jetzt Schlüssel übertragen)</button>' +
-                      '<button type="button" class="btn danger" onclick="_tpV1ModalState.phoneLookupResult=null;renderTeleportV1KeyringModalDom()">✕ Abbrechen</button>' +
+                    '<div class="tp-overlay-actions" style="justify-content:center;margin-top:4px">' +
+                      '<button type="button" class="btn green" style="padding:9px 16px;font-size:13px" onclick="confirmTpV1SasAndCommitClient()">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ja, Schlüssel übertragen</span></button>' +
+                      '<button type="button" class="btn danger" onclick="_tpV1ModalState.phoneLookupResult=null;renderTeleportV1KeyringModalDom()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Abbrechen</span></button>' +
                     '</div>' +
                   '</div>'
                 ) : '') +
               '</div>'
             ) : tab === "pair_tv" ? (
-              '<div style="display:flex;flex-direction:column;gap:12px;text-align:center">' +
+              '<div style="display:flex;flex-direction:column;gap:12px">' +
                 (!tvSt ? (
-                  '<div style="padding:16px;font-size:12.5px;color:var(--muted)">Starte TV-/PWA-Kopplung...</div>'
+                  '<div class="tp-keyring-empty">Erzeuge 8-stelligen Kopplungscode…</div>'
                 ) : (
-                  '<div>' +
-                    '<div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">Scanne diesen Link mit deinem Handy oder gib den 8-stelligen Code unter „📺 Fernseher verbinden“ ein:</div>' +
-                    '<div class="tp-v1-sas-code-box" style="margin-bottom:10px">' + esc(tvSt.pairing_code) + '</div>' +
-                    '<div style="font-size:11.5px;font-family:monospace;color:#38bdf8;margin-bottom:12px;word-break:break-all">' + esc(tvSt.qr_url) + '</div>' +
+                  '<div class="tp-keyring-section is-sky" style="text-align:center">' +
+                    '<div style="font-size:12.5px;color:var(--muted);line-height:1.45">Öffne auf deinem Smartphone <b>Keyring → TV freigeben</b> und gib diesen 8-stelligen Code ein oder öffne den Kopplungs-Link:</div>' +
+                    '<div class="tp-v1-sas-code-box">' + esc(tvSt.pairing_code) + '</div>' +
+                    '<div class="tp-keyring-url-row">' +
+                      '<span class="tp-keyring-url-text">' + esc(tvSt.qr_url) + '</span>' +
+                      '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;flex-shrink:0" onclick="copyTpV1TextClient(\\'' + escJs(tvSt.qr_url) + '\\',\\'Kopplungs-Link\\')">Kopieren</button>' +
+                    '</div>' +
                     (tvSt.status === "sas_ready" && tvSt.sas_code ? (
-                      '<div style="padding:14px;border-radius:12px;background:rgba(245,158,11,0.14);border:2px solid #f59e0b;margin-top:8px">' +
-                        '<div style="font-size:13px;font-weight:800;color:#fbbf24;margin-bottom:6px">🔒 5-stelliger Sicherheitscode (SAS) – bitte auf dem Handy bestätigen:</div>' +
+                      '<div class="tp-keyring-sas-card is-amber" style="margin-top:4px">' +
+                        '<div style="font-size:13px;font-weight:800;color:#fbbf24">5-stelliger Sicherheitscode (SAS) – bitte auf dem Handy bestätigen:</div>' +
                         '<div class="tp-v1-sas-code-box">' + esc(tvSt.sas_code) + '</div>' +
                       '</div>'
                     ) : (
-                      '<div style="font-size:12px;color:var(--muted)">⏳ Warte auf Handy-Scan (Status: <b>' + esc(tvSt.status) + '</b>)...</div>'
+                      '<div style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding-top:4px">' +
+                        '<span class="tp-overlay-badge ' + (tvSt.status === "approved" ? "is-ok" : "") + '"><span class="tp-status-dot ' + (tvSt.status === "approved" ? "is-ok" : "is-warn") + '"></span><span>' + esc(tvStatusLabel) + '</span></span>' +
+                        '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px" onclick="startTpV1TvPairingModeClient()">Neuen Code erzeugen</button>' +
+                      '</div>'
                     )) +
                   '</div>'
                 )) +
               '</div>'
             ) : (
               '<div style="display:flex;flex-direction:column;gap:12px">' +
-                '<div style="font-size:12px;color:var(--muted);line-height:1.5">' +
-                  '<b>Mein Schlüssel-Backup (Recovery-Code exportieren / importieren):</b> Enthält Ende-zu-Ende-verschlüsselt (<code>AES-256-GCM</code> + <code>PBKDF2</code> 600.000 Iterationen) alle historischen & aktuellen <code>Live-App-Keys</code>, deinen <code>User-Private-Key</code>, den gepinnten <code>admin_ed25519_pubkey</code> sowie <code>beacon_chat_id</code>, <code>api_id</code> & <code>api_hash</code> für einen sofortigen 0-Worker-Kaltstart. Unverschlüsselte Schlüssel werden niemals in <code>CloudStorage</code> abgelegt!' +
+                '<div class="tp-overlay-guide" style="margin-bottom:0">' +
+                  '<b>Ende-zu-Ende-verschlüsseltes Schlüssel-Backup:</b> Sichert deine <code>Live-App-Keys</code>, deinen <code>User-Private-Key</code>, den gepinnten Admin-Key sowie <code>beacon_chat_id</code> &amp; eigene API-Daten mit <code>PBKDF2</code> (600.000 Iter.) + <code>AES-256-GCM</code> für einen 0-Worker-Kaltstart.' +
                 '</div>' +
-                '<div style="padding:12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.3);display:flex;flex-direction:column;gap:8px">' +
-                  '<div style="font-size:12.5px;font-weight:800;color:#38bdf8">📤 Recovery-Code exportieren</div>' +
-                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." style="padding:8px 10px;font-size:12px" />' +
-                  '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text);cursor:pointer">' +
-                    '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" /> ☁️ Zusätzlich PBKDF2-AES-256-GCM-verschlüsselt in Telegram CloudStorage sichern' +
+                '<div class="tp-keyring-section is-sky">' +
+                  '<div class="tp-keyring-section-title" style="color:#38bdf8">' + uiIcoClient("save", "ui-ico-xs") + '<span>Recovery-Code exportieren</span></div>' +
+                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." style="padding:8px 10px;font-size:12.5px" />' +
+                  '<label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text);cursor:pointer">' +
+                    '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" /> <span>Zusätzlich verschlüsselt in Telegram CloudStorage sichern</span>' +
                   '</label>' +
-                  '<button type="button" class="btn green" onclick="exportTpV1RecoveryCodeClient()">🔐 Recovery-Code jetzt erzeugen</button>' +
+                  '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
+                    '<button type="button" class="btn green" onclick="exportTpV1RecoveryCodeClient()">' + uiIcoClient("lock", "ui-ico-xs") + '<span>Recovery-Code erzeugen</span></button>' +
+                    (_tpV1ModalState.exportedRecoveryCode ? (
+                      '<button type="button" class="btn" onclick="copyTpV1TextClient(document.getElementById(\\'tpV1ExportedRecoveryOut\\')?.value||\\'\\',\\'Recovery-Code\\')">Code kopieren</button>'
+                    ) : '') +
+                  '</div>' +
                   (_tpV1ModalState.exportedRecoveryCode ? (
-                    '<textarea readonly class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
+                    '<textarea id="tpV1ExportedRecoveryOut" readonly class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
                   ) : '') +
                 '</div>' +
-                '<div style="padding:12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(16,185,129,0.3);display:flex;flex-direction:column;gap:8px">' +
-                  '<div style="font-size:12.5px;font-weight:800;color:#10b981">📥 Recovery-Code importieren (0-Worker-Kaltstart)</div>' +
+                '<div class="tp-keyring-section is-emerald">' +
+                  '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>Recovery-Code importieren (0-Worker-Kaltstart)</span></div>' +
                   '<textarea id="tpV1RecoveryImportCodeInp" class="tma-input" placeholder="TPR1-..." style="width:100%;height:64px;font-family:monospace;font-size:11px;padding:8px"></textarea>' +
-                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." style="padding:8px 10px;font-size:12px" />' +
-                  '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">📥 Schlüssel-Backup importieren</button>' +
+                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." style="padding:8px 10px;font-size:12.5px" />' +
+                  '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
+                    '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Schlüssel-Backup importieren</span></button>' +
+                  '</div>' +
                 '</div>' +
               '</div>'
             )) +
+
+            '<div class="tp-keyring-footer">' +
+              '<button type="button" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="closeTeleportV1KeyringModalClient();if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
+              '<button type="button" class="btn close-slate" style="font-size:11.5px;padding:6px 12px" onclick="closeTeleportV1KeyringModalClient()">Fertig</button>' +
+            '</div>' +
           '</div>';
+
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (shouldAutoFocus) {
+          setTimeout(() => {
+            const targetEl = overlay.querySelector(".tp-keyring-tab.is-active, #tpV1KeyringCloseBtn");
+            if (targetEl && typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+              jumpSpatialFocus(targetEl, false);
+            } else if (targetEl && typeof targetEl.focus === "function") {
+              try { targetEl.focus({ preventScroll: true }); } catch (_e) {}
+            }
+          }, 20);
+        }
       }
 
       if (typeof window !== "undefined") {
         window.openTeleportV1KeyringModalClient = openTeleportV1KeyringModalClient;
         window.closeTeleportV1KeyringModalClient = closeTeleportV1KeyringModalClient;
+        window.copyTpV1TextClient = copyTpV1TextClient;
         window.refreshTpV1MyDevicesClient = refreshTpV1MyDevicesClient;
         window.removeTpV1DeviceClient = removeTpV1DeviceClient;
         window.startTpV1TvPairingModeClient = startTpV1TvPairingModeClient;

@@ -1,5 +1,6 @@
 package com.teleport.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -7,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -78,7 +80,9 @@ class MainActivity : Activity() {
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
         private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
         private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
+        private const val KEY_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
+        private const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
 
         @Volatile
         var activePlaybackPayloadJson: String? = null
@@ -905,7 +909,7 @@ class MainActivity : Activity() {
         contentRow.addView(rightCol)
 
         val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.START
             setPadding(0, dp(18), 0, 0)
         }
@@ -917,9 +921,20 @@ class MainActivity : Activity() {
             hidePairingOverlay()
         }
 
-        btnRow.addView(refreshCodeBtn)
-        btnRow.addView(spaceView(dp(12)))
-        btnRow.addView(skipOrCloseBtn)
+        if (isTv) {
+            btnRow.addView(refreshCodeBtn)
+            btnRow.addView(spaceView(dp(12)))
+            btnRow.addView(skipOrCloseBtn)
+        } else {
+            val mobileBtnLp = { topGap: Int ->
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = topGap }
+            }
+            btnRow.addView(refreshCodeBtn, mobileBtnLp(0))
+            btnRow.addView(skipOrCloseBtn, mobileBtnLp(dp(10)))
+        }
 
         card.addView(stepBadge)
         card.addView(titleView)
@@ -1359,8 +1374,19 @@ class MainActivity : Activity() {
                     if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                     connectBtn.isEnabled = true
                     if (ok) {
+                        val previousOrigin = ServerConfigStore.extractOrigin(
+                            ServerConfigStore.getActiveUrl(this@MainActivity)
+                        ) ?: configuredServerOrigin
+                        val nextOrigin = ServerConfigStore.extractOrigin(normalized)
+                        if (!previousOrigin.isNullOrBlank() &&
+                            !previousOrigin.contains("teleport.offline.local", ignoreCase = true) &&
+                            !nextOrigin.isNullOrBlank() &&
+                            !previousOrigin.equals(nextOrigin, ignoreCase = true)
+                        ) {
+                            keystoreVault.resetTofuPinForServerSwitch()
+                        }
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
-                        configuredServerOrigin = ServerConfigStore.extractOrigin(normalized)
+                        configuredServerOrigin = nextOrigin
                         Toast.makeText(this@MainActivity, "Verbunden!", Toast.LENGTH_SHORT).show()
                         val shouldLaunchZeroTouchWizard = receivedFromPhoneQr || !hasActivePairedKeyring()
                         loadTelePortUrl(normalized, autoStartWizardIfUnpaired = shouldLaunchZeroTouchWizard)
@@ -1393,21 +1419,40 @@ class MainActivity : Activity() {
             loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
         }
 
+        val isTvSetup = ServerConfigStore.isTvPlatform(platformName)
         val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (isTvSetup) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.START
         }
-        actionRow.addView(connectBtn)
-        actionRow.addView(spaceView(dp(10)))
-        actionRow.addView(offlineModeBtn)
-
-        if (canCancel) {
-            actionRow.addView(spaceView(dp(10)))
-            actionRow.addView(createCinemaButton("Abbrechen", primary = false) {
+        val cancelSetupBtn = if (canCancel) {
+            createCinemaButton("Abbrechen", primary = false) {
                 stopLanQrSetupServer()
                 setupOverlay.visibility = View.GONE
                 webView.requestFocus()
-            })
+            }
+        } else {
+            null
+        }
+        if (isTvSetup) {
+            actionRow.addView(connectBtn)
+            actionRow.addView(spaceView(dp(10)))
+            actionRow.addView(offlineModeBtn)
+            if (cancelSetupBtn != null) {
+                actionRow.addView(spaceView(dp(10)))
+                actionRow.addView(cancelSetupBtn)
+            }
+        } else {
+            val mobileBtnLp = { topGap: Int ->
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = topGap }
+            }
+            actionRow.addView(connectBtn, mobileBtnLp(0))
+            actionRow.addView(offlineModeBtn, mobileBtnLp(dp(10)))
+            if (cancelSetupBtn != null) {
+                actionRow.addView(cancelSetupBtn, mobileBtnLp(dp(10)))
+            }
         }
 
         card.addView(heading)
@@ -1898,6 +1943,7 @@ class MainActivity : Activity() {
                 catalogMetaPlainJson = catalogMetaJson,
                 maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
             )
+            requestPostNotificationsPermissionIfNeeded()
             TdLibUploadWorker.enqueueUploadJob(
                 context = this,
                 spec = uploadSpec,
@@ -1942,6 +1988,7 @@ class MainActivity : Activity() {
                 return@createCinemaButton
             }
 
+            requestPostNotificationsPermissionIfNeeded()
             startModeBBtnRef?.isEnabled = false
             startModeBBtnRef?.text = "Ermittle Quellen & Dateigröße..."
             activityScope.launch {
@@ -2485,6 +2532,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestPostNotificationsPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_NOTIF_PERM_REQUESTED, false)) return
+        prefs.edit().putBoolean(KEY_NOTIF_PERM_REQUESTED, true).apply()
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            try {
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQUEST_CODE_POST_NOTIFICATIONS
+                )
+            } catch (_e: Exception) {
+            }
+        }
+    }
+
     private fun resumeUploadCheckpointById(jobId: String): Boolean {
         val uploader = TdLibSinglePassUploader(this)
         val cp = uploader.loadEncryptedCheckpoint(jobId) ?: return false
@@ -2492,6 +2557,7 @@ class MainActivity : Activity() {
         val resumedSpec = cp.toUploadJobSpec(
             rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
         )
+        requestPostNotificationsPermissionIfNeeded()
         TdLibUploadWorker.enqueueUploadJob(
             context = this,
             spec = resumedSpec,
@@ -2582,9 +2648,7 @@ class MainActivity : Activity() {
             webView.onPause()
             webView.pauseTimers()
 
-            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                putExtra(EXTRA_PLAY_PAYLOAD_JSON, trimmed)
-            }
+            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java)
             startActivity(playerIntent)
         } catch (e: Exception) {
             Toast.makeText(
@@ -3311,6 +3375,7 @@ class MainActivity : Activity() {
                     maxRateKbps = spec.optInt("max_rate_kbps", TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)).coerceAtLeast(0),
                     clientBaseRevisionId = spec.optLong("client_base_revision_id", 0L)
                 )
+                requestPostNotificationsPermissionIfNeeded()
                 TdLibUploadWorker.enqueueUploadJob(
                     context = this@MainActivity,
                     spec = uploadSpec,
@@ -3343,8 +3408,9 @@ class MainActivity : Activity() {
                 val explicitChunks = spec.optJSONArray("chunks")?.toString()
                 val fallbackExpectedSize = spec.optLong("expected_size", spec.optLong("total_size", 0L))
                 val wifiOnlyOverride = if (spec.has("wifi_only")) spec.optBoolean("wifi_only") else null
-                runBlocking(Dispatchers.IO) {
-                    enqueueModeBMirrorJobFromInputs(
+                requestPostNotificationsPermissionIfNeeded()
+                activityScope.launch(Dispatchers.IO) {
+                    val resultJson = enqueueModeBMirrorJobFromInputs(
                         mediaId = mediaId,
                         sourceId = sourceId,
                         fallbackSourceChatId = fallbackChatId,
@@ -3356,7 +3422,19 @@ class MainActivity : Activity() {
                         requestedSeason = season,
                         requestedEpisode = episode
                     )
-                }.toString()
+                    val safeResultJson = resultJson.toString()
+                        .replace("\u2028", "\\u2028")
+                        .replace("\u2029", "\\u2029")
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                            webView.evaluateJavascript(
+                                "if(typeof window.__tpOnNativeModeBMirrorResult==='function'){window.__tpOnNativeModeBMirrorResult($safeResultJson);}",
+                                null
+                            )
+                        }
+                    }
+                }
+                JSONObject().put("ok", true).put("async", true).toString()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen").toString()
             }

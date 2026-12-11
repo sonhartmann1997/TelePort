@@ -312,7 +312,10 @@ const _chunkRefreshInFlight = new Map<
   string,
   { promise: Promise<ResolvedChunkHandle>; triggeredBotRedeliver: boolean }
 >();
-const _activeRangeAbortControllers = new Map<string, { ctrl: AbortController; sourceId: string }>();
+const _activeRangeAbortControllers = new Map<
+  string,
+  { ctrl: AbortController; sourceId: string; isPreload?: boolean; preloadChunkIndex?: number }
+>();
 
 // Kleiner LRU-Cache für 1-MB-aligned MTProto-Blöcke + In-Flight-Deduplizierung
 const _alignedBlockCache = new Map<string, Uint8Array>();
@@ -1525,6 +1528,12 @@ export async function resetMtprotoSessionForApiCredentialChange(): Promise<void>
   _cachedBotPeer = null;
   _vaultConfig = null;
   _vaultConfigLoadedAt = 0;
+  _resolvedChunksMap.clear();
+  _resolvedChunksSync.clear();
+  _chunkRefreshInFlight.clear();
+  _botMessageRingBuffer.clear();
+  _dcAuthCache.clear();
+  _alignedBlockCache.clear();
 
   if (activeClient) {
     try {
@@ -2744,35 +2753,54 @@ function showBotChatNotStartedDialog(
   document.getElementById("tpBotNotStartedModal")?.remove();
   const backdrop = document.createElement("div");
   backdrop.id = "tpBotNotStartedModal";
+  backdrop.className = "tp-overlay-backdrop";
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
-  backdrop.style.cssText =
-    "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;";
 
   const card = document.createElement("div");
-  card.style.cssText =
-    "max-width:440px;width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,0.45);border-radius:16px;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,0.65);font-family:system-ui,-apple-system,sans-serif;";
+  card.className = "tp-overlay-card";
+
+  const header = document.createElement("div");
+  header.className = "tp-overlay-header";
 
   const title = document.createElement("div");
-  title.style.cssText = "font-size:17px;font-weight:800;margin-bottom:10px;color:#38bdf8;";
-  title.textContent = "Bot-Chat muss einmalig gestartet werden";
+  title.className = "tp-overlay-title";
+  title.textContent = "Bot-Chat einmalig starten";
+
+  const headerCloseBtn = document.createElement("button");
+  headerCloseBtn.type = "button";
+  headerCloseBtn.className = "btn close-slate";
+  headerCloseBtn.style.cssText = "padding:5px 10px;font-size:12px";
+  headerCloseBtn.textContent = "✕ Schließen";
+  headerCloseBtn.setAttribute("aria-label", "Dialog schließen");
+
+  header.appendChild(title);
+  header.appendChild(headerCloseBtn);
 
   const body = document.createElement("p");
-  body.style.cssText = "font-size:13.5px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+  body.className = "tp-overlay-desc";
   body.textContent = cleanUser
     ? `Telegram erlaubt dem Bot @${cleanUser} erst dann die sichere Stream-Zustellung, nachdem du den Chat einmalig geöffnet und auf „Starten“ (/start) getippt hast.`
     : "Telegram erlaubt dem TelePort-Bot erst dann die sichere Stream-Zustellung, nachdem du den Bot-Chat einmalig geöffnet und /start gesendet hast.";
 
   const actions = document.createElement("div");
-  actions.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;";
+  actions.className = "tp-overlay-actions";
 
   let modalClosed = false;
   let waitingForReturn = false;
   let returnTriggered = false;
 
+  const onEsc = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeModal();
+    }
+  };
+
   const cleanupListeners = () => {
     document.removeEventListener("visibilitychange", onReturnToApp);
     window.removeEventListener("focus", onReturnToApp);
+    window.removeEventListener("keydown", onEsc);
   };
 
   const closeModal = () => {
@@ -2781,6 +2809,9 @@ function showBotChatNotStartedDialog(
     cleanupListeners();
     backdrop.remove();
   };
+
+  headerCloseBtn.addEventListener("click", closeModal);
+  window.addEventListener("keydown", onEsc);
 
   const triggerRetry = () => {
     if (returnTriggered) return;
@@ -2814,15 +2845,15 @@ function showBotChatNotStartedDialog(
     window.addEventListener("focus", onReturnToApp);
   };
 
+  let primaryFocusEl: HTMLElement | null = null;
   if (safeUrl) {
     const win = window as any;
     const tgWebApp = win?.Telegram?.WebApp;
     if (tgWebApp && typeof tgWebApp.openTelegramLink === "function") {
       const openBtn = document.createElement("button");
       openBtn.type = "button";
+      openBtn.className = "btn blue";
       openBtn.textContent = "Bot öffnen & /start senden";
-      openBtn.style.cssText =
-        "background:#0ea5e9;color:#082f49;border:none;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;";
       openBtn.addEventListener("click", () => {
         try {
           tgWebApp.openTelegramLink(safeUrl);
@@ -2830,40 +2861,34 @@ function showBotChatNotStartedDialog(
         armAutoResumeOnReturn();
       });
       actions.appendChild(openBtn);
+      primaryFocusEl = openBtn;
     } else {
       const openLink = document.createElement("a");
       openLink.href = safeUrl;
       openLink.target = "_blank";
       openLink.rel = "noopener noreferrer";
+      openLink.className = "btn blue";
+      openLink.style.textDecoration = "none";
       openLink.textContent = "Bot öffnen & /start senden";
-      openLink.style.cssText =
-        "display:inline-flex;align-items:center;justify-content:center;text-decoration:none;background:#0ea5e9;color:#082f49;border:none;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;";
       openLink.addEventListener("click", () => {
         armAutoResumeOnReturn();
       });
       actions.appendChild(openLink);
+      primaryFocusEl = openLink;
     }
   }
 
   if (typeof onRetryPlay === "function") {
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
+    retryBtn.className = "btn green";
     retryBtn.textContent = "▶ Weiter abspielen";
-    retryBtn.style.cssText =
-      "background:#10b981;color:#052e16;border:none;border-radius:10px;padding:10px 15px;font-weight:800;font-size:13px;cursor:pointer;";
     retryBtn.addEventListener("click", triggerRetry);
     actions.appendChild(retryBtn);
+    if (!primaryFocusEl) primaryFocusEl = retryBtn;
   }
 
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.textContent = "Schließen";
-  closeBtn.style.cssText =
-    "background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;";
-  closeBtn.addEventListener("click", closeModal);
-  actions.appendChild(closeBtn);
-
-  card.appendChild(title);
+  card.appendChild(header);
   card.appendChild(body);
   card.appendChild(actions);
   backdrop.appendChild(card);
@@ -2871,6 +2896,9 @@ function showBotChatNotStartedDialog(
     if (ev.target === backdrop) closeModal();
   });
   document.body.appendChild(backdrop);
+  setTimeout(() => {
+    try { (primaryFocusEl || headerCloseBtn).focus({ preventScroll: true }); } catch (_e) {}
+  }, 30);
 }
 
 async function acquireDcDownloadSlot(dcId: number, signal?: AbortSignal): Promise<() => void> {
@@ -4128,7 +4156,12 @@ function maybeTrigger80PercentNextChunkPreload(
   // Hintergrund-Preload von Chunk k+1 (Nachricht auflösen + ersten aligned Block vorwärmen, abbrechbar beim Player-Schließen)
   const preloadReqId = `preload_${sourceId}_${nextChunkIndex}_${Date.now()}`;
   const preloadAbortCtrl = new AbortController();
-  _activeRangeAbortControllers.set(preloadReqId, { ctrl: preloadAbortCtrl, sourceId });
+  _activeRangeAbortControllers.set(preloadReqId, {
+    ctrl: preloadAbortCtrl,
+    sourceId,
+    isPreload: true,
+    preloadChunkIndex: nextChunkIndex
+  });
 
   ensureChunkMessageResolved(sourceId, nextChunkIndex, nextChunk.uri, { isPreload: true })
     .then((nextHandle) => {
@@ -4172,6 +4205,22 @@ export async function downloadChunkByteRange(params: {
   if (!(byteLength > 0)) return new Uint8Array(0);
   if (!_activeStreamSources.has(sourceId)) {
     throw new DOMException("Stream beendet", "AbortError");
+  }
+
+  for (const [reqId, activeEntry] of _activeRangeAbortControllers.entries()) {
+    if (
+      activeEntry.sourceId === sourceId &&
+      activeEntry.isPreload &&
+      typeof activeEntry.preloadChunkIndex === "number" &&
+      (activeEntry.preloadChunkIndex < chunkIndex - 1 || activeEntry.preloadChunkIndex > chunkIndex + 2)
+    ) {
+      try {
+        activeEntry.ctrl.abort();
+      } catch (_e) {}
+      _activeRangeAbortControllers.delete(reqId);
+      const prevHandle = _resolvedChunksSync.get(`${sourceId}::${activeEntry.preloadChunkIndex - 1}`);
+      if (prevHandle) prevHandle.preloadingNextTriggered = false;
+    }
   }
 
   const abortCtrl = new AbortController();
@@ -4356,28 +4405,50 @@ function showOpenInBrowserRequiredDialog(): void {
     if (existing) existing.remove();
     const overlay = document.createElement("div");
     overlay.id = "tpVaultOpenBrowserModal";
-    overlay.style.cssText =
-      "position:fixed;inset:0;z-index:2147483646;background:rgba(2,6,23,0.82);display:flex;align-items:center;justify-content:center;padding:18px;";
+    overlay.className = "tp-overlay-backdrop";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
     const card = document.createElement("div");
-    card.style.cssText =
-      "max-width:440px;width:100%;padding:20px;border-radius:16px;background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,-apple-system,sans-serif;";
+    card.className = "tp-overlay-card";
+    const header = document.createElement("div");
+    header.className = "tp-overlay-header";
     const title = document.createElement("div");
-    title.style.cssText = "font-size:17px;font-weight:800;margin-bottom:10px;color:#38bdf8;";
+    title.className = "tp-overlay-title";
     title.textContent = "Browser-Streaming nicht verfügbar";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn close-slate";
+    closeBtn.style.cssText = "padding:5px 10px;font-size:12px";
+    closeBtn.textContent = "✕ Schließen";
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeModal();
+      }
+    };
+    const closeModal = () => {
+      window.removeEventListener("keydown", onEsc);
+      overlay.remove();
+    };
+    closeBtn.addEventListener("click", closeModal);
+    window.addEventListener("keydown", onEsc);
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
     const body = document.createElement("p");
-    body.style.cssText = "font-size:13.5px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+    body.className = "tp-overlay-desc";
     body.textContent = msg;
     const actions = document.createElement("div");
-    actions.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;";
+    actions.className = "tp-overlay-actions";
     const href = String(window?.location?.href || "/");
     const safeHref = /^https?:\/\//i.test(href) ? href : "/";
     const openLink = document.createElement("a");
     openLink.href = safeHref;
     openLink.target = "_blank";
     openLink.rel = "noopener noreferrer";
+    openLink.className = "btn blue";
+    openLink.style.textDecoration = "none";
     openLink.textContent = "Im Browser öffnen";
-    openLink.style.cssText =
-      "display:inline-flex;align-items:center;justify-content:center;padding:10px 16px;border-radius:10px;background:#0ea5e9;color:#082f49;font-weight:800;font-size:13.5px;text-decoration:none;cursor:pointer;";
     openLink.addEventListener("click", (ev) => {
       const tgApp = win?.Telegram?.WebApp;
       if (tgApp && typeof tgApp.openLink === "function" && /^https?:\/\//i.test(safeHref)) {
@@ -4386,24 +4457,20 @@ function showOpenInBrowserRequiredDialog(): void {
           tgApp.openLink(safeHref);
         } catch (_e) {}
       }
-      overlay.remove();
+      closeModal();
     });
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.textContent = "Schließen";
-    closeBtn.style.cssText =
-      "padding:10px 14px;border-radius:10px;background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);font-weight:700;font-size:13px;cursor:pointer;";
-    closeBtn.addEventListener("click", () => overlay.remove());
     actions.appendChild(openLink);
-    actions.appendChild(closeBtn);
-    card.appendChild(title);
+    card.appendChild(header);
     card.appendChild(body);
     card.appendChild(actions);
     overlay.appendChild(card);
     overlay.addEventListener("click", (ev) => {
-      if (ev.target === overlay) overlay.remove();
+      if (ev.target === overlay) closeModal();
     });
     document.body.appendChild(overlay);
+    setTimeout(() => {
+      try { openLink.focus({ preventScroll: true }); } catch (_e) {}
+    }, 30);
   } catch (_e) {}
 }
 
@@ -4656,19 +4723,16 @@ export function showTelePortBanner(message: string, level: "warn" | "error" | "i
   if (!banner) {
     banner = document.createElement("div");
     banner.id = "tpVaultGlobalBanner";
-    banner.style.cssText =
-      "position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:999999;max-width:92vw;width:540px;" +
-      "background:rgba(15,23,42,0.97);border:1px solid " +
-      borderColor +
-      ";color:#f8fafc;padding:12px 16px;" +
-      "border-radius:12px;box-shadow:0 16px 40px rgba(0,0,0,0.75);display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;font-weight:700;";
+    banner.className = "tp-vault-banner";
+    banner.setAttribute("role", "status");
+    banner.style.borderColor = borderColor;
     document.body.appendChild(banner);
   } else {
     banner.style.borderColor = borderColor;
   }
   banner.innerHTML =
-    `<span>${icon} ${escapeHtml(message)}</span>` +
-    `<button type="button" id="tpVaultBannerDismissBtn" style="background:rgba(255,255,255,0.12);border:none;color:#fff;padding:4px 10px;border-radius:8px;cursor:pointer;font-weight:700">OK</button>`;
+    `<span style="min-width:0;line-height:1.4">${icon} ${escapeHtml(message)}</span>` +
+    `<button type="button" id="tpVaultBannerDismissBtn" class="btn close-slate" style="flex-shrink:0;padding:4px 10px;font-size:12px" aria-label="Hinweis schließen">✕</button>`;
   banner.querySelector("#tpVaultBannerDismissBtn")?.addEventListener("click", () => {
     banner?.remove();
   });
@@ -4712,35 +4776,39 @@ async function promptCustomTgApiCredentialsModal(opts?: {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.id = "tpEmergencyVaultConfigOverlay";
-    overlay.style.cssText =
-      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.9);backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:16px;";
+    overlay.className = "tp-overlay-backdrop";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
     const introText = opts?.workerReachable === false
       ? "Server aktuell nicht erreichbar. Hinterlege deine eigenen Telegram API-Daten strikt lokal in diesem Browser, um Telegram Direct-Stream zu starten."
       : "Auf diesem Server sind keine Telegram API-Zugangsdaten hinterlegt. Hinterlege deine eigenen Telegram API-Daten — sie werden ausschließlich lokal im Browser gespeichert und niemals an den Server gesendet.";
     overlay.innerHTML = `
-      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.48);border-radius:16px;max-width:460px;width:100%;padding:20px;color:#f8fafc;box-shadow:0 24px 60px rgba(0,0,0,0.85)">
-        <div style="font-size:15.5px;font-weight:800;margin-bottom:6px;color:#38bdf8">🔑 Eigene Telegram API-ID &amp; API-Hash</div>
-        <div style="font-size:12px;color:#cbd5e1;line-height:1.45;margin-bottom:10px">${escapeHtml(introText)}</div>
-        <div style="background:rgba(30,41,59,0.75);border:1px solid rgba(56,189,248,0.25);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:11.5px;color:#cbd5e1;line-height:1.5">
-          <div style="font-weight:700;color:#e2e8f0;margin-bottom:4px">So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:</div>
-          <div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:700;text-decoration:underline">https://my.telegram.org</a> und melde dich an.</div>
+      <div class="tp-overlay-card">
+        <div class="tp-overlay-header">
+          <div class="tp-overlay-title">🔑 Eigene Telegram API-ID &amp; API-Hash</div>
+          <button type="button" id="tpEmergCloseBtn" class="btn close-slate" style="padding:5px 10px;font-size:12px" aria-label="Dialog schließen">✕ Schließen</button>
+        </div>
+        <p class="tp-overlay-desc">${escapeHtml(introText)}</p>
+        <div class="tp-overlay-guide">
+          <div style="font-weight:700;color:var(--text);margin-bottom:4px">So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:</div>
+          <div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">https://my.telegram.org</a> und melde dich an.</div>
           <div>2. Tippe auf <b>API development tools</b> und erstelle eine neue App (Name beliebig).</div>
           <div>3. Kopiere <b>App api_id</b> (nur Ziffern) und <b>App api_hash</b> (32 Hex-Zeichen) unten hinein.</div>
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px">
-          <label style="font-size:11.5px;color:#cbd5e1">Telegram API-ID (4–12 Ziffern):</label>
-          <input id="tpEmergApiIdInp" type="text" inputmode="numeric" autocomplete="off" value="${existingCustom ? escapeHtml(String(existingCustom.custom_tg_api_id)) : ""}" placeholder="z. B. 12345678" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px" />
-          <label style="font-size:11.5px;color:#cbd5e1">Telegram API-Hash (32 Hex-Zeichen):</label>
+          <label class="tp-overlay-label" for="tpEmergApiIdInp">Telegram API-ID (4–12 Ziffern):</label>
+          <input id="tpEmergApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${existingCustom ? escapeHtml(String(existingCustom.custom_tg_api_id)) : ""}" placeholder="z. B. 12345678" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px" />
+          <label class="tp-overlay-label" for="tpEmergApiHashInp">Telegram API-Hash (32 Hex-Zeichen):</label>
           <div style="display:flex;gap:6px;align-items:center">
-            <input id="tpEmergApiHashInp" type="password" autocomplete="off" value="${existingCustom ? escapeHtml(existingCustom.custom_tg_api_hash) : ""}" placeholder="32-stelliger Hex-Hash (a–f, 0–9)" style="flex:1;background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px;font-family:monospace" />
-            <button type="button" id="tpEmergHashToggleBtn" style="background:#1e293b;border:1px solid #475569;color:#e2e8f0;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
+            <input id="tpEmergApiHashInp" class="tma-input" type="password" autocomplete="off" value="${existingCustom ? escapeHtml(existingCustom.custom_tg_api_hash) : ""}" placeholder="32-stelliger Hex-Hash (a–f, 0–9)" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />
+            <button type="button" id="tpEmergHashToggleBtn" class="btn" style="padding:8px 10px;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
           </div>
-          ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="background:#1e293b;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:8px;font-size:12.5px" />` : ""}
+          ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" class="tma-input" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:12.5px" />` : ""}
         </div>
-        <div id="tpEmergValidationMsg" style="font-size:11.5px;color:#94a3b8;min-height:18px;margin-bottom:10px"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="button" id="tpEmergCancelBtn" style="background:#1e293b;border:1px solid #475569;color:#cbd5e1;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:12.5px">Abbrechen</button>
-          <button type="button" id="tpEmergSaveBtn" style="background:#0284c7;border:none;color:#fff;padding:8px 15px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">Lokal speichern &amp; weiter</button>
+        <div id="tpEmergValidationMsg" style="font-size:11.5px;color:var(--muted);min-height:18px;margin-bottom:10px"></div>
+        <div class="tp-overlay-actions">
+          <button type="button" id="tpEmergCancelBtn" class="btn">Abbrechen</button>
+          <button type="button" id="tpEmergSaveBtn" class="btn blue">Lokal speichern &amp; weiter</button>
         </div>
       </div>
     `;
@@ -4757,8 +4825,8 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       const rawHash = String(hashInp?.value || "").trim();
       const idValid = TG_API_ID_REGEX.test(rawId);
       const hashValid = TG_API_HASH_REGEX.test(rawHash);
-      if (idInp) idInp.style.borderColor = !rawId ? "#334155" : idValid ? "#10b981" : "#f43f5e";
-      if (hashInp) hashInp.style.borderColor = !rawHash ? "#334155" : hashValid ? "#10b981" : "#f43f5e";
+      if (idInp) idInp.style.borderColor = !rawId ? "" : idValid ? "#10b981" : "#f43f5e";
+      if (hashInp) hashInp.style.borderColor = !rawHash ? "" : hashValid ? "#10b981" : "#f43f5e";
       const allValid = idValid && hashValid;
       if (saveBtn) {
         saveBtn.disabled = !allValid;
@@ -4766,7 +4834,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       }
       if (valMsgEl) {
         if (!rawId && !rawHash) {
-          valMsgEl.style.color = "#94a3b8";
+          valMsgEl.style.color = "var(--muted)";
           valMsgEl.textContent = "API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.";
         } else if (!idValid) {
           valMsgEl.style.color = "#fb7185";
@@ -4813,6 +4881,12 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     };
     window.addEventListener("keydown", onEsc);
 
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) finish(null);
+    });
+    overlay.querySelector("#tpEmergCloseBtn")?.addEventListener("click", () => {
+      finish(null);
+    });
     overlay.querySelector("#tpEmergCancelBtn")?.addEventListener("click", () => {
       finish(null);
     });
@@ -4880,75 +4954,82 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
 
     const isCustomActive = Boolean(customCreds);
     const activeSourceBadge = isCustomActive
-      ? `<span style="display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(56,189,248,0.18);color:#38bdf8;border:1px solid rgba(56,189,248,0.4)">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
-      : `<span style="display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35)">Server-API aktiv</span>`;
+      ? `<span class="tp-overlay-badge">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
+      : `<span class="tp-overlay-badge is-ok">Server-API aktiv</span>`;
 
     const overlay = document.createElement("div");
     overlay.id = "tpMtprotoLoginModalOverlay";
-    overlay.style.cssText =
-      "position:fixed;inset:0;z-index:999998;background:rgba(2,6,23,0.9);backdrop-filter:blur(12px);display:flex;align-items:center;justify-content:center;padding:16px;overflow-y:auto;";
+    overlay.className = "tp-overlay-backdrop";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
 
     overlay.innerHTML = `
-      <div style="background:#0f172a;border:1px solid rgba(56,189,248,0.45);border-radius:16px;max-width:440px;width:100%;padding:20px;color:#f8fafc;box-shadow:0 24px 60px rgba(0,0,0,0.85)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <div style="font-size:16px;font-weight:800;color:#f8fafc">🔐 Einmaliger TelePort MTProto-Login</div>
-          <button type="button" id="tpLoginCloseBtn" style="background:transparent;border:none;color:#94a3b8;font-size:18px;cursor:pointer">✕</button>
+      <div class="tp-overlay-card">
+        <div class="tp-overlay-header">
+          <div class="tp-overlay-title">🔐 Telegram Direct-Stream Login</div>
+          <button type="button" id="tpLoginCloseBtn" class="btn close-slate" style="padding:5px 10px;font-size:12px" aria-label="Anmeldung schließen">✕ Schließen</button>
         </div>
-        <div style="font-size:12px;color:#94a3b8;margin-bottom:10px">
+        <p class="tp-overlay-desc">
           Für 200-MB-Direktstreams im Browser verbindet sich dein Tab direkt per WebSocket + WebCrypto mit Telegram. Die Session bleibt lokal in IndexedDB gespeichert.
-        </div>
+        </p>
         <div style="margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           ${activeSourceBadge}
-          ${isCustomActive ? `<button type="button" id="tpLoginClearByoBtn" style="background:rgba(244,63,94,0.16);border:1px solid rgba(244,63,94,0.45);color:#fda4af;padding:4px 9px;border-radius:7px;font-size:11px;font-weight:700;cursor:pointer">Eigene API-Daten entfernen</button>` : ""}
+          ${isCustomActive ? `<button type="button" id="tpLoginClearByoBtn" class="btn danger" style="padding:4px 9px;font-size:11px">Eigene API-Daten entfernen</button>` : ""}
         </div>
 
-        <div style="display:flex;gap:6px;margin-bottom:14px">
-          <button type="button" id="tpTabPhoneBtn" style="flex:1;background:#0284c7;border:none;color:#fff;padding:7px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer">📱 Telefonnummer</button>
-          <button type="button" id="tpTabQrBtn" style="flex:1;background:#1e293b;border:1px solid #334155;color:#cbd5e1;padding:7px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer">📷 QR-Login</button>
+        <div class="tp-overlay-tab-row" role="tablist" aria-label="Anmelde-Methode">
+          <button type="button" id="tpTabPhoneBtn" class="btn blue" role="tab" aria-selected="true">📱 Telefonnummer</button>
+          <button type="button" id="tpTabQrBtn" class="btn" role="tab" aria-selected="false">📷 QR-Login</button>
         </div>
 
         <div id="tpLoginStepPhoneBox">
-          <label style="display:block;font-size:11.5px;color:#cbd5e1;margin-bottom:4px">Telefonnummer (internationales Format):</label>
-          <input id="tpLoginPhoneInp" type="tel" placeholder="+49 170 1234567" style="width:100%;box-sizing:border-box;background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px;margin-bottom:10px" />
-          <button type="button" id="tpSendCodeBtn" style="width:100%;background:#0284c7;border:none;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer">Telegram-Code anfordern</button>
+          <label class="tp-overlay-label" for="tpLoginPhoneInp">Telefonnummer (internationales Format):</label>
+          <input id="tpLoginPhoneInp" class="tma-input" type="tel" placeholder="+49 170 1234567" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px" />
+          <button type="button" id="tpSendCodeBtn" class="btn blue" style="width:100%;justify-content:center;padding:9px 12px;font-size:13px">Telegram-Code anfordern</button>
         </div>
 
-        <div id="tpLoginStepQrBox" style="display:none;text-align:center;padding:10px 0">
-          <div id="tpQrTokenLinkBox" style="background:#1e293b;border:1px dashed #38bdf8;border-radius:12px;padding:14px;margin-bottom:8px;font-size:12px;color:#e2e8f0">
+        <div id="tpLoginStepQrBox" style="display:none;text-align:center;padding:6px 0">
+          <div id="tpQrTokenLinkBox" class="tp-overlay-qr-box">
             Erzeuge Telegram-Login-Token...
           </div>
-          <div style="font-size:11px;color:#94a3b8">In Telegram unter <b>Einstellungen → Geräte → Desktop-Gerät koppeln</b> bestätigen.</div>
+          <div style="font-size:11.5px;color:var(--muted)">In Telegram unter <b>Einstellungen → Geräte → Desktop-Gerät koppeln</b> bestätigen.</div>
         </div>
 
         <div id="tpLoginStepCodeBox" style="display:none">
-          <label style="display:block;font-size:11.5px;color:#cbd5e1;margin-bottom:4px">5-stelliger Telegram-Code:</label>
-          <input id="tpLoginCodeInp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="12345" style="width:100%;box-sizing:border-box;background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:14px;letter-spacing:2px;margin-bottom:10px" />
-          <button type="button" id="tpVerifyCodeBtn" style="width:100%;background:#059669;border:none;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer">Code bestätigen</button>
+          <label class="tp-overlay-label" for="tpLoginCodeInp">5-stelliger Telegram-Code:</label>
+          <input id="tpLoginCodeInp" class="tma-input" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="12345" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:14px;letter-spacing:2px;margin-bottom:10px" />
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="tpBackFromCodeBtn" class="btn" style="flex:0 0 auto">← Zurück</button>
+            <button type="button" id="tpVerifyCodeBtn" class="btn green" style="flex:1;justify-content:center;padding:9px 12px;font-size:13px">Code bestätigen</button>
+          </div>
         </div>
 
         <div id="tpLoginStep2faBox" style="display:none">
-          <label id="tp2faHintLabel" style="display:block;font-size:11.5px;color:#cbd5e1;margin-bottom:4px">2FA Cloud-Passwort (optional):</label>
-          <input id="tpLogin2faInp" type="password" placeholder="Telegram 2FA-Passwort" style="width:100%;box-sizing:border-box;background:#1e293b;border:1px solid #334155;color:#fff;padding:9px 11px;border-radius:8px;font-size:13.5px;margin-bottom:10px" />
-          <button type="button" id="tpVerify2faBtn" style="width:100%;background:#059669;border:none;color:#fff;padding:9px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer">2FA-Passwort bestätigen</button>
+          <label id="tp2faHintLabel" class="tp-overlay-label" for="tpLogin2faInp">2FA Cloud-Passwort (optional):</label>
+          <input id="tpLogin2faInp" class="tma-input" type="password" placeholder="Telegram 2FA-Passwort" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px" />
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="tpBackFrom2faBtn" class="btn" style="flex:0 0 auto">← Zurück</button>
+            <button type="button" id="tpVerify2faBtn" class="btn green" style="flex:1;justify-content:center;padding:9px 12px;font-size:13px">2FA-Passwort bestätigen</button>
+          </div>
         </div>
 
-        <details id="tpLoginByoDetails" style="margin-top:12px;border-top:1px solid rgba(148,163,184,0.2);padding-top:10px">
-          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#94a3b8;user-select:none">⚙️ Eigene Telegram API-Daten verwenden (Erweitert)</summary>
+        <details id="tpLoginByoDetails" style="margin-top:12px;border-top:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-top:10px">
+          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);user-select:none">⚙️ Eigene Telegram API-Daten verwenden (Erweitert)</summary>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:7px">
-            <div style="font-size:11px;color:#94a3b8;line-height:1.45">
-              1. <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline">https://my.telegram.org</a> öffnen &amp; anmelden → 2. <b>API development tools</b> → 3. <b>api_id</b> &amp; <b>api_hash</b> kopieren. Bleibt strikt lokal im Browser. Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login.
+            <div class="tp-overlay-guide" style="margin-bottom:2px">
+              1. <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">https://my.telegram.org</a> öffnen &amp; anmelden → 2. <b>API development tools</b> → 3. <b>api_id</b> &amp; <b>api_hash</b> kopieren. Bleibt strikt lokal im Browser. Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login.
             </div>
-            <input id="tpLoginByoApiIdInp" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;background:#1e293b;border:1px solid #334155;color:#fff;padding:7px 10px;border-radius:8px;font-size:12.5px" />
+            <input id="tpLoginByoApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;padding:7px 10px;font-size:12.5px" />
             <div style="display:flex;gap:6px;align-items:center">
-              <input id="tpLoginByoApiHashInp" type="password" autocomplete="off" value="${customCreds ? escapeHtml(customCreds.custom_tg_api_hash) : ""}" placeholder="API-Hash (32 Hex-Zeichen)" style="flex:1;background:#1e293b;border:1px solid #334155;color:#fff;padding:7px 10px;border-radius:8px;font-size:12.5px;font-family:monospace" />
-              <button type="button" id="tpLoginByoHashToggleBtn" style="background:#1e293b;border:1px solid #475569;color:#e2e8f0;padding:6px 9px;border-radius:8px;cursor:pointer;font-size:11.5px">👁️</button>
+              <input id="tpLoginByoApiHashInp" class="tma-input" type="password" autocomplete="off" value="${customCreds ? escapeHtml(customCreds.custom_tg_api_hash) : ""}" placeholder="API-Hash (32 Hex-Zeichen)" style="flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace" />
+              <button type="button" id="tpLoginByoHashToggleBtn" class="btn" style="padding:6px 9px;font-size:11.5px" title="API-Hash ein-/ausblenden">👁️</button>
             </div>
-            <div id="tpLoginByoValMsg" style="font-size:11px;color:#94a3b8;min-height:15px"></div>
-            <button type="button" id="tpLoginByoSaveBtn" style="background:#0284c7;border:none;color:#fff;padding:7px 12px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer">Eigene API-Daten lokal speichern &amp; neu verbinden</button>
+            <div id="tpLoginByoValMsg" style="font-size:11px;color:var(--muted);min-height:15px"></div>
+            <button type="button" id="tpLoginByoSaveBtn" class="btn blue" style="justify-content:center;font-size:12px">Eigene API-Daten lokal speichern &amp; neu verbinden</button>
           </div>
         </details>
 
-        <div id="tpLoginStatusMsg" style="margin-top:10px;font-size:12px;color:#38bdf8;min-height:18px"></div>
+        <div id="tpLoginStatusMsg" class="tp-overlay-status"></div>
       </div>
     `;
     document.body.appendChild(overlay);
@@ -4962,15 +5043,15 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       const hashVal = String(byoHashInp?.value || "").trim();
       const okId = TG_API_ID_REGEX.test(idVal);
       const okHash = TG_API_HASH_REGEX.test(hashVal);
-      if (byoIdInp) byoIdInp.style.borderColor = !idVal ? "#334155" : okId ? "#10b981" : "#f43f5e";
-      if (byoHashInp) byoHashInp.style.borderColor = !hashVal ? "#334155" : okHash ? "#10b981" : "#f43f5e";
+      if (byoIdInp) byoIdInp.style.borderColor = !idVal ? "" : okId ? "#10b981" : "#f43f5e";
+      if (byoHashInp) byoHashInp.style.borderColor = !hashVal ? "" : okHash ? "#10b981" : "#f43f5e";
       if (byoSaveBtn) {
         byoSaveBtn.disabled = !(okId && okHash);
         byoSaveBtn.style.opacity = okId && okHash ? "1" : "0.55";
       }
       if (byoValEl) {
         if (!idVal && !hashVal) {
-          byoValEl.style.color = "#94a3b8";
+          byoValEl.style.color = "var(--muted)";
           byoValEl.textContent = "";
         } else if (!okId) {
           byoValEl.style.color = "#fb7185";
@@ -5033,9 +5114,26 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
 
     const setStatus = (msg: string, isErr = false) => {
       if (statusEl) {
-        statusEl.style.color = isErr ? "#fb7185" : "#38bdf8";
+        statusEl.className = isErr ? "tp-overlay-status is-err" : "tp-overlay-status";
         statusEl.textContent = msg;
       }
+    };
+
+    const showPhoneStep = () => {
+      if (qrPollTimer) {
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
+      }
+      tabPhoneBtn.className = "btn blue";
+      tabPhoneBtn.setAttribute("aria-selected", "true");
+      tabQrBtn.className = "btn";
+      tabQrBtn.setAttribute("aria-selected", "false");
+      qrBox.style.display = "none";
+      codeBox.style.display = "none";
+      twoFaBox.style.display = "none";
+      phoneBox.style.display = "block";
+      setStatus("");
+      setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus(), 20);
     };
 
     const show2faStepWithHint = async () => {
@@ -5053,6 +5151,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         } catch (_e) {}
       }
       setStatus("🔒 2FA-Passwort erforderlich.");
+      setTimeout(() => (overlay.querySelector("#tpLogin2faInp") as HTMLInputElement | null)?.focus(), 20);
     };
 
     const finishSuccess = async (authResult?: any) => {
@@ -5094,20 +5193,14 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     };
     window.addEventListener("keydown", onLoginEsc);
 
-    overlay.querySelector("#tpLoginCloseBtn")?.addEventListener("click", cancelLoginModal);
-
-    tabPhoneBtn?.addEventListener("click", () => {
-      if (qrPollTimer) {
-        clearInterval(qrPollTimer);
-        qrPollTimer = null;
-      }
-      tabPhoneBtn.style.background = "#0284c7";
-      tabQrBtn.style.background = "#1e293b";
-      qrBox.style.display = "none";
-      codeBox.style.display = "none";
-      twoFaBox.style.display = "none";
-      phoneBox.style.display = "block";
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) cancelLoginModal();
     });
+    overlay.querySelector("#tpLoginCloseBtn")?.addEventListener("click", cancelLoginModal);
+    overlay.querySelector("#tpBackFromCodeBtn")?.addEventListener("click", showPhoneStep);
+    overlay.querySelector("#tpBackFrom2faBtn")?.addEventListener("click", showPhoneStep);
+    tabPhoneBtn?.addEventListener("click", showPhoneStep);
+    setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus(), 30);
 
     let qrPollInFlight = false;
     tabQrBtn?.addEventListener("click", async () => {
@@ -5115,8 +5208,10 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         clearInterval(qrPollTimer);
         qrPollTimer = null;
       }
-      tabQrBtn.style.background = "#0284c7";
-      tabPhoneBtn.style.background = "#1e293b";
+      tabQrBtn.className = "btn blue";
+      tabQrBtn.setAttribute("aria-selected", "true");
+      tabPhoneBtn.className = "btn";
+      tabPhoneBtn.setAttribute("aria-selected", "false");
       phoneBox.style.display = "none";
       codeBox.style.display = "none";
       twoFaBox.style.display = "none";
@@ -5229,6 +5324,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         qrBox.style.display = "none";
         codeBox.style.display = "block";
         setStatus("📩 Code wurde an deine Telegram-App gesendet.");
+        setTimeout(() => (overlay.querySelector("#tpLoginCodeInp") as HTMLInputElement | null)?.focus(), 20);
       } catch (e: any) {
         setStatus(String(e?.errorMessage || e?.message || "Code-Versand fehlgeschlagen."), true);
       } finally {
@@ -5639,7 +5735,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
         <span style="flex-shrink:0;font-size:11.5px;font-weight:700;color:#38bdf8">${escapeHtml(source.resolution || "1080p")}</span>
         ${encBadgeHtml}
       </div>
-      <button type="button" id="tpWebStreamCloseBtn" style="flex-shrink:0;background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.35);color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12.5px">✕ Schließen</button>
+      <button type="button" id="tpWebStreamCloseBtn" class="btn close-slate" style="flex-shrink:0;padding:6px 14px;font-size:12.5px">✕ Schließen</button>
     </div>
     <div style="position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000">
       <video id="tpWebStreamVideoEl" controls autoplay playsinline preload="auto" style="width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>

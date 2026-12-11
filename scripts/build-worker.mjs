@@ -32,6 +32,30 @@ window.__TMA_ADMIN_V1_LOADED__ = false;
 window.__TMA_VAULT_LOADED__ = false;
 window.__tmaAdminBundlePromise = null;
 window.__tmaVaultBundlePromise = null;
+const __TP_LAZY_HASH_SKEW_RELOAD_KEY__ = "tp_lazy_asset_reload_once_v1";
+let __tpLazyReloadTriggered = false;
+const __tpClearLazyHashSkewFlag = () => {
+  try { sessionStorage.removeItem(__TP_LAZY_HASH_SKEW_RELOAD_KEY__); } catch (_e) {}
+};
+const __tpHandleLazyScriptHashSkew = (url, label) => {
+  if (__tpLazyReloadTriggered) {
+    return new Error("App wurde aktualisiert – Seite wird neu geladen.");
+  }
+  try {
+    const prev = Number(sessionStorage.getItem(__TP_LAZY_HASH_SKEW_RELOAD_KEY__) || 0);
+    const now = Date.now();
+    if (!prev || (now - prev) > 60000) {
+      __tpLazyReloadTriggered = true;
+      sessionStorage.setItem(__TP_LAZY_HASH_SKEW_RELOAD_KEY__, String(now));
+      if (typeof showHudToast === "function") showHudToast("🔄 App wurde aktualisiert – lade neu...");
+      window.location.reload();
+      return new Error("App wurde aktualisiert – Seite wird neu geladen.");
+    }
+  } catch (_e) {}
+  const msg = "App wurde aktualisiert – bitte neu laden";
+  if (typeof showHudToast === "function") showHudToast("⚠️ " + msg);
+  return new Error(msg + " (" + label + ": " + url + ")");
+};
 window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
   if (Boolean(window.TelePortNative)) return Promise.resolve(false);
   if (window.__TMA_VAULT_LOADED__ && window.TelePortVault) return Promise.resolve(true);
@@ -45,6 +69,7 @@ window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
     s.onload = () => {
       if (window.TelePortVault) {
         window.__TMA_VAULT_LOADED__ = true;
+        __tpClearLazyHashSkewFlag();
         res(true);
       } else {
         window.__tmaVaultBundlePromise = null;
@@ -53,7 +78,7 @@ window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
     };
     s.onerror = () => {
       window.__tmaVaultBundlePromise = null;
-      rej(new Error("MTProto-Vault-Bundle konnte nicht geladen werden: " + window.__TMA_VAULT_ASSET_URL__));
+      rej(__tpHandleLazyScriptHashSkew(window.__TMA_VAULT_ASSET_URL__, "MTProto-Vault"));
     };
     document.head.appendChild(s);
   });
@@ -67,8 +92,8 @@ window.ensureTmaAdminBundleLoaded = function ensureTmaAdminBundleLoaded() {
     const s = document.createElement("script");
     s.src = url;
     s.async = true;
-    s.onload = () => { window[flagName] = true; res(true); };
-    s.onerror = () => rej(new Error("Admin-Modul konnte nicht geladen werden: " + url));
+    s.onload = () => { window[flagName] = true; __tpClearLazyHashSkewFlag(); res(true); };
+    s.onerror = () => rej(__tpHandleLazyScriptHashSkew(url, "Admin-Modul"));
     document.head.appendChild(s);
   });
   window.__tmaAdminBundlePromise = Promise.all([

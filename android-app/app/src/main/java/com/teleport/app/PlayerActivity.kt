@@ -278,7 +278,13 @@ class PlayerActivity : Activity() {
         hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
         buildSurfaceAndOverlayUi()
 
-        val rawPayload = intent?.getStringExtra(EXTRA_PLAY_PAYLOAD_JSON)?.trim().orEmpty()
+        val rawPayload = (MainActivity.activePlaybackPayloadJson?.also {
+            MainActivity.activePlaybackPayloadJson = null
+        } ?: intent?.getStringExtra(EXTRA_PLAY_PAYLOAD_JSON))?.trim().orEmpty()
+        if (rawPayload.isEmpty()) {
+            finish()
+            return
+        }
         if (!parsePlayPayloadJson(rawPayload)) {
             Toast.makeText(this, "Ungültiges Stream-Manifest für PlayerActivity.", Toast.LENGTH_LONG).show()
             finish()
@@ -299,6 +305,7 @@ class PlayerActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (isFinishing || selectedSource == null) return
         unregisterNetworkRestoredListener?.invoke()
         unregisterNetworkRestoredListener = tdLibManager.registerNetworkRestoredListener {
             mainHandler.post {
@@ -336,8 +343,10 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
 
         exoPlayer?.let { player ->
-            if (!isScrubbingDebounceActive) {
-                currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+            currentPositionMs = if (isScrubbingDebounceActive) {
+                scrubbedTargetPositionMs.coerceAtLeast(0L)
+            } else {
+                player.currentPosition.coerceAtLeast(0L)
             }
             val dur = player.duration
             if (dur != C.TIME_UNSET && dur > 0L) {
@@ -1129,6 +1138,17 @@ class PlayerActivity : Activity() {
                     }
                 }
                 KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                    if (isScrubbingDebounceActive) {
+                        mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
+                        isScrubbingDebounceActive = false
+                        consecutiveScrubSteps = 0
+                        updateHudTimeAndProgress()
+                        if (hudContainer.visibility == View.VISIBLE) {
+                            hudContainer.visibility = View.GONE
+                            mainHandler.removeCallbacks(hudUpdateRunnable)
+                        }
+                        return true
+                    }
                     if (hudContainer.visibility == View.VISIBLE) {
                         hudContainer.visibility = View.GONE
                         mainHandler.removeCallbacks(hudUpdateRunnable)

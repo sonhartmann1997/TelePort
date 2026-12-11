@@ -458,7 +458,7 @@ Jede Implementierung (Web Worker & Kotlin PlayerDataSource) **muss** diesen Test
 ### 6.4 TMA-kompatible CSP (Content-Security-Policy) & Security-Header
 Jede HTML-/TMA-Antwort sowie `/sw.js` des Workers muss folgende Header setzen (damit `telegram-web-app.js`, bestehende Inline-Handler in `08a..08k` und YouTube-Trailer funktionieren, während Clickjacking und Fremd-Injections blockiert werden):
 ```http
-Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com https:; connect-src 'self' wss://*.web.telegram.org wss://*.telegram.org https://api.themoviedb.org; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com; connect-src 'self' wss://*.web.telegram.org wss://*.telegram.org https://api.themoviedb.org; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 Access-Control-Expose-Headers: Date, Retry-After, ETag

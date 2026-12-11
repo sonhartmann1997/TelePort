@@ -8,9 +8,11 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -1121,13 +1123,48 @@ class TdLibSinglePassUploader(
                 // Step B: Upload `<randomHex>.bin` via TDLib as InputMessageDocument (disableContentTypeDetection = true, caption = "")
                 // and strictly await UpdateMessageSendSucceeded(message, oldMessageId) -> botApiMsgId = (message.id ushr 20)
                 val lastProgressReportMs = AtomicLong(0L)
-                val confirmedUpload = tdLibManager.sendChannelDocumentAndAwaitServerMessage(
-                    channelId = checkpoint.targetChannelId,
-                    stagingFile = stagingFile
-                ) { uploadedBytes, partTotalBytes ->
-                    val now = System.currentTimeMillis()
-                    if (uploadedBytes >= partTotalBytes || now - lastProgressReportMs.get() >= 350L) {
-                        lastProgressReportMs.set(now)
+                val uploadProgressMutex = Mutex()
+                val halfPartSize = expectedPartSize / 2L
+                val uploadHalfSize = expectedPartSize - halfPartSize
+                val confirmedUpload = coroutineScope {
+                    tdLibManager.sendChannelDocumentAndAwaitServerMessage(
+                        channelId = checkpoint.targetChannelId,
+                        stagingFile = stagingFile
+                    ) { uploadedBytes, partTotalBytes ->
+                        val now = System.currentTimeMillis()
+                        val prev = lastProgressReportMs.get()
+                        if (prev == Long.MAX_VALUE) return@sendChannelDocumentAndAwaitServerMessage
+                        val isComplete = partTotalBytes > 0L && uploadedBytes >= partTotalBytes
+                        val shouldEmit = if (isComplete) {
+                            lastProgressReportMs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE
+                        } else {
+                            now - prev >= 500L && lastProgressReportMs.compareAndSet(prev, now)
+                        }
+                        if (shouldEmit) {
+                            val effectivePartTotal = max(1L, if (partTotalBytes > 0L) partTotalBytes else expectedPartSize)
+                            val clampedUploaded = uploadedBytes.coerceIn(0L, effectivePartTotal)
+                            val uploadedHalfProgress = (clampedUploaded * uploadHalfSize) / effectivePartTotal
+                            val progressStatus = UploadProgressStatus(
+                                jobId = spec.jobId,
+                                sourceMode = checkpoint.sourceMode,
+                                currentPartIndex = partIndex + 1,
+                                totalParts = totalParts,
+                                bytesProcessedGlobal = partGlobalOffset + halfPartSize + uploadedHalfProgress,
+                                totalBytesGlobal = totalSize,
+                                phase = "Lade Part ${partIndex + 1}/$totalParts zu Telegram hoch",
+                                rateLimitKbps = rateLimiter.getRateLimitKbps()
+                            )
+                            if (onProgress != null) {
+                                launch {
+                                    uploadProgressMutex.withLock {
+                                        try {
+                                            onProgress.invoke(progressStatus)
+                                        } catch (_e: Exception) {
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1587,10 +1624,10 @@ class TdLibSinglePassUploader(
         confirmedChunks: List<UploadedChunkRecord>,
         clientBaseRevisionId: Long
     ): UploadCommitResult = withContext(Dispatchers.IO) {
-        val currentKeyVersion = max(1, keystoreVault.getCurrentKeyVersion())
-        val liveAppKey = keystoreVault.getLiveAppKey(currentKeyVersion)
+        var activeKeyVersion = max(1, keystoreVault.getCurrentKeyVersion())
+        var activeLiveAppKey = keystoreVault.getLiveAppKey(activeKeyVersion)
             ?: throw IllegalStateException(
-                "Kein Live-App-Key für key_version=$currentKeyVersion im lokalen Keystore-Tresor verfügbar."
+                "Kein Live-App-Key für key_version=$activeKeyVersion im lokalen Keystore-Tresor verfügbar."
             )
         val localDb = TelePortApplication.from(appContext).catalogDb
 
@@ -1664,18 +1701,6 @@ class TdLibSinglePassUploader(
                 put("episode", checkpoint.episode)
                 put("sources", mergedSourcesArray)
             }.toString()
-
-            val mediaSourcesAad = TeleportCrypto.buildMediaSourcesAad(
-                mediaId = checkpoint.mediaId,
-                season = checkpoint.season,
-                episode = checkpoint.episode,
-                keyVersion = currentKeyVersion
-            )
-            val encryptedSourcesB64u = TeleportCrypto.encryptGcmEnvelope(
-                plaintextUtf8 = sourcesManifestPlainJson,
-                masterKey = liveAppKey,
-                aad = mediaSourcesAad
-            )
 
             // 2. Build canonical encrypted_meta_b64u for media_catalog (CONTRACT.md §4.1)
             //    Preserve rich catalogDb metadata (`poster_path`, `backdrop_path`, `overview`, `episodes_index`, etc.)!
@@ -1830,88 +1855,111 @@ class TdLibSinglePassUploader(
             baseMetaObj.put("updated_at", nowMs)
 
             val catalogPlainJson = baseMetaObj.toString()
-            val mediaCatalogAad = TeleportCrypto.buildMediaCatalogAad(
-                mediaId = checkpoint.mediaId,
-                keyVersion = currentKeyVersion
-            )
-            val encryptedMetaB64u = TeleportCrypto.encryptGcmEnvelope(
-                plaintextUtf8 = catalogPlainJson,
-                masterKey = liveAppKey,
-                aad = mediaCatalogAad
-            )
 
-            // 3. Build POST /api/v1/admin/batch request body
-            val batchPayload = JSONObject().apply {
-                put("key_version", currentKeyVersion)
-                if (clientBaseRevisionId > 0L) {
-                    put("client_base_revision_id", clientBaseRevisionId)
-                }
-                put("storage_channels", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("channel_id", checkpoint.targetChannelId.toString())
-                        put("role", "storage")
-                        put("zone", checkpoint.zone)
-                        put("account_slot", checkpoint.accountSlot)
-                        put("dc_id", checkpoint.dcId)
-                        put("is_active", 1)
-                    })
-                })
-                put("media_catalog", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("media_id", checkpoint.mediaId)
-                        put("tmdb_id", checkpoint.tmdbId)
-                        put("media_type", normalizedBatchMediaType)
-                        put("key_version", currentKeyVersion)
-                        put("is_deleted", 0)
-                        put("encrypted_meta_b64u", encryptedMetaB64u)
-                        put("updated_at", nowMs)
-                    })
-                })
-                put("media_sources", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("media_id", checkpoint.mediaId)
-                        put("tmdb_id", checkpoint.tmdbId)
-                        put("season", checkpoint.season)
-                        put("episode", checkpoint.episode)
-                        put("key_version", currentKeyVersion)
-                        put("is_deleted", 0)
-                        put("encrypted_sources_b64u", encryptedSourcesB64u)
-                        put("updated_at", nowMs)
-                    })
-                })
-                put("active_stream_chunks", JSONArray().apply {
-                    for (c in confirmedChunks) {
-                        val finalTdLibMsgId = c.tdlibMessageId
-                        require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
-                            "Bit-Shift-Invariante vor Batch-Commit verletzt: chunkIndex=${c.chunkIndex}, finalTdLibMsgId=$finalTdLibMsgId"
-                        }
-                        val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
-                        put(JSONObject().apply {
-                            put("source_id", checkpoint.sourceId)
-                            put("chunk_index", c.chunkIndex)
-                            put("channel_id", c.channelId.toString())
-                            put("message_id", validatedBotApiMsgId)
-                            put("bot_api_message_id", validatedBotApiMsgId)
-                            put("tdlib_message_id", finalTdLibMsgId)
-                            put("byte_offset", c.offset)
-                            put("byte_size", c.size)
-                            put("sha256", c.sha256)
-                            put("created_at", nowMs)
-                            put("updated_at", nowMs)
-                        })
-                    }
-                })
-            }
-
-            val rawBodyBytes = batchPayload.toString().toByteArray(Charsets.UTF_8)
             val endpointPath = "/api/v1/admin/batch"
             val baseUrl = ServerConfigStore.getActiveUrl(appContext)
                 ?: throw IllegalStateException("Keine Server-URL konfiguriert.")
-            val fullUrl = baseUrl.trimEnd('/') + endpointPath
+            val baseOrigin = ServerConfigStore.extractOrigin(baseUrl)
+                ?: throw IllegalStateException("Ungültige Server-URL konfiguriert.")
+            val fullUrl = baseOrigin + endpointPath
+            val deviceId = keystoreVault.getOrCreateDeviceIdentity().deviceId
 
-            // 4. Sync server clock offset before signing, with 1x automatic 401 retry on clock skew
+            // 3. Build encrypted POST /api/v1/admin/batch request body (re-buildable for 409 retries)
+            var activeClientBaseRevisionId = clientBaseRevisionId
+            fun buildEncryptedBatchBodyBytes(kv: Int, appKey: ByteArray, baseRevId: Long): ByteArray {
+                val mediaSourcesAad = TeleportCrypto.buildMediaSourcesAad(
+                    mediaId = checkpoint.mediaId,
+                    season = checkpoint.season,
+                    episode = checkpoint.episode,
+                    keyVersion = kv
+                )
+                val encryptedSourcesB64u = TeleportCrypto.encryptGcmEnvelope(
+                    plaintextUtf8 = sourcesManifestPlainJson,
+                    masterKey = appKey,
+                    aad = mediaSourcesAad
+                )
+                val mediaCatalogAad = TeleportCrypto.buildMediaCatalogAad(
+                    mediaId = checkpoint.mediaId,
+                    keyVersion = kv
+                )
+                val encryptedMetaB64u = TeleportCrypto.encryptGcmEnvelope(
+                    plaintextUtf8 = catalogPlainJson,
+                    masterKey = appKey,
+                    aad = mediaCatalogAad
+                )
+                val batchPayload = JSONObject().apply {
+                    put("key_version", kv)
+                    if (baseRevId > 0L) {
+                        put("client_base_revision_id", baseRevId)
+                    }
+                    put("storage_channels", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("channel_id", checkpoint.targetChannelId.toString())
+                            put("role", "storage")
+                            put("zone", checkpoint.zone)
+                            put("account_slot", checkpoint.accountSlot)
+                            put("dc_id", checkpoint.dcId)
+                            put("is_active", 1)
+                        })
+                    })
+                    put("media_catalog", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("media_id", checkpoint.mediaId)
+                            put("tmdb_id", checkpoint.tmdbId)
+                            put("media_type", normalizedBatchMediaType)
+                            put("key_version", kv)
+                            put("is_deleted", 0)
+                            put("encrypted_meta_b64u", encryptedMetaB64u)
+                            put("updated_at", nowMs)
+                        })
+                    })
+                    put("media_sources", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("media_id", checkpoint.mediaId)
+                            put("tmdb_id", checkpoint.tmdbId)
+                            put("season", checkpoint.season)
+                            put("episode", checkpoint.episode)
+                            put("key_version", kv)
+                            put("is_deleted", 0)
+                            put("encrypted_sources_b64u", encryptedSourcesB64u)
+                            put("updated_at", nowMs)
+                        })
+                    })
+                    put("active_stream_chunks", JSONArray().apply {
+                        for (c in confirmedChunks) {
+                            val finalTdLibMsgId = c.tdlibMessageId
+                            require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                                "Bit-Shift-Invariante vor Batch-Commit verletzt: chunkIndex=${c.chunkIndex}, finalTdLibMsgId=$finalTdLibMsgId"
+                            }
+                            val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
+                            put(JSONObject().apply {
+                                put("source_id", checkpoint.sourceId)
+                                put("chunk_index", c.chunkIndex)
+                                put("channel_id", c.channelId.toString())
+                                put("message_id", validatedBotApiMsgId)
+                                put("bot_api_message_id", validatedBotApiMsgId)
+                                put("tdlib_message_id", finalTdLibMsgId)
+                                put("byte_offset", c.offset)
+                                put("byte_size", c.size)
+                                put("sha256", c.sha256)
+                                put("created_at", nowMs)
+                                put("updated_at", nowMs)
+                            })
+                        }
+                    })
+                }
+                return batchPayload.toString().toByteArray(Charsets.UTF_8)
+            }
+
+            var rawBodyBytes = buildEncryptedBatchBodyBytes(
+                kv = activeKeyVersion,
+                appKey = activeLiveAppKey,
+                baseRevId = activeClientBaseRevisionId
+            )
+
+            // 4. Sync server clock offset before signing, with 1x automatic 401/409 retries
             try {
-                authClient.syncServerClockOffset(force = false)
+                authClient.syncServerClockOffset(serverUrl = baseOrigin, force = false)
             } catch (_e: Exception) {
             }
 
@@ -1929,6 +1977,7 @@ class TdLibSinglePassUploader(
                 val requestBuilder = Request.Builder()
                     .url(fullUrl)
                     .post(rawBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("X-Device-Id", deviceId)
                     .header("X-Admin-Timestamp", timestampMs.toString())
                     .header("X-Admin-Nonce", nonce)
                     .header("X-Admin-Signature", adminSigB64u)
@@ -1946,15 +1995,71 @@ class TdLibSinglePassUploader(
                 }
             }
 
-            var (statusCode, respBody) = executeSignedBatchAttempt()
-            if (statusCode == 401) {
-                try {
-                    authClient.syncServerClockOffset(force = true)
-                } catch (_e: Exception) {
+            var retried401 = false
+            var retriedKeyVersionStale = false
+            var retriedVersionConflict = false
+            var statusCode: Int
+            var respBody: String
+
+            while (true) {
+                val attemptResult = executeSignedBatchAttempt()
+                statusCode = attemptResult.first
+                respBody = attemptResult.second
+
+                if (statusCode == 401 && !retried401) {
+                    retried401 = true
+                    try {
+                        authClient.syncServerClockOffset(serverUrl = baseOrigin, force = true)
+                    } catch (_e: Exception) {
+                    }
+                    try {
+                        authClient.authenticateWithEd25519Challenge(baseOrigin)
+                    } catch (_e: Exception) {
+                    }
+                    continue
                 }
-                val retryResult = executeSignedBatchAttempt()
-                statusCode = retryResult.first
-                respBody = retryResult.second
+
+                if (statusCode == 409) {
+                    val errJson = try {
+                        JSONObject(respBody)
+                    } catch (_e: Exception) {
+                        null
+                    }
+                    val errCode = errJson?.optString("error", "")?.trim().orEmpty()
+                    if (errCode == "KEY_VERSION_STALE" && !retriedKeyVersionStale) {
+                        retriedKeyVersionStale = true
+                        try {
+                            authClient.refreshStaleKeyEnvelopes(baseOrigin)
+                        } catch (_e: Exception) {
+                        }
+                        val refreshedKv = max(1, keystoreVault.getCurrentKeyVersion())
+                        val refreshedKey = keystoreVault.getLiveAppKey(refreshedKv)
+                        if (refreshedKey != null) {
+                            Arrays.fill(activeLiveAppKey, 0.toByte())
+                            activeKeyVersion = refreshedKv
+                            activeLiveAppKey = refreshedKey
+                            rawBodyBytes = buildEncryptedBatchBodyBytes(
+                                kv = activeKeyVersion,
+                                appKey = activeLiveAppKey,
+                                baseRevId = activeClientBaseRevisionId
+                            )
+                            continue
+                        }
+                    } else if (errCode == "VERSION_CONFLICT" && !retriedVersionConflict) {
+                        val serverRevId = errJson?.optLong("server_revision_id", -1L) ?: -1L
+                        if (serverRevId >= 0L) {
+                            retriedVersionConflict = true
+                            activeClientBaseRevisionId = serverRevId
+                            rawBodyBytes = buildEncryptedBatchBodyBytes(
+                                kv = activeKeyVersion,
+                                appKey = activeLiveAppKey,
+                                baseRevId = activeClientBaseRevisionId
+                            )
+                            continue
+                        }
+                    }
+                }
+                break
             }
 
             if (statusCode !in 200..299) {
@@ -1978,10 +2083,10 @@ class TdLibSinglePassUploader(
                 totalSize = checkpoint.totalSize,
                 confirmedChunks = confirmedChunks,
                 newServerRevisionId = revId,
-                keyVersionUsed = currentKeyVersion
+                keyVersionUsed = activeKeyVersion
             )
         } finally {
-            Arrays.fill(liveAppKey, 0.toByte())
+            Arrays.fill(activeLiveAppKey, 0.toByte())
         }
     }
 

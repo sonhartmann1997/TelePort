@@ -28,36 +28,50 @@
             if (!document.body || document.getElementById("tpSecureContextGuardModal")) return;
             const backdrop = document.createElement("div");
             backdrop.id = "tpSecureContextGuardModal";
+            backdrop.className = "tp-overlay-backdrop";
+            backdrop.style.zIndex = "999999";
             backdrop.setAttribute("role", "alertdialog");
             backdrop.setAttribute("aria-modal", "true");
-            backdrop.style.cssText = "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.92);display:flex;align-items:center;justify-content:center;padding:20px;";
             const card = document.createElement("div");
-            card.style.cssText = "max-width:460px;width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(248,113,113,0.55);border-radius:16px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,0.7);font-family:system-ui,-apple-system,sans-serif;";
+            card.className = "tp-overlay-card is-warn";
+            const header = document.createElement("div");
+            header.className = "tp-overlay-header";
             const h = document.createElement("div");
-            h.style.cssText = "font-size:18px;font-weight:800;margin-bottom:10px;color:#f87171;";
+            h.className = "tp-overlay-title";
+            h.style.color = "#f87171";
             h.textContent = "HTTPS-Verbindung erforderlich";
+            const closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.className = "btn close-slate";
+            closeBtn.style.cssText = "padding:5px 10px;font-size:12px";
+            closeBtn.textContent = "✕ Schließen";
+            closeBtn.addEventListener("click", function() { backdrop.remove(); });
+            header.appendChild(h);
+            header.appendChild(closeBtn);
             const p = document.createElement("p");
-            p.style.cssText = "font-size:14px;line-height:1.55;color:#cbd5e1;margin:0 0 18px 0;";
+            p.className = "tp-overlay-desc";
             p.textContent = "TelePort benötigt HTTPS (window.isSecureContext & WebCrypto crypto.subtle) für die Ende-zu-Ende-Verschlüsselung. Bitte öffne die App über https:// statt über unverschlüsseltes HTTP.";
             const actions = document.createElement("div");
-            actions.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;";
+            actions.className = "tp-overlay-actions";
             if (window.location && window.location.protocol === "http:" && window.location.host) {
               const a = document.createElement("a");
               a.href = "https://" + window.location.host + window.location.pathname + window.location.search + window.location.hash;
+              a.className = "btn blue";
+              a.style.textDecoration = "none";
               a.textContent = "Mit HTTPS öffnen";
-              a.style.cssText = "display:inline-flex;align-items:center;text-decoration:none;background:#0ea5e9;color:#082f49;border-radius:10px;padding:10px 16px;font-weight:800;font-size:13.5px;";
               actions.appendChild(a);
             }
             const btn = document.createElement("button");
             btn.type = "button";
+            btn.className = "btn";
             btn.textContent = "Verstanden";
-            btn.style.cssText = "background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;";
             btn.addEventListener("click", function() { backdrop.remove(); });
             actions.appendChild(btn);
-            card.appendChild(h);
+            card.appendChild(header);
             card.appendChild(p);
             card.appendChild(actions);
             backdrop.appendChild(card);
+            backdrop.addEventListener("click", function(ev) { if (ev.target === backdrop) backdrop.remove(); });
             document.body.appendChild(backdrop);
           };
           if (document.body) renderWarn();
@@ -1488,16 +1502,16 @@
         const bannerMode = Boolean(opts && opts.bannerMode);
         const st = getTeleportSystemStatusClient();
 
-        const serverLabel = st.serverOnline ? "🟢 Verbunden" : "🟠 Offline-Modus";
+        const serverLabel = st.serverOnline ? "Verbunden" : "Offline-Modus";
         const serverClass = st.serverOnline ? "is-ok" : "is-warn";
 
         const tgLabel = st.telegramConnected
-          ? "🟢 Verbunden"
-          : (st.tdlibNeedsApiCreds ? "🟠 API-Daten fehlen" : "🔴 Anmeldung nötig");
+          ? "Verbunden"
+          : (st.tdlibNeedsApiCreds ? "API-Daten fehlen" : "Anmeldung nötig");
         const tgClass = st.telegramConnected
           ? "is-ok"
           : (st.tdlibNeedsApiCreds ? "is-warn" : "is-err");
-        const tgBtnLabel = st.tdlibNeedsApiCreds ? "API-Daten einrichten" : "Anmelden";
+        const tgBtnLabel = st.tdlibNeedsApiCreds ? "API-Daten" : "Anmelden";
         const tgSubText = st.telegramConnected
           ? "Dein Telegram-Konto ist für Katalog &amp; Wiedergabe verbunden."
           : (st.tdlibNeedsApiCreds
@@ -1505,33 +1519,40 @@
             : "Bitte anmelden, um Merkliste, Versand &amp; Streams zu nutzen.");
 
         const keyLabel = st.keyReady
-          ? ("🟢 Bereit · " + st.catalogItemsCount + " Titel")
-          : "🔴 Schlüssel fehlt";
+          ? ("Bereit · " + st.catalogItemsCount + " Titel")
+          : "Schlüssel fehlt";
         const keyClass = st.keyReady ? "is-ok" : "is-err";
+
+        const hasAnyError = Boolean(!st.keyReady || (!st.telegramConnected && !st.tdlibNeedsApiCreds));
+        const bannerSeverityClass = hasAnyError ? "is-err" : "is-warn";
 
         if (bannerMode) {
           if (!st.hasAnyMissing || window._tpStatusBannerDismissed) return "";
-          return '<div class="tp-status-ampel-banner" role="status">' +
+          return '<div class="tp-status-ampel-banner ' + bannerSeverityClass + '" role="status">' +
             '<div class="tp-status-ampel-banner-items">' +
               '<span class="tp-status-ampel-chip ' + serverClass + '">' +
+                '<span class="tp-status-dot ' + serverClass + '" aria-hidden="true"></span>' +
                 '<span class="tp-status-ampel-chip-label">Server</span>' +
                 '<span>' + serverLabel + '</span>' +
+                (!st.serverOnline && st.isNativeApk ? '<button type="button" class="btn amber" style="padding:3px 8px;font-size:11px" onclick="openNativeApkServerSettingsClient()">Server-URL</button>' : '') +
               '</span>' +
               '<span class="tp-status-ampel-chip ' + tgClass + '">' +
+                '<span class="tp-status-dot ' + tgClass + '" aria-hidden="true"></span>' +
                 '<span class="tp-status-ampel-chip-label">Telegram</span>' +
                 '<span>' + tgLabel + '</span>' +
                 (!st.telegramConnected ? '<button type="button" class="btn ' + (st.tdlibNeedsApiCreds ? 'amber' : 'blue') + '" style="padding:3px 8px;font-size:11px" onclick="openTeleportTelegramLoginDirectClient()">' + tgBtnLabel + '</button>' : '') +
               '</span>' +
               '<span class="tp-status-ampel-chip ' + keyClass + '">' +
+                '<span class="tp-status-dot ' + keyClass + '" aria-hidden="true"></span>' +
                 '<span class="tp-status-ampel-chip-label">Katalog-Schlüssel</span>' +
                 '<span>' + keyLabel + '</span>' +
                 (!st.keyReady ? '<button type="button" class="btn amber" style="padding:3px 8px;font-size:11px" onclick="openTeleportKeySetupDirectClient()">Einrichten</button>' : '') +
               '</span>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-              '<button type="button" class="btn" style="padding:5px 9px;font-size:11.5px" onclick="reloadTeleportUiCacheAndCatalogClient(this)" title="UI-Cache leeren und Katalog neu synchronisieren">🔄 Neu laden</button>' +
-              '<button type="button" class="btn" style="padding:5px 9px;font-size:11.5px" onclick="loadSettingsView()">⚙️ Status</button>' +
-              '<button type="button" class="btn close-slate" style="padding:4px 8px;font-size:11.5px" onclick="dismissTeleportStatusBannerClient()" title="Hinweis vorübergehend ausblenden" aria-label="Hinweis ausblenden">✕</button>' +
+            '<div class="tp-status-ampel-banner-actions">' +
+              '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="reloadTeleportUiCacheAndCatalogClient(this)" title="UI-Cache leeren und Katalog neu synchronisieren">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Neu laden</span></button>' +
+              '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="loadSettingsView()" title="Vollständigen Verbindungsstatus &amp; Einstellungen öffnen">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Status</span></button>' +
+              '<button type="button" class="btn close-slate" style="padding:5px 8px;font-size:11.5px" onclick="dismissTeleportStatusBannerClient()" title="Status-Hinweis vorübergehend ausblenden" aria-label="Status-Hinweis ausblenden">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
             '</div>' +
           '</div>';
         }
@@ -1547,25 +1568,30 @@
             '<div class="tp-status-ampel-item ' + serverClass + '">' +
               '<div>' +
                 '<div class="tp-status-ampel-item-head"><span>1. Server</span></div>' +
-                '<div class="tp-status-ampel-item-val">' + serverLabel + '</div>' +
+                '<div class="tp-status-ampel-item-val"><span class="tp-status-dot ' + serverClass + '" aria-hidden="true"></span><span>' + serverLabel + '</span></div>' +
                 '<div class="tp-status-ampel-item-sub">' + (st.serverOnline ? 'Live-Verbindung zum TelePort-Server aktiv.' : 'Kein Server erreichbar – lokale Offline-Daten werden genutzt.') + '</div>' +
               '</div>' +
+              (!st.serverOnline
+                ? ('<div>' + (st.isNativeApk
+                    ? '<button type="button" class="btn amber ui-inline" style="width:100%;justify-content:center;font-size:12px" onclick="openNativeApkServerSettingsClient()">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Server-URL ändern</span></button>'
+                    : '<button type="button" class="btn ui-inline" style="width:100%;justify-content:center;font-size:12px" onclick="reloadTeleportUiCacheAndCatalogClient(this)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Verbindung erneut prüfen</span></button>') + '</div>')
+                : '') +
             '</div>' +
             '<div class="tp-status-ampel-item ' + tgClass + '">' +
               '<div>' +
                 '<div class="tp-status-ampel-item-head"><span>2. Telegram</span></div>' +
-                '<div class="tp-status-ampel-item-val">' + tgLabel + '</div>' +
+                '<div class="tp-status-ampel-item-val"><span class="tp-status-dot ' + tgClass + '" aria-hidden="true"></span><span>' + tgLabel + '</span></div>' +
                 '<div class="tp-status-ampel-item-sub">' + tgSubText + '</div>' +
               '</div>' +
-              (!st.telegramConnected ? '<div><button type="button" class="btn ' + (st.tdlibNeedsApiCreds ? 'amber' : 'blue') + '" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportTelegramLoginDirectClient()">🔑 ' + (st.tdlibNeedsApiCreds ? 'Eigene API-Daten &amp; Telegram einrichten' : 'Jetzt mit Telegram anmelden') + '</button></div>' : '') +
+              (!st.telegramConnected ? '<div><button type="button" class="btn ui-inline ' + (st.tdlibNeedsApiCreds ? 'amber' : 'blue') + '" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportTelegramLoginDirectClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>' + (st.tdlibNeedsApiCreds ? 'Eigene API-Daten &amp; Telegram einrichten' : 'Jetzt mit Telegram anmelden') + '</span></button></div>' : '') +
             '</div>' +
             '<div class="tp-status-ampel-item ' + keyClass + '">' +
               '<div>' +
                 '<div class="tp-status-ampel-item-head"><span>3. Katalog-Schlüssel</span></div>' +
-                '<div class="tp-status-ampel-item-val">' + keyLabel + '</div>' +
+                '<div class="tp-status-ampel-item-val"><span class="tp-status-dot ' + keyClass + '" aria-hidden="true"></span><span>' + keyLabel + '</span></div>' +
                 '<div class="tp-status-ampel-item-sub">' + (st.keyReady ? 'Verschlüsselter Katalog lokal entschlüsselt &amp; sofort verfügbar.' : 'Katalog-Schlüssel fehlt noch auf diesem Gerät – jetzt in 1 Klick einrichten.') + '</div>' +
               '</div>' +
-              (!st.keyReady ? '<div><button type="button" class="btn amber" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportKeySetupDirectClient()">🔐 Einrichten</button></div>' : '') +
+              (!st.keyReady ? '<div><button type="button" class="btn amber ui-inline" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Einrichten</span></button></div>' : '') +
             '</div>' +
           '</div>' +
           '<div style="font-size:11px;color:var(--muted);margin-top:8px">„Cache &amp; Katalog neu laden“ leert nur den Oberflächen- und Service-Worker-Cache und startet einen frischen Delta-Sync. Anmeldung und Schlüssel bleiben vollständig erhalten.</div>' +
@@ -2057,6 +2083,9 @@
       function closeCustomDialog(resultValue) {
         const root = document.getElementById("customDialogRoot");
         if (root) root.innerHTML = "";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (activeCustomDialogResolver) {
           const fn = activeCustomDialogResolver;
           activeCustomDialogResolver = null;
@@ -2079,19 +2108,26 @@
             lastCustomDialogTriggerEl = curEl;
           }
           const isDangerConfirm = /lösch|reset|leeren|entfern|trennen|deaktivier|abmeld/i.test(String(confirmLabel || "") + " " + String(messageText || ""));
-          root.innerHTML = '<div class="modal-backdrop" style="z-index:1600;align-items:center" onclick="if(event.target===this)closeCustomDialog(false)">' +
-            '<div class="modal" style="max-width:420px;padding:18px;border:1px solid rgba(255,255,255,0.2)">' +
-              '<div style="font-size:15px;font-weight:800;margin-bottom:10px">🛡️ Bestätigung</div>' +
-              '<div style="font-size:13px;color:var(--text-muted);line-height:1.5;margin-bottom:16px">' + esc(messageText) + '</div>' +
-              '<div style="display:flex;justify-content:flex-end;gap:8px">' +
-                '<button id="customConfirmCancelBtn" class="btn" onclick="closeCustomDialog(false)">Abbrechen</button>' +
-                '<button id="customConfirmOkBtn" class="btn ' + (isDangerConfirm ? 'danger' : 'red') + '" onclick="closeCustomDialog(true)">' + esc(confirmLabel) + '</button>' +
+          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="alertdialog" aria-modal="true" onclick="if(event.target===this)closeCustomDialog(false)">' +
+            '<div class="tp-overlay-card is-compact' + (isDangerConfirm ? ' is-warn' : '') + '">' +
+              '<div class="tp-overlay-header">' +
+                '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Bestätigung</span></div>' +
+                '<button type="button" class="btn close-slate" style="padding:5px 9px;font-size:12px" aria-label="Abbrechen" onclick="closeCustomDialog(false)">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
+              '</div>' +
+              '<p class="tp-overlay-desc">' + esc(messageText) + '</p>' +
+              '<div class="tp-overlay-actions">' +
+                '<button type="button" id="customConfirmCancelBtn" class="btn" onclick="closeCustomDialog(false)">Abbrechen</button>' +
+                '<button type="button" id="customConfirmOkBtn" class="btn ' + (isDangerConfirm ? 'danger' : 'blue') + '" onclick="closeCustomDialog(true)">' + esc(confirmLabel) + '</button>' +
               '</div>' +
             '</div>' +
           '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           setTimeout(() => {
             const okBtn = document.getElementById("customConfirmOkBtn");
             if (okBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(okBtn, false);
+            else if (okBtn && typeof okBtn.focus === "function") { try { okBtn.focus({ preventScroll: true }); } catch (_e) {} }
           }, 25);
         });
       }
@@ -2105,16 +2141,22 @@
           if (curEl && curEl !== document.body && !root.contains(curEl)) {
             lastCustomDialogTriggerEl = curEl;
           }
-          root.innerHTML = '<div class="modal-backdrop" style="z-index:1600;align-items:center" onclick="if(event.target===this)closeCustomDialog(null)">' +
-            '<div class="modal" style="max-width:440px;padding:18px;border:1px solid rgba(255,255,255,0.2)">' +
-              '<div style="font-size:15px;font-weight:800;margin-bottom:10px">' + esc(titleText) + '</div>' +
-              '<input id="customPromptInp" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\')closeCustomDialog(this.value);if(event.key===\\'Escape\\')closeCustomDialog(null)" style="width:100%;padding:10px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.25);background:var(--bg-elevated);color:var(--text-main);font-size:13.5px;margin-bottom:14px" />' +
-              '<div style="display:flex;justify-content:flex-end;gap:8px">' +
-                '<button class="btn" onclick="closeCustomDialog(null)">Abbrechen</button>' +
-                '<button class="btn green" onclick="closeCustomDialog(document.getElementById(\\'customPromptInp\\')?.value||\\'\\')">💾 Speichern</button>' +
+          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="dialog" aria-modal="true" onclick="if(event.target===this)closeCustomDialog(null)">' +
+            '<div class="tp-overlay-card is-compact">' +
+              '<div class="tp-overlay-header">' +
+                '<div class="tp-overlay-title">' + esc(titleText) + '</div>' +
+                '<button type="button" class="btn close-slate" style="padding:5px 9px;font-size:12px" aria-label="Abbrechen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
+              '</div>' +
+              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\')closeCustomDialog(this.value);if(event.key===\\'Escape\\')closeCustomDialog(null)" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
+              '<div class="tp-overlay-actions">' +
+                '<button type="button" class="btn" onclick="closeCustomDialog(null)">Abbrechen</button>' +
+                '<button type="button" class="btn green" onclick="closeCustomDialog(document.getElementById(\\'customPromptInp\\')?.value||\\'\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Speichern</span></button>' +
               '</div>' +
             '</div>' +
           '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           setTimeout(() => {
             const inp = document.getElementById("customPromptInp");
             if (inp) { inp.focus(); inp.select(); }
@@ -3445,10 +3487,18 @@
           '</div>';
         }
 
-        m.innerHTML = '<div class="modal-backdrop" onclick="if(event.target===this){stopBotCodePollClient();this.parentElement.innerHTML=\\'\\';}"><div class="modal"><div class="modal-body" style="max-width:680px;margin:0 auto;width:100%">' +
-          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 class="ui-inline" style="font-size:17px">' + uiIcoClient("user", "ui-ico") + 'Konto &amp; Anmeldung</h2><button class="btn close-slate" onclick="stopBotCodePollClient();document.getElementById(\\'modalRoot\\').innerHTML=\\'\\'">' + uiIcoClient("x", "ui-ico-sm") + 'Schließen</button></div>' +
-          bodyHtml +
-        '</div></div></div>';
+        m.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this){stopBotCodePollClient();this.parentElement.innerHTML=\\'\\';if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache();}">' +
+          '<div class="tp-overlay-card is-wide">' +
+            '<div class="tp-overlay-header">' +
+              '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
+              '<button type="button" id="accountModalCloseBtn" class="btn close-slate" onclick="stopBotCodePollClient();document.getElementById(\\'modalRoot\\').innerHTML=\\'\\';if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache();">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+            '</div>' +
+            bodyHtml +
+          '</div>' +
+        '</div>';
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
 
         if (typeof refreshServerTgApiConfigStatusClient === "function") {
           refreshServerTgApiConfigStatusClient(false);
@@ -4088,9 +4138,9 @@
                 : '<span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:rgba(148,163,184,0.16);color:var(--muted)">Prüfe Server-Config…</span>';
 
         const guideHtml =
-          '<div style="font-size:11.5px;color:var(--muted);line-height:1.5;margin-bottom:9px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.45);border:1px solid rgba(148,163,184,0.2)">' +
+          '<div class="tp-overlay-guide" style="margin-bottom:9px">' +
             '<div style="font-weight:700;color:var(--text);margin-bottom:3px">So erhältst du deine eigenen Telegram API-Daten (3 Schritte):</div>' +
-            '<div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openExternalUrlSafe(\\'https://my.telegram.org\\')" style="color:#38bdf8;font-weight:700;text-decoration:underline">https://my.telegram.org</a> und melde dich mit deiner Telefonnummer an.</div>' +
+            '<div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openExternalUrlSafe(\\'https://my.telegram.org\\')">https://my.telegram.org</a> und melde dich mit deiner Telefonnummer an.</div>' +
             '<div>2. Klicke auf <b>API development tools</b> und erstelle bei Bedarf eine App (beliebiger Name/Plattform).</div>' +
             '<div>3. Kopiere <b>App api_id</b> (4–12 Ziffern) und <b>App api_hash</b> (32 Hex-Zeichen) hier hinein.</div>' +
           '</div>';
@@ -4883,6 +4933,9 @@
         }
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
+        }
+        if (typeof stopBotCodePollClient === "function") {
+          stopBotCodePollClient();
         }
         if (m) m.innerHTML = "";
         if (state) state.activeDetails = null;

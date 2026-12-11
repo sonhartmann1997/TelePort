@@ -700,6 +700,14 @@
         if (_spatialVisibleFocusablesCache && (nowVisTs - _spatialVisibleFocusablesCacheTs) <= 32) {
           return _spatialVisibleFocusablesCache;
         }
+        const secureCtxGuardEl = document.getElementById("tpSecureContextGuardModal");
+        const emergencyCfgEl = document.getElementById("tpEmergencyVaultConfigOverlay");
+        const mtprotoLoginEl = document.getElementById("tpMtprotoLoginModalOverlay");
+        const botNotStartedEl = document.getElementById("tpBotNotStartedModal");
+        const openBrowserEl = document.getElementById("tpVaultOpenBrowserModal");
+        const webCodecHintEl = document.getElementById("tpWebCodecHintOverlay");
+        const webPlayerEl = document.getElementById("tpWebStreamPlayerOverlay");
+        const v1KeyringEl = document.getElementById("tpV1KeyringModalOverlay");
         const dialogEl = document.getElementById("customDialogRoot");
         const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
         const subModalEl = document.getElementById("subModalOverlayRoot");
@@ -728,25 +736,45 @@
           currentSpatialEl &&
           elevEl.contains(currentSpatialEl)
         );
-        const scopeRoot = (dialogEl && dialogEl.firstElementChild)
-          ? dialogEl
-          : isManual900mActive
-            ? manual900mEl
-            : isSubModalActive
-              ? subModalEl
-              : (lbEl && lbEl.firstElementChild)
-                ? lbEl
-                : isSpotlightActive
-                  ? spotlightEl
-                  : (state.sidebarOpen && sidebarEl)
-                    ? sidebarEl
-                    : isModalActive
-                      ? modalEl
-                      : (isRightSubPanelOpen || isRightElevatorActive)
-                        ? elevEl
-                        : document.body;
+        const topVaultOverlayEl =
+          emergencyCfgEl ||
+          mtprotoLoginEl ||
+          botNotStartedEl ||
+          openBrowserEl ||
+          webCodecHintEl ||
+          webPlayerEl ||
+          v1KeyringEl ||
+          null;
+        const scopeRoot = secureCtxGuardEl
+          ? secureCtxGuardEl
+          : (dialogEl && dialogEl.firstElementChild)
+            ? dialogEl
+            : topVaultOverlayEl
+              ? topVaultOverlayEl
+              : isManual900mActive
+                ? manual900mEl
+                : isSubModalActive
+                  ? subModalEl
+                  : (lbEl && lbEl.firstElementChild)
+                    ? lbEl
+                    : isSpotlightActive
+                      ? spotlightEl
+                      : (state.sidebarOpen && sidebarEl)
+                        ? sidebarEl
+                        : isModalActive
+                          ? modalEl
+                          : (isRightSubPanelOpen || isRightElevatorActive)
+                            ? elevEl
+                            : document.body;
+        const isModalOverlayDialogNow = Boolean(
+          scopeRoot === modalEl &&
+          modalEl &&
+          modalEl.querySelector &&
+          modalEl.querySelector(".tp-overlay-backdrop")
+        );
         const isDetailCurtainClosedNow = Boolean(
           scopeRoot === modalEl &&
+          !isModalOverlayDialogNow &&
           typeof isDetailCurtainCollapsedClient === "function" &&
           isDetailCurtainCollapsedClient()
         );
@@ -757,7 +785,7 @@
           topUnifiedHeader.contains(currentSpatialEl)
         );
         let nodes = Array.from(scopeRoot.querySelectorAll(FOCUSABLE_SELECTOR));
-        if (scopeRoot === modalEl && !state.sidebarOpen && topUnifiedHeader && (!isDetailCurtainClosedNow || curFocusInHeaderNow)) {
+        if (scopeRoot === modalEl && !isModalOverlayDialogNow && !state.sidebarOpen && topUnifiedHeader && (!isDetailCurtainClosedNow || curFocusInHeaderNow)) {
           const headerNodes = Array.from(topUnifiedHeader.querySelectorAll(FOCUSABLE_SELECTOR));
           if (headerNodes.length > 0) {
             nodes = Array.from(new Set([...headerNodes, ...nodes]));
@@ -852,6 +880,9 @@
               el.closest("header") ||
               el.closest("#tvQuickJumpElevator") ||
               el.closest(".modal-backdrop") ||
+              el.closest(".tp-overlay-backdrop") ||
+              el.closest("#tpV1KeyringModalOverlay") ||
+              el.closest("#tpWebStreamPlayerOverlay") ||
               el.closest(".page-jump-modal-backdrop") ||
               el.closest(".sidebar-drawer") ||
               el.closest("#customDialogRoot") ||
@@ -5055,6 +5086,51 @@
           cancelModalArrowHold();
           resetVerticalTurboStreakClient();
           cancelCardEnterHold();
+          const closeTopOverlayForBack = (el, btnSelector, customCloseFn) => {
+            if (!el) return false;
+            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+            if (typeof customCloseFn === "function") {
+              customCloseFn();
+            } else {
+              const btn = btnSelector ? el.querySelector(btnSelector) : null;
+              if (btn && typeof btn.click === "function") btn.click();
+              else el.remove();
+            }
+            invalidateSpatialVisibleFocusablesCache();
+            markJsBackHandled();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return true;
+          };
+          if (closeTopOverlayForBack(document.getElementById("tpSecureContextGuardModal"), "#tpSecureCtxDismissBtn, .btn.close-slate")) return;
+          if (document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")) {
+            if (typeof closePageJumpModalClient === "function") closePageJumpModalClient();
+            invalidateSpatialVisibleFocusablesCache();
+            markJsBackHandled();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          if (document.getElementById("customDialogRoot")?.firstElementChild) {
+            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+            if (typeof closeCustomDialog === "function") closeCustomDialog(null);
+            invalidateSpatialVisibleFocusablesCache();
+            markJsBackHandled();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          if (closeTopOverlayForBack(document.getElementById("tpEmergencyVaultConfigOverlay"), "#tpEmergCancelBtn, .btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpMtprotoLoginModalOverlay"), "#tpLoginCloseBtn, .btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpBotNotStartedModal"), ".btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpVaultOpenBrowserModal"), ".btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpWebCodecHintOverlay"), ".btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpWebStreamPlayerOverlay"), "#tpWebStreamCloseBtn")) return;
+          if (closeTopOverlayForBack(
+            document.getElementById("tpV1KeyringModalOverlay"),
+            "#tpV1KeyringCloseBtn",
+            typeof closeTeleportV1KeyringModalClient === "function" ? closeTeleportV1KeyringModalClient : null
+          )) return;
           const cinemaCtxForBack = getActiveForegroundCinemaContextClient();
           if (cinemaCtxForBack) {
             if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -5077,19 +5153,6 @@
           }
           if (document.getElementById("lightboxRoot")?.firstElementChild) {
             if (typeof closeLightbox === "function") closeLightbox();
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          if (document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")) {
-            if (typeof closePageJumpModalClient === "function") closePageJumpModalClient();
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          if (document.getElementById("customDialogRoot")?.firstElementChild) {
-            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
-            if (typeof closeCustomDialog === "function") closeCustomDialog(null);
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -8469,24 +8532,68 @@
               (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
             );
 
-            // 0. In-App-Web-Player & MTProto-/Notfall-Overlays (höchste z-index-Ebene 999995-999998)
+            // 0. Höchste Dialog- & Guard-Ebene (Confirm/Prompt z-index 100500, SecureContext Guard z-index 999999)
+            const secureCtxGuardOverlay = document.getElementById("tpSecureContextGuardModal");
+            if (secureCtxGuardOverlay) {
+              const dismissGuardBtn = secureCtxGuardOverlay.querySelector("#tpSecureCtxDismissBtn, .btn.close-slate");
+              if (dismissGuardBtn && typeof dismissGuardBtn.click === "function") dismissGuardBtn.click();
+              else secureCtxGuardOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const dialogRoot = document.getElementById("customDialogRoot");
+            if (dialogRoot && dialogRoot.firstElementChild) {
+              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+              if (dialogRoot.querySelector(".page-jump-modal-backdrop") && typeof closePageJumpModalClient === "function") {
+                closePageJumpModalClient();
+              } else if (typeof closeCustomDialog === "function") {
+                closeCustomDialog(null);
+              } else {
+                dialogRoot.innerHTML = "";
+              }
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+
+            // 0b. In-App-Web-Player, Keyring & MTProto-/Notfall-Overlays
             const emergencyCfgOverlay = document.getElementById("tpEmergencyVaultConfigOverlay");
             if (emergencyCfgOverlay) {
-              const cancelBtn = emergencyCfgOverlay.querySelector("#tpEmergCancelBtn");
+              const cancelBtn = emergencyCfgOverlay.querySelector("#tpEmergCancelBtn, .btn.close-slate");
               if (cancelBtn && typeof cancelBtn.click === "function") cancelBtn.click();
               else emergencyCfgOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
             const mtprotoLoginOverlay = document.getElementById("tpMtprotoLoginModalOverlay");
             if (mtprotoLoginOverlay) {
-              const closeLoginBtn = mtprotoLoginOverlay.querySelector("#tpLoginCloseBtn");
+              const closeLoginBtn = mtprotoLoginOverlay.querySelector("#tpLoginCloseBtn, .btn.close-slate");
               if (closeLoginBtn && typeof closeLoginBtn.click === "function") closeLoginBtn.click();
               else mtprotoLoginOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const botNotStartedOverlay = document.getElementById("tpBotNotStartedModal");
+            if (botNotStartedOverlay) {
+              const closeBotBtn = botNotStartedOverlay.querySelector(".btn.close-slate");
+              if (closeBotBtn && typeof closeBotBtn.click === "function") closeBotBtn.click();
+              else botNotStartedOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const openBrowserOverlay = document.getElementById("tpVaultOpenBrowserModal");
+            if (openBrowserOverlay) {
+              const closeBrowserBtn = openBrowserOverlay.querySelector(".btn.close-slate");
+              if (closeBrowserBtn && typeof closeBrowserBtn.click === "function") closeBrowserBtn.click();
+              else openBrowserOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
             const webCodecHintOverlay = document.getElementById("tpWebCodecHintOverlay");
             if (webCodecHintOverlay) {
-              webCodecHintOverlay.remove();
+              const closeHintBtn = webCodecHintOverlay.querySelector(".btn.close-slate");
+              if (closeHintBtn && typeof closeHintBtn.click === "function") closeHintBtn.click();
+              else webCodecHintOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
             const webPlayerOverlay = document.getElementById("tpWebStreamPlayerOverlay");
@@ -8494,6 +8601,14 @@
               const closePlayerBtn = webPlayerOverlay.querySelector("#tpWebStreamCloseBtn");
               if (closePlayerBtn && typeof closePlayerBtn.click === "function") closePlayerBtn.click();
               else webPlayerOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const v1KeyringOverlay = document.getElementById("tpV1KeyringModalOverlay");
+            if (v1KeyringOverlay) {
+              if (typeof closeTeleportV1KeyringModalClient === "function") closeTeleportV1KeyringModalClient();
+              else v1KeyringOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
 
@@ -8521,7 +8636,7 @@
               return markHandled();
             }
 
-            // 2. Höchste Modal-Overlays nach Z-Index (12000 -> 1700 -> 1600 -> 260 -> 240)
+            // 2. Höchste Modal-Overlays nach Z-Index (12000 -> 1700 -> 260 -> 240)
             const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
             if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -8532,18 +8647,6 @@
             if (lbRoot && lbRoot.firstElementChild) {
               if (typeof closeLightbox === "function") closeLightbox();
               else lbRoot.innerHTML = "";
-              return markHandled();
-            }
-            const dialogRoot = document.getElementById("customDialogRoot");
-            if (dialogRoot && dialogRoot.firstElementChild) {
-              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
-              if (dialogRoot.querySelector(".page-jump-modal-backdrop") && typeof closePageJumpModalClient === "function") {
-                closePageJumpModalClient();
-              } else if (typeof closeCustomDialog === "function") {
-                closeCustomDialog(null);
-              } else {
-                dialogRoot.innerHTML = "";
-              }
               return markHandled();
             }
             const spotlight = document.getElementById("personSpotlightOverlayRoot");

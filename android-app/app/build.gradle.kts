@@ -11,6 +11,15 @@ val keystorePass = System.getenv("KEYSTORE_PASSWORD")?.trim().orEmpty()
 val keyAliasEnv = System.getenv("KEY_ALIAS")?.trim().orEmpty()
 val keyPass = System.getenv("KEY_PASSWORD")?.trim().orEmpty()
 val hasReleaseSigning = keystorePath.isNotEmpty() && keystorePass.isNotEmpty() && keyAliasEnv.isNotEmpty() && keyPass.isNotEmpty() && file(keystorePath).exists()
+val requireReleaseSigning = findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true
+if (!hasReleaseSigning) {
+    if (requireReleaseSigning) {
+        throw GradleException("Release-Signing erforderlich (-PrequireReleaseSigning=true), aber KEYSTORE_FILE/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD fehlen oder Keystore existiert nicht.")
+    }
+    if (System.getenv("GITHUB_ACTIONS") == "true") {
+        logger.warn("WARNUNG: GitHub Actions Build ohne Release-Signing-Konfiguration – Release-Build fällt auf Debug-Signatur zurück! Nutze -PrequireReleaseSigning=true zum Erzwingen.")
+    }
+}
 
 android {
     namespace = "com.teleport.app"
@@ -78,7 +87,7 @@ android {
     }
 }
 
-val media3Version = "1.9.0"
+val media3Version = "1.9.4"
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")

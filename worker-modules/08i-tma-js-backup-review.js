@@ -990,9 +990,10 @@
         if (!overlay && document.body) {
           overlay = document.createElement("div");
           overlay.id = "manualNoTmdbConfirmModalOverlay";
-          overlay.style.cssText =
-            "position:fixed;inset:0;z-index:12000;background:rgba(5,6,12,0.84);backdrop-filter:blur(7px);" +
-            "display:flex;align-items:center;justify-content:center;padding:14px;";
+          overlay.className = "tp-overlay-backdrop";
+          overlay.style.zIndex = "12000";
+          overlay.setAttribute("role", "dialog");
+          overlay.setAttribute("aria-modal", "true");
           overlay.addEventListener("click", (ev) => {
             if (ev.target === overlay) closeManualNoTmdbConfirmModalClient();
           });
@@ -1015,18 +1016,18 @@
 
         overlay.style.display = "flex";
         overlay.innerHTML =
-          '<div class="admin-surface-card" style="width:min(95vw,540px);border:1px solid rgba(99,102,241,0.45);border-radius:14px;padding:16px;box-shadow:0 20px 50px rgba(0,0,0,0.65);max-height:92vh;overflow-y:auto">' +
-            '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">' +
-              '<div>' +
+          '<div class="tp-overlay-card is-wide" style="max-width:560px">' +
+            '<div class="tp-overlay-header" style="align-items:flex-start">' +
+              '<div style="min-width:0">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-                  '<span style="font-size:15px;font-weight:900;color:var(--text)">✨ 900M-ID Abgleich-Modal (Manuelle Bestätigung)</span>' +
+                  '<span class="tp-overlay-title">✨ 900M-ID Abgleich-Modal (Manuelle Bestätigung)</span>' +
                   (isQueueActive ? (
-                    '<span style="font-size:10.5px;font-weight:900;padding:2px 8px;border-radius:999px;background:rgba(14,165,233,0.18);color:#0284c7;border:1px solid rgba(14,165,233,0.45)">⚡ Queue-Modus aktiv (' + openQueueTargets.length + ' offen)</span>'
+                    '<span class="tp-overlay-badge">⚡ Queue-Modus aktiv (' + openQueueTargets.length + ' offen)</span>'
                   ) : '') +
                 '</div>' +
-                '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">Erhält eine kollisionsfreie synthetische ID im exklusiven <b>900.000.000+</b> Bereich (überschreibt niemals TMDb-IDs) und aktiviert den Schreibschutz (<code>manual_override = 1</code>).</div>' +
+                '<div style="font-size:11.5px;color:var(--muted);margin-top:3px">Erhält eine kollisionsfreie synthetische ID im exklusiven <b>900.000.000+</b> Bereich (überschreibt niemals TMDb-IDs) und aktiviert den Schreibschutz (<code>manual_override = 1</code>).</div>' +
               '</div>' +
-              '<button type="button" class="btn close-slate" style="padding:4px 9px;font-size:12px" onclick="closeManualNoTmdbConfirmModalClient()">✖</button>' +
+              '<button type="button" class="btn close-slate" style="flex-shrink:0" onclick="closeManualNoTmdbConfirmModalClient()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
             '</div>' +
             '<input id="manualNoTmdbReuseIdInp" type="hidden" value="' + (existingSynthId >= 900000000 ? existingSynthId : 0) + '" />' +
             '<div id="manualNoTmdbLivePreviewBox" style="background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.35);border-radius:8px;padding:8px 10px;margin-bottom:9px;font-size:11.5px">Berechne 900M-ID Vorschau…</div>' +

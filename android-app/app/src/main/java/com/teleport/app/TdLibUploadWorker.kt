@@ -373,26 +373,36 @@ class TdLibUploadWorker(
         val (wakeLock, wifiLock) = acquireUploadWakeAndWifiLocks(applicationContext, spec.jobId)
 
         return try {
+            var lastForegroundUpdateMs = 0L
+            var lastForegroundPart = -1
+            var lastForegroundPhase = ""
             val commitResult = uploader.executeUploadOrMirrorJob(
                 spec = spec,
                 rateLimiter = sharedRateLimiter
             ) { progress ->
                 _liveProgressFlow.value = progress
-                try {
-                    setForeground(
-                        buildApiSafeForegroundInfo(
-                            context = applicationContext,
-                            notificationId = notifId,
-                            title = if (progress.sourceMode == TdLibSinglePassUploader.SourceMode.MODE_B_TELEGRAM_MIRROR) {
-                                "Crypted-Mirror Part ${progress.currentPartIndex}/${progress.totalParts}"
-                            } else {
-                                "TDLib-Upload Part ${progress.currentPartIndex}/${progress.totalParts}"
-                            },
-                            statusText = progress.phase,
-                            progressPercent = progress.percent
+                val nowMs = System.currentTimeMillis()
+                val partOrPhaseChanged = progress.currentPartIndex != lastForegroundPart || progress.phase != lastForegroundPhase
+                if (partOrPhaseChanged || nowMs - lastForegroundUpdateMs >= 1000L) {
+                    lastForegroundUpdateMs = nowMs
+                    lastForegroundPart = progress.currentPartIndex
+                    lastForegroundPhase = progress.phase
+                    try {
+                        setForeground(
+                            buildApiSafeForegroundInfo(
+                                context = applicationContext,
+                                notificationId = notifId,
+                                title = if (progress.sourceMode == TdLibSinglePassUploader.SourceMode.MODE_B_TELEGRAM_MIRROR) {
+                                    "Crypted-Mirror Part ${progress.currentPartIndex}/${progress.totalParts}"
+                                } else {
+                                    "TDLib-Upload Part ${progress.currentPartIndex}/${progress.totalParts}"
+                                },
+                                statusText = progress.phase,
+                                progressPercent = progress.percent
+                            )
                         )
-                    )
-                } catch (_e: Exception) {
+                    } catch (_e: Exception) {
+                    }
                 }
             }
 
@@ -436,18 +446,38 @@ class TdLibUploadWorker(
             // so Result.retry() seamlessly continues from the next unconfirmed 200-MB part!
             Result.retry()
         } catch (floodErr: TdLibManager.TdLibFloodWaitException) {
-            Result.retry()
-        } catch (e: Exception) {
-            // If at least one part was already confirmed in noBackupFilesDir checkpoint, retry seamlessly
-            val existingCp = uploader.loadEncryptedCheckpoint(spec.jobId)
-            if (existingCp != null && existingCp.confirmedChunks.isNotEmpty()) {
+            if (runAttemptCount < 20) {
                 Result.retry()
             } else {
                 Result.failure(
                     Data.Builder()
-                        .putString("error", e.localizedMessage ?: "TDLib-Upload fehlgeschlagen")
+                        .putString("error", floodErr.localizedMessage ?: "TDLib Flood-Wait-Limit überschritten")
                         .build()
                 )
+            }
+        } catch (e: Exception) {
+            val isPermanentError = e is SecurityException ||
+                e is java.io.FileNotFoundException ||
+                e is IllegalArgumentException ||
+                e is IllegalStateException
+            if (isPermanentError) {
+                Result.failure(
+                    Data.Builder()
+                        .putString("error", e.localizedMessage ?: "Permanenter TDLib-Upload-Fehler")
+                        .build()
+                )
+            } else {
+                // If at least one part was already confirmed in noBackupFilesDir checkpoint, retry up to 8 attempts
+                val existingCp = uploader.loadEncryptedCheckpoint(spec.jobId)
+                if (existingCp != null && existingCp.confirmedChunks.isNotEmpty() && runAttemptCount < 8) {
+                    Result.retry()
+                } else {
+                    Result.failure(
+                        Data.Builder()
+                            .putString("error", e.localizedMessage ?: "TDLib-Upload fehlgeschlagen")
+                            .build()
+                    )
+                }
             }
         } finally {
             releaseWakeAndWifiLocks(wakeLock, wifiLock)

@@ -97,6 +97,9 @@ class TeleportLocalCatalogDb(
         try {
             db.enableWriteAheadLogging()
         } catch (_e: Exception) {}
+        try {
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        } catch (_e: Exception) {}
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -963,6 +966,7 @@ class TeleportLocalCatalogDb(
                         rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
                     } catch (_decErr: Exception) {
                         // Skip corrupted/unauthenticated row without crashing sync
+                        continue
                     }
                 } else if (item.optJSONObject("meta") != null) {
                     val metaJson = item.getJSONObject("meta")

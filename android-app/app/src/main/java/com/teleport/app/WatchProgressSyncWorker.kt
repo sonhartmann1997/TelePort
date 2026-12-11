@@ -106,8 +106,8 @@ class WatchProgressSyncWorker(
         val authClient = app.authClient
         val catalogDb = app.catalogDb
 
-        val serverOrigin = ServerConfigStore.getActiveUrl(applicationContext)?.trim()?.trimEnd('/')
-        if (serverOrigin.isNullOrBlank()) {
+        val serverOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(applicationContext))
+        if (serverOrigin.isNullOrBlank() || serverOrigin.contains("teleport.offline.local", ignoreCase = true)) {
             // 0-Worker local mode: SQLite is already updated synchronously
             return@withContext Result.success()
         }

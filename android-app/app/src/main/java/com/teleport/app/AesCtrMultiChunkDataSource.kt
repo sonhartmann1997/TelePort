@@ -105,6 +105,15 @@ class NetworkOfflineException(
     cause: Throwable? = null
 ) : IOException(message, cause)
 
+/**
+ * Thrown when `/api/stream/request-chunk` returns HTTP `410` or `CHUNK_SOURCE_MISSING`.
+ * Treated immediately as a permanent error (0 retries) so backup sources can be tried without delay.
+ */
+class ChunkSourceMissingException(
+    message: String,
+    cause: Throwable? = null
+) : IOException(message, cause)
+
 @UnstableApi
 class AesCtrMultiChunkDataSource(
     private val tdLibManager: TdLibManager,
@@ -734,6 +743,12 @@ class AesCtrMultiChunkDataSource(
             isOpened.set(true)
             transferStarted(dataSpec)
             return 0L
+        }
+
+        if (isFinalChunkTailCached && startPosition >= finalChunkTailStartGlobalOffset) {
+            isOpened.set(true)
+            transferStarted(dataSpec)
+            return bytesRemaining
         }
 
         try {
@@ -1433,6 +1448,8 @@ class AesCtrMultiChunkDataSource(
                                 throw interrupted
                             } catch (botNotStarted: BotChatNotStartedException) {
                                 throw botNotStarted
+                            } catch (missingErr: ChunkSourceMissingException) {
+                                throw missingErr
                             } catch (offlineErr: NetworkOfflineException) {
                                 throw offlineErr
                             } catch (_redeliverErr: Exception) {
@@ -1750,6 +1767,9 @@ class AesCtrMultiChunkDataSource(
         } catch (botNotStarted: BotChatNotStartedException) {
             // 403 Forbidden: Bot-Chat muss zuerst mit /start geöffnet werden -> direkt an PlayerActivity melden!
             throw botNotStarted
+        } catch (missingErr: ChunkSourceMissingException) {
+            // 410 Gone / CHUNK_SOURCE_MISSING: Permanenter Fehler (0 Retries) -> sofort weiterwerfen!
+            throw missingErr
         } catch (bridgeErr: Throwable) {
             workerBridgeError = bridgeErr
         }
@@ -1888,8 +1908,13 @@ class AesCtrMultiChunkDataSource(
             break
         }
 
-        val isBotChatNotStarted = errorCode == "BOT_CHAT_NOT_STARTED" ||
-            (response.statusCode == 403 && errorCode.isEmpty())
+        if (response.statusCode == 410 || errorCode == "CHUNK_SOURCE_MISSING") {
+            throw ChunkSourceMissingException(
+                "CHUNK_SOURCE_MISSING (HTTP ${response.statusCode}) für Chunk ${chunk.index}: $rawBody"
+            )
+        }
+
+        val isBotChatNotStarted = errorCode == "BOT_CHAT_NOT_STARTED"
         if (isBotChatNotStarted) {
             val botUser = parsedJson?.optString("bot_username", "")?.trim().orEmpty()
                 .ifEmpty { tdLibManager.getCachedBotUsername() }

@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -33,6 +34,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Teleport V1 – Native Fire-TV D-Pad Controllable TDLib Authentication Dialog.
@@ -56,6 +58,7 @@ class TdLibLoginDialog(
     private var dialog: Dialog? = null
     private var uiScope: CoroutineScope? = null
     private var stateCollectorJob: Job? = null
+    private var qrRenderJob: Job? = null
 
     private lateinit var titleText: TextView
     private lateinit var subtitleText: TextView
@@ -72,6 +75,7 @@ class TdLibLoginDialog(
     private lateinit var inputFieldLabel: TextView
     private lateinit var primaryEditText: EditText
     private lateinit var primarySubmitBtn: Button
+    private lateinit var backToPhoneBtn: Button
     private lateinit var switchToQrBtn: Button
 
     // BYO Telegram API-ID & API-Hash section (Fire TV D-Pad & Touch friendly)
@@ -111,8 +115,16 @@ class TdLibLoginDialog(
             onDismissed?.invoke()
         }
         dlg.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                dismiss()
+            val isBackOrEscape = keyCode == KeyEvent.KEYCODE_BACK ||
+                keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                keyCode == KeyEvent.KEYCODE_BUTTON_B
+            if (isBackOrEscape && event.action == KeyEvent.ACTION_UP) {
+                if (isManualApiCredsFormOpen && lastRenderedState !is TdLibManager.AuthUiState.WaitingForApiCredentials) {
+                    isManualApiCredsFormOpen = false
+                    renderAuthState(lastRenderedState)
+                } else {
+                    dismiss()
+                }
                 true
             } else {
                 false
@@ -143,6 +155,8 @@ class TdLibLoginDialog(
     }
 
     private fun cleanupScope() {
+        qrRenderJob?.cancel()
+        qrRenderJob = null
         stateCollectorJob?.cancel()
         stateCollectorJob = null
         uiScope?.cancel()
@@ -150,16 +164,27 @@ class TdLibLoginDialog(
     }
 
     private fun buildRootLayout(context: Context): View {
+        val isCompactPhone = context.resources.configuration.smallestScreenWidthDp < 600
+        val screenWidthPx = context.resources.displayMetrics.widthPixels
+
         val scroll = ScrollView(context).apply {
             isFillViewport = true
-            setBackgroundColor(Color.parseColor("#0B0F17"))
+            setBackgroundColor(Color.parseColor("#0B0C0F"))
         }
 
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(32), dp(24), dp(32), dp(24))
+            val horizPad = if (isCompactPhone) dp(16) else dp(32)
+            setPadding(horizPad, dp(20), horizPad, dp(24))
         }
+
+        val cardWidthPx = if (isCompactPhone) {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        } else {
+            minOf(dp(580), (screenWidthPx - dp(64)).coerceAtLeast(dp(320)))
+        }
+        val cardPad = if (isCompactPhone) dp(18) else dp(28)
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -167,12 +192,12 @@ class TdLibLoginDialog(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#151C28"))
-                setStroke(dp(2), Color.parseColor("#2A364F"))
+                setColor(Color.parseColor("#13151A"))
+                setStroke(dp(1), Color.parseColor("#2A3446"))
             }
-            setPadding(dp(28), dp(24), dp(28), dp(24))
+            setPadding(cardPad, dp(22), cardPad, dp(22))
             layoutParams = LinearLayout.LayoutParams(
-                dp(580),
+                cardWidthPx,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
@@ -280,7 +305,7 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
-            background = createFocusableInputBackground(false)
+            background = createFocusableInputStateDrawable()
             setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -288,12 +313,16 @@ class TdLibLoginDialog(
             ).apply {
                 bottomMargin = dp(12)
             }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.background = createFocusableInputBackground(hasFocus)
-            }
         }
 
         primarySubmitBtn = createDpadButton(context, "Weiter", isPrimary = true)
+
+        backToPhoneBtn = createDpadButton(context, "← Telefonnummer ändern", isPrimary = false).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                tdLibManager.switchToPhoneNumberLogin()
+            }
+        }
 
         switchToQrBtn = createDpadButton(context, "Bevorzugt für TV: QR-Code-Login nutzen", isPrimary = false).apply {
             setOnClickListener {
@@ -304,6 +333,7 @@ class TdLibLoginDialog(
         inputSectionContainer.addView(inputFieldLabel)
         inputSectionContainer.addView(primaryEditText)
         inputSectionContainer.addView(primarySubmitBtn)
+        inputSectionContainer.addView(backToPhoneBtn)
         inputSectionContainer.addView(switchToQrBtn)
 
         // 2b. BYO Telegram API-ID & API-Hash Container (WaitingForApiCredentials + Advanced Toggle)
@@ -371,16 +401,13 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
-            background = createFocusableInputBackground(false)
+            background = createFocusableInputStateDrawable()
             setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 bottomMargin = dp(10)
-            }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.background = createFocusableInputBackground(hasFocus)
             }
         }
 
@@ -416,13 +443,10 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
-            background = createFocusableInputBackground(false)
+            background = createFocusableInputStateDrawable()
             setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = dp(8)
-            }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.background = createFocusableInputBackground(hasFocus)
             }
         }
 
@@ -709,9 +733,17 @@ class TdLibLoginDialog(
                 qrSectionContainer.visibility = View.VISIBLE
                 openApiCredsToggleBtn.visibility = View.VISIBLE
 
-                val qrBmp = generateQrBitmap(state.qrLink, dp(240))
-                if (qrBmp != null) {
-                    qrImageView.setImageBitmap(qrBmp)
+                val targetQrLink = state.qrLink
+                val qrSizePx = dp(240)
+                qrRenderJob?.cancel()
+                qrRenderJob = uiScope?.launch {
+                    val qrBmp = withContext(Dispatchers.Default) {
+                        generateQrBitmap(targetQrLink, qrSizePx)
+                    }
+                    val current = lastRenderedState
+                    if (qrBmp != null && current is TdLibManager.AuthUiState.WaitQrCode && current.qrLink == targetQrLink) {
+                        qrImageView.setImageBitmap(qrBmp)
+                    }
                 }
                 switchToPhoneBtn.requestFocus()
             }
@@ -723,6 +755,7 @@ class TdLibLoginDialog(
                 apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
+                backToPhoneBtn.visibility = View.GONE
                 switchToQrBtn.visibility = View.VISIBLE
                 openApiCredsToggleBtn.visibility = View.VISIBLE
 
@@ -744,6 +777,7 @@ class TdLibLoginDialog(
                 apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
+                backToPhoneBtn.visibility = View.VISIBLE
                 switchToQrBtn.visibility = View.VISIBLE
                 openApiCredsToggleBtn.visibility = View.VISIBLE
 
@@ -766,6 +800,7 @@ class TdLibLoginDialog(
                 apiCredentialsSectionContainer.visibility = View.GONE
                 retryBootstrapBtn.visibility = View.GONE
                 inputSectionContainer.visibility = View.VISIBLE
+                backToPhoneBtn.visibility = View.GONE
                 switchToQrBtn.visibility = View.GONE
                 openApiCredsToggleBtn.visibility = View.GONE
 
@@ -826,7 +861,7 @@ class TdLibLoginDialog(
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = createFocusableButtonBackground(isPrimary = isPrimary, hasFocus = false)
+            background = createFocusableButtonStateDrawable(isPrimary = isPrimary)
             setPadding(dp(20), dp(12), dp(20), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -834,39 +869,51 @@ class TdLibLoginDialog(
             ).apply {
                 topMargin = dp(8)
             }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.background = createFocusableButtonBackground(isPrimary = isPrimary, hasFocus = hasFocus)
-                v.scaleX = if (hasFocus) 1.03f else 1.0f
-                v.scaleY = if (hasFocus) 1.03f else 1.0f
-            }
         }
     }
 
-    private fun createFocusableButtonBackground(isPrimary: Boolean, hasFocus: Boolean): GradientDrawable {
-        return GradientDrawable().apply {
+    private fun createFocusableButtonStateDrawable(isPrimary: Boolean): StateListDrawable {
+        val focusedBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(12).toFloat()
-            val fillColor = when {
-                isPrimary && hasFocus -> Color.parseColor("#3B82F6")
-                isPrimary -> Color.parseColor("#2563EB")
-                hasFocus -> Color.parseColor("#334155")
-                else -> Color.parseColor("#1E293B")
-            }
-            val strokeColor = if (hasFocus) Color.parseColor("#38BDF8") else Color.parseColor("#475569")
-            val strokeWidth = if (hasFocus) dp(3) else dp(1)
-            setColor(fillColor)
-            setStroke(strokeWidth, strokeColor)
+            setColor(Color.parseColor(if (isPrimary) "#0EA5E9" else "#334155"))
+            setStroke(dp(3), Color.parseColor(if (isPrimary) "#FFFFFF" else "#38BDF8"))
+        }
+        val pressedBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(Color.parseColor(if (isPrimary) "#0369A1" else "#475569"))
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
+        }
+        val normalBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(Color.parseColor(if (isPrimary) "#0284C7" else "#1E293B"))
+            setStroke(dp(1), Color.parseColor(if (isPrimary) "#38BDF8" else "#334155"))
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressedBg)
+            addState(intArrayOf(android.R.attr.state_focused), focusedBg)
+            addState(intArrayOf(), normalBg)
         }
     }
 
-    private fun createFocusableInputBackground(hasFocus: Boolean): GradientDrawable {
-        return GradientDrawable().apply {
+    private fun createFocusableInputStateDrawable(): StateListDrawable {
+        val focusedBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(10).toFloat()
             setColor(Color.parseColor("#0F172A"))
-            val strokeColor = if (hasFocus) Color.parseColor("#38BDF8") else Color.parseColor("#334155")
-            val strokeWidth = if (hasFocus) dp(3) else dp(1)
-            setStroke(strokeWidth, strokeColor)
+            setStroke(dp(3), Color.parseColor("#38BDF8"))
+        }
+        val normalBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(Color.parseColor("#0F172A"))
+            setStroke(dp(1), Color.parseColor("#334155"))
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focusedBg)
+            addState(intArrayOf(), normalBg)
         }
     }
 

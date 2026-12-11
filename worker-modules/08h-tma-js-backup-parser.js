@@ -2132,34 +2132,34 @@
         const modal = document.getElementById("modalRoot");
         if (!modal) return;
         modal.innerHTML =
-          '<div class="modal-backdrop" onclick="if(event.target===this)closeDetailModal()">' +
-            '<div class="modal" style="max-width:740px;padding:18px">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">' +
-                '<div style="font-size:16px;font-weight:900;color:#0284c7">✂️ How-To: Telegram JSON-Backups über 200 MB splitten & importieren</div>' +
-                '<button class="btn close-slate" onclick="closeDetailModal()">✖ Schließen</button>' +
+          '<div class="tp-overlay-backdrop" style="z-index:250" onclick="if(event.target===this)closeDetailModal()">' +
+            '<div class="tp-overlay-card is-wide" role="dialog" aria-modal="true" aria-label="How-To: Telegram JSON-Backups über 200 MB">' +
+              '<div class="tp-overlay-header">' +
+                '<div class="tp-overlay-title-wrap">' +
+                  '<div class="tp-overlay-title">✂️ How-To: Telegram JSON-Backups (200 MB+)</div>' +
+                  '<div class="tp-overlay-subtitle">Große Exporte sicher im Browser stream-slicen oder per CLI aufteilen</div>' +
+                '</div>' +
+                '<button type="button" id="howToLargeJsonCloseBtn" class="btn close-slate" onclick="closeDetailModal()">✕ Schließen</button>' +
               '</div>' +
               '<div style="font-size:12.5px;color:var(--text);line-height:1.55;display:flex;flex-direction:column;gap:12px">' +
-                '<div class="admin-sub-box" style="border-color:rgba(14,165,233,0.35);padding:12px">' +
-                  '<b style="color:var(--text)">1. Warum 200 MB+ Dateien besondere Verarbeitung brauchen:</b><br/>' +
-                  'Große Telegram-Gruppen enthalten oft hunderttausende Textnachrichten. ' +
-                  'Unser integrierter <b>2 MB Browser-Stream-Slicer (<code>File.slice()</code>)</b> liest auch 500 MB+ Dateien stückweise im Browser aus, bewahrt automatisch die <b>2 Nachrichten über jedem Video (Steckbrief-Kontext)</b> und teilt alles in <b>250er Video-Chunks</b> auf.' +
+                '<div class="tp-keyring-section is-sky">' +
+                  '<div class="tp-keyring-section-title" style="color:var(--accent)">1. Warum 200 MB+ Dateien besondere Verarbeitung brauchen</div>' +
+                  '<div class="tp-keyring-section-desc">Große Telegram-Gruppen enthalten oft hunderttausende Textnachrichten. Unser integrierter <b>2 MB Browser-Stream-Slicer (<code>File.slice()</code>)</b> liest auch 500 MB+ Dateien stückweise im Browser aus, bewahrt automatisch die <b>2 Nachrichten über jedem Video (Steckbrief-Kontext)</b> und teilt alles in <b>250er Video-Chunks</b> auf.</div>' +
                 '</div>' +
-                '<div class="admin-sub-box" style="border-color:rgba(16,185,129,0.35);padding:12px">' +
-                  '<b style="color:#10b981">2. Optimaler Export in Telegram Desktop (ohne Video-Dateien herunterzuladen):</b><br/>' +
-                  '1. Gruppe/Kanal in Telegram Desktop öffnen ➔ <b>⋮ ➔ Chatverlauf exportieren</b>.<br/>' +
-                  '2. <b>Alle Haken bei Medien (Fotos, Videos, Sprachnachrichten) deaktivieren</b> – es werden nur die Dateinamen & Captions benötigt!<br/>' +
-                  '3. Format auf <b>Maschinenlesbares JSON (<code>result.json</code>)</b> stellen und hier im Backup-Tab auswählen.' +
+                '<div class="tp-keyring-section is-emerald">' +
+                  '<div class="tp-keyring-section-title" style="color:#10b981">2. Optimaler Export in Telegram Desktop (ohne Video-Downloads)</div>' +
+                  '<div class="tp-keyring-section-desc">1. Gruppe/Kanal in Telegram Desktop öffnen ➔ <b>⋮ ➔ Chatverlauf exportieren</b>.<br/>2. <b>Alle Haken bei Medien (Fotos, Videos, Sprachnachrichten) deaktivieren</b> – es werden nur Dateinamen & Captions benötigt!<br/>3. Format auf <b>Maschinenlesbares JSON (<code>result.json</code>)</b> stellen und hier im Backup-Tab auswählen.</div>' +
                 '</div>' +
-                '<div class="admin-sub-box" style="border-color:rgba(245,158,11,0.35);padding:12px">' +
+                '<div class="tp-keyring-section is-amber">' +
                   '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-                    '<b style="color:#f59e0b">3. Optionales Terminal-Kommando (jq / Python 3) für 1 GB+ Backups:</b>' +
-                    '<div style="display:flex;gap:6px">' +
-                      '<button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="copyHowToSnippetClient(\\'jq\\')">📋 jq kopieren</button>' +
-                      '<button type="button" class="btn amber" style="padding:3px 9px;font-size:11px" onclick="copyHowToSnippetClient(\\'py\\')">📋 Python-Splitter kopieren</button>' +
+                    '<div class="tp-keyring-section-title" style="color:#f59e0b;margin:0">3. Optionales Terminal-Kommando (jq / Python 3) für 1 GB+ Backups</div>' +
+                    '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                      '<button type="button" class="btn" style="padding:4px 10px;font-size:11px" onclick="copyHowToSnippetClient(\\'jq\\')">📋 jq kopieren</button>' +
+                      '<button type="button" class="btn amber" style="padding:4px 10px;font-size:11px" onclick="copyHowToSnippetClient(\\'py\\')">📋 Python-Splitter kopieren</button>' +
                     '</div>' +
                   '</div>' +
-                  '<pre id="howToJqCodeEl" class="admin-code-pill" style="padding:8px;border-radius:6px;overflow-x:auto;font-size:11px;color:#0284c7;margin-top:6px;white-space:pre-wrap"></pre>' +
-                  '<pre id="howToPyCodeEl" class="admin-code-pill" style="padding:8px;border-radius:6px;overflow-x:auto;font-size:11px;color:#10b981;margin-top:6px;white-space:pre"></pre>' +
+                  '<pre id="howToJqCodeEl" class="admin-code-pill" style="padding:8px;border-radius:8px;overflow-x:auto;font-size:11px;color:var(--accent);margin:0;white-space:pre-wrap"></pre>' +
+                  '<pre id="howToPyCodeEl" class="admin-code-pill" style="padding:8px;border-radius:8px;overflow-x:auto;font-size:11px;color:#10b981;margin:0;white-space:pre"></pre>' +
                 '</div>' +
               '</div>' +
             '</div>' +
@@ -2169,6 +2169,14 @@
         const pyEl = document.getElementById("howToPyCodeEl");
         if (jqEl) jqEl.textContent = snippets.jqCmd;
         if (pyEl) pyEl.textContent = snippets.pyCmd;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+        if (typeof focusSpatialElement === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+          setTimeout(() => {
+            const closeBtn = document.getElementById("howToLargeJsonCloseBtn");
+            if (closeBtn) focusSpatialElement(closeBtn);
+          }, 40);
+        }
       }
 
       const BACKUP_CHECKPOINT_STORAGE_KEY = "tma_backup_import_checkpoint_v1";

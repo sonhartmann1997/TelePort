@@ -1434,7 +1434,7 @@
             ) : '';
 
             completeAutoFillHtml =
-              '<div style="margin-bottom:14px;padding:12px;border-radius:12px;background:linear-gradient(135deg,rgba(14,165,233,0.12),rgba(15,23,42,0.85));border:1px solid rgba(56,189,248,0.38)">' +
+              '<div class="tp-v1-inline-card is-accent" style="margin-bottom:14px">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
                   '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">' +
                     '<span class="flix-version-badge" style="background:linear-gradient(135deg,#0284c7,#4338ca);border-color:#7dd3fc;color:#fff">' + uiIcoClient("sparkles", "ui-ico-xs") + 'Komplette Staffel-Ansicht (Auto-Fill Standard)</span>' +
@@ -1442,7 +1442,7 @@
                     (autoFilledCount > 0 ? '<span class="ep-autofill-badge">' + uiIcoClient("sync", "ui-ico-xs") + autoFilledCount + ' Folge' + (autoFilledCount === 1 ? '' : 'n') + ' aus Alternativ-Version ergänzt</span>' : '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.45);color:#6ee7b7">' + uiIcoClient("check", "ui-ico-xs") + 'Alle Folgen in ' + esc(dominantProfile) + '</span>') +
                   '</div>' +
                 '</div>' +
-                '<div style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px">' +
+                '<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">' +
                   'Zeigt dir immer alle verfügbaren Folgen durchgehend an. Falls einzelne Episoden in <b>' + esc(dominantProfile) + '</b> fehlen, werden sie automatisch mit einer anderen vorhandenen Version aufgefüllt und direkt mit ihrer jeweiligen Qualität gekennzeichnet.' +
                 '</div>' +
                 profileSwitcherHtml +
@@ -1459,7 +1459,7 @@
           '</div>' +
           seasonFilterBarHtml +
           completeAutoFillHtml +
-          '<div class="ui-inline" style="font-size:11.5px;color:#94a3b8;margin-bottom:8px;font-weight:700">' +
+          '<div class="ui-inline" style="font-size:11.5px;color:var(--muted);margin-bottom:8px;font-weight:700">' +
             uiIcoClient("folder", "ui-ico-xs") + 'Einzelne Schnittfassungen &amp; Qualitäts-Gruppen im Detail:' +
           '</div>' +
           Array.from(groupsMap.entries()).map(([vLabel, filesList]) => {
@@ -1469,7 +1469,7 @@
               if (sa !== sb) return sa - sb;
               return Number(a.episode_number ?? 1) - Number(b.episode_number ?? 1);
             });
-            return '<div style="margin-bottom:12px;padding:11px;border-radius:11px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2)">' +
+            return '<div class="tp-v1-inline-card" style="margin-bottom:12px">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
                 '<span class="flix-version-badge">' + uiIcoClient(vLabel.includes("RAR") ? "box" : "film", "ui-ico-xs") + esc(vLabel) + '</span>' +
                 '<span class="stream-meta-pill">' + sortedGroupFiles.length + (type === 's' ? (' Folge' + (sortedGroupFiles.length === 1 ? '' : 'n')) : (' Datei' + (sortedGroupFiles.length === 1 ? '' : 'en'))) + '</span>' +
@@ -2630,26 +2630,26 @@
 
         hud.style.display = "block";
         hud.innerHTML =
-          '<div style="pointer-events:auto;background:rgba(15,23,42,0.95);backdrop-filter:blur(12px);border:1px solid ' + borderColor + ';border-radius:12px;padding:10px 12px;box-shadow:0 12px 32px rgba(0,0,0,0.65);font-variant-numeric:tabular-nums">' +
+          '<div class="tp-antispam-hud-card" style="border-color:' + borderColor + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">' +
               '<div style="font-size:12px;font-weight:800;color:' + accentColor + ';display:flex;align-items:center;gap:6px">' +
                 '<span>' + statusTitle + '</span>' +
               '</div>' +
               '<div style="display:flex;align-items:center;gap:6px">' +
-                '<span style="font-size:11px;font-weight:800;color:#f8fafc;background:rgba(255,255,255,0.1);padding:2px 7px;border-radius:6px">ETA ' + etaSec + 's</span>' +
+                '<span class="tp-overlay-badge" style="padding:2px 7px;font-size:11px">ETA ' + etaSec + 's</span>' +
                 (qCount > 0 ? '<button type="button" class="btn green" style="padding:2px 7px;font-size:10.5px" onclick="triggerAntiSpamQueueDrainClient(true)" title="Fällige Jobs sofort zustellen">▶️ Drain</button>' : '') +
               '</div>' +
             '</div>' +
-            '<div style="height:5px;border-radius:999px;background:rgba(255,255,255,0.1);overflow:hidden;margin-bottom:6px">' +
-              '<div style="height:100%;width:' + progressPct + '%;background:' + accentColor + ';transition:width 0.3s ease"></div>' +
+            '<div style="height:5px;border-radius:999px;background:var(--border-subtle,rgba(148,163,184,0.2));overflow:hidden;margin-bottom:6px">' +
+              '<div style="height:100%;width:' + progressPct + '%;background:' + accentColor + '"></div>' +
             '</div>' +
             (firstJob ? (
-              '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#cbd5e1;gap:8px">' +
-                '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🎬 Pos. #1: <b style="color:#fff">' + esc(firstJob.title) + '</b> (' + esc(firstJob.quality) + ') ➔ <code>' + esc(firstJob.chatId) + '</code></span>' +
-                '<span style="color:#94a3b8;font-size:10.5px;white-space:nowrap">' + esc(firstJob.reason) + '</span>' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);gap:8px">' +
+                '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🎬 Pos. #1: <b style="color:var(--text)">' + esc(firstJob.title) + '</b> (' + esc(firstJob.quality) + ') ➔ <code>' + esc(firstJob.chatId) + '</code></span>' +
+                '<span style="color:var(--muted);font-size:10.5px;white-space:nowrap">' + esc(firstJob.reason) + '</span>' +
               '</div>'
             ) : (
-              '<div style="font-size:10.5px;color:#94a3b8">Global: ' + (snap.gauges?.globalPerSec?.used || 0) + '/25 Sek. • Gruppe: ' + (snap.gauges?.groupPerMin?.used || 0) + '/18 Min. • Abgearbeitet: ' + (snap.stats?.totalDrained || 0) + '</div>'
+              '<div style="font-size:10.5px;color:var(--muted)">Global: ' + (snap.gauges?.globalPerSec?.used || 0) + '/25 Sek. • Gruppe: ' + (snap.gauges?.groupPerMin?.used || 0) + '/18 Min. • Abgearbeitet: ' + (snap.stats?.totalDrained || 0) + '</div>'
             )) +
           '</div>';
       }
@@ -3045,31 +3045,55 @@
         if (existing) existing.remove();
         const overlay = document.createElement("div");
         overlay.id = "tpWebCodecHintOverlay";
+        overlay.className = "tp-overlay-backdrop";
+        overlay.style.zIndex = "10060";
         overlay.setAttribute("role", "dialog");
         overlay.setAttribute("aria-modal", "true");
-        overlay.style.cssText = "position:fixed;inset:0;z-index:10060;background:rgba(2,6,23,0.82);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:18px";
         const card = document.createElement("div");
-        card.style.cssText = "max-width:440px;width:100%;background:linear-gradient(180deg,#0f172a,#020617);border:1px solid rgba(245,158,11,0.45);border-radius:14px;padding:18px 20px;color:#e2e8f0;box-shadow:0 20px 50px rgba(0,0,0,0.65)";
+        card.className = "tp-overlay-card is-warn";
+        const header = document.createElement("div");
+        header.className = "tp-overlay-header";
         const heading = document.createElement("div");
-        heading.style.cssText = "font-size:15px;font-weight:800;color:#fbbf24;margin-bottom:8px";
+        heading.className = "tp-overlay-title";
         heading.textContent = "📺 Hinweis für Web-Player" + (mediaTitle ? (" · " + String(mediaTitle)) : "");
+        const headerCloseBtn = document.createElement("button");
+        headerCloseBtn.type = "button";
+        headerCloseBtn.className = "btn close-slate";
+        headerCloseBtn.style.cssText = "padding:5px 10px;font-size:12px";
+        headerCloseBtn.innerHTML = uiIcoClient("x", "ui-ico-xs") + "<span>Schließen</span>";
+        headerCloseBtn.setAttribute("aria-label", "Hinweis schließen");
+        const onEsc = (ev) => {
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeOverlay();
+          }
+        };
+        const closeOverlay = () => {
+          window.removeEventListener("keydown", onEsc);
+          overlay.remove();
+        };
+        headerCloseBtn.addEventListener("click", closeOverlay);
+        window.addEventListener("keydown", onEsc);
+        header.appendChild(heading);
+        header.appendChild(headerCloseBtn);
+
         const body = document.createElement("div");
-        body.style.cssText = "font-size:13px;line-height:1.5;color:#cbd5e1;margin-bottom:16px";
+        body.className = "tp-overlay-desc";
         body.textContent = cleanMsg;
         const btnRow = document.createElement("div");
-        btnRow.style.cssText = "display:flex;justify-content:flex-end;gap:8px";
+        btnRow.className = "tp-overlay-actions";
         const closeBtn = document.createElement("button");
         closeBtn.type = "button";
         closeBtn.className = "btn blue";
         closeBtn.style.cssText = "padding:8px 14px;font-size:12.5px;font-weight:700";
         closeBtn.textContent = "Verstanden";
-        closeBtn.addEventListener("click", () => overlay.remove());
+        closeBtn.addEventListener("click", closeOverlay);
         btnRow.appendChild(closeBtn);
-        card.appendChild(heading);
+        card.appendChild(header);
         card.appendChild(body);
         card.appendChild(btnRow);
         overlay.appendChild(card);
-        overlay.addEventListener("click", (ev) => { if (ev.target === overlay) overlay.remove(); });
+        overlay.addEventListener("click", (ev) => { if (ev.target === overlay) closeOverlay(); });
         document.body.appendChild(overlay);
         try { closeBtn.focus({ preventScroll: true }); } catch (_e) {}
       }
@@ -3960,7 +3984,7 @@
           btnEl.disabled = true;
           btnEl.innerHTML = '<span>⏳ Lade Qualitäten...</span>';
         }
-        mount.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.28)">⏳ Entschlüssele verfügbare TelePort V1-Quellen...</div>';
+        mount.innerHTML = '<div class="tp-v1-inline-card is-accent" style="font-size:12px;color:var(--muted);padding:8px 10px">⏳ Entschlüssele verfügbare TelePort V1-Quellen...</div>';
         try {
           const v1Res = await resolveTelePortV1PlaySourcesClient("m", tmdbId, 0, 0, {});
           if (!v1Res || v1Res.ok === false) {
@@ -3983,8 +4007,8 @@
             const resLbl = String(src.resolution || "1080p").trim() || "1080p";
             const isEnc = src.stream_enc === "aes-256-ctr";
             const encBadgeHtml = isEnc
-              ? '<span style="font-size:10.5px;font-weight:800;padding:1px 7px;border-radius:5px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.38)">🔐 E2E (aes-256-ctr)</span>'
-              : '<span style="font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:5px;background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3)">🔓 Passthrough (stream_enc: null)</span>';
+              ? '<span class="tp-overlay-badge is-ok" style="padding:1px 7px;font-size:10.5px">E2E (aes-256-ctr)</span>'
+              : '<span class="stream-meta-pill" style="font-size:10.5px">Passthrough</span>';
             const codecLbl = String(src.codec || "").trim();
             const hdrLbl = String(src.hdr || "").trim();
             const langLbl = Array.isArray(src.languages) && src.languages.length > 0 ? src.languages.join(", ").toUpperCase() : "";
@@ -4011,9 +4035,9 @@
             '</div>';
           }).join("");
           mount.innerHTML =
-            '<div style="padding:9px 10px;border-radius:10px;background:rgba(15,23,42,0.62);border:1px solid rgba(56,189,248,0.32)">' +
+            '<div class="tp-v1-inline-card is-accent">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px">' +
-                '<span style="font-size:11.5px;font-weight:800;color:#7dd3fc">🎞️ Verfügbare TelePort V1-Qualitäten (' + sourcesList.length + ')</span>' +
+                '<span class="ui-inline" style="font-size:12px;font-weight:800;color:var(--accent-primary,#38bdf8)">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Verfügbare TelePort V1-Qualitäten (' + sourcesList.length + ')</span></span>' +
                 '<button type="button" class="ep-ghost-btn" onclick="const m=document.getElementById(\\'tpV1MovieQualitiesMount\\');if(m)m.innerHTML=\\'\\';" title="Qualitätsliste ausblenden">✕ Ausblenden</button>' +
               '</div>' +
               '<div class="stream-flat-list">' + rowsHtml + '</div>' +

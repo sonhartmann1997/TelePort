@@ -11,6 +11,8 @@ on:
     branches:
       - main
       - master
+    tags:
+      - "v*"
     paths:
       - "android-app/app/**"
       - "android-app/build.gradle.kts"
@@ -22,12 +24,17 @@ on:
       - ".github/workflows/build-android-apk.yml"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-android-apk
+  cancel-in-progress: false
 
 jobs:
   guard:
     name: V1 Security, Secret-Scan & Contract Prebuild Guard
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -99,6 +106,9 @@ jobs:
     name: Unit-Tests, Universal APK Build & 16-KB Alignment Check
     needs: guard
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -109,6 +119,8 @@ jobs:
         env:
           INPUT_VERSION: ${{ github.event.inputs.apk_version }}
           REPO: ${{ github.repository }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           SOURCE_HASH="$(
             {
@@ -131,7 +143,7 @@ jobs:
 
           CLEAN_INPUT="$(printf '%s' "$INPUT_VERSION" | tr -cd '0-9A-Za-z._-')"
 
-          if [ -z "$CLEAN_INPUT" ] && [ -n "$PREV_HASH" ] && [ "$PREV_HASH" = "$SOURCE_HASH" ]; then
+          if [ "$IS_RELEASE_TAG" != "true" ] && [ -z "$CLEAN_INPUT" ] && [ -n "$PREV_HASH" ] && [ "$PREV_HASH" = "$SOURCE_HASH" ]; then
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             echo "version_name=${PREV_VER:-1.0.0}" >> "$GITHUB_OUTPUT"
             echo "version_code=${PREV_CODE}" >> "$GITHUB_OUTPUT"
@@ -147,6 +159,9 @@ jobs:
 
           if [ -n "$CLEAN_INPUT" ]; then
             NEXT_VER="$CLEAN_INPUT"
+          elif [ "$IS_RELEASE_TAG" = "true" ]; then
+            NEXT_VER="$(printf '%s' "${REF_NAME#v}" | tr -cd '0-9A-Za-z._-')"
+            NEXT_VER="${NEXT_VER:-1.0.0}"
           else
             NEXT_PATCH="$(printf '%s' "$PREV_VER" | node -e 'const fs=require("fs");const v=fs.readFileSync(0,"utf8").trim().replace(/^v/i,"");const m=v.match(/^(\d+)\.(\d+)\.(\d+)$/);if(m){process.stdout.write(m[1]+"."+m[2]+"."+(parseInt(m[3],10)+1))}else{process.stdout.write("1.0.1")}')"
             NEXT_VER="$NEXT_PATCH"
@@ -185,7 +200,8 @@ jobs:
         working-directory: android-app
         shell: bash
         run: |
-          if [ -x "./gradlew" ]; then
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
             ./gradlew testDebugUnitTest --no-daemon
           else
             gradle testDebugUnitTest --no-daemon
@@ -196,19 +212,22 @@ jobs:
         id: keystore
         shell: bash
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/teleport-release.jks"
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            umask 077
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/teleport-release.jks"
+            test -s "$RUNNER_TEMP/teleport-release.jks"
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "keystore_file=$RUNNER_TEMP/teleport-release.jks" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "keystore_file=" >> "$GITHUB_OUTPUT"
-            echo "::notice::Keine Release-Keystore-Secrets hinterlegt – baue signierte Debug-APK als Fallback. Für nahtlose Updates ohne Neuinstallation hinterlege ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS und ANDROID_KEY_PASSWORD."
+            echo "::notice::Keine Release-Keystore-Secrets hinterlegt – Debug-Fallback nur außerhalb von Release-Tags."
           fi
 
       - name: Build Universal APK (Mobile, Android TV & Fire TV)
@@ -218,16 +237,22 @@ jobs:
           APK_VERSION_NAME: ${{ steps.apkver.outputs.version_name }}
           APK_VERSION_CODE: ${{ steps.apkver.outputs.version_code }}
           APK_SOURCE_HASH: ${{ steps.apkver.outputs.source_hash }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
           KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           GRADLE_CMD="gradle"
-          if [ -x "./gradlew" ]; then
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
             GRADLE_CMD="./gradlew"
           fi
-          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+          if [ "$IS_RELEASE_TAG" = "true" ]; then
+            $GRADLE_CMD assembleRelease -PrequireReleaseSigning=true --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk ../TelePort-Universal.apk
+          elif [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
             $GRADLE_CMD assembleRelease --no-daemon
             cp app/build/outputs/apk/release/app-release.apk ../TelePort-Universal.apk
           else

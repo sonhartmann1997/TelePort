@@ -4187,6 +4187,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         };
       }
 
+      const isChunkSourceMissing =
+        (tgHttpStatus === 400 || Number(tgData?.error_code) === 400) &&
+        /message to copy not found|MESSAGE_ID_INVALID/i.test(tgDescription);
+
+      if (isChunkSourceMissing) {
+        return {
+          ok: false,
+          status: 410,
+          payload: {
+            ok: false,
+            error: "CHUNK_SOURCE_MISSING",
+          },
+        };
+      }
+
       const deliveredBotMsgId = Number(tgData?.result?.message_id || 0);
       if (!tgData?.ok || deliveredBotMsgId <= 0) {
         return {
@@ -4485,12 +4500,29 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   return null;
 }
 
+const TP_V1_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+let tpV1LastCleanupAtMs = 0;
+
 async function runTeleportV1ScheduledTick(event, env, ctx) {
   void event;
   void ctx;
+  const now = Date.now();
+  if (tpV1LastCleanupAtMs > 0 && now - tpV1LastCleanupAtMs < TP_V1_CLEANUP_INTERVAL_MS) {
+    return;
+  }
   const rawDb = await tpV1GetReadyDb(env);
   if (!rawDb) return;
-  const now = Date.now();
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const meta = await rawDb
+      .prepare("SELECT last_cleanup_at FROM system_meta WHERE id = 1")
+      .first();
+    const persistedLast = Number(meta?.last_cleanup_at || 0);
+    if (persistedLast > 0 && now - persistedLast < TP_V1_CLEANUP_INTERVAL_MS) {
+      tpV1LastCleanupAtMs = persistedLast;
+      return;
+    }
+  } catch {}
   try {
     await d1BatchChunked(rawDb, [
       rawDb
@@ -4504,7 +4536,11 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
         .bind(now),
       rawDb
         .prepare("DELETE FROM active_delivery_chunks WHERE last_used_at < ?1")
-        .bind(now - 7 * 24 * 60 * 60 * 1000),
+        .bind(now - TP_V1_CLEANUP_INTERVAL_MS),
+      rawDb
+        .prepare("UPDATE system_meta SET last_cleanup_at = ?1 WHERE id = 1")
+        .bind(now),
     ]);
+    tpV1LastCleanupAtMs = now;
   } catch {}
 }

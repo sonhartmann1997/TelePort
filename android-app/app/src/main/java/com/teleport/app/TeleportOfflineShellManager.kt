@@ -122,8 +122,8 @@ class TeleportOfflineShellManager(
                     target.writeBytes(bytes)
                     tmp.delete()
                 }
-                // Prune outdated content-hashed versions sharing the same prefix (tma-app.*, tma-style.*, tma-crypto.*)
-                val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.")
+                // Prune outdated content-hashed versions sharing the same prefix
+                val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.", "tma-admin.", "tma-admin-v1.")
                 val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
                 if (matchedPrefix != null) {
                     assetsDir.listFiles()?.forEach { existing ->
@@ -196,7 +196,12 @@ class TeleportOfflineShellManager(
         val scheme = (uri.scheme ?: "").lowercase()
         if (scheme != "https") return null
 
-        // 1. NEVER intercept or block external image origins (https://image.tmdb.org, https://i.ytimg.com)
+        // 1. Intercept TMDB posters via TeleportImageCache (Referer stripped + disk-cached) BEFORE origin check
+        if (urlStr.startsWith("https://image.tmdb.org/", ignoreCase = true)) {
+            return TeleportImageCache.interceptTmdbPosterForWebView(appContext, urlStr)
+        }
+
+        // 2. NEVER intercept or block other external origins (e.g. https://i.ytimg.com)
         val effectiveOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
         val reqOrigin = ServerConfigStore.extractOrigin(urlStr) ?: return null
         if (reqOrigin != effectiveOrigin) return null
