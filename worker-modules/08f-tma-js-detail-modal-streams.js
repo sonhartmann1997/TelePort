@@ -686,7 +686,7 @@
                 '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' + primaryPlayBtnHtml + '</button>' +
                 '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
                 '<button type="button" class="detail-btn-glass" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht" aria-label="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="sticky-btn-label">Übersicht</span></button>' +
-                '<button type="button" class="detail-btn-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+                '<button type="button" class="btn close-slate tp-close-btn is-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
               '</div>' +
             '</div>' +
 
@@ -1023,6 +1023,9 @@
         }
         state.openedFromRandom = Boolean(window._openingViaRandomDice);
         window._openingViaRandomDice = false;
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
         if (typeof hideTmaMobileKeyboardClient === "function") {
           hideTmaMobileKeyboardClient();
         }
@@ -1557,9 +1560,9 @@
           }
           const posters = Array.isArray(r?.posters) ? r.posters : [];
           liveBox.innerHTML =
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
+            '<div class="tp-subbox-header">' +
               '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text)">' + uiIcoClient("image", "ui-ico-sm") + 'Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
-              '<button type="button" class="btn close-slate" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\'">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
+              '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="if(typeof closeOpenDetailSubPanelClient===\\'function\\'){closeOpenDetailSubPanelClient();}else{document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\';}" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
               '<input id="customPosterUrlInp" class="tma-input" placeholder="Eigene Bild-URL (https://...jpg/png) oder TMDb /path.jpg" style="flex:1;min-width:210px;padding:6px 9px;border-color:rgba(168,85,247,0.4);font-size:12px" />' +
@@ -1747,9 +1750,9 @@
         ) : '';
 
         box.innerHTML =
-          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">' +
+          '<div class="tp-subbox-header">' +
             '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#38bdf8">' + uiIcoClient("sync", "ui-ico-sm") + '<span>Folge oder Titel neu zuordnen</span></div>' +
-            '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:11px" onclick="document.getElementById(\\'modalRemapMediaBox\\').style.display=\\'none\\'">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="if(typeof closeOpenDetailSubPanelClient===\\'function\\'){closeOpenDetailSubPanelClient();}else{document.getElementById(\\'modalRemapMediaBox\\').style.display=\\'none\\';}" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
           '</div>' +
           activeSourceBannerHtml +
           filesMetaHtml +
@@ -2019,21 +2022,21 @@
         if (!showPanel) return '';
         const topicMode = prefs.topicRoutingMode || "off";
         return '<div id="detailDeliveryPopoverEl" class="detail-delivery-popover">' +
-          '<div class="detail-delivery-popover-head">' +
+          '<div class="detail-delivery-popover-head tp-subbox-header">' +
             '<span class="ui-inline" style="font-size:11.5px;font-weight:800;color:#7dd3fc">' + uiIcoClient("send", "ui-ico-xs") + '<span>Versandziel &amp; Optionen</span></span>' +
-            '<button type="button" class="btn close-slate ui-inline" style="padding:2px 8px;font-size:10.5px" onclick="toggleModalDeliveryConfigBoxClient()">' + uiIcoClient("check", "ui-ico-xs") + '<span>Fertig</span></button>' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="toggleModalDeliveryConfigBoxClient()" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
           '</div>' +
           '<div class="detail-delivery-popover-row">' +
             '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700"><span>Senden an:</span></span>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'dm' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'dm\\')" title="An privaten Bot-Chat senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Chat</span></button>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'group' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'group\\')" title="In eigene Telegram-Gruppe senden">' + uiIcoClient("users", "ui-ico-xs") + '<span>Gruppe</span></button>' +
-            '<button type="button" class="delivery-pill-btn ' + (mode === 'custom_bot' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'custom_bot\\')" title="Über eigenen Bot senden">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
+            '<button type="button" data-deliv-focus-id="mode_dm" class="delivery-pill-btn ' + (mode === 'dm' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'dm\\')" title="An privaten Bot-Chat senden">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Chat</span></button>' +
+            '<button type="button" data-deliv-focus-id="mode_group" class="delivery-pill-btn ' + (mode === 'group' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'group\\')" title="In eigene Telegram-Gruppe senden">' + uiIcoClient("users", "ui-ico-xs") + '<span>Gruppe</span></button>' +
+            '<button type="button" data-deliv-focus-id="mode_custom_bot" class="delivery-pill-btn ' + (mode === 'custom_bot' ? 'active' : '') + '" onclick="switchModalDeliveryModeClient(\\'custom_bot\\')" title="Über eigenen Bot senden">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
           '</div>' +
           '<div class="detail-delivery-popover-row">' +
             '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Auto-Themen:</span></span>' +
-            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus</span></button>' +
-            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch Filme & Serien als Themen an">' + uiIcoClient("film", "ui-ico-xs") + '<span>/</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Typ</span></button>' +
-            '<button type="button" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in Filme, jede Serie bekommt automatisch ihr eigenes Thema">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie</span></button>' +
+            '<button type="button" data-deliv-focus-id="topic_off" class="delivery-pill-btn ' + (topicMode === 'off' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'off\\')" title="Keine automatischen Themen (Hauptchat oder manuelle Topic-ID)">' + uiIcoClient("radio_off", "ui-ico-xs") + '<span>Aus</span></button>' +
+            '<button type="button" data-deliv-focus-id="topic_by_type" class="delivery-pill-btn ' + (topicMode === 'by_type' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'by_type\\')" title="Legt automatisch Filme & Serien als Themen an">' + uiIcoClient("film", "ui-ico-xs") + '<span>/</span>' + uiIcoClient("tv", "ui-ico-xs") + '<span>Typ</span></button>' +
+            '<button type="button" data-deliv-focus-id="topic_per_series" class="delivery-pill-btn ' + (topicMode === 'per_series' ? 'active' : '') + '" onclick="switchTopicRoutingModeClient(\\'per_series\\')" title="Filme in Filme, jede Serie bekommt automatisch ihr eigenes Thema">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Pro Serie</span></button>' +
           '</div>' +
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">' +
             '<div>' +
@@ -2059,9 +2062,9 @@
           ((typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) ? (
             '<div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-weight:700">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Nach dem Senden:</span></span>' +
-              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Öffnen &amp; Minimieren</span></button>' +
-              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
-              '<button type="button" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In App bleiben</span></button>' +
+              '<button type="button" data-deliv-focus-id="after_open_minimize" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_minimize' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_minimize\\')" title="Öffnet die gesendete Nachricht/den Chat und minimiert die Mini-App">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Öffnen &amp; Minimieren</span></button>' +
+              '<button type="button" data-deliv-focus-id="after_open_close" class="delivery-pill-btn ' + (prefs.afterSendAction === 'open_close' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'open_close\\')" title="Öffnet den Chat und schließt die Mini-App vollständig">' + uiIcoClient("x", "ui-ico-xs") + '<span>Schließen</span></button>' +
+              '<button type="button" data-deliv-focus-id="after_stay" class="delivery-pill-btn ' + (prefs.afterSendAction === 'stay' ? 'active' : '') + '" onclick="switchAfterSendActionClient(\\'stay\\')" title="In der Mini-App bleiben (mit Button zum Öffnen im Hinweis)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In App bleiben</span></button>' +
             '</div>'
           ) : '') +
         '</div>';
@@ -2075,6 +2078,12 @@
         const actD = state.activeDetails;
         const actIsV1 = isTelePortV1TitleObjClient(actD);
         const actHasArch = hasActiveDetailArchiveDownloadsClient(actD);
+        const popMountBefore = document.getElementById("detailDeliveryPopoverMount");
+        const prevSpatial = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : null;
+        const prevFocusId = (prevSpatial && popMountBefore && popMountBefore.contains(prevSpatial))
+          ? (prevSpatial.getAttribute("data-deliv-focus-id") || prevSpatial.id || "")
+          : "";
+        const prevWasChip = Boolean(prevSpatial && prevSpatial.id === "detailDeliveryChipBtn");
         const chipBtn = document.getElementById("detailDeliveryChipBtn");
         if (chipBtn) {
           chipBtn.outerHTML = actIsV1 ? "" : buildModalDeliveryTargetChipHtml();
@@ -2084,6 +2093,18 @@
           popMount.innerHTML = (!actIsV1 || (actHasArch && modalDeliveryConfigExpanded))
             ? buildModalDeliveryPopoverPanelHtml()
             : "";
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          if (prevFocusId && popMount && popMount.firstElementChild) {
+            const restored = popMount.querySelector('[data-deliv-focus-id="' + prevFocusId + '"]') || document.getElementById(prevFocusId);
+            if (restored) jumpSpatialFocus(restored, false);
+          } else if (prevWasChip) {
+            const nextChip = document.getElementById("detailDeliveryChipBtn");
+            if (nextChip) jumpSpatialFocus(nextChip, false);
+          }
         }
       }
 
@@ -2117,19 +2138,28 @@
       function toggleModalDeliveryConfigBoxClient(scrollToPopover = false) {
         modalDeliveryConfigExpanded = !modalDeliveryConfigExpanded;
         if (modalDeliveryConfigExpanded) {
+          ["modalPosterPickerBox", "modalRemapMediaBox"].forEach(pId => {
+            const pEl = document.getElementById(pId);
+            if (pEl && pEl.style.display !== "none") pEl.style.display = "none";
+          });
           const moreBox = document.getElementById("modalMoreActionsBox");
           const moreBtn = document.getElementById("modalMoreActionsBtn");
           if (moreBox && moreBox.style.display !== "none") {
             moreBox.style.display = "none";
             if (moreBtn) {
               moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+              moreBtn.setAttribute("aria-expanded", "false");
             }
           }
         }
         refreshModalDeliveryTargetUiClient();
-        if (modalDeliveryConfigExpanded && scrollToPopover) {
-          const popMount = document.getElementById("detailDeliveryPopoverMount");
-          if (popMount) {
+        const popMount = document.getElementById("detailDeliveryPopoverMount");
+        if (modalDeliveryConfigExpanded) {
+          if (popMount && typeof jumpSpatialFocus === "function") {
+            const activeOpt = popMount.querySelector(".delivery-pill-btn.active") || popMount.querySelector(".delivery-pill-btn, input, button");
+            if (activeOpt) jumpSpatialFocus(activeOpt, true, "down");
+          }
+          if (popMount && scrollToPopover) {
             if (typeof scrollDetailModalToHeroStageTopClient === "function") {
               scrollDetailModalToHeroStageTopClient();
             }
@@ -2138,6 +2168,11 @@
                 popMount.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" });
               } catch (_e) {}
             }, 60);
+          }
+        } else {
+          const chipBtn = document.getElementById("detailDeliveryChipBtn");
+          if (chipBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(chipBtn, false, "up");
           }
         }
       }
@@ -3058,9 +3093,9 @@
         heading.textContent = "📺 Hinweis für Web-Player" + (mediaTitle ? (" · " + String(mediaTitle)) : "");
         const headerCloseBtn = document.createElement("button");
         headerCloseBtn.type = "button";
-        headerCloseBtn.className = "btn close-slate";
-        headerCloseBtn.style.cssText = "padding:5px 10px;font-size:12px";
-        headerCloseBtn.innerHTML = uiIcoClient("x", "ui-ico-xs") + "<span>Schließen</span>";
+        headerCloseBtn.className = "btn close-slate tp-close-btn";
+        headerCloseBtn.innerHTML = uiIcoClient("x", "ui-ico tp-close-ico");
+        headerCloseBtn.title = "Schließen (Esc)";
         headerCloseBtn.setAttribute("aria-label", "Hinweis schließen");
         const onEsc = (ev) => {
           if (ev.key === "Escape") {
@@ -4254,17 +4289,29 @@
         if (!cleanKey) return;
         const nextOpen = expandedStreamRowKey !== cleanKey;
         expandedStreamRowKey = nextOpen ? cleanKey : "";
+        let openedRowEl = null;
         document.querySelectorAll(".ep-row[data-stream-row-key]").forEach(row => {
           const isMatch = nextOpen && row.getAttribute("data-stream-row-key") === cleanKey;
           row.classList.toggle("is-drawer-open", isMatch);
+          if (isMatch) openedRowEl = row;
           const mBtn = row.querySelector(".stream-more-btn");
           if (mBtn) {
             mBtn.classList.toggle("is-open", isMatch);
             mBtn.setAttribute("aria-expanded", isMatch ? "true" : "false");
           }
         });
-        if (!nextOpen && btnEl && typeof jumpSpatialFocus === "function") {
-          jumpSpatialFocus(btnEl, false);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          if (nextOpen && openedRowEl) {
+            const drawerTarget =
+              openedRowEl.querySelector(".stream-drawer-box .delivery-pill-btn.active, .stream-drawer-box .season-tab-btn.active, .stream-drawer-box .btn.blue") ||
+              openedRowEl.querySelector(".stream-drawer-box button:not(:disabled), .stream-drawer-box a.btn");
+            if (drawerTarget) jumpSpatialFocus(drawerTarget, true, "down");
+          } else if (!nextOpen && btnEl) {
+            jumpSpatialFocus(btnEl, false, "up");
+          }
         }
       }
 
@@ -4279,6 +4326,19 @@
         if (btnEl) {
           btnEl.classList.toggle("is-open", nextOpen);
           btnEl.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          if (nextOpen && drawerEl) {
+            const firstOpt =
+              drawerEl.querySelector(".btn-stream-clean.active, .btn.active, .btn.blue") ||
+              drawerEl.querySelector("button:not(:disabled), input:not(:disabled), select:not(:disabled)");
+            if (firstOpt) jumpSpatialFocus(firstOpt, true, "down");
+          } else if (!nextOpen && btnEl) {
+            jumpSpatialFocus(btnEl, false, "up");
+          }
         }
       }
 

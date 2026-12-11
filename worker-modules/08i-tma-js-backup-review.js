@@ -1029,17 +1029,17 @@
         }
         overlay.innerHTML =
           '<div class="tp-overlay-card is-wide" style="max-width:560px">' +
-            '<div class="tp-overlay-header" style="align-items:flex-start">' +
-              '<div style="min-width:0">' +
+            '<div class="tp-overlay-header is-top-aligned">' +
+              '<div class="tp-overlay-title-wrap">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<span class="tp-overlay-title">✨ 900M-ID Abgleich-Modal (Manuelle Bestätigung)</span>' +
                   (isQueueActive ? (
                     '<span class="tp-overlay-badge">⚡ Queue-Modus aktiv (' + openQueueTargets.length + ' offen)</span>'
                   ) : '') +
                 '</div>' +
-                '<div style="font-size:11.5px;color:var(--muted);margin-top:3px">Erhält eine kollisionsfreie synthetische ID im exklusiven <b>900.000.000+</b> Bereich (überschreibt niemals TMDb-IDs) und aktiviert den Schreibschutz (<code>manual_override = 1</code>).</div>' +
+                '<div class="tp-overlay-subtitle">Erhält eine kollisionsfreie synthetische ID im exklusiven <b>900.000.000+</b> Bereich (überschreibt niemals TMDb-IDs) und aktiviert den Schreibschutz (<code>manual_override = 1</code>).</div>' +
               '</div>' +
-              '<button type="button" class="btn close-slate" style="flex-shrink:0" onclick="closeManualNoTmdbConfirmModalClient()">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+              '<button type="button" class="btn close-slate tp-close-btn" onclick="closeManualNoTmdbConfirmModalClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
             '<input id="manualNoTmdbReuseIdInp" type="hidden" value="' + (existingSynthId >= 900000000 ? existingSynthId : 0) + '" />' +
             '<div id="manualNoTmdbLivePreviewBox" style="background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.35);border-radius:8px;padding:8px 10px;margin-bottom:9px;font-size:11.5px">Berechne 900M-ID Vorschau…</div>' +

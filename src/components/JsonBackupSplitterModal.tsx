@@ -760,7 +760,7 @@ for idx in range(0, len(video_msgs), chunk_size):
             if (target && target.closest('button, input, select, textarea, a, label, [role="button"]')) return;
             setDragPos({ x: 0, y: 0 });
           }}
-          className={`flex items-center justify-between gap-3 px-4 py-3 bg-[#111827] border-b border-slate-800 select-none touch-none ${
+          className={`flex items-center justify-between gap-3 px-5 py-3.5 bg-[#111827] border-b border-slate-800 select-none touch-none ${
             isDraggingPanel ? 'cursor-grabbing' : 'cursor-grab'
           }`}
           title="Klicken & Ziehen zum Verschieben · Doppelklick zentriert"
@@ -810,7 +810,8 @@ for idx in range(0, len(video_msgs), chunk_size):
                 type="button"
                 onClick={() => setDragPos({ x: 0, y: 0 })}
                 title="Position zentrieren"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                aria-label="Position zentrieren"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -820,7 +821,8 @@ for idx in range(0, len(video_msgs), chunk_size):
               type="button"
               onClick={() => setIsMinimized((prev) => !prev)}
               title={isMinimized ? 'Panel ausklappen' : 'Panel kompakt einklappen (freie Sicht)'}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              aria-label={isMinimized ? 'Panel ausklappen' : 'Panel einklappen'}
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
             >
               {isMinimized ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
             </button>
@@ -828,7 +830,9 @@ for idx in range(0, len(video_msgs), chunk_size):
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+              aria-label="Schließen"
+              title="Schließen (Esc)"
             >
               <X className="w-4 h-4" />
             </button>

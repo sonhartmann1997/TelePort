@@ -1174,9 +1174,9 @@
         overflow-y: auto;
         background: var(--bg-surface, #13151a);
         border: 1px solid rgba(255, 255, 255, 0.11);
-        border-radius: 14px;
+        border-radius: 16px;
         box-shadow: 0 24px 56px rgba(0, 0, 0, 0.72);
-        padding: 18px 20px;
+        padding: 20px 22px;
         color: var(--text-main, #f3f4f6);
       }
       .tp-kb-help-header {
@@ -1186,12 +1186,13 @@
         gap: 12px;
         padding-bottom: 12px;
         margin-bottom: 14px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
       }
       .tp-kb-help-title-wrap {
         display: flex;
         align-items: center;
         gap: 9px;
+        min-width: 0;
       }
       .tp-kb-help-icon {
         font-size: 18px;
@@ -1201,26 +1202,10 @@
         font-weight: 800;
         letter-spacing: -0.01em;
         color: var(--text-main, #f3f4f6);
+        margin: 0;
       }
       .tp-kb-help-close-btn {
-        width: 32px;
-        height: 32px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: var(--bg-surface-elevated, #1a1d24);
-        color: var(--text-main, #f3f4f6);
-        font-size: 14px;
-        font-weight: 700;
         cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-      }
-      .tp-kb-help-close-btn:hover,
-      .tp-kb-help-close-btn:focus-visible {
-        border-color: var(--accent-primary, #38bdf8);
-        background: var(--bg-surface-hover, #22262f);
-        outline: none;
       }
       .tp-kb-help-grid {
         display: grid;
@@ -1285,16 +1270,8 @@
       body[data-theme="light"] .tp-kb-help-title {
         color: #0f172a;
       }
-      body[data-theme="light"] .tp-kb-help-close-btn {
-        background: #f1f5f9;
-        border-color: #cbd5e1;
-        color: #0f172a;
-      }
-      body[data-theme="light"] .tp-kb-help-close-btn:hover,
-      body[data-theme="light"] .tp-kb-help-close-btn:focus-visible {
-        background: #e0f2fe;
-        border-color: #0284c7;
-        color: #075985;
+      body[data-theme="light"] .person-spotlight-header {
+        border-bottom-color: rgba(15, 23, 42, 0.10);
       }
       body[data-theme="light"] .tp-kb-help-section {
         background: #f8fafc;
@@ -2828,13 +2805,16 @@
         background: #14161c;
         border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 16px;
-        padding: 18px;
+        padding: 20px 22px;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.86);
         display: flex;
         flex-direction: column;
         gap: 14px;
         color: #f3f4f6;
         font-variant-numeric: tabular-nums;
+      }
+      .page-jump-modal-box .tp-overlay-header {
+        margin-bottom: 0;
       }
       .page-step-grid {
         display: grid;
@@ -5519,8 +5499,10 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 16px;
+        gap: 14px;
         flex-wrap: wrap;
+        padding-bottom: 14px;
+        border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
       }
       .person-spotlight-profile {
         display: flex;
@@ -5876,13 +5858,14 @@
       .submodal-box {
         background: var(--surface);
         border: 1px solid rgba(148, 163, 184, 0.22);
-        border-radius: 14px;
+        border-radius: 16px;
         width: 100%;
         max-width: 520px;
         max-height: 90vh;
         overflow-y: auto;
-        padding: 16px;
+        padding: 20px 22px;
         box-shadow: 0 24px 60px rgba(0,0,0,0.92);
+        box-sizing: border-box;
       }
       .modal-body { padding: 14px 18px 20px; }
       .detail-meta-grid {
@@ -6483,7 +6466,7 @@
       .chip-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
       .panel-box { background: #16181f; border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
       .lightbox-backdrop { position: fixed; inset: 0; z-index: 1700; background: rgba(7, 8, 11, 0.95); backdrop-filter: blur(10px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: calc(14px + var(--tg-safe-top, 0px)) calc(14px + var(--tg-safe-right, 0px)) calc(14px + var(--tg-safe-bottom, 0px)) calc(14px + var(--tg-safe-left, 0px)); overflow: hidden; }
-      .lightbox-toolbar { position: relative; z-index: 5; display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 720px; margin-bottom: 12px; gap: 10px; padding: 8px 12px; border-radius: 12px; background: rgba(19, 21, 26, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65); }
+      .lightbox-toolbar { position: relative; z-index: 5; display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 720px; margin-bottom: 12px; gap: 12px; padding: 10px 14px; border-radius: 14px; background: rgba(19, 21, 26, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65); }
       .lightbox-img { position: relative; z-index: 1; max-width: 96vw; max-height: 78vh; object-fit: contain; border-radius: 10px; box-shadow: 0 14px 44px rgba(0,0,0,0.92); transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1); cursor: zoom-in; }
       .lightbox-img.zoomed { transform: scale(1.62); cursor: zoom-out; }
       a.link { color: #38bdf8; text-decoration: none; font-weight: 600; }
@@ -8177,7 +8160,7 @@
         width: 100%;
         max-height: calc(100vh - 32px);
         overflow-y: auto;
-        padding: 18px 20px;
+        padding: 20px 22px;
         box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72);
         box-sizing: border-box;
         font-family: inherit;
@@ -8194,6 +8177,9 @@
         border-color: rgba(2, 132, 199, 0.32);
         box-shadow: 0 18px 46px rgba(15, 23, 42, 0.22);
       }
+      body[data-theme="light"] .tp-overlay-header {
+        border-bottom-color: rgba(15, 23, 42, 0.10);
+      }
       body[data-theme="cyberpunk"] .tp-overlay-card {
         background: rgba(10, 6, 24, 0.97);
         border-color: rgba(0, 240, 255, 0.55);
@@ -8202,8 +8188,20 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
-        margin-bottom: 10px;
+        gap: 12px;
+        padding-bottom: 12px;
+        margin-bottom: 14px;
+        border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
+      }
+      .tp-overlay-header.is-top-aligned {
+        align-items: flex-start;
+      }
+      .tp-overlay-title-wrap {
+        min-width: 0;
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
       }
       .tp-overlay-title {
         font-size: 16px;
@@ -8211,6 +8209,26 @@
         color: var(--text, #f3f4f6);
         line-height: 1.3;
         min-width: 0;
+      }
+      .tp-overlay-subtitle {
+        font-size: 12px;
+        color: var(--muted, #9ca3af);
+        line-height: 1.4;
+        font-weight: 500;
+      }
+      .tp-overlay-header-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      @media (max-width: 560px) {
+        .tp-overlay-card,
+        .submodal-box,
+        .page-jump-modal-box,
+        .tp-kb-help-card {
+          padding: 16px;
+        }
       }
       .tp-overlay-desc {
         font-size: 12.5px;
@@ -8734,7 +8752,6 @@
         <button type="button" id="searchGenreTriggerBtn" class="search-genre-trigger-btn" onclick="toggleSearchGenreDropdownOverlay(event)" title="Nach Genre filtern" aria-haspopup="listbox" aria-expanded="false">
           <span id="searchGenreTriggerIcon" class="search-genre-trigger-icon"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></span>
           <span id="searchGenreTriggerLabel" class="search-genre-trigger-label">Alle Genres</span>
-          <span id="searchGenreQuickResetBtn" class="search-genre-quick-reset" onclick="resetTopGenreFilterQuickClient(event)" title="Genre-Filter mit 1 Klick zurücksetzen (Alle Genres)" style="display:none">✕</span>
         </button>
         <select id="searchGenreSelect" class="search-scope-select" style="display:none !important" aria-hidden="true" onchange="onSearchGenreSelectChange(this.value)" title="Nach Genre filtern">
           <option value="all">Alle Genres</option>
@@ -8770,7 +8787,7 @@
     </div>
     <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Schnellmenü & Sammlungen">
       <div class="sidebar-header right-sidebar-header">
-        <button type="button" id="rightSidebarHeaderCloseBtn" class="btn close-slate" onclick="closeRightMenuOverlayClient(event, true)" title="Schnellmenü schließen" aria-label="Schnellmenü schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <button type="button" id="rightSidebarHeaderCloseBtn" class="btn close-slate tp-close-btn" onclick="closeRightMenuOverlayClient(event, true)" title="Schnellmenü schließen (Esc)" aria-label="Schnellmenü schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         <span class="right-sidebar-header-title">
           <svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
           <span>Schnellmenü</span>
@@ -8815,9 +8832,9 @@
           </svg>
           <span>Tele<span class="teleport-accent">Port</span></span>
         </span>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;align-items:center;gap:8px">
           <button id="sidebarHeaderResetBtn" class="btn danger" style="padding:4px 9px;font-size:11px;display:none" onclick="setDirectFilter('reset_all','','neutral')" title="Alle aktiven Filter zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>
-          <button id="sidebarHeaderCloseBtn" class="btn close-slate" onclick="closeFilterSidebar()" title="Sidebar schließen" aria-label="Sidebar schließen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          <button type="button" id="sidebarHeaderCloseBtn" class="btn close-slate tp-close-btn" onclick="closeFilterSidebar()" title="Menü schließen (Esc)" aria-label="Menü schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
       </div>
       <div class="sidebar-columns-wrap">

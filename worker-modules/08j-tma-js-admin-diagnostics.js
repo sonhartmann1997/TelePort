@@ -4333,14 +4333,12 @@
           );
 
           root.innerHTML = '<div class="section">' +
-            '<div class="section-title">' +
-              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-                '<button type="button" class="btn" onclick="goHome()" title="Zurück zum Katalog">⬅️ Katalog</button>' +
-                '<span>👑 Admin-Werkzeuge</span>' +
-              '</div>' +
-              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<div class="section-title tp-view-header">' +
+              '<span class="tp-view-header-title">' + uiIcoClient("crown", "ui-ico") + '<span>Admin-Werkzeuge</span></span>' +
+              '<div class="tp-view-header-actions">' +
                 '<button type="button" class="btn blue" onclick="reloadTeleportUiCacheAndCatalogClient(this)">🔄 Cache &amp; Katalog neu laden</button>' +
                 '<button type="button" class="btn" onclick="loadAdminPanelView(true)" title="Admin-Daten frisch vom Server laden">↻ Server-Daten</button>' +
+                '<button type="button" class="btn close-slate tp-close-btn" onclick="goHome()" title="Admin-Werkzeuge schließen · Zurück zum Katalog" aria-label="Admin-Werkzeuge schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
             '</div>' +
             '<div class="tp-admin-primary-tabs" role="tablist" aria-label="Admin-Werkzeuge Bereiche">' +
@@ -7787,8 +7785,8 @@
 
         overlay.innerHTML =
           '<div class="tp-overlay-card is-wide">' +
-            '<div class="tp-overlay-header" style="align-items:flex-start">' +
-              '<div style="min-width:0">' +
+            '<div class="tp-overlay-header is-top-aligned">' +
+              '<div class="tp-overlay-title-wrap">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico") + '<span>TelePort V1 · Hardware-Keyring &amp; TV-Kopplung</span></div>' +
                 '<div class="tp-overlay-subtitle-row">' +
                   '<span class="tp-v1-hardware-badge">' +
@@ -7798,7 +7796,7 @@
                   '<span class="tp-overlay-badge">Key-Version v' + Number(meta.highest_seen_key_version || 1) + '</span>' +
                 '</div>' +
               '</div>' +
-              '<button type="button" id="tpV1KeyringCloseBtn" class="btn close-slate" style="flex-shrink:0" onclick="closeTeleportV1KeyringModalClient(true)">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+              '<button type="button" id="tpV1KeyringCloseBtn" class="btn close-slate tp-close-btn" onclick="closeTeleportV1KeyringModalClient(true)" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
 
             '<div class="tp-keyring-tabs" role="tablist">' +

@@ -1,7 +1,41 @@
-import React, { useState } from 'react';
-import { CheckCircle2, XCircle, Play, Plus, Trash2, X, Clock } from 'lucide-react';
-import { TestCase, TestResult, WorkerEnvVar } from '../types/worker';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  CheckCircle2,
+  XCircle,
+  Play,
+  Plus,
+  Trash2,
+  X,
+  Clock,
+  Tv,
+  Zap,
+  RotateCcw,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  CornerDownLeft,
+  Undo2,
+  Eye,
+  EyeOff,
+  Layers,
+} from 'lucide-react';
+import { TestCase, TestResult, WorkerEnvVar, WorkerRequestData } from '../types/worker';
 import { executeWorkerSandbox, SimulatedKVNamespace } from '../utils/workerSandbox';
+import {
+  buildTvSimEnvMap,
+  buildTvSimInjectedHtml,
+  captureTvFocusSnapshot,
+  dispatchSingleTvDpadStep,
+  parseDpadSequenceText,
+  runAutomatedTvDpadSuiteTest,
+  runChainedZeroMsTvDpadSimulation,
+  TV_DPAD_SCENARIO_PRESETS,
+  TvDpadInputProfile,
+  TvDpadKey,
+  TvDpadSimulationReport,
+  TvFocusSnapshot,
+} from '../utils/tvDpadSimulator';
 import {
   base64UrlToBytes,
   buildCatalogAad,
@@ -80,6 +114,13 @@ const DEFAULT_TESTS: TestCase[] = [
     name: 'Teleport V1 Crypto Self-Test (AES-256-GCM 256B-Padding + X25519-Wrap/Unwrap + 5-Char SAS)',
     method: 'CRYPTO',
     path: 'webcrypto://teleport-v1/gcm-x25519-sas',
+    expectedStatus: 200,
+  },
+  {
+    id: 'test_v1_tv_dpad_zero_ms_chain',
+    name: 'TV-Steuerkreuz 0ms-Simulationskette (Up, Down, Left, Right, Enter, Back — Fokus & Sackgassen)',
+    method: 'TV-DPAD',
+    path: 'tma://tv-dpad/zero-ms-chain',
     expectedStatus: 200,
   },
 ];
@@ -449,6 +490,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
   isOpen,
   onClose,
 }) => {
+  const [activeMode, setActiveMode] = useState<'suite' | 'tv-dpad'>('suite');
   const [tests, setTests] = useState<TestCase[]>(DEFAULT_TESTS);
   const [results, setResults] = useState<Record<string, TestResult>>({});
   const [isRunning, setIsRunning] = useState(false);
@@ -460,7 +502,279 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
   const [newStatus, setNewStatus] = useState('200');
   const [showAdd, setShowAdd] = useState(false);
 
+  // TV D-Pad 0ms Simulation Mode state
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(TV_DPAD_SCENARIO_PRESETS[0].id);
+  const [dpadProfile, setDpadProfile] = useState<TvDpadInputProfile>('firetv');
+  const [chainSequence, setChainSequence] = useState<TvDpadKey[]>([...TV_DPAD_SCENARIO_PRESETS[0].sequence]);
+  const [sequenceInputText, setSequenceInputText] = useState<string>(
+    TV_DPAD_SCENARIO_PRESETS[0].sequence.join(', ')
+  );
+  const [showLivePreview, setShowLivePreview] = useState<boolean>(true);
+  const [simSrcDoc, setSimSrcDoc] = useState<string>('');
+  const [simReady, setSimReady] = useState<boolean>(false);
+  const [simLoading, setSimLoading] = useState<boolean>(false);
+  const [simError, setSimError] = useState<string>('');
+  const [isDpadRunning, setIsDpadRunning] = useState<boolean>(false);
+  const [liveFocusSnapshot, setLiveFocusSnapshot] = useState<TvFocusSnapshot | null>(null);
+  const [dpadReport, setDpadReport] = useState<TvDpadSimulationReport | null>(null);
+  const [batchReports, setBatchReports] = useState<TvDpadSimulationReport[]>([]);
+
+  const simIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const simSessionIdRef = useRef<string>(`tv_sim_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+
+  const bootTvSimHost = useCallback(async () => {
+    if (!workerCode || workerCode.trim().length < 50) {
+      setSimError('Kein Worker-Code geladen.');
+      return;
+    }
+    setSimLoading(true);
+    setSimReady(false);
+    setSimError('');
+    setLiveFocusSnapshot(null);
+    const nextSimId = `tv_sim_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    simSessionIdRef.current = nextSimId;
+    try {
+      const envMap = buildTvSimEnvMap(envVars);
+      const htmlRes = await executeWorkerSandbox(
+        workerCode,
+        {
+          method: 'GET',
+          url: '/app',
+          headers: { Accept: 'text/html' },
+          body: '',
+          cf: {
+            country: 'DE',
+            city: 'Frankfurt',
+            colo: 'FRA',
+            asn: 13335,
+            rayId: 'tv-dpad-sim-boot',
+            clientTrustScore: 99,
+            tlsVersion: 'TLSv1.3',
+          },
+        },
+        envMap,
+        kvNamespace
+      );
+      const rawBody = htmlRes.response.body || '';
+      if (!rawBody.includes('<html') && !rawBody.trim().startsWith('<!DOCTYPE')) {
+        setSimError(`GET /app lieferte kein TMA-HTML (HTTP ${htmlRes.response.status}).`);
+        setSimLoading(false);
+        return;
+      }
+      setSimSrcDoc(buildTvSimInjectedHtml(rawBody, nextSimId));
+    } catch (err: any) {
+      setSimError(err?.message || String(err));
+      setSimLoading(false);
+    }
+  }, [workerCode, envVars, kvNamespace]);
+
+  // Boot TV simulator iframe when opening the TV D-Pad mode
+  useEffect(() => {
+    if (!isOpen || activeMode !== 'tv-dpad') return;
+    if (!simSrcDoc && !simLoading) {
+      void bootTvSimHost();
+    }
+  }, [isOpen, activeMode, simSrcDoc, simLoading, bootTvSimHost]);
+
+  // Proxy /api/* requests from the TV simulator iframe into executeWorkerSandbox
+  useEffect(() => {
+    if (!isOpen || activeMode !== 'tv-dpad') return;
+    const handleMessage = async (event: MessageEvent) => {
+      const iframe = simIframeRef.current;
+      if (!iframe?.contentWindow || event.source !== iframe.contentWindow) return;
+      const data = event.data;
+      if (!data || data.type !== 'TP_DPAD_SIM_FETCH_REQUEST' || data.simId !== simSessionIdRef.current) {
+        return;
+      }
+      const envMap = buildTvSimEnvMap(envVars);
+      const reqData: WorkerRequestData = {
+        method: data.method || 'GET',
+        url: data.url || '/api/tma/discover',
+        headers: data.headers || { Accept: 'application/json' },
+        body: data.body || '',
+        cf: {
+          country: 'DE',
+          city: 'Frankfurt',
+          colo: 'FRA',
+          asn: 13335,
+          rayId: 'tv-dpad-sim-api',
+          clientTrustScore: 99,
+          tlsVersion: 'TLSv1.3',
+        },
+      };
+      const apiRes = await executeWorkerSandbox(workerCode, reqData, envMap, kvNamespace);
+      try {
+        iframe.contentWindow?.postMessage(
+          {
+            type: 'TP_DPAD_SIM_FETCH_RESPONSE',
+            simId: simSessionIdRef.current,
+            reqId: data.reqId,
+            status: apiRes.response.status,
+            headers: apiRes.response.headers,
+            body: apiRes.response.body,
+          },
+          '*'
+        );
+      } catch {
+        // Ignore if iframe already unmounted
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [isOpen, activeMode, workerCode, envVars, kvNamespace]);
+
+  const handleSimIframeLoad = useCallback(() => {
+    const iframe = simIframeRef.current;
+    const win = iframe?.contentWindow;
+    const doc = iframe?.contentDocument;
+    if (!win || !doc) return;
+
+    let attempts = 0;
+    const checkReady = () => {
+      attempts++;
+      const currentDoc = simIframeRef.current?.contentDocument;
+      const currentWin = simIframeRef.current?.contentWindow;
+      if (!currentDoc || !currentWin) return;
+      if (currentDoc.body) {
+        currentDoc.body.setAttribute('data-device', 'tv');
+        currentDoc.body.setAttribute('data-tv-profile', dpadProfile === 'firetv' ? 'firetv' : '');
+        currentDoc.body.classList.add('kb-nav-active');
+      }
+      const hasCards = currentDoc.querySelectorAll('.card').length > 0;
+      const hasControls = currentDoc.querySelectorAll('.hero-btn-play, #searchInput, .btn, .brand-logo').length >= 3;
+      if (hasCards || (hasControls && attempts >= 12) || attempts >= 40) {
+        setSimReady(true);
+        setSimLoading(false);
+        setLiveFocusSnapshot(captureTvFocusSnapshot(currentWin, currentDoc));
+        return;
+      }
+      window.setTimeout(checkReady, 50);
+    };
+    checkReady();
+  }, [dpadProfile]);
+
   if (!isOpen) return null;
+
+  const handleSelectPreset = (presetId: string) => {
+    const preset = TV_DPAD_SCENARIO_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setSelectedPresetId(preset.id);
+    setDpadProfile(preset.profile);
+    setChainSequence([...preset.sequence]);
+    setSequenceInputText(preset.sequence.join(', '));
+  };
+
+  const handleAppendChainKey = (key: TvDpadKey) => {
+    const next = [...chainSequence, key];
+    setChainSequence(next);
+    setSequenceInputText(next.join(', '));
+    setSelectedPresetId('custom');
+  };
+
+  const handleRemoveChainIndex = (idx: number) => {
+    const next = chainSequence.filter((_, i) => i !== idx);
+    setChainSequence(next);
+    setSequenceInputText(next.join(', '));
+    setSelectedPresetId('custom');
+  };
+
+  const handleClearChain = () => {
+    setChainSequence([]);
+    setSequenceInputText('');
+    setSelectedPresetId('custom');
+  };
+
+  const handleApplySequenceText = (text: string) => {
+    setSequenceInputText(text);
+    const parsed = parseDpadSequenceText(text);
+    setChainSequence(parsed);
+    setSelectedPresetId('custom');
+  };
+
+  const handleSendSingleLiveKey = (key: TvDpadKey) => {
+    const win = simIframeRef.current?.contentWindow;
+    const doc = simIframeRef.current?.contentDocument;
+    if (!win || !doc || !simReady) return;
+    const stepIdx = (dpadReport?.steps.length || 0) + 1;
+    const trace = dispatchSingleTvDpadStep(win, doc, key, dpadProfile, stepIdx);
+    setLiveFocusSnapshot(trace.afterFocus);
+    setDpadReport((prev) => {
+      const nextSteps = [...(prev?.steps || []), trace];
+      const totalDurationMs = Number(nextSteps.reduce((acc, s) => acc + s.latencyMs, 0).toFixed(2));
+      const avgStepLatencyMs = Number((totalDurationMs / nextSteps.length).toFixed(2));
+      const maxStepLatencyMs = Number(Math.max(...nextSteps.map((s) => s.latencyMs)).toFixed(2));
+      const focusTransitions = nextSteps.filter((s) => s.focusChanged).length;
+      const scopeTransitions = nextSteps.filter((s) => s.scopeChanged).length;
+      const deadEnds = nextSteps.filter((s) => s.deadEnd).length;
+      const missingFocusRings = nextSteps.filter((s) => !s.deadEnd && !s.hasVisibleFocusRing).length;
+      return {
+        scenarioId: 'live_step',
+        scenarioName: 'Live-Einzelschritt-Steuerkreuz (0ms)',
+        inputProfile: dpadProfile,
+        totalSteps: nextSteps.length,
+        totalDurationMs,
+        avgStepLatencyMs,
+        maxStepLatencyMs,
+        focusTransitions,
+        scopeTransitions,
+        deadEnds,
+        missingFocusRings,
+        passed: deadEnds === 0 && focusTransitions > 0,
+        summary: `${nextSteps.length} Live-Events in ${totalDurationMs}ms (Ø ${avgStepLatencyMs}ms) · ${focusTransitions} Fokuswechsel · ${deadEnds} Sackgassen.`,
+        steps: nextSteps,
+        executedAt: Date.now(),
+      };
+    });
+  };
+
+  const handleRunZeroMsChain = () => {
+    const win = simIframeRef.current?.contentWindow;
+    const doc = simIframeRef.current?.contentDocument;
+    if (!win || !doc || !simReady || chainSequence.length === 0) return;
+
+    setIsDpadRunning(true);
+    setBatchReports([]);
+    try {
+      const preset = TV_DPAD_SCENARIO_PRESETS.find((p) => p.id === selectedPresetId);
+      const report = runChainedZeroMsTvDpadSimulation(win, doc, chainSequence, {
+        scenarioId: preset ? preset.id : 'custom_chain',
+        scenarioName: preset ? preset.name : `Benutzerdefinierte 0ms-Kette (${chainSequence.length} Events)`,
+        profile: dpadProfile,
+      });
+      setDpadReport(report);
+      const lastStep = report.steps[report.steps.length - 1];
+      setLiveFocusSnapshot(lastStep?.afterFocus || captureTvFocusSnapshot(win, doc));
+    } finally {
+      setIsDpadRunning(false);
+    }
+  };
+
+  const handleRunAllPresetsBatch = () => {
+    const win = simIframeRef.current?.contentWindow;
+    const doc = simIframeRef.current?.contentDocument;
+    if (!win || !doc || !simReady) return;
+
+    setIsDpadRunning(true);
+    try {
+      const reports: TvDpadSimulationReport[] = [];
+      for (const preset of TV_DPAD_SCENARIO_PRESETS) {
+        const rep = runChainedZeroMsTvDpadSimulation(win, doc, preset.sequence, {
+          scenarioId: preset.id,
+          scenarioName: preset.name,
+          profile: preset.profile,
+        });
+        reports.push(rep);
+      }
+      setBatchReports(reports);
+      if (reports.length > 0) {
+        const lastRep = reports[reports.length - 1];
+        setDpadReport(lastRep);
+        setLiveFocusSnapshot(captureTvFocusSnapshot(win, doc));
+      }
+    } finally {
+      setIsDpadRunning(false);
+    }
+  };
 
   const handleRunAll = async () => {
     setIsRunning(true);
@@ -482,6 +796,34 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
       }
       if (t.id === 'test_v1_crypto_gcm_x25519_sas_selftest') {
         newResults[t.id] = await runCryptoGcmX25519SasSelfTest();
+        continue;
+      }
+      if (t.id === 'test_v1_tv_dpad_zero_ms_chain') {
+        const startDpad = performance.now();
+        try {
+          const rep = await runAutomatedTvDpadSuiteTest(
+            workerCode,
+            envVars,
+            kvNamespace,
+            TV_DPAD_SCENARIO_PRESETS[0]
+          );
+          setDpadReport(rep);
+          newResults[t.id] = {
+            testId: t.id,
+            passed: rep.passed,
+            durationMs: Math.max(1, Math.round(rep.totalDurationMs)),
+            actualStatus: rep.passed ? 200 : 500,
+            message: rep.summary,
+          };
+        } catch (err: any) {
+          newResults[t.id] = {
+            testId: t.id,
+            passed: false,
+            durationMs: Math.max(1, Math.round(performance.now() - startDpad)),
+            actualStatus: 500,
+            message: err?.message || String(err),
+          };
+        }
         continue;
       }
 
@@ -510,7 +852,6 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
       let message = '';
 
       if (t.expectedBodySubstring && !res.response.body.includes(t.expectedBodySubstring)) {
-        // If it was a generic 404 and expected 404, it might pass; otherwise fail
         if (res.response.status === t.expectedStatus) {
           passed = true;
         } else {
@@ -565,178 +906,680 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
   const failCount = Object.values(results).filter((r) => !r.passed).length;
   const totalRan = Object.keys(results).length;
 
+  const keyIcon = (k: TvDpadKey) => {
+    switch (k) {
+      case 'Up':
+        return <ArrowUp className="w-3.5 h-3.5" />;
+      case 'Down':
+        return <ArrowDown className="w-3.5 h-3.5" />;
+      case 'Left':
+        return <ArrowLeft className="w-3.5 h-3.5" />;
+      case 'Right':
+        return <ArrowRight className="w-3.5 h-3.5" />;
+      case 'Enter':
+        return <CornerDownLeft className="w-3.5 h-3.5" />;
+      case 'Back':
+        return <Undo2 className="w-3.5 h-3.5" />;
+    }
+  };
+
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-      <div className="bg-slate-950 border border-slate-800 rounded-lg max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-slate-100">
+      <div
+        className={`bg-slate-950 border border-slate-800 rounded-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-slate-100 transition-all ${
+          activeMode === 'tv-dpad' ? 'max-w-5xl' : 'max-w-2xl'
+        }`}
+      >
         {/* Header */}
-        <div className="flex items-center justify-between p-4 bg-slate-900 border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-white">Cloudflare Worker Automated Test Suite</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 bg-slate-900 border-b border-slate-800">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              {activeMode === 'tv-dpad' ? (
+                <Tv className="w-5 h-5 text-sky-400" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+              )}
+              <h2 className="text-sm font-semibold text-white">
+                {activeMode === 'tv-dpad'
+                  ? 'TV-Steuerkreuz-Simulationsmodus (0ms-Kette)'
+                  : 'Cloudflare Worker Automated Test Suite'}
+              </h2>
+            </div>
+
+            {/* Mode Switcher */}
+            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-md p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setActiveMode('suite')}
+                className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                  activeMode === 'suite'
+                    ? 'bg-emerald-600/25 text-emerald-300 border border-emerald-500/40'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                API &amp; Crypto Suite
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveMode('tv-dpad')}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded font-medium transition-colors ${
+                  activeMode === 'tv-dpad'
+                    ? 'bg-sky-600/25 text-sky-300 border border-sky-500/40'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                <Zap className="w-3 h-3" />
+                <span>TV-D-Pad (0ms)</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              onClick={handleRunAll}
-              disabled={isRunning}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white rounded text-xs font-semibold shadow-xs transition-colors"
-            >
-              {isRunning ? (
-                <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current" />
-              )}
-              <span>Run Suite</span>
-            </button>
+            {activeMode === 'suite' ? (
+              <button
+                type="button"
+                onClick={handleRunAll}
+                disabled={isRunning}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white rounded text-xs font-semibold shadow-xs transition-colors"
+              >
+                {isRunning ? (
+                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                )}
+                <span>Run Suite</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleRunZeroMsChain}
+                  disabled={!simReady || isDpadRunning || chainSequence.length === 0}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded text-xs font-semibold shadow-xs transition-colors"
+                >
+                  <Zap className="w-3.5 h-3.5 fill-current" />
+                  <span>0ms-Kette starten ({chainSequence.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunAllPresetsBatch}
+                  disabled={!simReady || isDpadRunning}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded text-xs font-medium transition-colors"
+                  title="Alle 4 Szenario-Presets kettenartig mit 0ms Verzögerung prüfen"
+                >
+                  <Layers className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Alle Presets</span>
+                </button>
+              </>
+            )}
 
             <button
+              type="button"
               onClick={onClose}
-              className="p-1 text-slate-400 hover:text-slate-200 rounded hover:bg-slate-800"
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+              aria-label="TestRunner schließen"
+              title="Schließen (Esc)"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Status Strip if tests have run */}
-        {totalRan > 0 && (
-          <div className="flex items-center justify-between px-4 py-2 bg-slate-900/50 border-b border-slate-800 text-xs">
-            <div className="flex items-center gap-4">
-              <span className="text-emerald-400 font-semibold">{passCount} Passed</span>
-              {failCount > 0 && <span className="text-rose-400 font-semibold">{failCount} Failed</span>}
-              <span className="text-slate-500">·</span>
-              <span className="text-slate-400">{tests.length} Total Cases</span>
-            </div>
-          </div>
-        )}
+        {activeMode === 'suite' ? (
+          <>
+            {/* Status Strip if tests have run */}
+            {totalRan > 0 && (
+              <div className="flex items-center justify-between px-4 py-2 bg-slate-900/50 border-b border-slate-800 text-xs">
+                <div className="flex items-center gap-4">
+                  <span className="text-emerald-400 font-semibold">{passCount} Passed</span>
+                  {failCount > 0 && <span className="text-rose-400 font-semibold">{failCount} Failed</span>}
+                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-400">{tests.length} Total Cases</span>
+                </div>
+                {dpadReport && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveMode('tv-dpad')}
+                    className="text-sky-400 hover:text-sky-300 font-medium text-[11px] flex items-center gap-1"
+                  >
+                    <Tv className="w-3.5 h-3.5" />
+                    <span>TV-D-Pad Trace anzeigen ({dpadReport.totalSteps} Schritte)</span>
+                  </button>
+                )}
+              </div>
+            )}
 
-        {/* Tests List */}
-        <div className="flex-1 overflow-auto p-4 space-y-2">
-          {tests.map((t) => {
-            const res = results[t.id];
+            {/* Tests List */}
+            <div className="flex-1 overflow-auto p-4 space-y-2">
+              {tests.map((t) => {
+                const res = results[t.id];
 
-            return (
-              <div
-                key={t.id}
-                className="p-3 rounded bg-slate-900/60 border border-slate-850 flex items-center justify-between gap-3 text-xs"
-              >
-                <div className="flex items-center gap-3">
-                  {res ? (
-                    res.passed ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    ) : (
-                      <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                    )
-                  ) : (
-                    <div className="w-4 h-4 rounded-full border border-slate-700 shrink-0" />
-                  )}
+                return (
+                  <div
+                    key={t.id}
+                    className="p-3 rounded bg-slate-900/60 border border-slate-850 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-center gap-3">
+                      {res ? (
+                        res.passed ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                        )
+                      ) : (
+                        <div className="w-4 h-4 rounded-full border border-slate-700 shrink-0" />
+                      )}
 
-                  <div>
-                    <div className="font-medium text-slate-200 flex items-center gap-2">
-                      <span>{t.name}</span>
-                      <span className="text-[11px] font-mono text-amber-400">{t.method} {t.path}</span>
+                      <div>
+                        <div className="font-medium text-slate-200 flex flex-wrap items-center gap-2">
+                          <span>{t.name}</span>
+                          <span
+                            className={`text-[11px] font-mono ${
+                              t.method === 'TV-DPAD' ? 'text-sky-400' : 'text-amber-400'
+                            }`}
+                          >
+                            {t.method} {t.path}
+                          </span>
+                        </div>
+
+                        {res && res.message && (
+                          <p className={`text-[11px] mt-0.5 ${res.passed ? 'text-emerald-400/80' : 'text-rose-400'}`}>
+                            {res.message}
+                          </p>
+                        )}
+                      </div>
                     </div>
 
-                    {res && res.message && (
-                      <p className={`text-[11px] mt-0.5 ${res.passed ? 'text-emerald-400/80' : 'text-rose-400'}`}>
-                        {res.message}
-                      </p>
-                    )}
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-slate-400 font-mono text-[11px]">
+                        Expected: {t.expectedStatus}
+                      </span>
+
+                      {res && (
+                        <span className="text-slate-500 font-mono text-[11px] tabular-nums flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          {res.durationMs}ms
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTest(t.id)}
+                        className="text-slate-500 hover:text-rose-400 p-1"
+                        title="Delete Test Case"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
+                );
+              })}
+            </div>
 
-                <div className="flex items-center gap-3 shrink-0">
-                  <span className="text-slate-400 font-mono text-[11px]">
-                    Expected: {t.expectedStatus}
-                  </span>
+            {/* Add Test Form */}
+            <div className="p-3 bg-slate-900 border-t border-slate-800">
+              {showAdd ? (
+                <form onSubmit={handleAddTest} className="space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Test Name"
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      className="sm:col-span-2 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200"
+                    />
+                    <select
+                      value={newMethod}
+                      onChange={(e) => setNewMethod(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                    >
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                      <option value="DELETE">DELETE</option>
+                      <option value="OPTIONS">OPTIONS</option>
+                    </select>
+                    <input
+                      type="number"
+                      placeholder="Status (e.g. 200)"
+                      value={newStatus}
+                      onChange={(e) => setNewStatus(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                    />
+                  </div>
 
-                  {res && (
-                    <span className="text-slate-500 font-mono text-[11px] tabular-nums flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      {res.durationMs}ms
-                    </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Path (e.g. /api/v1/health)"
+                      value={newPath}
+                      onChange={(e) => setNewPath(e.target.value)}
+                      className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 font-mono"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-medium"
+                    >
+                      Add Test
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAdd(false)}
+                      className="px-2 py-1 text-xs text-slate-400 hover:text-slate-200"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowAdd(true)}
+                  className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Custom Test Assertion</span>
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          /* Automated 0ms TV D-Pad Simulation Mode */
+          <div className="flex-1 overflow-auto p-4 space-y-4">
+            {/* Top Controls: Preset, Profile, Host Status */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end bg-slate-900/70 border border-slate-800 rounded-lg p-3">
+              <div className="lg:col-span-5 space-y-1">
+                <label className="block text-[11px] font-medium text-slate-400">
+                  Simulations-Szenario (0ms-Verkettung)
+                </label>
+                <select
+                  value={selectedPresetId}
+                  onChange={(e) => handleSelectPreset(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  {TV_DPAD_SCENARIO_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                  {selectedPresetId === 'custom' && (
+                    <option value="custom">Benutzerdefinierte D-Pad-Kette</option>
                   )}
+                </select>
+              </div>
 
+              <div className="lg:col-span-4 space-y-1">
+                <label className="block text-[11px] font-medium text-slate-400">
+                  Eingabe-Profil (Hardware-KeyCodes)
+                </label>
+                <div className="grid grid-cols-2 gap-1 bg-slate-950 border border-slate-800 rounded p-0.5 text-[11px]">
                   <button
-                    onClick={() => handleDeleteTest(t.id)}
-                    className="text-slate-500 hover:text-rose-400 p-1"
-                    title="Delete Test Case"
+                    type="button"
+                    onClick={() => setDpadProfile('firetv')}
+                    className={`py-1 rounded font-medium transition-colors ${
+                      dpadProfile === 'firetv'
+                        ? 'bg-sky-600/30 text-sky-200 border border-sky-500/40'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    Fire TV / Android TV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDpadProfile('keyboard')}
+                    className={`py-1 rounded font-medium transition-colors ${
+                      dpadProfile === 'keyboard'
+                        ? 'bg-sky-600/30 text-sky-200 border border-sky-500/40'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    Keyboard (Arrow/Esc)
                   </button>
                 </div>
               </div>
-            );
-          })}
-        </div>
 
-        {/* Add Test Form */}
-        <div className="p-3 bg-slate-900 border-t border-slate-800">
-          {showAdd ? (
-            <form onSubmit={handleAddTest} className="space-y-2">
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                <input
-                  type="text"
-                  required
-                  placeholder="Test Name"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  className="sm:col-span-2 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200"
-                />
-                <select
-                  value={newMethod}
-                  onChange={(e) => setNewMethod(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
-                >
-                  <option value="GET">GET</option>
-                  <option value="POST">POST</option>
-                  <option value="PUT">PUT</option>
-                  <option value="DELETE">DELETE</option>
-                  <option value="OPTIONS">OPTIONS</option>
-                </select>
-                <input
-                  type="number"
-                  placeholder="Status (e.g. 200)"
-                  value={newStatus}
-                  onChange={(e) => setNewStatus(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  required
-                  placeholder="Path (e.g. /api/v1/health)"
-                  value={newPath}
-                  onChange={(e) => setNewPath(e.target.value)}
-                  className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 font-mono"
-                />
+              <div className="lg:col-span-3 flex items-center justify-end gap-1.5">
                 <button
-                  type="submit"
-                  className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-medium"
+                  type="button"
+                  onClick={() => setShowLivePreview((v) => !v)}
+                  className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-300"
+                  title="TV-Vorschau ein- oder ausblenden"
                 >
-                  Add Test
+                  {showLivePreview ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{showLivePreview ? 'Vorschau aus' : 'TV-Vorschau'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowAdd(false)}
-                  className="px-2 py-1 text-xs text-slate-400 hover:text-slate-200"
+                  onClick={() => void bootTvSimHost()}
+                  disabled={simLoading}
+                  className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-300"
+                  title="TV-Sandbox frisch neu starten"
                 >
-                  Cancel
+                  <RotateCcw className={`w-3.5 h-3.5 ${simLoading ? 'animate-spin' : ''}`} />
+                  <span>Reset</span>
                 </button>
               </div>
-            </form>
-          ) : (
-            <button
-              onClick={() => setShowAdd(true)}
-              className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Custom Test Assertion</span>
-            </button>
-          )}
-        </div>
+            </div>
+
+            {simError && (
+              <div className="p-2.5 rounded bg-rose-950/60 border border-rose-800 text-rose-200 text-xs">
+                {simError}
+              </div>
+            )}
+
+            {/* Chain Builder + Live TV Viewport */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left: D-Pad Controls & Editable Event Chain */}
+              <div className="lg:col-span-7 space-y-3 bg-slate-900/50 border border-slate-800 rounded-lg p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-200">
+                    Steuerkreuz-Kette (0ms Verzögerung zwischen Events)
+                  </span>
+                  <span className="text-[11px] font-mono text-sky-400">
+                    {simReady ? 'TV-Instanz bereit (1280×720)' : simLoading ? 'Lade TMA-Instanz…' : 'Wartet'}
+                  </span>
+                </div>
+
+                {/* D-Pad Key Buttons: Add to chain OR direct single step */}
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5">
+                  {(['Up', 'Down', 'Left', 'Right', 'Enter', 'Back'] as TvDpadKey[]).map((k) => (
+                    <div key={k} className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleAppendChainKey(k)}
+                        className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-950 hover:bg-sky-950/60 border border-slate-700 hover:border-sky-500/60 rounded text-xs font-medium text-slate-100 transition-colors"
+                        title={`"${k}" an die 0ms-Simulationskette anhängen`}
+                      >
+                        {keyIcon(k)}
+                        <span>{k}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!simReady}
+                        onClick={() => handleSendSingleLiveKey(k)}
+                        className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 rounded text-[10px] text-slate-400 hover:text-sky-300"
+                        title={`"${k}" sofort live an die TV-Instanz senden`}
+                      >
+                        Live 0ms
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Editable text input for quick chain pasting */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={sequenceInputText}
+                    onChange={(e) => handleApplySequenceText(e.target.value)}
+                    placeholder="z. B. Down, Right, Right, Enter, Down, Back"
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-200"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleClearChain}
+                    className="px-2.5 py-1.5 bg-slate-950 hover:bg-rose-950/50 border border-slate-700 hover:border-rose-700 rounded text-xs text-slate-400 hover:text-rose-300"
+                  >
+                    Leeren
+                  </button>
+                </div>
+
+                {/* Visual Chain Queue */}
+                <div className="flex flex-wrap gap-1 max-h-24 overflow-auto p-2 bg-slate-950/80 border border-slate-800/80 rounded">
+                  {chainSequence.length === 0 ? (
+                    <span className="text-[11px] text-slate-500">
+                      Kette leer — klicke oben auf Up / Down / Left / Right / Enter / Back oder wähle ein Preset.
+                    </span>
+                  ) : (
+                    chainSequence.map((k, idx) => (
+                      <button
+                        key={`${k}_${idx}`}
+                        type="button"
+                        onClick={() => handleRemoveChainIndex(idx)}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-600 text-[11px] font-mono text-slate-200"
+                        title="Klicken zum Entfernen aus der Kette"
+                      >
+                        <span className="text-slate-500">{idx + 1}.</span>
+                        <span className={k === 'Enter' ? 'text-emerald-300' : k === 'Back' ? 'text-amber-300' : 'text-sky-300'}>
+                          {k}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+
+                {/* Current Active Focus Readout */}
+                {liveFocusSnapshot && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 text-[11px]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-slate-400 shrink-0">Aktueller Fokus:</span>
+                      <span className="font-mono text-sky-300 truncate">{liveFocusSnapshot.label}</span>
+                      <span className="font-mono text-slate-500 truncate">({liveFocusSnapshot.selector})</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-mono">
+                        {liveFocusSnapshot.scope}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono ${
+                          liveFocusSnapshot.hasVisibleFocusRing
+                            ? 'bg-emerald-950/70 border border-emerald-700/60 text-emerald-300'
+                            : 'bg-amber-950/70 border border-amber-700/60 text-amber-300'
+                        }`}
+                      >
+                        {liveFocusSnapshot.hasVisibleFocusRing ? 'Ring OK' : 'Kein Ring'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Right: Scaled 1280x720 Live TV Viewport */}
+              <div className="lg:col-span-5 flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Live TV-Viewport (1280×720 · Fire TV Mode)</span>
+                  <span className="font-mono text-slate-500">Delay: 0ms</span>
+                </div>
+                <div
+                  className={`relative rounded-lg border border-slate-800 bg-black overflow-hidden ${
+                    showLivePreview ? 'w-[384px] h-[216px] max-w-full' : 'w-0 h-0 border-0 opacity-0 pointer-events-none'
+                  }`}
+                >
+                  {simSrcDoc && (
+                    <iframe
+                      ref={simIframeRef}
+                      title="TV D-Pad 0ms Simulation Host"
+                      srcDoc={simSrcDoc}
+                      onLoad={handleSimIframeLoad}
+                      className="w-[1280px] h-[720px] border-0 origin-top-left scale-[0.3] bg-slate-950"
+                    />
+                  )}
+                  {!simReady && showLivePreview && (
+                    <div className="absolute inset-0 bg-slate-950/85 flex items-center justify-center text-xs text-slate-300 gap-2">
+                      <div className="w-4 h-4 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" />
+                      <span>Initialisiere TelePort TV-DOM…</span>
+                    </div>
+                  )}
+                </div>
+                {!showLivePreview && (
+                  <div className="p-3 rounded-lg border border-slate-800 bg-slate-900/50 text-[11px] text-slate-400">
+                    TV-Vorschau ausgeblendet (Headless-DOM-Simulation läuft weiter im Hintergrund auf 1280×720).
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Batch Presets Summary (if "Alle Presets" was executed) */}
+            {batchReports.length > 0 && (
+              <div className="space-y-1.5 bg-slate-900/60 border border-slate-800 rounded-lg p-3">
+                <div className="text-xs font-semibold text-slate-200 flex items-center justify-between">
+                  <span>0ms-Batch-Ergebnis ({batchReports.filter((r) => r.passed).length}/{batchReports.length} bestanden)</span>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    Gesamt: {batchReports.reduce((a, r) => a + r.totalSteps, 0)} Events in{' '}
+                    {batchReports.reduce((a, r) => a + r.totalDurationMs, 0).toFixed(2)}ms
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {batchReports.map((rep) => (
+                    <button
+                      key={rep.scenarioId}
+                      type="button"
+                      onClick={() => setDpadReport(rep)}
+                      className={`text-left p-2 rounded border text-[11px] transition-colors ${
+                        dpadReport?.scenarioId === rep.scenarioId
+                          ? 'bg-sky-950/40 border-sky-500/50'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-medium text-slate-200">
+                        <span className="flex items-center gap-1.5 truncate">
+                          {rep.passed ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          )}
+                          <span className="truncate">{rep.scenarioName}</span>
+                        </span>
+                        <span className="font-mono text-slate-400 shrink-0">{rep.totalDurationMs}ms</span>
+                      </div>
+                      <p className="text-slate-400 mt-0.5 truncate">{rep.summary}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Metrics & Step-by-Step Focus Transition Trace */}
+            {dpadReport && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Ketten-Gesamtzeit</div>
+                    <div className="text-sm font-mono font-semibold text-white mt-0.5">
+                      {dpadReport.totalDurationMs}ms
+                    </div>
+                    <div className="text-[10px] text-slate-500">{dpadReport.totalSteps} Events @ 0ms Delay</div>
+                  </div>
+                  <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Ø / Max Latenz</div>
+                    <div className="text-sm font-mono font-semibold text-sky-300 mt-0.5">
+                      {dpadReport.avgStepLatencyMs}ms / {dpadReport.maxStepLatencyMs}ms
+                    </div>
+                    <div className="text-[10px] text-slate-500">pro D-Pad-Schritt</div>
+                  </div>
+                  <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Fokuswechsel</div>
+                    <div className="text-sm font-mono font-semibold text-emerald-300 mt-0.5">
+                      {dpadReport.focusTransitions} / {dpadReport.totalSteps}
+                    </div>
+                    <div className="text-[10px] text-slate-500">{dpadReport.scopeTransitions} Ansichts-Wechsel</div>
+                  </div>
+                  <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Sackgassen</div>
+                    <div
+                      className={`text-sm font-mono font-semibold mt-0.5 ${
+                        dpadReport.deadEnds === 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {dpadReport.deadEnds}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {dpadReport.deadEnds === 0 ? 'Lückenlos stabil' : 'Fokus verloren!'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Fokus-Ringe</div>
+                    <div
+                      className={`text-sm font-mono font-semibold mt-0.5 ${
+                        dpadReport.missingFocusRings === 0 ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {dpadReport.totalSteps - dpadReport.missingFocusRings}/{dpadReport.totalSteps}
+                    </div>
+                    <div className="text-[10px] text-slate-500">sichtbare Indikatoren</div>
+                  </div>
+                </div>
+
+                {/* Trace Table */}
+                <div className="border border-slate-800 rounded-lg overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-200">{dpadReport.scenarioName}</span>
+                    <span className={dpadReport.passed ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                      {dpadReport.passed ? 'BESTANDEN' : 'FEHLGESCHLAGEN'}
+                    </span>
+                  </div>
+                  <div className="max-h-64 overflow-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="bg-slate-900/90 text-slate-400 sticky top-0">
+                        <tr className="border-b border-slate-800">
+                          <th className="py-1.5 px-2.5 font-medium">#</th>
+                          <th className="py-1.5 px-2.5 font-medium">D-Pad</th>
+                          <th className="py-1.5 px-2.5 font-medium">Latenz</th>
+                          <th className="py-1.5 px-2.5 font-medium">Fokus-Übergang</th>
+                          <th className="py-1.5 px-2.5 font-medium">Ansicht</th>
+                          <th className="py-1.5 px-2.5 font-medium">Ring</th>
+                          <th className="py-1.5 px-2.5 font-medium">Ergebnis</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {dpadReport.steps.map((step) => (
+                          <tr
+                            key={step.stepIndex}
+                            className={step.deadEnd ? 'bg-rose-950/35' : 'hover:bg-slate-900/50'}
+                          >
+                            <td className="py-1.5 px-2.5 font-mono text-slate-500">{step.stepIndex}</td>
+                            <td className="py-1.5 px-2.5">
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono ${
+                                  step.key === 'Enter'
+                                    ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/50'
+                                    : step.key === 'Back'
+                                      ? 'bg-amber-950/70 text-amber-300 border border-amber-700/50'
+                                      : 'bg-sky-950/70 text-sky-300 border border-sky-700/50'
+                                }`}
+                              >
+                                {step.key}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-300 tabular-nums">
+                              {step.latencyMs}ms
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-200 max-w-xs truncate">
+                              <span className="text-slate-400">{step.beforeFocus?.label || '—'}</span>
+                              <span className="text-slate-600 mx-1">→</span>
+                              <span className={step.focusChanged ? 'text-sky-300' : 'text-slate-300'}>
+                                {step.afterFocus?.label || 'NULL'}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-400">
+                              {step.afterFocus?.scope || '—'}
+                            </td>
+                            <td className="py-1.5 px-2.5">
+                              {step.hasVisibleFocusRing ? (
+                                <span className="text-emerald-400 font-mono">OK</span>
+                              ) : (
+                                <span className="text-amber-300 font-mono">Fehlt</span>
+                              )}
+                            </td>
+                            <td className="py-1.5 px-2.5">
+                              {step.deadEnd ? (
+                                <span className="text-rose-400 font-medium">{step.note}</span>
+                              ) : (
+                                <span className="text-slate-400">{step.note}</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

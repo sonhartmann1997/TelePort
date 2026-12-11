@@ -105,19 +105,20 @@ export const DeployModal: React.FC<DeployModalProps> = ({
   const content = (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100 overflow-y-auto">
       {/* Title & Description */}
-      <div className="p-5 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between">
-        <div>
+      <div className="px-5 py-3.5 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between gap-3">
+        <div className="min-w-0">
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
-            <Terminal className="w-5 h-5 text-amber-400" />
-            <span>Deploy worker.js to Cloudflare Serverless Network</span>
+            <Terminal className="w-5 h-5 text-amber-400 shrink-0" />
+            <span className="truncate">Deploy worker.js to Cloudflare Serverless Network</span>
           </h2>
-          <p className="text-xs text-slate-400 mt-1 max-w-2xl">
+          <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
             Configure bindings, generate production-ready <code>wrangler.toml</code>, and deploy to 300+ global data centers.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
+            type="button"
             onClick={handleDownloadZip}
             disabled={isDownloading}
             className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:bg-amber-800 text-white rounded-md text-xs font-semibold shadow-xs transition-colors"
@@ -132,10 +133,13 @@ export const DeployModal: React.FC<DeployModalProps> = ({
 
           {!isStandaloneTab && onClose && (
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 text-slate-400 hover:text-slate-200 rounded hover:bg-slate-800"
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+              aria-label="Schließen"
+              title="Schließen (Esc)"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </button>
           )}
         </div>

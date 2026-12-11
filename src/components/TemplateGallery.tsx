@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, ArrowRight, Code, Shield, Database, Globe, RefreshCw, Check } from 'lucide-react';
+import { Sparkles, ArrowRight, Code, Shield, Database, Globe, RefreshCw, Check, X } from 'lucide-react';
 import { WorkerTemplate } from '../types/worker';
 import { WORKER_TEMPLATES } from '../data/workerTemplates';
 
@@ -164,18 +164,21 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
       {previewTemplate && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-lg max-w-2xl w-full max-h-[80vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between p-3.5 border-b border-slate-800 bg-slate-950">
-              <div className="flex items-center gap-2">
-                <Code className="w-4 h-4 text-amber-400" />
-                <span className="text-sm font-semibold text-white">
+            <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800 bg-slate-950">
+              <div className="flex items-center gap-2 min-w-0">
+                <Code className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="text-sm font-semibold text-white truncate">
                   {previewTemplate.title} — worker.js
                 </span>
               </div>
               <button
+                type="button"
                 onClick={() => setPreviewTemplate(null)}
-                className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded hover:bg-slate-800"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+                aria-label="Schließen"
+                title="Schließen (Esc)"
               >
-                Close
+                <X className="w-4 h-4" />
               </button>
             </div>
 

@@ -2134,12 +2134,12 @@
         modal.innerHTML =
           '<div class="tp-overlay-backdrop" style="z-index:250" onclick="if(event.target===this)closeDetailModal()">' +
             '<div class="tp-overlay-card is-wide" role="dialog" aria-modal="true" aria-label="How-To: Telegram JSON-Backups über 200 MB">' +
-              '<div class="tp-overlay-header">' +
+              '<div class="tp-overlay-header is-top-aligned">' +
                 '<div class="tp-overlay-title-wrap">' +
                   '<div class="tp-overlay-title">✂️ How-To: Telegram JSON-Backups (200 MB+)</div>' +
                   '<div class="tp-overlay-subtitle">Große Exporte sicher im Browser stream-slicen oder per CLI aufteilen</div>' +
                 '</div>' +
-                '<button type="button" id="howToLargeJsonCloseBtn" class="btn close-slate" onclick="closeDetailModal()">✕ Schließen</button>' +
+                '<button type="button" id="howToLargeJsonCloseBtn" class="btn close-slate tp-close-btn" onclick="closeDetailModal()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
               '<div style="font-size:12.5px;color:var(--text);line-height:1.55;display:flex;flex-direction:column;gap:12px">' +
                 '<div class="tp-keyring-section is-sky">' +

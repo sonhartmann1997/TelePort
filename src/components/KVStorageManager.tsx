@@ -484,12 +484,12 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-xl bg-[#0e1525] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             {/* Modal Header */}
-            <div className="flex items-center justify-between px-5 py-3.5 bg-[#131c31] border-b border-slate-800">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-500/40 flex items-center justify-center">
+            <div className="flex items-center justify-between gap-3 px-5 py-3.5 bg-[#131c31] border-b border-slate-800">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-500/40 flex items-center justify-center shrink-0">
                   <Bot className="w-4 h-4 text-indigo-400" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
                     Telegram Bot Settings
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
@@ -504,7 +504,9 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
               <button
                 type="button"
                 onClick={() => setIsBotSettingsOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+                aria-label="Schließen"
+                title="Schließen (Esc)"
               >
                 <X className="w-4 h-4" />
               </button>

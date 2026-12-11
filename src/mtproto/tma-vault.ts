@@ -2769,9 +2769,10 @@ function showBotChatNotStartedDialog(
 
   const headerCloseBtn = document.createElement("button");
   headerCloseBtn.type = "button";
-  headerCloseBtn.className = "btn close-slate";
-  headerCloseBtn.style.cssText = "padding:5px 10px;font-size:12px";
-  headerCloseBtn.textContent = "✕ Schließen";
+  headerCloseBtn.className = "btn close-slate tp-close-btn";
+  headerCloseBtn.title = "Schließen (Esc)";
+  headerCloseBtn.innerHTML =
+    '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
   headerCloseBtn.setAttribute("aria-label", "Dialog schließen");
 
   header.appendChild(title);
@@ -4417,9 +4418,11 @@ function showOpenInBrowserRequiredDialog(): void {
     title.textContent = "Browser-Streaming nicht verfügbar";
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
-    closeBtn.className = "btn close-slate";
-    closeBtn.style.cssText = "padding:5px 10px;font-size:12px";
-    closeBtn.textContent = "✕ Schließen";
+    closeBtn.className = "btn close-slate tp-close-btn";
+    closeBtn.title = "Schließen (Esc)";
+    closeBtn.setAttribute("aria-label", "Schließen");
+    closeBtn.innerHTML =
+      '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
     const onEsc = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -4732,7 +4735,7 @@ export function showTelePortBanner(message: string, level: "warn" | "error" | "i
   }
   banner.innerHTML =
     `<span style="min-width:0;line-height:1.4">${icon} ${escapeHtml(message)}</span>` +
-    `<button type="button" id="tpVaultBannerDismissBtn" class="btn close-slate" style="flex-shrink:0;padding:4px 10px;font-size:12px" aria-label="Hinweis schließen">✕</button>`;
+    `<button type="button" id="tpVaultBannerDismissBtn" class="btn close-slate tp-close-btn is-compact" title="Hinweis schließen" aria-label="Hinweis schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>`;
   banner.querySelector("#tpVaultBannerDismissBtn")?.addEventListener("click", () => {
     banner?.remove();
   });
@@ -4786,7 +4789,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       <div class="tp-overlay-card">
         <div class="tp-overlay-header">
           <div class="tp-overlay-title">🔑 Eigene Telegram API-ID &amp; API-Hash</div>
-          <button type="button" id="tpEmergCloseBtn" class="btn close-slate" style="padding:5px 10px;font-size:12px" aria-label="Dialog schließen">✕ Schließen</button>
+          <button type="button" id="tpEmergCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Dialog schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
         <p class="tp-overlay-desc">${escapeHtml(introText)}</p>
         <div class="tp-overlay-guide">
@@ -4967,7 +4970,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       <div class="tp-overlay-card">
         <div class="tp-overlay-header">
           <div class="tp-overlay-title">🔐 Telegram Direct-Stream Login</div>
-          <button type="button" id="tpLoginCloseBtn" class="btn close-slate" style="padding:5px 10px;font-size:12px" aria-label="Anmeldung schließen">✕ Schließen</button>
+          <button type="button" id="tpLoginCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Anmeldung schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
         <p class="tp-overlay-desc">
           Für 200-MB-Direktstreams im Browser verbindet sich dein Tab direkt per WebSocket + WebCrypto mit Telegram. Die Session bleibt lokal in IndexedDB gespeichert.
@@ -5729,13 +5732,13 @@ function openInAppWebStreamPlayerOverlay(payload: {
     : `<span style="flex-shrink:0;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.18);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35)">🔓 Passthrough</span>`;
 
   overlay.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2">
       <div style="min-width:0;flex:1;display:flex;align-items:center;gap:8px">
         <span style="font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🎬 ${escapeHtml(headerTitle)}</span>
         <span style="flex-shrink:0;font-size:11.5px;font-weight:700;color:#38bdf8">${escapeHtml(source.resolution || "1080p")}</span>
         ${encBadgeHtml}
       </div>
-      <button type="button" id="tpWebStreamCloseBtn" class="btn close-slate" style="flex-shrink:0;padding:6px 14px;font-size:12.5px">✕ Schließen</button>
+      <button type="button" id="tpWebStreamCloseBtn" class="btn close-slate tp-close-btn is-glass" title="Schließen (Esc)" aria-label="Player schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
     <div style="position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000">
       <video id="tpWebStreamVideoEl" controls autoplay playsinline preload="auto" style="width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>

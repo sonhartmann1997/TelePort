@@ -114,7 +114,7 @@
           '<div id="' + p + 'ForegroundStageCatcher" class="' + catcherClass + '" onmousemove="' + wakeFn + '" onclick="' + tapFn + '" title="Einmal tippen: Steuerung / Pause · Doppeltippen links/rechts: ±10s"></div>' +
           '<div id="' + p + 'SeekRippleBadge" class="detail-seek-ripple-badge" aria-live="polite"></div>' +
           '<div id="' + p + 'CinemaTopHud" class="cinema-top-hud" onmousemove="' + wakeFn + '" onclick="event.stopPropagation()">' +
-            '<button type="button" id="' + p + 'CinemaTopCloseBtn" class="cinema-top-hud-close" onclick="' + exitFn + '" title="Trailer schließen (Esc)" aria-label="Trailer schließen">✕</button>' +
+            '<button type="button" id="' + p + 'CinemaTopCloseBtn" class="cinema-top-hud-close" onclick="' + exitFn + '" title="Trailer schließen (Esc)" aria-label="Trailer schließen">' + CINEMA_ICONS_CLIENT.close + '</button>' +
           '</div>' +
           '<div id="' + p + 'CinemaStartShield" class="cinema-start-center-shield" aria-hidden="true"></div>' +
           '<div id="' + p + 'CinemaStartBottomShield" class="cinema-start-bottom-shield" aria-hidden="true"></div>' +
@@ -4035,10 +4035,25 @@
         if (trigBtn) {
           const hasActive = curGenreId !== "all";
           trigBtn.classList.toggle("has-active-genre", hasActive);
-          trigBtn.title = hasActive ? ("Aktives Genre: " + activeName + " (Tippen zum Ändern, ✕ zum Zurücksetzen)") : "Nach Genre filtern";
+          trigBtn.title = hasActive ? ("Aktives Genre: " + activeName + " (Tippen zum Ändern)") : "Nach Genre filtern";
         }
         if (overlayEl && overlayEl.classList.contains("open")) {
+          const prevSpatial = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlayEl.contains(currentSpatialEl)) ? currentSpatialEl : null;
+          const prevGenreVal = prevSpatial && prevSpatial.getAttribute ? prevSpatial.getAttribute("data-genre-val") : null;
+          const prevMediaType = prevSpatial && prevSpatial.getAttribute ? prevSpatial.getAttribute("data-genre-media-type") : null;
+          const prevWasClose = Boolean(prevSpatial && prevSpatial.classList && prevSpatial.classList.contains("genre-overlay-close-btn"));
           renderSearchGenreDropdownOverlayContent();
+          if (prevSpatial) {
+            let restoreTarget = null;
+            if (prevGenreVal !== null) {
+              restoreTarget = overlayEl.querySelector('.genre-overlay-chip[data-genre-val="' + prevGenreVal + '"]');
+            } else if (prevMediaType !== null) {
+              restoreTarget = overlayEl.querySelector('.genre-overlay-type-btn[data-genre-media-type="' + prevMediaType + '"]');
+            } else if (prevWasClose) {
+              restoreTarget = overlayEl.querySelector(".genre-overlay-close-btn");
+            }
+            focusActiveSearchGenreOverlayChipClient(restoreTarget);
+          }
         }
         syncTopBarFilterIndicatorsClient();
       }
@@ -4109,18 +4124,44 @@
         onSearchGenreSelectChange("all");
       }
 
+      function focusActiveSearchGenreOverlayChipClient(preferredEl = null) {
+        const overlayEl = document.getElementById("searchGenreDropdownOverlay");
+        if (!overlayEl || !overlayEl.classList.contains("open")) return null;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        const targetChip = (preferredEl && overlayEl.contains(preferredEl) && preferredEl.offsetParent !== null)
+          ? preferredEl
+          : (
+              overlayEl.querySelector(".genre-overlay-chip.active") ||
+              overlayEl.querySelector(".genre-overlay-chip") ||
+              overlayEl.querySelector(".genre-overlay-type-btn.active") ||
+              overlayEl.querySelector(".genre-overlay-type-btn")
+            );
+        if (targetChip && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(targetChip, false, "down");
+        }
+        return targetChip || null;
+      }
+
       function switchGenreOverlayMediaTypeClient(nextType, ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const cleanType = nextType === "s" ? "s" : "m";
-        if (state.type === cleanType) return;
+        if (state.type === cleanType) {
+          focusActiveSearchGenreOverlayChipClient();
+          return;
+        }
         triggerTmaHapticClient("selection");
         state.type = cleanType;
         state.genres = cleanType === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
         state.genreId = "all";
         updateMediaModeIndicatorDom();
         syncSearchGenreSelectDom();
-        renderSearchGenreDropdownOverlayContent();
-        if (typeof loadDiscover === "function") {
+        // Nach Typwechsel (Filme <-> Serien) direkt auf "Alle Genres" im neu gerenderten Menü springen
+        focusActiveSearchGenreOverlayChipClient();
+        if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+          runSearch(false, null, null, false);
+        } else if (typeof loadDiscover === "function") {
           loadDiscover(cleanType, "all", state.mode || "trend", state.sort || "default", false, false);
         }
       }
@@ -4133,12 +4174,12 @@
           ? state.genres
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const curGenreId = String(state.genreId || "all");
-        let chipsHtml = '<button type="button" class="genre-overlay-chip ' + (curGenreId === "all" ? "active" : "") + '" onclick="selectGenreFromSearchOverlay(\\'all\\')">' +
+        let chipsHtml = '<button type="button" class="genre-overlay-chip ' + (curGenreId === "all" ? "active" : "") + '" data-genre-val="all" onclick="selectGenreFromSearchOverlay(\\'all\\')">' +
           '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg><span>Alle Genres</span>' +
         '</button>';
         Object.entries(gMap || {}).forEach(([gName, gId]) => {
           const idStr = String(gId);
-          chipsHtml += '<button type="button" class="genre-overlay-chip ' + (curGenreId === idStr ? "active" : "") + '" onclick="selectGenreFromSearchOverlay(\\'' + escJs(idStr) + '\\')">' +
+          chipsHtml += '<button type="button" class="genre-overlay-chip ' + (curGenreId === idStr ? "active" : "") + '" data-genre-val="' + esc(idStr) + '" onclick="selectGenreFromSearchOverlay(\\'' + escJs(idStr) + '\\')">' +
             getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>' +
           '</button>';
         });
@@ -4147,13 +4188,13 @@
             '<div class="genre-overlay-title">' +
               '<span style="display:inline-flex;align-items:center;gap:6px"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genre wählen</span>' +
               '<span class="genre-overlay-type-pills">' +
-                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
-                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" data-genre-media-type="m" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" data-genre-media-type="s" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
               '</span>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px">' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
               (curGenreId !== "all" ? '<button type="button" class="genre-overlay-close-btn" style="border-color:rgba(56,189,248,0.45);color:#7dd3fc" onclick="selectGenreFromSearchOverlay(\\'all\\')" title="Genre-Filter zurücksetzen">↺ Alle</button>' : '') +
-              '<button type="button" class="genre-overlay-close-btn" onclick="closeSearchGenreDropdownOverlay()">✕ Schließen</button>' +
+              '<button type="button" class="btn close-slate tp-close-btn is-compact genre-overlay-close-btn" onclick="closeSearchGenreDropdownOverlay(true)" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
           '<div class="genre-overlay-grid">' + chipsHtml + '</div>';
@@ -4168,37 +4209,89 @@
         const willOpen = !overlayEl.classList.contains("open");
         if (willOpen) {
           closeAutocomplete();
+          if (state.sidebarOpen && typeof closeFilterSidebar === "function") {
+            closeFilterSidebar(true);
+          }
+          if (typeof closeRightMenuOverlayClient === "function") {
+            closeRightMenuOverlayClient(null, false);
+          }
+          const activeInpEl = document.activeElement;
+          if (activeInpEl && activeInpEl !== document.body && typeof activeInpEl.blur === "function") {
+            try { activeInpEl.blur(); } catch (_e) {}
+          }
           renderSearchGenreDropdownOverlayContent();
           overlayEl.classList.add("open");
           if (trigBtn) {
             trigBtn.classList.add("is-open");
             trigBtn.setAttribute("aria-expanded", "true");
           }
+          window._genreOverlayPrefX = null;
+          // Intelligenter Fokus-Sprung direkt auf das aktive Genre ("Alle Genres" bzw. gewähltes Genre) im soeben geöffneten Menü unten
+          focusActiveSearchGenreOverlayChipClient();
+          if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         } else {
-          closeSearchGenreDropdownOverlay();
+          closeSearchGenreDropdownOverlay(true);
         }
       }
 
-      function closeSearchGenreDropdownOverlay() {
+      function closeSearchGenreDropdownOverlay(restoreTriggerFocus = false) {
         const overlayEl = document.getElementById("searchGenreDropdownOverlay");
         const trigBtn = document.getElementById("searchGenreTriggerBtn");
+        const wasOpen = Boolean(overlayEl && overlayEl.classList.contains("open"));
+        const focusWasInside = Boolean(
+          overlayEl &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          overlayEl.contains(currentSpatialEl)
+        );
         if (overlayEl) {
           overlayEl.classList.remove("open");
+          overlayEl.querySelectorAll(".spatial-focus").forEach(el => el.classList.remove("spatial-focus"));
         }
         if (trigBtn) {
           trigBtn.classList.remove("is-open");
           trigBtn.setAttribute("aria-expanded", "false");
         }
+        window._genreOverlayPrefX = null;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        const canAutoRestore = Boolean(wasOpen && restoreTriggerFocus && (focusWasInside || (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())));
+        if (canAutoRestore && trigBtn && trigBtn.offsetParent !== null) {
+          if (typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(trigBtn, false, "up");
+          }
+        } else if (canAutoRestore) {
+          const fallbackBtn = document.querySelector("#topUnifiedBar .search-submit-btn") || document.getElementById("sidebarToggleBtn");
+          if (fallbackBtn && fallbackBtn.offsetParent !== null && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(fallbackBtn, false, "up");
+          } else if (focusWasInside && typeof currentSpatialEl !== "undefined") {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+        } else if (focusWasInside && typeof currentSpatialEl !== "undefined") {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
+        if (wasOpen && typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
       }
 
       function selectGenreFromSearchOverlay(genreVal) {
         triggerTmaHapticClient("selection");
-        closeSearchGenreDropdownOverlay();
-        onSearchGenreSelectChange(genreVal);
+        const hadAutoFocus = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
         const inp = document.getElementById("searchInput");
-        if (!inp || !inp.value.trim()) {
+        const willCollapseMobileSearch = Boolean((window.innerWidth || 1024) <= 760 && (!inp || !inp.value.trim()));
+        if (willCollapseMobileSearch) {
           collapseMobileSearchBarClient();
+          if (hadAutoFocus && typeof focusFirstResultCard === "function") {
+            focusFirstResultCard(false);
+          }
+        } else {
+          closeSearchGenreDropdownOverlay(hadAutoFocus);
         }
+        onSearchGenreSelectChange(genreVal);
       }
 
       function expandMobileSearchBarClient(focusInput = true) {
@@ -4409,7 +4502,7 @@
           closeFilterSidebar();
           return;
         }
-        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) { closeSearchGenreDropdownOverlay(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) { closeSearchGenreDropdownOverlay(true); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) { closeAutocomplete(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")) { collapseMobileSearchBarClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("modalRoot")?.firstElementChild) {
@@ -5821,7 +5914,7 @@
         activeAutocompleteIndex = -1;
         let html = '<div class="ac-header-row">' +
           '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Vorschläge</span>' +
-          '<button type="button" class="ac-close-mini-btn ui-inline" onmousedown="event.preventDefault()" onclick="closeAutocomplete()">' + uiIcoClient("x", "ui-ico-xs") + 'Schließen</button>' +
+          '<button type="button" class="btn close-slate tp-close-btn is-compact ac-close-mini-btn" onmousedown="event.preventDefault()" onclick="closeAutocomplete()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
         '</div>';
 
         if (media.length) {

@@ -48,9 +48,10 @@
             const closeBtn = document.createElement("button");
             closeBtn.id = "tpSecureCtxDismissBtn";
             closeBtn.type = "button";
-            closeBtn.className = "btn close-slate";
-            closeBtn.style.cssText = "padding:5px 10px;font-size:12px";
-            closeBtn.textContent = "✕ Schließen";
+            closeBtn.className = "btn close-slate tp-close-btn";
+            closeBtn.title = "Schließen (Esc)";
+            closeBtn.setAttribute("aria-label", "Schließen");
+            closeBtn.innerHTML = '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
             closeBtn.addEventListener("click", dismissGuard);
             header.appendChild(h);
             header.appendChild(closeBtn);
@@ -464,24 +465,38 @@
             if (existing) existing.remove();
             const overlay = document.createElement("div");
             overlay.id = "tpIosWebStreamGuardModal";
-            overlay.className = "custom-dialog-overlay open";
+            overlay.className = "tp-overlay-backdrop";
+            overlay.style.zIndex = "100500";
             overlay.setAttribute("role", "dialog");
             overlay.setAttribute("aria-modal", "true");
 
             const card = document.createElement("div");
-            card.className = "custom-dialog-card";
-            card.style.cssText = "max-width:440px;padding:20px;border-radius:16px;background:#141824;color:#f5f7ff;border:1px solid rgba(255,255,255,0.14);box-shadow:0 18px 48px rgba(0,0,0,0.55)";
+            card.className = "tp-overlay-card is-compact is-warn";
+
+            const headerEl = document.createElement("div");
+            headerEl.className = "tp-overlay-header";
 
             const titleEl = document.createElement("div");
-            titleEl.style.cssText = "font-size:17px;font-weight:700;margin-bottom:10px";
+            titleEl.className = "tp-overlay-title";
             titleEl.textContent = "Browser-Streaming nicht verfügbar";
 
-            const bodyEl = document.createElement("div");
-            bodyEl.style.cssText = "font-size:14px;line-height:1.5;opacity:0.92;margin-bottom:18px";
+            const headerCloseBtn = document.createElement("button");
+            headerCloseBtn.type = "button";
+            headerCloseBtn.id = "tpIosCloseDialogBtn";
+            headerCloseBtn.className = "btn close-slate tp-close-btn";
+            headerCloseBtn.title = "Schließen (Esc)";
+            headerCloseBtn.setAttribute("aria-label", "Schließen");
+            headerCloseBtn.innerHTML = '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+            headerCloseBtn.addEventListener("click", function() { overlay.remove(); });
+            headerEl.appendChild(titleEl);
+            headerEl.appendChild(headerCloseBtn);
+
+            const bodyEl = document.createElement("p");
+            bodyEl.className = "tp-overlay-desc";
             bodyEl.textContent = msg;
 
             const actionsEl = document.createElement("div");
-            actionsEl.style.cssText = "display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap";
+            actionsEl.className = "tp-overlay-actions";
 
             const currentHref = String((typeof window !== "undefined" && window.location && window.location.href) || "/");
             const safeOpenHref = /^https?:\\/\\//i.test(currentHref) ? currentHref : "/";
@@ -490,7 +505,8 @@
             openBrowserLink.href = safeOpenHref;
             openBrowserLink.target = "_blank";
             openBrowserLink.rel = "noopener noreferrer";
-            openBrowserLink.style.cssText = "display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border-radius:10px;border:0;background:#3b82f6;color:#fff;font-weight:600;text-decoration:none;cursor:pointer";
+            openBrowserLink.className = "btn blue";
+            openBrowserLink.style.textDecoration = "none";
             openBrowserLink.textContent = "Im Browser öffnen";
             openBrowserLink.addEventListener("click", function(ev) {
               if (tg && typeof tg.openLink === "function" && /^https?:\\/\\//i.test(safeOpenHref)) {
@@ -505,7 +521,7 @@
               const addHomeBtn = document.createElement("button");
               addHomeBtn.type = "button";
               addHomeBtn.id = "tpIosAddHomeBtn";
-              addHomeBtn.style.cssText = "padding:9px 14px;border-radius:10px;border:1px solid rgba(59,130,246,0.5);background:rgba(59,130,246,0.16);color:#fff;font-weight:600;cursor:pointer";
+              addHomeBtn.className = "btn";
               addHomeBtn.textContent = "Zum Home-Bildschirm";
               addHomeBtn.addEventListener("click", function() {
                 try { tg.addToHomeScreen(); } catch (_e) {}
@@ -514,15 +530,14 @@
               actionsEl.appendChild(addHomeBtn);
             }
 
-            const closeBtn = document.createElement("button");
-            closeBtn.type = "button";
-            closeBtn.id = "tpIosCloseDialogBtn";
-            closeBtn.style.cssText = "padding:9px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:transparent;color:#fff;font-weight:600;cursor:pointer";
-            closeBtn.textContent = "Schließen";
-            closeBtn.addEventListener("click", function() { overlay.remove(); });
-            actionsEl.appendChild(closeBtn);
+            const dismissBtn = document.createElement("button");
+            dismissBtn.type = "button";
+            dismissBtn.className = "btn";
+            dismissBtn.textContent = "Verstanden";
+            dismissBtn.addEventListener("click", function() { overlay.remove(); });
+            actionsEl.appendChild(dismissBtn);
 
-            card.appendChild(titleEl);
+            card.appendChild(headerEl);
             card.appendChild(bodyEl);
             card.appendChild(actionsEl);
             overlay.appendChild(card);
@@ -1568,7 +1583,7 @@
             '<div class="tp-status-ampel-banner-actions">' +
               '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="reloadTeleportUiCacheAndCatalogClient(this)" title="UI-Cache leeren und Katalog neu synchronisieren">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Neu laden</span></button>' +
               '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="loadSettingsView()" title="Vollständigen Verbindungsstatus &amp; Einstellungen öffnen">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Status</span></button>' +
-              '<button type="button" class="btn close-slate" style="padding:5px 8px;font-size:11.5px" onclick="dismissTeleportStatusBannerClient()" title="Status-Hinweis vorübergehend ausblenden" aria-label="Status-Hinweis ausblenden">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
+              '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="dismissTeleportStatusBannerClient()" title="Status-Hinweis vorübergehend ausblenden" aria-label="Status-Hinweis ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
             '</div>' +
           '</div>';
         }
@@ -2138,7 +2153,7 @@
             '<div class="tp-overlay-card is-compact' + (isDangerConfirm ? ' is-warn' : '') + '">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Bestätigung</span></div>' +
-                '<button type="button" class="btn close-slate" style="padding:5px 9px;font-size:12px" aria-label="Abbrechen" onclick="closeCustomDialog(false)">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
+                '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(false)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
               '<p class="tp-overlay-desc">' + esc(messageText) + '</p>' +
               '<div class="tp-overlay-actions">' +
@@ -2179,7 +2194,7 @@
             '<div class="tp-overlay-card is-compact">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title">' + esc(titleText) + '</div>' +
-                '<button type="button" class="btn close-slate" style="padding:5px 9px;font-size:12px" aria-label="Abbrechen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico-xs") + '</button>' +
+                '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
               '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\')closeCustomDialog(this.value);if(event.key===\\'Escape\\')closeCustomDialog(null)" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
               '<div class="tp-overlay-actions">' +
@@ -2425,8 +2440,10 @@
               return;
             }
           }
-          // Sequenzielle Priorität (NICHT Komma-Selektor!), damit NIEMALS versehentlich "#sidebarSubBackBtn" (Übersicht) statt des echten Inhalts (z. B. Netflix, Action, 2020+) getroffen wird!
+          // Sequenzielle Priorität (NICHT Komma-Selektor!), damit NIEMALS versehentlich "#sidebarSubBackBtn" (Übersicht) statt des echten Inhalts getroffen wird – aktive Filter/Optionen zuerst!
           const prioritySelectors = [
+            ".direct-filter-grid .direct-filter-card.state-inc .df-btn.inc",
+            ".direct-filter-grid .direct-filter-card.state-exc .df-btn.exc",
             ".direct-filter-grid .df-btn",
             "#sidebarDesignBody .btn.blue",
             "#sidebarDesignBody .btn",
@@ -2490,6 +2507,9 @@
         if (backdrop) backdrop.classList.toggle("open", Boolean(state.sidebarOpen));
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
         if (state.sidebarOpen) {
+          if (typeof closeSearchGenreDropdownOverlay === "function") {
+            closeSearchGenreDropdownOverlay(false);
+          }
           if (typeof closeRightMenuOverlayClient === "function") {
             closeRightMenuOverlayClient(null, false);
           }
@@ -2561,8 +2581,16 @@
       }
 
       function switchSidebarCategoryTab(tabName, jumpIntoRightPanel = true) {
+        const isPreviewReq = jumpIntoRightPanel === "preview";
         const isToggleReq = jumpIntoRightPanel === "toggle";
         const autoSpatial = shouldUseAutoSpatialFocusClient();
+        if (isPreviewReq) {
+          if (state.sidebarTab === tabName) return;
+          state.sidebarTab = tabName;
+          renderFilterSidebarContent(false);
+          syncTelegramBackButtonClient();
+          return;
+        }
         if (state.sidebarTab === tabName && (!jumpIntoRightPanel || (isToggleReq && !autoSpatial))) {
           closeSidebarSubPanelToMain();
           return;
@@ -3378,6 +3406,9 @@
       function openAccountModal() {
         const m = document.getElementById("modalRoot");
         if (!m) return;
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
         const alreadyAccountOpen = Boolean(m.querySelector("#accountModalCloseBtn"));
         if (!alreadyAccountOpen) {
           const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
@@ -3569,7 +3600,7 @@
           '<div class="tp-overlay-card is-wide">' +
             '<div class="tp-overlay-header">' +
               '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
-              '<button type="button" id="accountModalCloseBtn" class="btn close-slate" onclick="closeAccountModalClient(true)">' + uiIcoClient("x", "ui-ico-sm") + '<span>Schließen</span></button>' +
+              '<button type="button" id="accountModalCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeAccountModalClient(true)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
             bodyHtml +
           '</div>' +
@@ -3589,13 +3620,25 @@
         } else if (!isAuth && activeTab === "password") {
           setTimeout(() => {
             const uInp = document.getElementById("loginUsernameInp");
-            if (uInp) uInp.focus();
+            if (uInp) {
+              if (shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(uInp, false);
+              }
+              uInp.focus();
+            }
           }, 40);
-        } else if (isTvDev && !alreadyAccountOpen) {
+        }
+        if (shouldUseAutoSpatialFocusClient() && (!alreadyAccountOpen || activeTab === "telegram")) {
           setTimeout(() => {
-            const targetBtn = m.querySelector(".tp-overlay-card .btn.green, #accountModalCloseBtn");
+            if (!m.querySelector("#accountModalCloseBtn")) return;
+            if (document.activeElement && m.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+            const targetBtn =
+              m.querySelector(".tp-overlay-card .btn.green") ||
+              m.querySelector(".tp-overlay-card .btn.blue") ||
+              m.querySelector(".tp-overlay-card .btn.active") ||
+              m.querySelector("#accountModalCloseBtn");
             if (targetBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(targetBtn, false);
-          }, 30);
+          }, 35);
         }
       }
 
@@ -4613,10 +4656,10 @@
         lb.innerHTML = '<div class="lightbox-backdrop" onclick="if(event.target===this)closeLightbox()">' +
           '<div class="lightbox-toolbar">' +
             '<div style="font-size:13.5px;font-weight:800;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(titleText || 'Großansicht') + '</div>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0">' +
               '<button type="button" id="lbZoomToggleBtn" class="btn" onclick="toggleLightboxZoomClient()">🔍 Vergrößern</button>' +
               '<a href="' + esc(safeImgUrl) + '" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration:none" title="Originalbild in voller Auflösung öffnen">🔗 Original ↗</a>' +
-              '<button type="button" id="lbCloseBtn" class="btn close-slate" onclick="closeLightbox()">✖ Schließen</button>' +
+              '<button type="button" id="lbCloseBtn" class="btn close-slate tp-close-btn" onclick="closeLightbox()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
           '<img id="lbImg" class="lightbox-img" decoding="async" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
@@ -5653,8 +5696,10 @@
         const elev = document.getElementById("tvQuickJumpElevator");
         if (!elev) return;
         elev.classList.remove("is-dismissed");
+        const isPreviewReq = jumpFocusIntoPanel === "preview";
         const alreadyOpenSameTab = Boolean(state.rightMenuTab === tabName && elev.classList.contains("has-subpanel"));
         if (alreadyOpenSameTab) {
+          if (isPreviewReq) return;
           if (jumpFocusIntoPanel) {
             focusRightMenuSubPanelBestTarget(false);
             return;
@@ -5673,7 +5718,7 @@
         }
         elev.classList.add("has-subpanel", "is-visible", "is-hover-expanded");
         syncRightMenuBadgesClient();
-        const shouldAutoJump = Boolean(jumpFocusIntoPanel || shouldUseAutoSpatialFocusClient());
+        const shouldAutoJump = !isPreviewReq && Boolean(jumpFocusIntoPanel || shouldUseAutoSpatialFocusClient());
         renderRightMenuSubPanelContentClient(shouldAutoJump && shouldUseAutoSpatialFocusClient());
         syncTelegramBackButtonClient();
 
@@ -5833,6 +5878,9 @@
         if (document.body.classList.contains("in-hero-slider")) return;
         const elev = document.getElementById("tvQuickJumpElevator");
         if (!elev) return;
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
         if (state.sidebarOpen && typeof closeFilterSidebar === "function") {
           closeFilterSidebar(true);
         }
@@ -8622,12 +8670,12 @@
         dialogRoot.innerHTML =
           '<div class="page-jump-modal-backdrop" onclick="if(event.target===this)closePageJumpModalClient()">' +
             '<div class="page-jump-modal-box" role="dialog" aria-modal="true" aria-label="Seiten-Schnellwahl">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid rgba(148,163,184,0.18);padding-bottom:10px">' +
-                '<div>' +
-                  '<div style="font-size:14px;font-weight:900;color:var(--text)">🎯 Seiten-Schnellwahl</div>' +
-                  '<div style="font-size:11px;color:var(--muted);margin-top:2px">' + loadedRangeText + ' • ' + totPages + ' Seiten gesamt</div>' +
+              '<div class="tp-overlay-header is-top-aligned">' +
+                '<div class="tp-overlay-title-wrap">' +
+                  '<div class="tp-overlay-title">🎯 Seiten-Schnellwahl</div>' +
+                  '<div class="tp-overlay-subtitle">' + loadedRangeText + ' • ' + totPages + ' Seiten gesamt</div>' +
                 '</div>' +
-                '<button type="button" class="btn" style="padding:4px 10px" onclick="closePageJumpModalClient()" title="Schließen">✕</button>' +
+                '<button type="button" class="btn close-slate tp-close-btn" onclick="closePageJumpModalClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px">' +
                 '<div style="font-size:11px;color:var(--muted);font-weight:800;letter-spacing:0.3px">DIREKT-SPRUNG</div>' +
