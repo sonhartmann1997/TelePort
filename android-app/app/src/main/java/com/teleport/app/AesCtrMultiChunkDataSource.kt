@@ -671,13 +671,23 @@ class AesCtrMultiChunkDataSource(
     }
 
     // Reusable AES/CTR/NoPadding Cipher instance (null when selectedSource.streamEnc == null)
+    private val activeStreamKey: ByteArray? = if (selectedSource.isAes256Ctr) {
+        requireNotNull(selectedSource.streamKey).copyOf()
+    } else {
+        null
+    }
+    private val activeStreamIv: ByteArray? = if (selectedSource.isAes256Ctr) {
+        requireNotNull(selectedSource.streamIv).copyOf()
+    } else {
+        null
+    }
     private val aesCtrCipher: Cipher? = if (selectedSource.isAes256Ctr) {
         Cipher.getInstance("AES/CTR/NoPadding")
     } else {
         null
     }
     private val aesSecretKeySpec: SecretKeySpec? = if (selectedSource.isAes256Ctr) {
-        SecretKeySpec(requireNotNull(selectedSource.streamKey), "AES")
+        SecretKeySpec(requireNotNull(activeStreamKey), "AES")
     } else {
         null
     }
@@ -1003,6 +1013,10 @@ class AesCtrMultiChunkDataSource(
             } catch (_e: Exception) {
             }
         }
+        activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+        activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+        java.util.Arrays.fill(finalChunkTailCache, 0.toByte())
+        isFinalChunkTailCached = false
         if (fileIdsToCancel.isNotEmpty()) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 for (fileId in fileIdsToCancel) {
@@ -1038,7 +1052,7 @@ class AesCtrMultiChunkDataSource(
             return
         }
 
-        val streamIv = requireNotNull(selectedSource.streamIv)
+        val streamIv = requireNotNull(activeStreamIv)
         val keySpec = requireNotNull(aesSecretKeySpec)
         val cipher = requireNotNull(aesCtrCipher)
 

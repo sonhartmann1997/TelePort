@@ -2021,7 +2021,7 @@
                     : '';
                   return '<div class="admin-sub-box" style="min-width:215px;max-width:255px;' + (isCurrent ? 'background:rgba(16,185,129,0.14);border-color:rgba(16,185,129,0.5);' : '') + 'padding:7px;display:flex;gap:8px;align-items:center;flex-shrink:0">' +
                     (c.poster
-                      ? '<img src="' + esc(c.poster) + '" style="width:38px;height:56px;object-fit:cover;border-radius:5px;flex-shrink:0" alt="" />'
+                      ? '<img src="' + esc(c.poster) + '" referrerpolicy="no-referrer" style="width:38px;height:56px;object-fit:cover;border-radius:5px;flex-shrink:0" alt="" />'
                       : '<div style="width:38px;height:56px;background:rgba(148,163,184,0.2);border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">' + (c.typeCode === 's' ? '📺' : '🎬') + '</div>') +
                     '<div style="flex:1;min-width:0">' +
                       '<div style="font-size:11.5px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(c.title) + '">' + esc(c.title) + '</div>' +
@@ -2864,7 +2864,7 @@
                               const fPoster = resolvePosterUrlClient(f.poster, 'w185', '');
                               return '<div style="min-width:155px;max-width:185px;background:var(--card);border:1px solid rgba(148,163,184,0.16);border-radius:8px;padding:6px;display:flex;gap:7px;align-items:center;flex-shrink:0">' +
                                 (fPoster
-                                  ? '<img src="' + esc(fPoster) + '" style="width:34px;height:50px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
+                                  ? '<img src="' + esc(fPoster) + '" referrerpolicy="no-referrer" style="width:34px;height:50px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
                                   : '<div style="width:34px;height:50px;background:rgba(14,165,233,0.15);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0">' + (f.typeCode === 's' ? '📺' : '🎬') + '</div>') +
                                 '<div style="min-width:0;flex:1">' +
                                   '<div style="font-size:11px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(f.cleanTitle) + '</div>' +

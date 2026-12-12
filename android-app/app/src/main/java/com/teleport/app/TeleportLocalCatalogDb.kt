@@ -926,9 +926,13 @@ class TeleportLocalCatalogDb(
                     continue
                 }
 
-                // Decrypt encrypted_meta_b64u via TeleportCrypto
+                // Decrypt encrypted_meta_b64u via TeleportCrypto (Zero-Knowledge: never trust unauthenticated plaintext meta from server)
                 val appKey = liveAppKeys[keyVersion]
-                if (appKey == null && encryptedMetaB64u.isNotEmpty() && item.optJSONObject("meta") == null) {
+                if (encryptedMetaB64u.isEmpty()) {
+                    // Reject unauthenticated row without ciphertext envelope
+                    continue
+                }
+                if (appKey == null) {
                     // Key-Rotation-Schutz: Cursor NIEMALS über eine Zeile mit unbekannter key_version vorrücken!
                     blockedByMissingKey = true
                     break
@@ -945,37 +949,15 @@ class TeleportLocalCatalogDb(
                 var backdropPath = ""
                 var rating = 0.0
 
-                if (appKey != null && encryptedMetaB64u.isNotEmpty()) {
-                    try {
-                        val aad = TeleportCrypto.buildMediaCatalogAad(mediaId, keyVersion)
-                        decryptedJsonStr = TeleportCrypto.decryptGcmEnvelope(encryptedMetaB64u, appKey, aad)
-                        val metaJson = JSONObject(decryptedJsonStr)
-                        title = metaJson.optString("title", metaJson.optString("name", "")).trim()
-                        originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
-                        overview = metaJson.optString("overview", "").trim()
-                        genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
-                        castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
-                        releaseYear = sequenceOf(
-                            metaJson.optInt("year", 0),
-                            metaJson.optInt("release_year", 0),
-                            metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
-                            metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
-                        ).firstOrNull { it > 1800 } ?: 0
-                        posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
-                        backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
-                        rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
-                    } catch (_decErr: Exception) {
-                        // Skip corrupted/unauthenticated row without crashing sync
-                        continue
-                    }
-                } else if (item.optJSONObject("meta") != null) {
-                    val metaJson = item.getJSONObject("meta")
-                    decryptedJsonStr = metaJson.toString()
+                try {
+                    val aad = TeleportCrypto.buildMediaCatalogAad(mediaId, keyVersion)
+                    decryptedJsonStr = TeleportCrypto.decryptGcmEnvelope(encryptedMetaB64u, appKey, aad)
+                    val metaJson = JSONObject(decryptedJsonStr)
                     title = metaJson.optString("title", metaJson.optString("name", "")).trim()
                     originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
                     overview = metaJson.optString("overview", "").trim()
                     genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
-                    castText = jsonArrayOrStringToSearchText(metaJson.opt("cast"))
+                    castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
                     releaseYear = sequenceOf(
                         metaJson.optInt("year", 0),
                         metaJson.optInt("release_year", 0),
@@ -985,6 +967,9 @@ class TeleportLocalCatalogDb(
                     posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
                     backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
                     rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+                } catch (_decErr: Exception) {
+                    // Skip corrupted/unauthenticated row without crashing sync
+                    continue
                 }
 
                 upsertCatalogItemInTransaction(
@@ -1133,6 +1118,7 @@ class TeleportLocalCatalogDb(
             )
         } finally {
             db.endTransaction()
+            liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
         }
     }
@@ -1484,54 +1470,57 @@ class TeleportLocalCatalogDb(
         val root = itemObj ?: JSONObject().put("media_id", cleanId)
         val episodesSourcesArr = JSONArray()
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        try {
+            db.rawQuery(
+                """
+                SELECT season, episode, revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json, updated_at
+                FROM media_sources
+                WHERE media_id = ? AND is_deleted = 0
+                ORDER BY season ASC, episode ASC
+                """.trimIndent(),
+                arrayOf(cleanId)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val season = cursor.getInt(0)
+                    val episode = cursor.getInt(1)
+                    val revId = cursor.getLong(2)
+                    val kv = cursor.getInt(3)
+                    val encB64u = cursor.getString(4).orEmpty()
+                    var decJson = cursor.getString(5).orEmpty()
+                    val updatedAt = cursor.getLong(6)
 
-        db.rawQuery(
-            """
-            SELECT season, episode, revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json, updated_at
-            FROM media_sources
-            WHERE media_id = ? AND is_deleted = 0
-            ORDER BY season ASC, episode ASC
-            """.trimIndent(),
-            arrayOf(cleanId)
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val season = cursor.getInt(0)
-                val episode = cursor.getInt(1)
-                val revId = cursor.getLong(2)
-                val kv = cursor.getInt(3)
-                val encB64u = cursor.getString(4).orEmpty()
-                var decJson = cursor.getString(5).orEmpty()
-                val updatedAt = cursor.getLong(6)
-
-                if (decJson.isEmpty() && encB64u.isNotEmpty()) {
-                    val appKey = liveAppKeys[kv]
-                    if (appKey != null) {
-                        try {
-                            val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season, episode, kv)
-                            decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
-                        } catch (_e: Exception) {}
+                    if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                        val appKey = liveAppKeys[kv]
+                        if (appKey != null) {
+                            try {
+                                val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season, episode, kv)
+                                decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                            } catch (_e: Exception) {}
+                        }
                     }
-                }
 
-                val entry = JSONObject().apply {
-                    put("season", season)
-                    put("episode", episode)
-                    put("revision_id", revId)
-                    put("key_version", kv)
-                    put("updated_at", updatedAt)
-                    if (decJson.isNotEmpty()) {
-                        try {
-                            val parsed = JSONObject(decJson)
-                            put("sources", parsed.optJSONArray("sources") ?: JSONArray())
-                        } catch (_e: Exception) {
+                    val entry = JSONObject().apply {
+                        put("season", season)
+                        put("episode", episode)
+                        put("revision_id", revId)
+                        put("key_version", kv)
+                        put("updated_at", updatedAt)
+                        if (decJson.isNotEmpty()) {
+                            try {
+                                val parsed = JSONObject(decJson)
+                                put("sources", parsed.optJSONArray("sources") ?: JSONArray())
+                            } catch (_e: Exception) {
+                                put("sources", JSONArray())
+                            }
+                        } else {
                             put("sources", JSONArray())
                         }
-                    } else {
-                        put("sources", JSONArray())
                     }
+                    episodesSourcesArr.put(entry)
                 }
-                episodesSourcesArr.put(entry)
             }
+        } finally {
+            liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
 
         root.put("ok", itemObj != null)
@@ -1557,37 +1546,41 @@ class TeleportLocalCatalogDb(
         var revId = 0L
         var keyVersion = 1
 
-        db.rawQuery(
-            """
-            SELECT revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json
-            FROM media_sources
-            WHERE media_id = ? AND season = ? AND episode = ? AND is_deleted = 0
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(cleanId, season.coerceAtLeast(0).toString(), episode.coerceAtLeast(0).toString())
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                found = true
-                revId = cursor.getLong(0)
-                keyVersion = cursor.getInt(1)
-                val encB64u = cursor.getString(2).orEmpty()
-                var decJson = cursor.getString(3).orEmpty()
-                if (decJson.isEmpty() && encB64u.isNotEmpty()) {
-                    val appKey = liveAppKeys[keyVersion]
-                    if (appKey != null) {
+        try {
+            db.rawQuery(
+                """
+                SELECT revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json
+                FROM media_sources
+                WHERE media_id = ? AND season = ? AND episode = ? AND is_deleted = 0
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(cleanId, season.coerceAtLeast(0).toString(), episode.coerceAtLeast(0).toString())
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    found = true
+                    revId = cursor.getLong(0)
+                    keyVersion = cursor.getInt(1)
+                    val encB64u = cursor.getString(2).orEmpty()
+                    var decJson = cursor.getString(3).orEmpty()
+                    if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                        val appKey = liveAppKeys[keyVersion]
+                        if (appKey != null) {
+                            try {
+                                val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season.coerceAtLeast(0), episode.coerceAtLeast(0), keyVersion)
+                                decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                            } catch (_e: Exception) {}
+                        }
+                    }
+                    if (decJson.isNotEmpty()) {
                         try {
-                            val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season.coerceAtLeast(0), episode.coerceAtLeast(0), keyVersion)
-                            decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                            val parsed = JSONObject(decJson)
+                            sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
                         } catch (_e: Exception) {}
                     }
                 }
-                if (decJson.isNotEmpty()) {
-                    try {
-                        val parsed = JSONObject(decJson)
-                        sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
-                    } catch (_e: Exception) {}
-                }
             }
+        } finally {
+            liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
 
         return JSONObject().apply {
@@ -1888,12 +1881,16 @@ class TeleportLocalCatalogDb(
             put("updated_at", updatedAt)
         }.toString()
 
-        val userKey = keystoreVault.getUserPrivateKey()
-        val encryptedB64u = explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
-            val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
-            TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
-        } else {
-            ""
+        val userKey = if (explicitEncryptedB64u == null) keystoreVault.getUserPrivateKey() else null
+        val encryptedB64u = try {
+            explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
+                val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
+                TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+            } else {
+                ""
+            }
+        } finally {
+            userKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
         }
 
         val cv = ContentValues().apply {
@@ -1965,12 +1962,16 @@ class TeleportLocalCatalogDb(
                     put("duration_sec", syncedDurationSec)
                     put("updated_at", syncedUpdatedAt)
                 }.toString()
-                val userKey = keystoreVault.getUserPrivateKey()
-                val encryptedB64u = explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
-                    val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
-                    TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
-                } else {
-                    ""
+                val userKey = if (explicitEncryptedB64u == null) keystoreVault.getUserPrivateKey() else null
+                val encryptedB64u = try {
+                    explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
+                        val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
+                        TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+                    } else {
+                        ""
+                    }
+                } finally {
+                    userKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
                 }
                 val cv = ContentValues().apply {
                     put("user_hash", cleanUserHash)

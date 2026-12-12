@@ -58,7 +58,18 @@ object ServerConfigStore {
             if (!uri.userInfo.isNullOrEmpty()) return null
             val host = uri.host?.lowercase()?.trim() ?: return null
             if (host.isEmpty() || !host.contains(".") || host.endsWith(".")) return null
-            if (host == "localhost" || host.startsWith("127.") || host.startsWith("0.")) return null
+            val cleanHost = host.removePrefix("[").removeSuffix("]")
+            if (cleanHost == "localhost" ||
+                cleanHost.startsWith("127.") ||
+                cleanHost.startsWith("0.") ||
+                cleanHost.startsWith("169.254.") ||
+                cleanHost == "::1" ||
+                cleanHost == "0:0:0:0:0:0:0:1" ||
+                cleanHost.startsWith("fe80:") ||
+                cleanHost.startsWith("::ffff:127.") ||
+                cleanHost.startsWith("::ffff:169.254.") ||
+                cleanHost.startsWith("::ffff:0.")
+            ) return null
 
             val portPart = if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
             val cleanPath = (uri.encodedPath ?: "").trimEnd('/')
@@ -81,6 +92,11 @@ object ServerConfigStore {
         } catch (_e: Exception) {
             null
         }
+    }
+
+    fun isOfflineOrigin(rawUrlOrOrigin: String?): Boolean {
+        val origin = extractOrigin(rawUrlOrOrigin) ?: return false
+        return origin.equals(TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN, ignoreCase = true)
     }
 
     fun getActiveUrl(context: Context): String? {

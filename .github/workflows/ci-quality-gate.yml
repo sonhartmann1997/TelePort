@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v6
@@ -79,6 +81,35 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: TelePort Regex Secret & Key Guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pattern in \
+            '[0-9]{8,10}:[A-Za-z0-9_-]{35}' \
+            '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----' \
+            'ADMIN_ED25519_PRIVATE_KEY\s*=\s*["'\''][A-Za-z0-9_-]{32,}["'\'']'
+          do
+            rc=0
+            grep -rnE -e "$pattern" src/ scripts/ android-app/ worker-modules/ public/ wrangler.jsonc vite.config.ts .github/workflows/ || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::SICHERHEITSVERSTOSS: Verbotenes Secret-Muster im Repository gefunden!"
+              exit 1
+            elif [ "$rc" -gt 1 ]; then
+              echo "::error::Secret-Guard grep Fehler (Exit ${rc})!"
+              exit "$rc"
+            fi
+          done
+          rc=0
+          grep -rnE -e '[s]ecrets\.ADMIN_ED25519_PRIVATE_KEY' .github/workflows/ || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::SICHERHEITSVERSTOSS: ADMIN_ED25519_PRIVATE_KEY darf NIEMALS in GitHub Secrets/Workflows verwendet werden!"
+            exit 1
+          elif [ "$rc" -gt 1 ]; then
+            exit "$rc"
+          fi
 
       - name: Run Gitleaks
         uses: gitleaks/gitleaks-action@v2
@@ -92,6 +123,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup JDK 17
         uses: actions/setup-java@v5

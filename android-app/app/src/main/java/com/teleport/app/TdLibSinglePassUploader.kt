@@ -1581,7 +1581,7 @@ class TdLibSinglePassUploader(
         try {
             val activeBaseUrl = ServerConfigStore.getActiveUrl(appContext)?.trim().orEmpty()
             val origin = ServerConfigStore.extractOrigin(activeBaseUrl)
-            if (!origin.isNullOrBlank() && !origin.contains("teleport.offline.local", ignoreCase = true)) {
+            if (!origin.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(origin)) {
                 val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${max(0, season)}&episode=${max(0, episode)}"
                 val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
                     method = "GET",
@@ -2163,6 +2163,10 @@ class TdLibSinglePassUploader(
 
         // Generate fresh 32B stream_key and 16B stream_iv = [8B SecureRandom || 8B 0x00] (CONTRACT.md §2 & §3.1)
         val freshKeyIv = TeleportCrypto.generateStreamKeyIv()
+        val freshStreamKeyB64u = freshKeyIv.streamKeyB64u
+        val freshStreamIvB64u = freshKeyIv.streamIvB64u
+        Arrays.fill(freshKeyIv.streamKey, 0.toByte())
+        Arrays.fill(freshKeyIv.streamIv, 0.toByte())
         val generatedSourceId = "src_" + UUID.randomUUID().toString().replace("-", "").uppercase(Locale.ROOT).take(26)
 
         val initialCheckpoint = UploadResumeCheckpoint(
@@ -2178,8 +2182,8 @@ class TdLibSinglePassUploader(
             sourceId = generatedSourceId,
             totalSize = resolvedTotalSize,
             first64KbSha256 = resolvedFirst64KbSha256,
-            streamKeyB64u = freshKeyIv.streamKeyB64u,
-            streamIvB64u = freshKeyIv.streamIvB64u,
+            streamKeyB64u = freshStreamKeyB64u,
+            streamIvB64u = freshStreamIvB64u,
             origMimeType = spec.origMimeType,
             resolution = spec.resolution,
             hdr = spec.hdr,

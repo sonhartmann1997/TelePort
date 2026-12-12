@@ -129,8 +129,8 @@ window.restoreBackupImportSessionAfterReload = async function restoreBackupImpor
 `;
 }
 
-function unescapeTemplateLiteralSlice(rawSlice, label) {
-  // Security/integrity check: extracted static blocks must contain ZERO unescaped ${...} interpolations
+export function unescapeTemplateLiteralSlice(rawSlice, label) {
+  // Security/integrity check: extracted static blocks must contain ZERO unescaped ${...} interpolations or raw backticks
   const unescapedInterpRe = /(?<!\\)(?:\\\\)*\$\{/g;
   const badMatch = unescapedInterpRe.exec(rawSlice);
   if (badMatch) {
@@ -139,7 +139,101 @@ function unescapeTemplateLiteralSlice(rawSlice, label) {
       `[extractStaticTmaAssets] Unerwartete Template-Interpolation "\${...}" im ${label}-Block (Zeile ${lineNum}) gefunden.`
     );
   }
-  return new Function('"use strict"; return `' + rawSlice + '`;')();
+  const unescapedBacktickRe = /(?<!\\)(?:\\\\)*`/g;
+  const badBacktick = unescapedBacktickRe.exec(rawSlice);
+  if (badBacktick) {
+    const lineNum = rawSlice.slice(0, badBacktick.index).split(/\r?\n/).length;
+    throw new Error(
+      `[extractStaticTmaAssets] Unerwarteter unescaped Backtick im ${label}-Block (Zeile ${lineNum}) gefunden.`
+    );
+  }
+  // Declarative JS template-literal unescaping without new Function / eval
+  let out = '';
+  for (let i = 0; i < rawSlice.length; i++) {
+    const ch = rawSlice[i];
+    if (ch === '\r') {
+      if (rawSlice[i + 1] === '\n') i++;
+      out += '\n';
+      continue;
+    }
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    if (i + 1 >= rawSlice.length) {
+      throw new Error(`[extractStaticTmaAssets] Unvollständige Escape-Sequenz am Ende des ${label}-Blocks.`);
+    }
+    const next = rawSlice[++i];
+    if (next === '\r') {
+      if (rawSlice[i + 1] === '\n') i++;
+      continue; // line continuation
+    }
+    if (next === '\n' || next === '\u2028' || next === '\u2029') {
+      continue; // line continuation
+    }
+    switch (next) {
+      case '\\':
+      case '`':
+      case '$':
+      case "'":
+      case '"':
+        out += next;
+        break;
+      case 'n':
+        out += '\n';
+        break;
+      case 'r':
+        out += '\r';
+        break;
+      case 't':
+        out += '\t';
+        break;
+      case 'b':
+        out += '\b';
+        break;
+      case 'f':
+        out += '\f';
+        break;
+      case 'v':
+        out += '\v';
+        break;
+      case '0':
+        out += '\0';
+        break;
+      case 'x': {
+        const hex = rawSlice.slice(i + 1, i + 3);
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+          throw new Error(`[extractStaticTmaAssets] Ungültige \\x-Escape-Sequenz im ${label}-Block.`);
+        }
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 2;
+        break;
+      }
+      case 'u': {
+        if (rawSlice[i + 1] === '{') {
+          const closeIdx = rawSlice.indexOf('}', i + 2);
+          const hex = closeIdx !== -1 ? rawSlice.slice(i + 2, closeIdx) : '';
+          if (!/^[0-9a-fA-F]+$/.test(hex)) {
+            throw new Error(`[extractStaticTmaAssets] Ungültige \\u{...}-Escape-Sequenz im ${label}-Block.`);
+          }
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i = closeIdx;
+        } else {
+          const hex = rawSlice.slice(i + 1, i + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            throw new Error(`[extractStaticTmaAssets] Ungültige \\u-Escape-Sequenz im ${label}-Block.`);
+          }
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        }
+        break;
+      }
+      default:
+        out += next;
+        break;
+    }
+  }
+  return out;
 }
 
 export async function extractStaticTmaAssets(assembledCode, { minify = true, minifyWorker = minify } = {}) {

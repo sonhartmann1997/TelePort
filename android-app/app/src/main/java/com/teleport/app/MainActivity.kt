@@ -171,13 +171,10 @@ class MainActivity : Activity() {
                 shakePeakCount = 0
                 lastShakeDispatchedAt = now
                 mainHandler.post {
-                    if (isFinishing || isDestroyed || customVideoView != null || !::webView.isInitialized) return@post
-                    try {
-                        webView.evaluateJavascript(
-                            "if(typeof window.__tpOnNativeShake==='function'){window.__tpOnNativeShake();}",
-                            null
-                        )
-                    } catch (_e: Exception) {}
+                    if (customVideoView != null) return@post
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnNativeShake==='function'){window.__tpOnNativeShake();}"
+                    )
                 }
             }
         }
@@ -202,10 +199,42 @@ class MainActivity : Activity() {
             activeWebOrigin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
     }
 
+    private fun isAllowedSubframeHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "oauth.telegram.org" ||
+            h == "www.youtube.com" ||
+            h == "youtube.com" ||
+            h == "www.youtube-nocookie.com"
+    }
+
+    private fun escapeJsonForJs(rawJson: String): String {
+        return rawJson
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+    }
+
+    private fun evaluateJsOnTrustedOrigin(script: String, resultCallback: ((String?) -> Unit)? = null): Boolean {
+        if (isFinishing || isDestroyed || !::webView.isInitialized || !isTrustedBridgeOrigin()) {
+            return false
+        }
+        return try {
+            webView.evaluateJavascript(script) { res ->
+                resultCallback?.invoke(res)
+            }
+            true
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
     private fun hasActivePairedKeyring(): Boolean {
         val userHash = keystoreVault.getUserHash()
-        val hasAppKey = keystoreVault.getAllLiveAppKeys().isNotEmpty()
-        return !userHash.isNullOrBlank() && hasAppKey
+        val liveKeys = keystoreVault.getAllLiveAppKeys()
+        return try {
+            !userHash.isNullOrBlank() && liveKeys.isNotEmpty()
+        } finally {
+            liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
+        }
     }
 
     private val isTdlibSessionReady: Boolean
@@ -222,18 +251,13 @@ class MainActivity : Activity() {
 
     private fun notifyWebViewNativeStatusChanged() {
         mainHandler.post {
-            if (isFinishing || isDestroyed || !::webView.isInitialized) return@post
-            if (!isTrustedBridgeOrigin()) return@post
-            try {
-                webView.evaluateJavascript(
-                    "(function(){" +
-                        "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}" +
-                        "if(typeof window.rerenderMountedTgApiCredsCardsClient==='function'){try{window.rerenderMountedTgApiCredsCardsClient();}catch(_e){}}" +
-                        "if(typeof window.refreshTeleportStatusAmpelBannerClient==='function'){try{window.refreshTeleportStatusAmpelBannerClient();}catch(_e){}}" +
-                    "})();",
-                    null
-                )
-            } catch (_e: Exception) {}
+            evaluateJsOnTrustedOrigin(
+                "(function(){" +
+                    "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}" +
+                    "if(typeof window.rerenderMountedTgApiCredsCardsClient==='function'){try{window.rerenderMountedTgApiCredsCardsClient();}catch(_e){}}" +
+                    "if(typeof window.refreshTeleportStatusAmpelBannerClient==='function'){try{window.refreshTeleportStatusAmpelBannerClient();}catch(_e){}}" +
+                "})();"
+            )
         }
     }
 
@@ -519,15 +543,11 @@ class MainActivity : Activity() {
                 jsKeepScreenOnRequested = false
                 updateKeepScreenOnFlag()
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
-                    ?: configuredServerOrigin
-                    ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 currentWebViewOrigin = ServerConfigStore.extractOrigin(url)
-                    ?: configuredServerOrigin
-                    ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
                 if (!mainFrameHadError) {
                     autoRetryAttemptCount = 0
                     lastErrorAllowAutoRetry = false
@@ -560,9 +580,9 @@ class MainActivity : Activity() {
                     return false
                 }
 
-                // Telegram-Login-Widget / YouTube-Embed-Navigationen in Subframes nicht abwürgen
-                if (request.isForMainFrame == false && scheme == "https") {
-                    return false
+                // Nur explizit erlaubte Telegram-Login- / YouTube-Embed-Hosts in Subframes zulassen
+                if (request.isForMainFrame == false) {
+                    return !(scheme == "https" && isAllowedSubframeHost(host))
                 }
 
                 // Externe Links (Telegram, YouTube, Authenticator otpauth://, APK-Download etc.) sicher über Android Intent öffnen
@@ -746,10 +766,9 @@ class MainActivity : Activity() {
         deltaSyncJob = activityScope.launch {
             try {
                 val res = catalogDb.runDeltaSync(serverUrl = configuredServerOrigin)
-                if (!isFinishing && !isDestroyed && ::webView.isInitialized && res.status == "synced") {
-                    webView.evaluateJavascript(
-                        "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}",
-                        null
+                if (res.status == "synced") {
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
                     )
                 }
             } catch (_e: Exception) {}
@@ -981,12 +1000,9 @@ class MainActivity : Activity() {
                                 Toast.LENGTH_SHORT
                             ).show()
                             triggerBackgroundCatalogDeltaSync()
-                            if (::webView.isInitialized) {
-                                webView.evaluateJavascript(
-                                    "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}",
-                                    null
-                                )
-                            }
+                            evaluateJsOnTrustedOrigin(
+                                "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                            )
                             delay(650L)
                             if (autoAdvanceToTdlibQr && !isTdlibNativeAuthorized()) {
                                 showNativeTdlibQrOverlay()
@@ -1033,9 +1049,8 @@ class MainActivity : Activity() {
                     Toast.LENGTH_SHORT
                 ).show()
                 if (::webView.isInitialized) {
-                    webView.evaluateJavascript(
-                        "if(typeof window.__tpOnNativeTdlibReady==='function'){window.__tpOnNativeTdlibReady($tgUserId);}",
-                        null
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnNativeTdlibReady==='function'){window.__tpOnNativeTdlibReady($tgUserId);}"
                     )
                     webView.requestFocus()
                 }
@@ -1379,7 +1394,7 @@ class MainActivity : Activity() {
                         ) ?: configuredServerOrigin
                         val nextOrigin = ServerConfigStore.extractOrigin(normalized)
                         if (!previousOrigin.isNullOrBlank() &&
-                            !previousOrigin.contains("teleport.offline.local", ignoreCase = true) &&
+                            !ServerConfigStore.isOfflineOrigin(previousOrigin) &&
                             !nextOrigin.isNullOrBlank() &&
                             !previousOrigin.equals(nextOrigin, ignoreCase = true)
                         ) {
@@ -2112,13 +2127,10 @@ class MainActivity : Activity() {
             }
             selectedSafVideoUri = uri
             safSelectionCallback?.invoke(uri)
-            if (::webView.isInitialized) {
-                val safeUriStr = JSONObject.quote(uri.toString())
-                webView.evaluateJavascript(
-                    "if(typeof window.__tpOnNativeSafVideoSelected==='function'){window.__tpOnNativeSafVideoSelected($safeUriStr);}",
-                    null
-                )
-            }
+            val safeUriStr = escapeJsonForJs(JSONObject.quote(uri.toString()))
+            evaluateJsOnTrustedOrigin(
+                "if(typeof window.__tpOnNativeSafVideoSelected==='function'){window.__tpOnNativeSafVideoSelected($safeUriStr);}"
+            )
         }
     }
 
@@ -2179,7 +2191,7 @@ class MainActivity : Activity() {
         try {
             val activeUrl = ServerConfigStore.getActiveUrl(this)?.trim().orEmpty()
             val origin = ServerConfigStore.extractOrigin(activeUrl) ?: return outEpisodeRows
-            if (origin.contains("teleport.offline.local", ignoreCase = true)) return outEpisodeRows
+            if (ServerConfigStore.isOfflineOrigin(origin)) return outEpisodeRows
 
             val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${season.coerceAtLeast(0)}&episode=${episode.coerceAtLeast(0)}"
             val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
@@ -2567,8 +2579,18 @@ class MainActivity : Activity() {
     }
 
     private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
+        val trimmed = url.trim()
+        val parsedUri = try {
+            Uri.parse(trimmed)
+        } catch (_e: Exception) {
+            null
+        }
+        val scheme = parsedUri?.scheme?.lowercase().orEmpty()
+        if (parsedUri == null || (scheme != "https" && scheme != "tg" && scheme != "otpauth")) {
+            return
+        }
         try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
@@ -2633,9 +2655,8 @@ class MainActivity : Activity() {
             }
 
             // Save D-Pad focus before transitioning to PlayerActivity
-            webView.evaluateJavascript(
-                "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();",
-                null
+            evaluateJsOnTrustedOrigin(
+                "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();"
             )
             activePlaybackPayloadJson = trimmed
             lastPlayedMediaId = mediaId
@@ -2782,10 +2803,10 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchJsMediaKey(keyName: String) {
-        val safeKey = keyName.replace("'", "")
-        webView.evaluateJavascript(
-            "window.dispatchEvent(new KeyboardEvent('keydown',{key:'$safeKey',bubbles:true}));",
-            null
+        val safeKey = keyName.replace(Regex("[^A-Za-z0-9]"), "")
+        if (safeKey.isEmpty()) return
+        evaluateJsOnTrustedOrigin(
+            "window.dispatchEvent(new KeyboardEvent('keydown',{key:'$safeKey',bubbles:true}));"
         )
     }
 
@@ -2822,22 +2843,30 @@ class MainActivity : Activity() {
             }
             return
         }
-        // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar, Scroll-Position) schließen
-        webView.evaluateJavascript("(typeof window.__tpHandleBackPress==='function'?Boolean(window.__tpHandleBackPress()):(typeof window.handleTelePortNativeBack==='function'?Boolean(window.handleTelePortNativeBack()):false))") { result ->
-            if (isFinishing || isDestroyed) return@evaluateJavascript
-            val handled = result?.trim()?.trim('"') == "true"
-            if (handled) return@evaluateJavascript
+        val fallbackNativeBack = {
             if (webView.canGoBack()) {
                 webView.goBack()
-                return@evaluateJavascript
-            }
-            val now = System.currentTimeMillis()
-            if (now - lastBackPressAt < 2000L) {
-                finish()
             } else {
-                lastBackPressAt = now
-                Toast.makeText(this, "Zum Beenden erneut Zurück drücken", Toast.LENGTH_SHORT).show()
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressAt < 2000L) {
+                    finish()
+                } else {
+                    lastBackPressAt = now
+                    Toast.makeText(this, "Zum Beenden erneut Zurück drücken", Toast.LENGTH_SHORT).show()
+                }
             }
+        }
+        // Zuerst geöffnete In-App-Overlays (Trailer, Detailansicht, Lightbox, Sidebar, Scroll-Position) schließen
+        val dispatched = evaluateJsOnTrustedOrigin(
+            "(typeof window.__tpHandleBackPress==='function'?Boolean(window.__tpHandleBackPress()):(typeof window.handleTelePortNativeBack==='function'?Boolean(window.handleTelePortNativeBack()):false))"
+        ) { result ->
+            if (isFinishing || isDestroyed) return@evaluateJsOnTrustedOrigin
+            val handled = result?.trim()?.trim('"') == "true"
+            if (handled) return@evaluateJsOnTrustedOrigin
+            fallbackNativeBack()
+        }
+        if (!dispatched) {
+            fallbackNativeBack()
         }
     }
 
@@ -2880,7 +2909,7 @@ class MainActivity : Activity() {
             val wasReturningFromPlayer = returnedFromPlayerActivity
             returnedFromPlayerActivity = false
             webView.requestFocus()
-            webView.evaluateJavascript("window.__restoreLastFocus&&window.__restoreLastFocus();", null)
+            evaluateJsOnTrustedOrigin("window.__restoreLastFocus&&window.__restoreLastFocus();")
             if (wasReturningFromPlayer && lastPlayedMediaId.isNotEmpty()) {
                 val mediaId = lastPlayedMediaId
                 val profileId = lastPlayedProfileId
@@ -2900,22 +2929,21 @@ class MainActivity : Activity() {
                         null
                     }
                     if (row != null) {
-                        val progressJson = JSONObject().apply {
-                            put("media_id", row.mediaId)
-                            put("profile_id", row.profileId)
-                            put("season", row.season)
-                            put("episode", row.episode)
-                            put("position_sec", row.positionSec)
-                            put("duration_sec", row.durationSec)
-                            put("updated_at", row.updatedAt)
-                        }.toString()
+                        val progressJson = escapeJsonForJs(
+                            JSONObject().apply {
+                                put("media_id", row.mediaId)
+                                put("profile_id", row.profileId)
+                                put("season", row.season)
+                                put("episode", row.episode)
+                                put("position_sec", row.positionSec)
+                                put("duration_sec", row.durationSec)
+                                put("updated_at", row.updatedAt)
+                            }.toString()
+                        )
                         withContext(Dispatchers.Main) {
-                            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
-                                webView.evaluateJavascript(
-                                    "window.__tpOnNativeProgressUpdated&&window.__tpOnNativeProgressUpdated($progressJson);",
-                                    null
-                                )
-                            }
+                            evaluateJsOnTrustedOrigin(
+                                "window.__tpOnNativeProgressUpdated&&window.__tpOnNativeProgressUpdated($progressJson);"
+                            )
                         }
                     }
                 }
@@ -3422,16 +3450,11 @@ class MainActivity : Activity() {
                         requestedSeason = season,
                         requestedEpisode = episode
                     )
-                    val safeResultJson = resultJson.toString()
-                        .replace("\u2028", "\\u2028")
-                        .replace("\u2029", "\\u2029")
+                    val safeResultJson = escapeJsonForJs(resultJson.toString())
                     withContext(Dispatchers.Main) {
-                        if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
-                            webView.evaluateJavascript(
-                                "if(typeof window.__tpOnNativeModeBMirrorResult==='function'){window.__tpOnNativeModeBMirrorResult($safeResultJson);}",
-                                null
-                            )
-                        }
+                        evaluateJsOnTrustedOrigin(
+                            "if(typeof window.__tpOnNativeModeBMirrorResult==='function'){window.__tpOnNativeModeBMirrorResult($safeResultJson);}"
+                        )
                     }
                 }
                 JSONObject().put("ok", true).put("async", true).toString()

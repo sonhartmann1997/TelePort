@@ -255,6 +255,10 @@ class LanQrSetupServer(
             append("Content-Type: text/html; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Cache-Control: no-store\r\n")
+            append("X-Frame-Options: DENY\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Referrer-Policy: no-referrer\r\n")
+            append("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n")
             append("Connection: close\r\n\r\n")
         }
         out.write(headers.toByteArray(Charsets.UTF_8))
@@ -351,8 +355,6 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
             var preferredPrivateIp: String? = null
             var otherPrivateIp: String? = null
-            var preferredPublicIp: String? = null
-            var fallbackIp: String? = null
             while (interfaces.hasMoreElements()) {
                 val iface = interfaces.nextElement()
                 if (!iface.isUp || iface.isLoopback || iface.isVirtual || iface.isPointToPoint) continue
@@ -365,23 +367,19 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress ?: continue
                         if (ip.startsWith("169.254.")) continue
-                        val isPrivate = isPrivateLanIpv4(ip)
-                        if (isPreferred && isPrivate) {
+                        if (!isPrivateLanIpv4(ip)) continue
+                        if (isPreferred) {
                             // Ethernet vor WLAN bevorzugen, ansonsten ersten Treffer behalten
                             if (preferredPrivateIp == null || ifName.lowercase().startsWith("eth")) {
                                 preferredPrivateIp = ip
                             }
-                        } else if (isPrivate && otherPrivateIp == null) {
+                        } else if (otherPrivateIp == null) {
                             otherPrivateIp = ip
-                        } else if (isPreferred && preferredPublicIp == null) {
-                            preferredPublicIp = ip
-                        } else if (fallbackIp == null) {
-                            fallbackIp = ip
                         }
                     }
                 }
             }
-            preferredPrivateIp ?: otherPrivateIp ?: preferredPublicIp ?: fallbackIp
+            preferredPrivateIp ?: otherPrivateIp
         } catch (_e: Exception) {
             null
         }

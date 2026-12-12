@@ -1515,7 +1515,7 @@
               '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:10px;max-height:360px;overflow-y:auto;padding:4px">' +
                 posters.map(p =>
                   '<div class="admin-sub-box" style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;cursor:pointer" onclick="selectModalPosterOption(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ',\\'' + escJs(p.poster_path || '') + '\\',\\'' + escJs(p.external_poster_url || p.url || '') + '\\')">' +
-                    '<img src="' + esc(p.thumb || p.url) + '" loading="lazy" decoding="async" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:#111" />' +
+                    '<img src="' + esc(p.thumb || p.url) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:6px;background:#111" />' +
                     '<div style="font-size:10.5px;font-weight:700;color:var(--text);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(p.label || p.source || 'Poster') + '</div>' +
                     '<button type="button" class="btn green" style="padding:3px 6px;font-size:10px;width:100%">✓ Wählen</button>' +
                   '</div>'
@@ -1774,7 +1774,7 @@
 
             return '<div class="admin-sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:8px">' +
               '<div style="display:flex;gap:8px;align-items:center;min-width:0;flex:1">' +
-                (c.poster ? '<img src="' + esc(c.poster) + '" loading="lazy" decoding="async" style="width:32px;height:48px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
+                (c.poster ? '<img src="' + esc(c.poster) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:48px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
                 '<div style="font-size:12px;min-width:0;flex:1;color:var(--text)">' +
                   '<b>' + esc(c.title) + '</b> (' + esc(c.year || 'k.A.') + ') ' +
                   '<span class="f-pill neutral" style="font-size:10px;padding:1px 5px">' + (c.typeCode === 's' ? '📺 Serie' : '🎬 Film') + ' • ' + esc(c.source || 'TMDb') + ' #' + c.tmdbId + '</span>' +

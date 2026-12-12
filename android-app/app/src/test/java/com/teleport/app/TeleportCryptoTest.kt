@@ -511,6 +511,48 @@ class TeleportCryptoTest {
         assertTrue(fallbackPicked.isPassthrough)
     }
 
+    @Test
+    fun testPhase5ImageUrlSanitizerBlocksCssInjectionSvgAndSpoofedTmdbHost() {
+        // Legitimate TMDB paths and raster data URIs continue working
+        assertEquals(
+            "https://image.tmdb.org/t/p/w342/abc123.jpg",
+            TeleportImageCache.resolveTmdbImageUrl("/abc123.jpg", "w342")
+        )
+        assertEquals(
+            "https://image.tmdb.org/t/p/w500/abc123.jpg",
+            TeleportImageCache.resolveTmdbImageUrl("https://image.tmdb.org/t/p/original/abc123.jpg", "w500")
+        )
+        assertEquals(
+            "data:image/png;base64,iVBORw0KGgo=",
+            TeleportImageCache.resolveTmdbImageUrl("data:image/png;base64,iVBORw0KGgo=", "w342")
+        )
+
+        // CSS injection payloads & SVG data URIs must be rejected
+        assertEquals(
+            "",
+            TeleportImageCache.resolveTmdbImageUrl("https://image.tmdb.org/t/p/w500/a.jpg\");background:url(https://evil.example/x)", "w500")
+        )
+        assertEquals(
+            "",
+            TeleportImageCache.resolveTmdbImageUrl("https://cdn.example/poster.jpg'()", "w500")
+        )
+        assertEquals(
+            "",
+            TeleportImageCache.resolveTmdbImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "w342")
+        )
+        assertEquals(
+            "",
+            TeleportImageCache.resolveTmdbImageUrl("data:image/svg+xml,<svg onload=alert(1)>", "w342")
+        )
+
+        // Strict TMDB host check must reject spoofed hosts, userinfo, non-443 ports, and http
+        assertTrue(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org/t/p/w342/test.jpg"))
+        assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("http://image.tmdb.org/t/p/w342/test.jpg"))
+        assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org.evil.example/t/p/w342/test.jpg"))
+        assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org@evil.example/t/p/w342/test.jpg"))
+        assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org:8443/t/p/w342/test.jpg"))
+    }
+
     private fun xcryptCtrAtGlobalOffset(
         key: ByteArray,
         iv: ByteArray,

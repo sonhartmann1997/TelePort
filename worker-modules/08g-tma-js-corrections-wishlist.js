@@ -430,7 +430,7 @@
               activeEpisodeCorrectionState.selectedNewTypeCode === tc;
             return '<div class="admin-sub-box" data-cand-id="' + Number(item.id) + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-color:' + (isSel ? '#38bdf8' : 'rgba(148,163,184,0.2)') + ';background:' + (isSel ? 'rgba(14,165,233,0.16)' : '') + '">' +
               '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">' +
-                (pUrl ? '<img src="' + esc(pUrl) + '" loading="lazy" decoding="async" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
+                (pUrl ? '<img src="' + esc(pUrl) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
                 '<div style="min-width:0;flex:1">' +
                   '<div style="font-size:12px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (tc === "s" ? "📺 " : "🎬 ") + esc(tName) + ' (' + esc(yr) + ')</div>' +
                   '<div style="font-size:10.5px;color:#38bdf8">TMDb #' + Number(item.id) + '</div>' +
@@ -854,7 +854,7 @@
             '<div class="submodal-box" style="max-width:560px;padding:0;overflow:hidden">' +
               (stillUrl ? (
                 '<div style="position:relative;width:100%;height:175px;background:#050814;overflow:hidden;border-bottom:1px solid rgba(56,189,248,0.22)">' +
-                  '<img src="' + esc(stillUrl) + '" alt="' + esc(st.epName) + '" decoding="async" style="width:100%;height:100%;object-fit:cover;opacity:0.86" />' +
+                  '<img src="' + esc(stillUrl) + '" alt="' + esc(st.epName) + '" decoding="async" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;opacity:0.86" />' +
                   '<div style="position:absolute;inset:0;background:linear-gradient(to top, rgba(7,12,26,0.98) 4%, rgba(7,12,26,0.35) 55%, rgba(7,12,26,0.65) 100%)"></div>' +
                   '<div style="position:absolute;top:12px;left:14px;right:14px;display:flex;justify-content:space-between;align-items:center;gap:10px">' +
                     '<span class="ep-code-badge" style="font-size:12px;padding:4px 10px;background:rgba(2,132,199,0.9);color:#fff">' + esc(epCode) + '</span>' +
@@ -1514,7 +1514,7 @@
                 '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + targetId + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
                   '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
                 '</button>' +
-                '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + wlPosterSrc + '" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + targetId + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (isWlCoverMissing ? ' data-cover-missing="1"' : '') + ' decoding="async" draggable="false" alt="' + itemTitleSafe + '" />' +
+                '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + wlPosterSrc + '" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + targetId + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (isWlCoverMissing ? ' data-cover-missing="1"' : '') + ' decoding="async" referrerpolicy="no-referrer" draggable="false" alt="' + itemTitleSafe + '" />' +
               '</div>' +
               '<div class="card-body">' +
                 '<div class="card-title"><span class="card-title-text">' + itemTitleSafe + '</span></div>' +
@@ -1577,8 +1577,8 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
                 (thumbUrl
-                  ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
-                  : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
+                  ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
+                  : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
                 '<div>' +
                   '<div style="font-size:12.5px;font-weight:800;color:var(--text)"><span class="ui-inline" style="color:var(--text-muted);font-size:11px;margin-right:6px">' + badge + '</span>' + esc(it.title) + (it.year && it.year !== 'K. A.' ? ' <span style="color:var(--text-muted);font-size:11px">(' + esc(it.year) + ')</span>' : '') + plTag + '</div>' +
                   (it.allQualities || it.quality ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + esc(it.allQualities || it.quality) + '</div>' : '') +

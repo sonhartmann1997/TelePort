@@ -5862,7 +5862,7 @@
           '<div class="person-spotlight-card" role="dialog" aria-label="' + esc(cleanName) + '">' +
             '<div class="person-spotlight-header">' +
               '<div class="person-spotlight-profile">' +
-                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" />' +
+                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" referrerpolicy="no-referrer" />' +
                 '<div>' +
                   '<h3 class="person-spotlight-name">' + esc(cleanName) + '</h3>' +
                   '<div id="personSpotlightSubEl" class="person-spotlight-sub">' + esc(subText) + '</div>' +

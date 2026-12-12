@@ -114,7 +114,7 @@ class TeleportAuthClient(
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
-                .followRedirects(true)
+                .followRedirects(false)
                 .followSslRedirects(false)
             try {
                 val (sslSocketFactory, trustManager) = buildFireOsTlsPair(context.applicationContext)
@@ -697,7 +697,7 @@ class TeleportAuthClient(
                 ?: throw IOException("Kein Online-Server konfiguriert und keine lokalen Telegram API-Daten im Tresor gefunden.", e)
         }
 
-        val isOfflineOrigin = rawOrigin.contains("teleport.offline.local", ignoreCase = true)
+        val isOfflineOrigin = ServerConfigStore.isOfflineOrigin(rawOrigin)
         if (isOfflineOrigin) {
             return@withContext buildOfflineFallbackTdLibConfig()
                 ?: throw IOException("Offline-Modus aktiv, aber keine gecachten Telegram API-Daten im Tresor vorhanden.")
@@ -969,7 +969,11 @@ class TeleportAuthClient(
         onKeyVersionStaleReencrypt: ((newKeyVersion: Int) -> JSONObject?)? = null
     ): ApiResponse {
         val origin = resolveOriginOrThrow(serverUrl)
-        val fullUrl = if (path.startsWith("http://") || path.startsWith("https://")) {
+        val fullUrl = if (path.startsWith("http://", ignoreCase = true) || path.startsWith("https://", ignoreCase = true)) {
+            val targetOrigin = ServerConfigStore.extractOrigin(path)
+            if (targetOrigin == null || !targetOrigin.equals(origin, ignoreCase = true)) {
+                throw IllegalArgumentException("Unzulässige Ziel-Origin für authentifizierten Request.")
+            }
             path
         } else {
             val normalizedPath = if (path.startsWith("/")) path else "/$path"
@@ -1000,6 +1004,12 @@ class TeleportAuthClient(
         extraHeaders: Map<String, String> = emptyMap(),
         onKeyVersionStaleReencrypt: ((newKeyVersion: Int) -> JSONObject?)? = null
     ): ApiResponse = withContext(Dispatchers.IO) {
+        val expectedOrigin = resolveOriginOrThrow(serverUrl)
+        val targetOrigin = ServerConfigStore.extractOrigin(url)
+        if (targetOrigin == null || !targetOrigin.equals(expectedOrigin, ignoreCase = true)) {
+            throw IllegalArgumentException("Authentifizierte Requests sind nur an die konfigurierte HTTPS-Origin erlaubt.")
+        }
+
         syncServerClockOffset(serverUrl = serverUrl, force = false)
 
         var token = keystoreVault.getSessionToken()

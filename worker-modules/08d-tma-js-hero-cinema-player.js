@@ -2484,6 +2484,7 @@
         window._heroSwipeMessageListenerBound = true;
         window.addEventListener("message", (ev) => {
           if (ev.source !== window.parent && ev.source !== window) return;
+          if (window.location.origin && window.location.origin !== "null" && ev.origin !== window.location.origin) return;
           const d = ev && ev.data;
           if (d && d.type === "TMA_HERO_SWIPE_GESTURE" && (d.direction === "up" || d.direction === "down" || d.direction === "left" || d.direction === "right")) {
             window.__tmaHandleHeroSwipe(d.direction, { bounceLock: Boolean(d.bounceLock) });
@@ -3294,7 +3295,7 @@
             '<div class="cinema-clear-logo-fallback-title inline-marquee-wrap" data-marquee-always="1"' + (isReady ? ' style="display:none !important"' : '') + '>' +
               '<span class="inline-marquee-text hero-title-text">' + safeTitle + '</span>' +
             '</div>' +
-            '<img class="cinema-clear-logo" src="' + esc(logoUrl) + '" alt="' + safeTitle + '" decoding="async" draggable="false" onload="onClearLogoImgLoadSuccessClient(this)" onerror="onClearLogoImgErrorClient(this)" />' +
+            '<img class="cinema-clear-logo" src="' + esc(logoUrl) + '" alt="' + safeTitle + '" decoding="async" referrerpolicy="no-referrer" draggable="false" onload="onClearLogoImgLoadSuccessClient(this)" onerror="onClearLogoImgErrorClient(this)" />' +
           '</div>';
         }
         return '<div id="heroTitleMarqueeWrap" class="inline-marquee-wrap" data-marquee-always="1"' + clickProp + '>' +
@@ -5924,7 +5925,7 @@
             const yr = (m.release_date || m.first_air_date || "").slice(0, 4);
             const thumbSrc = resolvePosterUrlClient(m.poster_path, "w92", m.external_poster_url || m.poster || "");
             const thumbHtml = thumbSrc
-              ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" data-cover-key="' + esc(tc + "_" + Number(m.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(m.id) + '" data-cover-title="' + esc(m.title || m.name || "") + '" data-cover-year="' + esc(yr) + '" alt="" loading="lazy" decoding="async" />'
+              ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" data-cover-key="' + esc(tc + "_" + Number(m.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(m.id) + '" data-cover-title="' + esc(m.title || m.name || "") + '" data-cover-year="' + esc(yr) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'
               : '<span class="ac-item-icon-box">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-sm") + '</span>';
             const typeBadge = tc === "s" ? "Serie" : "Film";
             const isVipRow = Boolean(m.hasVipStreams || m.vipQuality || m.isTelePortV1Catalog);

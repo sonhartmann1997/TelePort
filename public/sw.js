@@ -263,6 +263,32 @@ function bumpStreamMetaEpoch(streamId) {
   return next;
 }
 
+const MAX_STREAM_META_ENTRIES = 32;
+const ALLOWED_STREAM_MIME_RE = /^(?:video|audio)\/[a-z0-9][a-z0-9.+-]{0,63}$/i;
+
+function sanitizeStreamMimeType(rawMime) {
+  const clean = String(rawMime || "").split(";")[0].trim().toLowerCase();
+  if (!clean || clean === "application/octet-stream") return "video/mp4";
+  return ALLOWED_STREAM_MIME_RE.test(clean) ? clean : "video/mp4";
+}
+
+function setStreamMetaBounded(streamId, normalized) {
+  if (!streamId || !normalized) return;
+  if (_streamMetaMap.has(streamId)) {
+    _streamMetaMap.delete(streamId);
+  }
+  _streamMetaMap.set(streamId, normalized);
+  if (_streamMetaMap.size > MAX_STREAM_META_ENTRIES) {
+    for (const candidateId of _streamMetaMap.keys()) {
+      if (candidateId === streamId) continue;
+      const activeHandles = _activeStreamHandlesByStreamId.get(candidateId);
+      if (activeHandles && activeHandles.size > 0) continue;
+      _streamMetaMap.delete(candidateId);
+      if (_streamMetaMap.size <= MAX_STREAM_META_ENTRIES) break;
+    }
+  }
+}
+
 function normalizeStreamMeta(rawMeta) {
   if (!rawMeta || typeof rawMeta !== "object") return null;
   const src = rawMeta.source && typeof rawMeta.source === "object" ? rawMeta.source : rawMeta;
@@ -289,10 +315,7 @@ function normalizeStreamMeta(rawMeta) {
   const computedTotal = normalizedChunks.reduce((acc, c) => Math.max(acc, c.offset + c.size), 0);
   const declaredTotal = Number(src.total_size);
   const totalSize = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : computedTotal;
-  const rawMime = String(src.orig_mime_type || "").trim();
-  const origMimeType = (!rawMime || rawMime.toLowerCase() === "application/octet-stream")
-    ? "video/mp4"
-    : rawMime;
+  const origMimeType = sanitizeStreamMimeType(src.orig_mime_type);
   const streamEnc =
     src.stream_enc === "aes-256-ctr" || (src.stream_enc !== null && Boolean(src.stream_key && src.stream_iv))
       ? "aes-256-ctr"
@@ -321,9 +344,13 @@ function normalizeStreamMeta(rawMeta) {
 function getOrImportStreamCryptoKey(meta) {
   if (!meta || meta.stream_enc !== "aes-256-ctr") return Promise.resolve(null);
   if (!meta._cryptoKeyPromise) {
+    const rawKeyMaterial = meta.stream_key;
     meta._cryptoKeyPromise = Promise.resolve().then(() => {
-      const keyBytes = decodeB64UrlOrHexToBytes(meta.stream_key, 32);
+      const keyBytes = decodeB64UrlOrHexToBytes(rawKeyMaterial, 32);
       return crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
+    }).then((importedKey) => {
+      meta.stream_key = null;
+      return importedKey;
     }).catch((err) => {
       meta._cryptoKeyPromise = null;
       throw err;
@@ -358,12 +385,13 @@ self.addEventListener("message", (event) => {
     let regError = "";
     try {
       normalized = normalizeStreamMeta(data.source || data.meta || data);
-      if (streamId && normalized) {
+      if (streamId && normalized && normalized.chunks && normalized.chunks.length > 0 && normalized.total_size > 0) {
         normalized._ownerClientId = (event.source && event.source.id) || null;
         bumpStreamMetaEpoch(streamId);
-        _streamMetaMap.set(streamId, normalized);
+        setStreamMetaBounded(streamId, normalized);
       } else {
-        regError = "Ungültige Stream-Metadaten";
+        normalized = null;
+        regError = "Ungültige Stream-Metadaten (mindestens 1 Chunk & total_size > 0 erforderlich)";
       }
     } catch (err) {
       normalized = null;
@@ -483,7 +511,7 @@ function tryRegisterRehydratedMeta(streamId, reply, clientId, expectedEpoch) {
         return _streamMetaMap.get(streamId) || null;
       }
       normalized._ownerClientId = clientId || null;
-      _streamMetaMap.set(streamId, normalized);
+      setStreamMetaBounded(streamId, normalized);
       return normalized;
     }
   } catch (_normErr) {}
@@ -896,12 +924,19 @@ function waitAbortableSwDelay(delayMs, signal) {
 async function handleTeleportStreamFetch(event, url) {
   const req = event.request;
   const reqSignal = req.signal;
-  const rawStreamId = decodeURIComponent(url.pathname.slice(STREAM_PATH_PREFIX.length).split("/")[0] || "").trim();
   const noStoreHeaders = {
     "Accept-Ranges": "bytes",
     "Cache-Control": "private, no-store",
-    "X-Content-Type-Options": "nosniff"
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox"
   };
+
+  let rawStreamId = "";
+  try {
+    rawStreamId = decodeURIComponent(url.pathname.slice(STREAM_PATH_PREFIX.length).split("/")[0] || "").trim();
+  } catch (_uriErr) {
+    return new Response("Malformed streamId", { status: 400, headers: noStoreHeaders });
+  }
 
   if (!rawStreamId) {
     return new Response("Missing streamId", { status: 400, headers: noStoreHeaders });
@@ -997,17 +1032,15 @@ async function handleTeleportStreamFetch(event, url) {
     const streamEpochAtStart = _streamMetaEpochMap.get(rawStreamId) || 0;
 
     const totalSize = meta.total_size;
-    const contentType = meta.orig_mime_type || "video/mp4";
+    const contentType = sanitizeStreamMimeType(meta.orig_mime_type);
 
     if (req.method === "HEAD") {
       return new Response(null, {
         status: 200,
         headers: {
+          ...noStoreHeaders,
           "Content-Type": contentType,
-          "Accept-Ranges": "bytes",
-          "Content-Length": String(totalSize),
-          "Cache-Control": "private, no-store",
-          "X-Content-Type-Options": "nosniff"
+          "Content-Length": String(totalSize)
         }
       });
     }
@@ -1053,12 +1086,10 @@ async function handleTeleportStreamFetch(event, url) {
       return new Response(outputBytes, {
         status: 206,
         headers: {
+          ...noStoreHeaders,
           "Content-Type": contentType,
-          "Accept-Ranges": "bytes",
           "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
-          "Content-Length": String(actualLength),
-          "Cache-Control": "private, no-store",
-          "X-Content-Type-Options": "nosniff"
+          "Content-Length": String(actualLength)
         }
       });
     }
@@ -1083,12 +1114,10 @@ async function handleTeleportStreamFetch(event, url) {
       return new Response(firstSliceBytes, {
         status: 206,
         headers: {
+          ...noStoreHeaders,
           "Content-Type": contentType,
-          "Accept-Ranges": "bytes",
           "Content-Range": "bytes " + start + "-" + actualEnd + "/" + totalSize,
-          "Content-Length": String(firstSliceBytes.byteLength),
-          "Cache-Control": "private, no-store",
-          "X-Content-Type-Options": "nosniff"
+          "Content-Length": String(firstSliceBytes.byteLength)
         }
       });
     }
@@ -1227,12 +1256,10 @@ async function handleTeleportStreamFetch(event, url) {
     return new Response(bodyStream, {
       status: 206,
       headers: {
+        ...noStoreHeaders,
         "Content-Type": contentType,
-        "Accept-Ranges": "bytes",
         "Content-Range": "bytes " + start + "-" + end + "/" + totalSize,
-        "Content-Length": String(length),
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff"
+        "Content-Length": String(length)
       }
     });
   } catch (err) {

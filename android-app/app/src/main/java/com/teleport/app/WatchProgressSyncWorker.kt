@@ -107,7 +107,7 @@ class WatchProgressSyncWorker(
         val catalogDb = app.catalogDb
 
         val serverOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(applicationContext))
-        if (serverOrigin.isNullOrBlank() || serverOrigin.contains("teleport.offline.local", ignoreCase = true)) {
+        if (serverOrigin.isNullOrBlank() || ServerConfigStore.isOfflineOrigin(serverOrigin)) {
             // 0-Worker local mode: SQLite is already updated synchronously
             return@withContext Result.success()
         }
@@ -115,20 +115,20 @@ class WatchProgressSyncWorker(
         val snapshot = keystoreVault.getSnapshot()
         val userHash = snapshot.userHash?.trim().orEmpty()
         val userPrivateKey = snapshot.userPrivateKey
-        if (userHash.isEmpty() || userPrivateKey == null) {
-            // Device not paired with a User-Private-Key yet; keep local SQLite progress
-            return@withContext Result.success()
-        }
-
-        val currentRow = catalogDb.getWatchProgressRow(
-            userHash = userHash,
-            profileId = profileId,
-            mediaId = mediaId,
-            season = season,
-            episode = episode
-        ) ?: return@withContext Result.success()
-
         try {
+            if (userHash.isEmpty() || userPrivateKey == null) {
+                // Device not paired with a User-Private-Key yet; keep local SQLite progress
+                return@withContext Result.success()
+            }
+
+            val currentRow = catalogDb.getWatchProgressRow(
+                userHash = userHash,
+                profileId = profileId,
+                mediaId = mediaId,
+                season = season,
+                episode = episode
+            ) ?: return@withContext Result.success()
+
             val outcome = syncProgressWithOccAndLwwMerge(
                 authClient = authClient,
                 keystoreVault = keystoreVault,
@@ -145,6 +145,9 @@ class WatchProgressSyncWorker(
             }
         } catch (_e: Exception) {
             if (runAttemptCount < 5) Result.retry() else Result.failure()
+        } finally {
+            userPrivateKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+            snapshot.liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
     }
 

@@ -35,8 +35,46 @@ object TeleportImageCache {
     private const val MAX_COIL_DISK_BYTES = 48L * 1024L * 1024L // 48 MB cap for Fire TV sticks
     private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache
     private const val MAX_TV_MEMORY_CACHE_BYTES = 20 * 1024 * 1024 // 20 MB hard ceiling on 1-GB sticks
-    private val TMDB_SIZE_URL_REGEX = Regex("^https?://image\\.tmdb\\.org/t/p/(?:w\\d+|h\\d+|original)(/[^\\s\"'<>?#]+)", RegexOption.IGNORE_CASE)
+    private val TMDB_SIZE_URL_REGEX = Regex("^https?://image\\.tmdb\\.org/t/p/(?:w\\d+|h\\d+|original)(/[^\\s\"'<>?#()\\\\]+)", RegexOption.IGNORE_CASE)
     private val SCHEME_PREFIX_REGEX = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
+    private val SAFE_RASTER_DATA_URI_REGEX = Regex("^data:image/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$", RegexOption.IGNORE_CASE)
+
+    fun isAllowedTmdbImageUrl(urlString: String?): Boolean {
+        if (urlString.isNullOrBlank() || hasUnsafeUrlCharacters(urlString)) return false
+        return try {
+            val uri = java.net.URI(urlString)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            scheme == "https" &&
+                host == "image.tmdb.org" &&
+                uri.rawUserInfo.isNullOrEmpty() &&
+                (uri.port == -1 || uri.port == 443)
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
+    private fun isValidHttpsImageUrl(urlString: String): Boolean {
+        return try {
+            val uri = java.net.URI(urlString)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            scheme == "https" &&
+                host.isNotEmpty() &&
+                host.contains(".") &&
+                uri.rawUserInfo.isNullOrEmpty()
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
+    private fun hasUnsafeUrlCharacters(value: String): Boolean {
+        return value.any { ch ->
+            ch.code < 32 || ch.isWhitespace() ||
+                ch == '"' || ch == '\'' || ch == '(' || ch == ')' ||
+                ch == '<' || ch == '>' || ch == '\\'
+        }
+    }
 
     /**
      * Normalizes full URLs, relative TMDB paths (`/abc.jpg` or `abc.jpg`), and invalid values
@@ -58,6 +96,7 @@ object TeleportImageCache {
         ) {
             return ""
         }
+        if (hasUnsafeUrlCharacters(trimmed)) return ""
         val cleanSize = size.trim().ifEmpty { "w342" }
 
         // Rewrite full TMDB URLs to enforce memory-friendly target size (e.g. w342 in grids, never original)
@@ -68,16 +107,18 @@ object TeleportImageCache {
         }
 
         if (trimmed.startsWith("https://", ignoreCase = true)) {
-            return trimmed
+            return if (isValidHttpsImageUrl(trimmed)) trimmed else ""
         }
         if (trimmed.startsWith("http://", ignoreCase = true)) {
-            return "https://${trimmed.substring(7)}"
+            val upgraded = "https://${trimmed.substring(7)}"
+            return if (isValidHttpsImageUrl(upgraded)) upgraded else ""
         }
         if (trimmed.startsWith("//")) {
-            return "https:$trimmed"
+            val upgraded = "https:$trimmed"
+            return if (isValidHttpsImageUrl(upgraded)) upgraded else ""
         }
         if (trimmed.startsWith("data:image/", ignoreCase = true)) {
-            return trimmed
+            return if (SAFE_RASTER_DATA_URI_REGEX.matches(trimmed)) trimmed else ""
         }
 
         // Relative TMDB path (`/abc.jpg`, `abc.jpg`, or `t/p/w500/abc.jpg`)
@@ -235,7 +276,7 @@ object TeleportImageCache {
      */
     @OptIn(ExperimentalCoilApi::class)
     fun interceptTmdbPosterForWebView(context: Context, urlString: String): WebResourceResponse? {
-        if (!urlString.startsWith("https://image.tmdb.org/", ignoreCase = true)) {
+        if (!isAllowedTmdbImageUrl(urlString)) {
             return null
         }
         val mimeType = when {

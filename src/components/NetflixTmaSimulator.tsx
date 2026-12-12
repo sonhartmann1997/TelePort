@@ -948,9 +948,13 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
 
   const pendingRequests = new Map();
   let reqCounter = 1;
+  const simTargetOrigin = (window.location && window.location.origin && window.location.origin !== "null")
+    ? window.location.origin
+    : "*";
 
   window.addEventListener("message", function(event) {
     if (event.source !== window.parent) return;
+    if (simTargetOrigin !== "*" && event.origin !== simTargetOrigin) return;
     const data = event.data;
     if (!data || data.type !== "TMA_SANDBOX_FETCH_RESPONSE") return;
     const resolver = pendingRequests.get(data.reqId);
@@ -1014,15 +1018,15 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
         headers: headersObj,
         body: bodyStr,
         persona: PERSONA
-      }, "*");
+      }, simTargetOrigin);
     });
   };
 })();
 </script>`;
 
-      // Remove external telegram-web-app.js script tag in simulator iframe so it cannot overwrite window.Telegram.WebApp.initData
+      // Remove external telegram-web-app.js script tag (incl. defer/async attributes) in simulator iframe so it cannot overwrite window.Telegram.WebApp.initData
       const sanitizedHtml = rawHtml.replace(
-        /<script\s+src=["']https:\/\/telegram\.org\/js\/telegram-web-app\.js["']\s*><\/script>/gi,
+        /<script\b[^>]*\bsrc=["']https:\/\/telegram\.org\/js\/telegram-web-app\.js["'][^>]*>\s*<\/script>/gi,
         ''
       );
 
@@ -1113,9 +1117,11 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       if (typeof win.__tmaHandleHeroSwipe === 'function') {
         win.__tmaHandleHeroSwipe(direction, opts);
       } else {
+        const targetOrigin =
+          window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
         win.postMessage(
           { type: 'TMA_HERO_SWIPE_GESTURE', direction, bounceLock: Boolean(opts?.bounceLock) },
-          '*'
+          targetOrigin
         );
       }
     },
@@ -1188,6 +1194,9 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) return;
+      if (window.location.origin && window.location.origin !== 'null' && event.origin !== window.location.origin) {
+        return;
+      }
       const data = event.data;
       if (!data) return;
       if (data.type === 'TMA_HAPTIC_VIBRATE') {
@@ -1229,6 +1238,8 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       setLastApiRoute(`${reqData.method} ${reqData.url.split('?')[0]}`);
       setLastDurationMs(Math.round(performance.now() - startMs));
 
+      const replyOrigin =
+        window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
       event.source?.postMessage(
         {
           type: 'TMA_SANDBOX_FETCH_RESPONSE',
@@ -1237,7 +1248,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
           headers: res.response.headers,
           body: res.response.body,
         },
-        { targetOrigin: '*' }
+        { targetOrigin: replyOrigin }
       );
     };
 

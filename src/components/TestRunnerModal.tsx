@@ -582,6 +582,9 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
     const handleMessage = async (event: MessageEvent) => {
       const iframe = simIframeRef.current;
       if (!iframe?.contentWindow || event.source !== iframe.contentWindow) return;
+      if (window.location.origin && window.location.origin !== 'null' && event.origin !== window.location.origin) {
+        return;
+      }
       const data = event.data;
       if (!data || data.type !== 'TP_DPAD_SIM_FETCH_REQUEST' || data.simId !== simSessionIdRef.current) {
         return;
@@ -604,6 +607,8 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
       };
       const apiRes = await executeWorkerSandbox(workerCode, reqData, envMap, kvNamespace);
       try {
+        const targetOrigin =
+          window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
         iframe.contentWindow?.postMessage(
           {
             type: 'TP_DPAD_SIM_FETCH_RESPONSE',
@@ -613,7 +618,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
             headers: apiRes.response.headers,
             body: apiRes.response.body,
           },
-          '*'
+          targetOrigin
         );
       } catch {
         // Ignore if iframe already unmounted

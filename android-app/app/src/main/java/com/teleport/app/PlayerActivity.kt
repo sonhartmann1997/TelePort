@@ -378,6 +378,12 @@ class PlayerActivity : Activity() {
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         releaseMediaSessionAndPlayerInOnStop()
+        for (src in sourcesList) {
+            src.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+            src.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+        }
+        sourcesList = emptyList()
+        selectedSource = null
         super.onDestroy()
     }
 

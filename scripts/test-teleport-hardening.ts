@@ -1626,7 +1626,7 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
       ADMIN_ED25519_PUBLIC_KEY: cryptoMod.generateEd25519Keypair().publicKeyB64u,
       TELEPORT_SESSION_SECRET: SESSION_SECRET,
       USER_ID_PEPPER,
-      BOT_TOKEN: '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQr',
+      BOT_TOKEN: 'unit-test-bot-token-phase2',
       WEBAPP_URL: 'https://teleport.example.com',
     };
     const callW = async (method: string, pathname: string, opts: { body?: any; headers?: Record<string, string>; ip?: string } = {}) => {
@@ -1832,7 +1832,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
   const adminKp = cryptoMod.generateEd25519Keypair();
   const SESSION_SECRET = 'tp_v1_phase3_secret_abc';
   const USER_ID_PEPPER = 'tp_v1_phase3_pepper_abc';
-  const BOT_TOKEN = '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQr';
+  const BOT_TOKEN = 'unit-test-bot-token-phase3';
   const ALLOWED_STORAGE_CH = '-1002222333344';
 
   const env: Record<string, any> = {
@@ -2234,6 +2234,508 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
   }
 }
 
+async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
+  // 1. Dynamic Service Worker checks (Findings 2, 4, 6):
+  //    - MIME allowlist + sandbox CSP on /__tp_stream/*
+  //    - Malformed percent-encoding -> 400 Bad Request (no uncaught URIError)
+  //    - Empty chunks / zero total_size rejected on TP_REGISTER_STREAM
+  //    - Bounded LRU eviction on _streamMetaMap (<= 32)
+  //    - Plaintext stream_key cleared after CryptoKey import
+  {
+    const swPath = path.resolve(process.cwd(), 'public/sw.js');
+    const swCode = fs.readFileSync(swPath, 'utf8');
+    const listeners = new Map<string, Function>();
+    const ctx: any = {
+      self: {
+        addEventListener: (name: string, fn: Function) => listeners.set(name, fn),
+        skipWaiting: () => Promise.resolve(),
+        clients: {
+          claim: () => Promise.resolve(),
+          get: async () => null,
+          matchAll: async () => [],
+        },
+        location: new URL('https://teleport.example/sw.js'),
+      },
+      crypto: webcrypto,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      BigInt,
+      URL,
+      Request,
+      Response,
+      Headers,
+      ReadableStream,
+      AbortController,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      JSON,
+      Error,
+      setTimeout,
+      clearTimeout,
+      atob: (b64: string) => Buffer.from(b64, 'base64').toString('binary'),
+      btoa: (bin: string) => Buffer.from(bin, 'binary').toString('base64'),
+      caches: {
+        open: async () => ({
+          match: async () => undefined,
+          put: async () => undefined,
+          keys: async () => [],
+          delete: async () => false,
+        }),
+        keys: async () => [],
+        delete: async () => false,
+      },
+      fetch: async () => new Response('ok'),
+      console,
+    };
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(swCode, ctx);
+
+    const onMessage = listeners.get('message');
+    assert.ok(typeof onMessage === 'function', 'SW message listener must be registered');
+
+    // A) Malformed percent-encoding in /__tp_stream/ must return 400 with sandbox CSP (not throw URIError)
+    const malformedReq = new Request('https://teleport.example/__tp_stream/%E0%A4%A', { method: 'GET' });
+    const malformedResp: Response = await ctx.handleTeleportStreamFetch(
+      { request: malformedReq, clientId: 'c1' },
+      new URL(malformedReq.url)
+    );
+    assert.equal(malformedResp.status, 400, 'Malformed streamId URI must return 400');
+    assert.equal(
+      malformedResp.headers.get('Content-Security-Policy'),
+      "default-src 'none'; sandbox",
+      'Stream responses must send sandbox CSP'
+    );
+
+    // B) Active XSS MIME types (text/html, image/svg+xml) must be coerced to video/mp4
+    assert.equal(ctx.sanitizeStreamMimeType('text/html'), 'video/mp4');
+    assert.equal(ctx.sanitizeStreamMimeType('text/html; charset=utf-8'), 'video/mp4');
+    assert.equal(ctx.sanitizeStreamMimeType('image/svg+xml'), 'video/mp4');
+    assert.equal(ctx.sanitizeStreamMimeType('application/javascript'), 'video/mp4');
+    assert.equal(ctx.sanitizeStreamMimeType('video/webm; codecs=vp9'), 'video/webm');
+    assert.equal(ctx.sanitizeStreamMimeType('audio/mp4'), 'audio/mp4');
+
+    // C) Empty chunks registration must be rejected
+    let emptyRegReply: any = null;
+    onMessage({
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: 'src_empty_bad',
+        source: { source_id: 'src_empty_bad', stream_enc: null, orig_mime_type: 'text/html', total_size: 0, chunks: [] },
+      },
+      source: { id: 'c1' },
+      ports: [{ postMessage: (msg: any) => { emptyRegReply = msg; } }],
+    });
+    assert.equal(emptyRegReply?.ok, false, 'Empty-chunk stream registration must be rejected');
+
+    // D) Registering a stream with text/html must serve video/mp4 + sandbox CSP on HEAD and clear stream_key after importKey
+    const rawKey = new Uint8Array(32).fill(0x2a);
+    const rawIv = new Uint8Array(16).fill(0x1b);
+    let xssRegReply: any = null;
+    onMessage({
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: 'src_xss_mime',
+        source: {
+          source_id: 'src_xss_mime',
+          stream_enc: 'aes-256-ctr',
+          stream_key: Buffer.from(rawKey).toString('base64url'),
+          stream_iv: Buffer.from(rawIv).toString('base64url'),
+          orig_mime_type: 'image/svg+xml',
+          total_size: 4096,
+          chunks: [{ index: 0, offset: 0, size: 4096, uri: 'tg://-1001234567890/99' }],
+        },
+      },
+      source: { id: 'c1' },
+      ports: [{ postMessage: (msg: any) => { xssRegReply = msg; } }],
+    });
+    assert.equal(xssRegReply?.ok, true);
+    const headReq = new Request('https://teleport.example/__tp_stream/src_xss_mime', { method: 'HEAD' });
+    const headResp: Response = await ctx.handleTeleportStreamFetch(
+      { request: headReq, clientId: 'c1' },
+      new URL(headReq.url)
+    );
+    assert.equal(headResp.status, 200);
+    assert.equal(headResp.headers.get('Content-Type'), 'video/mp4', 'Dangerous SVG MIME must be sanitized to video/mp4');
+    assert.equal(headResp.headers.get('Content-Security-Policy'), "default-src 'none'; sandbox");
+
+    const regMeta = vm.runInContext('_streamMetaMap.get("src_xss_mime")', ctx);
+    assert.ok(typeof regMeta.stream_key === 'string' && regMeta.stream_key.length > 0);
+    const imported = await ctx.getOrImportStreamCryptoKey(regMeta);
+    assert.ok(imported, 'CryptoKey import must succeed');
+    assert.equal(regMeta.stream_key, null, 'Plaintext stream_key must be cleared from SW memory after CryptoKey import');
+
+    // E) Bounded LRU eviction: registering 40 streams must cap _streamMetaMap.size <= 32
+    for (let i = 0; i < 40; i++) {
+      onMessage({
+        data: {
+          type: 'TP_REGISTER_STREAM',
+          streamId: `src_lru_${i}`,
+          source: {
+            source_id: `src_lru_${i}`,
+            stream_enc: null,
+            orig_mime_type: 'video/mp4',
+            total_size: 1024,
+            chunks: [{ index: 0, offset: 0, size: 1024, uri: `tg://-1001234567890/${200 + i}` }],
+          },
+        },
+        source: { id: 'c1' },
+      });
+    }
+    const mapSize = vm.runInContext('_streamMetaMap.size', ctx);
+    assert.ok(mapSize <= 32, `Expected bounded _streamMetaMap size <= 32, got ${mapSize}`);
+  }
+
+  // 2. Dynamic wranglerGenerator.ts checks (Finding 10):
+  //    - No hardcoded personal Cloudflare D1/KV UUIDs
+  //    - TOML injection via newlines/quotes/backslashes/keys neutralized
+  {
+    const { generateWranglerToml } = await import('../src/utils/wranglerGenerator');
+    const defaultToml = generateWranglerToml({
+      name: 'teleport',
+      hasKv: true,
+      envVars: [],
+    });
+    assert.ok(!defaultToml.includes('12475ed9f06b4899bc2930d1a7de0ba9'), 'Default wrangler.toml must not embed personal KV UUID');
+    assert.ok(!defaultToml.includes('5a29a16f-663f-4392-85b8-461a15753829'), 'Default wrangler.toml must not embed personal D1 UUID');
+    assert.ok(defaultToml.includes('id = "<YOUR_KV_NAMESPACE_ID>"'), 'Default KV ID must be a neutral placeholder');
+    assert.ok(defaultToml.includes('database_id = "<YOUR_D1_DATABASE_ID>"'), 'Default D1 ID must be a neutral placeholder');
+
+    const injectedToml = generateWranglerToml({
+      name: 'demo"\n[evil]\nx = "1',
+      compatibilityDate: '2026-01-01"\n[bad]',
+      hasKv: true,
+      kvNamespaceName: 'MY_KV"\n[bad]',
+      kvNamespaceId: 'abc"\n[injected]\npwn = "1',
+      envVars: [
+        { key: 'FOO', value: 'bar"\n[vars_pwn]\na = "b\\c', isSecret: false },
+        { key: 'BAD KEY\n[sec]', value: 'ok', isSecret: false },
+      ],
+    });
+    assert.ok(!injectedToml.includes('\n[evil]\n'), 'Worker name must not inject TOML sections');
+    assert.ok(!injectedToml.includes('\n[bad]'), 'compatibility_date / binding must not inject TOML sections');
+    assert.ok(!injectedToml.includes('\n[injected]\n'), 'kvNamespaceId must not inject TOML sections');
+    assert.ok(!injectedToml.includes('\n[vars_pwn]\n'), 'Var values must escape newlines/quotes/backslashes');
+    assert.ok(!injectedToml.includes('\n[sec]'), 'Var keys must escape newlines and quote unsafe characters');
+  }
+
+  // 3. Static + invariant checks across Web-TMA, tma-vault & Studio Simulators (Findings 1, 3, 5, 7, 8, 9, 11, 12, 13)
+  {
+    const c08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+    assert.ok(!c08.includes('"teleport-v1-local-vault"'), '08c must not fall back to hardcoded local vault seed constant');
+    assert.ok(c08.includes('const TP_DEVICE_WRAP_KEY_IDB_NAME = "teleport_v1_device_wrap_keys"'), '08c must use non-extractable IDB wrap key');
+    assert.ok(c08.includes('key_mode: keyMode'), '08c must persist key_mode for tma-vault.ts interoperability');
+    assert.ok(
+      c08.includes('if (data.type === "TP_GET_STREAM_META" || data.type === "TP_REHYDRATE_STREAM")'),
+      '08c SW message listener must handle TP_REHYDRATE_STREAM'
+    );
+    assert.ok(c08.includes('scrubSensitiveAuthParamsFromUrlClient'), '08c must scrub tgLaunch/tgWebAppData from URL via replaceState');
+    assert.ok(
+      c08.includes('if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:"))'),
+      'openExternalUrlSafe must enforce http(s) protocol allowlist'
+    );
+
+    const d08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
+    assert.ok(
+      d08.includes('if (window.location.origin && window.location.origin !== "null" && ev.origin !== window.location.origin) return;'),
+      '08d hero swipe listener must enforce same-origin check'
+    );
+
+    const j08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-tma-js-admin-diagnostics.js'), 'utf8');
+    assert.ok(
+      !j08.includes('for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);'),
+      'generateRandomWebhookPasswordClient must not fall back to Math.random()'
+    );
+    assert.ok(!j08.includes('target="_blank" rel="noopener" '), 'BotFather link must include noreferrer');
+    assert.ok(
+      j08.includes('parsedTmdbUrl.hostname === "www.themoviedb.org" || parsedTmdbUrl.hostname === "themoviedb.org"'),
+      'startTmdbAuth must validate TMDB authUrl protocol and hostname'
+    );
+
+    const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+    assert.ok(vaultSrc.includes('.replace(/\'/g, "&#39;")'), 'tma-vault escapeHtml must escape single quotes');
+
+    const simSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/NetflixTmaSimulator.tsx'), 'utf8');
+    const dpadSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/utils/tvDpadSimulator.ts'), 'utf8');
+    const runnerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/TestRunnerModal.tsx'), 'utf8');
+    const deferScriptTag = '<script defer src="https://telegram.org/js/telegram-web-app.js"></script>';
+    const stripRegex = /<script\b[^>]*\bsrc=["']https:\/\/telegram\.org\/js\/telegram-web-app\.js["'][^>]*>\s*<\/script>/gi;
+    assert.equal(deferScriptTag.replace(stripRegex, ''), '', 'Updated strip regex must remove <script defer src="...telegram-web-app.js">');
+    assert.ok(simSrc.includes('<script\\b[^>]*\\bsrc=["\']https:\\/\\/telegram\\.org\\/js\\/telegram-web-app\\.js["\'][^>]*>\\s*<\\/script>'), 'NetflixTmaSimulator must strip defer telegram-web-app.js');
+    assert.ok(dpadSrc.includes('<script\\b[^>]*\\bsrc=["\']https:\\/\\/telegram\\.org\\/js\\/telegram-web-app\\.js["\'][^>]*>\\s*<\\/script>'), 'tvDpadSimulator must strip defer telegram-web-app.js');
+    assert.ok(!simSrc.includes("targetOrigin: '*'"), 'NetflixTmaSimulator must not hardcode wildcard targetOrigin');
+    assert.ok(simSrc.includes('event.origin !== window.location.origin'), 'NetflixTmaSimulator must verify event.origin');
+    assert.ok(dpadSrc.includes('event.origin !== window.location.origin'), 'tvDpadSimulator must verify event.origin');
+    assert.ok(runnerSrc.includes('event.origin !== window.location.origin'), 'TestRunnerModal must verify event.origin');
+
+    // Verify all dynamic external <img> templates in worker-modules/08c..08j have referrerpolicy="no-referrer"
+    const tmaModules = [
+      'worker-modules/08c-tma-js-core-catalog.js',
+      'worker-modules/08d-tma-js-hero-cinema-player.js',
+      'worker-modules/08e-tma-js-detail-trailer.js',
+      'worker-modules/08f-tma-js-detail-modal-streams.js',
+      'worker-modules/08g-tma-js-corrections-wishlist.js',
+      'worker-modules/08i-tma-js-backup-review.js',
+      'worker-modules/08j-tma-js-admin-diagnostics.js',
+    ];
+    for (const relPath of tmaModules) {
+      const lines = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8').split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        if (!ln.includes('<img')) continue;
+        if (ln.includes('src="/assets/')) continue; // local same-origin static assets
+        assert.ok(
+          ln.includes('referrerpolicy="no-referrer"'),
+          `Missing referrerpolicy="no-referrer" at ${relPath}:${i + 1}`
+        );
+      }
+    }
+  }
+}
+
+async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
+  const androidDir = path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app');
+  const readKt = (fileName: string) => fs.readFileSync(path.join(androidDir, fileName), 'utf8');
+
+  // 1. MainActivity: no unsafe origin fallback on null extractOrigin, strict subframe allowlist,
+  //    central evaluateJsOnTrustedOrigin guard, strict openSafeExternalIntent scheme allowlist,
+  //    and zeroing of liveAppKeys in hasActivePairedKeyring
+  const mainAct = readKt('MainActivity.kt');
+  assert.ok(
+    !mainAct.includes('currentWebViewOrigin = ServerConfigStore.extractOrigin(url)\n                    ?: configuredServerOrigin'),
+    'MainActivity must not fall back to configuredServerOrigin when extractOrigin(url) is null'
+  );
+  assert.ok(
+    mainAct.includes('private fun isAllowedSubframeHost(host: String): Boolean'),
+    'MainActivity must enforce explicit HTTPS subframe host allowlist'
+  );
+  assert.ok(
+    mainAct.includes('return !(scheme == "https" && isAllowedSubframeHost(host))'),
+    'MainActivity shouldOverrideUrlLoading must block arbitrary third-party HTTPS subframes'
+  );
+  assert.ok(
+    mainAct.includes('private fun evaluateJsOnTrustedOrigin('),
+    'MainActivity must route WebView JS callbacks through evaluateJsOnTrustedOrigin()'
+  );
+  const directEvalMatches = mainAct.match(/webView\.evaluateJavascript\(/g) || [];
+  assert.equal(
+    directEvalMatches.length,
+    1,
+    `Expected exactly 1 webView.evaluateJavascript call (inside evaluateJsOnTrustedOrigin), found ${directEvalMatches.length}`
+  );
+  assert.ok(
+    mainAct.includes('if (parsedUri == null || (scheme != "https" && scheme != "tg" && scheme != "otpauth"))'),
+    'openSafeExternalIntent must enforce URI scheme allowlist directly'
+  );
+
+  // 2. LanQrSetupServer: private RFC1918 bind only (no public IPv4 fallback) + security headers
+  const lanServer = readKt('LanQrSetupServer.kt');
+  assert.ok(!lanServer.includes('preferredPublicIp'), 'LanQrSetupServer must not fall back to public IPv4');
+  assert.ok(!lanServer.includes('fallbackIp'), 'LanQrSetupServer must not use unrestricted fallbackIp');
+  assert.ok(lanServer.includes('if (!isPrivateLanIpv4(ip)) continue'), 'LanQrSetupServer must skip non-RFC1918 IPv4 addresses');
+  assert.ok(lanServer.includes('X-Frame-Options: DENY'), 'LanQrSetupServer must send X-Frame-Options: DENY');
+  assert.ok(lanServer.includes('Content-Security-Policy:'), 'LanQrSetupServer must send strict CSP header');
+
+  // 3. TeleportAuthClient: no redirect following + strict same-origin HTTPS check on authenticated requests
+  const authClient = readKt('TeleportAuthClient.kt');
+  assert.ok(!authClient.includes('.followRedirects(true)'), 'TeleportAuthClient must disable HTTP redirect following');
+  assert.ok(authClient.includes('.followRedirects(false)'), 'TeleportAuthClient must explicitly set followRedirects(false)');
+  assert.ok(
+    authClient.includes('Authentifizierte Requests sind nur an die konfigurierte HTTPS-Origin erlaubt.'),
+    'executeAuthenticatedRequestWithAutoRetry must enforce exact configured HTTPS origin'
+  );
+
+  // 4. ServerConfigStore: exact isOfflineOrigin helper + Link-Local/IPv6 loopback blocks; zero substring checks left
+  const serverStore = readKt('ServerConfigStore.kt');
+  assert.ok(serverStore.includes('fun isOfflineOrigin(rawUrlOrOrigin: String?): Boolean'), 'ServerConfigStore must expose isOfflineOrigin');
+  assert.ok(serverStore.includes('cleanHost.startsWith("169.254.")'), 'ServerConfigStore must block 169.254.* link-local');
+  assert.ok(serverStore.includes('cleanHost == "::1"'), 'ServerConfigStore must block IPv6 loopback');
+  const allKtFiles = fs.readdirSync(androidDir).filter((f) => f.endsWith('.kt'));
+  for (const ktFile of allKtFiles) {
+    const content = readKt(ktFile);
+    assert.ok(
+      !content.includes('.contains("teleport.offline.local"'),
+      `${ktFile} must use ServerConfigStore.isOfflineOrigin() instead of substring .contains("teleport.offline.local")`
+    );
+  }
+
+  // 5. TeleportOfflineShellManager & TeleportImageCache: bounded responses, final origin check,
+  //    HTML-escaped origin, strict TMDB host check, and CSS/SVG-safe image URLs (incl. VM check)
+  const offlineMgr = readKt('TeleportOfflineShellManager.kt');
+  assert.ok(offlineMgr.includes('MAX_MIRRORED_ASSET_BYTES'), 'OfflineShellManager must cap mirrored asset bytes');
+  assert.ok(offlineMgr.includes('MAX_MIRRORED_HTML_BYTES'), 'OfflineShellManager must cap mirrored HTML bytes');
+  assert.ok(offlineMgr.includes('finalOrigin == reqOrigin'), 'OfflineShellManager must verify final response origin');
+  assert.ok(offlineMgr.includes('${escapeHtmlText(origin)}'), 'OfflineShellManager must HTML-escape origin in embedded GUI');
+  assert.ok(offlineMgr.includes('TeleportImageCache.isAllowedTmdbImageUrl(urlStr)'), 'OfflineShellManager must use strict TMDB URL check');
+  assert.ok(offlineMgr.includes('isSafeCssImageUrl(backdropUrl)'), 'OfflineShellManager openModal must validate backdropUrl before CSS url()');
+
+  // Execute embedded JS resolveTmdbImageUrl + isSafeCssImageUrl inside Node VM
+  const jsStart = offlineMgr.indexOf('  function resolveTmdbImageUrl(raw, size) {');
+  const jsEnd = offlineMgr.indexOf('  var lastFocusedElement = null;');
+  assert.ok(jsStart > 0 && jsEnd > jsStart, 'Must locate embedded resolveTmdbImageUrl & isSafeCssImageUrl JS');
+  const snippet = offlineMgr.slice(jsStart, jsEnd);
+  const vmCtx: Record<string, any> = {};
+  vm.createContext(vmCtx);
+  vm.runInContext(snippet, vmCtx);
+  assert.equal(vmCtx.resolveTmdbImageUrl('/poster.jpg', 'w342'), 'https://image.tmdb.org/t/p/w342/poster.jpg');
+  assert.equal(vmCtx.resolveTmdbImageUrl('https://evil.example/a.jpg");background:red', 'w780'), '');
+  assert.equal(vmCtx.isSafeCssImageUrl('https://image.tmdb.org/t/p/w780/ok.jpg'), true);
+  assert.equal(vmCtx.isSafeCssImageUrl('https://evil.example/a.jpg")'), false);
+  assert.equal(vmCtx.isSafeCssImageUrl('javascript:alert(1)'), false);
+
+  const imgCache = readKt('TeleportImageCache.kt');
+  assert.ok(imgCache.includes('SAFE_RASTER_DATA_URI_REGEX'), 'TeleportImageCache must allow only safe raster data URIs');
+  assert.ok(imgCache.includes('fun isAllowedTmdbImageUrl('), 'TeleportImageCache must expose strict isAllowedTmdbImageUrl');
+  assert.ok(imgCache.includes('if (!isAllowedTmdbImageUrl(urlString))'), 'interceptTmdbPosterForWebView must use isAllowedTmdbImageUrl');
+
+  // 6. TeleportLocalCatalogDb & WatchProgressSyncWorker: no plaintext remote meta fallback & key zeroing
+  const catalogDb = readKt('TeleportLocalCatalogDb.kt');
+  assert.ok(
+    !catalogDb.includes('} else if (item.optJSONObject("meta") != null) {'),
+    'TeleportLocalCatalogDb must not accept unauthenticated plaintext meta from remote sync'
+  );
+  assert.ok(
+    (catalogDb.match(/java\.util\.Arrays\.fill\(it, 0\.toByte\(\)\)/g) || []).length >= 5,
+    'TeleportLocalCatalogDb must zero liveAppKeys and userKey after use'
+  );
+  const wpWorker = readKt('WatchProgressSyncWorker.kt');
+  assert.ok(
+    wpWorker.includes('userPrivateKey?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
+    'WatchProgressSyncWorker must zero userPrivateKey in finally'
+  );
+
+  // 7. TdLibManager: no silent DB-key persistence swallow + bounded allowlisted snapshot unzip
+  const tdLib = readKt('TdLibManager.kt');
+  assert.ok(
+    tdLib.includes('TDLib-Datenbankschlüssel konnte nicht sicher im AndroidKeyStore verschlüsselt/gespeichert werden.'),
+    'TdLibManager must fail closed instead of swallowing DB-key encryption/persistence errors'
+  );
+  assert.ok(tdLib.includes('maxTotalExtractedBytes'), 'TdLibManager snapshot recovery must enforce zip-bomb byte cap');
+  assert.ok(
+    tdLib.includes('(safeName.startsWith("td.binlog") || safeName.startsWith("db.sqlite"))'),
+    'TdLibManager snapshot recovery must enforce filename allowlist'
+  );
+
+  // 8. AesCtrMultiChunkDataSource & PlayerActivity & TdLibSinglePassUploader: streamKey/streamIv zeroing
+  const dataSource = readKt('AesCtrMultiChunkDataSource.kt');
+  assert.ok(
+    dataSource.includes('activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }') &&
+      dataSource.includes('activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
+    'AesCtrMultiChunkDataSource.release() must zero activeStreamKey and activeStreamIv'
+  );
+  const playerAct = readKt('PlayerActivity.kt');
+  assert.ok(
+    playerAct.includes('src.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
+    'PlayerActivity.onDestroy() must zero streamKey/streamIv across sourcesList'
+  );
+  const uploader = readKt('TdLibSinglePassUploader.kt');
+  assert.ok(
+    uploader.includes('Arrays.fill(freshKeyIv.streamKey, 0.toByte())'),
+    'TdLibSinglePassUploader must zero freshKeyIv raw bytes after base64url serialization'
+  );
+}
+
+async function testPhase6CiCdSecretGuardsAndBuildHardening(): Promise<void> {
+  const { spawnSync } = await import('node:child_process');
+  const rootDir = process.cwd();
+
+  // 1. Workflow hardening checks (.github/workflows/build-android-apk.yml & ci-quality-gate.yml)
+  const apkWf = fs.readFileSync(path.join(rootDir, '.github/workflows/build-android-apk.yml'), 'utf8');
+  assert.ok(apkWf.includes('persist-credentials: false'), 'build-android-apk.yml must disable checkout credential persistence');
+  assert.ok(apkWf.includes('find android-app/app/src -type f -print0'), 'build-android-apk.yml must hash files with null delimiters');
+  assert.ok(apkWf.includes('KEYSTORE_SIGNED: ${{ steps.keystore.outputs.signed }}'), 'build-android-apk.yml must pass signed output via env');
+  assert.ok(!apkWf.includes('elif [ "${{ steps.keystore.outputs.signed }}" = "true" ]'), 'build-android-apk.yml must not inline step output inside bash script');
+  assert.ok(apkWf.includes('Cleanup Temporary Release Keystore'), 'build-android-apk.yml must clean up temporary keystore with if: always()');
+  assert.ok(
+    apkWf.includes("steps.keystore.outputs.signed == 'true' && (github.ref == 'refs/heads/main'"),
+    'build-android-apk.yml must only publish signed APKs on main/master/v* tags to latest-apk'
+  );
+
+  const ciWf = fs.readFileSync(path.join(rootDir, '.github/workflows/ci-quality-gate.yml'), 'utf8');
+  assert.ok(ciWf.includes('TelePort Regex Secret & Key Guard'), 'ci-quality-gate.yml must run TelePort regex secret guard on PRs');
+  assert.ok((ciWf.match(/persist-credentials: false/g) || []).length >= 3, 'All checkout steps in ci-quality-gate.yml must set persist-credentials: false');
+
+  // 2. Run the actual CI secret-guard regexes across the repository (must return exit code 1 = zero matches!)
+  const scanTargets = [
+    'src/',
+    'scripts/',
+    'android-app/',
+    'worker-modules/',
+    'public/',
+    'wrangler.jsonc',
+    'vite.config.ts',
+    '.github/workflows/',
+  ];
+  const secretPatterns = [
+    '[0-9]{8,10}:[A-Za-z0-9_-]{35}',
+    '-----BEGIN (EC |RSA |OPENSSH |PRIVATE |ED25519 )?PRIVATE KEY-----',
+    'ADMIN_ED25519_PRIVATE_KEY\\s*=\\s*["\'][A-Za-z0-9_-]{32,}["\']',
+  ];
+  for (const pat of secretPatterns) {
+    const res = spawnSync('grep', ['-rnE', '-e', pat, ...scanTargets], { cwd: rootDir, encoding: 'utf8' });
+    assert.equal(
+      res.status,
+      1,
+      `CI secret-guard pattern "${pat}" matched unexpectedly:\n${res.stdout || res.stderr}`
+    );
+  }
+
+  // 3. build-worker.mjs declarative template-literal unescaper (no new Function, rejects raw backticks & ${)
+  const buildWorkerSrc = fs.readFileSync(path.join(rootDir, 'scripts/build-worker.mjs'), 'utf8');
+  assert.ok(
+    !buildWorkerSrc.includes('new Function(\'"use strict"; return `\''),
+    'scripts/build-worker.mjs must not use new Function to unescape template literal slices'
+  );
+  const { unescapeTemplateLiteralSlice } = await import('./build-worker.mjs');
+  assert.equal(
+    unescapeTemplateLiteralSlice('hello \\`world\\` \\${x} \\\\ \\n \\u0041', 'TEST'),
+    'hello `world` ${x} \\ \n A'
+  );
+  assert.throws(
+    () => unescapeTemplateLiteralSlice('safe ` + process.exit(1) + `', 'TEST'),
+    /unescaped Backtick/i,
+    'unescapeTemplateLiteralSlice must reject raw backticks'
+  );
+  assert.throws(
+    () => unescapeTemplateLiteralSlice('safe ${process.exit(1)}', 'TEST'),
+    /Template-Interpolation/i,
+    'unescapeTemplateLiteralSlice must reject unescaped ${...}'
+  );
+
+  // 4. vite.config.ts CSP & Permissions-Policy parity with Worker
+  const viteCfg = fs.readFileSync(path.join(rootDir, 'vite.config.ts'), 'utf8');
+  assert.ok(viteCfg.includes('https://oauth.telegram.org'), 'vite.config.ts dist/_headers CSP must allow oauth.telegram.org in frame-src');
+  assert.ok(
+    viteCfg.includes('Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()'),
+    'vite.config.ts dist/_headers must send Permissions-Policy'
+  );
+
+  // 5. smoke-test-live.mjs must refuse sending X-Health-Secret over cleartext HTTP to non-loopback hosts
+  const smokeRes = spawnSync(
+    process.execPath,
+    [path.join(rootDir, 'scripts/smoke-test-live.mjs'), 'http://teleport.example.com'],
+    {
+      cwd: rootDir,
+      encoding: 'utf8',
+      env: { ...process.env, HEALTH_SECRET: 'dummy-unit-health-secret' },
+    }
+  );
+  assert.equal(smokeRes.status, 1, 'smoke-test-live.mjs must fail closed when sending HEALTH_SECRET over non-loopback HTTP');
+  assert.ok(
+    (smokeRes.stderr || '').includes('Refusing to send X-Health-Secret over cleartext HTTP'),
+    'smoke-test-live.mjs must report cleartext HTTP refusal'
+  );
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -2246,6 +2748,9 @@ async function main(): Promise<void> {
   await testPhase1AuthAndSessionHardening();
   await testPhase2ZeroKnowledgeCryptoAndPairingHardening();
   await testPhase3WorkerD1OccAndBotBridgeHardening();
+  await testPhase4WebTmaSwAndStudioUiHardening();
+  await testPhase5AndroidFireTvTdlibAndMedia3Hardening();
+  await testPhase6CiCdSecretGuardsAndBuildHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

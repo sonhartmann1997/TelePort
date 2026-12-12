@@ -729,7 +729,7 @@
             if (!data || typeof data !== "object") return;
             const replyPort = (event.ports && event.ports[0]) || null;
 
-            if (data.type === "TP_GET_STREAM_META") {
+            if (data.type === "TP_GET_STREAM_META" || data.type === "TP_REHYDRATE_STREAM") {
               const streamId = String(data.streamId || "").trim();
               const source = _tpActiveStreamsMap.get(streamId) || null;
               if (source && replyPort) {
@@ -885,6 +885,38 @@
       }
       let rawInitData = extractClientTelegramInitData();
       let rawLaunchToken = extractClientTelegramLaunchToken();
+      (function scrubSensitiveAuthParamsFromUrlClient() {
+        try {
+          if (typeof window === "undefined" || !window.history || typeof window.history.replaceState !== "function") return;
+          const curUrl = new URL(window.location.href);
+          let mutated = false;
+          if (curUrl.searchParams.has("tgLaunch")) {
+            curUrl.searchParams.delete("tgLaunch");
+            mutated = true;
+          }
+          if (curUrl.searchParams.has("tgWebAppData")) {
+            curUrl.searchParams.delete("tgWebAppData");
+            mutated = true;
+          }
+          const rawHash = String(curUrl.hash || "").replace(/^#/, "");
+          if (rawHash && (rawHash.includes("tgLaunch=") || rawHash.includes("tgWebAppData="))) {
+            const hashParams = new URLSearchParams(rawHash);
+            if (hashParams.has("tgLaunch")) {
+              hashParams.delete("tgLaunch");
+              mutated = true;
+            }
+            if (hashParams.has("tgWebAppData")) {
+              hashParams.delete("tgWebAppData");
+              mutated = true;
+            }
+            const nextHash = hashParams.toString();
+            curUrl.hash = nextHash ? ("#" + nextHash) : "";
+          }
+          if (mutated) {
+            window.history.replaceState(window.history.state, "", curUrl.pathname + curUrl.search + curUrl.hash);
+          }
+        } catch (_scrubErr) {}
+      })();
       let sessionToken = "";
       try { sessionToken = localStorage.getItem("tma_session_token") || ""; } catch (e) {}
       let chatId = "guest";
@@ -1182,10 +1214,20 @@
       function openExternalUrlSafe(url) {
         const cleanUrl = String(url || "").trim();
         if (!cleanUrl) return false;
-        if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
-          try { window.TelePortNative.openExternalUrl(cleanUrl); return true; } catch (_e) {}
+        let parsed = null;
+        try {
+          parsed = new URL(cleanUrl);
+        } catch (_urlErr) {
+          return false;
         }
-        try { window.open(cleanUrl, "_blank", "noopener,noreferrer"); return true; } catch (_e) {}
+        if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+          return false;
+        }
+        const safeHref = parsed.href;
+        if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
+          try { window.TelePortNative.openExternalUrl(safeHref); return true; } catch (_e) {}
+        }
+        try { window.open(safeHref, "_blank", "noopener,noreferrer"); return true; } catch (_e) {}
         return false;
       }
       window.openExternalUrlSafe = openExternalUrlSafe;
@@ -3748,18 +3790,95 @@
         } catch (_e) {}
       }
 
+      const TP_DEVICE_WRAP_KEY_IDB_NAME = "teleport_v1_device_wrap_keys";
+      const TP_DEVICE_WRAP_KEY_IDB_STORE = "keys";
+      const TP_DEVICE_WRAP_KEY_IDB_SLOT = "byo_wrap_v1";
+      let _tpDeviceWrapKeyIdbPromiseClient = null;
+      let _tpCachedNonExtractableWrapKeyClient = null;
+
+      function openDeviceWrapKeyIdbClient() {
+        if (typeof indexedDB === "undefined") return Promise.resolve(null);
+        if (_tpDeviceWrapKeyIdbPromiseClient) return _tpDeviceWrapKeyIdbPromiseClient;
+        _tpDeviceWrapKeyIdbPromiseClient = new Promise(function(resolve) {
+          try {
+            const req = indexedDB.open(TP_DEVICE_WRAP_KEY_IDB_NAME, 1);
+            req.onupgradeneeded = function() {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(TP_DEVICE_WRAP_KEY_IDB_STORE)) {
+                db.createObjectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+              }
+            };
+            req.onsuccess = function() { resolve(req.result); };
+            req.onerror = function() {
+              _tpDeviceWrapKeyIdbPromiseClient = null;
+              resolve(null);
+            };
+          } catch (_e) {
+            _tpDeviceWrapKeyIdbPromiseClient = null;
+            resolve(null);
+          }
+        });
+        return _tpDeviceWrapKeyIdbPromiseClient;
+      }
+
+      async function getOrCreateNonExtractableWrapKeyClient() {
+        if (_tpCachedNonExtractableWrapKeyClient) return _tpCachedNonExtractableWrapKeyClient;
+        if (typeof crypto === "undefined" || !crypto.subtle) return null;
+        const db = await openDeviceWrapKeyIdbClient();
+        if (!db) return null;
+        const existing = await new Promise(function(resolve) {
+          try {
+            const tx = db.transaction(TP_DEVICE_WRAP_KEY_IDB_STORE, "readonly");
+            const store = tx.objectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+            const req = store.get(TP_DEVICE_WRAP_KEY_IDB_SLOT);
+            req.onsuccess = function() {
+              const val = req.result;
+              if (val && typeof val === "object" && "type" in val && "algorithm" in val) {
+                resolve(val);
+                return;
+              }
+              resolve(null);
+            };
+            req.onerror = function() { resolve(null); };
+          } catch (_e) {
+            resolve(null);
+          }
+        });
+        if (existing) {
+          _tpCachedNonExtractableWrapKeyClient = existing;
+          return existing;
+        }
+        try {
+          const freshKey = await crypto.subtle.generateKey(
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+          );
+          const stored = await new Promise(function(resolve) {
+            try {
+              const tx = db.transaction(TP_DEVICE_WRAP_KEY_IDB_STORE, "readwrite");
+              const store = tx.objectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+              store.put(freshKey, TP_DEVICE_WRAP_KEY_IDB_SLOT);
+              tx.oncomplete = function() { resolve(true); };
+              tx.onerror = function() { resolve(false); };
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+          if (!stored) return null;
+          _tpCachedNonExtractableWrapKeyClient = freshKey;
+          return freshKey;
+        } catch (_e) {
+          return null;
+        }
+      }
+
       function getOrCreateStableLocalVaultSeedClient() {
         try {
           const persisted = localStorage.getItem(TP_EMERGENCY_VAULT_SEED_KEY);
           if (persisted && persisted.trim()) return persisted.trim();
-          const keyringDeviceId =
-            window.TelePortKeyring && typeof window.TelePortKeyring.getDeviceId === "function"
-              ? String(window.TelePortKeyring.getDeviceId() || "").trim()
-              : "";
-          const existingDeviceId = keyringDeviceId || String(localStorage.getItem("tp_v1_device_id") || "").trim();
-          if (existingDeviceId) {
-            localStorage.setItem(TP_EMERGENCY_VAULT_SEED_KEY, existingDeviceId);
-            return existingDeviceId;
+          if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+            return null;
           }
           const rand = new Uint8Array(24);
           crypto.getRandomValues(rand);
@@ -3768,45 +3887,69 @@
           localStorage.setItem(TP_EMERGENCY_VAULT_SEED_KEY, hex);
           return hex;
         } catch (_e) {
-          return "teleport-v1-local-vault";
+          return null;
         }
       }
 
-      async function deriveLocalVaultAesKeyClient() {
+      async function resolveLocalVaultAesKeyClient() {
         if (typeof crypto === "undefined" || !crypto.subtle) return null;
+        const idbKey = await getOrCreateNonExtractableWrapKeyClient();
+        if (idbKey) {
+          return { key: idbKey, keyMode: "idb_non_extractable" };
+        }
         try {
           const rawSeed = getOrCreateStableLocalVaultSeedClient();
+          if (!rawSeed) return null;
           const seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
           const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes);
-          return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+          const seedKey = await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+          return { key: seedKey, keyMode: "seed_fallback" };
         } catch (_e) {
           return null;
         }
       }
 
+      function cleanupLegacyVaultSeedIfSafeClient() {
+        try {
+          const rawCustom = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
+          if (rawCustom) {
+            const parsed = JSON.parse(rawCustom);
+            if (parsed && parsed.key_mode !== "idb_non_extractable") return;
+          }
+          const rawEmergency = localStorage.getItem("tp_v1_emergency_vault_profile_v1");
+          if (rawEmergency && !rawEmergency.startsWith("idb1:")) return;
+          localStorage.removeItem(TP_EMERGENCY_VAULT_SEED_KEY);
+        } catch (_e) {}
+      }
+
       async function encryptCustomTgApiHashEnvelopeClient(apiId, apiHash) {
-        const key = await deriveLocalVaultAesKeyClient();
-        if (!key || typeof crypto === "undefined" || !crypto.subtle) return null;
+        const resolved = await resolveLocalVaultAesKeyClient();
+        if (!resolved || !resolved.key || typeof crypto === "undefined" || !crypto.subtle) return null;
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const plain = new TextEncoder().encode(JSON.stringify({
           custom_tg_api_id: apiId,
           custom_tg_api_hash: apiHash
         }));
         const aad = new TextEncoder().encode("tp-v1-custom-tg-api-creds:" + String(apiId));
-        const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, key, plain);
+        const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, resolved.key, plain);
         const combined = new Uint8Array(12 + cipherBuf.byteLength);
         combined.set(iv, 0);
         combined.set(new Uint8Array(cipherBuf), 12);
         let bin = "";
         for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
-        return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+        return {
+          cipherB64u: btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, ""),
+          keyMode: resolved.keyMode
+        };
       }
 
       async function saveEncryptedCustomTgApiRecordClient(apiId, apiHash, updatedAt, opts) {
-        const cipherB64u = await encryptCustomTgApiHashEnvelopeClient(apiId, apiHash);
-        if (!cipherB64u) {
+        const enc = await encryptCustomTgApiHashEnvelopeClient(apiId, apiHash);
+        if (!enc || !enc.cipherB64u) {
           throw new Error("Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um API-Zugangsdaten lokal zu speichern.");
         }
+        const cipherB64u = enc.cipherB64u;
+        const keyMode = enc.keyMode;
         const isLegacyRecordStillPresent = function() {
           try {
             const curRaw = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
@@ -3843,6 +3986,7 @@
           custom_tg_api_id: apiId,
           masked_hash: maskTgApiHashClient(apiHash),
           enc_alg: "AES-256-GCM",
+          key_mode: keyMode,
           updated_at: ts
         };
         if (storedInSecureStorage) {
@@ -3851,6 +3995,9 @@
           record.encrypted_api_hash_b64u = cipherB64u;
         }
         localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify(record));
+        if (keyMode === "idb_non_extractable") {
+          cleanupLegacyVaultSeedIfSafeClient();
+        }
         return true;
       }
 
@@ -4662,7 +4809,7 @@
               '<button type="button" id="lbCloseBtn" class="btn close-slate tp-close-btn" onclick="closeLightbox()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
-          '<img id="lbImg" class="lightbox-img" decoding="async" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
+          '<img id="lbImg" class="lightbox-img" decoding="async" referrerpolicy="no-referrer" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
         '</div>';
         setTimeout(() => {
           const closeBtn = document.getElementById("lbCloseBtn");
@@ -6316,7 +6463,7 @@
         return '<div class="rm-entry-card" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
           '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
             (thumbUrl
-              ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
+              ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
               : '<div style="width:36px;height:52px;border-radius:6px;background:var(--bg-elevated);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0">' + (it.tc === "s" ? "📺" : "🎬") + '</div>') +
             '<div style="min-width:0;flex:1">' +
               '<div style="font-size:12.5px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(it.title) + '</div>' +

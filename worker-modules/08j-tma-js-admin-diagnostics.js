@@ -3114,13 +3114,13 @@
 
       // Generiert ein kryptografisch starkes Webhook-Passwort (secret_token kompatibel: A-Z, a-z, 0-9, _, -)
       function generateRandomWebhookPasswordClient() {
+        if (!window.crypto || typeof window.crypto.getRandomValues !== "function") {
+          showHudToast("⚠️ Kryptografisch sicherer Zufallszahlengenerator (HTTPS / WebCrypto) nicht verfügbar.");
+          return;
+        }
         const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
         const arr = new Uint8Array(36);
-        if (window.crypto && window.crypto.getRandomValues) {
-          window.crypto.getRandomValues(arr);
-        } else {
-          for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
-        }
+        window.crypto.getRandomValues(arr);
         let token = "tp_wh_";
         for (let i = 0; i < arr.length; i++) {
           token += chars[arr[i] % chars.length];
@@ -3842,7 +3842,7 @@
                         '<div style="display:flex;align-items:center;flex:1;min-width:180px">' +
                           '<span style="font-size:11.5px;font-weight:900;color:#64748b;width:28px;text-align:center;flex-shrink:0">#' + (idx + 1) + '</span>' +
                           (pImg
-                            ? '<img src="' + esc(pImg) + '" style="width:32px;height:46px;object-fit:cover;border-radius:4px;margin-right:8px;flex-shrink:0" alt="" />'
+                            ? '<img src="' + esc(pImg) + '" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;margin-right:8px;flex-shrink:0" alt="" />'
                             : '<div style="width:32px;height:46px;background:#1e293b;border-radius:4px;margin-right:8px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0">' + (tc === "s" ? "📺" : "🎬") + '</div>') +
                           '<div style="flex:1;min-width:140px;cursor:pointer" onclick="openDetails(\\'' + tc + '\\',' + Number(it.tmdbId) + ',false)">' +
                             '<div style="font-size:12.5px;font-weight:800;color:var(--text)">' +
@@ -4092,7 +4092,7 @@
                     '</div>' +
                     '<div class="admin-surface-card" style="padding:8px 10px;border-radius:8px">' +
                       '<b style="color:#d97706">2️⃣ Einmalig im @BotFather (Main Mini App, Bot-Foto, Splashscreen & Login Widget):</b><br/>' +
-                      '1. Öffne <a href="https://t.me/BotFather" target="_blank" rel="noopener" style="color:#0284c7;text-decoration:underline">@BotFather</a> ▸ <code>/mybots</code> ▸ <b>@' + esc(effBotUsername) + '</b>.<br/>' +
+                      '1. Öffne <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:underline">@BotFather</a> ▸ <code>/mybots</code> ▸ <b>@' + esc(effBotUsername) + '</b>.<br/>' +
                       '2. <b>Bot-Foto:</b> <i>Edit Bot ▸ Edit Botpic</i> ▸ das <b>512×512 PNG</b> hochladen.<br/>' +
                       '3. <b>Main Mini App & Farben:</b> <i>Bot Settings ▸ Configure Mini App</i> ▸ URL einfügen, das <b>640×360 PNG</b> sowie Header <code>#0B1021</code> & Background <code>#070B19</code> eintragen.<br/>' +
                       '4. <b>Telegram Login Widget im Browser:</b> Sende <code>/setdomain</code> an @BotFather und hinterlege deine Worker-Domain:' +
@@ -4492,7 +4492,7 @@
                         '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
                           '<div style="display:flex;align-items:center;gap:10px;min-width:200px;flex:1">' +
                             (pImg
-                              ? '<img src="' + esc(pImg) + '" style="width:38px;height:56px;object-fit:cover;border-radius:5px;flex-shrink:0" alt="" />'
+                              ? '<img src="' + esc(pImg) + '" referrerpolicy="no-referrer" style="width:38px;height:56px;object-fit:cover;border-radius:5px;flex-shrink:0" alt="" />'
                               : '<div style="width:38px;height:56px;background:#1e293b;border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">📺</div>') +
                             '<div>' +
                               '<div style="font-size:13.5px;font-weight:900;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
@@ -7988,9 +7988,25 @@
             return;
           }
           if (r && r.ok && r.requestToken) {
+            let safeTmdbAuthUrl = "";
+            try {
+              const parsedTmdbUrl = new URL(String(r.authUrl || "").trim());
+              if (
+                parsedTmdbUrl.protocol === "https:" &&
+                (parsedTmdbUrl.hostname === "www.themoviedb.org" || parsedTmdbUrl.hostname === "themoviedb.org")
+              ) {
+                safeTmdbAuthUrl = parsedTmdbUrl.href;
+              }
+            } catch (_urlErr) {}
+            if (!safeTmdbAuthUrl) {
+              const msg = "⚠️ Ungültiger TMDB-Freigabelink vom Server abgelehnt.";
+              if (st) st.textContent = msg;
+              showHudToast(msg);
+              return;
+            }
             state.pendingTmdbToken = r.requestToken;
-            if (typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient() && tg && typeof tg.openLink === "function") tg.openLink(r.authUrl);
-            else openExternalUrlSafe(r.authUrl);
+            if (typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient() && tg && typeof tg.openLink === "function") tg.openLink(safeTmdbAuthUrl);
+            else openExternalUrlSafe(safeTmdbAuthUrl);
             await loadSettingsView();
             const st2 = document.getElementById("tmdbSyncStatus");
             if (st2) st2.textContent = "👉 Bitte im geöffneten TMDB-Fenster auf 'Approve / Zulassen' tippen und danach auf '✅ 2. Nach Freigabe hier bestätigen' klicken.";

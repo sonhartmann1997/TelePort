@@ -7,7 +7,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -38,6 +40,35 @@ class TeleportOfflineShellManager(
         private const val OFFLINE_SHELL_DIR_NAME = "offline_shell"
         private const val OFFLINE_ASSETS_DIR_NAME = "assets"
         private const val MIRRORED_INDEX_FILE = "index.html"
+        private const val MAX_MIRRORED_ASSET_BYTES = 8 * 1024 * 1024 // 8 MB hard cap for Fire TV RAM safety
+        private const val MAX_MIRRORED_HTML_BYTES = 2 * 1024 * 1024 // 2 MB hard cap for HTML App-Shell
+    }
+
+    private fun readBoundedResponseBytes(body: ResponseBody?, maxBytes: Int): ByteArray? {
+        if (body == null) return null
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes.toLong()) return null
+        val input = body.byteStream()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun escapeHtmlText(raw: String): String {
+        return raw
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
     }
 
     private val appContext = context.applicationContext
@@ -197,7 +228,7 @@ class TeleportOfflineShellManager(
         if (scheme != "https") return null
 
         // 1. Intercept TMDB posters via TeleportImageCache (Referer stripped + disk-cached) BEFORE origin check
-        if (urlStr.startsWith("https://image.tmdb.org/", ignoreCase = true)) {
+        if (TeleportImageCache.isAllowedTmdbImageUrl(urlStr)) {
             return TeleportImageCache.interceptTmdbPosterForWebView(appContext, urlStr)
         }
 
@@ -235,8 +266,9 @@ class TeleportOfflineShellManager(
                         .header("Referrer-Policy", "no-referrer")
                         .build()
                     httpClient.newCall(netReq).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val netBytes = resp.body?.bytes()
+                        val finalOrigin = ServerConfigStore.extractOrigin(resp.request.url.toString())
+                        if (resp.isSuccessful && finalOrigin == reqOrigin) {
+                            val netBytes = readBoundedResponseBytes(resp.body, MAX_MIRRORED_ASSET_BYTES)
                             if (netBytes != null && netBytes.isNotEmpty()) {
                                 saveMirroredAsset(path, netBytes)
                                 return buildMemoryResponse(mime, netBytes)
@@ -275,11 +307,13 @@ class TeleportOfflineShellManager(
                     .header("Accept", "text/html,application/xhtml+xml")
                     .build()
                 httpClient.newCall(netReq).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val htmlStr = resp.body?.string().orEmpty()
+                    val finalOrigin = ServerConfigStore.extractOrigin(resp.request.url.toString())
+                    if (resp.isSuccessful && finalOrigin == reqOrigin) {
+                        val htmlBytes = readBoundedResponseBytes(resp.body, MAX_MIRRORED_HTML_BYTES)
+                        val htmlStr = htmlBytes?.toString(Charsets.UTF_8).orEmpty()
                         if (htmlStr.contains("<html", ignoreCase = true)) {
                             saveMirroredHtmlShell(htmlStr)
-                            return buildMemoryResponse("text/html", htmlStr.toByteArray(Charsets.UTF_8))
+                            return buildMemoryResponse("text/html", htmlBytes ?: htmlStr.toByteArray(Charsets.UTF_8))
                         }
                     }
                 }
@@ -553,7 +587,7 @@ class TeleportOfflineShellManager(
   <div class="topbar">
     <div class="brand">
       <div class="brand-title">TelePort</div>
-      <span class="badge">Lokaler FTS5-Katalog · Secure Origin ($origin)</span>
+      <span class="badge">Lokaler FTS5-Katalog · Secure Origin (${escapeHtmlText(origin)})</span>
     </div>
     <div class="actions">
       <input id="ftsSearchInput" class="search-input" type="search" placeholder="FTS5-Suche (inkl. ä, ö, ü) …" />
@@ -605,9 +639,10 @@ class TeleportOfflineShellManager(
     var sz = size || 'w342';
     var val = String(raw || '').trim();
     if (!val) return '';
+    if (/[\s"'()<>\\\u0000-\u001F]/.test(val)) return '';
     var low = val.toLowerCase();
     if (low === 'null' || low === 'undefined' || low === 'none' || low === 'n/a') return '';
-    var m = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#]+)/i);
+    var m = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#()\\]+)/i);
     if (m) return 'https://image.tmdb.org/t/p/' + sz + m[1];
     if (val.indexOf('https://') === 0) return val;
     if (val.indexOf('http://') === 0) return 'https://' + val.slice(7);
@@ -616,6 +651,10 @@ class TeleportOfflineShellManager(
     if (!stripped || /^[a-z]+:/i.test(stripped)) return '';
     var cleanPath = stripped.charAt(0) === '/' ? stripped : ('/' + stripped);
     return 'https://image.tmdb.org/t/p/' + sz + cleanPath;
+  }
+
+  function isSafeCssImageUrl(url) {
+    return typeof url === 'string' && /^https:\/\/[^\s"'()<>\\\u0000-\u001F]+$/i.test(url);
   }
 
   var lastFocusedElement = null;
@@ -908,11 +947,11 @@ class TeleportOfflineShellManager(
       var posterUrl = resolveTmdbImageUrl(detail.poster_path || detail.poster_url || meta.poster_path || meta.poster || meta.poster_url || '', 'w500');
       var heroBg = document.getElementById('modalHeroBg');
       if (heroBg) {
-        if (backdropUrl) {
-          heroBg.style.backgroundImage = 'url("' + backdropUrl + '")';
+        if (isSafeCssImageUrl(backdropUrl)) {
+          heroBg.style.backgroundImage = 'url("' + encodeURI(backdropUrl) + '")';
           heroBg.classList.remove('is-blur-fallback');
-        } else if (posterUrl) {
-          heroBg.style.backgroundImage = 'url("' + posterUrl + '")';
+        } else if (isSafeCssImageUrl(posterUrl)) {
+          heroBg.style.backgroundImage = 'url("' + encodeURI(posterUrl) + '")';
           heroBg.classList.add('is-blur-fallback');
         } else {
           heroBg.style.backgroundImage = 'none';

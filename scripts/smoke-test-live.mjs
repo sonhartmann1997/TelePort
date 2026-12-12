@@ -14,6 +14,12 @@ try {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Unsupported protocol");
   }
+  const hostLower = (parsed.hostname || "").toLowerCase();
+  const isLoopback = hostLower === "localhost" || hostLower === "127.0.0.1" || hostLower === "::1" || hostLower === "[::1]";
+  if (healthSecret && parsed.protocol !== "https:" && !isLoopback) {
+    console.error("FAIL: Refusing to send X-Health-Secret over cleartext HTTP to a non-loopback host.");
+    process.exit(1);
+  }
   baseUrl = parsed.origin;
 } catch {
   console.error(`FAIL: Invalid HTTP(S) URL "${rawUrl}".`);

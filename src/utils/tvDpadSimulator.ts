@@ -580,8 +580,12 @@ export function buildTvSimInjectedHtml(rawHtml: string, simId: string): string {
 
   const pending = new Map();
   let reqSeq = 1;
+  const simTargetOrigin = (window.location && window.location.origin && window.location.origin !== "null")
+    ? window.location.origin
+    : "*";
   window.addEventListener("message", function(event) {
     if (event.source !== window.parent) return;
+    if (simTargetOrigin !== "*" && event.origin !== simTargetOrigin) return;
     const d = event.data;
     if (!d || d.type !== "TP_DPAD_SIM_FETCH_RESPONSE" || d.simId !== SIM_ID) return;
     const entry = pending.get(d.reqId);
@@ -637,14 +641,14 @@ export function buildTvSimInjectedHtml(rawHtml: string, simId: string): string {
         method: method,
         headers: headersObj,
         body: bodyStr
-      }, "*");
+      }, simTargetOrigin);
     });
   };
 })();
 </script>`;
 
   const sanitizedHtml = rawHtml.replace(
-    /<script\s+src=["']https:\/\/telegram\.org\/js\/telegram-web-app\.js["']\s*><\/script>/gi,
+    /<script\b[^>]*\bsrc=["']https:\/\/telegram\.org\/js\/telegram-web-app\.js["'][^>]*>\s*<\/script>/gi,
     ''
   );
   if (sanitizedHtml.includes('<head>')) {
@@ -710,6 +714,9 @@ export async function runAutomatedTvDpadSuiteTest(
 
   const onMessage = async (event: MessageEvent) => {
     if (!iframe.contentWindow || event.source !== iframe.contentWindow) return;
+    if (window.location.origin && window.location.origin !== 'null' && event.origin !== window.location.origin) {
+      return;
+    }
     const data = event.data;
     if (!data || data.type !== 'TP_DPAD_SIM_FETCH_REQUEST' || data.simId !== simId) return;
     const reqData: WorkerRequestData = {
@@ -729,6 +736,8 @@ export async function runAutomatedTvDpadSuiteTest(
     };
     const apiRes = await executeWorkerSandbox(workerCode, reqData, envMap, kvNamespace);
     try {
+      const targetOrigin =
+        window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
       iframe.contentWindow?.postMessage(
         {
           type: 'TP_DPAD_SIM_FETCH_RESPONSE',
@@ -738,7 +747,7 @@ export async function runAutomatedTvDpadSuiteTest(
           headers: apiRes.response.headers,
           body: apiRes.response.body,
         },
-        '*'
+        targetOrigin
       );
     } catch {
       // Ignore if iframe already torn down

@@ -2158,10 +2158,15 @@ class TdLibManager private constructor(
         val freshKey = TeleportCrypto.randomBytes(32)
         try {
             val encryptedBlob = encryptWithSnapshotKey(freshKey)
-            prefs.edit()
+            val saved = prefs.edit()
                 .putString(KEY_DB_ENC_KEY_BLOB_B64U, TeleportCrypto.encodeBase64Url(encryptedBlob))
-                .apply()
-        } catch (_e: Exception) {
+                .commit()
+            if (!saved) {
+                throw IOException("Konnte TDLib-Datenbankschlüssel nicht persistent speichern.")
+            }
+        } catch (e: Exception) {
+            java.util.Arrays.fill(freshKey, 0.toByte())
+            throw IllegalStateException("TDLib-Datenbankschlüssel konnte nicht sicher im AndroidKeyStore verschlüsselt/gespeichert werden.", e)
         }
         return freshKey
     }
@@ -2262,13 +2267,34 @@ class TdLibManager private constructor(
             try {
                 ZipInputStream(ByteArrayInputStream(snapshotBytes)).use { zis ->
                     var entry = zis.nextEntry
+                    var totalExtractedBytes = 0L
+                    val maxTotalExtractedBytes = 16L * 1024L * 1024L // 16 MB Zip-Bomb-Schutz
+                    val maxEntries = 32
+                    var entryCount = 0
+                    val copyBuf = ByteArray(16 * 1024)
                     while (entry != null) {
-                        val safeName = File(entry.name).name
-                        if (safeName.isNotEmpty() && !safeName.contains("..")) {
-                            val targetFile = File(dbDir, safeName)
-                            FileOutputStream(targetFile).use { fos ->
-                                zis.copyTo(fos)
-                                fos.fd.sync()
+                        if (++entryCount > maxEntries) {
+                            throw IOException("Snapshot überschreitet maximale Eintragsanzahl.")
+                        }
+                        if (!entry.isDirectory) {
+                            val safeName = File(entry.name).name
+                            val isAllowedName = safeName.isNotEmpty() &&
+                                !safeName.contains("..") &&
+                                (safeName.startsWith("td.binlog") || safeName.startsWith("db.sqlite"))
+                            if (isAllowedName) {
+                                val targetFile = File(dbDir, safeName)
+                                FileOutputStream(targetFile).use { fos ->
+                                    while (true) {
+                                        val n = zis.read(copyBuf)
+                                        if (n <= 0) break
+                                        totalExtractedBytes += n.toLong()
+                                        if (totalExtractedBytes > maxTotalExtractedBytes) {
+                                            throw IOException("Snapshot überschreitet maximales Entpack-Limit.")
+                                        }
+                                        fos.write(copyBuf, 0, n)
+                                    }
+                                    fos.fd.sync()
+                                }
                             }
                         }
                         zis.closeEntry()

@@ -56,7 +56,7 @@ class TelePortApplication : Application() {
         //    and start TDLib whenever either an active paired server OR effective/cached Telegram API credentials exist (true 0-Worker cold start).
         val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
         val hasOnlineServer = !activeServer.isNullOrBlank() &&
-            !activeServer.contains("teleport.offline.local", ignoreCase = true)
+            !ServerConfigStore.isOfflineOrigin(activeServer)
         val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
         val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
         val shouldStartTdLib = (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
