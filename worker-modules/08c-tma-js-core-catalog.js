@@ -314,6 +314,8 @@
           if (spotlightRoot && spotlightRoot.firstElementChild) return true;
           const subModalRoot = document.getElementById("subModalOverlayRoot");
           if (subModalRoot && subModalRoot.firstElementChild) return true;
+          const pageJumpRoot = document.getElementById("pageJumpModalRoot");
+          if (pageJumpRoot && pageJumpRoot.firstElementChild) return true;
           if (document.querySelector(".expandable-desc-box.is-expanded")) return true;
           const sidebarDrawer = document.getElementById("filterSidebarDrawer");
           if ((typeof state !== "undefined" && state && state.sidebarOpen) || (sidebarDrawer && sidebarDrawer.classList.contains("open"))) return true;
@@ -463,12 +465,29 @@
           if (dialogRoot) {
             const existing = document.getElementById("tpIosWebStreamGuardModal");
             if (existing) existing.remove();
+            const prevTriggerEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && !dialogRoot.contains(currentSpatialEl))
+              ? currentSpatialEl
+              : (document.activeElement && document.activeElement !== document.body && !dialogRoot.contains(document.activeElement) ? document.activeElement : null);
             const overlay = document.createElement("div");
             overlay.id = "tpIosWebStreamGuardModal";
             overlay.className = "tp-overlay-backdrop";
             overlay.style.zIndex = "100500";
             overlay.setAttribute("role", "dialog");
             overlay.setAttribute("aria-modal", "true");
+
+            const closeGuardDialog = function() {
+              overlay.remove();
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+              if (
+                prevTriggerEl &&
+                prevTriggerEl.isConnected &&
+                typeof jumpSpatialFocus === "function" &&
+                (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(prevTriggerEl))
+              ) {
+                jumpSpatialFocus(prevTriggerEl, false);
+              }
+            };
 
             const card = document.createElement("div");
             card.className = "tp-overlay-card is-compact is-warn";
@@ -487,7 +506,7 @@
             headerCloseBtn.title = "Schließen (Esc)";
             headerCloseBtn.setAttribute("aria-label", "Schließen");
             headerCloseBtn.innerHTML = '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
-            headerCloseBtn.addEventListener("click", function() { overlay.remove(); });
+            headerCloseBtn.addEventListener("click", closeGuardDialog);
             headerEl.appendChild(titleEl);
             headerEl.appendChild(headerCloseBtn);
 
@@ -513,7 +532,7 @@
                 ev.preventDefault();
                 try { tg.openLink(safeOpenHref); } catch (_e) {}
               }
-              overlay.remove();
+              closeGuardDialog();
             });
             actionsEl.appendChild(openBrowserLink);
 
@@ -525,7 +544,7 @@
               addHomeBtn.textContent = "Zum Home-Bildschirm";
               addHomeBtn.addEventListener("click", function() {
                 try { tg.addToHomeScreen(); } catch (_e) {}
-                overlay.remove();
+                closeGuardDialog();
               });
               actionsEl.appendChild(addHomeBtn);
             }
@@ -534,7 +553,7 @@
             dismissBtn.type = "button";
             dismissBtn.className = "btn";
             dismissBtn.textContent = "Verstanden";
-            dismissBtn.addEventListener("click", function() { overlay.remove(); });
+            dismissBtn.addEventListener("click", closeGuardDialog);
             actionsEl.appendChild(dismissBtn);
 
             card.appendChild(headerEl);
@@ -542,9 +561,16 @@
             card.appendChild(actionsEl);
             overlay.appendChild(card);
             overlay.addEventListener("click", function(ev) {
-              if (ev.target === overlay) overlay.remove();
+              if (ev.target === overlay) closeGuardDialog();
             });
             dialogRoot.appendChild(overlay);
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+            if (typeof jumpSpatialFocus === "function") {
+              setTimeout(function() {
+                if (openBrowserLink.isConnected) jumpSpatialFocus(openBrowserLink, false);
+              }, 25);
+            }
           }
         } catch (_e) {}
         if (typeof showHudToast === "function") {
@@ -1428,11 +1454,13 @@
             const label = u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId));
             const vipTag = u.isVip ? (' ' + uiIcoClient("star", "ui-ico-xs") + 'VIP') : "";
             const admTag = u.isAdmin ? (' ' + uiIcoClient("crown", "ui-ico-xs")) : "";
-            b.className = "btn sidebar-account-btn is-auth";
+            b.classList.add("btn", "sidebar-account-btn", "is-auth");
+            b.classList.remove("is-guest");
             b.innerHTML = '<span class="ui-inline">' + uiIcoClient("dot", "ui-ico-xs") + esc(label) + vipTag + admTag + '</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
             if (admBtn) admBtn.style.display = u.isAdmin ? "inline-flex" : "none";
           } else {
-            b.className = "btn sidebar-account-btn is-guest";
+            b.classList.add("btn", "sidebar-account-btn", "is-guest");
+            b.classList.remove("is-auth");
             b.innerHTML = '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + 'Gast • Login</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
             if (admBtn) admBtn.style.display = "none";
           }
@@ -1672,18 +1700,41 @@
       }
 
       function refreshTeleportStatusAmpelBannerClient() {
+        const curFocused = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
         const settingsCard = document.getElementById("tpStatusAmpelSettingsCard");
+        const wasFocusedInSettings = Boolean(curFocused && settingsCard && settingsCard.contains(curFocused));
+        const settingsFocusOnclick = wasFocusedInSettings ? (curFocused.getAttribute("onclick") || "") : "";
         if (settingsCard && settingsCard.parentNode) {
           settingsCard.outerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: false });
         }
         const mount = document.getElementById("tpStatusAmpelBannerMount");
-        if (!mount) return;
-        // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
-        if (state && state.currentView === "settings") {
-          mount.innerHTML = "";
-          return;
+        const wasFocusedInMount = Boolean(curFocused && mount && mount.contains(curFocused));
+        const mountFocusOnclick = wasFocusedInMount ? (curFocused.getAttribute("onclick") || "") : "";
+        if (mount) {
+          // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
+          if (state && state.currentView === "settings") {
+            mount.innerHTML = "";
+          } else {
+            mount.innerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: true });
+          }
         }
-        mount.innerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: true });
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          if (wasFocusedInSettings) {
+            const freshCard = document.getElementById("tpStatusAmpelSettingsCard");
+            const btns = freshCard ? Array.from(freshCard.querySelectorAll("button:not(:disabled)")) : [];
+            const target = btns.find(b => settingsFocusOnclick && b.getAttribute("onclick") === settingsFocusOnclick) || btns[0] || null;
+            if (target) jumpSpatialFocus(target, false);
+          } else if (wasFocusedInMount && mount && mount.firstElementChild) {
+            const btns = Array.from(mount.querySelectorAll("button:not(:disabled)"));
+            const target = btns.find(b => mountFocusOnclick && b.getAttribute("onclick") === mountFocusOnclick) || btns[0] || null;
+            if (target) jumpSpatialFocus(target, false);
+          }
+        }
       }
 
       let _tpCacheReloadInFlight = false;
@@ -2059,7 +2110,8 @@
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsMouseHoverNavBtn");
           if (stBtn) {
-            stBtn.className = "btn " + (mouseHoverNavEnabled ? "blue" : "");
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(mouseHoverNavEnabled));
             stBtn.innerHTML = '<span>🖱️ Maus-Hover Navigation (Mauszeiger verschiebt Auswahl)</span><b>' + (mouseHoverNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
@@ -2078,7 +2130,8 @@
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsModalHoldNavBtn");
           if (stBtn) {
-            stBtn.className = "btn " + (modalHoldNavEnabled ? "blue" : "");
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(modalHoldNavEnabled));
             stBtn.innerHTML = '<span>⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln</span><b>' + (modalHoldNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
@@ -2097,7 +2150,8 @@
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsTrailerPreviewBtn");
           if (stBtn) {
-            stBtn.className = "btn " + (trailerPreviewEnabled ? "blue" : "");
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(trailerPreviewEnabled));
             stBtn.innerHTML = '<span>🎥 Automatische Trailer-Vorschau auf der Detailbühne (Netflix-Modus)</span><b>' + (trailerPreviewEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
@@ -2167,11 +2221,18 @@
           activeCustomDialogResolver = null;
           fn(resultValue);
         }
-        if (lastCustomDialogTriggerEl && document.body.contains(lastCustomDialogTriggerEl) && typeof jumpSpatialFocus === "function") {
-          const restoreEl = lastCustomDialogTriggerEl;
-          lastCustomDialogTriggerEl = null;
+        const restoreEl = lastCustomDialogTriggerEl;
+        lastCustomDialogTriggerEl = null;
+        if (restoreEl && typeof jumpSpatialFocus === "function") {
           setTimeout(() => {
-            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+            if (
+              !document.getElementById("customDialogRoot")?.firstElementChild &&
+              restoreEl.isConnected &&
+              !restoreEl.disabled &&
+              (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))
+            ) {
+              jumpSpatialFocus(restoreEl, false);
+            }
           }, 20);
         }
       }
@@ -2238,7 +2299,7 @@
                 '<div class="tp-overlay-title">' + esc(titleText) + '</div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
-              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\')closeCustomDialog(this.value);if(event.key===\\'Escape\\')closeCustomDialog(null)" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
+              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(this.value);}else if(event.key===\\'Escape\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(null);}" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
               '<div class="tp-overlay-actions">' +
                 '<button type="button" class="btn" onclick="closeCustomDialog(null)">Abbrechen</button>' +
                 '<button type="button" class="btn green" onclick="closeCustomDialog(document.getElementById(\\'customPromptInp\\')?.value||\\'\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Speichern</span></button>' +
@@ -2254,7 +2315,7 @@
           setTimeout(() => {
             const inp = document.getElementById("customPromptInp");
             if (inp) {
-              if (typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+              if (typeof jumpSpatialFocus === "function") {
                 jumpSpatialFocus(inp, false);
               }
               try { inp.focus({ preventScroll: true }); inp.select(); } catch (_e) {}
@@ -2545,8 +2606,19 @@
         }
         const drawer = document.getElementById("filterSidebarDrawer");
         const backdrop = document.getElementById("sidebarBackdrop");
+        if (state.sidebarOpen) {
+          const curTrig = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && (!drawer || !drawer.contains(currentSpatialEl)))
+            ? currentSpatialEl
+            : (document.activeElement && document.activeElement !== document.body && (!drawer || !drawer.contains(document.activeElement)) ? document.activeElement : null);
+          if (curTrig && typeof lastElevatorReturnEl !== "undefined" && (!lastElevatorReturnEl || !document.body.contains(lastElevatorReturnEl))) {
+            lastElevatorReturnEl = curTrig;
+          }
+        }
         if (drawer) drawer.classList.toggle("open", Boolean(state.sidebarOpen));
         if (backdrop) backdrop.classList.toggle("open", Boolean(state.sidebarOpen));
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
         if (state.sidebarOpen) {
           if (typeof closeSearchGenreDropdownOverlay === "function") {
@@ -2569,11 +2641,20 @@
           state.sidebarTab = null;
           if (drawer) drawer.classList.remove("has-subpanel");
           if (allowAutoSpatial) {
-            if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
+            const canRestoreReturn = Boolean(
+              typeof lastElevatorReturnEl !== "undefined" &&
+              lastElevatorReturnEl &&
+              document.body.contains(lastElevatorReturnEl) &&
+              (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastElevatorReturnEl))
+            );
+            if (canRestoreReturn && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(lastElevatorReturnEl, false);
               lastElevatorReturnEl = null;
-            } else if (typeof focusFirstResultCard === "function") {
-              focusFirstResultCard(false);
+            } else {
+              if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+              if (typeof focusFirstResultCard === "function") {
+                focusFirstResultCard(false);
+              }
             }
           } else {
             if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
@@ -2601,13 +2682,25 @@
           drawer.classList.remove("open", "has-subpanel");
         }
         if (backdrop) backdrop.classList.remove("open");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
         if (allowAutoSpatial) {
-          if (typeof lastElevatorReturnEl !== "undefined" && lastElevatorReturnEl && document.body.contains(lastElevatorReturnEl) && typeof jumpSpatialFocus === "function") {
+          const canRestoreReturn = Boolean(
+            typeof lastElevatorReturnEl !== "undefined" &&
+            lastElevatorReturnEl &&
+            document.body.contains(lastElevatorReturnEl) &&
+            (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastElevatorReturnEl))
+          );
+          if (canRestoreReturn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(lastElevatorReturnEl, false);
             lastElevatorReturnEl = null;
-          } else if (typeof focusFirstResultCard === "function") {
-            focusFirstResultCard(false);
+          } else {
+            if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+            if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
           }
         } else {
           if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
@@ -3042,6 +3135,9 @@
           subPanel.scrollTop = (_lastSidebarSubPanelTab === curTab) ? prevSubScroll : 0;
         }
         _lastSidebarSubPanelTab = curTab;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
 
         const searchRoot = drawer || body;
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
@@ -3138,8 +3234,7 @@
           chatId = String(r.user.telegramId);
           clearClientMediaCaches();
           updateSyncBadge();
-          const m = document.getElementById("modalRoot");
-          if (m) m.innerHTML = "";
+          closeAccountModalClient(false);
           showHudToast("✅ Via Telegram Login-Widget als " + (r.user.tgUsername ? "@" + r.user.tgUsername : r.user.firstName || r.user.telegramId) + " angemeldet!");
           if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
             window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
@@ -3345,8 +3440,7 @@
             chatId = String(r.user.telegramId);
             clearClientMediaCaches();
             updateSyncBadge();
-            const m = document.getElementById("modalRoot");
-            if (m) m.innerHTML = "";
+            closeAccountModalClient(false);
             showHudToast("✅ Telegram Bot-Login erfolgreich bestätigt!");
             if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
               window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
@@ -3401,21 +3495,27 @@
 
       function toggleAccountSecurityDrawerClient() {
         state.accountSecurityOpen = !state.accountSecurityOpen;
+        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountSecurityDrawerClient"]';
         openAccountModal();
       }
 
       function toggleAccountTgApiDrawerClient() {
         state.accountTgApiOpen = !state.accountTgApiOpen;
+        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountTgApiDrawerClient"]';
         openAccountModal();
       }
 
       function openTeleportV1FromAccountModalClient(tabName) {
         stopBotCodePollClient();
+        if (_lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl)) {
+          window._tpV1PendingFallbackTriggerEl = _lastAccountModalTriggerEl;
+        }
         const m = document.getElementById("modalRoot");
         if (m) m.innerHTML = "";
         if (typeof window.openTeleportV1KeyringModalClient === "function") {
           window.openTeleportV1KeyringModalClient(tabName || "devices");
         } else {
+          window._tpV1PendingFallbackTriggerEl = null;
           showHudToast("⚠️ TelePort V1 Keyring-Modul ist noch nicht initialisiert.");
         }
       }
@@ -3438,9 +3538,18 @@
           const restoreEl = _lastAccountModalTriggerEl;
           _lastAccountModalTriggerEl = null;
           setTimeout(() => {
-            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+            if (document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
+              jumpSpatialFocus(restoreEl, false);
+            } else if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
           }, 20);
-        } else if (!restoreFocus) {
+        } else if (restoreFocus) {
+          _lastAccountModalTriggerEl = null;
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
+            setTimeout(() => focusFirstResultCard(false), 20);
+          }
+        } else {
           _lastAccountModalTriggerEl = null;
         }
       }
@@ -3584,7 +3693,7 @@
                 '<p class="account-sub-note" style="font-size:12px;line-height:1.45;margin:0 0 4px 0">' +
                   'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
                 '</p>' +
-                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value)p.focus();else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
+                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
                   '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(event.key===\\'Enter\\')submitWebLogin()" style="flex:1;padding:8px 10px;font-size:13px" />' +
                   '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
@@ -3605,7 +3714,7 @@
             '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
             '<div style="display:flex;flex-direction:column;gap:8px">' +
-              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value)p.focus();else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
+              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
               '<div style="display:flex;gap:6px;align-items:center">' +
                 '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(event.key===\\'Enter\\')submitSaveAccountCredentials()" style="flex:1;padding:8px 10px;font-size:13px" />' +
                 '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
@@ -3670,7 +3779,15 @@
             }
           }, 40);
         }
-        if (shouldUseAutoSpatialFocusClient() && (!alreadyAccountOpen || activeTab === "telegram")) {
+        const pendingAccountFocusSel = window._tpAccountModalPendingFocusSel || "";
+        window._tpAccountModalPendingFocusSel = "";
+        if (pendingAccountFocusSel && typeof jumpSpatialFocus === "function") {
+          setTimeout(() => {
+            if (!m.querySelector("#accountModalCloseBtn")) return;
+            const pendingTarget = m.querySelector(pendingAccountFocusSel);
+            if (pendingTarget) jumpSpatialFocus(pendingTarget, true);
+          }, 25);
+        } else if (shouldUseAutoSpatialFocusClient() && (!alreadyAccountOpen || activeTab === "telegram")) {
           setTimeout(() => {
             if (!m.querySelector("#accountModalCloseBtn")) return;
             if (document.activeElement && m.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
@@ -4432,12 +4549,12 @@
           '<div style="display:flex;flex-direction:column;gap:8px">' +
             '<div>' +
               '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-ID (4–12 Ziffern):</div>' +
-              '<input id="tpTgApiIdInp_' + ctx + '" class="tma-input" inputmode="numeric" autocomplete="off" spellcheck="false" value="' + esc(isCustom && st.custom_api_id ? String(st.custom_api_id) : '') + '" placeholder="z. B. 12345678" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){const h=document.getElementById(\\'tpTgApiHashInp_' + ctx + '\\');if(h)h.focus();}" style="width:100%;padding:8px 10px;font-size:13px" />' +
+              '<input id="tpTgApiIdInp_' + ctx + '" class="tma-input" inputmode="numeric" autocomplete="off" spellcheck="false" value="' + esc(isCustom && st.custom_api_id ? String(st.custom_api_id) : '') + '" placeholder="z. B. 12345678" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){const h=document.getElementById(\\'tpTgApiHashInp_' + ctx + '\\');if(h){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(h,false);h.focus();}}" style="width:100%;padding:8px 10px;font-size:13px" />' +
             '</div>' +
             '<div>' +
               '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-Hash (32 Zeichen Hex):</div>' +
               '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="tpTgApiHashInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.custom_api_hash_masked ? ('Gespeichert: ' + esc(st.custom_api_hash_masked)) : '32-stelliger Hex-Hash') + '" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\')saveCustomTgApiCredsClient(\\'' + ctx + '\\')" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
+                '<input id="tpTgApiHashInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.custom_api_hash_masked ? ('Gespeichert: ' + esc(st.custom_api_hash_masked)) : '32-stelliger Hex-Hash') + '" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();saveCustomTgApiCredsClient(\\'' + ctx + '\\');}" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
                 '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'tpTgApiHashInp_' + ctx + '\\',this)" title="API-Hash ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
               '</div>' +
             '</div>' +
@@ -4518,13 +4635,19 @@
               '<div style="font-size:11px;color:var(--muted)">Manueller Setup-Schlüssel (Base32 – wird niemals an externe QR-Server gesendet):<br><code style="color:#fbbf24;font-size:12px;user-select:all;letter-spacing:1px">' + esc(r.secret) + '</code></div>' +
               '<div style="font-size:12px;color:var(--text);font-weight:700;margin-top:4px">2. Gib zur Aktivierung den 6-stelligen Code aus der App ein:</div>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
-                '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')confirm2faSetupEnable()" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
+                '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirm2faSetupEnable();}" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
                 '<button class="btn green" onclick="confirm2faSetupEnable()">' + uiIcoClient("check", "ui-ico-sm") + 'Code prüfen &amp; 2FA aktivieren</button>' +
               '</div>' +
             '</div>';
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
             setTimeout(() => {
               const vInp = document.getElementById("verifyTotpSetupInp");
-              if (vInp) vInp.focus();
+              if (vInp) {
+                if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(vInp, false);
+                try { vInp.focus({ preventScroll: true }); } catch (_e) {}
+              }
             }, 40);
           }
         } catch (err) {
@@ -4622,7 +4745,13 @@
           });
           if (r && r.requires2fa) {
             if (tWrap) tWrap.style.display = "flex";
-            if (tInp) tInp.focus();
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
+            if (tInp) {
+              if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(tInp, false);
+              try { tInp.focus({ preventScroll: true }); } catch (_e) {}
+            }
             if (fb) {
               fb.style.color = r.error ? "#f87171" : "#c4b5fd";
               fb.textContent = r.error ? ("❌ " + r.error) : "🛡️ Passwort korrekt! Bitte jetzt deinen 6-stelligen 2FA-Code eingeben.";
@@ -4641,7 +4770,7 @@
           chatId = String(r.user.telegramId);
           clearClientMediaCaches();
           updateSyncBadge();
-          document.getElementById("modalRoot").innerHTML = "";
+          closeAccountModalClient(false);
           if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
             window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
               if (v1Res && v1Res.ok && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalog === "function") {
@@ -4750,7 +4879,7 @@
           try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
         }
         updateSyncBadge();
-        document.getElementById("modalRoot").innerHTML = "";
+        closeAccountModalClient(false);
         goHome();
       }
 
@@ -4811,6 +4940,9 @@
           '</div>' +
           '<img id="lbImg" class="lightbox-img" decoding="async" referrerpolicy="no-referrer" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
         '</div>';
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         setTimeout(() => {
           const closeBtn = document.getElementById("lbCloseBtn");
           if (closeBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(closeBtn, false);
@@ -4820,12 +4952,24 @@
       function closeLightbox() {
         const lb = document.getElementById("lightboxRoot");
         if (lb) lb.innerHTML = "";
-        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        if (lastLightboxTriggerEl && document.body.contains(lastLightboxTriggerEl) && typeof jumpSpatialFocus === "function") {
-          const restoreEl = lastLightboxTriggerEl;
-          lastLightboxTriggerEl = null;
-          setTimeout(() => jumpSpatialFocus(restoreEl, false), 20);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
         }
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+        const restoreEl = lastLightboxTriggerEl;
+        lastLightboxTriggerEl = null;
+        setTimeout(() => {
+          if (restoreEl && document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl)) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(restoreEl, false);
+            return;
+          }
+          const modalFallback = document.querySelector("#modalRoot #detailPrimaryPlayBtn, #modalRoot #modalPlayTrailerBtn, #modalRoot .tp-close-btn, #modalRoot .btn");
+          if (modalFallback && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(modalFallback)) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(modalFallback, false);
+          } else if (typeof focusFirstResultCard === "function") {
+            focusFirstResultCard(false);
+          }
+        }, 20);
       }
 
       let filterClickSeq = 0;
@@ -5186,6 +5330,10 @@
           closeAccountModalClient(true);
           return;
         }
+        if (m && m.querySelector("#tpV1KeyringModalCloseBtn") && typeof closeTeleportV1KeyringModalClient === "function") {
+          closeTeleportV1KeyringModalClient(true);
+          return;
+        }
         if ((!m || !m.firstElementChild) && heroStageEl && heroStageEl.classList.contains("is-trailer-foreground-mode") && typeof exitHeroForegroundTrailerModeClient === "function") {
           exitHeroForegroundTrailerModeClient();
           return;
@@ -5256,12 +5404,12 @@
         }
         if (lastModalTriggerKey) {
           const cardEl = document.querySelector('.card[data-card-key="' + lastModalTriggerKey + '"]');
-          if (cardEl && typeof jumpSpatialFocus === "function") {
+          if (cardEl && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(cardEl)) && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(cardEl, true);
             return;
           }
         }
-        if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+        if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastModalTriggerEl)) && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(lastModalTriggerEl, true);
           return;
         }
@@ -5906,6 +6054,9 @@
           elev.classList.remove("has-subpanel");
         }
         clearRightMenuSubPanelDomClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         syncRightMenuBadgesClient();
         if (returnFocusToTabBtn && prevTab && shouldUseAutoSpatialFocusClient()) {
           const btnId = prevTab === "wishlist" ? "tvElevBtnWishlist" : "tvElevBtnRecent";
@@ -5932,6 +6083,21 @@
         if (document.getElementById("modalRoot")?.firstElementChild) return false;
         if (document.getElementById("customDialogRoot")?.firstElementChild) return false;
         if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return false;
+        if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return false;
+        if (document.getElementById("pageJumpModalRoot")?.firstElementChild) return false;
+        const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
+        if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none") return false;
+        if (
+          document.getElementById("tpWebStreamPlayerOverlay") ||
+          document.getElementById("tpWebCodecHintOverlay") ||
+          document.getElementById("tpMtprotoLoginModalOverlay") ||
+          document.getElementById("tpEmergencyVaultConfigOverlay") ||
+          document.getElementById("tpSecureContextGuardModal") ||
+          document.getElementById("tpBotNotStartedModal") ||
+          document.getElementById("tpVaultOpenBrowserModal") ||
+          document.getElementById("tpV1KeyringModalOverlay")
+        ) return false;
         return true;
       }
 
@@ -6031,9 +6197,17 @@
         if (state.sidebarOpen && typeof closeFilterSidebar === "function") {
           closeFilterSidebar(true);
         }
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !elev.contains(currentSpatialEl) && document.body.contains(currentSpatialEl)) {
+          if (typeof lastElevatorReturnEl !== "undefined" && !lastElevatorReturnEl) {
+            lastElevatorReturnEl = currentSpatialEl;
+          }
+        }
         window.__rmDismissedUntil = 0;
         elev.classList.remove("is-dismissed");
         elev.classList.add("is-visible", "is-hover-expanded");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (typeof syncRightMenuBadgesClient === "function") {
           syncRightMenuBadgesClient();
         }
@@ -6088,6 +6262,9 @@
         }
         syncRightMenuBadgesClient();
         clearRightMenuSubPanelDomClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (wasOpen && suppressHoverUntilLeave) {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
         }
@@ -6579,6 +6756,9 @@
           listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
           listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           if (prevFocusMeta && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
             let nextTarget = null;
             if (prevFocusMeta.rmKey && typeof CSS !== "undefined" && CSS.escape) {
@@ -6795,6 +6975,9 @@
             focusRightMenuSubPanelBestTarget(true);
           }
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
       }
 
       function toggleRecentViewedCollapsedClient() {
@@ -6842,7 +7025,8 @@
           const pid = b.getAttribute("data-tp-id") || "";
           const tpObj = TRAILER_PROVIDERS_CLIENT.find(x => x.id === pid);
           const isMatch = pid === sourceKey;
-          b.className = "btn " + (isMatch ? "blue" : "");
+          b.classList.add("btn");
+          b.classList.toggle("blue", Boolean(isMatch));
           if (tpObj) b.textContent = tpObj.label + (isMatch ? " ✓ Standard" : "");
         });
       }
@@ -7077,14 +7261,16 @@
           state.activeDetails.isSaved = Boolean(isSaved);
           const modalBtn = document.getElementById("modalWishlistBtn");
           if (modalBtn) {
-            modalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
+            modalBtn.classList.add("detail-btn-glass");
+            modalBtn.classList.toggle("saved", Boolean(isSaved));
             modalBtn.innerHTML = isSaved
               ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
               : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
           }
           const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyModalBtn) {
-            stickyModalBtn.className = "detail-btn-glass " + (isSaved ? "saved" : "");
+            stickyModalBtn.classList.add("detail-btn-glass");
+            stickyModalBtn.classList.toggle("saved", Boolean(isSaved));
             stickyModalBtn.setAttribute("aria-label", isSaved ? "Gespeichert" : "Speichern");
             stickyModalBtn.innerHTML = isSaved
               ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
@@ -8688,7 +8874,18 @@
               manualMoreBtn.style.display = "inline-flex";
               manualMoreBtn.innerHTML = uiIcoClient("plus", "ui-ico-xs") + "Seite " + (curLoadedMaxPage + 1) + " laden";
             } else {
+              const wasFocusedMore = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl === manualMoreBtn);
               manualMoreBtn.style.display = "none";
+              if (wasFocusedMore) {
+                if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+                const fallbackBottom = document.getElementById("bottomPageCounterPill");
+                const fallbackCards = document.querySelectorAll("#resultsGridContainer .card");
+                const fallbackLastCard = fallbackCards.length ? fallbackCards[fallbackCards.length - 1] : null;
+                const nextTarget = (fallbackBottom && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackBottom)))
+                  ? fallbackBottom
+                  : fallbackLastCard;
+                if (nextTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextTarget, false);
+              }
             }
           }
           const bottomPill = document.getElementById("bottomPageCounterPill");
@@ -8698,7 +8895,12 @@
 
           if (floatBtn) {
             if (!isCatalogVisible) {
+              const wasFocusedFloat = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl === floatBtn);
               floatBtn.style.display = "none";
+              if (wasFocusedFloat) {
+                if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+                if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+              }
             } else {
               floatBtn.style.display = "inline-flex";
               floatBtn.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + visPage + ' / ' + totPages + '</span><span style="font-size:10px;opacity:0.8">▾</span>';
@@ -8747,10 +8949,26 @@
       function closePageJumpModalClient() {
         const dialogRoot = document.getElementById("customDialogRoot");
         if (dialogRoot) dialogRoot.innerHTML = "";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+        const savedReturnEl = window._tpPageJumpReturnEl || null;
+        window._tpPageJumpReturnEl = null;
+        const isUsable = (el) => Boolean(
+          el &&
+          el.isConnected &&
+          !el.disabled &&
+          (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(el))
+        );
         const inHero = Boolean(document.body && document.body.classList.contains("in-hero-slider"));
-        const returnBtn = inHero
-          ? (document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails"))
-          : (document.querySelector("#resultsGridContainer .card.spatial-focus") || document.querySelector("#resultsGridContainer .card") || document.getElementById("smartPageIndicatorBtn") || document.getElementById("sectionPageCounterPill"));
+        const fallbackCands = inHero
+          ? [document.getElementById("heroBtnPlay"), document.getElementById("heroBtnTrailer"), document.getElementById("heroBtnDetails")]
+          : [
+              document.querySelector("#resultsGridContainer .card.spatial-focus"),
+              document.querySelector("#resultsGridContainer .card"),
+              document.getElementById("smartPageIndicatorBtn"),
+              document.getElementById("sectionPageCounterPill")
+            ];
+        const returnBtn = isUsable(savedReturnEl) ? savedReturnEl : (fallbackCands.find(isUsable) || null);
         if (returnBtn && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(returnBtn, false);
         }
@@ -8760,6 +8978,9 @@
         const targetP = targetOverride !== null ? Number(targetOverride) : pendingModalJumpPage;
         const dialogRoot = document.getElementById("customDialogRoot");
         if (dialogRoot) dialogRoot.innerHTML = "";
+        window._tpPageJumpReturnEl = null;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         triggerTmaHapticClient("medium");
         // Falls die Seite bereits im aktuellen Endlos-Grid geladen ist, direkt weich zur ersten Karte dieser Seite scrollen!
         const firstCardOnPage = document.querySelector('#resultsGridContainer .card[data-page-num="' + targetP + '"]');
@@ -8791,6 +9012,10 @@
         pendingModalJumpPage = curPage;
         const dialogRoot = document.getElementById("customDialogRoot");
         if (!dialogRoot) return;
+        const prevTriggerEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && !dialogRoot.contains(currentSpatialEl))
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body && !dialogRoot.contains(document.activeElement) ? document.activeElement : null);
+        window._tpPageJumpReturnEl = prevTriggerEl;
 
         // 1-Klick-Schnellwahl-Seiten (Anfang, Nachbarseiten, Mitte, Ende) berechnen
         const quickSet = new Set([1, totPages]);
@@ -8835,7 +9060,7 @@
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px">' +
                   '<span style="font-size:11.5px;color:var(--text);font-weight:700">Nr.:</span>' +
-                  '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();confirmPageJumpModalClient(this.value);}" />' +
+                  '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirmPageJumpModalClient(this.value);}" />' +
                 '</div>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px">' +
@@ -8862,9 +9087,13 @@
               '</div>' +
             '</div>' +
           '</div>';
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const confirmBtn = document.getElementById("pageJumpConfirmBtn");
         if (confirmBtn && typeof jumpSpatialFocus === "function") {
-          setTimeout(() => jumpSpatialFocus(confirmBtn, false), 30);
+          setTimeout(() => {
+            if (confirmBtn.isConnected) jumpSpatialFocus(confirmBtn, false);
+          }, 30);
         }
       }
 
@@ -9166,13 +9395,30 @@
       function isHeroScrollCouplingActiveClient() {
         if (!isHeroStageAvailableForCurrentViewClient()) return false;
         if (isAnySideMenuOpenClient()) return false;
+        if (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) return false;
+        if (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) return false;
+        if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode")) return false;
         if (document.getElementById("modalRoot")?.firstElementChild) return false;
+        if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return false;
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return false;
         if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
         if (document.getElementById("customDialogRoot")?.firstElementChild) return false;
         if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return false;
         if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return false;
         return true;
       }
+
+      function syncExpandableDescScrollFadeClient(box) {
+        if (!box || !box.classList) return;
+        const scrollEl = box.querySelector(".expandable-desc-scroll");
+        if (!scrollEl || !box.classList.contains("is-expanded")) {
+          box.classList.remove("has-more-below");
+          return;
+        }
+        const remaining = scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop;
+        box.classList.toggle("has-more-below", remaining > 4);
+      }
+      window.syncExpandableDescScrollFadeClient = syncExpandableDescScrollFadeClient;
 
       // Echte DOM-Überlaufmessung für 3-Zeilen-Clamp: erst alle Messungen lesen, dann gebündelt schreiben (kein Layout-Thrashing)
       function syncExpandableDescriptionsOverflowClient(rootEl) {
@@ -9189,15 +9435,23 @@
           if (!scrollEl) continue;
           const isExpanded = box.classList.contains("is-expanded");
           const isTruncated = isExpanded ? true : ((scrollEl.scrollHeight - scrollEl.clientHeight) > 2);
-          measurements.push({ box, isExpanded, isTruncated });
+          measurements.push({ box, scrollEl, isExpanded, isTruncated });
         }
         for (let i = 0; i < measurements.length; i++) {
           const m = measurements[i];
+          if (m.scrollEl && m.scrollEl.dataset.fadeScrollBound !== "1") {
+            m.scrollEl.dataset.fadeScrollBound = "1";
+            m.scrollEl.addEventListener("scroll", () => syncExpandableDescScrollFadeClient(m.box), { passive: true });
+          }
           if (m.isExpanded) {
             m.box.classList.add("is-long-desc");
+            m.box.setAttribute("tabindex", "0");
+            syncExpandableDescScrollFadeClient(m.box);
             continue;
           }
           m.box.classList.toggle("is-long-desc", m.isTruncated);
+          m.box.classList.remove("has-more-below");
+          m.box.setAttribute("tabindex", m.isTruncated ? "0" : "-1");
           if (m.isTruncated) {
             m.box.setAttribute("title", "Klicken oder Enter für vollständige Beschreibung");
           } else {
@@ -9206,30 +9460,47 @@
         }
       }
 
-      function toggleExpandableDescriptionClient(ev, boxId) {
+      function toggleExpandableDescriptionClient(ev, boxId, forceExpand) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const box = document.getElementById(boxId);
         if (!box) return;
         const scrollEl = box.querySelector(".expandable-desc-scroll");
-        if (!box.classList.contains("is-expanded")) {
+        const isCurrentlyExpanded = box.classList.contains("is-expanded");
+        const willExpand = typeof forceExpand === "boolean" ? forceExpand : !isCurrentlyExpanded;
+        if (willExpand === isCurrentlyExpanded) {
+          syncExpandableDescScrollFadeClient(box);
+          return;
+        }
+        if (willExpand) {
           const isTruncated = scrollEl ? ((scrollEl.scrollHeight - scrollEl.clientHeight) > 2) : box.classList.contains("is-long-desc");
           if (!isTruncated) {
             box.classList.remove("is-long-desc");
+            box.setAttribute("tabindex", "-1");
             return;
           }
           box.classList.add("is-long-desc");
         }
-        triggerTmaHapticClient("light");
-        const willExpand = !box.classList.contains("is-expanded");
+        if (ev) triggerTmaHapticClient("light");
         box.classList.toggle("is-expanded", willExpand);
         box.setAttribute("aria-expanded", willExpand ? "true" : "false");
         const hintEl = box.querySelector(".desc-expand-hint");
         if (hintEl) {
           hintEl.textContent = willExpand ? "▴ Einklappen" : "▾ Mehr lesen";
         }
-        if (scrollEl && !willExpand) {
-          scrollEl.scrollTop = 0;
-          requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(box));
+        if (willExpand) {
+          requestAnimationFrame(() => syncExpandableDescScrollFadeClient(box));
+        } else {
+          box.classList.remove("has-more-below");
+          if (scrollEl) {
+            scrollEl.scrollTop = 0;
+            requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(box));
+          }
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
         }
       }
 

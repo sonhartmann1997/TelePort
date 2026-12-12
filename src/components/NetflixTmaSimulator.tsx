@@ -1256,6 +1256,146 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
     return () => window.removeEventListener('message', handleMessage);
   }, [activeWorkerCode, workerCode, buildEnvMap, kvNamespace]);
 
+  const focusSimulatorIframe = useCallback(() => {
+    try {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== iframeRef.current && workspaceContainerRef.current?.contains(active)) {
+        const tag = active.tagName.toUpperCase();
+        if (tag === 'BUTTON' || tag === 'A') {
+          active.blur();
+        }
+      }
+      iframeRef.current?.contentWindow?.focus();
+    } catch {
+      // Ignore cross-context focus errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => {
+      focusSimulatorIframe();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [viewportPreset, authPersona, focusSimulatorIframe]);
+
+  // Forward D-Pad, keyboard navigation & all TMA shortcuts into the preview iframe when focus sits on the parent simulator frame
+  useEffect(() => {
+    const SPECIAL_FORWARD_KEYS = new Set([
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'Enter',
+      'Escape',
+      'Home',
+      'End',
+      'PageUp',
+      'PageDown',
+      'Backspace',
+      'Tab',
+      'Delete',
+      ' ',
+      '+',
+      '=',
+      '-',
+      '_',
+      '?',
+    ]);
+    const isForwardableTmaKey = (ev: KeyboardEvent): boolean => {
+      if (SPECIAL_FORWARD_KEYS.has(ev.key)) return true;
+      if (ev.key && ev.key.length === 1 && /^[a-zA-Z0-9äöüÄÖÜß]$/.test(ev.key)) return true;
+      return false;
+    };
+    const forwardedKeysDown = new Set<string>();
+
+    const onParentKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (!isForwardableTmaKey(ev)) return;
+      const iframe = iframeRef.current;
+      const win = iframe?.contentWindow;
+      const doc = iframe?.contentDocument;
+      if (!iframe || !win || !doc) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active === iframe) return;
+      const activeTag = (active?.tagName || '').toUpperCase();
+      if (
+        activeTag === 'INPUT' ||
+        activeTag === 'TEXTAREA' ||
+        activeTag === 'SELECT' ||
+        active?.isContentEditable
+      ) {
+        return;
+      }
+      const container = workspaceContainerRef.current;
+      const isInWorkspaceOrBody =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        Boolean(container && container.contains(active));
+      if (!isInWorkspaceOrBody) return;
+      if (active && active !== document.body && typeof active.blur === 'function') {
+        active.blur();
+      }
+      ev.preventDefault();
+      forwardedKeysDown.add(ev.key);
+      try {
+        win.focus();
+      } catch {
+        // Ignore focus errors
+      }
+      try {
+        const KeyEventCtor = (win as Window & typeof globalThis).KeyboardEvent || window.KeyboardEvent;
+        const forwarded = new KeyEventCtor('keydown', {
+          key: ev.key,
+          code: ev.code,
+          keyCode: ev.keyCode,
+          which: ev.which,
+          repeat: ev.repeat,
+          shiftKey: ev.shiftKey,
+          bubbles: true,
+          cancelable: true,
+        });
+        doc.dispatchEvent(forwarded);
+      } catch {
+        // Fallback if iframe KeyboardEvent constructor is unavailable
+      }
+    };
+    const onParentKeyUp = (ev: KeyboardEvent) => {
+      const wasForwarded = forwardedKeysDown.has(ev.key);
+      if (wasForwarded) {
+        forwardedKeysDown.delete(ev.key);
+      }
+      if (!wasForwarded && !isForwardableTmaKey(ev)) return;
+      const iframe = iframeRef.current;
+      const win = iframe?.contentWindow;
+      const doc = iframe?.contentDocument;
+      if (!iframe || !win || !doc) return;
+      if (!wasForwarded && document.activeElement === iframe) return;
+      try {
+        const KeyEventCtor = (win as Window & typeof globalThis).KeyboardEvent || window.KeyboardEvent;
+        const forwardedUp = new KeyEventCtor('keyup', {
+          key: ev.key,
+          code: ev.code,
+          keyCode: ev.keyCode,
+          which: ev.which,
+          shiftKey: ev.shiftKey,
+          bubbles: true,
+          cancelable: true,
+        });
+        doc.dispatchEvent(forwardedUp);
+      } catch {
+        // Ignore
+      }
+    };
+    window.addEventListener('keydown', onParentKeyDown);
+    window.addEventListener('keyup', onParentKeyUp);
+    return () => {
+      forwardedKeysDown.clear();
+      window.removeEventListener('keydown', onParentKeyDown);
+      window.removeEventListener('keyup', onParentKeyUp);
+    };
+  }, []);
+
   return (
     <div
       ref={workspaceContainerRef}
@@ -1444,6 +1584,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
             ref={iframeRef}
             title="TelePort Telegram Mini-App Simulator"
             srcDoc={srcDocHtml}
+            onLoad={focusSimulatorIframe}
             className="w-full h-full border-0 bg-[#0b0d13]"
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
           />

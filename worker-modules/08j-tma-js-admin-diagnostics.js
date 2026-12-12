@@ -210,18 +210,31 @@
         const selStart = oldSearchInp && typeof oldSearchInp.selectionStart === "number" ? oldSearchInp.selectionStart : null;
         const selEnd = oldSearchInp && typeof oldSearchInp.selectionEnd === "number" ? oldSearchInp.selectionEnd : null;
         const mount = document.getElementById("diagLogStandaloneMount");
+        const prevSpatialEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : null;
+        const prevFocusedInsideId = (mount && prevSpatialEl && mount.contains(prevSpatialEl) && prevSpatialEl.id)
+          ? prevSpatialEl.id
+          : ((mount && document.activeElement && mount.contains(document.activeElement) && document.activeElement.id) ? document.activeElement.id : "");
         if (mount) {
           mount.outerHTML = renderImportDiagnosticLogBoxHtml();
         } else {
           renderBackupImportBoxDom();
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (hadFocus) {
           const nextSearchInp = document.getElementById("diagLogSearchInp");
           if (nextSearchInp) {
-            nextSearchInp.focus();
+            if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextSearchInp, false);
+            try { nextSearchInp.focus({ preventScroll: true }); } catch (_e) {}
             if (selStart !== null && selEnd !== null && typeof nextSearchInp.setSelectionRange === "function") {
               try { nextSearchInp.setSelectionRange(selStart, selEnd); } catch (_e) {}
             }
+          }
+        } else if (prevFocusedInsideId) {
+          const restoredEl = document.getElementById(prevFocusedInsideId);
+          if (restoredEl && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(restoredEl, false);
           }
         }
       }
@@ -4950,7 +4963,31 @@
       function renderAdminChannelInboxDomInPlace() {
         const el = document.getElementById("adminChannelInboxSection");
         if (el) {
+          const activeNow = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && el.contains(currentSpatialEl))
+            ? currentSpatialEl
+            : (document.activeElement && el.contains(document.activeElement) ? document.activeElement : null);
+          const prevId = activeNow && activeNow.id ? activeNow.id : "";
+          const prevOnclick = activeNow && activeNow.getAttribute ? (activeNow.getAttribute("onclick") || "") : "";
+          const prevBtns = activeNow ? Array.from(el.querySelectorAll("button, input, select")) : [];
+          const prevIdx = activeNow ? prevBtns.indexOf(activeNow) : -1;
           el.outerHTML = buildAdminChannelInboxTabHtmlClient();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (activeNow) {
+            const freshEl = document.getElementById("adminChannelInboxSection");
+            if (freshEl) {
+              const freshBtns = Array.from(freshEl.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled)"));
+              const restored = (prevId && document.getElementById(prevId)) ||
+                (prevOnclick && freshBtns.find(b => b.getAttribute("onclick") === prevOnclick)) ||
+                (prevIdx >= 0 && freshBtns[Math.min(prevIdx, freshBtns.length - 1)]) ||
+                freshBtns[0] ||
+                null;
+              if (restored && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(restored, false);
+              }
+            }
+          }
         }
       }
 
@@ -6234,8 +6271,29 @@
 
       function renderAdminHistoryScanDomInPlace() {
         const el = document.getElementById("adminHistoryScanSection");
-        if (el) {
-          el.outerHTML = buildAdminHistoryScanTabHtmlClient();
+        if (!el) return;
+        const prevCand = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && el.contains(currentSpatialEl))
+          ? currentSpatialEl
+          : ((document.activeElement && el.contains(document.activeElement)) ? document.activeElement : null);
+        const prevId = prevCand ? (prevCand.id || "") : "";
+        const wasDomFocused = Boolean(prevCand && document.activeElement === prevCand);
+        const selStart = (wasDomFocused && typeof prevCand.selectionStart === "number") ? prevCand.selectionStart : null;
+        const selEnd = (wasDomFocused && typeof prevCand.selectionEnd === "number") ? prevCand.selectionEnd : null;
+        el.outerHTML = buildAdminHistoryScanTabHtmlClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (prevId) {
+          const nextEl = document.getElementById(prevId);
+          if (nextEl) {
+            if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextEl, false);
+            if (wasDomFocused && typeof nextEl.focus === "function") {
+              try { nextEl.focus({ preventScroll: true }); } catch (_e) {}
+              if (selStart !== null && selEnd !== null && typeof nextEl.setSelectionRange === "function") {
+                try { nextEl.setSelectionRange(selStart, selEnd); } catch (_e) {}
+              }
+            }
+          }
         }
       }
 
@@ -7466,9 +7524,13 @@
       async function openTeleportV1KeyringModalClient(initialTab = "devices", prefillPairCode = "") {
         const wasOpen = Boolean(_tpV1ModalOpen && document.getElementById("tpV1KeyringModalOverlay"));
         if (!wasOpen) {
+          const fallbackEl = window._tpV1PendingFallbackTriggerEl || null;
+          window._tpV1PendingFallbackTriggerEl = null;
           const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
-          if (curEl && curEl !== document.body) {
+          if (curEl && curEl !== document.body && document.body.contains(curEl)) {
             _tpV1ModalTriggerEl = curEl;
+          } else if (fallbackEl && document.body.contains(fallbackEl)) {
+            _tpV1ModalTriggerEl = fallbackEl;
           }
         }
         _tpV1ModalOpen = true;
@@ -7527,9 +7589,18 @@
           const restoreEl = _tpV1ModalTriggerEl;
           _tpV1ModalTriggerEl = null;
           setTimeout(() => {
-            if (document.body.contains(restoreEl)) jumpSpatialFocus(restoreEl, false);
+            if (document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
+              jumpSpatialFocus(restoreEl, false);
+            } else if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
           }, 20);
-        } else if (!restoreFocus) {
+        } else if (restoreFocus) {
+          _tpV1ModalTriggerEl = null;
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
+            setTimeout(() => focusFirstResultCard(false), 20);
+          }
+        } else {
           _tpV1ModalTriggerEl = null;
         }
       }
@@ -7922,7 +7993,7 @@
             )) +
 
             '<div class="tp-keyring-footer">' +
-              '<button type="button" id="tpV1KeyringTgApiBtn" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof openAccountModal===\\'function\\'){state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
+              '<button type="button" id="tpV1KeyringTgApiBtn" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="const _prevKTrig=(typeof _tpV1ModalTriggerEl!==\\'undefined\\'?_tpV1ModalTriggerEl:null);closeTeleportV1KeyringModalClient(false);if(typeof openAccountModal===\\'function\\'){if(_prevKTrig&&typeof _lastAccountModalTriggerEl!==\\'undefined\\')_lastAccountModalTriggerEl=_prevKTrig;state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
               '<button type="button" id="tpV1KeyringDoneBtn" class="btn close-slate" style="font-size:11.5px;padding:6px 12px" onclick="closeTeleportV1KeyringModalClient(true)">Fertig</button>' +
             '</div>' +
           '</div>';

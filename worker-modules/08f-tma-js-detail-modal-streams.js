@@ -219,65 +219,140 @@
         const cleanStatusLabel = (type === "s" && d.statusText && d.statusText !== "Unbekannt")
           ? String(d.statusText).replace(/^[🔴🟢🟡⚪]\\s*/, "").trim()
           : "";
+        const fskTierMatch = String(fskFilterTarget || "").match(/\\b(0|6|12|16|18)\\b/);
+        const fskTierClass = fskTierMatch ? ("fsk-tier-" + fskTierMatch[1]) : "fsk-tier-unknown";
         const heroStyleGenresHtml = genresListClean.length > 0
           ? ('<span class="hero-meta-sep">·</span><span class="hero-meta-genres">' +
               genresListClean.slice(0, 3).map((gName, idx, arr) =>
-                '<span class="hero-meta-genre" tabindex="0" onclick="filterByCategoryFromModal(\\'genre\\',\\'' + escJs(gName) + '\\')" title="Nach Genre filtern: ' + esc(gName) + '">' + esc(gName) + '</span>' +
+                '<span class="hero-meta-genre" tabindex="0" role="button" onclick="filterByCategoryFromModal(\\'genre\\',\\'' + escJs(gName) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();filterByCategoryFromModal(\\'genre\\',\\'' + escJs(gName) + '\\');}" title="Nach Genre filtern: ' + esc(gName) + '">' + esc(gName) + '</span>' +
                 (idx < arr.length - 1 ? '<span>, </span>' : '')
               ).join("") +
             '</span>')
           : "";
         const unboxedMetaHtml = [
           (d.vote && d.vote !== "0.0") ? ('<span><span class="hero-meta-star">★</span> ' + esc(d.vote) + '</span>') : "",
-          hasValidYear ? ('<span class="hero-meta-year" tabindex="0" onclick="searchByYearFromModal(\\'' + escJs(d.year) + '\\')" title="Alle Titel aus dem Jahr ' + esc(d.year) + '">' + esc(d.year) + '</span>') : "",
+          hasValidYear ? ('<span class="hero-meta-year" tabindex="0" role="button" onclick="searchByYearFromModal(\\'' + escJs(d.year) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();searchByYearFromModal(\\'' + escJs(d.year) + '\\');}" title="Alle Titel aus dem Jahr ' + esc(d.year) + '">' + esc(d.year) + '</span>') : "",
           (d.runtime && d.runtime !== "Keine Angabe") ? ('<span>' + esc(d.runtime) + '</span>') : "",
           (type === "s" && d.numberOfSeasons) ? ('<span>' + Number(d.numberOfSeasons) + (Number(d.numberOfSeasons) === 1 ? " Staffel" : " Staffeln") + '</span>') : "",
-          hasValidFsk ? ('<span class="detail-meta-link" tabindex="0" onclick="filterByCategoryFromModal(\\'fsk\\',\\'' + escJs(fskFilterTarget) + '\\')" title="Nach ' + esc(fskDisplayLabel) + ' filtern">' + esc(fskDisplayLabel) + '</span>') : "",
+          hasValidFsk ? ('<span class="detail-meta-link detail-fsk-badge ' + fskTierClass + '" tabindex="0" role="button" onclick="filterByCategoryFromModal(\\'fsk\\',\\'' + escJs(fskFilterTarget) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();filterByCategoryFromModal(\\'fsk\\',\\'' + escJs(fskFilterTarget) + '\\');}" title="Nach ' + esc(fskDisplayLabel) + ' filtern">' + esc(fskDisplayLabel) + '</span>') : "",
           '<span class="hero-meta-hd" title="Im Katalog in HD verfügbar">HD</span>'
         ].filter(Boolean).join('<span class="hero-meta-sep">·</span>') + heroStyleGenresHtml;
 
-        const creditsInfoPillsArr = [
-          ...directorsArr.slice(0, 2).map(p => {
+        const buildPersonInitialsClient = (fullName) => {
+          const parts = String(fullName || "").trim().split(/\\s+/).filter(Boolean);
+          if (!parts.length) return "?";
+          if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+          return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+        };
+        const statusLower = cleanStatusLabel.toLowerCase();
+        const statusToneClass = /(laufend|returning|airing|aktiv)/i.test(statusLower)
+          ? "is-status-running"
+          : (/(beendet|abgesetzt|ended|canceled|cancelled)/i.test(statusLower)
+              ? "is-status-ended"
+              : "is-status-planned");
+
+        const factCellsArr = [];
+        let interactiveCreditsCount = 0;
+
+        if (directorsArr.length > 0) {
+          const dirBtnsHtml = directorsArr.slice(0, 2).map(p => {
+            interactiveCreditsCount++;
             const pPhoto = p.profile_path ? resolvePosterUrlClient(p.profile_path, "w185", "") : "";
-            return '<button type="button" class="detail-credit-pill" onclick="openPersonSpotlightOverlayClient(' + (p.id ? Number(p.id) : 'null') + ',\\'' + escJs(p.name) + '\\',\\'Regie\\',\\'' + escJs(pPhoto) + '\\')" title="Spotlight & Filmografie von ' + esc(p.name) + ' öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><b>Regie:</b> ' + esc(p.name) + '</button>';
-          }),
-          ...studiosArr.slice(0, 3).map(sObj =>
-            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchStudioFromModal(\\'' + escJs(sObj.name) + '\\',\\'' + escJs(sObj.id || "") + '\\')" title="Alle Titel von ' + esc(sObj.name) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 20V6l6-2v16M12 10h6v10M9 9h.01M9 13h.01M15 13h.01M15 17h.01"/></svg><b>Studio:</b> ' + esc(sObj.name) + '</button>'
-          ),
-          (d.country && d.country !== "k.A." && d.country !== "Keine Angabe")
-            ? ('<button type="button" class="detail-credit-pill" onclick="saveLastClosedDetailItemClient();closeDetailModal();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><b>Land:</b> ' + esc(d.country) + '</button>')
-            : "",
-          cleanStatusLabel
-            ? ('<span class="detail-credit-static"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><b>Status:</b> ' + esc(cleanStatusLabel) + (d.numberOfEpisodes ? (' · ' + Number(d.numberOfEpisodes) + ' Folgen') : '') + '</span>')
-            : "",
-          ...dedupedProvidersList.slice(0, 3).map(pName =>
-            '<button type="button" class="detail-credit-pill" onclick="filterOrSearchProviderFromModal(\\'' + escJs(pName) + '\\')" title="Nach Streaming-Anbieter filtern: ' + esc(pName) + '"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>' + esc(pName) + '</button>'
-          )
-        ].filter(Boolean);
+            const pInitials = buildPersonInitialsClient(p.name);
+            const avatarHtml = pPhoto
+              ? ('<span class="detail-fact-avatar-wrap"><img class="detail-fact-avatar" src="' + esc(pPhoto) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.style.display=\\'none\\';if(this.nextElementSibling)this.nextElementSibling.style.display=\\'inline-flex\\';"><span class="detail-fact-avatar is-initials" style="display:none" aria-hidden="true">' + esc(pInitials) + '</span></span>')
+              : ('<span class="detail-fact-avatar-wrap"><span class="detail-fact-avatar is-initials" aria-hidden="true">' + esc(pInitials) + '</span></span>');
+            return '<button type="button" class="detail-credit-pill detail-fact-item is-director" data-focus-hint="Filmografie öffnen" onclick="openPersonSpotlightOverlayClient(' + (p.id ? Number(p.id) : 'null') + ',\\'' + escJs(p.name) + '\\',\\'Regie\\',\\'' + escJs(pPhoto) + '\\')" title="Spotlight & Filmografie von ' + esc(p.name) + ' öffnen">' + avatarHtml + '<span class="detail-fact-item-text">' + esc(p.name) + '</span></button>';
+          }).join("");
+          factCellsArr.push(
+            '<div class="detail-fact-cell is-directors-cell">' +
+              '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><span>Regie</span></div>' +
+              '<div class="detail-fact-values">' + dirBtnsHtml + '</div>' +
+            '</div>'
+          );
+        }
+
+        if (studiosArr.length > 0) {
+          const studioBtnsHtml = studiosArr.slice(0, 3).map(sObj => {
+            interactiveCreditsCount++;
+            return '<button type="button" class="detail-credit-pill detail-fact-item" data-focus-hint="Studio filtern" onclick="filterOrSearchStudioFromModal(\\'' + escJs(sObj.name) + '\\',\\'' + escJs(sObj.id || "") + '\\')" title="Alle Titel von ' + esc(sObj.name) + '"><span class="detail-fact-item-text">' + esc(sObj.name) + '</span></button>';
+          }).join("");
+          factCellsArr.push(
+            '<div class="detail-fact-cell">' +
+              '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 20V6l6-2v16M12 10h6v10M9 9h.01M9 13h.01M15 13h.01M15 17h.01"/></svg><span>Studio</span></div>' +
+              '<div class="detail-fact-values">' + studioBtnsHtml + '</div>' +
+            '</div>'
+          );
+        }
+
+        if (d.country && d.country !== "k.A." && d.country !== "Keine Angabe") {
+          interactiveCreditsCount++;
+          factCellsArr.push(
+            '<div class="detail-fact-cell">' +
+              '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Land</span></div>' +
+              '<div class="detail-fact-values">' +
+                '<button type="button" class="detail-credit-pill detail-fact-item" data-focus-hint="Nach Land suchen" onclick="saveLastClosedDetailItemClient();closeDetailModal();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '"><span class="detail-fact-item-text">' + esc(d.country) + '</span></button>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        if (cleanStatusLabel) {
+          factCellsArr.push(
+            '<div class="detail-fact-cell is-status-cell">' +
+              '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Status</span></div>' +
+              '<div class="detail-fact-values">' +
+                '<span class="detail-credit-static detail-fact-status ' + statusToneClass + '">' + esc(cleanStatusLabel) + (d.numberOfEpisodes ? (' <span class="detail-fact-status-ep">· ' + Number(d.numberOfEpisodes) + ' Folgen</span>') : '') + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        if (dedupedProvidersList.length > 0) {
+          const provFilterBtnsHtml = dedupedProvidersList.slice(0, 4).map(pName => {
+            interactiveCreditsCount++;
+            return '<button type="button" class="detail-credit-pill detail-fact-item" data-focus-hint="Anbieter filtern" onclick="filterOrSearchProviderFromModal(\\'' + escJs(pName) + '\\')" title="Nach Streaming-Anbieter filtern: ' + esc(pName) + '"><span class="detail-fact-item-text">' + esc(pName) + '</span></button>';
+          }).join("");
+          factCellsArr.push(
+            '<div class="detail-fact-cell is-streaming-cell">' +
+              '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg><span>Streaming</span></div>' +
+              '<div class="detail-fact-values">' + provFilterBtnsHtml + '</div>' +
+            '</div>'
+          );
+        }
 
         const providerLaunchPillsArr = (d.providerButtons && d.providerButtons.length > 0)
           ? d.providerButtons.map(pb => {
+              interactiveCreditsCount++;
               const cleanProviderName = String(pb.shortLabel || pb.label || pb.buttonText || "")
                 .replace(/^[^A-Za-z0-9ÄÖÜäöüß]*In\\s+/i, "")
                 .replace(/\\s+öffnen$/i, "")
                 .trim() || "Anbieter";
-              return '<a class="detail-credit-pill detail-provider-launch-btn" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="border-color:' + esc(pb.border || "#0284c7") + '" title="In ' + esc(cleanProviderName) + ' öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg>' + esc(cleanProviderName) + '</a>';
+              const accentBorder = String(pb.border || "#38bdf8").trim();
+              return '<a class="detail-credit-pill detail-provider-launch-btn" data-focus-hint="Extern öffnen ↗" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="--provider-accent:' + esc(accentBorder) + ';border-color:' + esc(accentBorder) + '" title="In ' + esc(cleanProviderName) + ' öffnen"><span class="detail-provider-accent-bar" aria-hidden="true"></span><span>' + esc(cleanProviderName) + '</span><svg class="ui-ico ui-ico-xs detail-provider-ext-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg></a>';
             })
           : [];
 
         const creditsBoxTitle = providerLaunchPillsArr.length > 0
-          ? (creditsInfoPillsArr.length > 0 ? "Infos, Studio & Anbieter" : "Streaming-Anbieter öffnen")
+          ? (factCellsArr.length > 0 ? "Infos, Studio & Anbieter" : "Streaming-Anbieter öffnen")
           : "Infos, Regie & Studio";
 
-        const creditsGlassStripHtml = (creditsInfoPillsArr.length > 0 || providerLaunchPillsArr.length > 0)
+        const isCreditsBoxInteractive = interactiveCreditsCount > 0;
+        const creditsGlassStripHtml = (factCellsArr.length > 0 || providerLaunchPillsArr.length > 0)
           ? (
-            '<div id="detailCreditsDrawerEl" class="detail-credits-drawer is-open is-always-open detail-info-focus-box" tabindex="0" role="group" aria-label="' + esc(creditsBoxTitle) + '" onclick="onDetailInfoFocusBoxClickClient(event)">' +
+            '<div id="detailCreditsDrawerEl" class="detail-credits-drawer is-open is-always-open' + (isCreditsBoxInteractive ? ' detail-info-focus-box' : ' is-static-only') + '"' +
+              (isCreditsBoxInteractive ? ' tabindex="0" onclick="onDetailInfoFocusBoxClickClient(event)"' : '') +
+              ' role="group" aria-label="' + esc(creditsBoxTitle) + '">' +
+              '<div class="detail-facts-head">' +
+                '<span class="detail-facts-title">' + esc(creditsBoxTitle) + '</span>' +
+                (isCreditsBoxInteractive ? '<span id="detailFocusBoxHintEl" class="detail-focus-box-hint" aria-live="polite">Enter · Einträge wählen</span>' : '') +
+              '</div>' +
               '<div id="detailCreditsDrawerPanelEl" class="detail-credits-drawer-panel">' +
-                (creditsInfoPillsArr.length > 0
-                  ? ('<div class="detail-credits-row detail-credits-info-row">' + creditsInfoPillsArr.join('<span class="detail-credit-sep">·</span>') + '</div>')
+                (factCellsArr.length > 0
+                  ? ('<div class="detail-facts-grid">' + factCellsArr.join("") + '</div>')
                   : '') +
                 (providerLaunchPillsArr.length > 0
-                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Öffnen in:</span>' + providerLaunchPillsArr.join("") + '</div>')
+                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Öffnen in:</span>' + providerLaunchPillsArr.join("") + '</div>')
                   : '') +
               '</div>' +
             '</div>'
@@ -351,7 +426,7 @@
                   const imgHtml = realPhotoUrl
                     ? ('<img class="detail-cast-photo lazy-cover-img is-loaded" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="' + esc(realPhotoUrl) + '" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" draggable="false" />')
                     : ('<img class="detail-cast-photo is-loaded" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="' + esc(fbAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" data-cast-person-id="' + Number(c.id || 0) + '" alt="' + esc(cName) + '" draggable="false" />');
-                  return '<div class="detail-cast-card" tabindex="0" onclick="' + spotlightCall + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();' + spotlightCall + ';}" title="Spotlight & Filme mit ' + esc(cName) + ' anzeigen">' +
+                  return '<div class="detail-cast-card" tabindex="0" onclick="' + spotlightCall + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();' + spotlightCall + ';}" title="Spotlight & Filme mit ' + esc(cName) + ' anzeigen">' +
                     '<div class="detail-cast-photo-wrap">' +
                       imgHtml +
                     '</div>' +
@@ -599,6 +674,9 @@
 
           if (typeof syncExpandableDescriptionsOverflowClient === "function") {
             requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(m));
+            setTimeout(() => {
+              if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
+            }, 160);
           }
           if (typeof window.refreshModalAndEpisodeMarquees === "function") {
             setTimeout(() => window.refreshModalAndEpisodeMarquees(m), 60);
@@ -607,7 +685,16 @@
             loadSeason(d.id, initialSeason, false);
           }
           if (hadFocusInPrimaryGroup && !shouldStayForeground) {
-            const firstModalBtn = m.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn");
+            const isVisCand = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
+              ? window.isSpatialElTrulyVisibleClient(el)
+              : Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
+            const firstModalBtn = [
+              m.querySelector("#detailPrimaryPlayBtn"),
+              m.querySelector("#detailTrailerBtn"),
+              m.querySelector("#modalWishlistBtn"),
+              m.querySelector(".detail-btn-play-white"),
+              m.querySelector(".detail-btn-glass")
+            ].find(isVisCand);
             if (firstModalBtn && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(firstModalBtn, false);
             }
@@ -735,6 +822,14 @@
 
         if (typeof syncExpandableDescriptionsOverflowClient === "function") {
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(m));
+          setTimeout(() => {
+            if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
+          }, 160);
+          if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+            document.fonts.ready.then(() => {
+              if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
+            }).catch(() => {});
+          }
         }
         if (window._detailMarqueeRefreshTimer) {
           clearTimeout(window._detailMarqueeRefreshTimer);
@@ -748,17 +843,50 @@
             }
           }, 60);
         }
+        const isInitVisCand = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
+          ? window.isSpatialElTrulyVisibleClient(el)
+          : Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
         const initialFocusEl = (autoOpenTrailer && !detailAutoOpenTrailerCancelled)
-          ? (document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn") || document.getElementById("detailCinemaTopCloseBtn"))
-          : (m.querySelector("#detailPrimaryPlayBtn, #detailTrailerBtn, #modalWishlistBtn") || document.getElementById("topBarBackBtn"));
+          ? ([
+              document.getElementById("detailCinemaPlayBtn"),
+              document.getElementById("detailCinemaModeBtn"),
+              document.getElementById("detailCinemaTopCloseBtn")
+            ].find(isInitVisCand) || null)
+          : ([
+              m.querySelector("#detailPrimaryPlayBtn"),
+              m.querySelector("#detailTrailerBtn"),
+              m.querySelector("#modalWishlistBtn"),
+              m.querySelector(".detail-btn-play-white"),
+              m.querySelector(".detail-btn-glass"),
+              document.getElementById("topBarBackBtn")
+            ].find(isInitVisCand) || null);
         if (initialFocusEl && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(initialFocusEl, false);
         }
       }
 
+      function syncDetailFocusBoxHintClient(focusedEl) {
+        const drawerEl = document.getElementById("detailCreditsDrawerEl");
+        const hintEl = document.getElementById("detailFocusBoxHintEl");
+        if (!drawerEl || !hintEl) return;
+        const isActive = drawerEl.getAttribute("data-focus-group-active") === "1";
+        if (!isActive) {
+          hintEl.textContent = "Enter · Einträge wählen";
+          return;
+        }
+        const activePill = (focusedEl && focusedEl.closest && drawerEl.contains(focusedEl))
+          ? focusedEl.closest(".detail-credit-pill")
+          : null;
+        const customHint = activePill ? String(activePill.getAttribute("data-focus-hint") || "").trim() : "";
+        hintEl.textContent = customHint
+          ? ("Enter · " + customHint + " · Esc · Verlassen")
+          : "Esc · Box verlassen";
+      }
+      window.syncDetailFocusBoxHintClient = syncDetailFocusBoxHintClient;
+
       function setDetailInfoFocusGroupActiveClient(active, restoreBoxFocus = false) {
         const drawerEl = document.getElementById("detailCreditsDrawerEl");
-        if (!drawerEl) return false;
+        if (!drawerEl || !drawerEl.classList.contains("detail-info-focus-box")) return false;
         const nextActive = Boolean(active);
         if (nextActive) {
           drawerEl.setAttribute("data-focus-group-active", "1");
@@ -769,12 +897,22 @@
         }
         if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
         if (nextActive) {
-          const firstNested = drawerEl.querySelector(".detail-credit-pill");
+          const isPillVis = (p) => typeof window.isSpatialElTrulyVisibleClient === "function"
+            ? window.isSpatialElTrulyVisibleClient(p)
+            : Boolean(p && !p.disabled && !p.hidden && p.offsetParent !== null);
+          const firstNested = Array.from(drawerEl.querySelectorAll(".detail-credit-pill")).find(isPillVis) || null;
           if (firstNested && typeof jumpSpatialFocus === "function") {
+            syncDetailFocusBoxHintClient(firstNested);
             jumpSpatialFocus(firstNested, false, "down");
             return true;
           }
-        } else if (restoreBoxFocus && typeof jumpSpatialFocus === "function") {
+          drawerEl.removeAttribute("data-focus-group-active");
+          drawerEl.classList.remove("is-focus-group-active");
+          syncDetailFocusBoxHintClient(null);
+          return false;
+        }
+        syncDetailFocusBoxHintClient(null);
+        if (restoreBoxFocus && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(drawerEl, false, "up");
           return true;
         }
@@ -787,7 +925,7 @@
           return;
         }
         const drawerEl = document.getElementById("detailCreditsDrawerEl");
-        if (!drawerEl) return;
+        if (!drawerEl || !drawerEl.classList.contains("detail-info-focus-box")) return;
         const isActive = drawerEl.getAttribute("data-focus-group-active") === "1";
         if (!isActive) {
           if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
@@ -1214,11 +1352,35 @@
         const panel = document.getElementById("flixTabPanel_versions");
         const d = state.activeDetails;
         if (!panel || !d) return;
+        const focusedInPanel = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          panel.contains(currentSpatialEl)
+        );
+        const prevBtnOnclick = focusedInPanel ? (currentSpatialEl.getAttribute("onclick") || "") : "";
+        const prevBtnIdx = focusedInPanel
+          ? Array.from(panel.querySelectorAll("button, .btn, .season-tab-btn, .delivery-pill-btn")).indexOf(currentSpatialEl)
+          : -1;
         const type = d.typeCode === "s" || Array.isArray(d.seasons) ? "s" : "m";
         const vipAllowed = isCurrentUserVip() || isTelePortV1TitleObjClient(d, type, d?.id);
         const isAdminUser = Boolean(state.authUser?.isAdmin);
         const canReportMedia = Boolean(vipAllowed || isAdminUser);
         panel.innerHTML = buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (focusedInPanel && typeof jumpSpatialFocus === "function") {
+          const nextBtns = Array.from(panel.querySelectorAll("button, .btn, .season-tab-btn, .delivery-pill-btn"));
+          const restored =
+            (prevBtnOnclick ? nextBtns.find(el => el.getAttribute("onclick") === prevBtnOnclick) : null) ||
+            panel.querySelector(".season-tab-btn.active, .delivery-pill-btn.active") ||
+            (prevBtnIdx >= 0 && nextBtns.length ? nextBtns[Math.min(prevBtnIdx, nextBtns.length - 1)] : null) ||
+            nextBtns[0] ||
+            null;
+          if (restored) {
+            jumpSpatialFocus(restored, false);
+          }
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(panel), 40);
         }
@@ -1475,14 +1637,27 @@
         if (box.style.display === "block") {
           modalPosterPickerReqSeq++;
           box.style.display = "none";
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          const moreBtnClose = document.getElementById("modalMoreActionsBtn");
+          if (moreBtnClose && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(moreBtnClose, false, "up");
+          }
           return;
         }
         const reqSeq = ++modalPosterPickerReqSeq;
         const remapBox = document.getElementById("modalRemapMediaBox");
         if (remapBox) remapBox.style.display = "none";
         const moreBox = document.getElementById("modalMoreActionsBox");
-        if (moreBox) moreBox.style.display = "none";
+        if (moreBox && moreBox.style.display !== "none") {
+          moreBox.style.display = "none";
+          const moreBtn = document.getElementById("modalMoreActionsBtn");
+          if (moreBtn) {
+            moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            moreBtn.setAttribute("aria-expanded", "false");
+          }
+        }
         box.style.display = "block";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         setTimeout(() => { try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
         box.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#cbd5e1">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE &amp; OMDb...</div>';
         try {
@@ -1522,6 +1697,11 @@
                 ).join("") +
               '</div>'
             ) : '<div style="font-size:12px;color:var(--muted)">Keine alternativen Galerie-Poster gefunden – du kannst oben direkt eine eigene Bild-URL einfügen.</div>');
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          if (typeof jumpSpatialFocus === "function") {
+            const firstPosterCtrl = liveBox.querySelector("#customPosterUrlInp, .btn.green, .tp-close-btn");
+            if (firstPosterCtrl) jumpSpatialFocus(firstPosterCtrl, true, "down");
+          }
         } catch (e) {
           if (reqSeq !== modalPosterPickerReqSeq) return;
           const liveBox = document.getElementById("modalPosterPickerBox");
@@ -1602,12 +1782,24 @@
         if (!box) return;
         if (box.style.display === "block") {
           box.style.display = "none";
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          const moreBtnClose = document.getElementById("modalMoreActionsBtn");
+          if (moreBtnClose && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(moreBtnClose, false, "up");
+          }
           return;
         }
         const posterBox = document.getElementById("modalPosterPickerBox");
         if (posterBox) posterBox.style.display = "none";
         const moreBox = document.getElementById("modalMoreActionsBox");
-        if (moreBox) moreBox.style.display = "none";
+        if (moreBox && moreBox.style.display !== "none") {
+          moreBox.style.display = "none";
+          const moreBtn = document.getElementById("modalMoreActionsBtn");
+          if (moreBtn) {
+            moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            moreBtn.setAttribute("aria-expanded", "false");
+          }
+        }
         box.style.display = "block";
         setTimeout(() => { try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
         const d = state.activeDetails || {};
@@ -1713,6 +1905,13 @@
           '</div>' +
           '<div id="modalRemapResultsBox" style="display:flex;flex-direction:column;gap:6px"></div>';
 
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          const remapTarget = box.querySelector("#modalRemapSearchInp, .season-tab-btn.active, .tp-close-btn");
+          if (remapTarget) jumpSpatialFocus(remapTarget, true, "down");
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(box), 40);
         }
@@ -1784,6 +1983,9 @@
               '<button type="button" class="btn green" style="padding:5px 10px;font-size:11px;flex-shrink:0" onclick="executeModalRemapMedia(\\'' + escJs(oldTypeCode) + '\\',' + Number(oldMediaId) + ',\\'' + escJs(c.typeCode) + '\\',' + Number(c.tmdbId) + ',' + infSeasonArg + ',' + Number(c.inferredEpisode || 0) + ')">✓ ' + esc(btnTargetBadge) + '</button>' +
             '</div>';
           }).join("");
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
         } catch (e) {
           if (reqSeq !== modalRemapSearchReqSeq) return;
           const liveResBox = document.getElementById("modalRemapResultsBox");
@@ -2095,7 +2297,17 @@
             }
           }
         }
+        const prevPopMount = document.getElementById("detailDeliveryPopoverMount");
+        const focusWasInPopover = Boolean(
+          prevPopMount &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          prevPopMount.contains(currentSpatialEl)
+        );
         refreshModalDeliveryTargetUiClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         const popMount = document.getElementById("detailDeliveryPopoverMount");
         if (modalDeliveryConfigExpanded) {
           if (popMount && typeof jumpSpatialFocus === "function") {
@@ -2114,7 +2326,7 @@
           }
         } else {
           const chipBtn = document.getElementById("detailDeliveryChipBtn");
-          if (chipBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          if (chipBtn && (focusWasInPopover || (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())) && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(chipBtn, false, "up");
           }
         }
@@ -3043,6 +3255,7 @@
         const onEsc = (ev) => {
           if (ev.key === "Escape") {
             ev.preventDefault();
+            ev.stopPropagation();
             closeOverlay();
           }
         };
@@ -4971,7 +5184,7 @@
           '<div class="ep-quick-search-wrap">' +
             '<span class="ui-inline" style="opacity:0.75">' + uiIcoClient("search", "ui-ico-xs") + '</span>' +
             '<input id="seasonEpQuickSearchInp" type="text" placeholder="Folge / Titel (' + episodes.length + ')..." oninput="filterSeasonEpisodesInlineClient(this.value)" style="background:transparent;border:none;outline:none;color:var(--text);font-size:11.5px;width:145px;padding:3px 2px" />' +
-            '<button type="button" id="seasonEpQuickSearchClearBtn" style="display:none;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:11px;padding:0 3px" onclick="const inp=document.getElementById(\\'seasonEpQuickSearchInp\\');if(inp){inp.value=\\'\\';filterSeasonEpisodesInlineClient(\\'\\');inp.focus();}" title="Episoden-Filter zurücksetzen">✕</button>' +
+            '<button type="button" id="seasonEpQuickSearchClearBtn" style="display:none;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:11px;padding:0 3px" onclick="const inp=document.getElementById(\\'seasonEpQuickSearchInp\\');if(inp){inp.value=\\'\\';filterSeasonEpisodesInlineClient(\\'\\');if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache();if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(inp,false,\\'left\\');else inp.focus();}" title="Episoden-Filter zurücksetzen">✕</button>' +
           '</div>'
         ) : '';
 
@@ -5008,6 +5221,15 @@
           prevFocusedInSeasonBox &&
           currentSpatialEl.classList &&
           currentSpatialEl.classList.contains("delivery-pill-btn")
+        );
+        const prevFocusedElIdInSeason = prevFocusedInSeasonBox ? (currentSpatialEl.id || "") : "";
+        const prevFocusedEpRowKey = prevFocusedInSeasonBox
+          ? (currentSpatialEl.closest?.(".ep-row[data-stream-row-key]")?.getAttribute("data-stream-row-key") || "")
+          : "";
+        const prevFocusedWasInDrawer = Boolean(
+          prevFocusedInSeasonBox &&
+          currentSpatialEl.closest &&
+          currentSpatialEl.closest(".stream-drawer-box")
         );
 
         box.innerHTML =
@@ -5055,6 +5277,9 @@
         if (typeof refreshDetailModalVersionsTabDomClient === "function") {
           refreshDetailModalVersionsTabDomClient();
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(box), 50);
         }
@@ -5066,9 +5291,24 @@
             jumpSpatialFocus(focusTarget, true);
           }
         } else if (prevFocusedInSeasonBox && typeof jumpSpatialFocus === "function") {
-          const restoreTarget = prevFocusedWasProfilePill
-            ? (box.querySelector(".season-version-filter-bar .delivery-pill-btn.active, .delivery-pill-btn.active") || box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active'))
-            : (box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active') || box.querySelector(".ep-title"));
+          let restoreTarget = null;
+          if (prevFocusedEpRowKey && typeof CSS !== "undefined" && CSS.escape) {
+            const matchedEpRow = box.querySelector('.ep-row[data-stream-row-key="' + CSS.escape(prevFocusedEpRowKey) + '"]');
+            if (matchedEpRow) {
+              restoreTarget = prevFocusedWasInDrawer
+                ? (matchedEpRow.querySelector(".stream-drawer-box .delivery-pill-btn.active, .stream-drawer-box .season-tab-btn.active, .stream-drawer-box .btn.blue, .stream-drawer-box button:not(:disabled)") || matchedEpRow.querySelector(".stream-more-btn, .ep-title"))
+                : (matchedEpRow.querySelector(".ep-title, .btn-stream-clean, button:not(:disabled)"));
+            }
+          }
+          if (!restoreTarget && prevFocusedElIdInSeason) {
+            const byId = document.getElementById(prevFocusedElIdInSeason);
+            if (byId && box.contains(byId)) restoreTarget = byId;
+          }
+          if (!restoreTarget) {
+            restoreTarget = prevFocusedWasProfilePill
+              ? (box.querySelector(".season-version-filter-bar .delivery-pill-btn.active, .delivery-pill-btn.active") || box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active'))
+              : (box.querySelector('.season-tab-btn[data-season-num="' + seasonNum + '"], .season-tab-btn.active') || box.querySelector(".ep-title"));
+          }
           if (restoreTarget) {
             jumpSpatialFocus(restoreTarget, false);
           }

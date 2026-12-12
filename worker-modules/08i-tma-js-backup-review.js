@@ -742,12 +742,41 @@
           const scrollContainer = document.getElementById("backupReviewScrollContainer");
           const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : null;
           const prevWinScrollY = window.scrollY;
+          const activeNow = (document.activeElement && cardEl.contains(document.activeElement))
+            ? document.activeElement
+            : ((typeof currentSpatialEl !== "undefined" && currentSpatialEl && cardEl.contains(currentSpatialEl)) ? currentSpatialEl : null);
+          const prevFocusId = activeNow && activeNow.id ? activeNow.id : "";
+          const prevOnclick = activeNow && activeNow.getAttribute ? (activeNow.getAttribute("onclick") || "") : "";
+          const prevSelStart = (activeNow && typeof activeNow.selectionStart === "number") ? activeNow.selectionStart : null;
+          const prevSelEnd = (activeNow && typeof activeNow.selectionEnd === "number") ? activeNow.selectionEnd : null;
           cardEl.outerHTML = renderSingleBackupReviewCardHtml(it, backupImportJob.reviewItems || []);
           if (scrollContainer && prevScrollTop !== null) {
             scrollContainer.scrollTop = prevScrollTop;
           }
           if (typeof prevWinScrollY === "number" && Math.abs(window.scrollY - prevWinScrollY) > 4) {
             window.scrollTo({ top: prevWinScrollY, behavior: "instant" });
+          }
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (activeNow) {
+            const freshCard = document.getElementById("revCard_" + itemId);
+            if (freshCard) {
+              const restored = (prevFocusId && document.getElementById(prevFocusId)) ||
+                (prevOnclick && Array.from(freshCard.querySelectorAll("button:not(:disabled)")).find(b => b.getAttribute("onclick") === prevOnclick)) ||
+                freshCard.querySelector("button:not(:disabled), input:not([type='hidden']):not(:disabled), select:not(:disabled)");
+              if (restored) {
+                if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(restored, false);
+                if (prevFocusId && (restored.tagName === "INPUT" || restored.tagName === "TEXTAREA" || restored.tagName === "SELECT")) {
+                  try {
+                    restored.focus({ preventScroll: true });
+                    if (prevSelStart !== null && typeof restored.setSelectionRange === "function") {
+                      restored.setSelectionRange(prevSelStart, prevSelEnd !== null ? prevSelEnd : prevSelStart);
+                    }
+                  } catch (_e) {}
+                }
+              }
+            }
           }
         }
         updateReviewHeaderCountersInDom();
@@ -788,6 +817,8 @@
         processedCount: 0
       };
 
+      let _manualNoTmdbModalTriggerEl = null;
+
       function closeManualNoTmdbConfirmModalClient() {
         if (manualNoTmdbLivePreviewTimer) {
           clearTimeout(manualNoTmdbLivePreviewTimer);
@@ -802,6 +833,13 @@
         }
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
+        }
+        const restoreEl = _manualNoTmdbModalTriggerEl;
+        _manualNoTmdbModalTriggerEl = null;
+        if (restoreEl && restoreEl.isConnected && typeof jumpSpatialFocus === "function") {
+          setTimeout(() => {
+            if (restoreEl.isConnected) jumpSpatialFocus(restoreEl, false);
+          }, 20);
         }
       }
 
@@ -993,6 +1031,15 @@
         if (!ctx || typeof ctx !== "object") return;
         activeManualNoTmdbContext = ctx;
         let overlay = document.getElementById("manualNoTmdbConfirmModalOverlay");
+        const wasAlreadyOpen = Boolean(overlay && overlay.style.display && overlay.style.display !== "none");
+        if (!wasAlreadyOpen) {
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+            ? currentSpatialEl
+            : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+          if (curEl && (!overlay || !overlay.contains(curEl))) {
+            _manualNoTmdbModalTriggerEl = curEl;
+          }
+        }
         if (!overlay && document.body) {
           overlay = document.createElement("div");
           overlay.id = "manualNoTmdbConfirmModalOverlay";
@@ -1123,6 +1170,13 @@
           '</div>';
 
         updateManualNoTmdbLivePreviewClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          const initFocus = document.getElementById("manualNoTmdbTitleInp") || overlay.querySelector(".btn.green, .tp-close-btn");
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 25);
+        }
       }
 
       function openManualNoTmdbConfirmForReviewItem(itemId) {
@@ -2601,7 +2655,9 @@
           if (toggleBtn && (toggleBtn._lastRunningState !== Boolean(j.running) || toggleBtn._lastCompactState !== isCompact)) {
             toggleBtn._lastRunningState = Boolean(j.running);
             toggleBtn._lastCompactState = isCompact;
-            toggleBtn.className = "btn " + (j.running ? "amber" : "green");
+            toggleBtn.classList.add("btn");
+            toggleBtn.classList.toggle("amber", Boolean(j.running));
+            toggleBtn.classList.toggle("green", !j.running);
             toggleBtn.textContent = isCompact
               ? (j.running ? "⏸️" : "▶️")
               : (j.running ? "⏸️ Pause" : "▶️ Weiter");

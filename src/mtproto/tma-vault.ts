@@ -5075,6 +5075,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       overlay.querySelector(sel)?.addEventListener("keydown", (ev: Event) => {
         if ((ev as KeyboardEvent).key === "Enter") {
           ev.preventDefault();
+          ev.stopPropagation();
           saveBtn?.click();
         }
       });
@@ -5552,6 +5553,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       overlay.querySelector(inputSelector)?.addEventListener("keydown", (ev: Event) => {
         if ((ev as KeyboardEvent).key === "Enter") {
           ev.preventDefault();
+          ev.stopPropagation();
           (overlay.querySelector(btnSelector) as HTMLButtonElement | null)?.click();
         }
       });
@@ -5914,17 +5916,27 @@ function openInAppWebStreamPlayerOverlay(payload: {
 
   const hideManualPlayOverlay = () => {
     if (manualPlayOverlay) manualPlayOverlay.style.display = "none";
+    if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
   };
   const showManualPlayOverlay = () => {
     if (cleanedUp || !manualPlayOverlay) return;
     manualPlayOverlay.style.display = "flex";
+    if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
+    if (manualPlayBtn && typeof win.jumpSpatialFocus === "function") {
+      setTimeout(() => { if (!cleanedUp && manualPlayBtn.isConnected) win.jumpSpatialFocus(manualPlayBtn, false); }, 25);
+    }
   };
   const hideUnmutePrompt = () => {
     if (unmuteBtn) unmuteBtn.style.display = "none";
+    if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
   };
   const showUnmutePrompt = () => {
     if (cleanedUp || !unmuteBtn) return;
     unmuteBtn.style.display = "inline-flex";
+    if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
+    if (typeof win.jumpSpatialFocus === "function") {
+      setTimeout(() => { if (!cleanedUp && unmuteBtn.isConnected) win.jumpSpatialFocus(unmuteBtn, false); }, 25);
+    }
   };
 
   const attemptAutoPlay = async () => {

@@ -28,10 +28,38 @@
         activeEpisodeCorrectionState = null;
         activeMediaReportState = null;
         activeEpisodeStoryState = null;
-        if (lastSubModalTriggerEl && document.body.contains(lastSubModalTriggerEl) && typeof jumpSpatialFocus === "function") {
-          const restoreEl = lastSubModalTriggerEl;
-          lastSubModalTriggerEl = null;
-          setTimeout(() => jumpSpatialFocus(restoreEl, false), 20);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        const restoreEl = lastSubModalTriggerEl;
+        lastSubModalTriggerEl = null;
+        if (typeof jumpSpatialFocus === "function") {
+          setTimeout(() => {
+            if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return;
+            const isUsable = (node) => Boolean(
+              node &&
+              node.isConnected &&
+              !node.disabled &&
+              (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(node))
+            );
+            if (isUsable(restoreEl)) {
+              jumpSpatialFocus(restoreEl, false);
+              return;
+            }
+            const modalRoot = document.getElementById("modalRoot");
+            if (modalRoot && modalRoot.firstElementChild) {
+              const fb = [
+                modalRoot.querySelector("#detailPrimaryPlayBtn"),
+                modalRoot.querySelector("#detailTrailerBtn"),
+                modalRoot.querySelector("#modalWishlistBtn"),
+                modalRoot.querySelector(".ep-row button, .btn, .tp-close-btn")
+              ].find(isUsable) || null;
+              if (fb) jumpSpatialFocus(fb, false);
+            }
+          }, 20);
         }
       }
 
@@ -393,6 +421,19 @@
             '</div>' +
           '</div>';
 
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          const curInMount = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && mount.contains(currentSpatialEl));
+          if (!curInMount) {
+            const initFocus = mount.querySelector(".season-tab-btn.active, .btn.blue, .btn.green, .tp-close-btn");
+            if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+          }
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(mount), 40);
         }
@@ -439,6 +480,9 @@
               '<button type="button" class="season-tab-btn ' + (isSel ? 'active' : '') + '" style="padding:4px 9px;font-size:11px" onclick="selectEpisodeCorrectionTmdbCandidateClient(\\'' + tc + '\\',' + Number(item.id) + ',\\'' + escJs(tName) + '\\')">' + (isSel ? '✓ Gewählt' : 'Auswählen') + '</button>' +
             '</div>';
           }).join("");
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
         } catch (e) {
           if (reqSeq !== epCorrSearchReqSeq) return;
           const liveResBox = document.getElementById("epCorrTmdbResultsBox");
@@ -648,6 +692,16 @@
               '</div>' +
             '</div>' +
           '</div>';
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          const initFocus = mount.querySelector(".btn.red") || mount.querySelector(".btn.amber, .tp-close-btn");
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+        }
       }
 
       let mediaReportSubmitInFlight = false;
@@ -824,6 +878,12 @@
         const st = activeEpisodeStoryState;
         if (!st) return;
         const mount = ensureSubModalMountClient();
+        const prevNavDir = (() => {
+          const cur = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl))
+            ? currentSpatialEl
+            : (document.activeElement && mount.contains(document.activeElement) ? document.activeElement : null);
+          return cur && cur.getAttribute ? (cur.getAttribute("data-ep-story-nav") || "") : "";
+        })();
         const epCode = 'S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0');
         const cachedList = Array.isArray(activeSeasonCacheEpisodes) ? activeSeasonCacheEpisodes : [];
         const curIdx = cachedList.findIndex(e => Number(e.episode_number) === Number(st.episode));
@@ -906,10 +966,10 @@
 
                   '<div style="display:flex;gap:6px;align-items:center">' +
                     (prevEp ? (
-                      '<button type="button" class="season-tab-btn" style="padding:5px 10px;font-size:11.5px" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(prevEp.episode_number) + '" data-epname="' + esc(prevEp.name || '') + '" onclick="openEpisodeStoryFromEl(this)" title="Vorherige Folge: ' + esc(prevEp.name || '') + '">◀ S' + String(st.season).padStart(2,'0') + 'E' + String(prevEp.episode_number).padStart(2,'0') + '</button>'
+                      '<button type="button" data-ep-story-nav="prev" class="season-tab-btn" style="padding:5px 10px;font-size:11.5px" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(prevEp.episode_number) + '" data-epname="' + esc(prevEp.name || '') + '" onclick="openEpisodeStoryFromEl(this)" title="Vorherige Folge: ' + esc(prevEp.name || '') + '">◀ S' + String(st.season).padStart(2,'0') + 'E' + String(prevEp.episode_number).padStart(2,'0') + '</button>'
                     ) : '') +
                     (nextEp ? (
-                      '<button type="button" class="season-tab-btn" style="padding:5px 10px;font-size:11.5px" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(nextEp.episode_number) + '" data-epname="' + esc(nextEp.name || '') + '" onclick="openEpisodeStoryFromEl(this)" title="Nächste Folge: ' + esc(nextEp.name || '') + '">S' + String(st.season).padStart(2,'0') + 'E' + String(nextEp.episode_number).padStart(2,'0') + ' ▶</button>'
+                      '<button type="button" data-ep-story-nav="next" class="season-tab-btn" style="padding:5px 10px;font-size:11.5px" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(nextEp.episode_number) + '" data-epname="' + esc(nextEp.name || '') + '" onclick="openEpisodeStoryFromEl(this)" title="Nächste Folge: ' + esc(nextEp.name || '') + '">S' + String(st.season).padStart(2,'0') + 'E' + String(nextEp.episode_number).padStart(2,'0') + ' ▶</button>'
                     ) : '') +
                   '</div>' +
                 '</div>' +
@@ -917,9 +977,18 @@
             '</div>' +
           '</div>';
 
-        const focusTarget = document.getElementById("epStoryPlayBtn") || document.getElementById("epStoryCloseBtn");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        const preferredNavBtn = prevNavDir
+          ? (mount.querySelector('[data-ep-story-nav="' + prevNavDir + '"]') || mount.querySelector('[data-ep-story-nav]'))
+          : null;
+        const focusTarget = preferredNavBtn || document.getElementById("epStoryPlayBtn") || document.getElementById("epStoryCloseBtn");
         if (focusTarget && typeof jumpSpatialFocus === "function") {
-          setTimeout(() => jumpSpatialFocus(focusTarget, false), 25);
+          setTimeout(() => { if (focusTarget.isConnected) jumpSpatialFocus(focusTarget, false); }, 25);
         }
       }
 
@@ -1041,6 +1110,9 @@
           const isMatch = hay.includes(q) || epNumStr === q.replace(/^e0*/i, "");
           row.style.display = isMatch ? "" : "none";
         });
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
       }
 
       function scrollToActiveProgressEpisodeClient() {
@@ -1297,6 +1369,10 @@
       }
 
       function clearWishlistSearchQuickClient() {
+        const wasOnClearBtn = Boolean(
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "wishlistSearchClearBtn") ||
+          (document.activeElement && document.activeElement.id === "wishlistSearchClearBtn")
+        );
         state.wlSearchQuery = "";
         const inp = document.getElementById("wishlistSearchInp");
         if (inp) {
@@ -1306,6 +1382,12 @@
         const clearBtn = document.getElementById("wishlistSearchClearBtn");
         if (clearBtn) clearBtn.style.display = "none";
         renderWishlistListItemsMountOnly();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (wasOnClearBtn && inp && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(inp, false, "left");
+        }
       }
 
       let wishlistFolderMutationInFlight = false;
@@ -1387,6 +1469,16 @@
               '</div>' +
             '</div>' +
           '</div>';
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          const initFocus = mount.querySelector(".btn.blue") || mount.querySelector(".submodal-box .btn");
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+        }
       }
 
       function getFilteredAndSortedWishlistItems() {
@@ -1479,6 +1571,7 @@
             '<span>Keine passenden Einträge in dieser Merklisten-Ansicht gefunden.</span>' +
             (hasSubFilter ? '<button type="button" class="btn danger" style="padding:4px 10px;font-size:11.5px" onclick="resetWishlistFiltersQuickClient()">↺ Filter zurücksetzen</button>' : '') +
           '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           return;
         }
 
@@ -1524,6 +1617,7 @@
           }).join("") + '</div>';
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(mount);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           return;
         }
 
@@ -1575,7 +1669,7 @@
             : '';
           return '<div class="ep-row" style="flex-direction:column;align-items:stretch">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<div style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
+              '<div class="ep-title" style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
                 (thumbUrl
                   ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
                   : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
@@ -1595,6 +1689,7 @@
         }).join("");
         unlockCatalogCoversLoadingClient(false);
         observeLazyCoversInContainerClient(mount);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
       }
 
       function toggleWishlistFoldersManager() {
@@ -1605,6 +1700,15 @@
       function renderWishlistViewDomOnly() {
         const root = document.getElementById("appRoot");
         if (!root) return;
+        const prevFocusEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && root.contains(currentSpatialEl))
+          ? currentSpatialEl
+          : (document.activeElement && root.contains(document.activeElement) ? document.activeElement : null);
+        const prevFocusMeta = prevFocusEl ? {
+          id: String(prevFocusEl.id || ""),
+          onclick: String(prevFocusEl.getAttribute && prevFocusEl.getAttribute("onclick") || ""),
+          onchange: String(prevFocusEl.getAttribute && prevFocusEl.getAttribute("onchange") || ""),
+          wasResetBtn: Boolean(prevFocusEl.getAttribute && String(prevFocusEl.getAttribute("onclick") || "").includes("resetWishlistFiltersQuickClient"))
+        } : null;
         const allItems = state.cachedWishlistItems || [];
         const folders = state.cachedWishlistFolders || [];
         const cur = state.wlFolder || "root";
@@ -1751,6 +1855,38 @@
         '</div>';
 
         renderWishlistListItemsMountOnly();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          let restoredEl = null;
+          if (prevFocusMeta) {
+            if (prevFocusMeta.id) {
+              restoredEl = document.getElementById(prevFocusMeta.id);
+            }
+            if (!restoredEl && prevFocusMeta.onclick) {
+              restoredEl = Array.from(root.querySelectorAll("button, [onclick]")).find(el => el.getAttribute("onclick") === prevFocusMeta.onclick) || null;
+            }
+            if (!restoredEl && prevFocusMeta.onchange) {
+              restoredEl = Array.from(root.querySelectorAll("select, input, [onchange]")).find(el => el.getAttribute("onchange") === prevFocusMeta.onchange) || null;
+            }
+            if (!restoredEl && prevFocusMeta.wasResetBtn) {
+              restoredEl = document.getElementById("wishlistSearchInp");
+            }
+            if (!restoredEl) {
+              restoredEl = root.querySelector(".chip-grid .btn.active") || root.querySelector("#wishlistItemsMount .card, #wishlistItemsMount .ep-title") || document.getElementById("wishlistSearchInp");
+            }
+            if (restoredEl) {
+              jumpSpatialFocus(restoredEl, false);
+            }
+          } else if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            const curStillConnected = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected);
+            if (!curStillConnected) {
+              const initWlEl = root.querySelector("#wishlistItemsMount .card, #wishlistItemsMount .ep-title") || root.querySelector(".chip-grid .btn.active") || document.getElementById("wishlistSearchInp");
+              if (initWlEl) jumpSpatialFocus(initWlEl, false);
+            }
+          }
+        }
       }
 
       let wishlistCacheLoadedAt = 0;

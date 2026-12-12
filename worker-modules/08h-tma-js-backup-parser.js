@@ -2171,7 +2171,12 @@
         if (pyEl) pyEl.textContent = snippets.pyCmd;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        if (typeof jumpSpatialFocus === "function" && (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())) {
+        const shouldAutoFocusModal = Boolean(
+          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient()) ||
+          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
+          (document.body && document.body.classList.contains("kb-nav-active"))
+        );
+        if (typeof jumpSpatialFocus === "function" && shouldAutoFocusModal) {
           setTimeout(() => {
             const closeBtn = document.getElementById("howToLargeJsonCloseBtn");
             if (closeBtn) jumpSpatialFocus(closeBtn, false);

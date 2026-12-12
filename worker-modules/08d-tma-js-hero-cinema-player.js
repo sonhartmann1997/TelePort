@@ -1869,9 +1869,20 @@
           syncHeroCinemaDockUiClient();
         }
         startHeroRotationTimer();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        const playBtnHero = document.getElementById("heroBtnPlay");
-        const trBtn = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
+        const isHeroBtnVis = (el) => Boolean(
+          el &&
+          el.isConnected &&
+          !el.disabled &&
+          el.style.display !== "none" &&
+          (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(el))
+        );
+        const trBtn = [
+          document.getElementById("heroBtnPlay"),
+          document.getElementById("heroBtnTrailer"),
+          document.getElementById("heroBtnDetails")
+        ].find(isHeroBtnVis) || null;
         if (trBtn && typeof jumpSpatialFocus === "function" && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
           jumpSpatialFocus(trBtn, false);
         }
@@ -2436,7 +2447,8 @@
         if (state.currentView === "settings") {
           const stHeroBtn = document.getElementById("settingsHeroToggleBtn");
           if (stHeroBtn) {
-            stHeroBtn.className = "btn " + (!state.heroHidden ? "blue" : "");
+            stHeroBtn.classList.add("btn");
+            stHeroBtn.classList.toggle("blue", !state.heroHidden);
             stHeroBtn.innerHTML = '<span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Empfehlungs-Slider auf der Startseite</span><b>' + (state.heroHidden ? 'AUSGEBLENDET' : 'SICHTBAR') + '</b>';
             if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
           }
@@ -3447,7 +3459,7 @@
               (isTranslated ? '🇬🇧 Original anzeigen' : '🌐 Auf Deutsch übersetzen') +
             '</button>'
           : '';
-        return '<div id="' + esc(boxId) + '" class="hero-desc expandable-desc-box" tabindex="0" role="button" aria-expanded="false" onclick="toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\');}">' +
+        return '<div id="' + esc(boxId) + '" class="hero-desc expandable-desc-box" tabindex="0" role="button" aria-expanded="false" onclick="toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\');}">' +
           '<div id="' + esc(textId) + '" class="expandable-desc-scroll" data-orig-overview="' + esc(rawOrigOverview) + '">' + esc(overviewText) + '</div>' +
           '<div class="desc-actions-row">' +
             '<span class="desc-expand-hint">▾ Mehr lesen</span>' +
@@ -3526,6 +3538,16 @@
           : '';
 
         requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
+        setTimeout(() => {
+          const heroDescNow = document.getElementById("heroDescEl");
+          if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
+        }, 160);
+        if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+          document.fonts.ready.then(() => {
+            const heroDescNow = document.getElementById("heroDescEl");
+            if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
+          }).catch(() => {});
+        }
         setTimeout(() => {
           scheduleHeroBackgroundVideoTeaserClient(false);
           verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
@@ -3948,6 +3970,9 @@
               activeDotFill.style.animation = "";
             }
 
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
             scheduleHeroBackgroundVideoTeaserClient(false);
 
             if (typeof window.refreshModalAndEpisodeMarquees === "function") {
@@ -3956,12 +3981,28 @@
             if (prevHeroFocusId === "dot") {
               const c = container.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]');
               if (c) setSpatialFocus(c, false);
+            } else if (
+              (prevHeroFocusId === "heroBtnPlay" && (!playBtnDom || playBtnDom.style.display === "none")) ||
+              (prevHeroFocusId === "heroDescTranslateBtn" && (!transBtn || transBtn.style.display === "none")) ||
+              prevHeroFocusId === "heroDescEl"
+            ) {
+              const fbHeroBtn =
+                (playBtnDom && playBtnDom.style.display !== "none" ? playBtnDom : null) ||
+                document.getElementById("heroBtnTrailer") ||
+                document.getElementById("heroBtnDetails") ||
+                document.getElementById("heroBtnWishlist");
+              if (fbHeroBtn && typeof setSpatialFocus === "function") {
+                setSpatialFocus(fbHeroBtn, false);
+              }
             }
             return;
           }
         }
 
         container.innerHTML = buildHeroBannerInnerHtml();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         const curHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (curHero) {
           const curHeroType = (curHero.typeCode === "m" || curHero.media_type === "movie") ? "m" : ((curHero.typeCode === "s" || curHero.media_type === "tv" || curHero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
@@ -3995,6 +4036,17 @@
         } else if (prevHeroFocusId === "dot") {
           const c = container.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]');
           if (c) setSpatialFocus(c, false);
+        } else if (prevHeroFocusId) {
+          const restoredHeroEl = document.getElementById(prevHeroFocusId);
+          if (restoredHeroEl && restoredHeroEl.style.display !== "none" && prevHeroFocusId !== "heroDescEl") {
+            setSpatialFocus(restoredHeroEl, false);
+          } else {
+            const fb =
+              (document.getElementById("heroBtnPlay") && document.getElementById("heroBtnPlay").style.display !== "none" ? document.getElementById("heroBtnPlay") : null) ||
+              document.getElementById("heroBtnTrailer") ||
+              document.getElementById("heroBtnDetails");
+            if (fb) setSpatialFocus(fb, false);
+          }
         }
       }
 
@@ -4227,6 +4279,9 @@
             trigBtn.setAttribute("aria-expanded", "true");
           }
           window._genreOverlayPrefX = null;
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           // Intelligenter Fokus-Sprung direkt auf das aktive Genre ("Alle Genres" bzw. gewähltes Genre) im soeben geöffneten Menü unten
           focusActiveSearchGenreOverlayChipClient();
           if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -4442,7 +4497,9 @@
         const sTab = document.getElementById("tabBtnSeries");
         const randBtn = document.getElementById("topRandomDiceBtn");
         if (mTab) {
-          mTab.className = "media-mode-tab " + (isMovie ? "active-movie" : "");
+          mTab.classList.add("media-mode-tab");
+          mTab.classList.toggle("active-movie", isMovie);
+          mTab.classList.remove("active-series");
           mTab.disabled = false;
           if (isMovie) {
             mTab.setAttribute("tabindex", "-1");
@@ -4457,7 +4514,9 @@
           }
         }
         if (sTab) {
-          sTab.className = "media-mode-tab " + (!isMovie ? "active-series" : "");
+          sTab.classList.add("media-mode-tab");
+          sTab.classList.toggle("active-series", !isMovie);
+          sTab.classList.remove("active-movie");
           sTab.disabled = false;
           if (!isMovie) {
             sTab.setAttribute("tabindex", "-1");
@@ -4471,11 +4530,25 @@
             sTab.title = "Zu Serien wechseln";
           }
         }
-        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && ((isMovie && currentSpatialEl === mTab) || (!isMovie && currentSpatialEl === sTab))) {
-          const otherTab = isMovie ? sTab : mTab;
-          if (otherTab && typeof setSpatialFocus === "function") {
-            setSpatialFocus(otherTab, false);
-          }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        const activeTabEl = isMovie ? mTab : sTab;
+        const otherTabEl = isMovie ? sTab : mTab;
+        const activeTabHadFocus = Boolean(
+          activeTabEl && (
+            (typeof currentSpatialEl !== "undefined" && currentSpatialEl === activeTabEl) ||
+            (
+              document.activeElement === activeTabEl &&
+              document.body &&
+              (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv")
+            )
+          )
+        );
+        if (activeTabHadFocus && otherTabEl && typeof setSpatialFocus === "function") {
+          setSpatialFocus(otherTabEl, false);
+        } else if (otherTabEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl === otherTabEl) {
+          otherTabEl.classList.add("spatial-focus");
         }
         if (randBtn) {
           randBtn.innerHTML = '🎲 <span class="rand-short-txt">' + (isMovie ? 'Zufalls-Film' : 'Zufalls-Serie') + '</span><span class="rand-long-txt"> (mit Filtern)</span>';
@@ -4488,10 +4561,40 @@
 
       function pushHistory(fn) { state.history.push(fn); }
       function goBack() {
+        const bodyOverlayIds = [
+          "tpWebCodecHintOverlay",
+          "tpWebStreamPlayerOverlay",
+          "tpMtprotoLoginModalOverlay",
+          "tpEmergencyVaultConfigOverlay",
+          "tpSecureContextGuardModal",
+          "tpBotNotStartedModal",
+          "tpVaultOpenBrowserModal",
+          "tpV1KeyringModalOverlay"
+        ];
+        for (let i = 0; i < bodyOverlayIds.length; i++) {
+          const ovId = bodyOverlayIds[i];
+          const ovEl = document.getElementById(ovId);
+          if (ovEl) {
+            if (ovId === "tpV1KeyringModalOverlay" && typeof closeTeleportV1KeyringModalClient === "function") {
+              closeTeleportV1KeyringModalClient(true);
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+              return;
+            }
+            const closeBtn = ovEl.querySelector("#tpWebCodecHintCloseBtn, #tpWebStreamCloseBtn, #tpWebStreamPlayerCloseBtn, #tpMtprotoCloseBtn, #tpEmergencyVaultCloseBtn, #tpBotNotStartedCloseBtn, #tpV1KeyringCloseBtn, .tp-close-btn, [data-close-modal='1']");
+            if (closeBtn && typeof closeBtn.click === "function") {
+              closeBtn.click();
+            } else {
+              ovEl.remove();
+            }
+            if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+            return;
+          }
+        }
         const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
         if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none" && typeof closeManualNoTmdbConfirmModalClient === "function") { closeManualNoTmdbConfirmModalClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("lightboxRoot")?.firstElementChild) { closeLightbox(); return; }
         if (document.getElementById("customDialogRoot")?.firstElementChild) { closeCustomDialog(null); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
+        if (document.getElementById("pageJumpModalRoot")?.firstElementChild && typeof closePageJumpModalClient === "function") { closePageJumpModalClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild && typeof closePersonSpotlightOverlayClient === "function") { closePersonSpotlightOverlayClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         if (document.getElementById("subModalOverlayRoot")?.firstElementChild && typeof closeSubModalOverlayClient === "function") { closeSubModalOverlayClient(); if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient(); return; }
         const sidebarDrawer = document.getElementById("filterSidebarDrawer");
@@ -4514,6 +4617,11 @@
           closeDetailModal();
           return;
         }
+        if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode") && typeof exitHeroForegroundTrailerModeClient === "function") {
+          exitHeroForegroundTrailerModeClient();
+          if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+          return;
+        }
         const elev = document.getElementById("tvQuickJumpElevator");
         if (elev && !elev.classList.contains("is-dismissed") && (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))) {
           if ((elev.classList.contains("has-subpanel") || state.rightMenuTab) && typeof closeRightMenuSubPanelClient === "function") {
@@ -4522,6 +4630,21 @@
           }
           if (typeof closeRightMenuOverlayClient === "function") {
             closeRightMenuOverlayClient(null, true);
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+              if (
+                typeof lastElevatorReturnEl !== "undefined" &&
+                lastElevatorReturnEl &&
+                document.body.contains(lastElevatorReturnEl) &&
+                (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastElevatorReturnEl)) &&
+                typeof setSpatialFocus === "function"
+              ) {
+                setSpatialFocus(lastElevatorReturnEl, true, "left");
+                lastElevatorReturnEl = null;
+              } else if (typeof focusFirstResultCard === "function") {
+                if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+                focusFirstResultCard(false);
+              }
+            }
             return;
           }
         }
@@ -4766,9 +4889,33 @@
       function closeAutocomplete() {
         activeAutocompleteIndex = -1;
         const box = document.getElementById("searchAutocompleteBox");
+        const focusWasInAc = Boolean(
+          box &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          box.contains(currentSpatialEl)
+        );
         if (box) {
           box.classList.remove("open");
           box.innerHTML = "";
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (focusWasInAc) {
+          const hasBlockingModal = Boolean(
+            document.getElementById("modalRoot")?.firstElementChild ||
+            document.getElementById("customDialogRoot")?.firstElementChild ||
+            document.getElementById("lightboxRoot")?.firstElementChild ||
+            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+          );
+          const inp = document.getElementById("searchInput");
+          if (!hasBlockingModal && inp && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(inp)) && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(inp, false, "up");
+          } else if (typeof currentSpatialEl !== "undefined") {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
         }
       }
 
@@ -5236,10 +5383,16 @@
         const isBlockedForRandomGesture = () => {
           if (wheelRandomLaunching) return true;
           if (!isCatalogOrSearchView()) return true;
+          if (typeof isAnySideMenuOpenClient === "function" && isAnySideMenuOpenClient()) return true;
+          if (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) return true;
+          if (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) return true;
           if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return true;
           if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return true;
           if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return true;
           if (document.querySelector(".detail-hero-stage.is-trailer-foreground-mode")) return true;
+          if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode")) return true;
+          if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return true;
+          if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return true;
           if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
           const modalRoot = document.getElementById("modalRoot");
           // Detailseite erlauben, andere Popups (Login, Korrektur etc.) weiterhin blockieren
