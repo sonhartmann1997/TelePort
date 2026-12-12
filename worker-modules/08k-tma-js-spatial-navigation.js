@@ -700,12 +700,17 @@
       let _spatialVisibleFocusablesCache = null;
       let _spatialVisibleFocusablesCacheTs = 0;
 
-      function invalidateSpatialTickRectCache() {
+      function invalidateSpatialVisibleFocusablesCache() {
+        _spatialVisibleFocusablesCache = null;
+        _spatialVisibleFocusablesCacheTs = 0;
         spatialTickRectCache = null;
         spatialTickRectCacheTs = 0;
         spatialTickRectCacheScrollY = -1;
-        _spatialVisibleFocusablesCache = null;
-        _spatialVisibleFocusablesCacheTs = 0;
+      }
+      window.invalidateSpatialVisibleFocusablesCache = invalidateSpatialVisibleFocusablesCache;
+
+      function invalidateSpatialTickRectCache() {
+        invalidateSpatialVisibleFocusablesCache();
       }
 
       function getVisibleFocusables() {
@@ -1683,7 +1688,11 @@
             if (typeof activeAutocompleteIndex !== "undefined") {
               activeAutocompleteIndex = idx;
             }
-            allAc.forEach((item, i) => item.classList.toggle("ac-kb-active", i === idx));
+            allAc.forEach((item, i) => {
+              const isAct = i === idx;
+              item.classList.toggle("ac-kb-active", isAct);
+              item.setAttribute("aria-selected", isAct ? "true" : "false");
+            });
           }
         }
         const parentCard = isCardSubElement(el) ? el.closest(".card") : null;
@@ -3291,6 +3300,10 @@
           const acItems = Array.from(document.querySelectorAll("#searchAutocompleteBox.open .ac-item")).filter(el => list.includes(el));
           const acIdx = acItems.indexOf(currentSpatialEl);
           if (dir === "down") {
+            if (acIdx === -1 && acItems.length > 0) {
+              setSpatialFocus(acItems[0], true, "down");
+              return;
+            }
             if (acIdx !== -1 && acIdx + 1 < acItems.length) {
               setSpatialFocus(acItems[acIdx + 1], true, "down");
               return;
@@ -3313,7 +3326,13 @@
             if (sInp && list.includes(sInp)) {
               if (typeof setAutocompleteHighlightIndexClient === "function") setAutocompleteHighlightIndexClient(-1);
               setSpatialFocus(sInp, true, "up");
-              try { sInp.focus(); } catch (e) {}
+              const isTvNoKbPop = Boolean(
+                (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
+                (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+              );
+              if (!isTvNoKbPop) {
+                try { sInp.focus({ preventScroll: true }); } catch (e) { try { sInp.focus(); } catch (e2) {} }
+              }
               return;
             }
           }
@@ -5759,12 +5778,21 @@
             ev.preventDefault();
             return;
           }
+          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) {
+            if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
+            closeAutocomplete();
+            markJsBackHandled();
+            ev.preventDefault();
+            return;
+          }
           if (isSearchInpFocused) {
-            if (typeof clearSearchInput === "function") {
-              clearSearchInput();
-            } else {
-              if (activeEl) activeEl.value = "";
-              if (typeof closeAutocomplete === "function") closeAutocomplete();
+            if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
+            if (!state.isSearchMode && activeEl && String(activeEl.value || "").trim()) {
+              if (typeof clearSearchInput === "function") {
+                clearSearchInput();
+              } else {
+                activeEl.value = "";
+              }
             }
             if (typeof clearSearchBarFocusStateClient === "function") {
               clearSearchBarFocusStateClient(true, true);
@@ -5772,12 +5800,6 @@
               collapseMobileSearchBarClient(null);
             }
             if (activeEl && typeof activeEl.blur === "function") activeEl.blur();
-            markJsBackHandled();
-            ev.preventDefault();
-            return;
-          }
-          if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) {
-            closeAutocomplete();
             markJsBackHandled();
             ev.preventDefault();
             return;
@@ -9350,6 +9372,17 @@
                 closeCustomDialog(null);
               } else {
                 dialogRoot.innerHTML = "";
+              }
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const pageJumpRoot = document.getElementById("pageJumpModalRoot");
+            if (pageJumpRoot && pageJumpRoot.firstElementChild) {
+              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+              if (typeof closePageJumpModalClient === "function") {
+                closePageJumpModalClient();
+              } else {
+                pageJumpRoot.innerHTML = "";
               }
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();

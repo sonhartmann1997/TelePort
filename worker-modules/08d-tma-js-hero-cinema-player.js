@@ -3523,7 +3523,7 @@
 
         const thumbsNavHtml = state.heroSlides.length > 1
           ? '<div class="hero-dots-nav">' +
-              '<button type="button" id="heroPrevArrowBtn" class="hero-circle-arrow" onclick="setHeroSlideIndex(' + (state.heroIndex - 1) + ')" title="Vorheriges Highlight (Pfeiltaste Links)">‹</button>' +
+              '<button type="button" id="heroPrevArrowBtn" class="hero-circle-arrow" onclick="setHeroSlideIndex(' + (state.heroIndex - 1) + ')" title="Vorheriges Highlight (Pfeiltaste Links)" aria-label="Vorheriges Highlight"><svg class="ui-ico" style="width:15px;height:15px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div class="hero-dots-track">' +
                 state.heroSlides.map((sl, i) => {
                   const slTitle = String(sl.title || sl.name || "");
@@ -3533,7 +3533,7 @@
                   '</button>';
                 }).join("") +
               '</div>' +
-              '<button type="button" id="heroNextArrowBtn" class="hero-circle-arrow" onclick="setHeroSlideIndex(' + (state.heroIndex + 1) + ')" title="Nächstes Highlight (Pfeiltaste Rechts)">›</button>' +
+              '<button type="button" id="heroNextArrowBtn" class="hero-circle-arrow" onclick="setHeroSlideIndex(' + (state.heroIndex + 1) + ')" title="Nächstes Highlight (Pfeiltaste Rechts)" aria-label="Nächstes Highlight"><svg class="ui-ico" style="width:15px;height:15px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>'
           : '';
 
@@ -4078,7 +4078,9 @@
           sel.value = curGenreId;
         }
         if (trigIcon) {
-          trigIcon.innerHTML = '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>';
+          trigIcon.innerHTML = (curGenreId !== "all" && activeName && activeName !== "Alle Genres" && typeof getGenreIconSvgClient === "function")
+            ? getGenreIconSvgClient(activeName)
+            : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>';
         }
         if (trigLabel) trigLabel.textContent = activeName;
         const quickResetEl = document.getElementById("searchGenreQuickResetBtn");
@@ -4094,7 +4096,8 @@
           const prevSpatial = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlayEl.contains(currentSpatialEl)) ? currentSpatialEl : null;
           const prevGenreVal = prevSpatial && prevSpatial.getAttribute ? prevSpatial.getAttribute("data-genre-val") : null;
           const prevMediaType = prevSpatial && prevSpatial.getAttribute ? prevSpatial.getAttribute("data-genre-media-type") : null;
-          const prevWasClose = Boolean(prevSpatial && prevSpatial.classList && prevSpatial.classList.contains("genre-overlay-close-btn"));
+          const prevWasReset = Boolean(prevSpatial && prevSpatial.classList && prevSpatial.classList.contains("genre-overlay-reset-btn"));
+          const prevWasClose = Boolean(prevSpatial && prevSpatial.classList && prevSpatial.classList.contains("genre-overlay-close-btn") && !prevWasReset);
           renderSearchGenreDropdownOverlayContent();
           if (prevSpatial) {
             let restoreTarget = null;
@@ -4102,8 +4105,10 @@
               restoreTarget = overlayEl.querySelector('.genre-overlay-chip[data-genre-val="' + prevGenreVal + '"]');
             } else if (prevMediaType !== null) {
               restoreTarget = overlayEl.querySelector('.genre-overlay-type-btn[data-genre-media-type="' + prevMediaType + '"]');
+            } else if (prevWasReset) {
+              restoreTarget = overlayEl.querySelector(".genre-overlay-reset-btn") || overlayEl.querySelector(".genre-overlay-close-btn:not(.genre-overlay-reset-btn)");
             } else if (prevWasClose) {
-              restoreTarget = overlayEl.querySelector(".genre-overlay-close-btn");
+              restoreTarget = overlayEl.querySelector(".genre-overlay-close-btn:not(.genre-overlay-reset-btn)");
             }
             focusActiveSearchGenreOverlayChipClient(restoreTarget);
           }
@@ -4227,10 +4232,16 @@
           ? state.genres
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const curGenreId = String(state.genreId || "all");
+        const gEntries = Object.entries(gMap || {});
+        const renderSig = (isMovie ? "m" : "s") + "|" + curGenreId + "|" + gEntries.map(([gName, gId]) => String(gId) + ":" + gName).join(",");
+        if (overlayEl.dataset.genreRenderSig === renderSig && overlayEl.firstElementChild) {
+          return;
+        }
+        overlayEl.dataset.genreRenderSig = renderSig;
         let chipsHtml = '<button type="button" class="genre-overlay-chip ' + (curGenreId === "all" ? "active" : "") + '" data-genre-val="all" onclick="selectGenreFromSearchOverlay(\\'all\\')">' +
           '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg><span>Alle Genres</span>' +
         '</button>';
-        Object.entries(gMap || {}).forEach(([gName, gId]) => {
+        gEntries.forEach(([gName, gId]) => {
           const idStr = String(gId);
           chipsHtml += '<button type="button" class="genre-overlay-chip ' + (curGenreId === idStr ? "active" : "") + '" data-genre-val="' + esc(idStr) + '" onclick="selectGenreFromSearchOverlay(\\'' + escJs(idStr) + '\\')">' +
             getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>' +
@@ -4246,7 +4257,7 @@
               '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:8px">' +
-              (curGenreId !== "all" ? '<button type="button" class="genre-overlay-close-btn" style="border-color:rgba(56,189,248,0.45);color:#7dd3fc" onclick="selectGenreFromSearchOverlay(\\'all\\')" title="Genre-Filter zurücksetzen">↺ Alle</button>' : '') +
+              (curGenreId !== "all" ? '<button type="button" class="genre-overlay-close-btn genre-overlay-reset-btn" onclick="selectGenreFromSearchOverlay(\\'all\\')" title="Genre-Filter zurücksetzen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Alle</span></button>' : '') +
               '<button type="button" class="btn close-slate tp-close-btn is-compact genre-overlay-close-btn" onclick="closeSearchGenreDropdownOverlay(true)" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
@@ -4334,11 +4345,17 @@
         }
       }
 
+      function isCompactMobileSearchViewportClient() {
+        const w = window.innerWidth || 1024;
+        const h = window.innerHeight || 768;
+        return w <= 760 || (w <= 960 && h <= 500);
+      }
+
       function selectGenreFromSearchOverlay(genreVal) {
         triggerTmaHapticClient("selection");
         const hadAutoFocus = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
         const inp = document.getElementById("searchInput");
-        const willCollapseMobileSearch = Boolean((window.innerWidth || 1024) <= 760 && (!inp || !inp.value.trim()));
+        const willCollapseMobileSearch = Boolean(isCompactMobileSearchViewportClient() && (!inp || !inp.value.trim()));
         if (willCollapseMobileSearch) {
           collapseMobileSearchBarClient();
           if (hadAutoFocus && typeof focusFirstResultCard === "function") {
@@ -4352,7 +4369,7 @@
 
       function expandMobileSearchBarClient(focusInput = true) {
         const hdr = document.getElementById("topUnifiedBar") || document.querySelector("header");
-        if (hdr && (window.innerWidth || 1024) <= 760) {
+        if (hdr && isCompactMobileSearchViewportClient()) {
           if (!hdr.classList.contains("mobile-search-expanded")) {
             triggerTmaHapticClient("light");
           }
@@ -4455,7 +4472,7 @@
 
       async function onSearchGenreSelectChange(genreVal) {
         const val = String(genreVal || "all");
-        state.genreId = val;
+        const prevGenreId = String(state.genreId || "all");
         const isMovie = state.type !== "s";
         const gMap = (state.genres && Object.keys(state.genres).length > 0)
           ? state.genres
@@ -4463,7 +4480,26 @@
         const foundEntry = Object.entries(gMap || {}).find(([, id]) => String(id) === val);
         const gName = foundEntry ? foundEntry[0] : "";
         const s = state.settings || (state.settings = {});
-        if (gName && Array.isArray(s.excludedGenres) && s.excludedGenres.includes(gName)) {
+        const hadExcludedGenre = Boolean(gName && Array.isArray(s.excludedGenres) && s.excludedGenres.includes(gName));
+        const isAlreadyExactSameState = !hadExcludedGenre && prevGenreId === val && (
+          (state.isSearchMode && state.searchQuery)
+            ? (gName
+                ? (s.filtersActive !== false && Array.isArray(s.includedGenres) && s.includedGenres.length === 1 && s.includedGenres[0] === gName)
+                : (!Array.isArray(s.includedGenres) || s.includedGenres.length === 0))
+            : (
+                (!state.currentView || state.currentView === "discover") &&
+                !state.currentCompanyId &&
+                !state.currentCollectionId &&
+                !state.currentUniverseId &&
+                !state.currentPersonId
+              )
+        );
+        if (isAlreadyExactSameState) {
+          syncSearchGenreSelectDom();
+          return;
+        }
+        state.genreId = val;
+        if (hadExcludedGenre) {
           s.excludedGenres = s.excludedGenres.filter(x => x !== gName);
           try {
             localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
@@ -4493,6 +4529,14 @@
 
       function updateMediaModeIndicatorDom() {
         const isMovie = state.type !== "s";
+        const isCleanCatalogView = Boolean(
+          !state.isSearchMode &&
+          (!state.currentView || state.currentView === "discover") &&
+          !state.currentCompanyId &&
+          (!state.genreId || state.genreId === "all")
+        );
+        const lockMovieTab = isMovie && isCleanCatalogView;
+        const lockSeriesTab = !isMovie && isCleanCatalogView;
         const mTab = document.getElementById("tabBtnMovies");
         const sTab = document.getElementById("tabBtnSeries");
         const randBtn = document.getElementById("topRandomDiceBtn");
@@ -4501,7 +4545,7 @@
           mTab.classList.toggle("active-movie", isMovie);
           mTab.classList.remove("active-series");
           mTab.disabled = false;
-          if (isMovie) {
+          if (lockMovieTab) {
             mTab.setAttribute("tabindex", "-1");
             mTab.setAttribute("aria-current", "page");
             mTab.setAttribute("aria-disabled", "true");
@@ -4510,7 +4554,7 @@
             mTab.removeAttribute("tabindex");
             mTab.removeAttribute("aria-current");
             mTab.removeAttribute("aria-disabled");
-            mTab.title = "Zu Filme wechseln";
+            mTab.title = isMovie ? "Zum Filme-Katalog zurückkehren" : "Zu Filme wechseln";
           }
         }
         if (sTab) {
@@ -4518,7 +4562,7 @@
           sTab.classList.toggle("active-series", !isMovie);
           sTab.classList.remove("active-movie");
           sTab.disabled = false;
-          if (!isMovie) {
+          if (lockSeriesTab) {
             sTab.setAttribute("tabindex", "-1");
             sTab.setAttribute("aria-current", "page");
             sTab.setAttribute("aria-disabled", "true");
@@ -4527,25 +4571,25 @@
             sTab.removeAttribute("tabindex");
             sTab.removeAttribute("aria-current");
             sTab.removeAttribute("aria-disabled");
-            sTab.title = "Zu Serien wechseln";
+            sTab.title = !isMovie ? "Zum Serien-Katalog zurückkehren" : "Zu Serien wechseln";
           }
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        const activeTabEl = isMovie ? mTab : sTab;
+        const lockedTabEl = lockMovieTab ? mTab : (lockSeriesTab ? sTab : null);
         const otherTabEl = isMovie ? sTab : mTab;
-        const activeTabHadFocus = Boolean(
-          activeTabEl && (
-            (typeof currentSpatialEl !== "undefined" && currentSpatialEl === activeTabEl) ||
+        const lockedTabHadFocus = Boolean(
+          lockedTabEl && (
+            (typeof currentSpatialEl !== "undefined" && currentSpatialEl === lockedTabEl) ||
             (
-              document.activeElement === activeTabEl &&
+              document.activeElement === lockedTabEl &&
               document.body &&
               (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv")
             )
           )
         );
-        if (activeTabHadFocus && otherTabEl && typeof setSpatialFocus === "function") {
+        if (lockedTabHadFocus && otherTabEl && typeof setSpatialFocus === "function") {
           setSpatialFocus(otherTabEl, false);
         } else if (otherTabEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl === otherTabEl) {
           otherTabEl.classList.add("spatial-focus");
@@ -4779,7 +4823,40 @@
         }
       }
 
+      function cancelPendingLiveSearchClient() {
+        if (typeof liveSearchDebounceTimer !== "undefined" && liveSearchDebounceTimer) {
+          clearTimeout(liveSearchDebounceTimer);
+          liveSearchDebounceTimer = null;
+        }
+        if (typeof liveSearchAbortCtrl !== "undefined" && liveSearchAbortCtrl) {
+          try { liveSearchAbortCtrl.abort(); } catch (_e) {}
+          liveSearchAbortCtrl = null;
+        }
+        if (typeof liveSearchReqSeq === "number") {
+          ++liveSearchReqSeq;
+        }
+      }
+
+      function onSearchSubmitBtnClickClient() {
+        const inp = document.getElementById("searchInput");
+        const q = inp ? inp.value.trim() : "";
+        if (!q) {
+          closeSearchGenreDropdownOverlay();
+          closeAutocomplete();
+          expandMobileSearchBarClient(true);
+          if (inp && typeof inp.focus === "function") {
+            try { inp.focus({ preventScroll: true }); } catch (_e) { inp.focus(); }
+          }
+          return;
+        }
+        cancelPendingLiveSearchClient();
+        closeSearchGenreDropdownOverlay();
+        closeAutocomplete();
+        runSearch();
+      }
+
       function clearSearchInput() {
+        cancelPendingLiveSearchClient();
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
@@ -4797,28 +4874,46 @@
 
       let lastAutocompleteResponseCache = null;
       let lastAutocompleteQueryCache = "";
+      let lastLiveAutocompleteAppliedKey = "";
       const liveAutocompleteCache = new Map();
       const LIVE_AUTOCOMPLETE_CACHE_MAX = 20;
       const LIVE_AUTOCOMPLETE_TTL_MS = 300000;
       let liveSearchAbortCtrl = null;
       let activeAutocompleteIndex = -1;
 
+      function normalizeSearchQueryTextClient(rawQ) {
+        return String(rawQ || "").trim().replace(/\\s+/g, " ");
+      }
+
       function buildLiveSearchUrlClient(q) {
+        const cleanQ = normalizeSearchQueryTextClient(q);
         const curScope = state.searchScope || "all";
+        const isExistingSameQuery = Boolean(
+          state.isSearchMode &&
+          normalizeSearchQueryTextClient(state.searchQuery).toLowerCase() === cleanQ.toLowerCase()
+        );
+        const liveSort = isExistingSameQuery ? (state.sort || "default") : "default";
         return (
-          API_BASE + "/search?q=" + encodeURIComponent(q) +
+          API_BASE + "/search?q=" + encodeURIComponent(cleanQ) +
           "&scope=" + encodeURIComponent(curScope) +
-          "&sort=" + encodeURIComponent(state.sort) +
+          "&sort=" + encodeURIComponent(liveSort) +
           "&page=1&bypass=0"
         );
       }
 
       function buildLiveSearchCacheKeyClient(liveUrl) {
+        const normalizedUrl = String(liveUrl || "").replace(/([?&]q=)([^&]*)/, (_, prefix, val) => {
+          try {
+            return prefix + encodeURIComponent(decodeURIComponent(val).toLowerCase());
+          } catch (_e) {
+            return prefix + String(val || "").toLowerCase();
+          }
+        });
         if (typeof buildBrowserApiCacheKeyClient === "function") {
-          return buildBrowserApiCacheKeyClient(liveUrl);
+          return buildBrowserApiCacheKeyClient(normalizedUrl);
         }
         const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip" : "std";
-        return String(liveUrl || "") + "::" + vipTag + "::" + (state.settings?.onlyVipStreams ? "ov1" : "ov0");
+        return normalizedUrl + "::" + vipTag + "::" + (state.settings?.onlyVipStreams ? "ov1" : "ov0");
       }
 
       function onSearchInputFocus() {
@@ -4832,13 +4927,52 @@
         const bar = document.querySelector("#topUnifiedBar .search-bar");
         if (bar) bar.classList.add("is-search-focused");
         const inp = document.getElementById("searchInput");
-        const val = (inp ? inp.value : "").trim();
+        const val = normalizeSearchQueryTextClient(inp ? inp.value : "");
         const box = document.getElementById("searchAutocompleteBox");
         if (val && val.length >= 2 && box && !box.classList.contains("open")) {
-          const liveKey = buildLiveSearchCacheKeyClient(buildLiveSearchUrlClient(val));
+          if (state._v1OnlyDiscoverMode) {
+            const localOnlyRes = mergeLiveSearchResponseWithTelePortV1Client(val, {
+              ok: true,
+              items: [],
+              collections: [],
+              universes: [],
+              persons: [],
+              studios: [],
+              totalPages: 1,
+              hasMore: false
+            });
+            if (localOnlyRes && Array.isArray(localOnlyRes.items) && localOnlyRes.items.length > 0) {
+              renderAutocompleteSuggestions(val, localOnlyRes);
+            }
+            return;
+          }
+          const liveUrl = buildLiveSearchUrlClient(val);
+          const liveKey = buildLiveSearchCacheKeyClient(liveUrl);
           const cachedAc = liveAutocompleteCache.get(liveKey);
           if (cachedAc && cachedAc.data && (Date.now() - cachedAc.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
             renderAutocompleteSuggestions(val, mergeLiveSearchResponseWithTelePortV1Client(val, cachedAc.data));
+          } else if (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(liveUrl)) {
+            const focusSeq = ++liveSearchReqSeq;
+            apiFetchJson(liveUrl).then((res) => {
+              if (focusSeq !== liveSearchReqSeq || !res || !res.ok) return;
+              const curInp = document.getElementById("searchInput");
+              const curBox = document.getElementById("searchAutocompleteBox");
+              if (!curInp || normalizeSearchQueryTextClient(curInp.value) !== val) return;
+              const activeEl = document.activeElement;
+              if (activeEl !== curInp && !(activeEl && activeEl.closest && activeEl.closest("#searchAutocompleteBox"))) return;
+              if (liveAutocompleteCache.has(liveKey)) {
+                liveAutocompleteCache.delete(liveKey);
+              } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+                const oldestKey = liveAutocompleteCache.keys().next().value;
+                if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+              }
+              liveAutocompleteCache.set(liveKey, { ts: Date.now(), data: res });
+              lastAutocompleteResponseCache = res;
+              lastAutocompleteQueryCache = liveKey;
+              if (curBox && !curBox.classList.contains("open")) {
+                renderAutocompleteSuggestions(val, mergeLiveSearchResponseWithTelePortV1Client(val, res));
+              }
+            }).catch(() => {});
           }
         }
       }
@@ -4888,6 +5022,7 @@
 
       function closeAutocomplete() {
         activeAutocompleteIndex = -1;
+        lastLiveAutocompleteAppliedKey = "";
         const box = document.getElementById("searchAutocompleteBox");
         const focusWasInAc = Boolean(
           box &&
@@ -4899,6 +5034,8 @@
           box.classList.remove("open");
           box.innerHTML = "";
         }
+        const searchInpAriaEl = document.getElementById("searchInput");
+        if (searchInpAriaEl) searchInpAriaEl.setAttribute("aria-expanded", "false");
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -4937,6 +5074,7 @@
           const isAct = idx === activeAutocompleteIndex;
           el.classList.toggle("ac-kb-active", isAct);
           el.classList.toggle("spatial-focus", isAct);
+          el.setAttribute("aria-selected", isAct ? "true" : "false");
           if (isAct && typeof window._trackSpatialFocusEl === "function") {
             window._trackSpatialFocusEl(el);
           }
@@ -4950,6 +5088,10 @@
             try { targetEl.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) {}
           }
           return targetEl;
+        }
+        const searchInpEl = document.getElementById("searchInput");
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl)) {
+          currentSpatialEl = searchInpEl || null;
         }
         return null;
       }
@@ -5774,14 +5916,15 @@
       }
 
       function onSearchInputKeyDownClient(event, inpEl) {
-        if (!event) return;
+        if (!event || event.isComposing || event.keyCode === 229) return;
         const box = document.getElementById("searchAutocompleteBox");
         const isAcOpen = Boolean(box && box.classList.contains("open"));
+        const isDownKey = event.key === "ArrowDown" || event.key === "Down" || event.keyCode === 40 || event.keyCode === 20;
         const isUpKey = event.key === "ArrowUp" || event.key === "Up" || event.keyCode === 38 || event.keyCode === 19;
         if (!isUpKey) {
           resetSearchArrowUpArmClient();
         }
-        if (event.key === "ArrowDown" && isAcOpen) {
+        if (isDownKey && isAcOpen) {
           const items = Array.from(box.querySelectorAll(".ac-item"));
           if (items.length > 0) {
             event.preventDefault();
@@ -5813,21 +5956,34 @@
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          if (typeof clearSearchInput === "function") {
-            clearSearchInput();
-          } else {
-            if (inpEl) inpEl.value = "";
+          cancelPendingLiveSearchClient();
+          if (isAcOpen) {
             closeAutocomplete();
+            return;
+          }
+          const genreOverlayEl = document.getElementById("searchGenreDropdownOverlay");
+          if (genreOverlayEl && genreOverlayEl.classList.contains("open")) {
+            closeSearchGenreDropdownOverlay(false);
+            return;
+          }
+          if (!state.isSearchMode && inpEl && inpEl.value.trim()) {
+            if (typeof clearSearchInput === "function") {
+              clearSearchInput();
+            } else {
+              inpEl.value = "";
+              updateSearchClearBtnVisibility();
+            }
           }
           if (typeof collapseMobileSearchBarClient === "function") {
-            collapseMobileSearchBarClient(true);
+            collapseMobileSearchBarClient(null);
           }
           if (inpEl && typeof inpEl.blur === "function") {
             inpEl.blur();
           }
           return;
         }
-        if (event.key === "Enter") {
+        const isConfirmEnterKey = event.key === "Enter" || event.key === "Select" || event.keyCode === 23;
+        if (isConfirmEnterKey) {
           event.preventDefault();
           event.stopPropagation();
           if (isAcOpen) {
@@ -5840,6 +5996,7 @@
               return;
             }
           }
+          cancelPendingLiveSearchClient();
           closeSearchGenreDropdownOverlay();
           closeAutocomplete();
           if (inpEl && typeof inpEl.blur === "function") inpEl.blur();
@@ -5873,11 +6030,18 @@
         state.searchEntitiesExpanded = !state.searchEntitiesExpanded;
         const box = document.getElementById("searchDetectedEntitiesBody");
         const iconEl = document.getElementById("searchDetectedEntitiesToggleIcon") || document.getElementById("searchDetectedEntitiesChevron");
+        const toggleBtn = document.getElementById("searchDetectedEntitiesToggleBtn");
         if (box) {
           box.style.display = state.searchEntitiesExpanded ? "flex" : "none";
         }
+        if (toggleBtn) {
+          toggleBtn.setAttribute("aria-expanded", state.searchEntitiesExpanded ? "true" : "false");
+        }
         if (iconEl) {
-          iconEl.textContent = state.searchEntitiesExpanded ? "Ausblenden ▴" : "Anzeigen ▾";
+          iconEl.textContent = state.searchEntitiesExpanded ? "Ausblenden" : "Anzeigen";
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
         }
       }
 
@@ -5931,12 +6095,20 @@
       function applyLiveSearchResultClient(q, res) {
         if (!res || !res.ok) return;
         const mergedRes = mergeLiveSearchResponseWithTelePortV1Client(q, res);
+        renderAutocompleteSuggestions(q, mergedRes);
+        // Auf Android TV / Fire TV (Low-End GPU/CPU) während des Tippens kein schweres Voll-Grid-Rerender im Hintergrund ausführen!
+        const isTvLiveMode = Boolean(
+          (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
+          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+        );
+        if (isTvLiveMode) {
+          return;
+        }
         state.searchMatchedCollections = mergedRes.collections || [];
         state.searchMatchedUniverses = mergedRes.universes || [];
         state.searchMatchedPersons = mergedRes.persons || [];
         state.searchMatchedStudios = mergedRes.studios || [];
         state.searchEntitiesExpanded = false;
-        renderAutocompleteSuggestions(q, mergedRes);
         // Live-Ergebnisse direkt aktualisieren & alte Ansichts-IDs (Collection/Universe/Person/Studio) sauber zurücksetzen!
         const wasNonDiscoverView = state.currentView !== "discover" || Boolean(state.currentCollectionId || state.currentUniverseId || state.currentPersonId || state.currentCompanyId);
         state.currentView = "discover";
@@ -5961,6 +6133,7 @@
         state.filtersCollapsedInSearch = false;
         state.items = mergedRes.items || [];
         state.totalResults = Math.max(state.items.length, Number(mergedRes.totalResults) || state.items.length);
+        updateMediaModeIndicatorDom();
         renderDiscover("🔍 Live-Suche: " + q);
         if (typeof window.notifyTvSyncViewChangedClient === "function") {
           window.notifyTvSyncViewChangedClient("search", { debounced: true });
@@ -5969,7 +6142,7 @@
 
       function onSearchInputLive(rawVal) {
         updateSearchClearBtnVisibility();
-        const q = String(rawVal || "").trim();
+        const q = normalizeSearchQueryTextClient(rawVal);
         state.searchFocused = true;
         if (liveSearchDebounceTimer) clearTimeout(liveSearchDebounceTimer);
         if (liveSearchAbortCtrl) {
@@ -5977,6 +6150,7 @@
           liveSearchAbortCtrl = null;
         }
         if (!q || q.length < 2) {
+          lastLiveAutocompleteAppliedKey = "";
           if (!q) {
             lastAutocompleteResponseCache = null;
             lastAutocompleteQueryCache = "";
@@ -5984,25 +6158,98 @@
           closeAutocomplete();
           return;
         }
+        const acBoxOpenNow = Boolean(document.getElementById("searchAutocompleteBox")?.classList.contains("open"));
+        // 0-Worker-Offline-Modus: sofort lokal im V1-Katalog suchen, 0 Worker-Requests!
+        if (state._v1OnlyDiscoverMode) {
+          const v1OnlyKey = "v1::" + q.toLowerCase();
+          if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === v1OnlyKey) {
+            return;
+          }
+          const localOnlyRes = mergeLiveSearchResponseWithTelePortV1Client(q, {
+            ok: true,
+            items: [],
+            collections: [],
+            universes: [],
+            persons: [],
+            studios: [],
+            totalPages: 1,
+            hasMore: false
+          });
+          if (localOnlyRes && Array.isArray(localOnlyRes.items) && localOnlyRes.items.length > 0) {
+            lastLiveAutocompleteAppliedKey = v1OnlyKey;
+            applyLiveSearchResultClient(q, localOnlyRes);
+          } else {
+            closeAutocomplete();
+          }
+          return;
+        }
         const liveUrl = buildLiveSearchUrlClient(q);
         const cacheKey = buildLiveSearchCacheKeyClient(liveUrl);
+        // Trailing-Spaces / identische normalisierte Query nicht doppelt rendern, solange Autocomplete bereits offen ist
+        if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === cacheKey) {
+          return;
+        }
         const cachedAc = liveAutocompleteCache.get(cacheKey);
         if (cachedAc && cachedAc.data && (Date.now() - cachedAc.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
           liveAutocompleteCache.delete(cacheKey);
           liveAutocompleteCache.set(cacheKey, cachedAc);
           lastAutocompleteResponseCache = cachedAc.data;
           lastAutocompleteQueryCache = cacheKey;
+          lastLiveAutocompleteAppliedKey = cacheKey;
           applyLiveSearchResultClient(q, cachedAc.data);
           return;
         }
+        // 0ms-Schnellpfad: Wenn der globale Browser-API-Cache die Suchanfrage bereits frisch im RAM hat, ohne Debounce & ohne Worker-Request anzeigen
+        if (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(liveUrl)) {
+          const fastSeq = ++liveSearchReqSeq;
+          apiFetchJson(liveUrl).then((res) => {
+            if (fastSeq !== liveSearchReqSeq || !res || !res.ok) return;
+            const curInp = document.getElementById("searchInput");
+            if (!curInp || normalizeSearchQueryTextClient(curInp.value) !== q) return;
+            const activeEl = document.activeElement;
+            if (activeEl !== curInp && !(activeEl && activeEl.closest && activeEl.closest("#searchAutocompleteBox"))) return;
+            if (liveAutocompleteCache.has(cacheKey)) {
+              liveAutocompleteCache.delete(cacheKey);
+            } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+              const oldestKey = liveAutocompleteCache.keys().next().value;
+              if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+            }
+            liveAutocompleteCache.set(cacheKey, { ts: Date.now(), data: res });
+            lastAutocompleteResponseCache = res;
+            lastAutocompleteQueryCache = cacheKey;
+            lastLiveAutocompleteAppliedKey = cacheKey;
+            applyLiveSearchResultClient(q, res);
+          }).catch(() => {});
+          return;
+        }
         const mySeq = ++liveSearchReqSeq;
-        const isTvSearchLive = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
-        const debounceMs = isTvSearchLive ? 420 : 360;
+        const isTvSearchLive = Boolean(
+          (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
+          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+        );
+        // Cloudflare-Free-Worker schonen: längerer Debounce bei 2-Zeichen-Präfixen und TV-On-Screen-Tastaturen
+        const debounceMs = q.length < 3
+          ? (isTvSearchLive ? 850 : 650)
+          : (isTvSearchLive ? 680 : 480);
         liveSearchDebounceTimer = setTimeout(async () => {
           const ctrl = typeof AbortController === "function" ? new AbortController() : null;
           liveSearchAbortCtrl = ctrl;
+          const isLiveQueryStillCurrent = () => {
+            if (mySeq !== liveSearchReqSeq || (ctrl && ctrl.signal.aborted)) return false;
+            const curInp = document.getElementById("searchInput");
+            const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
+            if (curVal !== q) return false;
+            const activeEl = document.activeElement;
+            const isSearchActive = Boolean(
+              curInp && (
+                activeEl === curInp ||
+                (activeEl && activeEl.closest && activeEl.closest("#searchAutocompleteBox"))
+              )
+            );
+            return isSearchActive;
+          };
           const tryLocalV1LiveFallback = () => {
-            if (mySeq !== liveSearchReqSeq || (ctrl && ctrl.signal.aborted)) return;
+            if (!isLiveQueryStillCurrent()) return;
             const fallbackRes = mergeLiveSearchResponseWithTelePortV1Client(q, {
               ok: true,
               items: [],
@@ -6014,12 +6261,13 @@
               hasMore: false
             });
             if (fallbackRes && Array.isArray(fallbackRes.items) && fallbackRes.items.length > 0) {
+              lastLiveAutocompleteAppliedKey = cacheKey;
               applyLiveSearchResultClient(q, fallbackRes);
             }
           };
           try {
             const res = await apiFetchJson(liveUrl, ctrl ? { signal: ctrl.signal } : {});
-            if (mySeq !== liveSearchReqSeq || (ctrl && ctrl.signal.aborted)) return;
+            if (!isLiveQueryStillCurrent()) return;
             if (!res || !res.ok) {
               tryLocalV1LiveFallback();
               return;
@@ -6033,6 +6281,7 @@
             liveAutocompleteCache.set(cacheKey, { ts: Date.now(), data: res });
             lastAutocompleteResponseCache = res;
             lastAutocompleteQueryCache = cacheKey;
+            lastLiveAutocompleteAppliedKey = cacheKey;
             applyLiveSearchResultClient(q, res);
           } catch (e) {
             tryLocalV1LiveFallback();
@@ -6043,14 +6292,60 @@
         }, debounceMs);
       }
 
+      function finishAutocompleteSelectionClient() {
+        cancelPendingLiveSearchClient();
+        clearSearchBarFocusStateClient(true, true);
+      }
+
+      function onAutocompleteBoxFocusOutClient(ev) {
+        const box = document.getElementById("searchAutocompleteBox");
+        if (!box || !box.classList.contains("open")) return;
+        const nextTarget = ev && ev.relatedTarget ? ev.relatedTarget : null;
+        const inp = document.getElementById("searchInput");
+        if (nextTarget && (nextTarget === inp || box.contains(nextTarget))) return;
+        setTimeout(() => {
+          const curBox = document.getElementById("searchAutocompleteBox");
+          if (!curBox || !curBox.classList.contains("open")) return;
+          const activeEl = document.activeElement;
+          if (activeEl === inp || (activeEl && curBox.contains(activeEl))) return;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && curBox.contains(currentSpatialEl)) return;
+          closeAutocomplete();
+        }, 120);
+      }
+
+      function onAutocompleteItemKeyDownClient(ev, el) {
+        if (!ev) return;
+        if (ev.key === "Enter" || ev.key === "Select" || ev.key === " " || ev.keyCode === 23) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (el && typeof el.click === "function") el.click();
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeAutocomplete();
+          const inp = document.getElementById("searchInput");
+          if (inp && typeof inp.focus === "function") {
+            try { inp.focus({ preventScroll: true }); } catch (e) { inp.focus(); }
+          }
+        }
+      }
+
       function selectFullSearchFromAutocompleteClient(qStr) {
         const cleanQ = String(qStr || document.getElementById("searchInput")?.value || "").trim();
-        closeAutocomplete();
-        const inp = document.getElementById("searchInput");
-        if (inp && typeof inp.blur === "function") inp.blur();
+        finishAutocompleteSelectionClient();
         if (cleanQ) {
           runSearch(false, cleanQ, undefined, true);
         }
+      }
+
+      function onAutocompleteThumbErrorClient(imgEl, mediaTc) {
+        if (!imgEl || !imgEl.parentNode) return;
+        const fallback = document.createElement("span");
+        fallback.className = "ac-item-icon-box";
+        fallback.innerHTML = uiIcoClient(mediaTc === "s" ? "tv" : "film", "ui-ico-sm");
+        imgEl.parentNode.replaceChild(fallback, imgEl);
       }
 
       function renderAutocompleteSuggestions(q, res) {
@@ -6066,6 +6361,7 @@
           return;
         }
         activeAutocompleteIndex = -1;
+        const acArrowSvg = uiIcoClient("chevron_right", "ac-act-arrow");
         let html = '<div class="ac-header-row">' +
           '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Vorschläge</span>' +
           '<button type="button" class="btn close-slate tp-close-btn is-compact ac-close-mini-btn" onmousedown="event.preventDefault()" onclick="closeAutocomplete()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -6074,66 +6370,71 @@
         if (media.length) {
           html += '<div class="ac-group-title">' + uiIcoClient("film", "ui-ico-xs") + 'Filme &amp; Serien</div>';
           media.forEach(m => {
-            const tc = m.media_type === "tv" ? "s" : "m";
+            const tc = (m.typeCode === "s" || m.media_type === "tv" || m.media_type === "s") ? "s" : "m";
             const yr = (m.release_date || m.first_air_date || "").slice(0, 4);
             const thumbSrc = resolvePosterUrlClient(m.poster_path, "w92", m.external_poster_url || m.poster || "");
             const thumbHtml = thumbSrc
-              ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" data-cover-key="' + esc(tc + "_" + Number(m.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(m.id) + '" data-cover-title="' + esc(m.title || m.name || "") + '" data-cover-year="' + esc(yr) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'
+              ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" width="26" height="38" data-cover-key="' + esc(tc + "_" + Number(m.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(m.id) + '" data-cover-title="' + esc(m.title || m.name || "") + '" data-cover-year="' + esc(yr) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="onAutocompleteThumbErrorClient(this,\\'' + tc + '\\')" />'
               : '<span class="ac-item-icon-box">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-sm") + '</span>';
             const typeBadge = tc === "s" ? "Serie" : "Film";
             const isVipRow = Boolean(m.hasVipStreams || m.vipQuality || m.isTelePortV1Catalog);
             const vipLabel = m.vipQuality && String(m.vipQuality).toUpperCase() !== "VIP" ? ("VIP " + String(m.vipQuality)) : "VIP";
             const vipPillHtml = isVipRow
-              ? ' • <span style="color:#fbbf24;font-weight:700">★ ' + esc(vipLabel) + '</span>'
+              ? '<span>•</span><span class="ac-vip-tag">' + uiIcoClient("star", "ui-ico-xs") + esc(vipLabel) + '</span>'
               : "";
-            html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openDetails(\\'' + tc + '\\',' + Number(m.id) + ',false)">' +
+            const ratingNum = Number(m.vote_average);
+            const ratingLabel = (Number.isFinite(ratingNum) && ratingNum > 0) ? ratingNum.toFixed(1) : "–";
+            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openDetails(\\'' + tc + '\\',' + Number(m.id) + ',false)">' +
               '<div class="ac-item-left">' +
                 thumbHtml +
                 '<div class="ac-item-text">' +
-                  '<b>' + esc(m.title || m.name) + '</b>' +
-                  '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-top:1px">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + typeBadge + (yr ? " • " + esc(yr) : "") + vipPillHtml + '</div>' +
+                  '<b class="ac-item-title">' + esc(m.title || m.name) + '</b>' +
+                  '<div class="ac-item-sub">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + '<span>' + typeBadge + (yr ? " • " + esc(yr) : "") + '</span>' + vipPillHtml + '</div>' +
                 '</div>' +
               '</div>' +
-              '<span class="ac-item-action ui-inline" style="color:#fbbf24;border-color:rgba(251,191,36,0.35)">' + uiIcoClient("star", "ui-ico-xs") + (m.vote_average ? m.vote_average.toFixed(1) : '–') + ' ➔</span>' +
+              '<span class="ac-item-action ac-act-rating">' + uiIcoClient("star", "ui-ico-xs") + ratingLabel + acArrowSvg + '</span>' +
             '</div>';
           });
         }
         if (cols.length || unis.length || studs.length) {
           html += '<div class="ac-group-title">' + uiIcoClient("layers", "ui-ico-xs") + 'Reihen, Universen &amp; Filmstudios</div>';
           unis.forEach(u => {
-            html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(u.name) + '</b></span></div>' +
-              '<span class="ac-item-action" style="color:#34d399;border-color:rgba(52,211,153,0.35)">Universum ➔</span>' +
+            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(u.name) + '</b></span></div>' +
+              '<span class="ac-item-action ac-act-universe">Universum' + acArrowSvg + '</span>' +
             '</div>';
           });
           cols.forEach(c => {
-            html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" onclick="closeAutocomplete();openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(c.name) + '</b></span></div>' +
-              '<span class="ac-item-action" style="color:#a78bfa;border-color:rgba(167,139,250,0.35)">Filmreihe ➔</span>' +
+            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openCollectionView(' + Number(c.id) + ')">' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(c.name) + '</b></span></div>' +
+              '<span class="ac-item-action ac-act-collection">Filmreihe' + acArrowSvg + '</span>' +
             '</div>';
           });
           studs.forEach(st => {
             const cid = st.companyIds || st.id;
-            html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" data-cid="' + esc(String(cid)) + '" data-cname="' + esc(st.name) + '" data-cpid="' + esc(st.presetStudioId || '') + '" onclick="closeAutocomplete();openStudioView(this.dataset.cid,this.dataset.cname,this.dataset.cpid)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(st.name) + '</b></span></div>' +
-              '<span class="ac-item-action" style="color:#f59e0b;border-color:rgba(245,158,11,0.35)">Studio ➔</span>' +
+            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" data-cid="' + esc(String(cid)) + '" data-cname="' + esc(st.name) + '" data-cpid="' + esc(st.presetStudioId || '') + '" onclick="finishAutocompleteSelectionClient();openStudioView(this.dataset.cid,this.dataset.cname,this.dataset.cpid)">' +
+              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(st.name) + '</b></span></div>' +
+              '<span class="ac-item-action ac-act-studio">Studio' + acArrowSvg + '</span>' +
             '</div>';
           });
         }
         if (pers.length) {
           html += '<div class="ac-group-title">' + uiIcoClient("user", "ui-ico-xs") + 'Personen (Schauspieler &amp; Regie)</div>';
           pers.forEach(p => {
-            html += '<div class="ac-item" role="option" tabindex="0" onmousedown="event.preventDefault()" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="closeAutocomplete();openPersonView(Number(this.dataset.pid),this.dataset.pname)">' +
+            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="finishAutocompleteSelectionClient();openPersonView(Number(this.dataset.pid),this.dataset.pname)">' +
               '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("user", "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:var(--muted);font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
-              '<span class="ac-item-action" style="color:#38bdf8;border-color:rgba(56,189,248,0.35)">Person ➔</span>' +
+              '<span class="ac-item-action ac-act-person">Person' + acArrowSvg + '</span>' +
             '</div>';
           });
         }
         const totalHitsNum = Math.max(media.length, Number(res.totalResults) || media.length);
-        html += '<div class="ac-item" role="option" tabindex="0" style="margin-top:4px;border-top:1px solid rgba(148,163,184,0.16)" onmousedown="event.preventDefault()" onclick="selectFullSearchFromAutocompleteClient()">' +
+        html += '<div class="ac-footer-sep" aria-hidden="true"></div>' +
+          '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="selectFullSearchFromAutocompleteClient()">' +
           '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("search", "ui-ico-sm") + '</span><span class="ac-item-text">Alle Suchergebnisse für „<b>' + esc(q) + '</b>“ im Katalog anzeigen</span></div>' +
-          '<span class="ac-item-action" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">' + totalHitsNum + ' Treffer ➔</span>' +
+          '<span class="ac-item-action ac-act-all">' + totalHitsNum + ' Treffer' + acArrowSvg + '</span>' +
         '</div>';
         box.innerHTML = html;
         box.classList.add("open");
+        const searchInpAriaOpenEl = document.getElementById("searchInput");
+        if (searchInpAriaOpenEl) searchInpAriaOpenEl.setAttribute("aria-expanded", "true");
       }

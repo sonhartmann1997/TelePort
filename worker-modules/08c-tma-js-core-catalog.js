@@ -1018,6 +1018,7 @@
         dice: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/>',
         phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
         arrow_left: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
+        chevron_right: '<path d="m9 18 6-6-6-6"/>',
         info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
         mute: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="m22 9-6 6M16 9l6 6"/>',
         save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
@@ -3003,9 +3004,12 @@
             if (curTab === "genres") {
               subTitle = "Genres wählen";
               catActiveCount = gCount;
+              const fallbackGenreMap = state.type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
+              const baseGenreNames = (state.genres && Object.keys(state.genres).length > 0)
+                ? Object.keys(state.genres)
+                : Object.keys(fallbackGenreMap || {});
               const allGenreNames = Array.from(new Set([
-                ...Object.keys(state.genres || {}),
-                "Action", "Abenteuer", "Animation", "Komödie", "Krimi", "Dokumentarfilm", "Drama", "Familie", "Fantasy", "Historie", "Horror", "Musik", "Mystery", "Liebesfilm", "Sci-Fi", "Thriller", "Kriegsfilm", "Western",
+                ...baseGenreNames,
                 ...(s.includedGenres || []),
                 ...(s.excludedGenres || [])
               ]));
@@ -6629,11 +6633,11 @@
         let rightActionsHtml = "";
         if (!isTvMode) {
           const delActionHtml = tabMode === "wishlist"
-            ? ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen">🗑️</button>')
-            : ('<button type="button" class="btn danger rm-entry-del-btn" style="padding:4px 7px;font-size:11px" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen">✕</button>');
+            ? ('<button type="button" class="btn danger rm-entry-del-btn" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen" aria-label="Aus Merkliste entfernen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>')
+            : ('<button type="button" class="btn danger rm-entry-del-btn" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen" aria-label="Aus Verlauf entfernen">' + uiIcoClient("x", "ui-ico-xs") + '</button>');
           rightActionsHtml =
             '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
-              '<button type="button" class="btn rm-entry-play-btn" style="padding:4px 7px;font-size:11px" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen">▶</button>' +
+              '<button type="button" class="btn rm-entry-play-btn" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen" aria-label="Trailer direkt abspielen">' + uiIcoClient("play", "ui-ico-xs") + '</button>' +
               delActionHtml +
             '</div>';
         }
@@ -6915,7 +6919,7 @@
                 '</select>' +
                 '<div class="rm-year-input-wrap">' +
                   '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
-                  '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen">✕</button>' +
+                  '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
                 '</div>' +
                 (isTvMode ? '' : ('<datalist id="rmAvailableYearsList">' + availableYears.map(y => '<option value="' + y + '"></option>').join("") + '</datalist>')) +
               '</div>' +

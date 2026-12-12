@@ -711,6 +711,7 @@
       .hero-circle-arrow {
         width: 30px;
         height: 30px;
+        padding: 0;
         border-radius: 999px;
         border: 1px solid rgba(255, 255, 255, 0.26);
         background: rgba(15, 23, 42, 0.52);
@@ -1008,11 +1009,21 @@
         header #sidebarToggleBtn,
         header #navBtnWishlist,
         header .hero-hide-btn {
+          position: relative;
           width: var(--top-bar-h) !important;
           min-width: var(--top-bar-h) !important;
           padding: 0 !important;
+          gap: 0 !important;
           font-size: 14px !important;
           transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), min-width 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, transform 0.2s ease;
+        }
+        header #sidebarToggleBtn .top-filter-count-badge {
+          position: absolute;
+          top: -4px;
+          right: -4px;
+          margin-left: 0;
+          pointer-events: none;
+          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.48);
         }
         header #headerBrandLogo {
           width: var(--top-bar-h);
@@ -1053,6 +1064,8 @@
           gap: 0 !important;
         }
         header.mobile-search-expanded #sidebarToggleBtn,
+        header.mobile-search-expanded #topBarBackBtn,
+        header.mobile-search-expanded #topBarAdjNavGroup,
         header.mobile-search-expanded #headerBrandLogo,
         header.mobile-search-expanded #mediaModeBanner,
         header.mobile-search-expanded #navBtnWishlist,
@@ -1077,7 +1090,7 @@
         }
         header.mobile-search-expanded .search-genre-trigger-btn {
           border-radius: 0;
-          max-width: 96px;
+          max-width: 116px;
           padding: 0 6px;
         }
         .search-autocomplete-box,
@@ -1325,6 +1338,12 @@
         gap: 6px;
         white-space: nowrap;
       }
+      .ff-controls-grid > .btn .ff-btn-label {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .ff-controls-grid > .btn:hover {
         background: rgba(255, 255, 255, 0.12);
         border-color: rgba(255, 255, 255, 0.24);
@@ -1364,6 +1383,8 @@
           min-width: 0;
           min-height: calc(42px * var(--scale-menu));
           height: auto;
+          padding-left: 10px;
+          padding-right: 10px;
           justify-content: center;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -1425,11 +1446,11 @@
         color: #065f46;
       }
 
-      /* Kompakte einheitliche 33px Glas-Dropdowns für Modus, Anbieter & Sortierung */
+      /* Kompakte einheitliche 34px Glas-Dropdowns für Modus, Anbieter & Sortierung (exakt bündig mit .ff-controls-grid > .btn) */
       .sort-select,
       .mode-filter-select,
       .new-filter-select {
-        height: calc(33px * var(--scale-menu));
+        height: calc(34px * var(--scale-menu));
         box-sizing: border-box;
         background-color: rgba(255, 255, 255, 0.05);
         color: #e2e8f0;
@@ -1515,15 +1536,18 @@
         border-radius: 6px;
         width: 26px;
         height: 26px;
+        padding: 0;
         font-size: calc(11.5px * var(--scale-text));
         font-weight: 900;
+        line-height: 1;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
         justify-content: center;
         transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease;
       }
-      .df-btn .df-ico-sel { display: none; }
+      .df-btn .df-ico-cur { display: inline-flex; align-items: center; justify-content: center; }
+      .df-btn .df-ico-sel { display: none; align-items: center; justify-content: center; }
       .df-btn.inc:hover, .df-btn.inc.active { background: var(--inc-solid); border-color: var(--inc-border); color: #fff; }
       .df-btn.exc:hover, .df-btn.exc.active { background: var(--exc-solid); border-color: var(--exc-border); color: #fff; }
       /* Im aktivierten Zustand gibt die Selektion (Fokus / Hover) direkt Neutral (○) vor; kein doppeltes Aktivieren */
@@ -1545,7 +1569,7 @@
       }
       .df-btn.is-neutral-on-select:hover .df-ico-sel,
       .df-btn.is-neutral-on-select.spatial-focus .df-ico-sel {
-        display: inline;
+        display: inline-flex;
       }
 
       .ff-active-pills {
@@ -5658,6 +5682,7 @@
         flex: 0 0 calc(28px * var(--scale-menu));
         width: calc(28px * var(--scale-menu));
         margin: 5px 0 12px;
+        padding: 0;
         border-radius: 10px;
         background: rgba(19, 21, 26, 0.88);
         border: 1px solid rgba(255, 255, 255, 0.14);
@@ -7207,7 +7232,9 @@
       body[data-device="tv"]:not([data-theme="light"]) .tp-status-ampel-banner,
       body[data-device="tv"]:not([data-theme="light"]) .tp-overlay-card,
       body[data-device="tv"]:not([data-theme="light"]) .tp-vault-banner,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-antispam-hud-card {
+      body[data-device="tv"]:not([data-theme="light"]) .tp-antispam-hud-card,
+      body[data-device="tv"]:not([data-theme="light"]) .search-autocomplete-box,
+      body[data-device="tv"]:not([data-theme="light"]) .search-genre-dropdown-overlay {
         background-color: rgba(19, 21, 26, 0.98);
         box-shadow: none !important;
       }
@@ -7231,7 +7258,9 @@
       body[data-device="tv"][data-theme="light"] .tp-status-ampel-banner,
       body[data-device="tv"][data-theme="light"] .tp-overlay-card,
       body[data-device="tv"][data-theme="light"] .tp-vault-banner,
-      body[data-device="tv"][data-theme="light"] .tp-antispam-hud-card {
+      body[data-device="tv"][data-theme="light"] .tp-antispam-hud-card,
+      body[data-device="tv"][data-theme="light"] .search-autocomplete-box,
+      body[data-device="tv"][data-theme="light"] .search-genre-dropdown-overlay {
         background-color: rgba(255, 255, 255, 0.98);
         box-shadow: none !important;
       }
@@ -7240,9 +7269,26 @@
       body[data-device="tv"] .elevator-backdrop,
       body[data-device="tv"] .tp-status-ampel-banner,
       body[data-device="tv"] .tp-overlay-card,
-      body[data-device="tv"] .tp-admin-primary-tab {
+      body[data-device="tv"] .tp-admin-primary-tab,
+      body[data-device="tv"] .search-autocomplete-box,
+      body[data-device="tv"] .search-genre-dropdown-overlay,
+      body[data-device="tv"] .ac-item {
         transition: none !important;
         animation: none !important;
+      }
+      body[data-device="tv"] .search-autocomplete-box,
+      body[data-device="tv"] .search-genre-dropdown-overlay {
+        contain: layout style;
+      }
+      body[data-device="tv"] .ac-item.spatial-focus,
+      body[data-device="tv"] .ac-item.ac-kb-active {
+        box-shadow: none !important;
+        outline: 2.5px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+      }
+      body[data-device="tv"][data-theme="light"] .ac-item.spatial-focus,
+      body[data-device="tv"][data-theme="light"] .ac-item.ac-kb-active {
+        outline-color: #0284c7 !important;
       }
       body[data-device="tv"] .rm-entry-card {
         content-visibility: visible !important;
@@ -7489,7 +7535,8 @@
         outline: none !important;
       }
       body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
-      body[data-device="tv"] header .search-submit-btn.spatial-focus {
+      body[data-device="tv"] header .search-submit-btn.spatial-focus,
+      body[data-device="tv"] header .search-clear-btn.spatial-focus {
         outline: none !important;
         border-radius: 7px !important;
         box-shadow: inset 0 0 0 2px #38bdf8 !important;
@@ -7497,7 +7544,8 @@
         color: #ffffff !important;
       }
       body[data-device="tv"][data-theme="light"] header .search-genre-trigger-btn.spatial-focus,
-      body[data-device="tv"][data-theme="light"] header .search-submit-btn.spatial-focus {
+      body[data-device="tv"][data-theme="light"] header .search-submit-btn.spatial-focus,
+      body[data-device="tv"][data-theme="light"] header .search-clear-btn.spatial-focus {
         box-shadow: inset 0 0 0 2px #0284c7 !important;
         background: #e0f2fe !important;
         color: #075985 !important;
@@ -7507,6 +7555,10 @@
       body[data-device="tv"] header .media-mode-tab.spatial-focus,
       body[data-device="tv"] header .brand-logo.spatial-focus,
       body[data-device="tv"] header .hero-hide-btn.spatial-focus,
+      body[data-device="tv"] .ac-close-mini-btn.spatial-focus,
+      body[data-device="tv"] .genre-overlay-close-btn.spatial-focus,
+      body[data-device="tv"] .genre-overlay-reset-btn.spatial-focus,
+      body[data-device="tv"] .search-entities-toggle-btn.spatial-focus,
       body[data-device="tv"] .return-last-detail-chip.spatial-focus,
       body[data-device="tv"] .ff-tab-btn.spatial-focus,
       body[data-device="tv"] .f-pill.spatial-focus,
@@ -8072,9 +8124,8 @@
       body[data-device="tv"] header#topUnifiedBar {
         transition: none !important;
       }
-      /* Kontrastreicher 1:1 Cyan-Fill Fokus- & Hover-Effekt (wie Trailer-/Abspielen-Button) in der gesamten Topbar */
-      body header#topUnifiedBar .media-mode-tab.active-movie,
-      body header#topUnifiedBar .media-mode-tab.active-series {
+      /* Kontrastreicher 1:1 Cyan-Fill Fokus- & Hover-Effekt in der Topbar (innere Such-Steuerelemente bleiben im Pill gekapselt) */
+      body header#topUnifiedBar .media-mode-tab[aria-disabled="true"] {
         cursor: default !important;
       }
       body header#topUnifiedBar #sidebarToggleBtn:hover,
@@ -8086,21 +8137,9 @@
       body header#topUnifiedBar .brand-logo:hover,
       body header#topUnifiedBar .brand-logo.spatial-focus,
       body header#topUnifiedBar .brand-logo:focus-visible,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible,
-      body header#topUnifiedBar .search-genre-trigger-btn:hover,
-      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
-      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
-      body header#topUnifiedBar .mobile-search-collapse-btn:hover,
-      body header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
-      body header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
-      body header#topUnifiedBar .search-clear-btn:hover,
-      body header#topUnifiedBar .search-clear-btn.spatial-focus,
-      body header#topUnifiedBar .search-clear-btn:focus-visible,
-      body header#topUnifiedBar .search-submit-btn:hover,
-      body header#topUnifiedBar .search-submit-btn.spatial-focus,
-      body header#topUnifiedBar .search-submit-btn:focus-visible,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible,
       body header#topUnifiedBar #navBtnWishlist:hover,
       body header#topUnifiedBar #navBtnWishlist.spatial-focus,
       body header#topUnifiedBar #navBtnWishlist:focus-visible,
@@ -8124,22 +8163,60 @@
         box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55) !important;
         z-index: 30;
       }
+      /* Innere Such-Buttons: TV-/Tastatur-Fokus kontrastreich im Pill ohne Überlauf; Maus-Hover ruhig & bündig */
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body header#topUnifiedBar .search-clear-btn:focus-visible,
+      body header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body header#topUnifiedBar .search-submit-btn:focus-visible {
+        background: #38bdf8 !important;
+        color: #090d16 !important;
+        border-color: #ffffff !important;
+        outline: 2px solid #ffffff !important;
+        outline-offset: -1px !important;
+        box-shadow: none !important;
+        z-index: 30;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn:hover {
+        background: rgba(255, 255, 255, 0.14) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:hover {
+        background: rgba(14, 165, 233, 0.30) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .mobile-search-collapse-btn:hover,
+      body header#topUnifiedBar .search-submit-btn:hover {
+        background: rgba(255, 255, 255, 0.14) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .search-clear-btn:hover {
+        background: #0284c7 !important;
+        border-color: #38bdf8 !important;
+        color: #ffffff !important;
+      }
       body header#topUnifiedBar .brand-logo:hover .brand-text-wrap,
       body header#topUnifiedBar .brand-logo.spatial-focus .brand-text-wrap,
       body header#topUnifiedBar .brand-logo:focus-visible .brand-text-wrap,
       body header#topUnifiedBar .brand-logo:hover .teleport-accent,
       body header#topUnifiedBar .brand-logo.spatial-focus .teleport-accent,
       body header#topUnifiedBar .brand-logo:focus-visible .teleport-accent,
-      body header#topUnifiedBar .search-genre-trigger-btn:hover *,
-      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus *,
-      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible *,
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus > :not(.search-genre-quick-reset),
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible > :not(.search-genre-quick-reset),
       body header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
       body header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
       body header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover *,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus *,
-      body header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible * {
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover *,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus *,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible * {
         color: #090d16 !important;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset,
+      body header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset * {
+        color: #f8fafc !important;
       }
       body header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
       body header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg circle,
@@ -8151,25 +8228,20 @@
       body header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
         fill: #090d16 !important;
       }
-      body header#topUnifiedBar #searchInput.spatial-focus,
-      body header#topUnifiedBar #searchInput:focus-visible {
+      body header#topUnifiedBar #searchInput.spatial-focus {
         background: rgba(56, 189, 248, 0.22) !important;
         color: #ffffff !important;
-        outline: 2.5px solid #38bdf8 !important;
+        outline: 2px solid #38bdf8 !important;
         outline-offset: -2px !important;
         border-radius: 6px !important;
       }
       body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput.spatial-focus,
-      body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput:focus-visible,
       body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput.spatial-focus,
-      body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput:focus-visible,
       body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput.spatial-focus,
-      body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput:focus-visible,
-      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput.spatial-focus,
-      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput:focus-visible {
+      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput.spatial-focus {
         background: #e0f2fe !important;
         color: #0f172a !important;
-        outline: 2.5px solid #0284c7 !important;
+        outline: 2px solid #0284c7 !important;
       }
       body header#topUnifiedBar .search-bar:has(#searchInput.spatial-focus) {
         border-color: #38bdf8 !important;
@@ -8186,21 +8258,9 @@
       body[data-theme="light"] header#topUnifiedBar .brand-logo:hover,
       body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus,
       body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
-      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:hover,
-      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
-      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
-      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:hover,
-      body[data-theme="light"] header#topUnifiedBar .search-clear-btn.spatial-focus,
-      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:focus-visible,
-      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:hover,
-      body[data-theme="light"] header#topUnifiedBar .search-submit-btn.spatial-focus,
-      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible,
       body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:hover,
       body[data-theme="light"] header#topUnifiedBar #navBtnWishlist.spatial-focus,
       body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:focus-visible,
@@ -8223,18 +8283,63 @@
         outline-offset: 2px !important;
         box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
       }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:focus-visible {
+        background: #0369a1 !important;
+        color: #ffffff !important;
+        border-color: #0369a1 !important;
+        outline: 2px solid #0284c7 !important;
+        outline-offset: -1px !important;
+        box-shadow: none !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:hover {
+        background: #e6e9ef !important;
+        color: #111418 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:hover {
+        background: #bae6fd !important;
+        color: #0c4a6e !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:hover {
+        background: #e0f2fe !important;
+        color: #0369a1 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset * {
+        color: #0f172a !important;
+      }
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset,
+      body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset {
+        background: rgba(255, 255, 255, 0.18) !important;
+        border-color: rgba(255, 255, 255, 0.34) !important;
+        color: #ffffff !important;
+      }
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset *,
+      body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset * {
+        color: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset:hover,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset:hover * {
+        color: #ffffff !important;
+      }
       body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
       body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
       body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
       body[data-theme="light"] header#topUnifiedBar .brand-logo:hover *,
       body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus *,
       body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible *,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover *,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus *,
-      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible *,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):hover *,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series).spatial-focus *,
-      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):focus-visible * {
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus > :not(.search-genre-quick-reset),
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible > :not(.search-genre-quick-reset),
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible * {
         color: #ffffff !important;
       }
       body[data-theme="light"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
@@ -8247,7 +8352,8 @@
       body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
         fill: #ffffff !important;
       }
-      body[data-device="tv"] header#topUnifiedBar .spatial-focus {
+      body[data-device="tv"] header#topUnifiedBar .spatial-focus,
+      body[data-device="tv"] header#topUnifiedBar .search-bar:has(#searchInput.spatial-focus) {
         box-shadow: none !important;
       }
 
@@ -9049,11 +9155,13 @@
           <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg></span><span class="top-btn-label">Serien</span>
         </button>
       </div>
-      <div class="search-bar" onclick="if(window.innerWidth<=760 && !document.getElementById('topUnifiedBar')?.classList.contains('mobile-search-expanded')){expandMobileSearchBarClient();}">
+      <div class="search-bar" onclick="if(typeof isCompactMobileSearchViewportClient==='function' && isCompactMobileSearchViewportClient() && !document.getElementById('topUnifiedBar')?.classList.contains('mobile-search-expanded')){expandMobileSearchBarClient();}">
         <button type="button" id="mobileSearchCollapseBtn" class="mobile-search-collapse-btn" onclick="collapseMobileSearchBarClient(event)" title="Suche einklappen" aria-label="Suche einklappen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
         <button type="button" id="searchGenreTriggerBtn" class="search-genre-trigger-btn" onclick="toggleSearchGenreDropdownOverlay(event)" title="Nach Genre filtern" aria-haspopup="listbox" aria-expanded="false">
           <span id="searchGenreTriggerIcon" class="search-genre-trigger-icon"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></span>
           <span id="searchGenreTriggerLabel" class="search-genre-trigger-label">Alle Genres</span>
+          <span class="search-genre-caret" aria-hidden="true"><svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>
+          <span id="searchGenreQuickResetBtn" class="search-genre-quick-reset" role="button" tabindex="-1" onclick="resetTopGenreFilterQuickClient(event)" title="Genre-Filter zurücksetzen" aria-label="Genre-Filter zurücksetzen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></span>
         </button>
         <select id="searchGenreSelect" class="search-scope-select" style="display:none !important" aria-hidden="true" onchange="onSearchGenreSelectChange(this.value)" title="Nach Genre filtern">
           <option value="all">Alle Genres</option>
@@ -9061,16 +9169,28 @@
         <div class="search-input-wrap">
           <input
             id="searchInput"
+            type="text"
+            inputmode="search"
+            enterkeyhint="search"
+            maxlength="120"
             placeholder="Film, Serie, Studio, Person oder (Jahr)..."
             autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-controls="searchAutocompleteBox"
+            aria-expanded="false"
+            aria-label="Suche nach Film, Serie, Studio, Person oder Jahr"
             onfocus="onSearchInputFocus()"
             onblur="onSearchInputBlur()"
             oninput="onSearchInputLive(this.value)"
             onkeydown="onSearchInputKeyDownClient(event, this)"
           />
-          <button type="button" id="searchClearBtn" class="search-clear-btn is-empty" onclick="clearSearchInput()" title="Suchfeld leeren" aria-label="Suchfeld leeren">✕</button>
+          <button type="button" id="searchClearBtn" class="search-clear-btn is-empty" onclick="clearSearchInput()" title="Suchfeld leeren" aria-label="Suchfeld leeren"><svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.4" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
-        <button type="button" class="search-submit-btn" onclick="closeSearchGenreDropdownOverlay();closeAutocomplete();runSearch()" title="Suche starten" aria-label="Suche starten"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+        <button type="button" class="search-submit-btn" onclick="onSearchSubmitBtnClickClient()" title="Suche starten" aria-label="Suche starten"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
       </div>
       <button class="btn" id="navBtnWishlist" onclick="loadWishlist('root')" title="Synchronisierte Merkliste & Playlisten"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></span><span class="top-btn-label">Merkliste</span></button>
       <button type="button" id="heroHideBtn" class="hero-hide-btn hero-top-dock-hide-btn" onclick="onTopBarHeroToggleClickClient()" title="Hero-Slider ein- oder ausblenden"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></span><span class="top-btn-label">Einklappen</span></button>
@@ -9079,7 +9199,7 @@
         <button type="button" id="modalAdjNextBtn" class="top-adj-nav-btn" onclick="navigateDetailModalAdjacent(1)" title="Nächster Titel (R1 / RB)" aria-label="Nächster Titel"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
       </div>
       <div id="searchGenreDropdownOverlay" class="search-genre-dropdown-overlay" role="listbox" aria-label="Genre wählen" onmousedown="event.preventDefault()"></div>
-      <div id="searchAutocompleteBox" class="search-autocomplete-box" role="listbox" aria-label="Suchvorschläge" onmousedown="event.preventDefault()"></div>
+      <div id="searchAutocompleteBox" class="search-autocomplete-box" role="listbox" aria-label="Suchvorschläge" onmousedown="event.preventDefault()" onfocusout="onAutocompleteBoxFocusOutClient(event)"></div>
     </header>
     <div id="catalogEdgeTriggerLeft" class="catalog-edge-trigger-left" onclick="cancelSideMenuHoverTimersClient();if(!state.sidebarOpen)toggleFilterSidebar()" onmouseenter="scheduleLeftEdgeHoverOpenClient()" onmouseleave="cancelLeftEdgeHoverOpenClient()" title="Menü-Übersicht öffnen" aria-label="Menü-Übersicht öffnen">
       <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M6 3.25L10.75 8L6 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>

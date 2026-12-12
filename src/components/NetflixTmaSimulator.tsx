@@ -633,6 +633,7 @@ export function useMouseDragScroll(
         win.removeEventListener('mouseleave', finishDrag);
         doc.removeEventListener('click', onClickCapture, true);
         doc.removeEventListener('dragstart', onDragStart);
+        doc.removeEventListener('selectstart', onSelectStart);
       };
     };
 
@@ -724,12 +725,16 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
     }
   } catch (e) {}
 
+  const simTargetOrigin = (window.location && window.location.origin && window.location.origin !== "null")
+    ? window.location.origin
+    : "*";
+
   const fireIframeHaptic = function(pattern) {
     try {
       if (navigator && typeof navigator.vibrate === "function") {
         navigator.vibrate(pattern);
       }
-      window.parent.postMessage({ type: "TMA_HAPTIC_VIBRATE", pattern: pattern }, "*");
+      window.parent.postMessage({ type: "TMA_HAPTIC_VIBRATE", pattern: pattern }, simTargetOrigin);
     } catch (e) {}
   };
 
@@ -901,18 +906,18 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       ready: function() {},
       expand: function() {},
       close: function() {
-        try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "close" }, "*"); } catch (e) {}
+        try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "close" }, simTargetOrigin); } catch (e) {}
       },
       openTelegramLink: function(url) {
         const s = String(url || "").trim();
         if (/^(https?:\\/\\/|tg:\\/\\/)/i.test(s)) {
-          try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "open_link", url: s }, "*"); } catch (e) {}
+          try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "open_link", url: s }, simTargetOrigin); } catch (e) {}
         }
       },
       openLink: function(url) {
         const s = String(url || "").trim();
         if (/^https?:\\/\\//i.test(s)) {
-          try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "open_link", url: s }, "*"); } catch (e) {}
+          try { window.parent.postMessage({ type: "TMA_SIM_WEBAPP_ACTION", kind: "open_link", url: s }, simTargetOrigin); } catch (e) {}
         }
       },
       HapticFeedback: hapticFeedbackBridge,
@@ -948,9 +953,6 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
 
   const pendingRequests = new Map();
   let reqCounter = 1;
-  const simTargetOrigin = (window.location && window.location.origin && window.location.origin !== "null")
-    ? window.location.origin
-    : "*";
 
   window.addEventListener("message", function(event) {
     if (event.source !== window.parent) return;

@@ -145,12 +145,19 @@
         if (state.type === t && !state.isSearchMode && state.currentView === "discover" && !state.currentCompanyId && state.genreId === "all") return;
         pushHistory(() => loadDiscover(state.type, state.genreId, state.mode, state.sort));
         state.type = t;
+        state.genres = t === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
         state.genreId = "all";
         state.currentCompanyId = null;
         state.currentCompanyName = "";
         state.isSearchMode = false;
         state.searchFocused = false;
         state.searchQuery = "";
+        const searchInpEl = document.getElementById("searchInput");
+        if (searchInpEl) searchInpEl.value = "";
+        if (typeof updateSearchClearBtnVisibility === "function") updateSearchClearBtnVisibility();
+        if (typeof closeAutocomplete === "function") closeAutocomplete();
+        if (typeof closeSearchGenreDropdownOverlay === "function") closeSearchGenreDropdownOverlay();
+        if (typeof collapseMobileSearchBarClient === "function") collapseMobileSearchBarClient();
         document.body.classList.remove("search-active-dim");
         updateMediaModeIndicatorDom();
         loadDiscover(t, "all", "trend", "default", false, false);
@@ -250,6 +257,13 @@
         const nextSort = "default";
         state.isSearchMode = false;
         state.searchFocused = false;
+        state.searchQuery = "";
+        const searchInpEl = document.getElementById("searchInput");
+        if (searchInpEl) searchInpEl.value = "";
+        if (typeof updateSearchClearBtnVisibility === "function") updateSearchClearBtnVisibility();
+        if (typeof closeAutocomplete === "function") closeAutocomplete();
+        if (typeof closeSearchGenreDropdownOverlay === "function") closeSearchGenreDropdownOverlay();
+        if (typeof collapseMobileSearchBarClient === "function") collapseMobileSearchBarClient();
         document.body.classList.remove("search-active-dim");
         loadDiscover(state.type, state.genreId, m, nextSort, false, false);
       }
@@ -402,6 +416,7 @@
 
         const filterMount = document.getElementById("floatingFilterMount");
         if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
+        if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
         if (state.sidebarOpen) renderFilterSidebarContent(false);
 
         // Hintergrund-Sync nur für eingeloggte Nutzer + 600ms Debounce gegen schnelle Mehrfach-Klicks (X-Tma-Settings überträgt den Filter sofort!)
@@ -617,9 +632,13 @@
           sp.delete("skipSaved");
           sp.delete("skipSettings");
           sp.delete("skipMeta");
+          const isSearchPath = pathPart.endsWith("/search");
           const entries = [];
           sp.forEach((val, key) => {
-            entries.push([key, val]);
+            const normVal = (isSearchPath && key === "q")
+              ? String(val || "").trim().replace(/\\s+/g, " ").toLowerCase()
+              : val;
+            entries.push([key, normVal]);
           });
           entries.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : (a[0] < b[0] ? -1 : 1)));
           const rebuilt = entries.map(pair => encodeURIComponent(pair[0]) + "=" + encodeURIComponent(pair[1])).join("&");
@@ -1550,6 +1569,7 @@
         if (category === "genre") {
           applyLocalDirect("includedGenres", "excludedGenres", effectiveVal, mode);
           state.genreId = "all";
+          if (typeof syncSearchGenreSelectDom === "function") syncSearchGenreSelectDom();
         } else if (category === "platform") {
           s.includedPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.map(normalizePlatformIdClient) : [];
           s.excludedPlatforms = Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms.map(normalizePlatformIdClient) : [];
@@ -1642,6 +1662,7 @@
             }
           }
         }
+        if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
         if (state.sidebarOpen) renderFilterSidebarContent(false);
 
         const executeRemoteFilterSync = async () => {
@@ -2037,7 +2058,10 @@
           const sel = document.getElementById("searchScopeSelect");
           if (sel) sel.value = overrideScope;
         }
-        const q = (overrideQuery !== null ? overrideQuery : (inp ? inp.value : "")).trim();
+        const rawQ = (overrideQuery !== null ? overrideQuery : (inp ? inp.value : ""));
+        const q = (typeof normalizeSearchQueryTextClient === "function")
+          ? normalizeSearchQueryTextClient(rawQ)
+          : String(rawQ || "").trim().replace(/\\s+/g, " ");
         if (!q) return;
         const myReqSeq = ++catalogViewReqSeq;
         const catalogSignal = abortStaleCatalogViewRequestClient(true);
@@ -2055,7 +2079,10 @@
           closeDetailModal();
         }
         const pageNum = Math.max(1, Number(targetPage) || 1);
-        const isNewSearchQuery = state.searchQuery !== q || !state.isSearchMode;
+        const prevNormalizedQ = (typeof normalizeSearchQueryTextClient === "function")
+          ? normalizeSearchQueryTextClient(state.searchQuery)
+          : String(state.searchQuery || "").trim().replace(/\\s+/g, " ");
+        const isNewSearchQuery = !state.isSearchMode || prevNormalizedQ.toLowerCase() !== q.toLowerCase();
         state.isSearchMode = true;
         state.bypassFilters = Boolean(bypass);
         state.searchFocused = false;
@@ -2552,12 +2579,15 @@
       function renderDirectFilterOptionCard(category, itemValue, displayLabel, isInc, isExc) {
         const stateCls = isInc ? "state-inc" : isExc ? "state-exc" : "";
         const dfBaseId = esc(category + ":" + itemValue);
+        const checkSvg = '<svg class="ui-ico" style="width:12px;height:12px;stroke-width:2.6" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+        const xSvg = '<svg class="ui-ico" style="width:12px;height:12px;stroke-width:2.6" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+        const neutralSvg = '<svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.4" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/></svg>';
         const incBtnHtml = isInc
-          ? '<button class="df-btn inc active is-neutral-on-select" data-df-id="' + dfBaseId + ':inc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'neutral\\')" title="Aktiviert – Auswählen setzt auf Neutral (○)"><span class="df-ico-cur">✓</span><span class="df-ico-sel">○</span></button>'
-          : '<button class="df-btn inc" data-df-id="' + dfBaseId + ':inc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'include\\')" title="Positiv aktivieren (✓)">✓</button>';
+          ? '<button type="button" class="df-btn inc active is-neutral-on-select" data-df-id="' + dfBaseId + ':inc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'neutral\\')" title="Aktiviert – Auswählen setzt auf Neutral (○)" aria-label="Aktiviert – auf Neutral setzen"><span class="df-ico-cur">' + checkSvg + '</span><span class="df-ico-sel">' + neutralSvg + '</span></button>'
+          : '<button type="button" class="df-btn inc" data-df-id="' + dfBaseId + ':inc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'include\\')" title="Positiv aktivieren (✓)" aria-label="Positiv aktivieren">' + checkSvg + '</button>';
         const excBtnHtml = isExc
-          ? '<button class="df-btn exc active is-neutral-on-select" data-df-id="' + dfBaseId + ':exc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'neutral\\')" title="Gesperrt – Auswählen setzt auf Neutral (○)"><span class="df-ico-cur">✕</span><span class="df-ico-sel">○</span></button>'
-          : '<button class="df-btn exc" data-df-id="' + dfBaseId + ':exc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'exclude\\')" title="Negativ ausschließen (✕)">✕</button>';
+          ? '<button type="button" class="df-btn exc active is-neutral-on-select" data-df-id="' + dfBaseId + ':exc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'neutral\\')" title="Gesperrt – Auswählen setzt auf Neutral (○)" aria-label="Gesperrt – auf Neutral setzen"><span class="df-ico-cur">' + xSvg + '</span><span class="df-ico-sel">' + neutralSvg + '</span></button>'
+          : '<button type="button" class="df-btn exc" data-df-id="' + dfBaseId + ':exc" onclick="setDirectFilter(\\'' + category + '\\',\\'' + escJs(itemValue) + '\\',\\'exclude\\')" title="Negativ ausschließen (✕)" aria-label="Negativ ausschließen">' + xSvg + '</button>';
         return '<div class="direct-filter-card ' + stateCls + '">' +
           '<span class="df-label">' +
             displayLabel +
@@ -2594,16 +2624,19 @@
           pills.push('<span class="f-pill inc" tabindex="0" onclick="clearStudioView()" title="Aktiver Studio-Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(state.currentCompanyName || "") + '<span>' + esc(state.currentCompanyName || "Studio") + '</span><span>✕</span></span>');
         }
 
+        let headerGenreNameNorm = "";
         if (state.genreId && state.genreId !== "all") {
           const genreMap = (Object.keys(state.genres || {}).length > 0)
             ? state.genres
             : (state.type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT);
           const gEntry = Object.entries(genreMap).find(([, id]) => String(id) === String(state.genreId));
           const gName = gEntry ? gEntry[0] : "Genre";
+          headerGenreNameNorm = String(gName || "").trim().toLowerCase();
           pills.push('<span class="f-pill inc" tabindex="0" onclick="onSearchGenreSelectChange(\\'all\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span><span>✕</span></span>');
         }
 
         (s.includedGenres || []).forEach(g => {
+          if (headerGenreNameNorm && String(g || "").trim().toLowerCase() === headerGenreNameNorm) return;
           pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
         (s.excludedGenres || []).forEach(g => {
@@ -2789,17 +2822,21 @@
         }
 
         const quickResetBtnHtml = showQuickResetBtn
-          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Alle aktiven Filter, Anbieter & Sortierung mit 1 Klick auf Standard zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' + (totalActiveFilters > 0 ? ('Reset (' + totalActiveFilters + ')') : 'Standard') + '</button>')
+          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Alle aktiven Filter, Anbieter & Sortierung mit 1 Klick auf Standard zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span class="ff-btn-label">' + (totalActiveFilters > 0 ? ('Reset (' + totalActiveFilters + ')') : 'Standard') + '</span></button>')
           : '';
+
+        const worldsChevronSvg = state.worldsTrayOpen
+          ? '<svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>'
+          : '<svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
         const controlsHtml =
           modeOrScopeHtml +
           providerSelectHtml +
           sortGroupHtml +
           quickResetBtnHtml +
-          (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Zufall</button>' : '') +
-          (!state.isSearchMode ? '<button class="btn ' + (isFranchiseActive ? 'blue' : '') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen ' + (state.worldsTrayOpen ? '▴' : '▾') + '</button>' : '') +
-          (state.isSearchMode ? '<button class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>Hauptseite</button>' : '');
+          (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="ff-btn-label">Zufall</span></button>' : '') +
+          (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
+          (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg><span class="ff-btn-label">Hauptseite</span></button>' : '');
 
         return '<div class="floating-filter-bar">' +
           '<div class="ff-controls-grid">' +
@@ -3155,22 +3192,22 @@
         const isEntitiesOpen = Boolean(state.searchEntitiesExpanded);
         const searchDetectedEntitiesHtml = hasSearchEntities ? (
           '<div class="panel-box" style="margin-bottom:10px;padding:8px 12px;border-color:rgba(91,70,245,0.45)">' +
-            '<div onclick="toggleSearchDetectedEntities()" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;user-select:none;gap:8px">' +
+            '<button type="button" id="searchDetectedEntitiesToggleBtn" class="search-entities-toggle-btn" aria-expanded="' + (isEntitiesOpen ? 'true' : 'false') + '" onclick="toggleSearchDetectedEntities()">' +
               '<span class="ui-inline" style="font-size:12px;font-weight:800;color:#8b5cf6">' + uiIcoClient("sparkles", "ui-ico-xs") + 'Automatisch zu deiner Suche erkannt (' + detectedCount + ')</span>' +
-              '<span id="searchDetectedEntitiesToggleIcon" style="font-size:11.5px;font-weight:700;color:#7c3aed">' + (isEntitiesOpen ? 'Ausblenden ▴' : 'Anzeigen ▾') + '</span>' +
-            '</div>' +
+              '<span class="ui-inline" style="font-size:11.5px;font-weight:700;color:#7c3aed"><span id="searchDetectedEntitiesToggleIcon">' + (isEntitiesOpen ? 'Ausblenden' : 'Anzeigen') + '</span><svg class="ui-ico search-entities-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>' +
+            '</button>' +
             '<div id="searchDetectedEntitiesBody" style="display:' + (isEntitiesOpen ? 'flex' : 'none') + ';gap:6px;flex-wrap:wrap;margin-top:8px">' +
               (state.searchMatchedStudios || []).map(st =>
-                '<button class="btn" style="background:rgba(245,158,11,0.2);border-color:#f59e0b" data-cid="' + esc(st.companyIds || st.id) + '" data-cname="' + esc(st.name) + '" onclick="openStudioView(this.dataset.cid,this.dataset.cname)">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + 'Studio: ' + esc(st.name) + '</button>'
+                '<button type="button" class="btn ui-inline" style="background:rgba(245,158,11,0.2);border-color:#f59e0b" data-cid="' + esc(st.companyIds || st.id) + '" data-cname="' + esc(st.name) + '" data-cpid="' + esc(st.presetStudioId || '') + '" onclick="openStudioView(this.dataset.cid,this.dataset.cname,this.dataset.cpid)">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + 'Studio: ' + esc(st.name) + '</button>'
               ).join("") +
               (state.searchMatchedUniverses || []).map(u =>
-                '<button class="btn" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + (u.category === "theme" ? 'Themenwelt: ' : 'Universum: ') + esc(u.name) + '</button>'
+                '<button type="button" class="btn ui-inline" style="background:rgba(16,185,129,0.2);border-color:#10b981" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + (u.category === "theme" ? 'Themenwelt: ' : 'Universum: ') + esc(u.name) + '</button>'
               ).join("") +
               (state.searchMatchedCollections || []).map(c =>
-                '<button class="btn" style="background:rgba(91,70,245,0.22);border-color:#7c69ff" onclick="openCollectionView(' + Number(c.id) + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + 'Filmreihe: ' + esc(c.name) + '</button>'
+                '<button type="button" class="btn ui-inline" style="background:rgba(91,70,245,0.22);border-color:#7c69ff" onclick="openCollectionView(' + Number(c.id) + ')">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + 'Filmreihe: ' + esc(c.name) + '</button>'
               ).join("") +
               (state.searchMatchedPersons || []).map(p =>
-                '<button class="btn" style="background:rgba(2,132,199,0.22);border-color:#38bdf8" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="openPersonView(Number(this.dataset.pid),this.dataset.pname)">' + uiIcoClient("user", "ui-ico-sm") + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>'
+                '<button type="button" class="btn ui-inline" style="background:rgba(2,132,199,0.22);border-color:#38bdf8" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="openPersonView(Number(this.dataset.pid),this.dataset.pname)">' + uiIcoClient("user", "ui-ico-sm") + esc(p.name) + (p.known_for ? ' (' + esc(p.known_for) + ')' : '') + '</button>'
               ).join("") +
             '</div>' +
           '</div>'

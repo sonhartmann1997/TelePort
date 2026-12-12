@@ -415,7 +415,7 @@
               '<h3 class="detail-section-heading">Cast</h3>' +
             '</div>' +
             '<div class="detail-carousel-wrap">' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCastTrackEl\\',-1,event)" title="Cast nach links scrollen" aria-label="Cast nach links scrollen">‹</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCastTrackEl\\',-1,event)" title="Cast nach links scrollen" aria-label="Cast nach links scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div id="detailCastTrackEl" class="detail-cast-track">' +
                 castArr.map(c => {
                   const cName = String(c.name || "").trim();
@@ -437,7 +437,7 @@
                   '</div>';
                 }).join("") +
               '</div>' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCastTrackEl\\',1,event)" title="Cast nach rechts scrollen" aria-label="Cast nach rechts scrollen">›</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCastTrackEl\\',1,event)" title="Cast nach rechts scrollen" aria-label="Cast nach rechts scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>' +
           '</section>'
         ) : "";
@@ -456,11 +456,11 @@
               '</div>' +
             '</div>' +
             '<div class="detail-carousel-wrap">' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen">‹</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div id="detailCollectionTrackEl" class="detail-similar-track">' +
                 '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade alle Teile der Filmreihe...</div>' +
               '</div>' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen">›</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>' +
           '</section>'
         ) : "";
@@ -523,11 +523,11 @@
               '<h3 class="detail-section-heading">Das könnte dir auch gefallen</h3>' +
             '</div>' +
             '<div class="detail-carousel-wrap">' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen">‹</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div id="detailSimilarTrackEl" class="detail-similar-track">' +
                 '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade passende Empfehlungen...</div>' +
               '</div>' +
-              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen">›</button>' +
+              '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>' +
           '</section>';
 

@@ -909,8 +909,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   }
 
   const isLazySourcesRoute = /^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/.test(pathname);
+  const isServiceWorkerRoute =
+    pathname === "/sw.js" || pathname === "/service-worker.js";
   const isTeleportRoute =
     pathname === "/health" ||
+    isServiceWorkerRoute ||
     pathname === "/api/auth/tma-session" ||
     pathname === "/api/catalog/sync" ||
     pathname === "/api/tma/vault/config" ||
@@ -937,32 +940,42 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
   // 1b. Serve authoritative V1 Service Worker (public/sw.js -> dist/sw.js) from ASSETS
   // so legacy /sw.js & /service-worker.js inline stubs never shadow AES-256-CTR streaming.
-  if (
-    (method === "GET" || method === "HEAD") &&
-    (pathname === "/sw.js" || pathname === "/service-worker.js") &&
-    env?.ASSETS &&
-    typeof env.ASSETS.fetch === "function"
-  ) {
-    try {
-      const swAssetUrl = new URL("/sw.js", url.origin);
-      const swAssetReq = new Request(swAssetUrl.toString(), {
-        method,
-        headers: request.headers,
-      });
-      const swAssetRes = await env.ASSETS.fetch(swAssetReq);
-      if (swAssetRes && swAssetRes.ok) {
-        const swHeaders = new Headers(swAssetRes.headers);
-        swHeaders.set("Content-Type", "application/javascript; charset=utf-8");
-        swHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate");
-        swHeaders.set("Service-Worker-Allowed", "/");
-        swHeaders.set("X-Content-Type-Options", "nosniff");
-        swHeaders.set("Referrer-Policy", "no-referrer");
-        return new Response(method === "HEAD" ? null : swAssetRes.body, {
-          status: swAssetRes.status,
-          headers: swHeaders,
+  if (isServiceWorkerRoute) {
+    if (
+      (method === "GET" || method === "HEAD") &&
+      env?.ASSETS &&
+      typeof env.ASSETS.fetch === "function"
+    ) {
+      try {
+        const swAssetUrl = new URL("/sw.js", url.origin);
+        const swAssetReq = new Request(swAssetUrl.toString(), {
+          method,
+          headers: request.headers,
         });
-      }
-    } catch {}
+        const swAssetRes = await env.ASSETS.fetch(swAssetReq);
+        if (swAssetRes && swAssetRes.ok) {
+          const swContentType = String(
+            swAssetRes.headers.get("Content-Type") || ""
+          ).toLowerCase();
+          if (!swContentType.includes("text/html")) {
+            const swHeaders = new Headers(swAssetRes.headers);
+            swHeaders.set("Content-Type", "application/javascript; charset=utf-8");
+            swHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate");
+            swHeaders.set("Service-Worker-Allowed", "/");
+            swHeaders.set("X-Content-Type-Options", "nosniff");
+            swHeaders.set("Referrer-Policy", "no-referrer");
+            return new Response(method === "HEAD" ? null : swAssetRes.body, {
+              status: swAssetRes.status,
+              headers: swHeaders,
+            });
+          }
+          try {
+            await swAssetRes.body?.cancel();
+          } catch {}
+        }
+      } catch {}
+    }
+    return null;
   }
 
   // 2. Two-tier Health Endpoint (GET /health & GET /api/v1/health)
