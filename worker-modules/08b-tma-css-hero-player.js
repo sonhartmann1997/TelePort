@@ -7191,6 +7191,7 @@
       body[data-device="tv"] .detail-kicker-link,
       body[data-device="tv"] .detail-seek-ripple-badge,
       body[data-device="tv"] .detail-sticky-mini-header,
+      body[data-device="tv"] .detail-delivery-popover,
       body[data-device="tv"] .detail-version-select,
       body[data-device="tv"] .cinema-dock-btn,
       body[data-device="tv"] .cinema-end-overlay,
@@ -7234,7 +7235,8 @@
       body[data-device="tv"]:not([data-theme="light"]) .tp-vault-banner,
       body[data-device="tv"]:not([data-theme="light"]) .tp-antispam-hud-card,
       body[data-device="tv"]:not([data-theme="light"]) .search-autocomplete-box,
-      body[data-device="tv"]:not([data-theme="light"]) .search-genre-dropdown-overlay {
+      body[data-device="tv"]:not([data-theme="light"]) .search-genre-dropdown-overlay,
+      body[data-device="tv"]:not([data-theme="light"]) .detail-sticky-mini-header {
         background-color: rgba(19, 21, 26, 0.98);
         box-shadow: none !important;
       }
@@ -7260,7 +7262,8 @@
       body[data-device="tv"][data-theme="light"] .tp-vault-banner,
       body[data-device="tv"][data-theme="light"] .tp-antispam-hud-card,
       body[data-device="tv"][data-theme="light"] .search-autocomplete-box,
-      body[data-device="tv"][data-theme="light"] .search-genre-dropdown-overlay {
+      body[data-device="tv"][data-theme="light"] .search-genre-dropdown-overlay,
+      body[data-device="tv"][data-theme="light"] .detail-sticky-mini-header {
         background-color: rgba(255, 255, 255, 0.98);
         box-shadow: none !important;
       }
@@ -7272,12 +7275,26 @@
       body[data-device="tv"] .tp-admin-primary-tab,
       body[data-device="tv"] .search-autocomplete-box,
       body[data-device="tv"] .search-genre-dropdown-overlay,
-      body[data-device="tv"] .ac-item {
+      body[data-device="tv"] .ac-item,
+      body[data-device="tv"] .detail-sticky-mini-header,
+      body[data-device="tv"] .detail-delivery-popover,
+      body[data-device="tv"] .person-spotlight-backdrop,
+      body[data-device="tv"] .person-spotlight-card,
+      body[data-device="tv"] .submodal-backdrop,
+      body[data-device="tv"] .submodal-box,
+      body[data-device="tv"] .ep-row {
         transition: none !important;
         animation: none !important;
       }
+      body[data-device="tv"] .detail-delivery-popover,
+      body[data-device="tv"] .person-spotlight-card,
+      body[data-device="tv"] .person-spotlight-avatar,
+      body[data-device="tv"] .submodal-box {
+        box-shadow: none !important;
+      }
       body[data-device="tv"] .search-autocomplete-box,
-      body[data-device="tv"] .search-genre-dropdown-overlay {
+      body[data-device="tv"] .search-genre-dropdown-overlay,
+      body[data-device="tv"] .ep-row {
         contain: layout style;
       }
       body[data-device="tv"] .ac-item.spatial-focus,
@@ -7843,7 +7860,10 @@
       body[data-perf="lite"]:not([data-device="tv"]) .detail-kicker-link,
       body[data-perf="lite"]:not([data-device="tv"]) .detail-seek-ripple-badge,
       body[data-perf="lite"]:not([data-device="tv"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-delivery-popover,
       body[data-perf="lite"]:not([data-device="tv"]) .detail-version-select,
+      body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-card,
+      body[data-perf="lite"]:not([data-device="tv"]) .submodal-box,
       body[data-perf="lite"]:not([data-device="tv"]) .cinema-dock-btn,
       body[data-perf="lite"]:not([data-device="tv"]) .cinema-end-overlay,
       body[data-perf="lite"]:not([data-device="tv"]) .cinema-overlay-btn,
@@ -7864,6 +7884,7 @@
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .floating-filter-bar,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-delivery-popover,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-autocomplete-box,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-genre-dropdown-overlay {
         background: rgba(17, 19, 24, 0.96);
@@ -7879,6 +7900,8 @@
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-quick-jump-elevator,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-elevator-subpanel,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .detail-delivery-popover,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-autocomplete-box,
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
         background: rgba(248, 250, 252, 0.96);

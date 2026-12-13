@@ -36,7 +36,7 @@
         }
         const restoreEl = lastSubModalTriggerEl;
         lastSubModalTriggerEl = null;
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           setTimeout(() => {
             if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return;
             const isUsable = (node) => Boolean(
@@ -427,7 +427,7 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const curInMount = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && mount.contains(currentSpatialEl));
           if (!curInMount) {
             const initFocus = mount.querySelector(".season-tab-btn.active, .btn.blue, .btn.green, .tp-close-btn");
@@ -698,7 +698,7 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const initFocus = mount.querySelector(".btn.red") || mount.querySelector(".btn.amber, .tp-close-btn");
           if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
         }
@@ -907,6 +907,7 @@
         const activeQual = String(activeFile?.quality || "1080p");
         const activeSizeStr = activeFile ? formatFileSizeClient(activeFile.file_size) : "";
         const activeVerLbl = activeFile ? (cleanUserVisibleStreamTagsClient(activeFile.versionLabel || activeFile.tags || "Originalfassung") || "Originalfassung") : "";
+        const isV1EpStoryBtn = Boolean(activeFile && typeof isTelePortV1StreamFileClient === "function" && isTelePortV1StreamFileClient(activeFile, state.activeDetails));
         const isSavedEp = Boolean(cachedEpObj?.isSaved);
 
         mount.innerHTML =
@@ -914,7 +915,7 @@
             '<div class="submodal-box" style="max-width:560px;padding:0;overflow:hidden">' +
               (stillUrl ? (
                 '<div style="position:relative;width:100%;height:175px;background:#050814;overflow:hidden;border-bottom:1px solid rgba(56,189,248,0.22)">' +
-                  '<img src="' + esc(stillUrl) + '" alt="' + esc(st.epName) + '" decoding="async" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;opacity:0.86" />' +
+                  '<img src="' + esc(stillUrl) + '" alt="' + esc(st.epName) + '" decoding="async" referrerpolicy="no-referrer" onerror="this.style.display=\\'none\\'" style="width:100%;height:100%;object-fit:cover;opacity:0.86" />' +
                   '<div style="position:absolute;inset:0;background:linear-gradient(to top, rgba(7,12,26,0.98) 4%, rgba(7,12,26,0.35) 55%, rgba(7,12,26,0.65) 100%)"></div>' +
                   '<div style="position:absolute;top:12px;left:14px;right:14px;display:flex;justify-content:space-between;align-items:center;gap:10px">' +
                     '<span class="ep-code-badge" style="font-size:12px;padding:4px 10px;background:rgba(2,132,199,0.9);color:#fff">' + esc(epCode) + '</span>' +
@@ -952,8 +953,8 @@
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
                     ((vipAllowed && activeFid) ? (
-                      '<button type="button" id="epStoryPlayBtn" class="btn-stream-clean" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
-                        '▶ Stream senden (' + esc(activeQual) + ')' +
+                      '<button type="button" id="epStoryPlayBtn" class="btn-stream-clean" ' + (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
+                        (isV1EpStoryBtn ? ('▶ Direkt abspielen (' + esc(activeQual) + ')') : ('▶ Stream senden (' + esc(activeQual) + ')')) +
                       '</button>'
                     ) : '') +
                     '<button type="button" class="btn" data-ep-story-save-key="ep_' + Number(st.seriesId) + '_' + Number(st.season) + '_' + Number(st.episode) + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
@@ -987,7 +988,7 @@
           ? (mount.querySelector('[data-ep-story-nav="' + prevNavDir + '"]') || mount.querySelector('[data-ep-story-nav]'))
           : null;
         const focusTarget = preferredNavBtn || document.getElementById("epStoryPlayBtn") || document.getElementById("epStoryCloseBtn");
-        if (focusTarget && typeof jumpSpatialFocus === "function") {
+        if (focusTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => { if (focusTarget.isConnected) jumpSpatialFocus(focusTarget, false); }, 25);
         }
       }
@@ -1011,6 +1012,13 @@
         const hasFreshStoryHit = Boolean(cachedStoryHit && (Date.now() - cachedStoryHit.ts) < 1800000);
         const cachedList = Array.isArray(activeSeasonCacheEpisodes) ? activeSeasonCacheEpisodes : [];
         const cachedEp = cachedList.find(e => Number(e.episode_number) === Number(episode)) || null;
+        const skipServerEpStory = Boolean(
+          hasFreshStoryHit ||
+          window._tpServerDetailsUnavailable ||
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          state._v1OnlyDiscoverMode ||
+          state._v1OnlySearchMode
+        );
         activeEpisodeStoryState = {
           seriesId: Number(seriesId),
           season: Number(season),
@@ -1022,19 +1030,23 @@
           voteAverage: Number((hasFreshStoryHit && cachedStoryHit.episode?.vote_average) || cachedEp?.vote_average || 0),
           runtime: Number((hasFreshStoryHit && cachedStoryHit.episode?.runtime) || cachedEp?.runtime || 0),
           telegraphUrl: String((hasFreshStoryHit && cachedStoryHit.telegraphUrl) || ""),
-          loading: !hasFreshStoryHit
+          loading: !skipServerEpStory
         };
         renderEpisodeStoryModalDomClient();
+        const curSeasonBox = document.getElementById("seasonBox");
+        const expectedSeasonKey = String(seriesId) + "_" + String(season);
         const seasonAlreadyRendered = Boolean(
-          state.activeDetails &&
-          String(state.activeDetails.id) === String(seriesId) &&
-          Number(state.activeSeason) === Number(season) &&
-          document.getElementById("seasonBox")
+          curSeasonBox &&
+          curSeasonBox.querySelector("#seasonEpisodesListWrap") &&
+          (
+            curSeasonBox.dataset.renderedSeasonKey === expectedSeasonKey ||
+            (state.activeDetails && String(state.activeDetails.id) === String(seriesId) && Number(state.activeDetails._activeLoadedSeason) === Number(season))
+          )
         );
         if (!seasonAlreadyRendered) {
           loadSeason(seriesId, season, false, false);
         }
-        if (hasFreshStoryHit) {
+        if (skipServerEpStory) {
           return;
         }
         try {
@@ -1100,16 +1112,23 @@
         const wrap = document.getElementById("seasonEpisodesListWrap") || document.getElementById("seasonBox");
         if (!wrap) return;
         const rows = wrap.querySelectorAll(".ep-row[data-ep-search]");
+        let visibleCount = 0;
         rows.forEach(row => {
           if (!q) {
             row.style.display = "";
+            visibleCount++;
             return;
           }
           const hay = String(row.getAttribute("data-ep-search") || "");
           const epNumStr = String(row.getAttribute("data-ep-num") || "");
           const isMatch = hay.includes(q) || epNumStr === q.replace(/^e0*/i, "");
           row.style.display = isMatch ? "" : "none";
+          if (isMatch) visibleCount++;
         });
+        const emptyEl = document.getElementById("seasonEpQuickSearchEmptyEl");
+        if (emptyEl) {
+          emptyEl.style.display = (q && rows.length > 0 && visibleCount === 0) ? "block" : "none";
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }

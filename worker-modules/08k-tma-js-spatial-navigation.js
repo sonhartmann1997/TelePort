@@ -1728,6 +1728,9 @@
       }
 
       function focusFirstResultCard(scrollIntoView = false) {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && !shouldUseAutoSpatialFocusClient()) {
+          return;
+        }
         const isHeroExpandedVisible = Boolean(
           document.body &&
           document.body.classList.contains("hero-slider-expanded") &&
@@ -2417,7 +2420,7 @@
               currentSpatialEl.closest && currentSpatialEl.closest('.detail-info-focus-box[data-focus-group-active="1"]')
             );
             const fastModalRow = inActiveInfoFocusBoxFast ? null : currentSpatialEl.closest(
-              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
+              ".detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-options-row, .stream-drawer-actions-row, .season-version-filter-bar, .delivery-inline-pills"
             );
             if (fastModalRow && fastModalRow.closest("#modalRoot")) {
               const rowEls = Array.from(fastModalRow.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
@@ -4187,7 +4190,7 @@
               }
             }
             const modalRowContainer = currentSpatialEl.closest(
-              ".detail-action-primary-group, #modalMoreActionsBox, .detail-delivery-popover-head, .detail-delivery-popover-row, #detailDeliveryPopoverEl, #modalPosterPickerBox, #modalRemapMediaBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
+              ".detail-action-primary-group, #modalMoreActionsBox, .detail-delivery-popover-head, .detail-delivery-popover-row, #detailDeliveryPopoverEl, #modalPosterPickerBox, #modalRemapMediaBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-glass-strip, .detail-credits-strip, .season-toolbar-row, .season-options-row, .stream-drawer-actions-row, .season-version-filter-bar, .delivery-inline-pills"
             );
             if (modalRowContainer) {
               const rowEls = getVisibleInModalContainer(modalRowContainer).filter(el => isSpatialElTrulyVisibleClient(el));
@@ -5560,7 +5563,7 @@
           }
         }
         const rowContainer = currentSpatialEl.closest(
-          ".ep-row, .detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-strip, .season-toolbar-row, .season-version-filter-bar, .delivery-inline-pills"
+          ".ep-row, .detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-strip, .season-toolbar-row, .season-options-row, .stream-drawer-actions-row, .season-version-filter-bar, .delivery-inline-pills"
         );
         if (rowContainer) {
           const rowEls = Array.from(rowContainer.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isVis);

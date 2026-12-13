@@ -1487,6 +1487,13 @@
         }
       }
 
+      function resolveHeroSlideTypeCodeClient(slideObj) {
+        if (!slideObj) return state.type === "s" ? "s" : "m";
+        if (slideObj.typeCode === "m" || slideObj.media_type === "movie") return "m";
+        if (slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s") return "s";
+        return state.type === "s" ? "s" : "m";
+      }
+
       async function resolveHeroSlideTrailerCandidatesClient(hero, heroType) {
         if (!hero || !hero.id) return [];
         const extractFn = typeof extractCandidateKeysFromTrailersClient === "function"
@@ -1538,7 +1545,15 @@
             }
           }
         }
-        if (typeof window !== "undefined" && (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
+        if (
+          typeof window !== "undefined" &&
+          (
+            window._tpServerDetailsUnavailable ||
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            state._v1OnlyDiscoverMode ||
+            state._v1OnlySearchMode
+          )
+        ) {
           return applyAvailability([]);
         }
         try {
@@ -1571,7 +1586,7 @@
           const finishMount = () => {
             if (reqSeq !== heroBgTeaserRequestSeq) return;
             const curHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-            const curSlideKey = curHero ? ((curHero.media_type === "tv" || state.type === "s" ? "s" : "m") + "_" + curHero.id) : "";
+            const curSlideKey = curHero ? (resolveHeroSlideTypeCodeClient(curHero) + "_" + curHero.id) : "";
             if (!curHero || curSlideKey !== slideKey) return;
             if (document.getElementById("modalRoot")?.firstElementChild) return;
             if (heroCurtainScrolledToCatalog || !isHeroStageAvailableForCurrentViewClient()) return;
@@ -1648,7 +1663,7 @@
           stopHeroBackgroundVideoTeaserClient();
           return;
         }
-        const heroType = hero.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const heroType = resolveHeroSlideTypeCodeClient(hero);
         const slideKey = heroType + "_" + hero.id;
         if (heroBgTeaserActiveSlideKey !== slideKey) {
           stopHeroBackgroundVideoTeaserClient();
@@ -1681,7 +1696,7 @@
           heroBgTeaserTimer = null;
           if (reqSeq !== heroBgTeaserRequestSeq) return;
           const curHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
-          const curSlideKey = curHero ? ((curHero.media_type === "tv" || state.type === "s" ? "s" : "m") + "_" + curHero.id) : "";
+          const curSlideKey = curHero ? (resolveHeroSlideTypeCodeClient(curHero) + "_" + curHero.id) : "";
           if (!curHero || curSlideKey !== slideKey) return;
           if (!immediateForeground) {
             if (typeof document !== "undefined" && document.hidden) return;
@@ -1691,7 +1706,7 @@
           const cands = await resolveHeroSlideTrailerCandidatesClient(curHero, heroType);
           if (reqSeq !== heroBgTeaserRequestSeq) return;
           const latestHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
-          const latestSlideKey = latestHero ? ((latestHero.media_type === "tv" || state.type === "s" ? "s" : "m") + "_" + latestHero.id) : "";
+          const latestSlideKey = latestHero ? (resolveHeroSlideTypeCodeClient(latestHero) + "_" + latestHero.id) : "";
           if (!latestHero || latestSlideKey !== slideKey) return;
           heroBgTeaserActiveSlideKey = slideKey;
           heroBgTeaserCandidates = cands;
@@ -1735,7 +1750,7 @@
         }
         const hero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (!hero) return;
-        const heroType = hero.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const heroType = resolveHeroSlideTypeCodeClient(hero);
         const slideKey = heroType + "_" + hero.id;
         if (heroRotationTimer) {
           clearInterval(heroRotationTimer);
@@ -1756,7 +1771,7 @@
           : await resolveHeroSlideTrailerCandidatesClient(hero, heroType);
         if (reqSeq !== heroBgTeaserRequestSeq) return;
         const curHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
-        const curSlideKey = curHero ? ((curHero.media_type === "tv" || state.type === "s" ? "s" : "m") + "_" + curHero.id) : "";
+        const curSlideKey = curHero ? (resolveHeroSlideTypeCodeClient(curHero) + "_" + curHero.id) : "";
         if (!curHero || curSlideKey !== slideKey) return;
 
         if (candidates.length === 0) {
@@ -1830,7 +1845,7 @@
         }
         syncHeroCinemaDockUiClient();
         const focusBtn = document.getElementById("heroCinemaPlayBtn") || document.getElementById("heroCinemaModeBtn");
-        if (focusBtn && typeof jumpSpatialFocus === "function") {
+        if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(focusBtn, false);
         }
       }
@@ -1927,7 +1942,7 @@
           wakeHeroCinemaDockClient();
           syncHeroCinemaDockUiClient();
           const centerPlayBtn = document.getElementById("heroCinemaCenterPlayBtn");
-          if (centerPlayBtn && typeof jumpSpatialFocus === "function") {
+          if (centerPlayBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(centerPlayBtn, false);
           }
         }
@@ -1938,7 +1953,7 @@
         const curHero = (state && Array.isArray(state.heroSlides)) ? (state.heroSlides[state.heroIndex] || state.heroSlides[0]) : null;
         exitHeroForegroundTrailerModeClient(ev);
         if (curHero && curHero.id && typeof openDetails === "function") {
-          const heroType = curHero.media_type === "tv" || state.type === "s" ? "s" : "m";
+          const heroType = resolveHeroSlideTypeCodeClient(curHero);
           openDetails(heroType, curHero.id);
         }
       }
@@ -2259,13 +2274,14 @@
         syncExpandableDescriptionsOverflowClient();
         setTimeout(() => {
           syncExpandableDescriptionsOverflowClient();
+          const allowHeroAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
           if (focusMode === "header") {
             const topEl = document.getElementById("searchInput") || document.getElementById("sidebarToggleBtn");
-            if (topEl && typeof jumpSpatialFocus === "function") jumpSpatialFocus(topEl, false, "up");
+            if (allowHeroAutoFocus && topEl && typeof jumpSpatialFocus === "function") jumpSpatialFocus(topEl, false, "up");
           } else {
             const playBtnHero = document.getElementById("heroBtnPlay");
             const heroTarget = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails") || document.getElementById("heroBtnWishlist");
-            if (heroTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(heroTarget, false, "up");
+            if (allowHeroAutoFocus && heroTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(heroTarget, false, "up");
           }
           if (typeof syncSmartPageIndicatorDomClient === "function") {
             syncSmartPageIndicatorDomClient(false);
@@ -2363,7 +2379,7 @@
         startHeroRotationTimer();
         const playBtnHero = document.getElementById("heroBtnPlay");
         const trBtn = (playBtnHero && playBtnHero.style.display !== "none" ? playBtnHero : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
-        if (trBtn && typeof jumpSpatialFocus === "function") {
+        if (trBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(trBtn, false);
         }
       }
@@ -2439,10 +2455,11 @@
           syncSmartPageIndicatorDomClient(Boolean(state.heroHidden));
         }
         startHeroRotationTimer();
+        const allowToggleAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (state.sidebarOpen) {
           renderFilterSidebarContent(false);
           const sbHeroBtn = document.getElementById("sidebarHeroToggleBtn");
-          if (sbHeroBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbHeroBtn, false);
+          if (allowToggleAutoFocus && sbHeroBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbHeroBtn, false);
         }
         if (state.currentView === "settings") {
           const stHeroBtn = document.getElementById("settingsHeroToggleBtn");
@@ -2450,7 +2467,7 @@
             stHeroBtn.classList.add("btn");
             stHeroBtn.classList.toggle("blue", !state.heroHidden);
             stHeroBtn.innerHTML = '<span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Empfehlungs-Slider auf der Startseite</span><b>' + (state.heroHidden ? 'AUSGEBLENDET' : 'SICHTBAR') + '</b>';
-            if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
+            if (allowToggleAutoFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
           }
         }
         if (state.heroHidden) {
@@ -2460,7 +2477,7 @@
         }
         if (!state.sidebarOpen && state.currentView !== "settings") {
           const hideBtn = document.getElementById("heroHideBtn");
-          if (hideBtn && typeof jumpSpatialFocus === "function") {
+          if (allowToggleAutoFocus && hideBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(hideBtn, false);
           }
         }
@@ -2670,6 +2687,20 @@
             }
           }
         }, { passive: true });
+        window.addEventListener("blur", () => {
+          if (!heroMouseDragActive && !(document.body && document.body.classList.contains("is-gesture-dragging"))) return;
+          const wasDraggingUp = heroMouseDraggingUp;
+          heroMouseDragActive = false;
+          heroMouseDraggingUp = false;
+          heroMouseStartTarget = null;
+          if (document.body) document.body.classList.remove("is-gesture-dragging");
+          setHeroRubberBandOffsetClient(0);
+          const hintBtn = document.getElementById("heroScrollDownHintBtn");
+          if (hintBtn) hintBtn.style.transform = "";
+          if (wasDraggingUp && typeof animateHeroCatalogSnapScrollClient === "function") {
+            animateHeroCatalogSnapScrollClient(0);
+          }
+        });
       }
 
       function onHeroTouchStart(ev) {
@@ -2823,6 +2854,18 @@
           }
         }
       }
+      function onHeroTouchCancel() {
+        const wasDraggingUp = heroTouchDraggingUp;
+        heroTouchStartX = 0;
+        heroTouchStartY = 0;
+        heroTouchDraggingUp = false;
+        setHeroRubberBandOffsetClient(0);
+        const hintBtn = document.getElementById("heroScrollDownHintBtn");
+        if (hintBtn) hintBtn.style.transform = "";
+        if (wasDraggingUp && typeof animateHeroCatalogSnapScrollClient === "function") {
+          animateHeroCatalogSnapScrollClient(0);
+        }
+      }
 
       function resolveHeroSlideBackdropUrlClient(item) {
         if (!item) return "";
@@ -2880,31 +2923,40 @@
             ambiEl.style.setProperty("--hero-bg-portrait", "url('" + safeCss + "')");
           }
         };
+        const isOfflineZeroWorkerHeal = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
         const title = String(hero.title || hero.name || "").trim();
         const year = String(hero.release_date || hero.first_air_date || "").slice(0, 4);
         const primaryUrl = backdropUrl || posterUrl;
         if (!primaryUrl) {
+          if (isOfflineZeroWorkerHeal) return;
           requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: "" }).then(applyHealedToHero);
           return;
         }
+        if (isOfflineZeroWorkerHeal && (!posterUrl || posterUrl === primaryUrl)) return;
         if (!window._probedHeroCoverSet) window._probedHeroCoverSet = new Set();
         if (window._probedHeroCoverSet.has(heroKey + "|" + primaryUrl)) return;
         window._probedHeroCoverSet.add(heroKey + "|" + primaryUrl);
         if (window._probedHeroCoverSet.size > 100) window._probedHeroCoverSet.clear();
         const probe = new Image();
         probe.decoding = "async";
+        probe.referrerPolicy = "no-referrer";
         probe.onerror = () => {
           if (posterUrl && posterUrl !== primaryUrl) {
             const fbProbe = new Image();
             fbProbe.decoding = "async";
+            fbProbe.referrerPolicy = "no-referrer";
             fbProbe.onload = () => applyHealedToHero(posterUrl);
             fbProbe.onerror = () => {
-              requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: primaryUrl }).then(applyHealedToHero);
+              if (!isOfflineZeroWorkerHeal) {
+                requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: primaryUrl }).then(applyHealedToHero);
+              }
             };
             fbProbe.src = posterUrl;
             return;
           }
-          requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: primaryUrl }).then(applyHealedToHero);
+          if (!isOfflineZeroWorkerHeal) {
+            requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: primaryUrl }).then(applyHealedToHero);
+          }
         };
         probe.src = primaryUrl;
       }
@@ -3344,6 +3396,9 @@
         if (clientClearLogoFetchPromises.has(key)) {
           return clientClearLogoFetchPromises.get(key);
         }
+        if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) {
+          return "";
+        }
         const fetchPromise = (async () => {
           try {
             const r = await apiFetchJson(API_BASE + "/logo?type=" + encodeURIComponent(normType) + "&id=" + encodeURIComponent(hero.id));
@@ -3382,7 +3437,9 @@
         const slideByKey = new Map();
         state.heroSlides.forEach((sl) => {
           if (!sl || !sl.id || Number(sl.id) >= 8000000) return;
-          const slType = sl.media_type === "tv" || state.type === "s" ? "s" : "m";
+          const slType = (sl.typeCode === "m" || sl.media_type === "movie")
+            ? "m"
+            : ((sl.typeCode === "s" || sl.media_type === "tv" || sl.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
           const key = slType + "_" + Number(sl.id);
           slideByKey.set(key, sl);
           const existingLp = String(sl.logo_path || "").trim() || (clientClearLogoCache.has(key) ? String(clientClearLogoCache.get(key) || "").trim() : "");
@@ -3394,6 +3451,7 @@
             missingKeys.push(key);
           }
         });
+        if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) return;
         const uniqMissing = Array.from(new Set(missingKeys)).slice(0, 8).sort();
         if (uniqMissing.length === 0) return;
 
@@ -3459,7 +3517,7 @@
               (isTranslated ? '🇬🇧 Original anzeigen' : '🌐 Auf Deutsch übersetzen') +
             '</button>'
           : '';
-        return '<div id="' + esc(boxId) + '" class="hero-desc expandable-desc-box" tabindex="0" role="button" aria-expanded="false" onclick="toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\');}">' +
+        return '<div id="' + esc(boxId) + '" class="hero-desc expandable-desc-box" tabindex="0" role="button" aria-expanded="false" onclick="toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();toggleExpandableDescriptionClient(event,\\'' + escJs(boxId) + '\\');}">' +
           '<div id="' + esc(textId) + '" class="expandable-desc-scroll" data-orig-overview="' + esc(rawOrigOverview) + '">' + esc(overviewText) + '</div>' +
           '<div class="desc-actions-row">' +
             '<span class="desc-expand-hint">▾ Mehr lesen</span>' +
@@ -3490,6 +3548,7 @@
         const heroTitleSafe = esc(heroTitleRaw);
         const heroPosterSafe = esc(hero.poster_path || hero.external_poster_url || hero.poster || "");
         const isTvDeviceHeroInit = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
+        const skipAmbilightHeroInit = isTvDeviceHeroInit || Boolean(document.body && document.body.dataset && document.body.dataset.perf === "lite");
         const isDesktopLandscapeHeroInit = isTvDeviceHeroInit || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
         const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
         const hasRealBackdropInit = Boolean(String(hero.backdrop_path || "").trim());
@@ -3498,10 +3557,10 @@
         const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
           ? isMediaSavedInWatchlistClient(heroType, hero.id)
           : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
-        const cachedAmbi = (!isTvDeviceHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
+        const cachedAmbi = (!skipAmbilightHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
           ? heroAmbilightColorCache.get(backdropUrl)
           : null;
-        if (!isTvDeviceHeroInit) {
+        if (!skipAmbilightHeroInit) {
           if (backdropUrl && !cachedAmbi) {
             setTimeout(() => applyDynamicHeroAmbilightClient(backdropUrl), 25);
           } else if (cachedAmbi && document.body) {
@@ -3510,12 +3569,12 @@
             document.body.style.setProperty("--ambi-3", cachedAmbi.c3);
           }
         }
-        const ambiStyleVars = (!isTvDeviceHeroInit && cachedAmbi)
+        const ambiStyleVars = (!skipAmbilightHeroInit && cachedAmbi)
           ? ('--ambi-1:' + cachedAmbi.c1 + ';--ambi-2:' + cachedAmbi.c2 + ';--ambi-3:' + cachedAmbi.c3 + ';')
           : '';
         const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
         const posterFallbackClass = hasRealBackdrop ? "" : " is-poster-fallback";
-        const brightClass = (!isTvDeviceHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
+        const brightClass = (!skipAmbilightHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
         const isHeroEffHiddenBuild = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         const collapsedClass = (isHeroEffHiddenBuild || heroCurtainScrolledToCatalog) ? ' is-collapsed' : '';
         const layerAStyle = (backdropUrl ? ('--hero-bg-landscape:url(' + esc(backdropUrl) + ');') : '--hero-bg-landscape:none;') +
@@ -3553,7 +3612,7 @@
           verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
         }, 60);
 
-        const ambilightLayersHtml = isTvDeviceHeroInit
+        const ambilightLayersHtml = skipAmbilightHeroInit
           ? ''
           : ('<div id="heroAmbilightEl" class="hero-ambilight-glow" style="' + layerAStyle + '"></div>' +
              '<div id="heroAmbilightBeamsEl" class="hero-ambilight-beams"></div>');
@@ -3562,7 +3621,7 @@
           '<div class="hero-curtain-inner">' +
             '<div id="heroStageWrapEl" class="hero-stage-wrap' + brightClass + '" style="' + ambiStyleVars + '">' +
               ambilightLayersHtml +
-              '<div id="heroStageEl" class="hero" onmouseenter="setHeroPointerHover(true)" onmouseleave="setHeroPointerHover(false)" onmousedown="onHeroMouseDown(event)" ontouchstart="onHeroTouchStart(event)" ontouchmove="onHeroTouchMove(event)" ontouchend="onHeroTouchEnd(event)">' +
+              '<div id="heroStageEl" class="hero" onmouseenter="setHeroPointerHover(true)" onmouseleave="setHeroPointerHover(false)" onmousedown="onHeroMouseDown(event)" ontouchstart="onHeroTouchStart(event)" ontouchmove="onHeroTouchMove(event)" ontouchend="onHeroTouchEnd(event)" ontouchcancel="onHeroTouchCancel()">' +
                 '<div id="heroBackdropLayerA" class="hero-backdrop-layer active-layer' + posterFallbackClass + '" style="' + layerAStyle + '"></div>' +
                 '<div id="heroBackdropLayerB" class="hero-backdrop-layer" style="--hero-bg-landscape:none;--hero-bg-portrait:none"></div>' +
                 '<div id="heroBgVideoLayer" class="detail-bg-video-layer hero-bg-video-layer"></div>' +
@@ -3806,6 +3865,7 @@
             const heroTitleSafe = esc(heroTitleRaw);
             const heroPosterSafe = esc(hero.poster_path || hero.external_poster_url || hero.poster || "");
             const isTvDeviceHero = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
+            const skipAmbilightHero = isTvDeviceHero || Boolean(document.body && document.body.dataset && document.body.dataset.perf === "lite");
             const isDesktopLandscapeHero = isTvDeviceHero || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
             const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
             const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
@@ -3816,7 +3876,7 @@
               : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
 
             // 1. Dynamisches Ambilight (Farb-Extraktion + Backdrop/Poster-Halo hinter der Top-Leiste + Helligkeits-Check) + 0,5s Crossfade
-            if (!isTvDeviceHero) {
+            if (!skipAmbilightHero) {
               const ambiEl = document.getElementById("heroAmbilightEl");
               if (ambiEl) {
                 ambiEl.style.setProperty("--hero-bg-landscape", backdropUrl ? ("url(" + backdropUrl + ")") : "none");

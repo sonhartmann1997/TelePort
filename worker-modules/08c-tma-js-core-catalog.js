@@ -4949,7 +4949,9 @@
         }
         setTimeout(() => {
           const closeBtn = document.getElementById("lbCloseBtn");
-          if (closeBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(closeBtn, false);
+          if (closeBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(closeBtn, false);
+          }
         }, 25);
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
       }
@@ -4962,12 +4964,13 @@
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const restoreEl = lastLightboxTriggerEl;
         lastLightboxTriggerEl = null;
+        if (typeof shouldUseAutoSpatialFocusClient !== "function" || !shouldUseAutoSpatialFocusClient()) return;
         setTimeout(() => {
           if (restoreEl && document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl)) && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(restoreEl, false);
             return;
           }
-          const modalFallback = document.querySelector("#modalRoot #detailPrimaryPlayBtn, #modalRoot #modalPlayTrailerBtn, #modalRoot .tp-close-btn, #modalRoot .btn");
+          const modalFallback = document.querySelector("#modalRoot #detailPrimaryPlayBtn, #modalRoot #detailTrailerBtn, #modalRoot .tp-close-btn, #modalRoot .btn");
           if (modalFallback && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(modalFallback)) && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(modalFallback, false);
           } else if (typeof focusFirstResultCard === "function") {
@@ -5302,7 +5305,9 @@
               lastModalHeroReturnId = "heroBtnTrailer";
             } else {
               const curHero = Array.isArray(state.heroSlides) ? (state.heroSlides[state.heroIndex] || state.heroSlides[0]) : null;
-              const curHeroType = curHero && (curHero.media_type === "tv" || state.type === "s") ? "s" : "m";
+              const curHeroType = typeof resolveHeroSlideTypeCodeClient === "function"
+                ? resolveHeroSlideTypeCodeClient(curHero)
+                : ((curHero && (curHero.typeCode === "m" || curHero.media_type === "movie")) ? "m" : ((curHero && (curHero.typeCode === "s" || curHero.media_type === "tv" || curHero.media_type === "s")) ? "s" : (state.type === "s" ? "s" : "m")));
               const matchesHeroSlide = Boolean(curHero && String(curHero.id) === String(id) && curHeroType === typeCode);
               const triggeredFromHero = Boolean(
                 (lastModalTriggerEl && lastModalTriggerEl.closest && lastModalTriggerEl.closest(".hero")) ||
@@ -5354,6 +5359,10 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
+        if (typeof personSpotlightReqSeq === "number") personSpotlightReqSeq++;
+        if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
+        if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
+        if (typeof tpV1MovieQualitiesReqSeq === "number") tpV1MovieQualitiesReqSeq++;
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
@@ -7365,7 +7374,19 @@
         if (wishlistTogglesInFlight.has(canonicalMediaId)) return;
         wishlistTogglesInFlight.add(canonicalMediaId);
 
-        const resolvedTitle = titleText || (ev?.target?.closest?.(".card")?.getAttribute("data-card-title")) || "";
+        const matchedHeroForWl = Array.isArray(state.heroSlides)
+          ? state.heroSlides.find(h => h && String(h.id) === String(id))
+          : null;
+        const matchedItemForWl = (!matchedHeroForWl && Array.isArray(state.items))
+          ? state.items.find(it => it && String(it.id) === String(id))
+          : null;
+        const resolvedTitle = String(
+          titleText ||
+          (ev?.target?.closest?.(".card")?.getAttribute("data-card-title")) ||
+          (matchedHeroForWl && (matchedHeroForWl.title || matchedHeroForWl.name)) ||
+          (matchedItemForWl && (matchedItemForWl.title || matchedItemForWl.name)) ||
+          ""
+        ).trim();
         const prevSaved = isMediaSavedInWatchlistClient(normType, id);
         const nextSaved = !prevSaved;
         const clientMeta = nextSaved ? buildClientWishlistMetaPayload(normType, id, resolvedTitle) : null;
@@ -7446,6 +7467,12 @@
       function prewarmItemDetailsClient(typeCode, id) {
         if (!id || typeof apiFetchJson !== "function") return;
         if (typeof backupImportJob !== "undefined" && backupImportJob && backupImportJob.running) return;
+        if (
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          window._tpServerDetailsUnavailable ||
+          state._v1OnlyDiscoverMode ||
+          state._v1OnlySearchMode
+        ) return;
         const tc = typeCode === "s" ? "s" : "m";
         const v1Hit = Boolean(typeof window.lookupTelePortV1CatalogEntryClient === "function" && window.lookupTelePortV1CatalogEntryClient(tc, id));
         const vipAllowed = (typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false) || v1Hit;
@@ -7470,6 +7497,7 @@
 
       function activateCardTitleMarquee(card) {
         if (!card || !card.querySelector || card._noMarqueeNeeded) return;
+        if (document.body && document.body.getAttribute("data-perf") === "lite") return;
         const titleEl = card.querySelector(".card-title");
         if (!titleEl || titleEl.classList.contains("is-marquee-overflow")) return;
         const rawText = (card.getAttribute("data-card-title") || titleEl.textContent || "").trim();
@@ -7895,13 +7923,21 @@
 
       async function ensureHeroSlidesOverviewsClient() {
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length === 0) return;
+        if (
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          window._tpServerDetailsUnavailable ||
+          state._v1OnlyDiscoverMode ||
+          state._v1OnlySearchMode
+        ) return;
         // Free-Plan Schutz: Niemals blind alle 6-8 Hero-Slides im Hintergrund per /details abfragen,
         // sondern ausschließlich den aktuell sichtbaren Slide (falls /discover keinen Overview lieferte).
         const sl = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (!sl || !sl.id) return;
         const rawOv = String(sl.overview || "").trim();
         if (rawOv && !isGenericPlaceholderOverviewClient(rawOv)) return;
-        const slType = sl.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const slType = typeof resolveHeroSlideTypeCodeClient === "function"
+          ? resolveHeroSlideTypeCodeClient(sl)
+          : ((sl.typeCode === "m" || sl.media_type === "movie") ? "m" : ((sl.typeCode === "s" || sl.media_type === "tv" || sl.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m")));
         const key = slType + "_" + sl.id;
         if (heroDetailsOverviewBackfillSet.has(key)) return;
         heroDetailsOverviewBackfillSet.add(key);
@@ -7987,7 +8023,13 @@
         if (itemKey === "activeDetails" && state.activeDetails) {
           targetObj = state.activeDetails;
         } else if (Array.isArray(state.heroSlides)) {
-          targetObj = state.heroSlides.find(s => ((s.media_type === "tv" || state.type === "s" ? "s" : "m") + "_" + s.id) === itemKey) || state.heroSlides[state.heroIndex];
+          targetObj = state.heroSlides.find(s => {
+            if (!s) return false;
+            const sType = typeof resolveHeroSlideTypeCodeClient === "function"
+              ? resolveHeroSlideTypeCodeClient(s)
+              : ((s.typeCode === "m" || s.media_type === "movie") ? "m" : ((s.typeCode === "s" || s.media_type === "tv" || s.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m")));
+            return (sType + "_" + s.id) === itemKey;
+          }) || state.heroSlides[state.heroIndex];
         }
         const origText = String(targetObj?._originalOverviewEn || targetObj?.overview || textEl.getAttribute("data-orig-overview") || textEl.textContent || "").trim();
         if (!origText) return;
@@ -8017,6 +8059,13 @@
           btnEl.classList.add("is-translated");
           btnEl.innerHTML = "🇬🇧 Original anzeigen";
           if (boxEl) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
+          return;
+        }
+
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) {
+          if (typeof showHudToast === "function") {
+            showHudToast("ℹ️ Offline-Modus: Übersetzung erfordert Server-Verbindung.");
+          }
           return;
         }
 
@@ -8050,17 +8099,21 @@
               targetObj._translatedOverviewDe = translated;
               targetObj._showTranslatedOverviewDe = true;
             }
+            if (!textEl.isConnected || !btnEl.isConnected) return;
+            if (String(textEl.getAttribute("data-orig-overview") || "").trim() !== origText) return;
             textEl.textContent = translated;
             btnEl.classList.add("is-translated");
             btnEl.innerHTML = "🇬🇧 Original anzeigen";
-            if (boxEl) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
+            if (boxEl && boxEl.isConnected) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
           } else {
-            btnEl.innerHTML = prevLabel;
+            if (btnEl.isConnected) btnEl.innerHTML = prevLabel;
+            if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
           }
         } catch (_err) {
-          btnEl.innerHTML = prevLabel;
+          if (btnEl.isConnected) btnEl.innerHTML = prevLabel;
+          if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
         } finally {
-          btnEl.disabled = false;
+          if (btnEl.isConnected) btnEl.disabled = false;
         }
       }
 
@@ -8281,6 +8334,9 @@
         const numId = Number(mediaId || 0);
         if (!Number.isInteger(numId) || numId <= 0) return Promise.resolve("");
         if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve("");
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) {
+          return Promise.resolve("");
+        }
         const brokenUrl = String(opts.brokenUrl || "").split("?")[0].trim();
         const size = String(opts.size || "w342").trim();
         const cacheKey = tc + "_" + numId + "_" + (brokenUrl ? brokenUrl.slice(-36) : "missing");
@@ -8451,6 +8507,8 @@
           const target = ev && ev.target;
           if (!target || target.tagName !== "IMG") return;
           if (target.dataset && target.dataset.coverHealDone === "1") return;
+          const inlineErrAttr = target.getAttribute ? String(target.getAttribute("onerror") || "") : "";
+          if (inlineErrAttr.includes("healBrokenCoverImageClient")) return;
           const src = String(target.getAttribute("src") || "");
           if (!src || src.startsWith("data:")) return;
           const isManagedCover = Boolean(
@@ -8514,6 +8572,7 @@
         const isTvOrLite = Boolean(
           document.body && (
             document.body.getAttribute("data-device") === "tv" ||
+            document.body.getAttribute("data-perf") === "lite" ||
             document.body.classList.contains("perf-lite-mode")
           )
         );
@@ -8532,10 +8591,12 @@
             const img = imgs[i];
             const pNum = Number(img.getAttribute("data-page-num") || 0);
             if (!pNum || Math.abs(pNum - anchorPage) <= keepPageRadius) continue;
-            const origSrc = img._origLazyCoverSrc;
+            const curSrcAttr = String(img.getAttribute("src") || "").trim();
+            const origSrc = img._origLazyCoverSrc || (curSrcAttr.startsWith("https://") ? curSrcAttr : "");
             if (!origSrc || img.hasAttribute("data-lazy-src")) continue;
             const parentCard = img.closest ? img.closest(".card") : null;
             if (parentCard && parentCard.classList.contains("spatial-focus")) continue;
+            img._origLazyCoverSrc = origSrc;
             img.setAttribute("data-lazy-src", origSrc);
             img.classList.remove("is-loaded");
             img.src = LAZY_POSTER_PLACEHOLDER_SVG;
@@ -8681,7 +8742,9 @@
 
       async function preloadHeroSlideAssetsPairClient(slideObj, highPriority = false) {
         if (!slideObj) return;
-        const slideType = slideObj.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const slideType = (slideObj.typeCode === "m" || slideObj.media_type === "movie")
+          ? "m"
+          : ((slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
         if (typeof ensureHeroSlideClearLogoClient === "function") {
           ensureHeroSlideClearLogoClient(slideObj, slideType);
         }
@@ -8888,7 +8951,7 @@
                 const nextTarget = (fallbackBottom && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackBottom)))
                   ? fallbackBottom
                   : fallbackLastCard;
-                if (nextTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextTarget, false);
+                if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(nextTarget, false);
               }
             }
           }
@@ -8973,7 +9036,7 @@
               document.getElementById("sectionPageCounterPill")
             ];
         const returnBtn = isUsable(savedReturnEl) ? savedReturnEl : (fallbackCands.find(isUsable) || null);
-        if (returnBtn && typeof jumpSpatialFocus === "function") {
+        if (returnBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(returnBtn, false);
         }
       }
@@ -8994,7 +9057,7 @@
           }
           state.visibleCatalogPage = targetP;
           syncSmartPageIndicatorDomClient(true);
-          if (typeof jumpSpatialFocus === "function") {
+          if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(firstCardOnPage, true);
           } else {
             firstCardOnPage.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "start" });
@@ -9060,7 +9123,7 @@
               '<div class="page-jump-target-card">' +
                 '<div>' +
                   '<div style="font-size:11px;color:var(--muted);font-weight:700">ZIELSEITE WÄHLEN</div>' +
-                  '<div id="pageJumpLiveTargetLabel" style="font-size:17px;font-weight:900;color:#38bdf8;margin-top:2px">Seite ' + curPage + ' von ' + totPages + '</div>' +
+                  '<div id="pageJumpLiveTargetLabel" style="font-size:17px;font-weight:900;color:var(--accent);margin-top:2px">Seite ' + curPage + ' von ' + totPages + '</div>' +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px">' +
                   '<span style="font-size:11.5px;color:var(--text);font-weight:700">Nr.:</span>' +
@@ -9094,7 +9157,7 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const confirmBtn = document.getElementById("pageJumpConfirmBtn");
-        if (confirmBtn && typeof jumpSpatialFocus === "function") {
+        if (confirmBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => {
             if (confirmBtn.isConnected) jumpSpatialFocus(confirmBtn, false);
           }, 30);
@@ -9166,7 +9229,9 @@
 
       function formatCollapsedHeroSearchPlaceholderClient(hero, isCompactMobilePill) {
         if (!hero) return isCompactMobilePill ? "Suchen…" : "Film, Serie, Studio, Person oder (Jahr)...";
-        const heroType = hero.media_type === "tv" || state.type === "s" ? "s" : "m";
+        const heroType = (hero.typeCode === "m" || hero.media_type === "movie")
+          ? "m"
+          : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
         const isMovie = heroType === "m";
         const titleRaw = String(hero.title || hero.name || "").trim();
         if (!titleRaw) return isCompactMobilePill ? "Suchen…" : "Film, Serie, Studio, Person oder (Jahr)...";
@@ -9302,7 +9367,7 @@
           const nextPh = formatCollapsedHeroSearchPlaceholderClient(hero, compactPill);
           if (inp.placeholder !== nextPh) inp.placeholder = nextPh;
           inp.classList.add("hero-placeholder-active");
-          if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
+          if (!(document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite"))) {
             const bpUrl = resolveHeroSlideBackdropUrlClient(hero);
             if (bpUrl) applyDynamicHeroAmbilightClient(bpUrl);
           }

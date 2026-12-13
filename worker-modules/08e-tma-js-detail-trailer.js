@@ -1963,7 +1963,7 @@
             rebuildHeroSlides(state.items);
           }
           if (state.items.length === 0 && res.rawCount > 0 && !bypass) {
-            root.innerHTML = '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>';
+            root.innerHTML = '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button type="button" class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>';
             syncSmartPageIndicatorDomClient();
             return;
           }
@@ -1973,7 +1973,20 @@
           }
         };
 
-        // 0ms-Fast-Path für Seite 2+ in rein verschlüsselten V1-Datenbanken (0 Klartext-Zeilen auf dem Server)
+        // 0ms-Fast-Path für 0-Worker-Offline-Modus und Seite 2+ in rein verschlüsselten V1-Datenbanken
+        const isOfflineZeroWorkerDiscover = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+        if (isOfflineZeroWorkerDiscover) {
+          const offlineV1Page = getV1DiscoverPageClient();
+          state._v1OnlyDiscoverMode = true;
+          applyDiscoverResponseToDom({
+            ok: true,
+            items: [],
+            totalPages: offlineV1Page.totalPages,
+            totalResults: offlineV1Page.totalResults,
+            hasMore: offlineV1Page.hasMore
+          }, jumpToCards, offlineV1Page);
+          return;
+        }
         if (pageNum > 1 && state._v1OnlyDiscoverMode && !state.currentCompanyId) {
           const fastV1Page = getV1DiscoverPageClient();
           if (fastV1Page.totalResults > 0) {
@@ -2034,7 +2047,7 @@
             }, jumpToCards, offlineV1Page);
             return;
           }
-          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:#ccc;margin-bottom:8px">' + esc(err.message) + '</p><button class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button></div></div>';
+          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button></div></div>';
         } finally {
           if (myReqSeq === catalogViewReqSeq && !isInstantFromCache) setBusyState(false);
         }
@@ -2166,7 +2179,7 @@
           if (mergedSearchItems.length === 0 && Number(res?.filteredOutCount || 0) > 0 && !bypass) {
             state.heroSlides = [];
             if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
-            root.innerHTML = '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>';
+            root.innerHTML = '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button type="button" class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>';
             if (jumpToResults && typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             syncSmartPageIndicatorDomClient();
             return;
@@ -2200,9 +2213,6 @@
           }
 
           renderDiscover("🔍 Suchergebnisse: " + q);
-          if (typeof preloadHeroSlidesAndUnlockCoversClient === "function") {
-            preloadHeroSlidesAndUnlockCoversClient();
-          }
 
           // Exakt 1 Suchtreffer (ohne zusätzliche Entitäten) -> direkt Detailseite öffnen (Suchansicht bleibt für Zurück im Hintergrund)
           if (pageNum === 1 && state.items.length === 1 && detectedEntityCount === 0) {
@@ -2220,7 +2230,7 @@
             if (!heroCurtainScrolledToCatalog && typeof isHeroStageAvailableForCurrentViewClient === "function" && isHeroStageAvailableForCurrentViewClient()) {
               const heroPlayBtn = document.getElementById("heroBtnPlay");
               const heroFocusTarget = (heroPlayBtn && heroPlayBtn.style.display !== "none" ? heroPlayBtn : null) || document.getElementById("heroBtnTrailer") || document.getElementById("heroBtnDetails");
-              if (heroFocusTarget && typeof jumpSpatialFocus === "function") {
+              if (heroFocusTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
                 jumpSpatialFocus(heroFocusTarget, false);
               }
             } else if (typeof focusFirstResultCard === "function") {
@@ -2232,7 +2242,9 @@
         let showedSearchBusy = false;
         try {
           const v1SearchPage = getV1SearchPageClient();
-          if ((state._v1OnlyDiscoverMode || (pageNum > 1 && state._v1OnlySearchMode)) && v1SearchPage.totalResults > 0) {
+          const isOfflineZeroWorkerSearch = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+          if (isOfflineZeroWorkerSearch || ((state._v1OnlyDiscoverMode || (pageNum > 1 && state._v1OnlySearchMode)) && v1SearchPage.totalResults > 0)) {
+            if (isOfflineZeroWorkerSearch) state._v1OnlySearchMode = true;
             renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
             return;
           }
@@ -2414,9 +2426,11 @@
             : (!state.currentCompanyId
                 ? getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE)
                 : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: nextPage, pageSize: TELEPORT_V1_PAGE_SIZE });
+          const isOfflineZeroWorkerMore = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
           const skipServerFetchForV1Only = Boolean(
-            (isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
-            v1NextPage.totalResults > 0
+            isOfflineZeroWorkerMore ||
+            ((isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
+            v1NextPage.totalResults > 0)
           );
           if (!skipServerFetchForV1Only) {
             const bypassParam = "&bypass=" + (state.bypassFilters ? "1" : "0");
@@ -2537,7 +2551,7 @@
                   const nextTarget = (fallbackBottom && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackBottom)))
                     ? fallbackBottom
                     : fallbackLastCard;
-                  if (nextTarget && typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextTarget, false);
+                  if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(nextTarget, false);
                 }
               }
             }
@@ -3268,7 +3282,7 @@
                 : (uiIcoClient("check", "ui-ico-xs") + 'Alle ' + totPages + ' Seiten geladen')) +
             '</span>' +
             (hasNextPage ? (
-              '<button type="button" id="manualLoadMoreBtn" class="page-counter-pill" style="background:rgba(14,165,233,0.18);border-color:rgba(56,189,248,0.52);color:#e0f2fe" onclick="loadMoreResults(false)" title="Nächste Katalogseite direkt laden">' + uiIcoClient("plus", "ui-ico-xs") + 'Seite ' + (curPage + 1) + ' laden</button>'
+              '<button type="button" id="manualLoadMoreBtn" class="page-counter-pill" style="background:rgba(14,165,233,0.16);border-color:rgba(14,165,233,0.48);color:var(--text)" onclick="loadMoreResults(false)" title="Nächste Katalogseite direkt laden">' + uiIcoClient("plus", "ui-ico-xs") + 'Seite ' + (curPage + 1) + ' laden</button>'
             ) : '') +
             (totPages > 1 ? (
               '<button type="button" id="bottomPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Gezielten Seitensprung öffnen">' + uiIcoClient("target", "ui-ico-xs") + 'Seite wählen (' + visiblePage + ' / ' + totPages + ') ▾</button>'
@@ -3297,8 +3311,8 @@
                 '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + 'Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage + '</span></div>' +
                 '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Passe in der linken Sidebar (Filter) einzelne Filter an oder setze alle Filter zurück:</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                  '<button class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
-                  '<button class="btn danger" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">' + uiIcoClient("trash", "ui-ico-sm") + 'Alle Filter zurücksetzen</button>' +
+                  '<button type="button" class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
+                  '<button type="button" class="btn danger" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">' + uiIcoClient("trash", "ui-ico-sm") + 'Alle Filter zurücksetzen</button>' +
                 '</div>' +
               '</div>'
             )) + '</div>' +
@@ -3742,7 +3756,7 @@
       }
 
       function syncDetailCarouselSideButtonsClient(trackEl) {
-        if (!trackEl) return;
+        if (!trackEl || !trackEl.isConnected) return;
         let prevBtn = trackEl._cachedCarouselPrevBtn;
         let nextBtn = trackEl._cachedCarouselNextBtn;
         if (prevBtn === undefined || nextBtn === undefined || (prevBtn && !prevBtn.isConnected)) {
@@ -3753,6 +3767,7 @@
           trackEl._cachedCarouselPrevBtn = prevBtn || null;
           trackEl._cachedCarouselNextBtn = nextBtn || null;
         }
+        if (trackEl.clientWidth <= 0) return;
         const maxScroll = Math.max(0, trackEl.scrollWidth - trackEl.clientWidth);
         if (prevBtn) {
           prevBtn.classList.toggle("is-edge-disabled", trackEl.scrollLeft <= 6);
@@ -3808,7 +3823,7 @@
         const tracks = root.querySelectorAll(".detail-cast-track, .detail-similar-track");
         tracks.forEach(track => {
           syncDetailCarouselSideButtonsClient(track);
-          setTimeout(() => syncDetailCarouselSideButtonsClient(track), 140);
+          setTimeout(() => { if (track.isConnected) syncDetailCarouselSideButtonsClient(track); }, 140);
           if (track._dragScrollBound) return;
           track._dragScrollBound = true;
 
@@ -5591,7 +5606,7 @@
           document.getElementById("detailPrimaryPlayBtn"),
           document.getElementById("modalWishlistBtn")
         ].find(isStageBtnVis) || null;
-        if (trBtn && typeof jumpSpatialFocus === "function") {
+        if (trBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(trBtn, false);
         }
       }
@@ -5762,8 +5777,17 @@
         if (goingToBody) {
           ["modalMoreActionsBox", "modalPosterPickerBox", "modalRemapMediaBox", "detailDeliveryPopoverEl"].forEach(panelId => {
             const pEl = document.getElementById(panelId);
-            if (pEl && pEl.style.display !== "none") pEl.style.display = "none";
+            if (pEl && pEl.style.display !== "none") {
+              pEl.style.display = "none";
+              if (panelId === "modalPosterPickerBox" && typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
+              if (panelId === "modalRemapMediaBox" && typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
+            }
           });
+          const moreBtnReset = document.getElementById("modalMoreActionsBtn");
+          if (moreBtnReset && moreBtnReset.getAttribute("aria-expanded") === "true") {
+            moreBtnReset.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            moreBtnReset.setAttribute("aria-expanded", "false");
+          }
           if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
             modalDeliveryConfigExpanded = false;
             if (typeof refreshModalDeliveryTargetUiClient === "function") {
@@ -5792,7 +5816,7 @@
               }
             });
           }
-          if (typeof window._triggerDetailBelowFoldNowClient === "function") {
+          if ((scrollTargetId === "detailCollectionSectionWrap" || scrollTargetId === "detailSimilarSectionWrap") && typeof window._triggerDetailBelowFoldNowClient === "function") {
             window._triggerDetailBelowFoldNowClient();
           }
           const liveCastTrack = document.getElementById("detailCastTrackEl");
@@ -5893,7 +5917,7 @@
         if (root) root.innerHTML = "";
         const returnEl = window._tpPersonSpotlightReturnEl || null;
         window._tpPersonSpotlightReturnEl = null;
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const isReturnUsable = Boolean(
             returnEl &&
             returnEl.isConnected &&
@@ -5931,19 +5955,24 @@
       }
 
       function renderPersonSpotlightGridCardsClient(filterMode = "all") {
-        activePersonSpotlightFilter = filterMode || "all";
+        const nextFilter = filterMode || "all";
         const gridEl = document.getElementById("personSpotlightGridEl");
         const countEl = document.getElementById("personSpotlightCountLbl");
         const filterBarEl = document.getElementById("personSpotlightFilterBarEl");
         if (!gridEl) return;
+        const allItems = Array.isArray(activePersonSpotlightItemsCache) ? activePersonSpotlightItemsCache : [];
+        const renderSig = nextFilter + "|" + allItems.length;
+        if (activePersonSpotlightFilter === nextFilter && gridEl.dataset.spotlightRenderSig === renderSig) {
+          return;
+        }
+        activePersonSpotlightFilter = nextFilter;
+        gridEl.dataset.spotlightRenderSig = renderSig;
         const prevFocusedInFilterBar = Boolean(
           typeof currentSpatialEl !== "undefined" &&
           currentSpatialEl &&
           filterBarEl &&
           filterBarEl.contains(currentSpatialEl)
         );
-
-        const allItems = Array.isArray(activePersonSpotlightItemsCache) ? activePersonSpotlightItemsCache : [];
         const movieItems = allItems.filter(it => (it.media_type === "tv" || it.type === "s") ? false : true);
         const seriesItems = allItems.filter(it => (it.media_type === "tv" || it.type === "s") ? true : false);
 
@@ -5992,9 +6021,9 @@
           const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
           const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
           const subLine = [yearStr, voteStr, tc === "s" ? "Serie" : "Film"].filter(Boolean).join(" · ");
-          return '<div class="detail-sim-card' + (isCur ? ' is-current-part' : '') + '" style="width:100%" tabindex="0" onclick="saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+          return '<div class="detail-sim-card' + (isCur ? ' is-current-part' : '') + '" role="button" style="width:100%" tabindex="0" onclick="saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
             (isCur ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
-            '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(pUrl) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedP ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" />' +
+            '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(pUrl) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedP ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" />' +
             '<div class="detail-sim-overlay">' +
               '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
               '<div class="detail-sim-sub">' + esc(subLine) + '</div>' +
@@ -6089,7 +6118,7 @@
               '</div>' +
             '</div>' +
             '<div id="personSpotlightBioWrapEl" style="display:none;flex-direction:column;gap:4px">' +
-              '<div id="personSpotlightBioEl" class="person-spotlight-bio" tabindex="-1" onclick="togglePersonSpotlightBioExpandClient()" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){if(this.classList.contains(\\'is-expandable\\')){event.preventDefault();event.stopPropagation();togglePersonSpotlightBioExpandClient();}}"></div>' +
+              '<div id="personSpotlightBioEl" class="person-spotlight-bio" tabindex="-1" onclick="togglePersonSpotlightBioExpandClient()" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){if(this.classList.contains(\\'is-expandable\\')){event.preventDefault();event.stopPropagation();togglePersonSpotlightBioExpandClient();}}"></div>' +
               '<span id="personSpotlightBioHintEl" style="display:none;font-size:11px;font-weight:800;color:#38bdf8;cursor:pointer;align-self:flex-start" onclick="togglePersonSpotlightBioExpandClient()">▾ Biografie ganz lesen</span>' +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
@@ -6109,7 +6138,46 @@
           }
         }
 
+        const buildLocalV1PersonItemsClient = (targetName) => {
+          const needle = String(targetName || "").trim().toLowerCase();
+          if (!needle || typeof window === "undefined" || !window.TelePortCatalog) return [];
+          const getAllFn = typeof window.TelePortCatalog.getAllCatalogItems === "function"
+            ? window.TelePortCatalog.getAllCatalogItems.bind(window.TelePortCatalog)
+            : (typeof window.TelePortCatalog.getAllLocalCatalogItems === "function"
+                ? window.TelePortCatalog.getAllLocalCatalogItems.bind(window.TelePortCatalog)
+                : null);
+          if (!getAllFn) return [];
+          const allRaw = getAllFn() || [];
+          if (!Array.isArray(allRaw) || allRaw.length === 0) return [];
+          const matches = [];
+          for (const ent of allRaw) {
+            if (!ent || !ent.tmdb_id) continue;
+            const m = (ent.meta && typeof ent.meta === "object") ? ent.meta : {};
+            const hayParts = [];
+            if (typeof m.casts === "string") hayParts.push(m.casts);
+            if (typeof m.directors === "string") hayParts.push(m.directors);
+            if (Array.isArray(m.cast)) hayParts.push(m.cast.map(x => (typeof x === "string" ? x : (x?.name || ""))).join(" "));
+            if (Array.isArray(m.castList)) hayParts.push(m.castList.map(x => x?.name || "").join(" "));
+            if (Array.isArray(m.directorsList)) hayParts.push(m.directorsList.map(x => x?.name || "").join(" "));
+            const hay = hayParts.join(" ").toLowerCase();
+            if (hay && hay.includes(needle)) {
+              const converted = typeof convertTelePortV1CatalogEntryToUiItemClient === "function"
+                ? convertTelePortV1CatalogEntryToUiItemClient(ent, 1)
+                : null;
+              if (converted) matches.push(converted);
+            }
+          }
+          matches.sort((a, b) => (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0));
+          return matches.slice(0, 24);
+        };
+
         try {
+          if (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+            if (reqSeq !== personSpotlightReqSeq) return;
+            activePersonSpotlightItemsCache = buildLocalV1PersonItemsClient(cleanName);
+            renderPersonSpotlightGridCardsClient("all");
+            return;
+          }
           const vipTag = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ? "vip:" : "std:";
           const pCacheKey = vipTag + (personId ? ("pid:" + Number(personId)) : ("pname:" + cleanName.toLowerCase()));
           const cachedP = (typeof window._clientPersonSpotlightCache !== "undefined")
@@ -6210,6 +6278,12 @@
           renderPersonSpotlightGridCardsClient("all");
         } catch (_err) {
           if (reqSeq !== personSpotlightReqSeq) return;
+          const localFallback = buildLocalV1PersonItemsClient(cleanName);
+          if (localFallback.length > 0) {
+            activePersonSpotlightItemsCache = localFallback;
+            renderPersonSpotlightGridCardsClient("all");
+            return;
+          }
           const gridEl = document.getElementById("personSpotlightGridEl");
           if (gridEl) gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:#94a3b8">Titel konnten nicht geladen werden.</div>';
         }
@@ -6307,8 +6381,8 @@
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const typeWord = tc === "s" ? "Serie" : "Film";
             const subParts = [voteStr, yearStr, typeWord].filter(Boolean).join(" · ");
-            return '<div class="detail-sim-card" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
-              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(simPoster) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedSim ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
+            return '<div class="detail-sim-card" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(simPoster) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedSim ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
                 '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
@@ -6329,6 +6403,10 @@
         const wrap = document.getElementById("detailCollectionSectionWrap");
         const track = document.getElementById("detailCollectionTrackEl");
         if (!track || !colId) return;
+        if (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+          if (wrap) wrap.style.display = "none";
+          return;
+        }
         try {
           const r = await fetchCollectionDetailCanonicalClient(colId);
           if (!state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId)) return;
@@ -6350,9 +6428,9 @@
             const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const subParts = [yearStr, voteStr].filter(Boolean).join(" · ");
-            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
               (isCurPart ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
-              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(colPoster) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
+              '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(colPoster) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
                 '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
@@ -7384,8 +7462,45 @@
         const seasonCacheBelongsToSeries = typeof activeSeasonCacheSeriesId === "undefined" || activeSeasonCacheSeriesId === null || Number(activeSeasonCacheSeriesId) === Number(d.id);
         const episodes = (seasonCacheBelongsToSeries && Array.isArray(activeSeasonCacheEpisodes)) ? activeSeasonCacheEpisodes : [];
         let targetEp = null;
+        const loadedSeasonNum = Number(d._activeLoadedSeason ?? d.firstVipSeason ?? 1);
         if (prog && prog.episode) {
-          targetEp = episodes.find(e => Number(e.episode_number) === Number(prog.episode) && Array.isArray(e.files) && e.files.length > 0);
+          const progSeasonNum = Number(prog.season ?? loadedSeasonNum);
+          targetEp = episodes.find(e =>
+            Number(e.season_number ?? loadedSeasonNum) === progSeasonNum &&
+            Number(e.episode_number) === Number(prog.episode) &&
+            Array.isArray(e.files) && e.files.length > 0
+          );
+          if (!targetEp && Number(loadedSeasonNum) !== progSeasonNum) {
+            const progSeasonAllFile = (Array.isArray(d.allStreamFiles) ? d.allStreamFiles : []).find(f =>
+              f && f.telegram_file_id && !f.is_download_only &&
+              Number(f.season_number ?? 1) === progSeasonNum &&
+              Number(f.episode_number ?? 1) === Number(prog.episode)
+            );
+            if (progSeasonAllFile) {
+              targetEp = {
+                season_number: progSeasonNum,
+                episode_number: Number(prog.episode),
+                name: resolveClientEpisodeTitle(d.id, progSeasonNum, Number(prog.episode), progSeasonAllFile),
+                files: [progSeasonAllFile],
+                _resolvedActiveFile: progSeasonAllFile
+              };
+            } else if (v1Lookup) {
+              const epCodeV1 = "S" + String(progSeasonNum).padStart(2, "0") + "E" + String(prog.episode).padStart(2, "0");
+              setSeriesProgress(d.id, progSeasonNum, Number(prog.episode), prog.epName || ("Folge " + prog.episode));
+              requestTelegramStream("tpv1:" + v1Lookup.mediaId, d.title + " " + epCodeV1, "auto", {
+                useTelePortV1Sources: true,
+                typeCode: "s",
+                tmdbId: Number(d.id),
+                season: progSeasonNum,
+                episode: Number(prog.episode),
+                seriesId: Number(d.id),
+                seasonNumber: progSeasonNum,
+                episodeNumber: Number(prog.episode),
+                epName: prog.epName || ""
+              });
+              return;
+            }
+          }
         }
         if (!targetEp) {
           targetEp = episodes.find(e => Array.isArray(e.files) && e.files.length > 0) || null;
@@ -7459,11 +7574,14 @@
       }
 
       function prepareDiscoverContextFromModal() {
+        const prevDetailType = (state.activeDetails && (state.activeDetails.typeCode === "m" || state.activeDetails.typeCode === "s"))
+          ? state.activeDetails.typeCode
+          : null;
         saveLastClosedDetailItemClient();
         closeDetailModal();
         closeAutocomplete();
-        if (state.activeDetails && (state.activeDetails.typeCode === "m" || state.activeDetails.typeCode === "s")) {
-          state.type = state.activeDetails.typeCode;
+        if (prevDetailType) {
+          state.type = prevDetailType;
         }
         state.isSearchMode = false;
         state.searchFocused = false;
@@ -7744,6 +7862,7 @@
         const posterBox = document.getElementById("modalPosterPickerBox");
         if (posterBox && posterBox.style.display && posterBox.style.display !== "none") {
           const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && posterBox.contains(currentSpatialEl));
+          if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
           posterBox.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
@@ -7757,6 +7876,7 @@
         const remapBox = document.getElementById("modalRemapMediaBox");
         if (remapBox && remapBox.style.display && remapBox.style.display !== "none") {
           const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && remapBox.contains(currentSpatialEl));
+          if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
           remapBox.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
@@ -7791,6 +7911,17 @@
           }
           return true;
         }
+        const tpV1QualMount = document.getElementById("tpV1MovieQualitiesMount");
+        if (tpV1QualMount && tpV1QualMount.firstElementChild) {
+          const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && tpV1QualMount.contains(currentSpatialEl));
+          if (typeof closeTelePortV1MovieQualitiesClient === "function") {
+            closeTelePortV1MovieQualitiesClient(allowFocus || focusWasIn);
+          } else {
+            tpV1QualMount.style.display = "none";
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          }
+          return true;
+        }
         const openStreamRow = mRoot.querySelector(".ep-row.is-drawer-open");
         if (openStreamRow) {
           const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && openStreamRow.contains(currentSpatialEl));
@@ -7819,6 +7950,8 @@
           if (seasonOptsBtn) {
             seasonOptsBtn.classList.remove("is-open");
             seasonOptsBtn.setAttribute("aria-expanded", "false");
+            const caretEl = seasonOptsBtn.querySelector(".season-options-caret");
+            if (caretEl) caretEl.textContent = "▾";
             if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(seasonOptsBtn, false, "up");
             }
