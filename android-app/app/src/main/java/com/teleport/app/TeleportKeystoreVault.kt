@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.KeyStore
+import java.util.Arrays
 import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -181,18 +182,45 @@ class TeleportKeystoreVault(context: Context) {
         return cipher.doFinal(cipherWithTag)
     }
 
+    private fun copySnapshotDefensive(s: VaultSnapshot): VaultSnapshot {
+        return VaultSnapshot(
+            deviceId = s.deviceId,
+            ed25519PrivateKey = s.ed25519PrivateKey.copyOf(),
+            ed25519PublicKey = s.ed25519PublicKey.copyOf(),
+            x25519PrivateKey = s.x25519PrivateKey.copyOf(),
+            x25519PublicKey = s.x25519PublicKey.copyOf(),
+            liveAppKeys = s.liveAppKeys.mapValues { it.value.copyOf() },
+            currentKeyVersion = s.currentKeyVersion,
+            highestSeenKeyVersion = s.highestSeenKeyVersion,
+            userPrivateKey = s.userPrivateKey?.copyOf(),
+            sessionToken = s.sessionToken,
+            userHash = s.userHash,
+            adminEd25519PubkeyB64u = s.adminEd25519PubkeyB64u,
+            beaconChatId = s.beaconChatId,
+            serverApiId = s.serverApiId,
+            serverApiHash = s.serverApiHash,
+            customApiId = s.customApiId,
+            customApiHash = s.customApiHash,
+            dbEpochId = s.dbEpochId
+        )
+    }
+
+    private fun getSnapshotLocked(): VaultSnapshot {
+        cachedSnapshot?.let { return it }
+        val loaded = loadFromDiskOrCreateNewLocked()
+        cachedSnapshot = loaded
+        return loaded
+    }
+
     fun getSnapshot(): VaultSnapshot {
         return synchronized(lock) {
-            cachedSnapshot?.let { return it }
-            val loaded = loadFromDiskOrCreateNewLocked()
-            cachedSnapshot = loaded
-            loaded
+            copySnapshotDefensive(getSnapshotLocked())
         }
     }
 
     fun getOrCreateDeviceIdentity(): DeviceIdentity {
         return synchronized(lock) {
-            val snap = getSnapshot()
+            val snap = getSnapshotLocked()
             DeviceIdentity(
                 deviceId = snap.deviceId,
                 ed25519PrivateKey = snap.ed25519PrivateKey.copyOf(),
@@ -203,13 +231,23 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
-    fun getLiveAppKey(keyVersion: Int): ByteArray? = synchronized(lock) {
-        getSnapshot().liveAppKeys[keyVersion]?.copyOf()
+    fun getLiveAppKey(keyVersion: Int): ByteArray? {
+        return synchronized(lock) {
+            getSnapshotLocked().liveAppKeys[keyVersion]?.copyOf()
+        }
     }
 
-    fun getCurrentKeyVersion(): Int = getSnapshot().currentKeyVersion
+    fun getCurrentKeyVersion(): Int {
+        return synchronized(lock) {
+            getSnapshotLocked().currentKeyVersion
+        }
+    }
 
-    fun getHighestSeenKeyVersion(): Int = getSnapshot().highestSeenKeyVersion
+    fun getHighestSeenKeyVersion(): Int {
+        return synchronized(lock) {
+            getSnapshotLocked().highestSeenKeyVersion
+        }
+    }
 
     /**
      * Enforces monotonic `key_version` progression against server rollback/downgrade attacks.
@@ -219,7 +257,7 @@ class TeleportKeystoreVault(context: Context) {
     fun verifyAndUpdateMonotonicKeyVersion(serverKeyVersion: Int): Boolean {
         if (serverKeyVersion < 1) return false
         return synchronized(lock) {
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             if (current.highestSeenKeyVersion > 0 && serverKeyVersion < current.highestSeenKeyVersion) {
                 throw SecurityException(
                     "Key-version rollback detected: server reported v$serverKeyVersion, local highest seen is v${current.highestSeenKeyVersion}"
@@ -232,35 +270,51 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
-    fun getAllLiveAppKeys(): Map<Int, ByteArray> = synchronized(lock) {
-        getSnapshot().liveAppKeys.mapValues { it.value.copyOf() }
+    fun getAllLiveAppKeys(): Map<Int, ByteArray> {
+        return synchronized(lock) {
+            getSnapshotLocked().liveAppKeys.mapValues { it.value.copyOf() }
+        }
     }
 
-    fun getUserPrivateKey(): ByteArray? = synchronized(lock) {
-        getSnapshot().userPrivateKey?.copyOf()
+    fun hasAnyLiveAppKey(): Boolean {
+        return synchronized(lock) {
+            getSnapshotLocked().liveAppKeys.isNotEmpty()
+        }
     }
 
-    fun getSessionToken(): String? = synchronized(lock) {
-        getSnapshot().sessionToken
+    fun getUserPrivateKey(): ByteArray? {
+        return synchronized(lock) {
+            getSnapshotLocked().userPrivateKey?.copyOf()
+        }
     }
 
-    fun getUserHash(): String? = synchronized(lock) {
-        getSnapshot().userHash
+    fun getSessionToken(): String? {
+        return synchronized(lock) {
+            getSnapshotLocked().sessionToken
+        }
     }
 
-    fun getTofuConfig(): TofuVaultConfig? = synchronized(lock) {
-        val s = getSnapshot()
-        val adminPub = s.adminEd25519PubkeyB64u
-        val beacon = s.beaconChatId
-        if (!adminPub.isNullOrBlank() && !beacon.isNullOrBlank()) {
-            TofuVaultConfig(
-                adminEd25519PubkeyB64u = adminPub,
-                beaconChatId = beacon,
-                apiId = s.serverApiId,
-                apiHash = s.serverApiHash
-            )
-        } else {
-            null
+    fun getUserHash(): String? {
+        return synchronized(lock) {
+            getSnapshotLocked().userHash
+        }
+    }
+
+    fun getTofuConfig(): TofuVaultConfig? {
+        return synchronized(lock) {
+            val s = getSnapshotLocked()
+            val adminPub = s.adminEd25519PubkeyB64u
+            val beacon = s.beaconChatId
+            if (!adminPub.isNullOrBlank() && !beacon.isNullOrBlank()) {
+                TofuVaultConfig(
+                    adminEd25519PubkeyB64u = adminPub,
+                    beaconChatId = beacon,
+                    apiId = s.serverApiId,
+                    apiHash = s.serverApiHash
+                )
+            } else {
+                null
+            }
         }
     }
 
@@ -273,7 +327,7 @@ class TeleportKeystoreVault(context: Context) {
      */
     fun resolveEffectiveTdLibCredentials(): ResolvedTdLibCredentials? {
         return synchronized(lock) {
-            val s = getSnapshot()
+            val s = getSnapshotLocked()
             val validCustomHash = normalizeValidTgApiHash(s.customApiHash)
             if (isValidTgApiId(s.customApiId) && validCustomHash != null) {
                 return ResolvedTdLibCredentials(
@@ -303,7 +357,7 @@ class TeleportKeystoreVault(context: Context) {
             require(isValidTgApiId(apiId)) { "API-ID muss aus 4 bis 12 Ziffern bestehen." }
             val cleanHash = normalizeValidTgApiHash(apiHash)
                 ?: throw IllegalArgumentException("API-Hash muss exakt 32 Hex-Zeichen (0-9, a-f) enthalten.")
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             val updated = current.copy(
                 customApiId = apiId,
                 customApiHash = cleanHash
@@ -322,7 +376,7 @@ class TeleportKeystoreVault(context: Context) {
      */
     fun clearCustomTgApiCredentials() {
         synchronized(lock) {
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             if (current.customApiId == null && current.customApiHash == null) return
             val updated = current.copy(
                 customApiId = null,
@@ -342,7 +396,7 @@ class TeleportKeystoreVault(context: Context) {
             val hasValidPair = isValidTgApiId(serverApiId) && validHash != null
             val nextServerId = if (hasValidPair) serverApiId else null
             val nextServerHash = if (hasValidPair) validHash else null
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             if (current.serverApiId == nextServerId && current.serverApiHash == nextServerHash) return
             val updated = current.copy(
                 serverApiId = nextServerId,
@@ -367,7 +421,7 @@ class TeleportKeystoreVault(context: Context) {
             require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
                 "User-Private-Key must be 32 bytes"
             }
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             val isSameUser = current.userHash.isNullOrBlank() || current.userHash == userHash
             val baselineHighest = if (isSameUser) current.highestSeenKeyVersion else 0
             if (baselineHighest > 0 && currentKeyVersion in 1 until baselineHighest) {
@@ -386,13 +440,24 @@ class TeleportKeystoreVault(context: Context) {
             val effectiveKv = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
             val updated = current.copy(
                 userHash = userHash,
-                sessionToken = if (!sessionToken.isNullOrBlank()) sessionToken else current.sessionToken,
+                sessionToken = if (!sessionToken.isNullOrBlank()) {
+                    sessionToken
+                } else if (isSameUser) {
+                    current.sessionToken
+                } else {
+                    null
+                },
                 currentKeyVersion = effectiveKv,
                 highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
                 liveAppKeys = mergedAppKeys,
-                userPrivateKey = unwrappedUserPrivateKey.copyOf()
+                userPrivateKey = unwrappedUserPrivateKey.copyOf(),
+                dbEpochId = if (isSameUser) current.dbEpochId else null
             )
             persistSnapshotLocked(updated)
+            if (!isSameUser) {
+                current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            }
+            current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -402,7 +467,7 @@ class TeleportKeystoreVault(context: Context) {
         unwrappedUserPrivateKey: ByteArray? = null
     ) {
         synchronized(lock) {
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             if (currentKeyVersion != null && current.highestSeenKeyVersion > 0 && currentKeyVersion in 1 until current.highestSeenKeyVersion) {
                 throw SecurityException(
                     "Key-version rollback detected: server reported v$currentKeyVersion, local highest seen is v${current.highestSeenKeyVersion}"
@@ -432,14 +497,16 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
-    fun updateSessionToken(sessionToken: String, dbEpochId: String? = null) = synchronized(lock) {
-        require(sessionToken.isNotBlank()) { "sessionToken must not be blank" }
-        val current = getSnapshot()
-        val updated = current.copy(
-            sessionToken = sessionToken,
-            dbEpochId = dbEpochId ?: current.dbEpochId
-        )
-        persistSnapshotLocked(updated)
+    fun updateSessionToken(sessionToken: String, dbEpochId: String? = null) {
+        synchronized(lock) {
+            require(sessionToken.isNotBlank()) { "sessionToken must not be blank" }
+            val current = getSnapshotLocked()
+            val updated = current.copy(
+                sessionToken = sessionToken,
+                dbEpochId = dbEpochId ?: current.dbEpochId
+            )
+            persistSnapshotLocked(updated)
+        }
     }
 
     /**
@@ -459,17 +526,28 @@ class TeleportKeystoreVault(context: Context) {
             require(cleanAdminPub.isNotEmpty()) { "admin_ed25519_pubkey missing in vault config" }
             val adminPubBytes = TeleportCrypto.decodeBase64Url(cleanAdminPub)
             require(adminPubBytes.size == 32) { "admin_ed25519_pubkey must decode to 32 bytes" }
+            val canonicalAdminPub = TeleportCrypto.encodeBase64Url(adminPubBytes)
 
             val validServerHash = normalizeValidTgApiHash(apiHash)
             val hasValidServerCreds = isValidTgApiId(apiId) && validServerHash != null
             val nextServerApiId = if (hasValidServerCreds) apiId else null
             val nextServerApiHash = if (hasValidServerCreds) validServerHash else null
 
-            val current = getSnapshot()
-            val existingAdminPub = current.adminEd25519PubkeyB64u
-            if (!existingAdminPub.isNullOrBlank() && existingAdminPub != cleanAdminPub) {
+            val current = getSnapshotLocked()
+            val existingAdminPubRaw = current.adminEd25519PubkeyB64u?.trim()
+            val existingAdminPubCanonical = if (!existingAdminPubRaw.isNullOrBlank()) {
+                try {
+                    val existingBytes = TeleportCrypto.decodeBase64Url(existingAdminPubRaw)
+                    if (existingBytes.size == 32) TeleportCrypto.encodeBase64Url(existingBytes) else existingAdminPubRaw
+                } catch (_e: Exception) {
+                    existingAdminPubRaw
+                }
+            } else {
+                null
+            }
+            if (!existingAdminPubCanonical.isNullOrBlank() && existingAdminPubCanonical != canonicalAdminPub) {
                 throw SecurityException(
-                    "TOFU violation: admin_ed25519_pubkey changed from pinned key ($existingAdminPub != $cleanAdminPub)"
+                    "TOFU violation: admin_ed25519_pubkey changed from pinned key ($existingAdminPubCanonical != $canonicalAdminPub)"
                 )
             }
             val existingBeacon = current.beaconChatId
@@ -481,14 +559,14 @@ class TeleportKeystoreVault(context: Context) {
 
             val effectiveBeacon = cleanBeacon.ifEmpty { existingBeacon.orEmpty() }
             val updated = current.copy(
-                adminEd25519PubkeyB64u = cleanAdminPub,
+                adminEd25519PubkeyB64u = canonicalAdminPub,
                 beaconChatId = effectiveBeacon,
                 serverApiId = nextServerApiId,
                 serverApiHash = nextServerApiHash
             )
             persistSnapshotLocked(updated)
             TofuVaultConfig(
-                adminEd25519PubkeyB64u = cleanAdminPub,
+                adminEd25519PubkeyB64u = canonicalAdminPub,
                 beaconChatId = effectiveBeacon,
                 apiId = nextServerApiId,
                 apiHash = nextServerApiHash
@@ -499,13 +577,19 @@ class TeleportKeystoreVault(context: Context) {
     fun clearSessionAndKeys(preserveDeviceIdentity: Boolean = true) {
         synchronized(lock) {
             if (!preserveDeviceIdentity) {
+                cachedSnapshot?.let { old ->
+                    Arrays.fill(old.ed25519PrivateKey, 0.toByte())
+                    Arrays.fill(old.x25519PrivateKey, 0.toByte())
+                    old.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                    old.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+                }
                 vaultFile().delete()
                 vaultTmpFile().delete()
                 cachedSnapshot = null
                 loadFromDiskOrCreateNewLocked().also { cachedSnapshot = it }
                 return
             }
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             val cleared = VaultSnapshot(
                 deviceId = current.deviceId,
                 ed25519PrivateKey = current.ed25519PrivateKey,
@@ -527,12 +611,14 @@ class TeleportKeystoreVault(context: Context) {
                 dbEpochId = null
             )
             persistSnapshotLocked(cleared)
+            current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
     fun resetTofuPinForServerSwitch() {
         synchronized(lock) {
-            val current = getSnapshot()
+            val current = getSnapshotLocked()
             if (current.adminEd25519PubkeyB64u == null && current.beaconChatId == null) {
                 return
             }
@@ -551,9 +637,10 @@ class TeleportKeystoreVault(context: Context) {
             var lastTransientErr: Exception? = null
             var isPermanentCorruption = false
             for (attempt in 0..2) {
+                var decryptedBytes: ByteArray? = null
                 try {
                     val encryptedBytes = file.readBytes()
-                    val decryptedBytes = decryptWithHardwareKey(encryptedBytes)
+                    decryptedBytes = decryptWithHardwareKey(encryptedBytes)
                     return parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
                 } catch (e: Exception) {
                     val permanent = e is AEADBadTagException ||
@@ -573,6 +660,8 @@ class TeleportKeystoreVault(context: Context) {
                             throw e
                         }
                     }
+                } finally {
+                    decryptedBytes?.let { Arrays.fill(it, 0.toByte()) }
                 }
             }
             if (!isPermanentCorruption && lastTransientErr != null) {
@@ -619,7 +708,12 @@ class TeleportKeystoreVault(context: Context) {
 
     private fun persistSnapshotLocked(snapshot: VaultSnapshot) {
         val json = serializeSnapshotJson(snapshot)
-        val encrypted = encryptWithHardwareKey(json.toByteArray(Charsets.UTF_8))
+        val plaintextBytes = json.toByteArray(Charsets.UTF_8)
+        val encrypted = try {
+            encryptWithHardwareKey(plaintextBytes)
+        } finally {
+            Arrays.fill(plaintextBytes, 0.toByte())
+        }
         val dir = appContext.noBackupFilesDir
         if (!dir.exists()) {
             dir.mkdirs()

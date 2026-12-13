@@ -77,8 +77,24 @@ function openAdminIdb(): Promise<IDBDatabase | null> {
           db.createObjectStore(ADMIN_IDB_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          adminIdbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch (_e) {}
+          adminIdbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
+        adminIdbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
         adminIdbPromise = null;
         resolve(null);
       };
@@ -561,58 +577,62 @@ export class TelePortAdminClient {
     }
 
     const genesisKeyBytes = randomBytes(32);
-    keyring.setMonotonicLiveAppKey(1, genesisKeyBytes);
-    await keyring.persistToHardwareStorage();
+    try {
+      const adminUserHash = String(keyring.getMeta().user_hash || '').trim();
+      const adminDevices =
+        adminUserHash && report.verifiedDevices.some((d) => d.user_hash === adminUserHash)
+          ? report.verifiedDevices.filter((d) => d.user_hash === adminUserHash)
+          : report.verifiedDevices;
 
-    const adminUserHash = String(keyring.getMeta().user_hash || '').trim();
-    const adminDevices =
-      adminUserHash && report.verifiedDevices.some((d) => d.user_hash === adminUserHash)
-        ? report.verifiedDevices.filter((d) => d.user_hash === adminUserHash)
-        : report.verifiedDevices;
+      const envelopes: Array<{
+        user_hash: string;
+        device_id: string;
+        key_version: number;
+        wrapped_app_key_b64u: string;
+      }> = [];
 
-    const envelopes: Array<{
-      user_hash: string;
-      device_id: string;
-      key_version: number;
-      wrapped_app_key_b64u: string;
-    }> = [];
-
-    for (const dev of adminDevices) {
-      const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
-        rawKeyToWrap: genesisKeyBytes,
-        recipientEncPubKey: dev.enc_pub_key,
-        userHash: dev.user_hash,
-        deviceId: dev.device_id,
-        keySlot: '1',
-      });
-      envelopes.push({
-        user_hash: dev.user_hash,
-        device_id: dev.device_id,
-        key_version: 1,
-        wrapped_app_key_b64u,
-      });
-    }
-
-    if (envelopes.length > 0) {
-      const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
-        method: 'POST',
-        bodyObj: { envelopes },
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-      } | null;
-      if (!res.ok || !data || !data.ok) {
-        throw new Error(data?.error || 'Genesis-Schlüsselfreigabe (v1) fehlgeschlagen.');
+      for (const dev of adminDevices) {
+        const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+          rawKeyToWrap: genesisKeyBytes,
+          recipientEncPubKey: dev.enc_pub_key,
+          userHash: dev.user_hash,
+          deviceId: dev.device_id,
+          keySlot: '1',
+        });
+        envelopes.push({
+          user_hash: dev.user_hash,
+          device_id: dev.device_id,
+          key_version: 1,
+          wrapped_app_key_b64u,
+        });
       }
-    }
 
-    return {
-      bootstrapped: true,
-      key_version: 1,
-      grantedEnvelopesCount: envelopes.length,
-      grantedDevicesCount: adminDevices.length,
-    };
+      if (envelopes.length > 0) {
+        const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
+          method: 'POST',
+          bodyObj: { envelopes },
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (!res.ok || !data || !data.ok) {
+          throw new Error(data?.error || 'Genesis-Schlüsselfreigabe (v1) fehlgeschlagen.');
+        }
+      }
+
+      keyring.setMonotonicLiveAppKey(1, genesisKeyBytes.slice());
+      await keyring.persistToHardwareStorage();
+
+      return {
+        bootstrapped: true,
+        key_version: 1,
+        grantedEnvelopesCount: envelopes.length,
+        grantedDevicesCount: adminDevices.length,
+      };
+    } finally {
+      genesisKeyBytes.fill(0);
+    }
   }
 
   /**
@@ -762,11 +782,9 @@ export class TelePortAdminClient {
       throw new Error(stageData?.error || 'Phase 1 (Staging) der Key-Rotation fehlgeschlagen.');
     }
 
-    // Save the new key locally in Admin's keyring before committing
-    keyring.setMonotonicLiveAppKey(nextKeyVersion, newLiveAppKeyBytes);
-    await keyring.persistToHardwareStorage();
-
     // Phase 2: Commit rotation atomically (promotes staged -> active and bumps current_key_version)
+    // Persist nextKeyVersion locally ONLY after Phase 2 commit succeeds; persisting earlier would
+    // bump highest_seen_key_version before the server advances and trigger KeyVersionRollbackError on failure.
     const commitRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
       method: 'POST',
       bodyObj: {
@@ -785,6 +803,9 @@ export class TelePortAdminClient {
     if (!commitRes.ok || !commitData || !commitData.ok) {
       throw new Error(commitData?.error || 'Phase 2 (Commit) der Key-Rotation fehlgeschlagen.');
     }
+
+    keyring.setMonotonicLiveAppKey(nextKeyVersion, newLiveAppKeyBytes);
+    await keyring.persistToHardwareStorage();
 
     return {
       ok: true,

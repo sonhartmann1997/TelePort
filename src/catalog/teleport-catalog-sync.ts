@@ -872,10 +872,29 @@ class CatalogIdbStorage {
             db.createObjectStore(CATALOG_IDB_STORES.SYNC_META, { keyPath: 'key' });
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-        req.onblocked = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            this.dbPromise = null;
+          };
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch (_e) {}
+            this.dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          this.dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          this.dbPromise = null;
+          resolve(null);
+        };
       } catch (_err) {
+        this.dbPromise = null;
         resolve(null);
       }
     });
@@ -1208,12 +1227,15 @@ export class TelePortCatalogSyncEngine {
     const pageSize = 200;
     let offset = 0;
     const maxPages = 50;
+    let readSucceeded = false;
     for (let page = 0; page < maxPages; page++) {
       let arr: unknown[] = [];
       try {
         const rawJson = bridge.getLocalCatalogPage('', pageSize, offset);
         const parsed = JSON.parse(rawJson || '[]');
-        if (Array.isArray(parsed)) arr = parsed;
+        if (!Array.isArray(parsed)) break;
+        arr = parsed;
+        if (page === 0) readSucceeded = true;
       } catch (_err) {
         break;
       }
@@ -1228,7 +1250,7 @@ export class TelePortCatalogSyncEngine {
       if (arr.length < pageSize) break;
       offset += pageSize;
     }
-    if (loadedMap.size > 0) {
+    if (readSucceeded) {
       this.catalogMap = loadedMap;
     }
     return loadedMap.size;
@@ -3617,10 +3639,19 @@ export class TelePortCatalogSyncEngine {
   public restoreLastFocus(): boolean {
     if (typeof document === 'undefined') return false;
 
-    let target: HTMLElement | null =
-      this.lastFocusedElement && document.body?.contains(this.lastFocusedElement)
-        ? this.lastFocusedElement
-        : null;
+    const isVisibleFocusable = (el: HTMLElement | null): el is HTMLElement => {
+      if (!el || !document.body?.contains(el)) return false;
+      if ((el as HTMLButtonElement).disabled) return false;
+      if (el.closest('[aria-hidden="true"], [inert]')) return false;
+      const rects = typeof el.getClientRects === 'function' ? el.getClientRects() : null;
+      if (!rects || rects.length === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    let target: HTMLElement | null = isVisibleFocusable(this.lastFocusedElement)
+      ? this.lastFocusedElement
+      : null;
 
     if (!target) {
       let hint = this.lastFocusHint;
@@ -3633,35 +3664,49 @@ export class TelePortCatalogSyncEngine {
       if (hint) {
         if (hint.id) {
           const byId = document.getElementById(hint.id);
-          if (byId) target = byId;
+          if (isVisibleFocusable(byId)) target = byId;
         }
         if (!target && hint.cardKey) {
-          target = document.querySelector<HTMLElement>(
+          const cardEl = document.querySelector<HTMLElement>(
             `.card[data-card-key="${CSS.escape ? CSS.escape(hint.cardKey) : hint.cardKey}"]`
           );
+          if (isVisibleFocusable(cardEl)) target = cardEl;
         }
         if (!target && hint.streamRowKey) {
-          target = document.querySelector<HTMLElement>(
+          const rowBtn = document.querySelector<HTMLElement>(
             `[data-stream-row-key="${CSS.escape ? CSS.escape(hint.streamRowKey) : hint.streamRowKey}"] button`
           );
+          if (isVisibleFocusable(rowBtn)) target = rowBtn;
         }
       }
     }
 
     if (!target) {
-      target =
-        document.querySelector<HTMLElement>('#modalRoot #detailPrimaryPlayBtn') ||
-        document.querySelector<HTMLElement>('#resultsGridContainer .card[tabindex="0"]') ||
-        document.querySelector<HTMLElement>('#resultsGridContainer .card') ||
-        document.querySelector<HTMLElement>('button:not([disabled]), [tabindex="0"]');
+      const fallbackCandidates = [
+        document.querySelector<HTMLElement>('#modalRoot #detailPrimaryPlayBtn'),
+        document.querySelector<HTMLElement>('#resultsGridContainer .card[tabindex="0"]'),
+        document.querySelector<HTMLElement>('#resultsGridContainer .card'),
+        document.querySelector<HTMLElement>('button:not([disabled]), [tabindex="0"]'),
+      ];
+      for (const cand of fallbackCandidates) {
+        if (isVisibleFocusable(cand)) {
+          target = cand;
+          break;
+        }
+      }
     }
 
     if (!target) return false;
 
     const w = window as unknown as {
       jumpSpatialFocus?: (el: Element, scroll?: boolean) => void;
+      shouldUseAutoSpatialFocusClient?: () => boolean;
     };
-    if (typeof w.jumpSpatialFocus === 'function') {
+    const allowAutoSpatial =
+      typeof w.shouldUseAutoSpatialFocusClient === 'function'
+        ? Boolean(w.shouldUseAutoSpatialFocusClient())
+        : true;
+    if (allowAutoSpatial && typeof w.jumpSpatialFocus === 'function') {
       try {
         w.jumpSpatialFocus(target, true);
       } catch (_e) {}
@@ -3797,12 +3842,21 @@ export class TelePortCatalogSyncEngine {
         true
       );
       document.addEventListener('keydown', (ev) => {
+        if (ev.defaultPrevented || ev.repeat || ev.isComposing || ev.keyCode === 229) return;
         const isDpadEnter = ev.key === 'Enter' || ev.keyCode === 23;
         if (!isDpadEnter) return;
         const active = document.activeElement;
         if (!active || !(active instanceof HTMLElement)) return;
+        if (active.isContentEditable) return;
         const tag = active.tagName.toUpperCase();
-        if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (
+          tag === 'BUTTON' ||
+          tag === 'A' ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          tag === 'SUMMARY'
+        ) {
           return;
         }
         // Only activate non-native focusable tiles (tabindex="0") if not already handled by 08k spatial nav
@@ -3831,6 +3885,7 @@ export function ensureSecureContextBootGuard(): boolean {
       backdrop.id = 'tpSecureContextGuardModal';
       backdrop.setAttribute('role', 'alertdialog');
       backdrop.setAttribute('aria-modal', 'true');
+      backdrop.setAttribute('aria-label', 'HTTPS-Verbindung erforderlich');
       backdrop.style.cssText =
         'position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.92);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
 
@@ -3850,6 +3905,28 @@ export function ensureSecureContextBootGuard(): boolean {
       const actions = document.createElement('div');
       actions.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;';
 
+      const w = window as unknown as {
+        invalidateSpatialVisibleFocusablesCache?: () => void;
+        syncTelegramBackButtonClient?: () => void;
+      };
+      const onGuardKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dismissGuard();
+        }
+      };
+      const dismissGuard = () => {
+        window.removeEventListener('keydown', onGuardKeyDown, true);
+        backdrop.remove();
+        if (typeof w.invalidateSpatialVisibleFocusablesCache === 'function') {
+          try { w.invalidateSpatialVisibleFocusablesCache(); } catch (_e) {}
+        }
+        if (typeof w.syncTelegramBackButtonClient === 'function') {
+          try { w.syncTelegramBackButtonClient(); } catch (_e) {}
+        }
+      };
+
       if (window.location && window.location.protocol === 'http:' && window.location.host) {
         const httpsLink = document.createElement('a');
         httpsLink.href =
@@ -3861,18 +3938,29 @@ export function ensureSecureContextBootGuard(): boolean {
       }
 
       const dismissBtn = document.createElement('button');
+      dismissBtn.id = 'tpSecureCtxDismissBtn';
       dismissBtn.type = 'button';
       dismissBtn.textContent = 'Verstanden';
       dismissBtn.style.cssText =
         'background:rgba(148,163,184,0.18);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:10px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer;';
-      dismissBtn.addEventListener('click', () => backdrop.remove());
+      dismissBtn.addEventListener('click', dismissGuard);
       actions.appendChild(dismissBtn);
 
       card.appendChild(title);
       card.appendChild(msg);
       card.appendChild(actions);
       backdrop.appendChild(card);
+      backdrop.addEventListener('click', (ev) => {
+        if (ev.target === backdrop) dismissGuard();
+      });
+      window.addEventListener('keydown', onGuardKeyDown, true);
       document.body.appendChild(backdrop);
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === 'function') {
+        try { w.invalidateSpatialVisibleFocusablesCache(); } catch (_e) {}
+      }
+      if (typeof w.syncTelegramBackButtonClient === 'function') {
+        try { w.syncTelegramBackButtonClient(); } catch (_e) {}
+      }
     };
 
     if (document.body) {

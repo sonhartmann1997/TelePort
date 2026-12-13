@@ -1546,7 +1546,7 @@
             }
           }
         }
-        if (
+        const isOfflineOrServerUnavailHeroTr = Boolean(
           typeof window !== "undefined" &&
           (
             window._tpServerDetailsUnavailable ||
@@ -1554,13 +1554,17 @@
             state._v1OnlyDiscoverMode ||
             state._v1OnlySearchMode
           )
-        ) {
+        );
+        const hasLocalTmdbHeroTr = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        if (isOfflineOrServerUnavailHeroTr && !hasLocalTmdbHeroTr) {
           return applyAvailability([]);
         }
         try {
-          const d = typeof fetchMediaDetailsDedupClient === "function"
-            ? await fetchMediaDetailsDedupClient(tc, hero.id)
-            : await apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(hero.id) + "&skipSaved=1");
+          const d = (isOfflineOrServerUnavailHeroTr && hasLocalTmdbHeroTr && typeof fetchLocalTmdbDetailsFallbackClient === "function")
+            ? await fetchLocalTmdbDetailsFallbackClient(tc, hero.id)
+            : (typeof fetchMediaDetailsDedupClient === "function"
+                ? await fetchMediaDetailsDedupClient(tc, hero.id)
+                : await apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(hero.id) + "&skipSaved=1"));
           if (d && d.ok !== false) {
             if (typeof clientDetailsCache !== "undefined" && clientDetailsCache instanceof Map && !clientDetailsCache.has(cacheKey)) {
               clientDetailsCache.set(cacheKey, { data: d, ts: Date.now() });
@@ -1899,8 +1903,11 @@
           document.getElementById("heroBtnTrailer"),
           document.getElementById("heroBtnDetails")
         ].find(isHeroBtnVis) || null;
-        if (trBtn && typeof jumpSpatialFocus === "function" && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
+        if (trBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(trBtn, false);
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && stageEl.contains(currentSpatialEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
       }
 
@@ -3403,19 +3410,31 @@
         if (clientClearLogoFetchPromises.has(key)) {
           return clientClearLogoFetchPromises.get(key);
         }
-        if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) {
+        const isOfflineZeroWorkerLogo = Boolean(typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment());
+        const isV1OnlyModeLogo = Boolean(state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode));
+        const hasLocalTmdbLogo = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        if ((isOfflineZeroWorkerLogo || isV1OnlyModeLogo) && !hasLocalTmdbLogo) {
           return "";
         }
         const isHeroEffHiddenSingleLogo = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         if (isHeroEffHiddenSingleLogo || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) {
           return "";
         }
-        if (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode)) {
-          return "";
-        }
         const fetchPromise = (async () => {
           try {
-            const r = await apiFetchJson(API_BASE + "/logo?type=" + encodeURIComponent(normType) + "&id=" + encodeURIComponent(hero.id));
+            let r = null;
+            if ((isOfflineZeroWorkerLogo || isV1OnlyModeLogo) && hasLocalTmdbLogo && typeof fetchLocalTmdbLogoFallbackClient === "function") {
+              r = await fetchLocalTmdbLogoFallbackClient(normType, hero.id);
+            } else {
+              try {
+                r = await apiFetchJson(API_BASE + "/logo?type=" + encodeURIComponent(normType) + "&id=" + encodeURIComponent(hero.id));
+              } catch (_workerLogoErr) {
+                r = null;
+              }
+              if ((!r || r.ok === false || r.transient) && hasLocalTmdbLogo && typeof fetchLocalTmdbLogoFallbackClient === "function") {
+                r = await fetchLocalTmdbLogoFallbackClient(normType, hero.id);
+              }
+            }
             if (!r || r.ok === false || r.transient) {
               return "";
             }
@@ -3467,16 +3486,74 @@
             missingKeys.push(key);
           }
         });
-        if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) return;
-        if (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode)) return;
-        const uniqMissing = Array.from(new Set(missingKeys)).slice(0, 8).sort();
+        const isOfflineOrV1Logos = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
+          (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode))
+        );
+        const hasLocalTmdbLogos = Boolean(
+          typeof hasLocalTmdbApiKeyClient === "function" &&
+          hasLocalTmdbApiKeyClient() &&
+          typeof fetchLocalTmdbLogoFallbackClient === "function"
+        );
+        if (isOfflineOrV1Logos && !hasLocalTmdbLogos) return;
+        const uniqMissing = Array.from(new Set(missingKeys)).slice(0, isOfflineOrV1Logos ? 4 : 8).sort();
         if (uniqMissing.length === 0) return;
 
-        // 1 einziger gebündelter Batch-Call (/api/tma/logos) statt 6 separater /api/tma/logo Requests!
+        const applyPrewarmedLogoEntry = (key, fetchedLp) => {
+          setClientClearLogoCacheEntry(key, fetchedLp);
+          const sl = slideByKey.get(key);
+          if (sl) sl.logo_path = fetchedLp;
+          if (fetchedLp) {
+            preloadClearLogoBitmapClient(fetchedLp).then((ready) => {
+              if (!ready || !sl) return;
+              const curActive = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
+              if (curActive && String(curActive.id) === String(sl.id)) {
+                const heroTitleBox = document.getElementById("heroTitleBoxEl");
+                if (heroTitleBox) {
+                  heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(sl.title || sl.name || "", fetchedLp);
+                }
+              }
+            });
+          }
+        };
+
+        const fetchMissingLogosViaLocalTmdb = async (keysToFetch) => {
+          if (!hasLocalTmdbLogos) return {};
+          const limited = keysToFetch.slice(0, 4);
+          const logosMap = {};
+          let cacheDirty = false;
+          await Promise.all(limited.map(async (key) => {
+            const parts = String(key || "").split("_");
+            const kType = parts[0] === "s" ? "s" : "m";
+            const kId = Number(parts[1] || 0);
+            if (!Number.isInteger(kId) || kId <= 0) return;
+            try {
+              const localRes = await fetchLocalTmdbLogoFallbackClient(kType, kId);
+              if (localRes && localRes.ok !== false) {
+                const fetchedLp = String(localRes.logo_path || "").trim();
+                logosMap[key] = fetchedLp;
+                applyPrewarmedLogoEntry(key, fetchedLp);
+                cacheDirty = true;
+              }
+            } catch (_localLogoErr) {}
+          }));
+          if (cacheDirty) schedulePersistClearLogoCacheClient();
+          return logosMap;
+        };
+
+        // 1 einziger gebündelter Batch-Call (/api/tma/logos) statt 6 separater /api/tma/logo Requests — mit direktem Local-TMDB-Fallback!
         const batchPromise = (async () => {
           try {
+            if (isOfflineOrV1Logos) {
+              return await fetchMissingLogosViaLocalTmdb(uniqMissing);
+            }
             const res = await apiFetchJson(API_BASE + "/logos?items=" + encodeURIComponent(uniqMissing.join(",")));
             if (!res || res.ok === false || !res.logos || typeof res.logos !== "object") {
+              if (hasLocalTmdbLogos) {
+                return await fetchMissingLogosViaLocalTmdb(uniqMissing);
+              }
               return {};
             }
             const logosMap = res.logos;
@@ -3484,26 +3561,15 @@
             for (const key of uniqMissing) {
               if (!Object.prototype.hasOwnProperty.call(logosMap, key)) continue;
               const fetchedLp = String(logosMap[key] || "").trim();
-              setClientClearLogoCacheEntry(key, fetchedLp);
+              applyPrewarmedLogoEntry(key, fetchedLp);
               cacheDirty = true;
-              const sl = slideByKey.get(key);
-              if (sl) sl.logo_path = fetchedLp;
-              if (fetchedLp) {
-                preloadClearLogoBitmapClient(fetchedLp).then((ready) => {
-                  if (!ready || !sl) return;
-                  const curActive = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-                  if (curActive && String(curActive.id) === String(sl.id)) {
-                    const heroTitleBox = document.getElementById("heroTitleBoxEl");
-                    if (heroTitleBox) {
-                      heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(sl.title || sl.name || "", fetchedLp);
-                    }
-                  }
-                });
-              }
             }
             if (cacheDirty) schedulePersistClearLogoCacheClient();
             return logosMap;
           } catch (_e) {
+            if (hasLocalTmdbLogos) {
+              return await fetchMissingLogosViaLocalTmdb(uniqMissing);
+            }
             return {};
           } finally {
             for (const key of uniqMissing) {
@@ -4057,13 +4123,16 @@
             if (typeof window.refreshModalAndEpisodeMarquees === "function") {
               setTimeout(() => window.refreshModalAndEpisodeMarquees(container), 40);
             }
-            if (prevHeroFocusId === "dot") {
+            const allowHeroSpatialRestore = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
+            if (allowHeroSpatialRestore && prevHeroFocusId === "dot") {
               const c = container.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]');
-              if (c) setSpatialFocus(c, false);
+              if (c && typeof setSpatialFocus === "function") setSpatialFocus(c, false);
             } else if (
-              (prevHeroFocusId === "heroBtnPlay" && (!playBtnDom || playBtnDom.style.display === "none")) ||
-              (prevHeroFocusId === "heroDescTranslateBtn" && (!transBtn || transBtn.style.display === "none")) ||
-              prevHeroFocusId === "heroDescEl"
+              allowHeroSpatialRestore && (
+                (prevHeroFocusId === "heroBtnPlay" && (!playBtnDom || playBtnDom.style.display === "none")) ||
+                (prevHeroFocusId === "heroDescTranslateBtn" && (!transBtn || transBtn.style.display === "none")) ||
+                prevHeroFocusId === "heroDescEl"
+              )
             ) {
               const fbHeroBtn =
                 (playBtnDom && playBtnDom.style.display !== "none" ? playBtnDom : null) ||
@@ -4073,6 +4142,9 @@
               if (fbHeroBtn && typeof setSpatialFocus === "function") {
                 setSpatialFocus(fbHeroBtn, false);
               }
+            } else if (!allowHeroSpatialRestore && prevHeroFocusId && typeof currentSpatialEl !== "undefined" && currentSpatialEl && (!currentSpatialEl.isConnected || currentSpatialEl.style.display === "none")) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
             }
             return;
           }
@@ -4105,6 +4177,14 @@
         }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(container), 40);
+        }
+        const allowHeroRebuildFocus = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
+        if (!allowHeroRebuildFocus) {
+          if (prevHeroFocusId && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+          return;
         }
         if (prevHeroFocusId === "heroBtnPlay") {
           const b = document.getElementById("heroBtnPlay");
@@ -4288,7 +4368,7 @@
               overlayEl.querySelector(".genre-overlay-type-btn.active") ||
               overlayEl.querySelector(".genre-overlay-type-btn")
             );
-        if (targetChip && typeof jumpSpatialFocus === "function") {
+        if (targetChip && typeof jumpSpatialFocus === "function" && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
           jumpSpatialFocus(targetChip, false, "down");
         }
         return targetChip || null;
@@ -4344,8 +4424,8 @@
             '<div class="genre-overlay-title">' +
               '<span style="display:inline-flex;align-items:center;gap:6px"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genre wählen</span>' +
               '<span class="genre-overlay-type-pills">' +
-                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" data-genre-media-type="m" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
-                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" data-genre-media-type="s" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" aria-pressed="' + (isMovie ? 'true' : 'false') + '" data-genre-media-type="m" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
+                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" aria-pressed="' + (!isMovie ? 'true' : 'false') + '" data-genre-media-type="s" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
               '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:8px">' +
@@ -4415,7 +4495,8 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        const canAutoRestore = Boolean(wasOpen && restoreTriggerFocus && (focusWasInside || (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())));
+        const allowGenreAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        const canAutoRestore = Boolean(wasOpen && restoreTriggerFocus && allowGenreAutoFocus);
         if (canAutoRestore && trigBtn && trigBtn.offsetParent !== null) {
           if (typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(trigBtn, false, "up");
@@ -4681,9 +4762,14 @@
             )
           )
         );
-        if (lockedTabHadFocus && otherTabEl && typeof setSpatialFocus === "function") {
-          setSpatialFocus(otherTabEl, false);
-        } else if (otherTabEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl === otherTabEl) {
+        if (lockedTabHadFocus) {
+          if (otherTabEl && typeof setSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            setSpatialFocus(otherTabEl, false);
+          } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl === lockedTabEl) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+        } else if (otherTabEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl === otherTabEl && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           otherTabEl.classList.add("spatial-focus");
         }
         if (randBtn) {
@@ -4702,6 +4788,7 @@
           "tpWebStreamPlayerOverlay",
           "tpMtprotoLoginModalOverlay",
           "tpEmergencyVaultConfigOverlay",
+          "tpLocalTmdbFallbackOverlay",
           "tpSecureContextGuardModal",
           "tpBotNotStartedModal",
           "tpVaultOpenBrowserModal",
@@ -4711,6 +4798,11 @@
           const ovId = bodyOverlayIds[i];
           const ovEl = document.getElementById(ovId);
           if (ovEl) {
+            if (ovId === "tpLocalTmdbFallbackOverlay" && typeof closeLocalTmdbFallbackModalClient === "function") {
+              closeLocalTmdbFallbackModalClient(true, false);
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+              return;
+            }
             if (ovId === "tpV1KeyringModalOverlay" && typeof closeTeleportV1KeyringModalClient === "function") {
               closeTeleportV1KeyringModalClient(true);
               if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -4910,8 +5002,13 @@
         if (!btn) return;
         const hasVal = Boolean(inp && inp.value && inp.value.length > 0);
         btn.classList.toggle("is-empty", !hasVal);
-        if (!hasVal && typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn && inp) {
-          setSpatialFocus(inp, false);
+        if (!hasVal && typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
+          if (inp && typeof setSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            setSpatialFocus(inp, false);
+          } else {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
         }
       }
 
@@ -5022,7 +5119,24 @@
         const val = normalizeSearchQueryTextClient(inp ? inp.value : "");
         const box = document.getElementById("searchAutocompleteBox");
         if (val && val.length >= 2 && box && !box.classList.contains("open")) {
-          if (state._v1OnlyDiscoverMode) {
+          const isOfflineLiveFocus = Boolean(
+            state._v1OnlyDiscoverMode ||
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline ||
+            (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient())
+          );
+          const hasLocalTmdbLiveFocus = Boolean(
+            typeof hasLocalTmdbApiKeyClient === "function" &&
+            hasLocalTmdbApiKeyClient() &&
+            typeof fetchLocalTmdbSearchFallbackClient === "function"
+          );
+          if (isOfflineLiveFocus) {
+            const localFocusKey = "local::" + String(state.searchScope || "all") + "::" + val.toLowerCase();
+            const cachedLocalFocus = liveAutocompleteCache.get(localFocusKey);
+            if (cachedLocalFocus && cachedLocalFocus.data && (Date.now() - cachedLocalFocus.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
+              renderAutocompleteSuggestions(val, mergeLiveSearchResponseWithTelePortV1Client(val, cachedLocalFocus.data));
+              return;
+            }
             const localOnlyRes = mergeLiveSearchResponseWithTelePortV1Client(val, {
               ok: true,
               items: [],
@@ -5035,6 +5149,26 @@
             });
             if (localOnlyRes && Array.isArray(localOnlyRes.items) && localOnlyRes.items.length > 0) {
               renderAutocompleteSuggestions(val, localOnlyRes);
+            }
+            if (hasLocalTmdbLiveFocus) {
+              const focusSeq = ++liveSearchReqSeq;
+              fetchLocalTmdbSearchFallbackClient(val, state.searchScope || "all", 1).then((localRes) => {
+                if (focusSeq !== liveSearchReqSeq || !localRes || !localRes.ok) return;
+                const curInp = document.getElementById("searchInput");
+                if (!curInp || normalizeSearchQueryTextClient(curInp.value) !== val) return;
+                const activeEl = document.activeElement;
+                if (activeEl !== curInp && !(activeEl && activeEl.closest && activeEl.closest("#searchAutocompleteBox"))) return;
+                if (liveAutocompleteCache.has(localFocusKey)) {
+                  liveAutocompleteCache.delete(localFocusKey);
+                } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+                  const oldestKey = liveAutocompleteCache.keys().next().value;
+                  if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+                }
+                liveAutocompleteCache.set(localFocusKey, { ts: Date.now(), data: localRes });
+                lastAutocompleteResponseCache = localRes;
+                lastAutocompleteQueryCache = localFocusKey;
+                renderAutocompleteSuggestions(val, mergeLiveSearchResponseWithTelePortV1Client(val, localRes));
+              }).catch(() => {});
             }
             return;
           }
@@ -5139,7 +5273,7 @@
             document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
           );
           const inp = document.getElementById("searchInput");
-          if (!hasBlockingModal && inp && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(inp)) && typeof jumpSpatialFocus === "function") {
+          if (!hasBlockingModal && inp && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(inp)) && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(inp, false, "up");
           } else if (typeof currentSpatialEl !== "undefined") {
             if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
@@ -6251,13 +6385,65 @@
           return;
         }
         const acBoxOpenNow = Boolean(document.getElementById("searchAutocompleteBox")?.classList.contains("open"));
-        // 0-Worker-Offline-Modus: sofort lokal im V1-Katalog suchen, 0 Worker-Requests!
-        if (state._v1OnlyDiscoverMode) {
-          const v1OnlyKey = "v1::" + q.toLowerCase();
-          if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === v1OnlyKey) {
+        const isTvSearchLive = Boolean(
+          (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
+          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+        );
+        // Cloudflare-Free-Worker & TMDB-Rate-Limit schonen: längerer Debounce bei 2-Zeichen-Präfixen und TV-On-Screen-Tastaturen
+        const debounceMs = q.length < 3
+          ? (isTvSearchLive ? 850 : 650)
+          : (isTvSearchLive ? 680 : 480);
+        const isOfflineLiveInput = Boolean(
+          state._v1OnlyDiscoverMode ||
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient())
+        );
+        const hasLocalTmdbLiveInput = Boolean(
+          typeof hasLocalTmdbApiKeyClient === "function" &&
+          hasLocalTmdbApiKeyClient() &&
+          typeof fetchLocalTmdbSearchFallbackClient === "function"
+        );
+        // 0-Worker-Offline-Modus: sofort lokal im V1-Katalog suchen + optional direkt über lokalen TMDB-Key anreichern (0 Worker-Requests!)
+        if (isOfflineLiveInput) {
+          if (!hasLocalTmdbLiveInput) {
+            const v1OnlyKey = "v1::" + q.toLowerCase();
+            if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === v1OnlyKey) {
+              return;
+            }
+            const localOnlyRes = mergeLiveSearchResponseWithTelePortV1Client(q, {
+              ok: true,
+              items: [],
+              collections: [],
+              universes: [],
+              persons: [],
+              studios: [],
+              totalPages: 1,
+              hasMore: false
+            });
+            if (localOnlyRes && Array.isArray(localOnlyRes.items) && localOnlyRes.items.length > 0) {
+              lastLiveAutocompleteAppliedKey = v1OnlyKey;
+              applyLiveSearchResultClient(q, localOnlyRes);
+            } else {
+              closeAutocomplete();
+            }
             return;
           }
-          const localOnlyRes = mergeLiveSearchResponseWithTelePortV1Client(q, {
+          const localCacheKey = "local::" + String(state.searchScope || "all") + "::" + q.toLowerCase();
+          if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === localCacheKey) {
+            return;
+          }
+          const cachedLocalAc = liveAutocompleteCache.get(localCacheKey);
+          if (cachedLocalAc && cachedLocalAc.data && (Date.now() - cachedLocalAc.ts) < LIVE_AUTOCOMPLETE_TTL_MS) {
+            liveAutocompleteCache.delete(localCacheKey);
+            liveAutocompleteCache.set(localCacheKey, cachedLocalAc);
+            lastAutocompleteResponseCache = cachedLocalAc.data;
+            lastAutocompleteQueryCache = localCacheKey;
+            lastLiveAutocompleteAppliedKey = localCacheKey;
+            applyLiveSearchResultClient(q, cachedLocalAc.data);
+            return;
+          }
+          const immediateV1Res = mergeLiveSearchResponseWithTelePortV1Client(q, {
             ok: true,
             items: [],
             collections: [],
@@ -6267,12 +6453,47 @@
             totalPages: 1,
             hasMore: false
           });
-          if (localOnlyRes && Array.isArray(localOnlyRes.items) && localOnlyRes.items.length > 0) {
-            lastLiveAutocompleteAppliedKey = v1OnlyKey;
-            applyLiveSearchResultClient(q, localOnlyRes);
-          } else {
-            closeAutocomplete();
+          if (immediateV1Res && Array.isArray(immediateV1Res.items) && immediateV1Res.items.length > 0) {
+            renderAutocompleteSuggestions(q, immediateV1Res);
           }
+          const myOfflineSeq = ++liveSearchReqSeq;
+          liveSearchDebounceTimer = setTimeout(async () => {
+            const isOfflineQueryStillCurrent = () => {
+              if (myOfflineSeq !== liveSearchReqSeq) return false;
+              const curInp = document.getElementById("searchInput");
+              const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
+              if (curVal !== q) return false;
+              const activeEl = document.activeElement;
+              return Boolean(
+                curInp && (
+                  activeEl === curInp ||
+                  (activeEl && activeEl.closest && activeEl.closest("#searchAutocompleteBox"))
+                )
+              );
+            };
+            try {
+              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1);
+              if (!isOfflineQueryStillCurrent()) return;
+              if (localRes && localRes.ok !== false) {
+                if (liveAutocompleteCache.has(localCacheKey)) {
+                  liveAutocompleteCache.delete(localCacheKey);
+                } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+                  const oldestKey = liveAutocompleteCache.keys().next().value;
+                  if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+                }
+                liveAutocompleteCache.set(localCacheKey, { ts: Date.now(), data: localRes });
+                lastAutocompleteResponseCache = localRes;
+                lastAutocompleteQueryCache = localCacheKey;
+                lastLiveAutocompleteAppliedKey = localCacheKey;
+                applyLiveSearchResultClient(q, localRes);
+                return;
+              }
+            } catch (_offlineAcErr) {}
+            if (isOfflineQueryStillCurrent() && immediateV1Res && Array.isArray(immediateV1Res.items) && immediateV1Res.items.length > 0) {
+              lastLiveAutocompleteAppliedKey = localCacheKey;
+              applyLiveSearchResultClient(q, immediateV1Res);
+            }
+          }, debounceMs);
           return;
         }
         const liveUrl = buildLiveSearchUrlClient(q);
@@ -6315,14 +6536,6 @@
           return;
         }
         const mySeq = ++liveSearchReqSeq;
-        const isTvSearchLive = Boolean(
-          (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
-          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
-        );
-        // Cloudflare-Free-Worker schonen: längerer Debounce bei 2-Zeichen-Präfixen und TV-On-Screen-Tastaturen
-        const debounceMs = q.length < 3
-          ? (isTvSearchLive ? 850 : 650)
-          : (isTvSearchLive ? 680 : 480);
         liveSearchDebounceTimer = setTimeout(async () => {
           const ctrl = typeof AbortController === "function" ? new AbortController() : null;
           liveSearchAbortCtrl = ctrl;
@@ -6340,7 +6553,28 @@
             );
             return isSearchActive;
           };
-          const tryLocalV1LiveFallback = () => {
+          const tryLocalTmdbOrV1LiveFallback = async () => {
+            if (!isLiveQueryStillCurrent()) return;
+            if (hasLocalTmdbLiveInput) {
+              try {
+                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1);
+                if (!isLiveQueryStillCurrent()) return;
+                if (localRes && localRes.ok !== false) {
+                  if (liveAutocompleteCache.has(cacheKey)) {
+                    liveAutocompleteCache.delete(cacheKey);
+                  } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
+                    const oldestKey = liveAutocompleteCache.keys().next().value;
+                    if (oldestKey !== undefined) liveAutocompleteCache.delete(oldestKey);
+                  }
+                  liveAutocompleteCache.set(cacheKey, { ts: Date.now(), data: localRes });
+                  lastAutocompleteResponseCache = localRes;
+                  lastAutocompleteQueryCache = cacheKey;
+                  lastLiveAutocompleteAppliedKey = cacheKey;
+                  applyLiveSearchResultClient(q, localRes);
+                  return;
+                }
+              } catch (_localFallbackAcErr) {}
+            }
             if (!isLiveQueryStillCurrent()) return;
             const fallbackRes = mergeLiveSearchResponseWithTelePortV1Client(q, {
               ok: true,
@@ -6361,7 +6595,7 @@
             const res = await apiFetchJson(liveUrl, ctrl ? { signal: ctrl.signal } : {});
             if (!isLiveQueryStillCurrent()) return;
             if (!res || !res.ok) {
-              tryLocalV1LiveFallback();
+              await tryLocalTmdbOrV1LiveFallback();
               return;
             }
             if (liveAutocompleteCache.has(cacheKey)) {
@@ -6376,7 +6610,8 @@
             lastLiveAutocompleteAppliedKey = cacheKey;
             applyLiveSearchResultClient(q, res);
           } catch (e) {
-            tryLocalV1LiveFallback();
+            if (e && e.name === "AbortError") return;
+            await tryLocalTmdbOrV1LiveFallback();
           }
           finally {
             if (liveSearchAbortCtrl === ctrl) liveSearchAbortCtrl = null;

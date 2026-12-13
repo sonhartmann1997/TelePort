@@ -222,20 +222,23 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        const allowDiagAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (hadFocus) {
           const nextSearchInp = document.getElementById("diagLogSearchInp");
           if (nextSearchInp) {
-            if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextSearchInp, false);
+            if (allowDiagAutoFocus && typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextSearchInp, false);
             try { nextSearchInp.focus({ preventScroll: true }); } catch (_e) {}
             if (selStart !== null && selEnd !== null && typeof nextSearchInp.setSelectionRange === "function") {
               try { nextSearchInp.setSelectionRange(selStart, selEnd); } catch (_e) {}
             }
           }
-        } else if (prevFocusedInsideId) {
+        } else if (prevFocusedInsideId && allowDiagAutoFocus) {
           const restoredEl = document.getElementById(prevFocusedInsideId);
           if (restoredEl && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(restoredEl, false);
           }
+        } else if (!allowDiagAutoFocus && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -426,12 +429,18 @@
         const typeSel = document.getElementById("diagFixType_" + diagIdx);
         const sInp = document.getElementById("diagFixSeason_" + diagIdx);
         const eInp = document.getElementById("diagFixEp_" + diagIdx);
-        const newTmdbId = Number(tmdbInp?.value || 0);
+        const newTmdbId = Number((tmdbInp?.value ?? "").trim());
         const newTypeCode = typeSel?.value === "s" ? "s" : "m";
-        const sNum = Number(sInp?.value ?? item.seasonNumber ?? 1);
-        const eNum = Number(eInp?.value || item.episodeNumber || 1);
-        if (!newTmdbId) {
-          showHudToast("⚠️ Bitte eine gültige TMDb-ID eingeben!");
+        const rawSeasonStr = (sInp?.value ?? "").trim();
+        const rawEpStr = (eInp?.value ?? "").trim();
+        const sNum = rawSeasonStr !== "" ? Number(rawSeasonStr) : Number(item.seasonNumber ?? 1);
+        const eNum = rawEpStr !== "" ? Number(rawEpStr) : Number(item.episodeNumber ?? 1);
+        if (!Number.isSafeInteger(newTmdbId) || newTmdbId <= 0) {
+          showHudToast("⚠️ Bitte eine gültige positive TMDb-ID eingeben!");
+          return;
+        }
+        if (newTypeCode === "s" && (!Number.isInteger(sNum) || sNum < 0 || !Number.isInteger(eNum) || eNum < 1)) {
+          showHudToast("⚠️ Bitte gültige Staffel (>= 0) und Folge (>= 1) eingeben!");
           return;
         }
         adminDiagMutationInFlight = true;
@@ -629,8 +638,8 @@
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;background:#101018;padding:7px;border-radius:6px;border:1px solid rgba(245,158,11,0.3)">' +
                       '<span style="font-size:11px;font-weight:800;color:#fbbf24">🔧 Direkt-Zuweisung:</span>' +
                       '<select id="diagFixType_' + origIdx + '" style="padding:5px 7px;border-radius:5px;background:#181824;color:#fff;border:1px solid rgba(255,255,255,0.2);font-size:11px">' +
-                        '<option value="s" ' + (item.detectedType === 'series' || item.seasonNumber ? 'selected' : '') + '>📺 Serie</option>' +
-                        '<option value="m" ' + (item.detectedType === 'movie' && !item.seasonNumber ? 'selected' : '') + '>🎬 Film</option>' +
+                        '<option value="s" ' + ((item.detectedType === 'series' || (item.seasonNumber !== null && item.seasonNumber !== undefined)) ? 'selected' : '') + '>📺 Serie</option>' +
+                        '<option value="m" ' + ((item.detectedType === 'movie' && (item.seasonNumber === null || item.seasonNumber === undefined)) ? 'selected' : '') + '>🎬 Film</option>' +
                       '</select>' +
                       '<input id="diagFixTmdb_' + origIdx + '" type="number" value="' + esc(item.tmdbId || '') + '" placeholder="TMDb-ID (z.B. 66732)" style="width:135px;padding:5px 7px;border-radius:5px;background:#181824;color:#fff;border:1px solid rgba(255,255,255,0.2);font-size:11px" />' +
                       '<input id="diagFixSeason_' + origIdx + '" type="number" value="' + esc(item.seasonNumber ?? 1) + '" placeholder="Staffel" style="width:68px;padding:5px 7px;border-radius:5px;background:#181824;color:#fff;border:1px solid rgba(255,255,255,0.2);font-size:11px" title="Staffel" />' +
@@ -3814,7 +3823,7 @@
                   '<option value="m">🎬 Film</option>' +
                   '<option value="s">📺 Serie</option>' +
                 '</select>' +
-                '<input id="plEditorAddQueryInp" class="tma-input" placeholder="Titel oder TMDb-ID zur Playlist hinzufügen (z.B. Inception oder 27205)..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();adminAddPlaylistItemClient(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\')}" style="flex:1;min-width:210px;padding:7px 10px;font-size:12px" />' +
+                '<input id="plEditorAddQueryInp" class="tma-input" placeholder="Titel oder TMDb-ID zur Playlist hinzufügen (z.B. Inception oder 27205)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();adminAddPlaylistItemClient(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\')}" style="flex:1;min-width:210px;padding:7px 10px;font-size:12px" />' +
                 '<input id="plEditorAddQualInp" class="tma-input" value="1080p" placeholder="Qualität (1080p/4K)" style="width:95px;padding:7px 9px;font-size:12px" />' +
                 '<button class="btn green" onclick="adminAddPlaylistItemClient(\\'' + escJs(state.adminPlaylistTargetChatId) + '\\',\\'' + escJs(activeFolderObj.id) + '\\')">➕ Titel hinzufügen</button>' +
               '</div>' +
@@ -3831,7 +3840,7 @@
                     const drawerId = "adm_pl_" + esc(it.uid || (it.tmdbId + "_" + idx));
                     const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ("S" + String(e.season ?? 1).padStart(2, "0") + "E" + String(e.episode || 1).padStart(2, "0"))).join(", ");
                     const epDrawerToggleHtml = (tc === "s" && epsList.length > 0)
-                      ? ('<button type="button" class="btn" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.45);color:#38bdf8" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')" title="Importierte Serienfolgen auf-/zuklappen">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
+                      ? ('<button type="button" class="btn" aria-expanded="false" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.45);color:#38bdf8" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')" title="Importierte Serienfolgen auf-/zuklappen">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
                       : '';
                     const epDrawerBodyHtml = (tc === "s" && epsList.length > 0)
                       ? ('<div id="epDrawer_' + drawerId + '" class="admin-sub-box" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;border-color:rgba(56,189,248,0.35)">' +
@@ -4609,7 +4618,7 @@
 
                 '<div id="backupImportLiveMount" style="margin-top:10px"></div>' +
 
-                '<details style="margin-top:12px;padding:9px 11px;border-radius:9px;background:rgba(15,23,42,0.42);border:1px solid rgba(148,163,184,0.2)">' +
+                '<details style="margin-top:12px;padding:9px 11px;border-radius:9px;background:rgba(15,23,42,0.42);border:1px solid rgba(148,163,184,0.2)" ontoggle="if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache()">' +
                   '<summary style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--muted);user-select:none">⚙️ Optionale Legacy-Playlist- &amp; Zielsteuerung (nur für alten Klartext-Import)</summary>' +
                   '<div style="margin-top:10px">' +
                     '<div id="backupTargetControlsMount">' +
@@ -4974,7 +4983,8 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          if (activeNow) {
+          const allowInboxAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+          if (activeNow && allowInboxAutoFocus) {
             const freshEl = document.getElementById("adminChannelInboxSection");
             if (freshEl) {
               const freshBtns = Array.from(freshEl.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled)"));
@@ -4987,6 +4997,8 @@
                 jumpSpatialFocus(restored, false);
               }
             }
+          } else if (!allowInboxAutoFocus && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
           }
         }
       }
@@ -6283,10 +6295,11 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        const allowHistoryAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (prevId) {
           const nextEl = document.getElementById(prevId);
           if (nextEl) {
-            if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextEl, false);
+            if (allowHistoryAutoFocus && typeof jumpSpatialFocus === "function") jumpSpatialFocus(nextEl, false);
             if (wasDomFocused && typeof nextEl.focus === "function") {
               try { nextEl.focus({ preventScroll: true }); } catch (_e) {}
               if (selStart !== null && selEnd !== null && typeof nextEl.setSelectionRange === "function") {
@@ -6294,6 +6307,9 @@
               }
             }
           }
+        }
+        if (!allowHistoryAutoFocus && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -7585,23 +7601,28 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        if (restoreFocus && _tpV1ModalTriggerEl && document.body.contains(_tpV1ModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+        const allowKeyringRestoreFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreFocus && allowKeyringRestoreFocus && _tpV1ModalTriggerEl && document.body.contains(_tpV1ModalTriggerEl) && typeof jumpSpatialFocus === "function") {
           const restoreEl = _tpV1ModalTriggerEl;
           _tpV1ModalTriggerEl = null;
           setTimeout(() => {
+            if (!shouldUseAutoSpatialFocusClient()) return;
             if (document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
               jumpSpatialFocus(restoreEl, false);
             } else if (typeof focusFirstResultCard === "function") {
               focusFirstResultCard(false);
             }
           }, 20);
-        } else if (restoreFocus) {
+        } else if (restoreFocus && allowKeyringRestoreFocus) {
           _tpV1ModalTriggerEl = null;
-          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
-            setTimeout(() => focusFirstResultCard(false), 20);
+          if (typeof focusFirstResultCard === "function") {
+            setTimeout(() => { if (shouldUseAutoSpatialFocusClient()) focusFirstResultCard(false); }, 20);
           }
         } else {
           _tpV1ModalTriggerEl = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
         }
       }
 
@@ -7917,7 +7938,7 @@
                 '<div class="tp-keyring-section is-sky">' +
                   '<label class="tp-overlay-label" for="tpV1PhonePairCodeInp">8-stelliger TV-Kopplungscode</label>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                    '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="z. B. K7M9P2X4" maxlength="64" onkeydown="if(event.key===\\'Enter\\')runTpV1PhoneLookupClient()" style="flex:1;min-width:170px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase;letter-spacing:1px" />' +
+                    '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="z. B. K7M9P2X4" maxlength="64" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();runTpV1PhoneLookupClient();}" style="flex:1;min-width:170px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase;letter-spacing:1px" />' +
                     '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Code prüfen</span></button>' +
                     '<button type="button" class="btn green" onclick="scanTpV1QrWithTelegramClient()">' + uiIcoClient("phone", "ui-ico-xs") + '<span>QR scannen</span></button>' +
                   '</div>' +
@@ -7967,7 +7988,7 @@
                 '</div>' +
                 '<div class="tp-keyring-section is-sky">' +
                   '<div class="tp-keyring-section-title" style="color:#38bdf8">' + uiIcoClient("save", "ui-ico-xs") + '<span>Recovery-Code exportieren</span></div>' +
-                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." style="padding:8px 10px;font-size:12.5px" />' +
+                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();exportTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
                   '<label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text);cursor:pointer">' +
                     '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" /> <span>Zusätzlich verschlüsselt in Telegram CloudStorage sichern</span>' +
                   '</label>' +
@@ -7984,7 +8005,7 @@
                 '<div class="tp-keyring-section is-emerald">' +
                   '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>Recovery-Code importieren (0-Worker-Kaltstart)</span></div>' +
                   '<textarea id="tpV1RecoveryImportCodeInp" class="tma-input" placeholder="TPR1-..." style="width:100%;height:64px;font-family:monospace;font-size:11px;padding:8px"></textarea>' +
-                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." style="padding:8px 10px;font-size:12.5px" />' +
+                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
                   '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
                     '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Schlüssel-Backup importieren</span></button>' +
                   '</div>' +
@@ -8016,8 +8037,9 @@
               overlay.querySelector(".tp-keyring-tab.is-active, #tpV1KeyringCloseBtn");
             if (!targetEl) return;
             const useSpatial = typeof jumpSpatialFocus === "function" && (
-              (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient()) ||
-              (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive)
+              typeof shouldUseAutoSpatialFocusClient === "function"
+                ? shouldUseAutoSpatialFocusClient()
+                : ((typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient()) || (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive))
             );
             if (useSpatial) {
               jumpSpatialFocus(targetEl, false);

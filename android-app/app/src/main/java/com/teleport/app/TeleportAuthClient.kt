@@ -347,22 +347,23 @@ class TeleportAuthClient(
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         val cleanCode = pairingCode.trim().uppercase()
 
-        val pollTs = adjustedCurrentTimeMillis()
-        val pollSigB64u = TeleportCrypto.signEd25519B64u(
-            privateKey32 = identity.ed25519PrivateKey,
-            message = "TP_PAIR_POLL:$cleanCode:${identity.deviceId}:$pollTs".toByteArray(Charsets.UTF_8)
-        )
-
-        val reqJson = JSONObject().apply {
-            put("pairing_code", cleanCode)
-            put("device_id", identity.deviceId)
-            put("poll_ts", pollTs)
-            put("poll_sig_b64u", pollSigB64u)
+        val buildPollPayload: () -> JSONObject = {
+            val pollTs = adjustedCurrentTimeMillis()
+            val pollSigB64u = TeleportCrypto.signEd25519B64u(
+                privateKey32 = identity.ed25519PrivateKey,
+                message = "TP_PAIR_POLL:$cleanCode:${identity.deviceId}:$pollTs".toByteArray(Charsets.UTF_8)
+            )
+            JSONObject().apply {
+                put("pairing_code", cleanCode)
+                put("device_id", identity.deviceId)
+                put("poll_ts", pollTs)
+                put("poll_sig_b64u", pollSigB64u)
+            }
         }
 
         val resp = executeJsonPostWithClockRetry(
             url = "$origin/api/v1/pairing/poll",
-            payload = reqJson,
+            payloadBuilder = buildPollPayload,
             bearerToken = null,
             serverUrl = serverUrl
         )
@@ -576,7 +577,7 @@ class TeleportAuthClient(
 
         val vJson = verifyResp.json
         val sessionToken = vJson.getString("session_token").trim()
-        val currentKv = vJson.optInt("current_key_version", keystoreVault.getSnapshot().currentKeyVersion)
+        val currentKv = vJson.optInt("current_key_version", keystoreVault.getCurrentKeyVersion())
         if (vJson.has("current_key_version") && currentKv >= 1) {
             keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
         }
@@ -1045,10 +1046,24 @@ class TeleportAuthClient(
         bearerToken: String?,
         serverUrl: String?
     ): ApiResponse {
-        val first = executeRawJsonPost(url, payload, bearerToken)
+        return executeJsonPostWithClockRetry(
+            url = url,
+            payloadBuilder = { payload },
+            bearerToken = bearerToken,
+            serverUrl = serverUrl
+        )
+    }
+
+    private suspend fun executeJsonPostWithClockRetry(
+        url: String,
+        payloadBuilder: () -> JSONObject,
+        bearerToken: String?,
+        serverUrl: String?
+    ): ApiResponse {
+        val first = executeRawJsonPost(url, payloadBuilder(), bearerToken)
         if (first.statusCode == 401) {
             syncServerClockOffset(serverUrl = serverUrl, force = true)
-            return executeRawJsonPost(url, payload, bearerToken)
+            return executeRawJsonPost(url, payloadBuilder(), bearerToken)
         }
         return first
     }

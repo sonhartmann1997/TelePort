@@ -315,6 +315,9 @@ class TeleportOfflineShellManager(
                             saveMirroredHtmlShell(htmlStr)
                             return buildMemoryResponse("text/html", htmlBytes ?: htmlStr.toByteArray(Charsets.UTF_8))
                         }
+                    } else if (resp.code >= 500 || resp.code == 408 || resp.code == 429) {
+                        val fallbackHtml = getMirroredHtmlShellOrNull() ?: buildEmbeddedOfflineCinemaGuiHtml(effectiveOrigin)
+                        return buildMemoryResponse("text/html", fallbackHtml.toByteArray(Charsets.UTF_8))
                     }
                 }
             } catch (_e: Exception) {
@@ -659,7 +662,7 @@ class TeleportOfflineShellManager(
 
   var lastFocusedElement = null;
   var activeDetailItem = null;
-  var selectedSeasonNum = 0;
+  var selectedSeasonNum = -1;
   var selectedEpisodeNum = 0;
 
   window.__saveFocusBeforeStreamClient = function() {
@@ -786,7 +789,10 @@ class TeleportOfflineShellManager(
     var srcList = (detail && Array.isArray(detail.episodes_sources)) ? detail.episodes_sources : [];
     srcList.forEach(function(row) {
       if (row && Number(row.episode || 0) > 0) {
-        addEp(row.season || 1, row.episode);
+        var rowSeason = (row.season !== undefined && row.season !== null && row.season !== '')
+          ? Number(row.season)
+          : 1;
+        addEp(isFinite(rowSeason) && rowSeason >= 0 ? rowSeason : 1, row.episode);
       }
     });
     Object.keys(map).forEach(function(k) {
@@ -939,7 +945,7 @@ class TeleportOfflineShellManager(
     try {
       var detail = JSON.parse(window.TelePortNative.getLocalMediaDetail(mediaId));
       activeDetailItem = detail;
-      selectedSeasonNum = 0;
+      selectedSeasonNum = -1;
       selectedEpisodeNum = 0;
       selectedEpisodeSourceIndex = 0;
       var meta = detail.meta || {};
@@ -994,17 +1000,29 @@ class TeleportOfflineShellManager(
         targetEp = epArr[selectedEpisodeSourceIndex];
       }
     }
-    var chosenEp = targetEp || epArr[0] || { season: selectedSeasonNum || 0, episode: selectedEpisodeNum || 0, sources: [] };
+    var chosenEp = targetEp || epArr[0] || {
+      season: (typeof selectedSeasonNum === 'number' && isFinite(selectedSeasonNum) && selectedSeasonNum >= 0) ? selectedSeasonNum : 0,
+      episode: selectedEpisodeNum || 0,
+      sources: []
+    };
     var sourcesList = chosenEp.sources || [];
     var primarySource = sourcesList[0] || null;
+    var resolvedTvSeason = (typeof selectedSeasonNum === 'number' && isFinite(selectedSeasonNum) && selectedSeasonNum >= 0)
+      ? selectedSeasonNum
+      : (chosenEp.season !== undefined && chosenEp.season !== null && chosenEp.season !== '' && isFinite(Number(chosenEp.season)) && Number(chosenEp.season) >= 0
+          ? Number(chosenEp.season)
+          : 1);
+    var resolvedTvEpisode = (typeof selectedEpisodeNum === 'number' && isFinite(selectedEpisodeNum) && selectedEpisodeNum > 0)
+      ? selectedEpisodeNum
+      : (Number(chosenEp.episode) > 0 ? Number(chosenEp.episode) : 1);
     var payload = {
       media_id: activeDetailItem.media_id || '',
       tmdb_id: activeDetailItem.tmdb_id || 0,
       media_type: activeDetailItem.media_type || 'movie',
-      season: activeDetailItem.media_type === 'tv' ? (selectedSeasonNum || chosenEp.season || 1) : (chosenEp.season || 0),
-      episode: activeDetailItem.media_type === 'tv' ? (selectedEpisodeNum || chosenEp.episode || 1) : (chosenEp.episode || 0),
+      season: activeDetailItem.media_type === 'tv' ? resolvedTvSeason : (Number(chosenEp.season) || 0),
+      episode: activeDetailItem.media_type === 'tv' ? resolvedTvEpisode : (Number(chosenEp.episode) || 0),
       title: activeDetailItem.title || '',
-      episode_title: activeDetailItem.media_type === 'tv' ? ('Folge ' + (selectedEpisodeNum || chosenEp.episode || 1)) : '',
+      episode_title: activeDetailItem.media_type === 'tv' ? ('Folge ' + resolvedTvEpisode) : '',
       poster_url: activeDetailItem.poster_url || '',
       backdrop_url: activeDetailItem.backdrop_url || '',
       resume_position_sec: 0,

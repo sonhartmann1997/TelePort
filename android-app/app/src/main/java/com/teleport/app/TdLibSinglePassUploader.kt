@@ -1014,275 +1014,280 @@ class TdLibSinglePassUploader(
         val checkpoint = loadOrInitializeCheckpoint(spec)
         val streamKey = TeleportCrypto.decodeBase64Url(checkpoint.streamKeyB64u)
         val streamIv = TeleportCrypto.decodeBase64Url(checkpoint.streamIvB64u)
-        require(streamKey.size == TeleportCrypto.KEY_BYTES_256) { "Ungültige streamKey-Länge in Checkpoint" }
-        require(streamIv.size == TeleportCrypto.CTR_BLOCK_BYTES) { "Ungültige streamIv-Länge in Checkpoint" }
+        try {
+            require(streamKey.size == TeleportCrypto.KEY_BYTES_256) { "Ungültige streamKey-Länge in Checkpoint" }
+            require(streamIv.size == TeleportCrypto.CTR_BLOCK_BYTES) { "Ungültige streamIv-Länge in Checkpoint" }
 
-        val totalSize = checkpoint.totalSize
-        require(totalSize > 0L) { "Quelldateigröße muss > 0 Bytes sein." }
+            val totalSize = checkpoint.totalSize
+            require(totalSize > 0L) { "Quelldateigröße muss > 0 Bytes sein." }
 
-        val totalParts = ((totalSize + CHUNK_SIZE_BYTES - 1L) / CHUNK_SIZE_BYTES).toInt()
-        val confirmedByIndex = LinkedHashMap<Int, UploadedChunkRecord>()
-        for (c in checkpoint.confirmedChunks) {
-            confirmedByIndex[c.chunkIndex] = c
-        }
-
-        var currentCheckpoint = checkpoint
-
-        for (partIndex in 0 until totalParts) {
-            currentCoroutineContext().ensureActive()
-
-            val partGlobalOffset = partIndex.toLong() * CHUNK_SIZE_BYTES
-            val expectedPartSize = min(CHUNK_SIZE_BYTES, totalSize - partGlobalOffset)
-            require(expectedPartSize > 0L) {
-                "Ungültige berechnete Part-Größe ($expectedPartSize) bei Part $partIndex."
+            val totalParts = ((totalSize + CHUNK_SIZE_BYTES - 1L) / CHUNK_SIZE_BYTES).toInt()
+            val confirmedByIndex = LinkedHashMap<Int, UploadedChunkRecord>()
+            for (c in checkpoint.confirmedChunks) {
+                confirmedByIndex[c.chunkIndex] = c
             }
-            if (partIndex < totalParts - 1) {
-                require(expectedPartSize == CHUNK_SIZE_BYTES && expectedPartSize % 16L == 0L) {
-                    "Alle nicht-finalen AES-256-CTR-Parts müssen exakt 209.715.200 Bytes (16-Byte-aligned) groß sein!"
+
+            var currentCheckpoint = checkpoint
+
+            for (partIndex in 0 until totalParts) {
+                currentCoroutineContext().ensureActive()
+
+                val partGlobalOffset = partIndex.toLong() * CHUNK_SIZE_BYTES
+                val expectedPartSize = min(CHUNK_SIZE_BYTES, totalSize - partGlobalOffset)
+                require(expectedPartSize > 0L) {
+                    "Ungültige berechnete Part-Größe ($expectedPartSize) bei Part $partIndex."
                 }
-            }
+                if (partIndex < totalParts - 1) {
+                    require(expectedPartSize == CHUNK_SIZE_BYTES && expectedPartSize % 16L == 0L) {
+                        "Alle nicht-finalen AES-256-CTR-Parts müssen exakt 209.715.200 Bytes (16-Byte-aligned) groß sein!"
+                    }
+                }
 
-            // Skip already confirmed parts from our encrypted resume checkpoint
-            val alreadyConfirmed = confirmedByIndex[partIndex]
-            if (alreadyConfirmed != null &&
-                alreadyConfirmed.offset == partGlobalOffset &&
-                alreadyConfirmed.size == expectedPartSize &&
-                alreadyConfirmed.uri.startsWith("tg://-100")
-            ) {
-                onProgress?.invoke(
-                    UploadProgressStatus(
-                        jobId = spec.jobId,
-                        sourceMode = checkpoint.sourceMode,
-                        currentPartIndex = partIndex + 1,
-                        totalParts = totalParts,
-                        bytesProcessedGlobal = partGlobalOffset + expectedPartSize,
-                        totalBytesGlobal = totalSize,
-                        phase = "Part ${partIndex + 1}/$totalParts aus Resume-Checkpoint wiederhergestellt",
-                        rateLimitKbps = rateLimiter.getRateLimitKbps()
+                // Skip already confirmed parts from our encrypted resume checkpoint
+                val alreadyConfirmed = confirmedByIndex[partIndex]
+                if (alreadyConfirmed != null &&
+                    alreadyConfirmed.offset == partGlobalOffset &&
+                    alreadyConfirmed.size == expectedPartSize &&
+                    alreadyConfirmed.uri.startsWith("tg://-100")
+                ) {
+                    onProgress?.invoke(
+                        UploadProgressStatus(
+                            jobId = spec.jobId,
+                            sourceMode = checkpoint.sourceMode,
+                            currentPartIndex = partIndex + 1,
+                            totalParts = totalParts,
+                            bytesProcessedGlobal = partGlobalOffset + expectedPartSize,
+                            totalBytesGlobal = totalSize,
+                            phase = "Part ${partIndex + 1}/$totalParts aus Resume-Checkpoint wiederhergestellt",
+                            rateLimitKbps = rateLimiter.getRateLimitKbps()
+                        )
                     )
-                )
-                continue
-            }
+                    continue
+                }
 
-            // 1-Part Sliding Window: Ensure any leftover temporary .bin files in stagingDirectory are cleaned first
-            sweepOrphanStagingFiles()
+                // 1-Part Sliding Window: Ensure any leftover temporary .bin files in stagingDirectory are cleaned first
+                sweepOrphanStagingFiles()
 
-            val stagingFile = File(stagingDirectory, generateZeroKnowledgeStagingFilename())
-            tdLibManager.registerUploadStagingFile(stagingFile)
+                val stagingFile = File(stagingDirectory, generateZeroKnowledgeStagingFilename())
+                tdLibManager.registerUploadStagingFile(stagingFile)
 
-            try {
-                // Step A: Stream 200-MB window from source (Mode A SAF or Mode B Telegram unencrypted source),
-                // encrypt in a single pass with AES-256-CTR at continuous global byte offset `partGlobalOffset`,
-                // and compute SHA-256 over the encrypted part into `<randomHex>.bin`.
-                val partSha256Hex = when (checkpoint.sourceMode) {
-                    SourceMode.MODE_A_LOCAL_SAF -> {
-                        val safUri = Uri.parse(checkpoint.uri)
-                        stagePartFromSafUriSinglePass(
-                            safUri = safUri,
-                            partGlobalOffset = partGlobalOffset,
-                            partSize = expectedPartSize,
-                            streamKey = streamKey,
-                            streamIv = streamIv,
-                            stagingFile = stagingFile,
-                            rateLimiter = rateLimiter
-                        ) { stagedInPart ->
-                            onProgress?.invoke(
-                                UploadProgressStatus(
+                try {
+                    // Step A: Stream 200-MB window from source (Mode A SAF or Mode B Telegram unencrypted source),
+                    // encrypt in a single pass with AES-256-CTR at continuous global byte offset `partGlobalOffset`,
+                    // and compute SHA-256 over the encrypted part into `<randomHex>.bin`.
+                    val partSha256Hex = when (checkpoint.sourceMode) {
+                        SourceMode.MODE_A_LOCAL_SAF -> {
+                            val safUri = Uri.parse(checkpoint.uri)
+                            stagePartFromSafUriSinglePass(
+                                safUri = safUri,
+                                partGlobalOffset = partGlobalOffset,
+                                partSize = expectedPartSize,
+                                streamKey = streamKey,
+                                streamIv = streamIv,
+                                stagingFile = stagingFile,
+                                rateLimiter = rateLimiter
+                            ) { stagedInPart ->
+                                onProgress?.invoke(
+                                    UploadProgressStatus(
+                                        jobId = spec.jobId,
+                                        sourceMode = checkpoint.sourceMode,
+                                        currentPartIndex = partIndex + 1,
+                                        totalParts = totalParts,
+                                        bytesProcessedGlobal = partGlobalOffset + (stagedInPart / 2L),
+                                        totalBytesGlobal = totalSize,
+                                        phase = "Verschlüssele Part ${partIndex + 1}/$totalParts (AES-256-CTR + SHA-256)",
+                                        rateLimitKbps = rateLimiter.getRateLimitKbps()
+                                    )
+                                )
+                            }
+                        }
+
+                        SourceMode.MODE_B_TELEGRAM_MIRROR -> {
+                            stagePartFromUnencryptedTelegramSourceWindowed(
+                                legacyChunks = checkpoint.legacySourceChunks,
+                                partGlobalOffset = partGlobalOffset,
+                                partSize = expectedPartSize,
+                                streamKey = streamKey,
+                                streamIv = streamIv,
+                                stagingFile = stagingFile,
+                                rateLimiter = rateLimiter,
+                                isFinalPart = (partIndex == totalParts - 1)
+                            ) { stagedInPart ->
+                                onProgress?.invoke(
+                                    UploadProgressStatus(
+                                        jobId = spec.jobId,
+                                        sourceMode = checkpoint.sourceMode,
+                                        currentPartIndex = partIndex + 1,
+                                        totalParts = totalParts,
+                                        bytesProcessedGlobal = partGlobalOffset + (stagedInPart / 2L),
+                                        totalBytesGlobal = totalSize,
+                                        phase = "Mirror-Fenster ${partIndex + 1}/$totalParts (200 MB Download + AES-256-CTR)",
+                                        rateLimitKbps = rateLimiter.getRateLimitKbps()
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    require(stagingFile.exists() && stagingFile.length() == expectedPartSize) {
+                        "Staging-Datei ${stagingFile.name} hat unerwartete Größe (${stagingFile.length()} != $expectedPartSize)."
+                    }
+
+                    // Step B: Upload `<randomHex>.bin` via TDLib as InputMessageDocument (disableContentTypeDetection = true, caption = "")
+                    // and strictly await UpdateMessageSendSucceeded(message, oldMessageId) -> botApiMsgId = (message.id ushr 20)
+                    val lastProgressReportMs = AtomicLong(0L)
+                    val uploadProgressMutex = Mutex()
+                    val halfPartSize = expectedPartSize / 2L
+                    val uploadHalfSize = expectedPartSize - halfPartSize
+                    val confirmedUpload = coroutineScope {
+                        tdLibManager.sendChannelDocumentAndAwaitServerMessage(
+                            channelId = checkpoint.targetChannelId,
+                            stagingFile = stagingFile
+                        ) { uploadedBytes, partTotalBytes ->
+                            val now = System.currentTimeMillis()
+                            val prev = lastProgressReportMs.get()
+                            if (prev == Long.MAX_VALUE) return@sendChannelDocumentAndAwaitServerMessage
+                            val isComplete = partTotalBytes > 0L && uploadedBytes >= partTotalBytes
+                            val shouldEmit = if (isComplete) {
+                                lastProgressReportMs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE
+                            } else {
+                                now - prev >= 500L && lastProgressReportMs.compareAndSet(prev, now)
+                            }
+                            if (shouldEmit) {
+                                val effectivePartTotal = max(1L, if (partTotalBytes > 0L) partTotalBytes else expectedPartSize)
+                                val clampedUploaded = uploadedBytes.coerceIn(0L, effectivePartTotal)
+                                val uploadedHalfProgress = (clampedUploaded * uploadHalfSize) / effectivePartTotal
+                                val progressStatus = UploadProgressStatus(
                                     jobId = spec.jobId,
                                     sourceMode = checkpoint.sourceMode,
                                     currentPartIndex = partIndex + 1,
                                     totalParts = totalParts,
-                                    bytesProcessedGlobal = partGlobalOffset + (stagedInPart / 2L),
+                                    bytesProcessedGlobal = partGlobalOffset + halfPartSize + uploadedHalfProgress,
                                     totalBytesGlobal = totalSize,
-                                    phase = "Verschlüssele Part ${partIndex + 1}/$totalParts (AES-256-CTR + SHA-256)",
+                                    phase = "Lade Part ${partIndex + 1}/$totalParts zu Telegram hoch",
                                     rateLimitKbps = rateLimiter.getRateLimitKbps()
                                 )
-                            )
-                        }
-                    }
-
-                    SourceMode.MODE_B_TELEGRAM_MIRROR -> {
-                        stagePartFromUnencryptedTelegramSourceWindowed(
-                            legacyChunks = checkpoint.legacySourceChunks,
-                            partGlobalOffset = partGlobalOffset,
-                            partSize = expectedPartSize,
-                            streamKey = streamKey,
-                            streamIv = streamIv,
-                            stagingFile = stagingFile,
-                            rateLimiter = rateLimiter,
-                            isFinalPart = (partIndex == totalParts - 1)
-                        ) { stagedInPart ->
-                            onProgress?.invoke(
-                                UploadProgressStatus(
-                                    jobId = spec.jobId,
-                                    sourceMode = checkpoint.sourceMode,
-                                    currentPartIndex = partIndex + 1,
-                                    totalParts = totalParts,
-                                    bytesProcessedGlobal = partGlobalOffset + (stagedInPart / 2L),
-                                    totalBytesGlobal = totalSize,
-                                    phase = "Mirror-Fenster ${partIndex + 1}/$totalParts (200 MB Download + AES-256-CTR)",
-                                    rateLimitKbps = rateLimiter.getRateLimitKbps()
-                                )
-                            )
-                        }
-                    }
-                }
-
-                require(stagingFile.exists() && stagingFile.length() == expectedPartSize) {
-                    "Staging-Datei ${stagingFile.name} hat unerwartete Größe (${stagingFile.length()} != $expectedPartSize)."
-                }
-
-                // Step B: Upload `<randomHex>.bin` via TDLib as InputMessageDocument (disableContentTypeDetection = true, caption = "")
-                // and strictly await UpdateMessageSendSucceeded(message, oldMessageId) -> botApiMsgId = (message.id ushr 20)
-                val lastProgressReportMs = AtomicLong(0L)
-                val uploadProgressMutex = Mutex()
-                val halfPartSize = expectedPartSize / 2L
-                val uploadHalfSize = expectedPartSize - halfPartSize
-                val confirmedUpload = coroutineScope {
-                    tdLibManager.sendChannelDocumentAndAwaitServerMessage(
-                        channelId = checkpoint.targetChannelId,
-                        stagingFile = stagingFile
-                    ) { uploadedBytes, partTotalBytes ->
-                        val now = System.currentTimeMillis()
-                        val prev = lastProgressReportMs.get()
-                        if (prev == Long.MAX_VALUE) return@sendChannelDocumentAndAwaitServerMessage
-                        val isComplete = partTotalBytes > 0L && uploadedBytes >= partTotalBytes
-                        val shouldEmit = if (isComplete) {
-                            lastProgressReportMs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE
-                        } else {
-                            now - prev >= 500L && lastProgressReportMs.compareAndSet(prev, now)
-                        }
-                        if (shouldEmit) {
-                            val effectivePartTotal = max(1L, if (partTotalBytes > 0L) partTotalBytes else expectedPartSize)
-                            val clampedUploaded = uploadedBytes.coerceIn(0L, effectivePartTotal)
-                            val uploadedHalfProgress = (clampedUploaded * uploadHalfSize) / effectivePartTotal
-                            val progressStatus = UploadProgressStatus(
-                                jobId = spec.jobId,
-                                sourceMode = checkpoint.sourceMode,
-                                currentPartIndex = partIndex + 1,
-                                totalParts = totalParts,
-                                bytesProcessedGlobal = partGlobalOffset + halfPartSize + uploadedHalfProgress,
-                                totalBytesGlobal = totalSize,
-                                phase = "Lade Part ${partIndex + 1}/$totalParts zu Telegram hoch",
-                                rateLimitKbps = rateLimiter.getRateLimitKbps()
-                            )
-                            if (onProgress != null) {
-                                launch {
-                                    uploadProgressMutex.withLock {
-                                        try {
-                                            onProgress.invoke(progressStatus)
-                                        } catch (_e: Exception) {
+                                if (onProgress != null) {
+                                    launch {
+                                        uploadProgressMutex.withLock {
+                                            try {
+                                                onProgress.invoke(progressStatus)
+                                            } catch (_e: Exception) {
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Step C: Delete staging file immediately after UpdateMessageSendSucceeded (<400 MB flash footprint!)
-                if (stagingFile.exists()) {
-                    stagingFile.delete()
-                }
-                if (confirmedUpload.uploadedFileId != 0) {
-                    tdLibManager.deleteTdFile(confirmedUpload.uploadedFileId)
-                }
+                    // Step C: Delete staging file immediately after UpdateMessageSendSucceeded (<400 MB flash footprint!)
+                    if (stagingFile.exists()) {
+                        stagingFile.delete()
+                    }
+                    if (confirmedUpload.uploadedFileId != 0) {
+                        tdLibManager.deleteTdFile(confirmedUpload.uploadedFileId)
+                    }
 
-                val finalTdLibMsgId = confirmedUpload.tdlibServerMsgId
-                require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
-                    "Bit-Shift-Invariante vor Checkpoint-Speicherung verletzt: finalTdLibMsgId=$finalTdLibMsgId"
-                }
-                val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
-                require(validatedBotApiMsgId == confirmedUpload.botApiMsgId) {
-                    "Inkonsistente bot_api_message_id: erwartet $validatedBotApiMsgId, erhalten ${confirmedUpload.botApiMsgId}"
-                }
+                    val finalTdLibMsgId = confirmedUpload.tdlibServerMsgId
+                    require(finalTdLibMsgId > 0L && (finalTdLibMsgId and 0xFFFFFL) == 0L) {
+                        "Bit-Shift-Invariante vor Checkpoint-Speicherung verletzt: finalTdLibMsgId=$finalTdLibMsgId"
+                    }
+                    val validatedBotApiMsgId = TdLibManager.validateAndExtractBotApiMessageId(finalTdLibMsgId)
+                    require(validatedBotApiMsgId == confirmedUpload.botApiMsgId) {
+                        "Inkonsistente bot_api_message_id: erwartet $validatedBotApiMsgId, erhalten ${confirmedUpload.botApiMsgId}"
+                    }
 
-                val chunkRecord = UploadedChunkRecord(
-                    chunkIndex = partIndex,
-                    uri = confirmedUpload.canonicalTgUri,
-                    size = expectedPartSize,
-                    offset = partGlobalOffset,
-                    sha256 = partSha256Hex,
-                    channelId = checkpoint.targetChannelId,
-                    botApiMessageId = validatedBotApiMsgId,
-                    tdlibMessageId = finalTdLibMsgId
-                )
-                confirmedByIndex[partIndex] = chunkRecord
-
-                // Step D: Persist updated encrypted checkpoint in context.noBackupFilesDir
-                currentCheckpoint = currentCheckpoint.copy(
-                    confirmedChunks = confirmedByIndex.values.sortedBy { it.chunkIndex },
-                    updatedAtMs = System.currentTimeMillis()
-                )
-                saveEncryptedCheckpoint(currentCheckpoint)
-
-                onProgress?.invoke(
-                    UploadProgressStatus(
-                        jobId = spec.jobId,
-                        sourceMode = checkpoint.sourceMode,
-                        currentPartIndex = partIndex + 1,
-                        totalParts = totalParts,
-                        bytesProcessedGlobal = partGlobalOffset + expectedPartSize,
-                        totalBytesGlobal = totalSize,
-                        phase = "Part ${partIndex + 1}/$totalParts bestätigt (${confirmedUpload.canonicalTgUri})",
-                        rateLimitKbps = rateLimiter.getRateLimitKbps()
+                    val chunkRecord = UploadedChunkRecord(
+                        chunkIndex = partIndex,
+                        uri = confirmedUpload.canonicalTgUri,
+                        size = expectedPartSize,
+                        offset = partGlobalOffset,
+                        sha256 = partSha256Hex,
+                        channelId = checkpoint.targetChannelId,
+                        botApiMessageId = validatedBotApiMsgId,
+                        tdlibMessageId = finalTdLibMsgId
                     )
-                )
-            } finally {
-                tdLibManager.unregisterUploadStagingFile(stagingFile)
-                if (stagingFile.exists()) {
-                    stagingFile.delete()
+                    confirmedByIndex[partIndex] = chunkRecord
+
+                    // Step D: Persist updated encrypted checkpoint in context.noBackupFilesDir
+                    currentCheckpoint = currentCheckpoint.copy(
+                        confirmedChunks = confirmedByIndex.values.sortedBy { it.chunkIndex },
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    saveEncryptedCheckpoint(currentCheckpoint)
+
+                    onProgress?.invoke(
+                        UploadProgressStatus(
+                            jobId = spec.jobId,
+                            sourceMode = checkpoint.sourceMode,
+                            currentPartIndex = partIndex + 1,
+                            totalParts = totalParts,
+                            bytesProcessedGlobal = partGlobalOffset + expectedPartSize,
+                            totalBytesGlobal = totalSize,
+                            phase = "Part ${partIndex + 1}/$totalParts bestätigt (${confirmedUpload.canonicalTgUri})",
+                            rateLimitKbps = rateLimiter.getRateLimitKbps()
+                        )
+                    )
+                } finally {
+                    tdLibManager.unregisterUploadStagingFile(stagingFile)
+                    if (stagingFile.exists()) {
+                        stagingFile.delete()
+                    }
+                }
+
+                // Step E: Pause 3–6 seconds (+ jitter) before the next part (except after the final part)
+                if (partIndex < totalParts - 1) {
+                    val baseDelayMs = MIN_INTER_PART_PAUSE_MS +
+                        (secureRandom.nextDouble() * (MAX_INTER_PART_PAUSE_MS - MIN_INTER_PART_PAUSE_MS)).toLong()
+                    val jitterMs = (secureRandom.nextDouble() * MAX_INTER_PART_JITTER_MS).toLong()
+                    delay(baseDelayMs + jitterMs)
                 }
             }
 
-            // Step E: Pause 3–6 seconds (+ jitter) before the next part (except after the final part)
-            if (partIndex < totalParts - 1) {
-                val baseDelayMs = MIN_INTER_PART_PAUSE_MS +
-                    (secureRandom.nextDouble() * (MAX_INTER_PART_PAUSE_MS - MIN_INTER_PART_PAUSE_MS)).toLong()
-                val jitterMs = (secureRandom.nextDouble() * MAX_INTER_PART_JITTER_MS).toLong()
-                delay(baseDelayMs + jitterMs)
+            val finalOrderedChunks = confirmedByIndex.values.sortedBy { it.chunkIndex }
+            require(finalOrderedChunks.size == totalParts) {
+                "Unvollständige Chunk-Liste (${finalOrderedChunks.size} / $totalParts Parts bestätigt)."
             }
-        }
 
-        val finalOrderedChunks = confirmedByIndex.values.sortedBy { it.chunkIndex }
-        require(finalOrderedChunks.size == totalParts) {
-            "Unvollständige Chunk-Liste (${finalOrderedChunks.size} / $totalParts Parts bestätigt)."
-        }
+            // Background resilience: check Admin passphrase vault ONLY right before commit!
+            // All 200-MB parts are already uploaded and safely persisted in the encrypted checkpoint.
+            if (!AdminLocalPassphraseVault.isUnlockedInRam()) {
+                throw AdminVaultLockedPendingCommitException(
+                    jobId = currentCheckpoint.jobId,
+                    mediaId = currentCheckpoint.mediaId,
+                    totalParts = totalParts
+                )
+            }
 
-        // Background resilience: check Admin passphrase vault ONLY right before commit!
-        // All 200-MB parts are already uploaded and safely persisted in the encrypted checkpoint.
-        if (!AdminLocalPassphraseVault.isUnlockedInRam()) {
-            throw AdminVaultLockedPendingCommitException(
-                jobId = currentCheckpoint.jobId,
-                mediaId = currentCheckpoint.mediaId,
-                totalParts = totalParts
+            onProgress?.invoke(
+                UploadProgressStatus(
+                    jobId = spec.jobId,
+                    sourceMode = checkpoint.sourceMode,
+                    currentPartIndex = totalParts,
+                    totalParts = totalParts,
+                    bytesProcessedGlobal = totalSize,
+                    totalBytesGlobal = totalSize,
+                    phase = "Signiere & committe Katalog + Quellen an POST /api/v1/admin/batch",
+                    rateLimitKbps = rateLimiter.getRateLimitKbps()
+                )
             )
-        }
 
-        onProgress?.invoke(
-            UploadProgressStatus(
-                jobId = spec.jobId,
-                sourceMode = checkpoint.sourceMode,
-                currentPartIndex = totalParts,
-                totalParts = totalParts,
-                bytesProcessedGlobal = totalSize,
-                totalBytesGlobal = totalSize,
-                phase = "Signiere & committe Katalog + Quellen an POST /api/v1/admin/batch",
-                rateLimitKbps = rateLimiter.getRateLimitKbps()
+            // Step F: Only after the final part is confirmed, encrypt media_catalog + media_sources locally
+            // with Live-App-Key (AES-256-GCM) and commit Ed25519-signed to POST /api/v1/admin/batch!
+            val commitResult = commitEncryptedCatalogAndSourcesToAdminBatch(
+                checkpoint = currentCheckpoint,
+                confirmedChunks = finalOrderedChunks,
+                clientBaseRevisionId = if (spec.clientBaseRevisionId > 0L) spec.clientBaseRevisionId else currentCheckpoint.clientBaseRevisionId
             )
-        )
 
-        // Step F: Only after the final part is confirmed, encrypt media_catalog + media_sources locally
-        // with Live-App-Key (AES-256-GCM) and commit Ed25519-signed to POST /api/v1/admin/batch!
-        val commitResult = commitEncryptedCatalogAndSourcesToAdminBatch(
-            checkpoint = currentCheckpoint,
-            confirmedChunks = finalOrderedChunks,
-            clientBaseRevisionId = if (spec.clientBaseRevisionId > 0L) spec.clientBaseRevisionId else currentCheckpoint.clientBaseRevisionId
-        )
-
-        // Delete encrypted checkpoint after successful POST /api/v1/admin/batch commit
-        deleteCheckpoint(spec.jobId)
-        commitResult
+            // Delete encrypted checkpoint after successful POST /api/v1/admin/batch commit
+            deleteCheckpoint(spec.jobId)
+            commitResult
+        } finally {
+            Arrays.fill(streamKey, 0.toByte())
+            Arrays.fill(streamIv, 0.toByte())
+        }
     }
 
     /**

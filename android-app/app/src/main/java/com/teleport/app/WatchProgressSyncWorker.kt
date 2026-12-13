@@ -112,9 +112,8 @@ class WatchProgressSyncWorker(
             return@withContext Result.success()
         }
 
-        val snapshot = keystoreVault.getSnapshot()
-        val userHash = snapshot.userHash?.trim().orEmpty()
-        val userPrivateKey = snapshot.userPrivateKey
+        val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
+        val userPrivateKey = keystoreVault.getUserPrivateKey()
         try {
             if (userHash.isEmpty() || userPrivateKey == null) {
                 // Device not paired with a User-Private-Key yet; keep local SQLite progress
@@ -147,7 +146,6 @@ class WatchProgressSyncWorker(
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         } finally {
             userPrivateKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
-            snapshot.liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -187,7 +185,7 @@ class WatchProgressSyncWorker(
                 updatedAt = latestLocal.updatedAt
             }
 
-            val keyVersion = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(initialRow.keyVersion.coerceAtLeast(1))
+            val keyVersion = keystoreVault.getCurrentKeyVersion().coerceAtLeast(initialRow.keyVersion.coerceAtLeast(1))
             val stateJson = JSONObject().apply {
                 put("media_id", initialRow.mediaId)
                 put("season", initialRow.season)
@@ -274,7 +272,8 @@ class WatchProgressSyncWorker(
                     val serverRevId = serverRow.optLong("revision_id", baseRevisionId)
                     val serverKv = serverRow.optInt("key_version", activeKv).coerceAtLeast(1)
                     val serverEncB64u = serverRow.optString("encrypted_state_b64u", "").trim()
-                    var serverUpdatedAt = serverRow.optLong("updated_at", 0L)
+                    val serverRowUpdatedAt = serverRow.optLong("updated_at", 0L)
+                    var serverUpdatedAt = serverRowUpdatedAt
                     var serverPosSec = positionSec
                     var serverDurSec = durationSec
 
@@ -295,7 +294,7 @@ class WatchProgressSyncWorker(
                             )
                             val parsedServerState = JSONObject(decryptedServerJson)
                             val stateTs = parsedServerState.optLong("updated_at", 0L)
-                            if (stateTs > 0L) {
+                            if (serverRowUpdatedAt <= 0L && stateTs > 0L) {
                                 serverUpdatedAt = stateTs
                             }
                             serverPosSec = parsedServerState.optInt("position_sec", serverPosSec)

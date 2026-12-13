@@ -117,14 +117,63 @@
         const personUrl =
           API_BASE + "/search?personId=" + encodeURIComponent(personId) +
           "&sort=pop_desc";
-        const isInstantPerson = typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(personUrl);
+        const isOfflinePerson = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
+          state._v1OnlyDiscoverMode ||
+          state._v1OnlySearchMode
+        );
+        const hasLocalTmdbPerson = Boolean(
+          typeof hasLocalTmdbApiKeyClient === "function" &&
+          hasLocalTmdbApiKeyClient() &&
+          typeof fetchLocalTmdbPersonCreditsFallbackClient === "function"
+        );
+        const isInstantPerson = !isOfflinePerson && typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(personUrl);
         if (!isInstantPerson) {
           setBusyState(true, '🌟 Lade Filme & Serien mit "' + (personName || personId) + '"...');
         }
         try {
-          const res = await apiFetchJson(personUrl);
+          let res = null;
+          if (isOfflinePerson && hasLocalTmdbPerson) {
+            res = await fetchLocalTmdbPersonCreditsFallbackClient(personId, personName).catch(() => null);
+          } else {
+            try {
+              res = await apiFetchJson(personUrl);
+              if (res && res.ok !== false && window._tpLastWorkerOffline === true) {
+                window._tpLastWorkerOffline = false;
+                if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+                if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+              }
+            } catch (personErr) {
+              if (personErr && personErr.name === "AbortError") return;
+              if (hasLocalTmdbPerson) {
+                res = await fetchLocalTmdbPersonCreditsFallbackClient(personId, personName).catch(() => null);
+              } else {
+                res = null;
+              }
+            }
+            if ((!res || res.ok === false || !Array.isArray(res.items)) && hasLocalTmdbPerson) {
+              res = await fetchLocalTmdbPersonCreditsFallbackClient(personId, personName).catch(() => null);
+            }
+          }
           if (myReqSeq !== catalogViewReqSeq) return;
-          state.items = sortMediaItemsLocallyClient(res.items || [], effSort, "pop_desc");
+          if (!res || !Array.isArray(res.items)) {
+            if (!hasLocalTmdbPerson && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+              maybePromptLocalTmdbFallbackModalClient({
+                reason: "offline",
+                onSaved: () => searchByPerson(personId, personName, sortOverride)
+              });
+            }
+            showHudToast("⚠️ Filmografie konnte aktuell nicht geladen werden.");
+            return;
+          }
+          const enrichedItems = res.items.map(it => {
+            if (!it || typeof enrichUiItemWithTelePortV1BadgeClient !== "function") return it;
+            const tc = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m";
+            return enrichUiItemWithTelePortV1BadgeClient(it, tc);
+          });
+          state.items = sortMediaItemsLocallyClient(enrichedItems, effSort, "pop_desc");
           state.totalPages = 1;
           state.hasMorePages = false;
           state.currentPersonName = res.personName || personName || "Person";
@@ -1649,16 +1698,21 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          if (focusedInFilterMount && typeof jumpSpatialFocus === "function") {
-            const nextControls = Array.from(filterMount.querySelectorAll("button, .btn, .filter-pill, select"));
-            const restoredChip =
-              (prevChipId ? document.getElementById(prevChipId) : null) ||
-              (prevChipOnclick ? nextControls.find(el => el.getAttribute("onclick") === prevChipOnclick) : null) ||
-              (prevChipIdx >= 0 && nextControls.length ? nextControls[Math.min(prevChipIdx, nextControls.length - 1)] : null) ||
-              nextControls[0] ||
-              null;
-            if (restoredChip) {
-              jumpSpatialFocus(restoredChip, false);
+          if (focusedInFilterMount) {
+            if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+              const nextControls = Array.from(filterMount.querySelectorAll("button, .btn, .filter-pill, select"));
+              const restoredChip =
+                (prevChipId ? document.getElementById(prevChipId) : null) ||
+                (prevChipOnclick ? nextControls.find(el => el.getAttribute("onclick") === prevChipOnclick) : null) ||
+                (prevChipIdx >= 0 && nextControls.length ? nextControls[Math.min(prevChipIdx, nextControls.length - 1)] : null) ||
+                nextControls[0] ||
+                null;
+              if (restoredChip) {
+                jumpSpatialFocus(restoredChip, false);
+              }
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
             }
           }
         }
@@ -1811,7 +1865,31 @@
           }
           showBusy = true;
           setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
-          const r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
+          const isOfflineRandom = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline ||
+            (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
+            state._v1OnlyDiscoverMode
+          );
+          const hasLocalTmdbRandom = Boolean(
+            typeof hasLocalTmdbApiKeyClient === "function" &&
+            hasLocalTmdbApiKeyClient() &&
+            typeof fetchLocalTmdbDiscoverFallbackClient === "function"
+          );
+          const randomCompanyParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
+          let r = null;
+          if (isOfflineRandom && hasLocalTmdbRandom) {
+            r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+          } else {
+            try {
+              r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + randomCompanyParam + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
+            } catch (_randErr) {
+              r = null;
+            }
+            if ((!r || !Array.isArray(r.items) || r.items.length === 0) && hasLocalTmdbRandom) {
+              r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+            }
+          }
           if (r && r.items && r.items.length > 0) {
             const pick = r.items.find(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id)) || r.items[0];
             const pickKey = state.type + "_" + pick.id;
@@ -1983,21 +2061,48 @@
           }
         };
 
-        // 0ms-Fast-Path für 0-Worker-Offline-Modus und Seite 2+ in rein verschlüsselten V1-Datenbanken
+        // 0ms-Fast-Path für 0-Worker-Offline-Modus, Direktmodus & Worker-Offline-Zustand
         const isOfflineZeroWorkerDiscover = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
-        if (isOfflineZeroWorkerDiscover) {
+        const hasLocalTmdbDiscover = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        const useDirectLocalDiscover = Boolean(
+          typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+          shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
+        );
+        if (isOfflineZeroWorkerDiscover || useDirectLocalDiscover) {
           const offlineV1Page = getV1DiscoverPageClient();
-          state._v1OnlyDiscoverMode = true;
-          applyDiscoverResponseToDom({
-            ok: true,
-            items: [],
-            totalPages: offlineV1Page.totalPages,
-            totalResults: offlineV1Page.totalResults,
-            hasMore: offlineV1Page.hasMore
-          }, jumpToCards, offlineV1Page);
-          return;
+          if (hasLocalTmdbDiscover && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
+            setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + " direkt über lokalen TMDB-Key...");
+            try {
+              const localRes = await fetchLocalTmdbDiscoverFallbackClient(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass);
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
+                applyDiscoverResponseToDom(localRes, jumpToCards, offlineV1Page);
+                return;
+              }
+            } catch (_localDiscErr) {
+            } finally {
+              if (myReqSeq === catalogViewReqSeq) setBusyState(false);
+            }
+          }
+          if (isOfflineZeroWorkerDiscover) {
+            state._v1OnlyDiscoverMode = true;
+            applyDiscoverResponseToDom({
+              ok: true,
+              items: [],
+              totalPages: offlineV1Page.totalPages,
+              totalResults: offlineV1Page.totalResults,
+              hasMore: offlineV1Page.hasMore
+            }, jumpToCards, offlineV1Page);
+            if (!hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+              maybePromptLocalTmdbFallbackModalClient({
+                reason: "offline",
+                onSaved: () => loadDiscover(type, genreId, mode, sort, bypass, jumpToCards, pageNum)
+              });
+            }
+            return;
+          }
         }
-        if (pageNum > 1 && state._v1OnlyDiscoverMode && !state.currentCompanyId) {
+        if (pageNum > 1 && state._v1OnlyDiscoverMode && !state.currentCompanyId && !hasLocalTmdbDiscover) {
           const fastV1Page = getV1DiscoverPageClient();
           if (fastV1Page.totalResults > 0) {
             applyDiscoverResponseToDom({
@@ -2028,6 +2133,19 @@
           const fetchOpts = catalogSignal ? { signal: catalogSignal } : {};
           const res = await apiFetchJson(discoverUrl, fetchOpts);
           if (myReqSeq !== catalogViewReqSeq) return;
+          if (window._tpLastWorkerOffline === true) {
+            window._tpLastWorkerOffline = false;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+          }
+          if (res && Array.isArray(res.items) && res.items.length > 0) {
+            if (!(window._tpServerTmdbConfigState && window._tpServerTmdbConfigState.fetched)) {
+              window._tpServerTmdbConfigState = { fetched: true, tmdb_configured: true };
+            }
+            if (typeof scheduleAutoPromptLocalTmdbFallbackClient === "function") {
+              scheduleAutoPromptLocalTmdbFallbackClient();
+            }
+          }
           if (swrRenderedSig) {
             const freshMerged = getMergedDiscoverItemsWithTelePortV1Client((res && Array.isArray(res.items)) ? res.items : []);
             const freshSig = freshMerged.map(it => it && it.id).join(",");
@@ -2043,9 +2161,30 @@
           }
           applyDiscoverResponseToDom(res, jumpToCards && !swrRenderedSig);
         } catch (err) {
+          if (err && err.name === "AbortError") return;
           if (swrRenderedSig) return;
           if (myReqSeq !== catalogViewReqSeq) return;
           const offlineV1Page = getV1DiscoverPageClient();
+          const errMsgStr = String(err?.message || "");
+          const errStatusNum = Number(err?.httpStatus || 0);
+          const isMissingTmdbErr = /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr);
+          if (isMissingTmdbErr) {
+            window._tpServerTmdbConfigState = { fetched: true, tmdb_configured: false };
+          } else if (errStatusNum === 0 || errStatusNum >= 502) {
+            window._tpLastWorkerOffline = true;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+          }
+          if (hasLocalTmdbDiscover && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
+            try {
+              const localRes = await fetchLocalTmdbDiscoverFallbackClient(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass);
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
+                applyDiscoverResponseToDom(localRes, jumpToCards, offlineV1Page);
+                return;
+              }
+            } catch (_localDiscCatchErr) {}
+          }
           if (offlineV1Page.items.length > 0 || (window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function" && window.TelePortCatalog.getAllCatalogItems().length > 0)) {
             state._v1OnlyDiscoverMode = true;
             applyDiscoverResponseToDom({
@@ -2055,9 +2194,21 @@
               totalResults: offlineV1Page.totalResults,
               hasMore: offlineV1Page.hasMore
             }, jumpToCards, offlineV1Page);
+            if (!hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+              maybePromptLocalTmdbFallbackModalClient({
+                reason: isMissingTmdbErr ? "server_missing" : "offline",
+                onSaved: () => loadDiscover(type, genreId, mode, sort, bypass, jumpToCards, pageNum)
+              });
+            }
             return;
           }
-          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button></div></div>';
+          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbDiscover ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          if (!hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+            maybePromptLocalTmdbFallbackModalClient({
+              reason: isMissingTmdbErr ? "server_missing" : "offline",
+              onSaved: () => loadDiscover(type, genreId, mode, sort, bypass, jumpToCards, pageNum)
+            });
+          }
         } finally {
           if (myReqSeq === catalogViewReqSeq && !isInstantFromCache) setBusyState(false);
         }
@@ -2250,11 +2401,40 @@
         };
 
         let showedSearchBusy = false;
+        const hasLocalTmdbSearch = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         try {
           const v1SearchPage = getV1SearchPageClient();
           const isOfflineZeroWorkerSearch = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
-          if (isOfflineZeroWorkerSearch || ((state._v1OnlyDiscoverMode || (pageNum > 1 && state._v1OnlySearchMode)) && v1SearchPage.totalResults > 0)) {
-            if (isOfflineZeroWorkerSearch) state._v1OnlySearchMode = true;
+          const useDirectLocalSearch = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
+          );
+          if (isOfflineZeroWorkerSearch || useDirectLocalSearch) {
+            if (hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+              setBusyState(true, '🔍 Suche "' + q + '" direkt über lokalen TMDB-Key...');
+              showedSearchBusy = true;
+              try {
+                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum);
+                if (myReqSeq !== catalogViewReqSeq) return;
+                if (localRes && localRes.ok !== false) {
+                  renderSearchOutcomeClient(localRes, v1SearchPage);
+                  return;
+                }
+              } catch (_localSearchErr) {}
+            }
+            if (isOfflineZeroWorkerSearch) {
+              state._v1OnlySearchMode = true;
+              renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
+              if (!hasLocalTmdbSearch && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+                maybePromptLocalTmdbFallbackModalClient({
+                  reason: "offline",
+                  onSaved: () => runSearch(bypass, q, state.searchScope, jumpToResults, pageNum)
+                });
+              }
+              return;
+            }
+          }
+          if (!hasLocalTmdbSearch && (state._v1OnlyDiscoverMode || (pageNum > 1 && state._v1OnlySearchMode)) && v1SearchPage.totalResults > 0) {
             renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
             return;
           }
@@ -2268,16 +2448,54 @@
           }
           const res = await apiFetchJson(searchUrl, catalogSignal ? { signal: catalogSignal } : {});
           if (myReqSeq !== catalogViewReqSeq) return;
+          if (window._tpLastWorkerOffline === true) {
+            window._tpLastWorkerOffline = false;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+          }
           renderSearchOutcomeClient(res, v1SearchPage);
         } catch (err) {
+          if (err && err.name === "AbortError") return;
           if (myReqSeq !== catalogViewReqSeq) return;
           const offlineSearchPage = getV1SearchPageClient();
+          const errMsgStr = String(err?.message || "");
+          const errStatusNum = Number(err?.httpStatus || 0);
+          const isMissingTmdbErr = /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr);
+          if (isMissingTmdbErr) {
+            window._tpServerTmdbConfigState = { fetched: true, tmdb_configured: false };
+          } else if (errStatusNum === 0 || errStatusNum >= 502) {
+            window._tpLastWorkerOffline = true;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+          }
+          if (hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+            try {
+              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum);
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (localRes && localRes.ok !== false) {
+                renderSearchOutcomeClient(localRes, offlineSearchPage);
+                return;
+              }
+            } catch (_localSearchCatchErr) {}
+          }
           if (offlineSearchPage.items.length > 0 || (window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function" && window.TelePortCatalog.getAllCatalogItems().length > 0)) {
             state._v1OnlySearchMode = true;
             renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, offlineSearchPage);
+            if (!hasLocalTmdbSearch && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+              maybePromptLocalTmdbFallbackModalClient({
+                reason: isMissingTmdbErr ? "server_missing" : "offline",
+                onSaved: () => runSearch(bypass, q, state.searchScope, jumpToResults, pageNum)
+              });
+            }
             return;
           }
-          root.innerHTML = '<div class="section"><div class="panel-box">⚠️ Fehler bei der Suche: ' + esc(err.message) + '</div></div>';
+          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler bei der Suche</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="runSearch(false,\\'' + escJs(q) + '\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbSearch ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){runSearch(false,\\'' + escJs(q) + '\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          if (!hasLocalTmdbSearch && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+            maybePromptLocalTmdbFallbackModalClient({
+              reason: isMissingTmdbErr ? "server_missing" : "offline",
+              onSaved: () => runSearch(bypass, q, state.searchScope, jumpToResults, pageNum)
+            });
+          }
         } finally {
           if (myReqSeq === catalogViewReqSeq) {
             document.body.classList.remove("search-active-dim");
@@ -2445,8 +2663,24 @@
                 ? getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE)
                 : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: nextPage, pageSize: TELEPORT_V1_PAGE_SIZE });
           const isOfflineZeroWorkerMore = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+          const hasLocalTmdbMore = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+          const useDirectLocalMore = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
+          );
+          const fetchLocalMorePage = async () => {
+            if (!hasLocalTmdbMore) return null;
+            if (isSearchNow && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+              return await fetchLocalTmdbSearchFallbackClient(state.searchQuery, state.searchScope || "all", nextPage);
+            }
+            if (!isSearchNow && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
+              return await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, state.mode, state.sort, nextPage, state.currentCompanyId, Boolean(state.bypassFilters));
+            }
+            return null;
+          };
           const skipServerFetchForV1Only = Boolean(
             isOfflineZeroWorkerMore ||
+            useDirectLocalMore ||
             ((isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
             v1NextPage.totalResults > 0)
           );
@@ -2475,11 +2709,20 @@
                 );
               }
             } catch (fetchErr) {
-              if (v1NextPage.items.length === 0) throw fetchErr;
-              res = { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
+              const localRes = await fetchLocalMorePage().catch(() => null);
+              if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
+                res = localRes;
+              } else if (v1NextPage.items.length === 0) {
+                throw fetchErr;
+              } else {
+                res = { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
+              }
             }
           } else {
-            res = { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
+            const localRes = (isOfflineZeroWorkerMore || useDirectLocalMore) ? await fetchLocalMorePage().catch(() => null) : null;
+            res = (localRes && localRes.ok !== false)
+              ? localRes
+              : { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
           }
           // Race-Condition-Schutz: Falls der Nutzer während des Nachladens die Ansicht/Kategorie/Suche gewechselt hat, Antwort verwerfen!
           if (myReqSeq !== catalogViewReqSeq) return;
@@ -2663,8 +2906,9 @@
           );
         }
 
+        const pillKeyAttr = ' role="button" tabindex="0" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();this.click();}"';
         if (state.currentCompanyId) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="clearStudioView()" title="Aktiver Studio-Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(state.currentCompanyName || "") + '<span>' + esc(state.currentCompanyName || "Studio") + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="clearStudioView()" title="Aktiver Studio-Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(state.currentCompanyName || "") + '<span>' + esc(state.currentCompanyName || "Studio") + '</span><span>✕</span></span>');
         }
 
         let headerGenreNameNorm = "";
@@ -2675,63 +2919,63 @@
           const gEntry = Object.entries(genreMap).find(([, id]) => String(id) === String(state.genreId));
           const gName = gEntry ? gEntry[0] : "Genre";
           headerGenreNameNorm = String(gName || "").trim().toLowerCase();
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="onSearchGenreSelectChange(\\'all\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="onSearchGenreSelectChange(\\'all\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span><span>✕</span></span>');
         }
 
         (s.includedGenres || []).forEach(g => {
           if (headerGenreNameNorm && String(g || "").trim().toLowerCase() === headerGenreNameNorm) return;
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
         (s.excludedGenres || []).forEach(g => {
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
 
         const isVipCombinedWithProviders = Boolean(s.onlyVipStreams && isCurrentUserVip() && incPlatforms.length > 0);
         if (isVipCombinedWithProviders) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')" title="Nur VIP-Streams aktiv – Antippen zum Entfernen">' + wrapUiSvgClient(PLATFORM_SVG_PATHS_CLIENT.vip, "ui-ico-xs") + '<span>VIP-Streams</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')" title="Nur VIP-Streams aktiv – Antippen zum Entfernen">' + wrapUiSvgClient(PLATFORM_SVG_PATHS_CLIENT.vip, "ui-ico-xs") + '<span>VIP-Streams</span><span>✕</span></span>');
         }
         if (incPlatforms.length > 1 || isVipCombinedWithProviders) {
           incPlatforms.forEach(pid => {
             const label = getPlatformDisplayLabelClient(pid);
-            pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
+            pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
           });
         }
         excPlatforms.forEach(pid => {
           const label = getPlatformDisplayLabelClient(pid);
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
 
         (s.includedEras || []).forEach(eid => {
           const er = ERA_OPTIONS_CLIENT.find(e => e.id === eid);
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
         });
         (s.excludedEras || []).forEach(eid => {
           const er = ERA_OPTIONS_CLIENT.find(e => e.id === eid);
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'era\\',\\''+escJs(eid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getEraIconSvgClient(eid) + '<span>' + esc(er ? er.label : eid) + '</span><span>✕</span></span>');
         });
 
         (s.includedStudios || []).forEach(sid => {
           const st = STUDIO_OPTIONS_CLIENT.find(x => x.id === sid);
           const label = st ? st.label : sid;
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
         (s.excludedStudios || []).forEach(sid => {
           const st = STUDIO_OPTIONS_CLIENT.find(x => x.id === sid);
           const label = st ? st.label : sid;
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'studio\\',\\''+escJs(sid)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getStudioIconSvgClient(sid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
         });
 
         (s.includedFsk || []).forEach(f => {
           const dispFsk = typeof formatFskDisplayLabelClient === "function" ? formatFskDisplayLabelClient(f) : f;
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
         });
         (s.excludedFsk || []).forEach(f => {
           const dispFsk = typeof formatFskDisplayLabelClient === "function" ? formatFskDisplayLabelClient(f) : f;
-          pills.push('<span class="f-pill exc" tabindex="0" onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
+          pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'fsk\\',\\''+escJs(f)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span><span>✕</span></span>');
         });
 
         if (s.showUnreleased) {
-          pills.push('<span class="f-pill inc" tabindex="0" onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span><span>✕</span></span>');
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span><span>✕</span></span>');
         }
 
         const isColView = state.currentView === "collection" && state.currentCollectionId;
@@ -2878,7 +3122,7 @@
           sortGroupHtml +
           quickResetBtnHtml +
           (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="ff-btn-label">Zufall</span></button>' : '') +
-          (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
+          (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" aria-expanded="' + (state.worldsTrayOpen ? 'true' : 'false') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
           (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg><span class="ff-btn-label">Hauptseite</span></button>' : '');
 
         return '<div class="floating-filter-bar">' +
@@ -2909,9 +3153,12 @@
       }
 
       function toggleWorldsTray(forceState) {
-        const hadAutoFocus = Boolean(
-          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
-          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#floatingFilterMount"))
+        const allowAuto = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
+        const hadSpatialInBar = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          currentSpatialEl.closest &&
+          currentSpatialEl.closest("#floatingFilterMount")
         );
         state.worldsTrayOpen = typeof forceState === "boolean" ? forceState : !state.worldsTrayOpen;
         const fm = document.getElementById("floatingFilterMount");
@@ -2919,7 +3166,7 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (hadAutoFocus && fm && typeof jumpSpatialFocus === "function") {
+        if (allowAuto && fm && typeof jumpSpatialFocus === "function") {
           if (state.worldsTrayOpen) {
             const targetEl = fm.querySelector(".worlds-portal-tray .btn.blue") ||
               document.getElementById("worldsTraySearchInputEl") ||
@@ -2929,13 +3176,19 @@
             const triggerBtn = fm.querySelector('button[onclick*="toggleWorldsTray"]');
             if (triggerBtn) jumpSpatialFocus(triggerBtn, false, "up");
           }
+        } else if (hadSpatialInBar) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
       function switchWorldsTrayTab(tab) {
-        const hadFocusInTray = Boolean(
-          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
-          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest(".worlds-portal-tray"))
+        const allowAuto = Boolean(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient());
+        const hadSpatialInTray = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          currentSpatialEl.closest &&
+          currentSpatialEl.closest("#floatingFilterMount")
         );
         state.worldsTrayTab = (tab === "collections" || tab === "themes") ? tab : "universes";
         const fm = document.getElementById("floatingFilterMount");
@@ -2943,10 +3196,13 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (hadFocusInTray && fm && typeof jumpSpatialFocus === "function") {
+        if (allowAuto && fm && typeof jumpSpatialFocus === "function") {
           const activeTabBtn = fm.querySelector(".worlds-portal-tray .worlds-portal-header .btn.blue") ||
             fm.querySelector(".worlds-portal-tray .worlds-portal-header .btn");
           if (activeTabBtn) jumpSpatialFocus(activeTabBtn, false);
+        } else if (hadSpatialInTray) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -2964,7 +3220,32 @@
         let p = clientCollectionSearchInflight.get(qKey);
         if (!p) {
           const colSearchUrl = API_BASE + "/collections?q=" + encodeURIComponent(cleanQ);
-          p = apiFetchJson(colSearchUrl).finally(() => {
+          const hasLocalColSearch = Boolean(
+            typeof hasLocalTmdbApiKeyClient === "function" &&
+            hasLocalTmdbApiKeyClient() &&
+            typeof fetchLocalTmdbCollectionSearchFallbackClient === "function"
+          );
+          const useDirectColSearch = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient()
+          );
+          p = (async () => {
+            if (useDirectColSearch && hasLocalColSearch) {
+              const localR = await fetchLocalTmdbCollectionSearchFallbackClient(cleanQ).catch(() => null);
+              if (localR && localR.ok !== false) return localR;
+            }
+            try {
+              const srvR = await apiFetchJson(colSearchUrl);
+              if (srvR && srvR.ok !== false) return srvR;
+            } catch (err) {
+              if (!hasLocalColSearch) throw err;
+            }
+            if (hasLocalColSearch) {
+              const localR = await fetchLocalTmdbCollectionSearchFallbackClient(cleanQ).catch(() => null);
+              if (localR && localR.ok !== false) return localR;
+            }
+            return { ok: true, results: [] };
+          })().finally(() => {
             clientCollectionSearchInflight.delete(qKey);
           });
           clientCollectionSearchInflight.set(qKey, p);
@@ -2991,7 +3272,12 @@
           clearBtn.style.display = state.worldsTrayQuery.trim().length > 0 ? "inline-flex" : "none";
         }
         const gridEl = document.getElementById("worldsPortalGridMount");
-        if (gridEl) gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
+        if (gridEl) {
+          gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+        }
         if (worldsTraySearchTimer) {
           clearTimeout(worldsTraySearchTimer);
           worldsTraySearchTimer = null;
@@ -3002,7 +3288,12 @@
           if (cachedCol && (Date.now() - cachedCol.ts) < 600000 && Array.isArray(cachedCol.data?.results)) {
             state.worldsTrayRemoteCols = cachedCol.data.results.slice(0, 12);
             const gFast = document.getElementById("worldsPortalGridMount");
-            if (gFast) gFast.innerHTML = buildWorldsPortalCardsOnlyHtml();
+            if (gFast) {
+              gFast.innerHTML = buildWorldsPortalCardsOnlyHtml();
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+                invalidateSpatialVisibleFocusablesCache();
+              }
+            }
             return;
           }
           worldsTraySearchTimer = setTimeout(async () => {
@@ -3014,7 +3305,12 @@
               if (r && Array.isArray(r.results)) {
                 state.worldsTrayRemoteCols = r.results.slice(0, 12);
                 const g2 = document.getElementById("worldsPortalGridMount");
-                if (g2) g2.innerHTML = buildWorldsPortalCardsOnlyHtml();
+                if (g2) {
+                  g2.innerHTML = buildWorldsPortalCardsOnlyHtml();
+                  if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+                    invalidateSpatialVisibleFocusablesCache();
+                  }
+                }
               }
             } catch (e) {}
           }, 260);
@@ -3024,8 +3320,11 @@
       }
 
       function clearWorldsTraySearchClient() {
+        const spatialWasOnClearBtn = Boolean(
+          typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "worldsSearchClearBtn"
+        );
         const wasOnClearBtn = Boolean(
-          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "worldsSearchClearBtn") ||
+          spatialWasOnClearBtn ||
           (document.activeElement && document.activeElement.id === "worldsSearchClearBtn")
         );
         worldsTraySearchSeq++;
@@ -3048,8 +3347,11 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (wasOnClearBtn && inp && typeof jumpSpatialFocus === "function") {
+        if (wasOnClearBtn && inp && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(inp, false, "left");
+        } else if (spatialWasOnClearBtn) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -3157,13 +3459,13 @@
         return '<div class="worlds-portal-tray">' +
           '<div class="worlds-portal-header">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-              '<button type="button" class="btn ' + (isUnisTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Universen (' + uniCount + ')</button>' +
-              '<button type="button" class="btn ' + (isThemesTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + themeCount + ')</button>' +
-              '<button type="button" class="btn ' + (isColsTab ? 'blue' : '') + '" onclick="switchWorldsTrayTab(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filmreihen (' + (FEATURED_COLLECTIONS_CLIENT ? FEATURED_COLLECTIONS_CLIENT.length : 0) + '+)</button>' +
+              '<button type="button" class="btn ' + (isUnisTab ? 'blue' : '') + '" aria-pressed="' + (isUnisTab ? 'true' : 'false') + '" onclick="switchWorldsTrayTab(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Universen (' + uniCount + ')</button>' +
+              '<button type="button" class="btn ' + (isThemesTab ? 'blue' : '') + '" aria-pressed="' + (isThemesTab ? 'true' : 'false') + '" onclick="switchWorldsTrayTab(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + themeCount + ')</button>' +
+              '<button type="button" class="btn ' + (isColsTab ? 'blue' : '') + '" aria-pressed="' + (isColsTab ? 'true' : 'false') + '" onclick="switchWorldsTrayTab(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filmreihen (' + (FEATURED_COLLECTIONS_CLIENT ? FEATURED_COLLECTIONS_CLIENT.length : 0) + '+)</button>' +
             '</div>' +
             '<div style="position:relative;flex:1 1 180px;min-width:150px;display:flex;align-items:center">' +
-              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" placeholder="Welt, Thema oder Reihe suchen (z.B. Weihnachten, Parodie, Marvel)..." />' +
-              '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:var(--text);font-size:11px;cursor:pointer">✕</button>' +
+              '<input id="worldsTraySearchInputEl" type="text" class="worlds-search-input" style="width:100%;padding-right:28px" aria-label="Welt, Thema oder Filmreihe suchen" value="' + esc(state.worldsTrayQuery || '') + '" oninput="onWorldsTraySearchInput(this.value)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearWorldsTraySearchClient();}else if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const firstCard=document.querySelector(\\'#worldsPortalGridMount .world-portal-card\\');if(firstCard&&typeof jumpSpatialFocus===\\'function\\'&&typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()){jumpSpatialFocus(firstCard,true,\\'down\\');}else{this.blur();}}" placeholder="Welt, Thema oder Reihe suchen (z.B. Weihnachten, Parodie, Marvel)..." />' +
+              '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" aria-label="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:var(--text);font-size:11px;cursor:pointer">✕</button>' +
             '</div>' +
             '<div style="display:flex;gap:8px;align-items:center">' +
               '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : (isThemesTab ? 'themes' : 'universes')) + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
@@ -3441,12 +3743,29 @@
             cols = clientFranchisesHubCache.cols;
             unis = clientFranchisesHubCache.unis;
           } else {
-            const [colsRes, unisRes] = await Promise.all([
-              apiFetchJson(API_BASE + "/collections"),
-              apiFetchJson(API_BASE + "/universes")
-            ]);
-            cols = colsRes.collections || [];
-            unis = unisRes.universes || [];
+            const localBootCols = Array.isArray(FEATURED_COLLECTIONS_CLIENT) ? FEATURED_COLLECTIONS_CLIENT : [];
+            const localBootUnis = Array.isArray(CINEMATIC_UNIVERSES_CLIENT) ? CINEMATIC_UNIVERSES_CLIENT : [];
+            const preferBootHub = Boolean(
+              (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+              window._tpLastWorkerOffline === true ||
+              (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient())
+            );
+            if (preferBootHub && (localBootCols.length > 0 || localBootUnis.length > 0)) {
+              cols = localBootCols;
+              unis = localBootUnis;
+            } else {
+              try {
+                const [colsRes, unisRes] = await Promise.all([
+                  apiFetchJson(API_BASE + "/collections"),
+                  apiFetchJson(API_BASE + "/universes")
+                ]);
+                cols = (colsRes && Array.isArray(colsRes.collections) && colsRes.collections.length > 0) ? colsRes.collections : localBootCols;
+                unis = (unisRes && Array.isArray(unisRes.universes) && unisRes.universes.length > 0) ? unisRes.universes : localBootUnis;
+              } catch (_hubErr) {
+                cols = localBootCols;
+                unis = localBootUnis;
+              }
+            }
             if (cols.length > 0 || unis.length > 0) {
               clientFranchisesHubCache = { cols, unis };
             }
@@ -3463,7 +3782,7 @@
           const colGenres = ["all", ...Array.from(new Set(cols.map(c => c && c.genre).filter(Boolean)))];
 
           const renderWorldCard = (u, badgeText) =>
-            '<div class="panel-box f-pill neutral" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+            '<div class="panel-box f-pill neutral" role="button" tabindex="0" style="cursor:pointer;margin-bottom:0;display:block;border-radius:10px;padding:12px" onclick="openUniverseView(\\'' + escJs(u.id) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openUniverseView(\\'' + escJs(u.id) + '\\');}">' +
               '<div style="font-size:14px;font-weight:800;margin-bottom:4px;display:flex;align-items:center;justify-content:space-between;gap:7px">' +
                 '<span style="display:inline-flex;align-items:center;gap:7px">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico") + '<span>' + esc(u.name) + '</span></span>' +
                 '<span style="font-size:10px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(56,189,248,0.14);color:#7dd3fc;flex-shrink:0">' + esc(badgeText) + '</span>' +
@@ -3475,21 +3794,21 @@
             '<div class="section-title tp-view-header">' +
               '<span class="tp-view-header-title"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span>Welten, Themen &amp; Filmreihen entdecken</span></span>' +
               '<div class="tp-view-header-actions">' +
-                '<button type="button" class="btn ' + (isUni ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Filmuniversen (' + onlyUnis.length + ')</button>' +
-                '<button type="button" class="btn ' + (isThemes ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + onlyThemes.length + ')</button>' +
-                '<button type="button" class="btn ' + (isCols ? 'active blue' : '') + '" onclick="loadFranchisesHub(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Filmreihen (' + cols.length + ')</button>' +
+                '<button type="button" class="btn ' + (isUni ? 'active blue' : '') + '" aria-pressed="' + (isUni ? 'true' : 'false') + '" onclick="loadFranchisesHub(\\'universes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Filmuniversen (' + onlyUnis.length + ')</button>' +
+                '<button type="button" class="btn ' + (isThemes ? 'active blue' : '') + '" aria-pressed="' + (isThemes ? 'true' : 'false') + '" onclick="loadFranchisesHub(\\'themes\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/></svg>Themenwelten (' + onlyThemes.length + ')</button>' +
+                '<button type="button" class="btn ' + (isCols ? 'active blue' : '') + '" aria-pressed="' + (isCols ? 'true' : 'false') + '" onclick="loadFranchisesHub(\\'collections\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Filmreihen (' + cols.length + ')</button>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="goHome()" title="Ansicht schließen · Zurück zum Katalog" aria-label="Ansicht schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
             '</div>' +
             (isCols ? (
               '<div class="floating-filter-bar" style="display:flex;gap:8px;margin-bottom:8px;padding:8px 12px;align-items:center">' +
-                '<input id="colSearchInput" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="Filmreihe filtern oder live bei TMDb suchen (z.B. Scary Movie, Saw, Matrix, John Wick)..." oninput="onColHubSearchInputClient(this.value)" onkeydown="if(event.key===\\'Enter\\')searchCollectionsInHub()" />' +
+                '<input id="colSearchInput" type="search" inputmode="search" autocomplete="off" aria-label="Filmreihe filtern oder suchen" class="tma-input" style="flex:1;padding:7px 12px;border-radius:8px;font-size:12.5px" placeholder="Filmreihe filtern oder live bei TMDb suchen (z.B. Scary Movie, Saw, Matrix, John Wick)..." oninput="onColHubSearchInputClient(this.value)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();searchCollectionsInHub();}else if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\\'\\';onColHubSearchInputClient(\\'\\');}" />' +
                 '<button class="btn blue" onclick="searchCollectionsInHub()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>TMDb-Suche</button>' +
               '</div>' +
               '<div id="colGenreFilterRow" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding:0 4px">' +
                 colGenres.map(g => {
                   const isAct = (state.franchiseColGenre || "all") === g;
-                  return '<button type="button" class="btn ' + (isAct ? 'active blue' : '') + '" data-genre="' + esc(g) + '" style="font-size:11.5px;padding:5px 10px" onclick="setFranchiseColGenreFilterClient(\\'' + escJs(g) + '\\')">' + esc(g === "all" ? ("Alle (" + cols.length + ")") : g) + '</button>';
+                  return '<button type="button" class="btn ' + (isAct ? 'active blue' : '') + '" aria-pressed="' + (isAct ? 'true' : 'false') + '" data-genre="' + esc(g) + '" style="font-size:11.5px;padding:5px 10px" onclick="setFranchiseColGenreFilterClient(\\'' + escJs(g) + '\\')">' + esc(g === "all" ? ("Alle (" + cols.length + ")") : g) + '</button>';
                 }).join("") +
               '</div>' +
               '<div id="colHubGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;padding:4px">' +
@@ -3505,9 +3824,14 @@
               '</div>'
             )) +
           '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           const firstHubOption = root.querySelector("#colHubGrid .btn, #uniHubGrid .f-pill");
-          if (firstHubOption && typeof jumpSpatialFocus === "function") {
+          if (firstHubOption && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(firstHubOption, false);
+          } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
           }
         } finally {
           if (myReqSeq === catalogViewReqSeq && !hasCachedHub) setBusyState(false);
@@ -3524,28 +3848,32 @@
         const isFresh = Boolean(cached && (Date.now() - cached.ts) < 600000);
         const colSearchUrl = API_BASE + "/collections?q=" + encodeURIComponent(q);
         const isInstant = isFresh || (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(colSearchUrl));
+        const myColSearchSeq = (window._colHubSearchReqSeq = (window._colHubSearchReqSeq || 0) + 1);
         if (!isInstant) {
           setBusyState(true, '🔍 Suche Filmreihe "' + q + '"...');
         }
         try {
           const r = await fetchCollectionSearchCachedClient(q);
+          if (window._colHubSearchReqSeq !== myColSearchSeq) return;
           const grid = document.getElementById("colHubGrid");
           if (!grid) return;
           const list = r?.results || [];
           if (list.length === 0) {
             grid.innerHTML = '<div class="panel-box">Keine Filmreihen zu "' + esc(q) + '" gefunden.</div>';
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             return;
           }
           grid.innerHTML = list
             .filter(c => c && Number.isFinite(Number(c.id)) && Number(c.id) > 0)
-            .map(c => '<button class="btn" style="padding:9px 12px;font-size:12.5px" onclick="openCollectionView(' + Number(c.id) + ')">🍿 ' + esc(c.name) + '</button>')
+            .map(c => '<button type="button" class="btn" style="padding:9px 12px;font-size:12.5px" onclick="openCollectionView(' + Number(c.id) + ')">🍿 ' + esc(c.name) + '</button>')
             .join("");
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           const firstColBtn = grid.querySelector(".btn");
-          if (firstColBtn && typeof jumpSpatialFocus === "function") {
+          if (firstColBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(firstColBtn, true);
           }
         } finally {
-          if (!isInstant) setBusyState(false);
+          if (!isInstant && window._colHubSearchReqSeq === myColSearchSeq) setBusyState(false);
         }
       }
 
@@ -3568,9 +3896,27 @@
       async function fetchCollectionDetailCanonicalClient(colId) {
         const info = getCanonicalCollectionCacheInfoClient(colId);
         if (info.isFresh && info.cached) return info.cached;
+        const hasLocalTmdbCol = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient() && typeof fetchLocalTmdbCollectionFallbackClient === "function");
+        const useDirectCol = Boolean(typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient());
         let p = clientCollectionDetailInflight.get(info.key);
         if (!p) {
-          p = apiFetchJson(info.url).finally(() => {
+          p = (async () => {
+            if (useDirectCol && hasLocalTmdbCol) {
+              const localCol = await fetchLocalTmdbCollectionFallbackClient(colId).catch(() => null);
+              if (localCol && localCol.ok !== false) return localCol;
+            }
+            try {
+              const srvCol = await apiFetchJson(info.url);
+              if (srvCol && srvCol.ok !== false) return srvCol;
+            } catch (err) {
+              if (!hasLocalTmdbCol) throw err;
+            }
+            if (hasLocalTmdbCol) {
+              const localCol = await fetchLocalTmdbCollectionFallbackClient(colId).catch(() => null);
+              if (localCol && localCol.ok !== false) return localCol;
+            }
+            throw new Error("COLLECTION_UNAVAILABLE");
+          })().finally(() => {
             clientCollectionDetailInflight.delete(info.key);
           });
           clientCollectionDetailInflight.set(info.key, p);
@@ -3606,9 +3952,27 @@
       async function fetchUniverseDetailCanonicalClient(uniId) {
         const info = getCanonicalUniverseCacheInfoClient(uniId);
         if (info.isFresh && info.cached) return info.cached;
+        const hasLocalTmdbUni = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient() && typeof fetchLocalTmdbUniverseFallbackClient === "function");
+        const useDirectUni = Boolean(typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient());
         let p = clientUniverseDetailInflight.get(info.key);
         if (!p) {
-          p = apiFetchJson(info.url).finally(() => {
+          p = (async () => {
+            if (useDirectUni && hasLocalTmdbUni) {
+              const localUni = await fetchLocalTmdbUniverseFallbackClient(uniId).catch(() => null);
+              if (localUni && localUni.ok !== false) return localUni;
+            }
+            try {
+              const srvUni = await apiFetchJson(info.url);
+              if (srvUni && srvUni.ok !== false) return srvUni;
+            } catch (err) {
+              if (!hasLocalTmdbUni) throw err;
+            }
+            if (hasLocalTmdbUni) {
+              const localUni = await fetchLocalTmdbUniverseFallbackClient(uniId).catch(() => null);
+              if (localUni && localUni.ok !== false) return localUni;
+            }
+            throw new Error("UNIVERSE_UNAVAILABLE");
+          })().finally(() => {
             clientUniverseDetailInflight.delete(info.key);
           });
           clientUniverseDetailInflight.set(info.key, p);
@@ -5658,6 +6022,9 @@
         ].find(isStageBtnVis) || null;
         if (trBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           jumpSpatialFocus(trBtn, false);
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && stageEl.contains(currentSpatialEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
       }
 
@@ -5964,7 +6331,16 @@
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         personSpotlightReqSeq++;
         const root = document.getElementById("personSpotlightOverlayRoot");
+        const spatialWasInSpotlight = Boolean(
+          root &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          root.contains(currentSpatialEl)
+        );
         if (root) root.innerHTML = "";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         const returnEl = window._tpPersonSpotlightReturnEl || null;
         window._tpPersonSpotlightReturnEl = null;
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
@@ -5982,8 +6358,14 @@
               : (document.getElementById("searchInput") || null);
             if (fallbackEl && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackEl))) {
               jumpSpatialFocus(fallbackEl, true);
+            } else if (spatialWasInSpotlight) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
             }
           }
+        } else if (spatialWasInSpotlight) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -6159,7 +6541,7 @@
         activePersonSpotlightFilter = "all";
 
         root.innerHTML = '<div class="person-spotlight-backdrop" onclick="if(event.target===this)closePersonSpotlightOverlayClient(event)">' +
-          '<div class="person-spotlight-card" role="dialog" aria-label="' + esc(cleanName) + '">' +
+          '<div class="person-spotlight-card" role="dialog" aria-modal="true" aria-label="' + esc(cleanName) + '">' +
             '<div class="person-spotlight-header">' +
               '<div class="person-spotlight-profile">' +
                 '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" referrerpolicy="no-referrer" />' +
@@ -6187,6 +6569,9 @@
           '</div>' +
         '</div>';
 
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const initSpotlightFocusEl = root.querySelector(".detail-btn-glass, .tp-close-btn");
           if (initSpotlightFocusEl) {
@@ -6232,7 +6617,20 @@
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
-          if (isZeroWorkerSpotlight || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+          const hasLocalTmdbSpotlight = Boolean(
+            typeof hasLocalTmdbApiKeyClient === "function" &&
+            hasLocalTmdbApiKeyClient() &&
+            typeof fetchLocalTmdbPersonCreditsFallbackClient === "function"
+          );
+          const isOfflineSpotlight = Boolean(
+            isZeroWorkerSpotlight ||
+            window._tpServerDetailsUnavailable ||
+            window._tpLastWorkerOffline ||
+            (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
+            state._v1OnlyDiscoverMode ||
+            state._v1OnlySearchMode
+          );
+          if (isOfflineSpotlight && !hasLocalTmdbSpotlight) {
             if (reqSeq !== personSpotlightReqSeq) return;
             activePersonSpotlightItemsCache = buildLocalV1PersonItemsClient(cleanName);
             renderPersonSpotlightGridCardsClient("all");
@@ -6249,10 +6647,23 @@
           } else {
             let inflightP = clientPersonSpotlightInflight.get(pCacheKey);
             if (!inflightP) {
-              const url = API_BASE + "/search?" +
-                (personId ? ("personId=" + encodeURIComponent(personId)) : ("scope=person&q=" + encodeURIComponent(cleanName))) +
-                "&bypass=1&sort=pop_desc";
-              inflightP = apiFetchJson(url).finally(() => {
+              const fetchSpotlightTask = async () => {
+                if (isOfflineSpotlight && hasLocalTmdbSpotlight) {
+                  return await fetchLocalTmdbPersonCreditsFallbackClient(personId, cleanName);
+                }
+                const url = API_BASE + "/search?" +
+                  (personId ? ("personId=" + encodeURIComponent(personId)) : ("scope=person&q=" + encodeURIComponent(cleanName))) +
+                  "&bypass=1&sort=pop_desc";
+                try {
+                  const srvRes = await apiFetchJson(url);
+                  if (srvRes && srvRes.ok !== false) return srvRes;
+                } catch (_srvSpotErr) {}
+                if (hasLocalTmdbSpotlight) {
+                  return await fetchLocalTmdbPersonCreditsFallbackClient(personId, cleanName);
+                }
+                throw new Error("PERSON_SPOTLIGHT_UNAVAILABLE");
+              };
+              inflightP = fetchSpotlightTask().finally(() => {
                 clientPersonSpotlightInflight.delete(pCacheKey);
               });
               clientPersonSpotlightInflight.set(pCacheKey, inflightP);
@@ -6265,6 +6676,8 @@
                 if (oldestPk !== undefined) window._clientPersonSpotlightCache.delete(oldestPk);
               }
               window._clientPersonSpotlightCache.set(pCacheKey, { ts: Date.now(), data: res });
+            } else {
+              throw new Error("PERSON_SPOTLIGHT_UNAVAILABLE");
             }
           }
           if (reqSeq !== personSpotlightReqSeq) return;
@@ -6408,8 +6821,23 @@
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
+          const hasLocalTmdbSimilar = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
           if (isZeroWorkerSimilar || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
-            items = buildLocalV1SimilarItemsClient();
+            if (hasLocalTmdbSimilar && typeof fetchLocalTmdbSimilarFallbackClient === "function") {
+              try {
+                const localSim = await fetchLocalTmdbSimilarFallbackClient(type, id);
+                if (!state.activeDetails || String(state.activeDetails.id) !== String(id)) return;
+                if (localSim && Array.isArray(localSim.items) && localSim.items.length > 0) {
+                  items = localSim.items;
+                  if (state.settings?.onlyVipStreams) {
+                    items = items.filter(it => it && Boolean(it.vipQuality || it.hasVipStream));
+                  }
+                }
+              } catch (_localSimErr) {}
+            }
+            if (items.length === 0) {
+              items = buildLocalV1SimilarItemsClient();
+            }
           } else {
             const r = typeof fetchSimilarDedupClient === "function"
               ? await fetchSimilarDedupClient(type, id, onlyVipFlag)
@@ -6473,12 +6901,15 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
-        if (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+        const hasLocalTmdbCol = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        if (!hasLocalTmdbCol && (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
           if (wrap) wrap.style.display = "none";
           return;
         }
         try {
-          const r = await fetchCollectionDetailCanonicalClient(colId);
+          const r = (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) && hasLocalTmdbCol && typeof fetchLocalTmdbCollectionFallbackClient === "function"
+            ? await fetchLocalTmdbCollectionFallbackClient(colId)
+            : await fetchCollectionDetailCanonicalClient(colId);
           if (!state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId)) return;
           const items = Array.isArray(r?.items) ? r.items : [];
           if (items.length <= 1) {
@@ -8199,6 +8630,7 @@
             document.getElementById("tpWebCodecHintOverlay") ||
             document.getElementById("tpMtprotoLoginModalOverlay") ||
             document.getElementById("tpEmergencyVaultConfigOverlay") ||
+            document.getElementById("tpLocalTmdbFallbackOverlay") ||
             document.getElementById("tpSecureContextGuardModal") ||
             document.getElementById("tpBotNotStartedModal") ||
             document.getElementById("tpVaultOpenBrowserModal") ||
@@ -8216,7 +8648,7 @@
           } else {
             const inp = document.getElementById("searchInput");
             if (inp) {
-              if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(inp, false);
+              if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(inp, false);
               inp.focus({ preventScroll: true });
               if (typeof inp.select === "function") inp.select();
             }

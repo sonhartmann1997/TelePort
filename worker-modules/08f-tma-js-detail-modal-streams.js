@@ -820,6 +820,9 @@
           resetDetailCurtainStateClient(true);
         }
         m.innerHTML = detailStageHtml;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (backdropW1280 || portraitBg) {
           applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
         }
@@ -913,6 +916,7 @@
           drawerEl.removeAttribute("data-focus-group-active");
           drawerEl.classList.remove("is-focus-group-active");
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof invalidateSpatialTickRectCache === "function") invalidateSpatialTickRectCache();
         if (nextActive) {
           const isPillVis = (p) => typeof window.isSpatialElTrulyVisibleClient === "function"
@@ -930,7 +934,7 @@
           return false;
         }
         syncDetailFocusBoxHintClient(null);
-        if (restoreBoxFocus && typeof jumpSpatialFocus === "function") {
+        if (restoreBoxFocus && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(drawerEl, false, "up");
           return true;
         }
@@ -940,6 +944,9 @@
 
       function onDetailInfoFocusBoxClickClient(ev) {
         if (ev && ev.target && ev.target.closest && ev.target.closest(".detail-credit-pill")) {
+          return;
+        }
+        if (ev && ev.detail > 0 && typeof shouldUseAutoSpatialFocusClient === "function" && !shouldUseAutoSpatialFocusClient()) {
           return;
         }
         const drawerEl = document.getElementById("detailCreditsDrawerEl");
@@ -1178,15 +1185,26 @@
           setBusyState(true, "⏳ Lade Details...");
         }
 
-        // Reine V1-Datenbank oder 0-Worker-Offline-Modus ohne Server-Klartext/TMDB: Sofort fertig ohne unnötige Server-Wartezeit!
+        // Reine V1-Datenbank oder 0-Worker-Offline-Modus ohne Server-Klartext/TMDB:
+        // Falls ein lokaler TMDB-Fallback-Key hinterlegt ist, laden wir die vollständigen TMDB-Details direkt im Browser nach!
         const isZeroWorkerEnvOpen = Boolean(
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
             window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
-        if (!hasValidCache && ((v1ImmediateDetail && (isZeroWorkerEnvOpen || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) || (isZeroWorkerEnvOpen && seedItem))) {
+        const isOfflineOrServerUnavailableOpen = Boolean(
+          isZeroWorkerEnvOpen || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode
+        );
+        const hasLocalTmdbOpen = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        if (!hasValidCache && !hasLocalTmdbOpen && ((v1ImmediateDetail && isOfflineOrServerUnavailableOpen) || (isZeroWorkerEnvOpen && seedItem))) {
           const resolvedOfflineDetailId = (v1ImmediateDetail && v1ImmediateDetail.id) || (seedItem && seedItem.id) || id;
+          if (typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+            maybePromptLocalTmdbFallbackModalClient({
+              reason: isZeroWorkerEnvOpen ? "offline" : "worker_unavailable",
+              onSaved: () => openDetails(type, id, autoOpenTrailer, preTitle, prePoster, forceSeasonNum)
+            });
+          }
           if (window._pendingModalAdminAction === "poster") {
             window._pendingModalAdminAction = null;
             toggleModalPosterPicker(type, resolvedOfflineDetailId);
@@ -1198,21 +1216,45 @@
         }
 
         try {
-          const d = hasValidCache
-            ? cachedEntry.data
-            : (typeof fetchMediaDetailsDedupClient === "function"
+          let d = null;
+          const useDirectLocalOpen = Boolean(
+            isOfflineOrServerUnavailableOpen ||
+            (typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient())
+          );
+          if (hasValidCache) {
+            d = cachedEntry.data;
+          } else if (useDirectLocalOpen && hasLocalTmdbOpen && typeof fetchLocalTmdbDetailsFallbackClient === "function") {
+            d = await fetchLocalTmdbDetailsFallbackClient(type, id);
+            if ((!d || d.ok === false) && !isOfflineOrServerUnavailableOpen && window._tpLastWorkerOffline !== true) {
+              d = typeof fetchMediaDetailsDedupClient === "function"
                 ? await fetchMediaDetailsDedupClient(type, id)
-                : await apiFetchJson(API_BASE + "/details?type=" + type + "&id=" + encodeURIComponent(id)));
+                : await apiFetchJson(API_BASE + "/details?type=" + type + "&id=" + encodeURIComponent(id));
+            }
+          } else {
+            d = typeof fetchMediaDetailsDedupClient === "function"
+              ? await fetchMediaDetailsDedupClient(type, id)
+              : await apiFetchJson(API_BASE + "/details?type=" + type + "&id=" + encodeURIComponent(id));
+          }
           if (!d || d.ok === false) {
             throw new Error(d?.error || "Titeldetails konnten nicht geladen werden.");
           }
           if (!d.backdrop_path && v1ImmediateBackdrop) d.backdrop_path = v1ImmediateBackdrop;
           if (!d.poster_path && v1ImmediatePoster) d.poster_path = v1ImmediatePoster;
-          if (v1ImmediateDetail && v1ImmediateDetail.episodes_index && !d.episodes_index) {
-            d.episodes_index = v1ImmediateDetail.episodes_index;
-          }
-          if (v1ImmediateDetail && v1ImmediateDetail.seasonCounts) {
-            d.seasonCounts = { ...v1ImmediateDetail.seasonCounts, ...(d.seasonCounts || {}) };
+          if (v1ImmediateDetail) {
+            if (!d.media_id && v1ImmediateDetail.media_id) d.media_id = v1ImmediateDetail.media_id;
+            if (!d._tpV1MediaId && v1ImmediateDetail._tpV1MediaId) d._tpV1MediaId = v1ImmediateDetail._tpV1MediaId;
+            if (!d.vipQuality && v1ImmediateDetail.vipQuality) d.vipQuality = v1ImmediateDetail.vipQuality;
+            if (!d.vipStreamCount && v1ImmediateDetail.vipStreamCount) d.vipStreamCount = v1ImmediateDetail.vipStreamCount;
+            if (type === "s" && v1ImmediateDetail.firstVipSeason && !d.firstVipSeason) d.firstVipSeason = v1ImmediateDetail.firstVipSeason;
+            if (type === "m" && (!Array.isArray(d.files) || d.files.length === 0) && Array.isArray(v1ImmediateDetail.files) && v1ImmediateDetail.files.length > 0) {
+              d.files = v1ImmediateDetail.files;
+            }
+            if (v1ImmediateDetail.episodes_index && !d.episodes_index) {
+              d.episodes_index = v1ImmediateDetail.episodes_index;
+            }
+            if (v1ImmediateDetail.seasonCounts) {
+              d.seasonCounts = { ...v1ImmediateDetail.seasonCounts, ...(d.seasonCounts || {}) };
+            }
           }
           if (!hasValidCache) {
             if (typeof setLruMapEntryClient === "function") {
@@ -1286,6 +1328,12 @@
             }
           } else if (reqSeq === activeDetailReqSeq && !seedItem) {
             showHudToast("⚠️ Details konnten nicht geladen werden: " + (err?.message || "Server nicht erreichbar."));
+          }
+          if (reqSeq === activeDetailReqSeq && !hasLocalTmdbOpen && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+            maybePromptLocalTmdbFallbackModalClient({
+              reason: /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr) ? "server_missing" : "offline",
+              onSaved: () => openDetails(type, id, autoOpenTrailer, preTitle, prePoster, forceSeasonNum)
+            });
           }
         } finally {
           if (reqSeq === activeDetailReqSeq) {
@@ -1669,12 +1717,16 @@
         const box = document.getElementById("modalPosterPickerBox");
         if (!box) return;
         if (box.style.display === "block") {
+          const focusWasInBox = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl));
           modalPosterPickerReqSeq++;
           box.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           const moreBtnClose = document.getElementById("modalMoreActionsBtn");
           if (moreBtnClose && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(moreBtnClose, false, "up");
+          } else if (focusWasInBox) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
           return;
         }
@@ -1724,7 +1776,7 @@
               '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="if(typeof closeOpenDetailSubPanelClient===\\'function\\'){closeOpenDetailSubPanelClient();}else{document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\';}" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-              '<input id="customPosterUrlInp" class="tma-input" placeholder="Eigene Bild-URL (https://...jpg/png) oder TMDb /path.jpg" style="flex:1;min-width:210px;padding:6px 9px;border-color:rgba(168,85,247,0.4);font-size:12px" />' +
+              '<input id="customPosterUrlInp" class="tma-input" aria-label="Eigene Cover-Bild-URL" placeholder="Eigene Bild-URL (https://...jpg/png) oder TMDb /path.jpg" style="flex:1;min-width:210px;padding:6px 9px;border-color:rgba(168,85,247,0.4);font-size:12px" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();applyCustomModalPoster(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ');}" />' +
               '<button type="button" class="btn purple" onclick="applyCustomModalPoster(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("save", "ui-ico-sm") + 'URL als Cover speichern</button>' +
             '</div>' +
             (posters.length > 0 ? (
@@ -1829,11 +1881,16 @@
         const box = document.getElementById("modalRemapMediaBox");
         if (!box) return;
         if (box.style.display === "block") {
+          const focusWasInBox = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl));
+          if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
           box.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           const moreBtnClose = document.getElementById("modalMoreActionsBtn");
           if (moreBtnClose && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(moreBtnClose, false, "up");
+          } else if (focusWasInBox) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
           return;
         }
@@ -1940,7 +1997,7 @@
           activeSourceBannerHtml +
           filesMetaHtml +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
-            '<input id="modalRemapSearchInp" class="tma-input" value="' + esc(origSeedQuery) + '" placeholder="Suchbegriff oder TMDb-ID (z.B. Zur See, Pippi Langstrumpf, tmdb:40964)..." style="flex:1;min-width:190px;padding:6px 9px;font-size:12px" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ');}" />' +
+            '<input id="modalRemapSearchInp" class="tma-input" value="' + esc(origSeedQuery) + '" placeholder="Suchbegriff oder TMDb-ID (z.B. Zur See, Pippi Langstrumpf, tmdb:40964)..." style="flex:1;min-width:190px;padding:6px 9px;font-size:12px" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ');}" />' +
             '<select id="modalRemapTypeSel" class="tma-select" style="padding:6px 8px;font-size:12px">' +
               '<option value="">Alle (Film & Serie)</option>' +
               '<option value="m">Nur Filme</option>' +
@@ -2337,6 +2394,9 @@
             const nextChip = document.getElementById("detailDeliveryChipBtn");
             if (nextChip) jumpSpatialFocus(nextChip, false);
           }
+        } else if ((prevFocusId || prevWasChip) && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
       }
 
@@ -2419,6 +2479,9 @@
           const chipBtn = document.getElementById("detailDeliveryChipBtn");
           if (chipBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(chipBtn, false, "up");
+          } else if (focusWasInPopover) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
         }
       }
@@ -3331,21 +3394,27 @@
         showHudToast("⚠️ " + cleanMsg);
         if (typeof document === "undefined") return;
         const existing = document.getElementById("tpWebCodecHintOverlay");
-        if (existing) existing.remove();
+        if (existing) {
+          if (typeof existing._tpCloseOverlay === "function") existing._tpCloseOverlay();
+          else existing.remove();
+        }
         const overlay = document.createElement("div");
         overlay.id = "tpWebCodecHintOverlay";
         overlay.className = "tp-overlay-backdrop";
         overlay.style.zIndex = "10060";
         overlay.setAttribute("role", "dialog");
         overlay.setAttribute("aria-modal", "true");
+        const headingText = "📺 Hinweis für Web-Player" + (mediaTitle ? (" · " + String(mediaTitle)) : "");
+        overlay.setAttribute("aria-label", headingText);
         const card = document.createElement("div");
         card.className = "tp-overlay-card is-warn";
         const header = document.createElement("div");
         header.className = "tp-overlay-header";
         const heading = document.createElement("div");
         heading.className = "tp-overlay-title";
-        heading.textContent = "📺 Hinweis für Web-Player" + (mediaTitle ? (" · " + String(mediaTitle)) : "");
+        heading.textContent = headingText;
         const headerCloseBtn = document.createElement("button");
+        headerCloseBtn.id = "tpWebCodecHintCloseBtn";
         headerCloseBtn.type = "button";
         headerCloseBtn.className = "btn close-slate tp-close-btn";
         headerCloseBtn.innerHTML = uiIcoClient("x", "ui-ico tp-close-ico");
@@ -3360,8 +3429,16 @@
         };
         const closeOverlay = () => {
           window.removeEventListener("keydown", onEsc);
+          const spatialWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlay.contains(currentSpatialEl));
           overlay.remove();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+          if (spatialWasIn && !(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          }
         };
+        overlay._tpCloseOverlay = closeOverlay;
         headerCloseBtn.addEventListener("click", closeOverlay);
         window.addEventListener("keydown", onEsc);
         header.appendChild(heading);
@@ -3385,6 +3462,8 @@
         overlay.appendChild(card);
         overlay.addEventListener("click", (ev) => { if (ev.target === overlay) closeOverlay(); });
         document.body.appendChild(overlay);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         try { closeBtn.focus({ preventScroll: true }); } catch (_e) {}
       }
 
@@ -4661,6 +4740,12 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        const spatialWasInAnyDrawer = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          currentSpatialEl.closest &&
+          currentSpatialEl.closest(".stream-row-drawer")
+        );
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           if (nextOpen && openedRowEl) {
             const drawerTarget =
@@ -4670,6 +4755,9 @@
           } else if (!nextOpen && btnEl) {
             jumpSpatialFocus(btnEl, false, "up");
           }
+        } else if (!nextOpen && spatialWasInAnyDrawer) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -4680,6 +4768,12 @@
         seasonOptionsOpenMap[sKey] = nextOpen;
         const drawerEl = document.getElementById("seasonOptionsDrawerEl");
         const btnEl = document.getElementById("seasonOptionsToggleBtn");
+        const spatialWasInDrawer = Boolean(
+          drawerEl &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          drawerEl.contains(currentSpatialEl)
+        );
         if (drawerEl) drawerEl.classList.toggle("is-open", nextOpen);
         if (btnEl) {
           btnEl.classList.toggle("is-open", nextOpen);
@@ -4699,6 +4793,9 @@
           } else if (!nextOpen && btnEl) {
             jumpSpatialFocus(btnEl, false, "up");
           }
+        } else if (!nextOpen && spatialWasInDrawer) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -5018,20 +5115,39 @@
         );
 
         let s = null;
+        const hasLocalTmdbSeason = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if (shouldFastPathPureV1Season) {
-          s = buildV1IndexedSeasonFallbackClient();
+          if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {
+            try {
+              const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, parsedSeasonNum);
+              if (localS && localS.ok !== false && Array.isArray(localS.episodes)) {
+                s = localS;
+              }
+            } catch (_localSeasonErr) {}
+          }
+          if (!s) {
+            s = buildV1IndexedSeasonFallbackClient();
+          }
         } else if (isZeroWorkerSeason) {
           const cachedOfflineSeason = (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map)
             ? (clientSeasonCache.get(seriesId + "_" + parsedSeasonNum + "_vip")?.data || clientSeasonCache.get(seriesId + "_" + parsedSeasonNum + "_std")?.data || null)
             : null;
           if (cachedOfflineSeason) {
             s = cachedOfflineSeason;
-          } else {
+          } else if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {
+            try {
+              const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, parsedSeasonNum);
+              if (localS && localS.ok !== false && Array.isArray(localS.episodes)) {
+                s = localS;
+              }
+            } catch (_localSeasonErr) {}
+          }
+          if (!s) {
             const offBox = document.getElementById("seasonBox");
             if (offBox) {
               offBox.dataset.renderedSeasonKey = "";
               offBox.dataset.renderedSeasonSource = "";
-              offBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">📴 Offline-Modus aktiv</div><p style="font-size:12px;color:var(--muted);margin:4px 0 0">Für diese Staffel sind im lokalen 0-Worker-Katalog noch keine Episodendaten hinterlegt.</p></div>';
+              offBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">📴 Offline-Modus aktiv</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">Für diese Staffel sind im lokalen 0-Worker-Katalog noch keine Episodendaten hinterlegt.</p><button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button></div>';
             }
             return;
           }
@@ -5043,19 +5159,27 @@
           } catch (err) {
             if (seasonReqSeq !== activeSeasonReqSeq) return;
             if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
-            if (v1SeasonHit && v1SeasonHit.entry) {
+            if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {
+              try {
+                const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, parsedSeasonNum);
+                if (localS && localS.ok !== false && Array.isArray(localS.episodes)) {
+                  s = localS;
+                }
+              } catch (_localSeasonErr) {}
+            }
+            if (!s && v1SeasonHit && v1SeasonHit.entry) {
               const errStatus = Number(err?.httpStatus || 0);
               const errMsgStr = String(err?.message || "");
               if ((errStatus === 404 || errStatus === 501) && (state._v1OnlyDiscoverMode || state._v1OnlySearchMode || /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr))) {
                 window._tpServerDetailsUnavailable = true;
               }
               s = buildV1IndexedSeasonFallbackClient();
-            } else {
+            } else if (!s) {
               const errBox = document.getElementById("seasonBox");
               if (errBox) {
                 errBox.dataset.renderedSeasonKey = "";
                 errBox.dataset.renderedSeasonSource = "";
-                errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+                errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>';
               }
               return;
             }
@@ -5073,7 +5197,7 @@
           } else {
             box.dataset.renderedSeasonKey = "";
             box.dataset.renderedSeasonSource = "";
-            box.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(s?.error || "Keine Episoden-Daten empfangen.") + '</p><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button></div>';
+            box.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(s?.error || "Keine Episoden-Daten empfangen.") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>';
             return;
           }
         }

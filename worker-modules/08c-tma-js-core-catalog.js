@@ -32,6 +32,7 @@
             backdrop.style.zIndex = "999999";
             backdrop.setAttribute("role", "alertdialog");
             backdrop.setAttribute("aria-modal", "true");
+            backdrop.setAttribute("aria-label", "HTTPS-Verbindung erforderlich");
             const card = document.createElement("div");
             card.className = "tp-overlay-card is-warn";
             const header = document.createElement("div");
@@ -40,7 +41,15 @@
             h.className = "tp-overlay-title";
             h.style.color = "#f87171";
             h.textContent = "HTTPS-Verbindung erforderlich";
+            const onGuardKeyDown = function(ev) {
+              if (ev.key === "Escape") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                dismissGuard();
+              }
+            };
             const dismissGuard = function() {
+              window.removeEventListener("keydown", onGuardKeyDown, true);
               backdrop.remove();
               if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
               if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -79,6 +88,7 @@
             card.appendChild(actions);
             backdrop.appendChild(card);
             backdrop.addEventListener("click", function(ev) { if (ev.target === backdrop) dismissGuard(); });
+            window.addEventListener("keydown", onGuardKeyDown, true);
             document.body.appendChild(backdrop);
           };
           if (document.body) renderWarn();
@@ -291,6 +301,7 @@
           if (
             document.getElementById("tpSecureContextGuardModal") ||
             document.getElementById("tpEmergencyVaultConfigOverlay") ||
+            document.getElementById("tpLocalTmdbFallbackOverlay") ||
             document.getElementById("tpMtprotoLoginModalOverlay") ||
             document.getElementById("tpBotNotStartedModal") ||
             document.getElementById("tpVaultOpenBrowserModal") ||
@@ -476,6 +487,7 @@
             overlay.setAttribute("aria-modal", "true");
 
             const closeGuardDialog = function() {
+              const spatialWasInOverlay = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlay.contains(currentSpatialEl));
               overlay.remove();
               if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
               if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -483,9 +495,14 @@
                 prevTriggerEl &&
                 prevTriggerEl.isConnected &&
                 typeof jumpSpatialFocus === "function" &&
+                typeof shouldUseAutoSpatialFocusClient === "function" &&
+                shouldUseAutoSpatialFocusClient() &&
                 (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(prevTriggerEl))
               ) {
                 jumpSpatialFocus(prevTriggerEl, false);
+              } else if (spatialWasInOverlay) {
+                if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
               }
             };
 
@@ -566,9 +583,11 @@
             dialogRoot.appendChild(overlay);
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-            if (typeof jumpSpatialFocus === "function") {
+            if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
               setTimeout(function() {
-                if (openBrowserLink.isConnected) jumpSpatialFocus(openBrowserLink, false);
+                if (openBrowserLink.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  jumpSpatialFocus(openBrowserLink, false);
+                }
               }, 25);
             }
           }
@@ -1628,8 +1647,30 @@
         const hasAnyError = Boolean(!st.keyReady || (!st.telegramConnected && !st.tdlibNeedsApiCreds));
         const bannerSeverityClass = hasAnyError ? "is-err" : "is-warn";
 
+        const tmdbFallbackSt = typeof getLocalTmdbApiKeyStatusClient === "function"
+          ? getLocalTmdbApiKeyStatusClient()
+          : { has_custom: false, server_configured: null, server_online: st.serverOnline };
+        const tmdbChecking = Boolean(!tmdbFallbackSt.has_custom && st.serverOnline && tmdbFallbackSt.server_configured === null);
+        const tmdbReady = Boolean(tmdbFallbackSt.has_custom || (st.serverOnline && tmdbFallbackSt.server_configured === true));
+        const tmdbClass = tmdbFallbackSt.has_custom
+          ? "is-ok"
+          : (st.serverOnline && tmdbFallbackSt.server_configured === true ? "is-ok" : (tmdbChecking ? "is-ok" : "is-warn"));
+        const tmdbLabel = tmdbFallbackSt.has_custom
+          ? (st.serverOnline && tmdbFallbackSt.server_configured === true ? "Server + Lokal bereit" : "Lokaler Fallback aktiv")
+          : (st.serverOnline && tmdbFallbackSt.server_configured === true
+              ? "Nur Server (Fallback optional)"
+              : (tmdbChecking ? "Server aktiv (Fallback optional)" : "Lokaler Key fehlt"));
+        const tmdbSubText = tmdbFallbackSt.has_custom
+          ? "Lokaler TMDB-Key verschlüsselt gespeichert – Metadaten, Suche &amp; Trailer bleiben auch offline verfügbar."
+          : (st.serverOnline && tmdbFallbackSt.server_configured === true
+            ? "Server-TMDB aktiv. Optional kannst du einen lokalen TMDB-Key als Offline-Absicherung hinterlegen."
+            : (tmdbChecking
+              ? "Optional kannst du einen lokalen TMDB-Key als Offline-Absicherung hinterlegen."
+              : "Kein TMDB-Key verfügbar – hinterlege einen lokalen TMDB-Key für Offline-Details, Suche &amp; Trailer."));
+
         if (bannerMode) {
-          if (!st.hasAnyMissing || window._tpStatusBannerDismissed) return "";
+          const showTmdbBannerChip = Boolean(!tmdbFallbackSt.has_custom && (!st.serverOnline || tmdbFallbackSt.server_configured === false));
+          if ((!st.hasAnyMissing && !showTmdbBannerChip) || window._tpStatusBannerDismissed) return "";
           return '<div class="tp-status-ampel-banner ' + bannerSeverityClass + '" role="status">' +
             '<div class="tp-status-ampel-banner-items">' +
               '<span class="tp-status-ampel-chip ' + serverClass + '">' +
@@ -1650,6 +1691,14 @@
                 '<span>' + keyLabel + '</span>' +
                 (!st.keyReady ? '<button type="button" class="btn amber" style="padding:3px 8px;font-size:11px" onclick="openTeleportKeySetupDirectClient()">Einrichten</button>' : '') +
               '</span>' +
+              (showTmdbBannerChip ? (
+                '<span class="tp-status-ampel-chip ' + tmdbClass + '">' +
+                  '<span class="tp-status-dot ' + tmdbClass + '" aria-hidden="true"></span>' +
+                  '<span class="tp-status-ampel-chip-label">TMDB</span>' +
+                  '<span>' + tmdbLabel + '</span>' +
+                  '<button type="button" class="btn amber" style="padding:3px 8px;font-size:11px" onclick="openLocalTmdbFallbackModalClient({reason:\\'manual\\'})">Einrichten</button>' +
+                '</span>'
+              ) : '') +
             '</div>' +
             '<div class="tp-status-ampel-banner-actions">' +
               '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="reloadTeleportUiCacheAndCatalogClient(this)" title="UI-Cache leeren und Katalog neu synchronisieren">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Neu laden</span></button>' +
@@ -1694,6 +1743,14 @@
                 '<div class="tp-status-ampel-item-sub">' + (st.keyReady ? 'Verschlüsselter Katalog lokal entschlüsselt &amp; sofort verfügbar.' : 'Katalog-Schlüssel fehlt noch auf diesem Gerät – jetzt in 1 Klick einrichten.') + '</div>' +
               '</div>' +
               (!st.keyReady ? '<div><button type="button" class="btn amber ui-inline" style="width:100%;justify-content:center;font-size:12px" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Einrichten</span></button></div>' : '') +
+            '</div>' +
+            '<div class="tp-status-ampel-item ' + tmdbClass + '">' +
+              '<div>' +
+                '<div class="tp-status-ampel-item-head"><span>4. TMDB-Fallback</span></div>' +
+                '<div class="tp-status-ampel-item-val"><span class="tp-status-dot ' + tmdbClass + '" aria-hidden="true"></span><span>' + tmdbLabel + '</span></div>' +
+                '<div class="tp-status-ampel-item-sub">' + tmdbSubText + '</div>' +
+              '</div>' +
+              (!tmdbFallbackSt.has_custom ? '<div><button type="button" class="btn ' + (tmdbReady ? '' : 'amber') + ' ui-inline" style="width:100%;justify-content:center;font-size:12px" onclick="openLocalTmdbFallbackModalClient({reason:\\'manual\\'})">' + uiIcoClient("globe", "ui-ico-xs") + '<span>' + (tmdbReady ? 'Optional lokal hinterlegen' : 'Lokalen TMDB-Key einrichten') + '</span></button></div>' : '') +
             '</div>' +
           '</div>' +
           '<div style="font-size:11px;color:var(--muted);margin-top:8px">„Cache &amp; Katalog neu laden“ leert nur den Oberflächen- und Service-Worker-Cache und startet einen frischen Delta-Sync. Anmeldung und Schlüssel bleiben vollständig erhalten.</div>' +
@@ -2143,10 +2200,11 @@
       function toggleTrailerPreviewSettingClient() {
         trailerPreviewEnabled = !trailerPreviewEnabled;
         try { localStorage.setItem("tma_trailer_preview_enabled", trailerPreviewEnabled ? "1" : "0"); } catch (e) {}
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (state && state.sidebarOpen) {
           renderFilterSidebarContent(false);
           const sbBtn = document.getElementById("sidebarTrailerPreviewBtn") || document.getElementById("sidebarTrailerPreviewQuickBtn");
-          if (sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
         }
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsTrailerPreviewBtn");
@@ -2154,7 +2212,7 @@
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(trailerPreviewEnabled));
             stBtn.innerHTML = '<span>🎥 Automatische Trailer-Vorschau auf der Detailbühne (Netflix-Modus)</span><b>' + (trailerPreviewEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
-            if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
         const stageEl = document.getElementById("detailHeroStageEl");
@@ -2224,9 +2282,11 @@
         }
         const restoreEl = lastCustomDialogTriggerEl;
         lastCustomDialogTriggerEl = null;
-        if (restoreEl && typeof jumpSpatialFocus === "function") {
+        const allowDialogRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreEl && allowDialogRestore && typeof jumpSpatialFocus === "function") {
           setTimeout(() => {
             if (
+              shouldUseAutoSpatialFocusClient() &&
               !document.getElementById("customDialogRoot")?.firstElementChild &&
               restoreEl.isConnected &&
               !restoreEl.disabled &&
@@ -2235,6 +2295,8 @@
               jumpSpatialFocus(restoreEl, false);
             }
           }, 20);
+        } else if (!allowDialogRestore && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -2253,7 +2315,7 @@
             lastCustomDialogTriggerEl = curEl;
           }
           const isDangerConfirm = /lösch|reset|leeren|entfern|trennen|deaktivier|abmeld/i.test(String(confirmLabel || "") + " " + String(messageText || ""));
-          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="alertdialog" aria-modal="true" onclick="if(event.target===this)closeCustomDialog(false)">' +
+          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="alertdialog" aria-modal="true" aria-label="Bestätigung" onclick="if(event.target===this)closeCustomDialog(false)">' +
             '<div class="tp-overlay-card is-compact' + (isDangerConfirm ? ' is-warn' : '') + '">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Bestätigung</span></div>' +
@@ -2274,8 +2336,12 @@
           }
           setTimeout(() => {
             const okBtn = document.getElementById("customConfirmOkBtn");
-            if (okBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(okBtn, false);
-            else if (okBtn && typeof okBtn.focus === "function") { try { okBtn.focus({ preventScroll: true }); } catch (_e) {} }
+            if (!okBtn) return;
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(okBtn, false);
+            } else if (typeof okBtn.focus === "function") {
+              try { okBtn.focus({ preventScroll: true }); } catch (_e) {}
+            }
           }, 25);
         });
       }
@@ -2294,13 +2360,13 @@
           if (curEl && curEl !== document.body && !root.contains(curEl)) {
             lastCustomDialogTriggerEl = curEl;
           }
-          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="dialog" aria-modal="true" onclick="if(event.target===this)closeCustomDialog(null)">' +
+          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="dialog" aria-modal="true" aria-label="' + esc(titleText || 'Eingabe') + '" onclick="if(event.target===this)closeCustomDialog(null)">' +
             '<div class="tp-overlay-card is-compact">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title">' + esc(titleText) + '</div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
-              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(this.value);}else if(event.key===\\'Escape\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(null);}" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
+              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(this.value);}else if(event.key===\\'Escape\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(null);}" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
               '<div class="tp-overlay-actions">' +
                 '<button type="button" class="btn" onclick="closeCustomDialog(null)">Abbrechen</button>' +
                 '<button type="button" class="btn green" onclick="closeCustomDialog(document.getElementById(\\'customPromptInp\\')?.value||\\'\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Speichern</span></button>' +
@@ -2316,7 +2382,7 @@
           setTimeout(() => {
             const inp = document.getElementById("customPromptInp");
             if (inp) {
-              if (typeof jumpSpatialFocus === "function") {
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
                 jumpSpatialFocus(inp, false);
               }
               try { inp.focus({ preventScroll: true }); inp.select(); } catch (_e) {}
@@ -3538,23 +3604,28 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        if (restoreFocus && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+        const allowAccountRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreFocus && allowAccountRestore && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
           const restoreEl = _lastAccountModalTriggerEl;
           _lastAccountModalTriggerEl = null;
           setTimeout(() => {
+            if (!shouldUseAutoSpatialFocusClient()) return;
             if (document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
               jumpSpatialFocus(restoreEl, false);
             } else if (typeof focusFirstResultCard === "function") {
               focusFirstResultCard(false);
             }
           }, 20);
-        } else if (restoreFocus) {
+        } else if (restoreFocus && allowAccountRestore) {
           _lastAccountModalTriggerEl = null;
-          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
-            setTimeout(() => focusFirstResultCard(false), 20);
+          if (typeof focusFirstResultCard === "function") {
+            setTimeout(() => { if (shouldUseAutoSpatialFocusClient()) focusFirstResultCard(false); }, 20);
           }
         } else {
           _lastAccountModalTriggerEl = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
         }
       }
 
@@ -3634,6 +3705,9 @@
           (isTgApiOpen ? (
             '<div id="tpTgApiCredsMountAccount">' +
               (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
+            '</div>' +
+            '<div id="tpLocalTmdbFallbackMountAccount">' +
+              (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') +
             '</div>'
           ) : '');
         } else {
@@ -3697,14 +3771,14 @@
                 '<p class="account-sub-note" style="font-size:12px;line-height:1.45;margin:0 0 4px 0">' +
                   'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
                 '</p>' +
-                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
+                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
-                  '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(event.key===\\'Enter\\')submitWebLogin()" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                  '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                  '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
+                  '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
                 '</div>' +
                 '<div id="login2faWrap" style="display:none;flex-direction:column;gap:6px;padding:8px;border-radius:6px;background:rgba(91,70,245,0.14);border:1px solid rgba(91,70,245,0.4)">' +
                   '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
-                  '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')submitWebLogin()" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
+                  '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
                 '</div>' +
                 '<button class="btn green" onclick="submitWebLogin()">' + uiIcoClient("key", "ui-ico-sm") + 'Einloggen</button>' +
                 '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
@@ -3718,10 +3792,10 @@
             '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
             '<div style="display:flex;flex-direction:column;gap:8px">' +
-              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(event.key===\\'Enter\\'){const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
+              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
               '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(event.key===\\'Enter\\')submitSaveAccountCredentials()" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
+                '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
               '</div>' +
               '<button class="btn purple" onclick="submitSaveAccountCredentials()">' + uiIcoClient("save", "ui-ico-sm") + 'Zugangsdaten speichern</button>' +
               '<div id="setAccFeedback" style="font-size:12px;color:#fbbf24"></div>' +
@@ -3738,7 +3812,7 @@
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Zusätzlicher Schutz per 6-stelligem Einmalcode (Google Authenticator, Authy, 1Password, Apple Passwörter).</p>' +
             (u.totpEnabled ? (
               '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\')disable2faProtection()" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
+                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection();}" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
                 '<button class="btn danger" onclick="disable2faProtection()">' + uiIcoClient("unlock", "ui-ico-sm") + '2FA deaktivieren</button>' +
               '</div>'
             ) : (
@@ -3785,15 +3859,15 @@
         }
         const pendingAccountFocusSel = window._tpAccountModalPendingFocusSel || "";
         window._tpAccountModalPendingFocusSel = "";
-        if (pendingAccountFocusSel && typeof jumpSpatialFocus === "function") {
+        if (pendingAccountFocusSel && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           setTimeout(() => {
-            if (!m.querySelector("#accountModalCloseBtn")) return;
+            if (!m.querySelector("#accountModalCloseBtn") || !shouldUseAutoSpatialFocusClient()) return;
             const pendingTarget = m.querySelector(pendingAccountFocusSel);
             if (pendingTarget) jumpSpatialFocus(pendingTarget, true);
           }, 25);
         } else if (shouldUseAutoSpatialFocusClient() && (!alreadyAccountOpen || activeTab === "telegram")) {
           setTimeout(() => {
-            if (!m.querySelector("#accountModalCloseBtn")) return;
+            if (!m.querySelector("#accountModalCloseBtn") || !shouldUseAutoSpatialFocusClient()) return;
             if (document.activeElement && m.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
             const targetBtn =
               m.querySelector(".tp-overlay-card .btn.green") ||
@@ -3811,8 +3885,11 @@
         const isPwd = inp.type === "password";
         inp.type = isPwd ? "text" : "password";
         if (btnEl) {
+          const nextTitle = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
           btnEl.innerHTML = uiIcoClient(isPwd ? "eye_off" : "eye", "ui-ico-sm");
-          btnEl.title = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
+          btnEl.title = nextTitle;
+          btnEl.setAttribute("aria-label", nextTitle);
+          btnEl.setAttribute("aria-pressed", isPwd ? "true" : "false");
         }
       }
 
@@ -3894,6 +3971,25 @@
           });
         } catch (_e) {
           return false;
+        }
+      }
+
+      async function tgSecureStorageGetClient(key) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return "";
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          return await new Promise((resolve) => {
+            try {
+              ss.getItem(key, function(err, val) {
+                if (err || typeof val !== "string") resolve("");
+                else resolve(val);
+              });
+            } catch (_e) {
+              resolve("");
+            }
+          });
+        } catch (_e) {
+          return "";
         }
       }
 
@@ -4036,6 +4132,11 @@
           if (rawCustom) {
             const parsed = JSON.parse(rawCustom);
             if (parsed && parsed.key_mode !== "idb_non_extractable") return;
+          }
+          const rawTmdb = localStorage.getItem("tp_v1_custom_tmdb_api_key_v2");
+          if (rawTmdb) {
+            const parsedTmdb = JSON.parse(rawTmdb);
+            if (parsedTmdb && parsedTmdb.key_mode !== "idb_non_extractable") return;
           }
           const rawEmergency = localStorage.getItem("tp_v1_emergency_vault_profile_v1");
           if (rawEmergency && !rawEmergency.startsWith("idb1:")) return;
@@ -4270,6 +4371,12 @@
       async function refreshServerTgApiConfigStatusClient(force) {
         if (hasNativeTgApiBridgeClient()) {
           rerenderMountedTgApiCredsCardsClient();
+          if (typeof rerenderMountedLocalTmdbCardsClient === "function") {
+            rerenderMountedLocalTmdbCardsClient();
+          }
+          if (typeof scheduleAutoPromptLocalTmdbFallbackClient === "function") {
+            scheduleAutoPromptLocalTmdbFallbackClient();
+          }
           return;
         }
         const st = window._tpServerTgApiConfigState || {};
@@ -4326,6 +4433,7 @@
           }
 
           if (data && typeof data === "object") {
+            window._tpLastWorkerOffline = false;
             const apiIdNum = Number(data.api_id || 0);
             const apiHashStr = String(data.api_hash || "").trim();
             const configured = typeof data.tg_api_configured === "boolean"
@@ -4335,15 +4443,34 @@
             st.server_api_id = configured && apiIdNum > 0 ? apiIdNum : null;
             st.fetched = true;
             st.auth_required = false;
+            if (typeof data.tmdb_configured === "boolean") {
+              window._tpServerTmdbConfigState = {
+                fetched: true,
+                tmdb_configured: data.tmdb_configured
+              };
+            }
           } else if (httpStatus === 401 || httpStatus === 403) {
+            window._tpLastWorkerOffline = false;
             st.auth_required = true;
+          } else if (httpStatus === 0 || httpStatus >= 502) {
+            window._tpLastWorkerOffline = true;
           }
         } catch (_e) {
-          // Offline or unauthenticated: leave current state untouched
+          // Offline / Worker nicht erreichbar
+          window._tpLastWorkerOffline = true;
         } finally {
           st.fetching = false;
           window._tpServerTgApiConfigState = st;
           rerenderMountedTgApiCredsCardsClient();
+          if (typeof rerenderMountedLocalTmdbCardsClient === "function") {
+            rerenderMountedLocalTmdbCardsClient();
+          }
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+          }
+          if (typeof scheduleAutoPromptLocalTmdbFallbackClient === "function") {
+            scheduleAutoPromptLocalTmdbFallbackClient();
+          }
         }
       }
 
@@ -4391,7 +4518,8 @@
           }
         }
         if (saveBtn) {
-          saveBtn.disabled = !v.valid;
+          saveBtn.setAttribute("aria-disabled", v.valid ? "false" : "true");
+          saveBtn.style.opacity = v.valid ? "" : "0.78";
         }
       }
 
@@ -4553,18 +4681,18 @@
           '<div style="display:flex;flex-direction:column;gap:8px">' +
             '<div>' +
               '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-ID (4–12 Ziffern):</div>' +
-              '<input id="tpTgApiIdInp_' + ctx + '" class="tma-input" inputmode="numeric" autocomplete="off" spellcheck="false" value="' + esc(isCustom && st.custom_api_id ? String(st.custom_api_id) : '') + '" placeholder="z. B. 12345678" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){const h=document.getElementById(\\'tpTgApiHashInp_' + ctx + '\\');if(h){if(typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(h,false);h.focus();}}" style="width:100%;padding:8px 10px;font-size:13px" />' +
+              '<input id="tpTgApiIdInp_' + ctx + '" class="tma-input" inputmode="numeric" autocomplete="off" spellcheck="false" value="' + esc(isCustom && st.custom_api_id ? String(st.custom_api_id) : '') + '" placeholder="z. B. 12345678" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onchange="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const h=document.getElementById(\\'tpTgApiHashInp_' + ctx + '\\');if(h){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(h,false);h.focus();}}" style="width:100%;padding:8px 10px;font-size:13px" />' +
             '</div>' +
             '<div>' +
               '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Telegram API-Hash (32 Zeichen Hex):</div>' +
               '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="tpTgApiHashInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.custom_api_hash_masked ? ('Gespeichert: ' + esc(st.custom_api_hash_masked)) : '32-stelliger Hex-Hash') + '" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();saveCustomTgApiCredsClient(\\'' + ctx + '\\');}" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
-                '<button type="button" class="btn" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'tpTgApiHashInp_' + ctx + '\\',this)" title="API-Hash ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                '<input id="tpTgApiHashInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.custom_api_hash_masked ? ('Gespeichert: ' + esc(st.custom_api_hash_masked)) : '32-stelliger Hex-Hash') + '" oninput="onTgApiCredsInputClient(\\'' + ctx + '\\')" onchange="onTgApiCredsInputClient(\\'' + ctx + '\\')" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();saveCustomTgApiCredsClient(\\'' + ctx + '\\');}" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
+                '<button type="button" class="btn" aria-pressed="false" aria-label="API-Hash ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'tpTgApiHashInp_' + ctx + '\\',this)" title="API-Hash ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
               '</div>' +
             '</div>' +
             '<div id="tpTgApiLiveHint_' + ctx + '" style="font-size:11px;color:var(--muted)">API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) werden ausschließlich lokal auf diesem Gerät gespeichert.</div>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-              '<button id="tpTgApiSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" disabled onclick="saveCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Eigene API-Daten lokal speichern</span></button>' +
+              '<button id="tpTgApiSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Eigene API-Daten lokal speichern</span></button>' +
               (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Eigene API-Daten entfernen / zurücksetzen</span></button>' : '') +
             '</div>' +
           '</div>';
@@ -4602,7 +4730,7 @@
           ) : (
             '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Server-API-Status wird nach der Anmeldung geprüft. Du kannst schon jetzt optional deine eigenen Telegram-API-Daten lokal hinterlegen.</div>'
           )) +
-          '<details style="margin-top:4px">' +
+          '<details style="margin-top:4px" ontoggle="if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache()">' +
             '<summary style="cursor:pointer;font-size:12px;font-weight:700;color:#38bdf8;user-select:none;padding:4px 0">' +
               (isCustom ? 'Eigene Telegram API-Daten bearbeiten (Erweitert)' : 'Eigene Telegram API-Daten verwenden (Erweitert)') +
             '</summary>' +
@@ -4610,6 +4738,1836 @@
           '</details>' +
           '<div id="tpTgApiFeedback_' + ctx + '" style="font-size:12px;margin-top:6px"></div>' +
         '</div>';
+      }
+
+      // =========================================================================
+      // LOKALER TMDB-FALLBACK (ENCRYPTED STORAGE, DIREKT-API & AUTO/OPTIONAL PROMPT)
+      // =========================================================================
+      const TP_CUSTOM_TMDB_API_STORAGE_KEY = "tp_v1_custom_tmdb_api_key_v2";
+      const TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY = "tp_v1_custom_tmdb_api_key_enc_v2";
+      const TP_LEGACY_ADMIN_TMDB_KEY_STORAGE = "tp_v1_admin_tmdb_api_key";
+      const TP_LOCAL_TMDB_OPT_DISMISSED_KEY = "tp_v1_local_tmdb_opt_prompt_dismissed";
+      const TP_LOCAL_TMDB_PREFER_DIRECT_KEY = "tp_v1_local_tmdb_prefer_direct";
+      const TP_LOCAL_TMDB_SESSION_CACHE_KEY = "tp_v1_local_tmdb_resp_cache_v1";
+      const TP_LOCAL_TMDB_AAD = "tp-v1-local-tmdb-api-key:v2";
+      let _tpCachedCustomTmdbKeyPlain = "";
+      let _tpLocalTmdbDecryptPromise = null;
+      let _tpLocalTmdbModalOnSavedCb = null;
+      let _tpLocalTmdbModalPrevFocusEl = null;
+      let _tpLocalTmdbAutoPromptTimer = null;
+      let _tpLocalTmdbSessionSaveTimer = null;
+      let _tpLocalTmdbCooldownUntil = 0;
+      let _tpWorkerRecoveryLastProbeAt = 0;
+      let _tpWorkerRecoveryInFlight = false;
+      const _tpLocalTmdbApiRespCache = new Map();
+      const _tpLocalTmdbInflightMap = new Map();
+
+      function hydrateLocalTmdbSessionCacheClient() {
+        try {
+          if (typeof sessionStorage === "undefined") return;
+          const raw = sessionStorage.getItem(TP_LOCAL_TMDB_SESSION_CACHE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const now = Date.now();
+          for (const entry of parsed) {
+            if (!Array.isArray(entry) || entry.length < 3) continue;
+            const k = String(entry[0] || "");
+            const ts = Number(entry[1] || 0);
+            const data = entry[2];
+            if (!k || !data || typeof data !== "object") continue;
+            if (now - ts > 30 * 60 * 1000) continue;
+            if (!_tpLocalTmdbApiRespCache.has(k)) {
+              _tpLocalTmdbApiRespCache.set(k, { data, ts });
+            }
+          }
+        } catch (_e) {}
+      }
+
+      function schedulePersistLocalTmdbSessionCacheClient() {
+        if (typeof sessionStorage === "undefined") return;
+        if (_tpLocalTmdbSessionSaveTimer) return;
+        _tpLocalTmdbSessionSaveTimer = setTimeout(() => {
+          _tpLocalTmdbSessionSaveTimer = null;
+          try {
+            const now = Date.now();
+            const entries = [];
+            for (const [k, v] of _tpLocalTmdbApiRespCache.entries()) {
+              if (!v || !v.data || (now - Number(v.ts || 0)) > 25 * 60 * 1000) continue;
+              entries.push([k, Number(v.ts || now), v.data]);
+            }
+            const trimmed = entries.slice(-45);
+            let serialized = JSON.stringify(trimmed);
+            while (serialized.length > 220000 && trimmed.length > 8) {
+              trimmed.shift();
+              serialized = JSON.stringify(trimmed);
+            }
+            if (serialized.length <= 240000) {
+              sessionStorage.setItem(TP_LOCAL_TMDB_SESSION_CACHE_KEY, serialized);
+            }
+          } catch (_e) {}
+        }, 1200);
+      }
+
+      function clearLocalTmdbRespCacheClient() {
+        _tpLocalTmdbApiRespCache.clear();
+        try {
+          if (typeof sessionStorage !== "undefined") {
+            sessionStorage.removeItem(TP_LOCAL_TMDB_SESSION_CACHE_KEY);
+          }
+        } catch (_e) {}
+      }
+
+      function isLocalTmdbPreferDirectEnabledClient() {
+        if (!hasLocalTmdbApiKeyClient()) return false;
+        try {
+          return localStorage.getItem(TP_LOCAL_TMDB_PREFER_DIRECT_KEY) === "1";
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function setLocalTmdbPreferDirectEnabledClient(enabled) {
+        const next = Boolean(enabled) && hasLocalTmdbApiKeyClient();
+        try {
+          if (next) {
+            localStorage.setItem(TP_LOCAL_TMDB_PREFER_DIRECT_KEY, "1");
+          } else {
+            localStorage.removeItem(TP_LOCAL_TMDB_PREFER_DIRECT_KEY);
+          }
+        } catch (_e) {}
+        rerenderMountedLocalTmdbCardsClient();
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        showHudToast(next
+          ? "⚡ Lokaler TMDB-Direktmodus aktiv (spart Worker-Quota)."
+          : "☁️ Standard-Modus aktiv (Worker zuerst, lokaler Key als Offline-Fallback).");
+        return next;
+      }
+
+      function shouldUseDirectLocalTmdbFastPathClient(opts) {
+        if (!hasLocalTmdbApiKeyClient()) return false;
+        const isZeroWorker = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorker || window._tpLastWorkerOffline === true || window._tpServerDetailsUnavailable === true) {
+          if (window._tpLastWorkerOffline === true && !isZeroWorker) {
+            maybeProbeWorkerRecoveryBackgroundClient(false);
+          }
+          return true;
+        }
+        if (isLocalTmdbPreferDirectEnabledClient()) {
+          if (opts && opts.respectOnlyVip && state && state.settings && state.settings.onlyVipStreams) {
+            return false;
+          }
+          return true;
+        }
+        return false;
+      }
+
+      function maybeProbeWorkerRecoveryBackgroundClient(forceNow) {
+        if (window._tpLastWorkerOffline !== true) return;
+        const isZeroWorker = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorker) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        const now = Date.now();
+        if (_tpWorkerRecoveryInFlight) return;
+        if (!forceNow && (now - _tpWorkerRecoveryLastProbeAt) < 45000) return;
+        _tpWorkerRecoveryLastProbeAt = now;
+        _tpWorkerRecoveryInFlight = true;
+        Promise.resolve()
+          .then(() => {
+            if (typeof refreshServerTgApiConfigStatusClient === "function") {
+              return refreshServerTgApiConfigStatusClient(true);
+            }
+            return null;
+          })
+          .catch(() => {})
+          .finally(() => {
+            _tpWorkerRecoveryInFlight = false;
+          });
+      }
+
+      window._tpServerTmdbConfigState = window._tpServerTmdbConfigState || {
+        fetched: false,
+        tmdb_configured: null
+      };
+
+      function validateTmdbApiKeyClient(rawKey) {
+        const clean = String(rawKey == null ? "" : rawKey).trim().replace(/^Bearer\\s+/i, "");
+        if (!clean) {
+          return {
+            valid: false,
+            clean: "",
+            keyType: "none",
+            error: "Bitte einen TMDB API-Key (v3, 32 Hex-Zeichen) oder Read Access Token (v4) eingeben."
+          };
+        }
+        const isV3 = /^[a-fA-F0-9]{32}$/.test(clean);
+        const isV4 = clean.length >= 60 && /^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/.test(clean);
+        if (isV3) {
+          return { valid: true, clean, keyType: "v3", error: "" };
+        }
+        if (isV4) {
+          return { valid: true, clean, keyType: "v4", error: "" };
+        }
+        return {
+          valid: false,
+          clean,
+          keyType: "invalid",
+          error: "Format ungültig: Erwartet wird ein TMDB v3 API-Key (32 Hex-Zeichen) oder ein v4 Read Access Token (JWT mit 2 Punkten)."
+        };
+      }
+
+      function maskTmdbApiKeyClient(rawKey) {
+        const s = String(rawKey || "").trim();
+        if (s.length < 10) return "";
+        return s.slice(0, 4) + "••••••••••••" + s.slice(-4);
+      }
+
+      function readLocalTmdbKeyMetaClient() {
+        try {
+          const raw = localStorage.getItem(TP_CUSTOM_TMDB_API_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object" && parsed.v === 2 && parsed.has_custom === true) {
+              const hasBacking = Boolean(
+                (typeof parsed.encrypted_key_b64u === "string" && parsed.encrypted_key_b64u.trim().length > 16) ||
+                parsed.secure_storage === true
+              );
+              if (hasBacking) {
+                return {
+                  has_custom: true,
+                  masked_key: String(parsed.masked_key || "").trim(),
+                  key_type: parsed.key_type === "v4" ? "v4" : "v3",
+                  key_mode: String(parsed.key_mode || "idb_non_extractable"),
+                  secure_storage: Boolean(parsed.secure_storage),
+                  encrypted_key_b64u: typeof parsed.encrypted_key_b64u === "string" ? parsed.encrypted_key_b64u : "",
+                  updated_at: Number(parsed.updated_at || 0) || 0
+                };
+              }
+            }
+          }
+          // Legacy-Klartext aus E2E-Importer (tp_v1_admin_tmdb_api_key) erkennen & nahtlos verschlüsselt migrieren
+          const legacyRaw = String(localStorage.getItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE) || "").trim();
+          if (legacyRaw) {
+            const v = validateTmdbApiKeyClient(legacyRaw);
+            if (v.valid) {
+              _tpCachedCustomTmdbKeyPlain = v.clean;
+              if (!window._tpLegacyTmdbMigrationInFlight) {
+                window._tpLegacyTmdbMigrationInFlight = true;
+                saveLocalTmdbApiKeyClient(v.clean, { silent: true })
+                  .catch(function() {})
+                  .finally(function() { window._tpLegacyTmdbMigrationInFlight = false; });
+              }
+              return {
+                has_custom: true,
+                masked_key: maskTmdbApiKeyClient(v.clean),
+                key_type: v.keyType,
+                key_mode: "legacy_migrating",
+                secure_storage: false,
+                encrypted_key_b64u: "",
+                updated_at: Date.now()
+              };
+            }
+          }
+        } catch (_e) {}
+        return null;
+      }
+
+      async function encryptLocalTmdbKeyEnvelopeClient(cleanKey) {
+        const resolved = await resolveLocalVaultAesKeyClient();
+        if (!resolved || !resolved.key || typeof crypto === "undefined" || !crypto.subtle) return null;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = new TextEncoder().encode(JSON.stringify({ tmdb_key: cleanKey }));
+        const aad = new TextEncoder().encode(TP_LOCAL_TMDB_AAD);
+        const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, resolved.key, plain);
+        const combined = new Uint8Array(12 + cipherBuf.byteLength);
+        combined.set(iv, 0);
+        combined.set(new Uint8Array(cipherBuf), 12);
+        let bin = "";
+        for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
+        return {
+          cipherB64u: btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, ""),
+          keyMode: resolved.keyMode
+        };
+      }
+
+      async function decryptLocalTmdbKeyEnvelopeClient(cipherB64u, preferredKeyMode) {
+        if (!cipherB64u || typeof crypto === "undefined" || !crypto.subtle) return "";
+        const b64 = String(cipherB64u).replace(/-/g, "+").replace(/_/g, "/");
+        const padLen = (4 - (b64.length % 4)) % 4;
+        const bin = atob(b64 + "=".repeat(padLen));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
+        if (bytes.length <= 16) return "";
+        const iv = bytes.slice(0, 12);
+        const cipher = bytes.slice(12);
+        const aad = new TextEncoder().encode(TP_LOCAL_TMDB_AAD);
+
+        const tryDecryptWithKey = async (aesKey) => {
+          if (!aesKey) return "";
+          try {
+            const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, aesKey, cipher);
+            const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+            return String(parsed && parsed.tmdb_key ? parsed.tmdb_key : "").trim();
+          } catch (_e) {
+            return "";
+          }
+        };
+
+        const resolveSeedKeyOnly = async () => {
+          try {
+            const rawSeed = localStorage.getItem(TP_EMERGENCY_VAULT_SEED_KEY);
+            if (!rawSeed || !rawSeed.trim()) return null;
+            const seedBytes = new TextEncoder().encode(String(rawSeed).trim() + "|tp-v1-emergency-vault-config");
+            const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes);
+            return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+          } catch (_e) {
+            return null;
+          }
+        };
+
+        if (preferredKeyMode === "seed_fallback") {
+          const seedKey = await resolveSeedKeyOnly();
+          const outSeed = await tryDecryptWithKey(seedKey);
+          if (outSeed) return outSeed;
+          const idbKey = await getOrCreateNonExtractableWrapKeyClient();
+          return await tryDecryptWithKey(idbKey);
+        }
+
+        const idbKey = await getOrCreateNonExtractableWrapKeyClient();
+        const outIdb = await tryDecryptWithKey(idbKey);
+        if (outIdb) return outIdb;
+        const seedKey = await resolveSeedKeyOnly();
+        return await tryDecryptWithKey(seedKey);
+      }
+
+      async function getLocalTmdbApiKeyAsyncClient() {
+        if (_tpCachedCustomTmdbKeyPlain) return _tpCachedCustomTmdbKeyPlain;
+        if (_tpLocalTmdbDecryptPromise) return _tpLocalTmdbDecryptPromise;
+        _tpLocalTmdbDecryptPromise = (async () => {
+          try {
+            const meta = readLocalTmdbKeyMetaClient();
+            if (_tpCachedCustomTmdbKeyPlain) return _tpCachedCustomTmdbKeyPlain;
+            if (!meta || !meta.has_custom) return "";
+            let cipherB64u = meta.encrypted_key_b64u || "";
+            if (!cipherB64u && meta.secure_storage) {
+              cipherB64u = await tgSecureStorageGetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+            }
+            if (!cipherB64u) return "";
+            const decrypted = await decryptLocalTmdbKeyEnvelopeClient(cipherB64u, meta.key_mode);
+            if (decrypted) {
+              _tpCachedCustomTmdbKeyPlain = decrypted;
+              return decrypted;
+            }
+            return "";
+          } catch (_e) {
+            return "";
+          } finally {
+            _tpLocalTmdbDecryptPromise = null;
+          }
+        })();
+        return _tpLocalTmdbDecryptPromise;
+      }
+
+      function getLocalTmdbApiKeySyncClient() {
+        if (_tpCachedCustomTmdbKeyPlain) return _tpCachedCustomTmdbKeyPlain;
+        try {
+          const legacyRaw = String(localStorage.getItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE) || "").trim();
+          if (legacyRaw) {
+            _tpCachedCustomTmdbKeyPlain = legacyRaw;
+            return legacyRaw;
+          }
+        } catch (_e) {}
+        return "";
+      }
+
+      function hasLocalTmdbApiKeyClient() {
+        if (_tpCachedCustomTmdbKeyPlain) return true;
+        const meta = readLocalTmdbKeyMetaClient();
+        return Boolean(meta && meta.has_custom);
+      }
+
+      async function saveLocalTmdbApiKeyClient(rawKey, opts) {
+        const v = validateTmdbApiKeyClient(rawKey);
+        if (!v.valid) {
+          throw new Error(v.error);
+        }
+        const enc = await encryptLocalTmdbKeyEnvelopeClient(v.clean);
+        if (!enc || !enc.cipherB64u) {
+          throw new Error("Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um den TMDB-Key lokal zu speichern.");
+        }
+        const storedInSecureStorage = await tgSecureStorageSetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY, enc.cipherB64u);
+        const record = {
+          v: 2,
+          has_custom: true,
+          key_type: v.keyType,
+          masked_key: maskTmdbApiKeyClient(v.clean),
+          enc_alg: "AES-256-GCM",
+          key_mode: enc.keyMode,
+          updated_at: Date.now()
+        };
+        if (storedInSecureStorage) {
+          record.secure_storage = true;
+        } else {
+          record.encrypted_key_b64u = enc.cipherB64u;
+        }
+        localStorage.setItem(TP_CUSTOM_TMDB_API_STORAGE_KEY, JSON.stringify(record));
+        try { localStorage.removeItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE); } catch (_e) {}
+        _tpCachedCustomTmdbKeyPlain = v.clean;
+        clearLocalTmdbRespCacheClient();
+        if (enc.keyMode === "idb_non_extractable") {
+          cleanupLegacyVaultSeedIfSafeClient();
+        }
+        if (!(opts && opts.silent)) {
+          rerenderMountedLocalTmdbCardsClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          if (typeof updateV1E2eImporterCardDom === "function") {
+            try { updateV1E2eImporterCardDom(); } catch (_e) {}
+          }
+        }
+        return { ok: true, key_type: v.keyType, masked_key: record.masked_key };
+      }
+
+      async function clearLocalTmdbApiKeyClient(opts) {
+        _tpCachedCustomTmdbKeyPlain = "";
+        clearLocalTmdbRespCacheClient();
+        try { localStorage.removeItem(TP_CUSTOM_TMDB_API_STORAGE_KEY); } catch (_e) {}
+        try { localStorage.removeItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE); } catch (_e) {}
+        try { localStorage.removeItem(TP_LOCAL_TMDB_PREFER_DIRECT_KEY); } catch (_e) {}
+        await tgSecureStorageRemoveClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+        if (!(opts && opts.silent)) {
+          rerenderMountedLocalTmdbCardsClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          if (typeof updateV1E2eImporterCardDom === "function") {
+            try { updateV1E2eImporterCardDom(); } catch (_e) {}
+          }
+        }
+        return { ok: true };
+      }
+
+      function getLocalTmdbApiKeyStatusClient() {
+        const meta = readLocalTmdbKeyMetaClient();
+        const hasCustom = Boolean(meta && meta.has_custom);
+        const preferDirect = hasCustom && isLocalTmdbPreferDirectEnabledClient();
+        const srv = window._tpServerTmdbConfigState || {};
+        const isZeroWorker = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        const browserOnline = typeof navigator !== "undefined" ? (navigator.onLine !== false) : true;
+        const serverOnline = Boolean(browserOnline && !isZeroWorker && window._tpLastWorkerOffline !== true);
+        const serverConfigured = typeof srv.tmdb_configured === "boolean" ? srv.tmdb_configured : null;
+        const serverChecked = Boolean(srv.fetched);
+        const activeMode = (!serverOnline || serverConfigured === false || window._tpServerDetailsUnavailable || preferDirect)
+          ? (hasCustom ? "local_active" : "missing")
+          : (hasCustom ? "server_with_local_fallback" : (serverConfigured === true ? "server_only" : "checking"));
+        return {
+          has_custom: hasCustom,
+          prefer_direct: preferDirect,
+          masked_key: meta ? meta.masked_key : "",
+          key_type: meta ? meta.key_type : "none",
+          server_configured: serverConfigured,
+          server_checked: serverChecked,
+          server_online: serverOnline,
+          is_zero_worker: isZeroWorker,
+          active_mode: activeMode
+        };
+      }
+
+      async function probeLocalTmdbApiKeyLiveClient(rawKey) {
+        const v = validateTmdbApiKeyClient(rawKey);
+        if (!v.valid) return { ok: false, error: v.error };
+        const url = new URL("https://api.themoviedb.org/3/configuration");
+        const headers = { "Accept": "application/json" };
+        if (v.keyType === "v4") {
+          headers["Authorization"] = "Bearer " + v.clean;
+        } else {
+          url.searchParams.set("api_key", v.clean);
+        }
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_e) {} }, 6000) : null;
+        try {
+          const res = await fetch(url.toString(), { method: "GET", headers, signal: ctrl ? ctrl.signal : undefined });
+          if (res.status === 200) return { ok: true, keyType: v.keyType };
+          if (res.status === 401 || res.status === 403) {
+            return { ok: false, error: "TMDB hat den Key abgelehnt (HTTP " + res.status + "). Bitte Key prüfen." };
+          }
+          return { ok: false, error: "TMDB-Prüfung ergab HTTP " + res.status + "." };
+        } catch (err) {
+          return { ok: false, networkError: true, error: "TMDB aktuell nicht erreichbar (" + (err?.message || "Netzwerkfehler") + ")." };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+
+      // Direkter Client-TMDB-Abruf (v3 API-Key oder v4 Bearer-Token) mit In-Flight-Dedup, Session-Cache & 429-Backoff
+      async function tpDirectTmdbFetchJsonClient(endpointPath, queryParams, opts) {
+        const apiKey = await getLocalTmdbApiKeyAsyncClient();
+        if (!apiKey) return null;
+        const v = validateTmdbApiKeyClient(apiKey);
+        if (!v.valid) return null;
+
+        const url = new URL("https://api.themoviedb.org/3" + endpointPath);
+        if (queryParams && typeof queryParams === "object") {
+          for (const k of Object.keys(queryParams).sort()) {
+            const val = queryParams[k];
+            if (val !== undefined && val !== null && String(val) !== "") {
+              url.searchParams.set(k, String(val));
+            }
+          }
+        }
+        const cacheKey = url.pathname + url.search;
+        const ttlMs = Number(opts && opts.ttlMs) || (10 * 60 * 1000);
+        if (!(opts && opts.bypassCache)) {
+          const hit = _tpLocalTmdbApiRespCache.get(cacheKey);
+          if (hit && (Date.now() - hit.ts) < ttlMs) {
+            return hit.data;
+          }
+          const inflight = _tpLocalTmdbInflightMap.get(cacheKey);
+          if (inflight) return inflight;
+        }
+
+        const headers = { "Accept": "application/json" };
+        if (v.keyType === "v4") {
+          headers["Authorization"] = "Bearer " + v.clean;
+        } else {
+          url.searchParams.set("api_key", v.clean);
+        }
+
+        const fetchOnceWithTimeout = async (timeoutMs) => {
+          const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+          const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_e) {} }, timeoutMs) : null;
+          try {
+            return await fetch(url.toString(), { method: "GET", headers, signal: ctrl ? ctrl.signal : undefined });
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+
+        const taskPromise = (async () => {
+          try {
+            const nowMs = Date.now();
+            if (_tpLocalTmdbCooldownUntil > nowMs) {
+              const waitCd = Math.min(2000, _tpLocalTmdbCooldownUntil - nowMs);
+              await new Promise(r => setTimeout(r, waitCd));
+            }
+            const timeoutMs = Number(opts && opts.timeoutMs) || 7500;
+            let res = await fetchOnceWithTimeout(timeoutMs);
+            if (res && res.status === 429) {
+              const retryAfterSec = Number(res.headers && res.headers.get ? res.headers.get("Retry-After") : 0);
+              const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(2000, Math.max(300, Math.round(retryAfterSec * 1000)))
+                : 750;
+              await new Promise(r => setTimeout(r, waitMs));
+              res = await fetchOnceWithTimeout(timeoutMs);
+              if (res && res.status === 429) {
+                _tpLocalTmdbCooldownUntil = Date.now() + 2500;
+                return null;
+              }
+            }
+            if (!res) return null;
+            if (res.status === 401 || res.status === 403) {
+              if (!window._tpLocalTmdbAuthErrToasted) {
+                window._tpLocalTmdbAuthErrToasted = true;
+                showHudToast("⚠️ Dein lokaler TMDB-Key wurde abgelehnt (HTTP " + res.status + "). Bitte in den Einstellungen prüfen.");
+                setTimeout(() => { window._tpLocalTmdbAuthErrToasted = false; }, 30000);
+              }
+              return null;
+            }
+            if (!res.ok) return null;
+            const json = await res.json();
+            if (_tpLocalTmdbApiRespCache.size >= 160) {
+              const firstKey = _tpLocalTmdbApiRespCache.keys().next().value;
+              if (firstKey !== undefined) _tpLocalTmdbApiRespCache.delete(firstKey);
+            }
+            _tpLocalTmdbApiRespCache.set(cacheKey, { data: json, ts: Date.now() });
+            schedulePersistLocalTmdbSessionCacheClient();
+            return json;
+          } catch (_err) {
+            return null;
+          } finally {
+            _tpLocalTmdbInflightMap.delete(cacheKey);
+          }
+        })();
+
+        if (!(opts && opts.bypassCache)) {
+          _tpLocalTmdbInflightMap.set(cacheKey, taskPromise);
+        }
+        return taskPromise;
+      }
+
+      function pickBestClearLogoFromTmdbImagesClient(imagesObj) {
+        const logos = Array.isArray(imagesObj && imagesObj.logos) ? imagesObj.logos : [];
+        if (logos.length === 0) return "";
+        const valid = logos.filter(l => l && l.file_path && !/\\.svg$/i.test(String(l.file_path)));
+        const pool = valid.length > 0 ? valid : logos.filter(l => l && l.file_path);
+        if (pool.length === 0) return "";
+        const scoreLogo = (l) => {
+          const lang = String(l.iso_639_1 || "").toLowerCase();
+          let sc = lang === "de" ? 300 : (lang === "en" ? 200 : (!lang ? 100 : 10));
+          sc += Math.min(50, Number(l.vote_average || 0) * 5);
+          sc += Math.min(20, Math.log10(Number(l.vote_count || 0) + 1) * 10);
+          return sc;
+        };
+        pool.sort((a, b) => scoreLogo(b) - scoreLogo(a));
+        return String(pool[0].file_path || "");
+      }
+
+      function extractTrailersFromTmdbVideosClient(videosObj) {
+        const list = Array.isArray(videosObj && videosObj.results) ? videosObj.results : [];
+        const yt = list.filter(v => v && String(v.site || "").toLowerCase() === "youtube" && v.key && /^[A-Za-z0-9_-]{6,20}$/.test(String(v.key)));
+        if (yt.length === 0) return null;
+        const scoreVid = (v) => {
+          const lang = String(v.iso_639_1 || "").toLowerCase();
+          const vType = String(v.type || "").toLowerCase();
+          let sc = 0;
+          if (lang === "de") sc += 200;
+          else if (lang === "en") sc += 100;
+          if (vType === "trailer") sc += 80;
+          else if (vType === "teaser") sc += 40;
+          if (v.official) sc += 20;
+          return sc;
+        };
+        yt.sort((a, b) => scoreVid(b) - scoreVid(a));
+        const seen = new Set();
+        const keys = [];
+        const meta = {};
+        for (const v of yt) {
+          const k = String(v.key).trim();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          keys.push(k);
+          meta[k] = {
+            lang: String(v.iso_639_1 || "").toLowerCase(),
+            name: String(v.name || "").trim(),
+            type: String(v.type || "Trailer").trim()
+          };
+          if (keys.length >= 6) break;
+        }
+        if (keys.length === 0) return null;
+        return {
+          key: keys[0],
+          candidates: keys,
+          lang: meta[keys[0]] ? meta[keys[0]].lang : "",
+          meta
+        };
+      }
+
+      async function fetchLocalTmdbDetailsFallbackClient(typeCode, rawId) {
+        const numId = Number(rawId);
+        if (!Number.isInteger(numId) || numId <= 0 || numId >= 8000000) return null;
+        const tc = typeCode === "s" ? "s" : "m";
+        const pathPrefix = tc === "s" ? "/tv/" : "/movie/";
+        const append = tc === "s"
+          ? "credits,aggregate_credits,content_ratings,images,watch/providers,videos"
+          : "credits,release_dates,images,watch/providers,videos";
+        const data = await tpDirectTmdbFetchJsonClient(pathPrefix + numId, {
+          append_to_response: append,
+          include_image_language: "de,en,null",
+          include_video_language: "de,en,null",
+          language: "de-DE"
+        }, { ttlMs: 15 * 60 * 1000 });
+        if (!data || !data.id) return null;
+
+        let overview = String(data.overview || "").trim();
+        let isEnglishFallback = false;
+        if (!overview) {
+          const enData = await tpDirectTmdbFetchJsonClient(pathPrefix + numId, { language: "en-US" }, { ttlMs: 30 * 60 * 1000 });
+          if (enData && enData.overview && String(enData.overview).trim()) {
+            overview = String(enData.overview).trim();
+            isEnglishFallback = true;
+          }
+        }
+
+        let fsk = "FSK Keine Angabe";
+        if (tc === "m") {
+          const deRel = (data.release_dates?.results || []).find(r => r && r.iso_3166_1 === "DE");
+          const cert = (deRel?.release_dates || []).find(x => x && String(x.certification || "").trim())?.certification || "";
+          if (cert) {
+            const c = String(cert).trim();
+            fsk = c.toUpperCase().startsWith("FSK") ? c : ("FSK " + c);
+          }
+        } else {
+          const deRat = (data.content_ratings?.results || []).find(r => r && r.iso_3166_1 === "DE");
+          if (deRat && deRat.rating) {
+            const r = String(deRat.rating).trim();
+            fsk = r.toUpperCase().startsWith("FSK") ? r : ("FSK " + r);
+          }
+        }
+
+        let statusText = "Unbekannt";
+        if (tc === "s") {
+          if (data.status === "Returning Series" || data.status === "In Production") statusText = "🟢 Läuft noch";
+          else if (data.status === "Ended") statusText = "🔴 Beendet";
+          else if (data.status === "Canceled") statusText = "❌ Abgebrochen";
+          else if (data.status) statusText = String(data.status);
+        }
+
+        const relDate = String(tc === "s" ? (data.first_air_date || "") : (data.release_date || "")).trim();
+        const yearStr = relDate.length >= 4 ? relDate.slice(0, 4) : "K.A.";
+        const genresList = (data.genres || []).filter(g => g && g.name).map(g => ({ id: g.id, name: g.name }));
+        const rawCast = Array.isArray(data.credits?.cast) && data.credits.cast.length > 0
+          ? data.credits.cast
+          : (Array.isArray(data.aggregate_credits?.cast) ? data.aggregate_credits.cast : []);
+        const castList = rawCast.slice(0, 14).filter(c => c && c.name).map(c => ({
+          id: c.id || null,
+          name: String(c.name).trim(),
+          character: String(c.character || (Array.isArray(c.roles) && c.roles[0]?.character) || "").trim(),
+          profile_path: String(c.profile_path || "").trim()
+        }));
+
+        const rawDirs = tc === "s"
+          ? [...(data.created_by || []), ...(data.credits?.crew || []).filter(c => c && (c.job === "Director" || c.job === "Series Director" || c.job === "Executive Producer"))]
+          : (data.credits?.crew || []).filter(c => c && c.job === "Director");
+        const seenDir = new Set();
+        const directorsList = [];
+        for (const dr of rawDirs) {
+          if (!dr || !dr.name) continue;
+          const dk = dr.id || dr.name;
+          if (seenDir.has(dk)) continue;
+          seenDir.add(dk);
+          directorsList.push({ id: dr.id || null, name: String(dr.name).trim(), profile_path: String(dr.profile_path || "").trim() });
+          if (directorsList.length >= 3) break;
+        }
+
+        const studiosList = [...(data.production_companies || []), ...(tc === "s" ? (data.networks || []) : [])]
+          .filter(c => c && c.name)
+          .slice(0, 6)
+          .map(c => ({ id: c.id, name: c.name }));
+
+        const deWatch = data["watch/providers"]?.results?.DE;
+        const flatrate = (deWatch?.flatrate || []).slice(0, 4).map(p => p.provider_name).join(", ") || null;
+        const deWatchAll = [
+          ...(deWatch?.flatrate || []),
+          ...(deWatch?.free || []),
+          ...(deWatch?.ads || []),
+          ...(deWatch?.rent || []),
+          ...(deWatch?.buy || [])
+        ];
+        const allProviders = Array.from(new Set(deWatchAll.map(p => p.provider_name).filter(Boolean))).join(", ") || flatrate || "";
+
+        const posterPath = data.poster_path || (data.images?.posters?.[0]?.file_path) || "";
+        const backdropPath = data.backdrop_path || (data.images?.backdrops?.[0]?.file_path) || "";
+        const logoPath = pickBestClearLogoFromTmdbImagesClient(data.images);
+        const trailers = extractTrailersFromTmdbVideosClient(data.videos);
+        const epRuntime = Array.isArray(data.episode_run_time) && data.episode_run_time[0] ? data.episode_run_time[0] : (data.last_episode_to_air?.runtime || 0);
+        const runtimeStr = tc === "m"
+          ? (data.runtime ? (data.runtime + " Min.") : "Keine Angabe")
+          : (epRuntime ? (epRuntime + " Min. pro Folge") : "Keine Angabe");
+
+        const seasonsArr = tc === "s"
+          ? (Array.isArray(data.seasons)
+              ? data.seasons.filter(s => s && Number.isFinite(Number(s.season_number))).map(s => Number(s.season_number)).sort((a, b) => a - b)
+              : [1])
+          : undefined;
+        const seasonCounts = {};
+        if (tc === "s" && Array.isArray(data.seasons)) {
+          data.seasons.forEach(s => {
+            if (s && Number.isFinite(Number(s.season_number))) {
+              seasonCounts[String(s.season_number)] = Number(s.episode_count || 0);
+            }
+          });
+        }
+
+        const isSaved = typeof isMediaSavedInWatchlistClient === "function"
+          ? isMediaSavedInWatchlistClient(tc, numId)
+          : false;
+
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          id: Number(data.id || numId),
+          tmdb_id: Number(data.id || numId),
+          typeCode: tc,
+          title: String(tc === "s" ? (data.name || data.original_name || ("Serie #" + numId)) : (data.title || data.original_title || ("Film #" + numId))),
+          original_title: String(tc === "s" ? (data.original_name || "") : (data.original_title || "")),
+          year: yearStr,
+          releaseDate: relDate || "Keine Angabe",
+          overview: overview || "Keine Beschreibung verfügbar.",
+          isEnglishFallback,
+          poster_path: posterPath,
+          backdrop_path: backdropPath,
+          logo_path: logoPath,
+          vote: Number(data.vote_average || 0) > 0 ? Number(data.vote_average).toFixed(1) : "0.0",
+          vote_average: Number(data.vote_average || 0),
+          runtime: runtimeStr,
+          country: String(data.production_countries?.[0]?.name || data.origin_country?.[0] || "Keine Angabe"),
+          fsk,
+          statusText: tc === "s" ? statusText : undefined,
+          genres: genresList.map(g => g.name).join(", ") || "Keine Angabe",
+          genresList,
+          directors: directorsList.map(d => d.name).join(", ") || "Keine Angabe",
+          directorsList,
+          casts: castList.map(c => c.name).join(", ") || "Keine Angabe",
+          castList,
+          studios: studiosList.map(s => s.name).join(", ") || "Keine Angabe",
+          studiosList,
+          providers: flatrate,
+          allProviders,
+          collection: tc === "m" && data.belongs_to_collection ? { id: data.belongs_to_collection.id, name: data.belongs_to_collection.name } : null,
+          seasons: seasonsArr,
+          seasonCounts: tc === "s" ? seasonCounts : undefined,
+          numberOfSeasons: tc === "s" ? Number(data.number_of_seasons || (seasonsArr ? seasonsArr.filter(n => n > 0).length : 1)) : undefined,
+          numberOfEpisodes: tc === "s" ? Number(data.number_of_episodes || 0) : undefined,
+          firstVipSeason: tc === "s" ? ((seasonsArr && seasonsArr.find(n => n > 0)) || (seasonsArr && seasonsArr[0]) || 1) : undefined,
+          trailers,
+          hasTrailer: Boolean(trailers && trailers.key),
+          trailerKey: trailers ? trailers.key : null,
+          tmdbDeUrl: "https://www.themoviedb.org/" + (tc === "s" ? "tv" : "movie") + "/" + numId + "?language=de-DE",
+          isSaved,
+          files: []
+        };
+      }
+
+      async function fetchLocalTmdbSeasonFallbackClient(seriesId, seasonNum) {
+        const sid = Number(seriesId);
+        const sNum = Number(seasonNum);
+        if (!Number.isInteger(sid) || sid <= 0 || sid >= 8000000 || !Number.isFinite(sNum) || sNum < 0) return null;
+        const data = await tpDirectTmdbFetchJsonClient("/tv/" + sid + "/season/" + sNum, { language: "de-DE" }, { ttlMs: 15 * 60 * 1000 });
+        if (!data || !Array.isArray(data.episodes)) return null;
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          id: data.id || (sid + "_" + sNum),
+          season_number: sNum,
+          name: String(data.name || ("Staffel " + sNum)),
+          seasonEpisodeCount: data.episodes.length,
+          episodes: data.episodes.map(ep => ({
+            id: ep.id,
+            episode_number: Number(ep.episode_number || 0),
+            season_number: Number(ep.season_number != null ? ep.season_number : sNum),
+            name: String(ep.name || ("Folge " + ep.episode_number)),
+            air_date: String(ep.air_date || ""),
+            runtime: ep.runtime ? (ep.runtime + " Min.") : "",
+            vote_average: Number(ep.vote_average || 0),
+            still_path: String(ep.still_path || ""),
+            overview: String(ep.overview || ""),
+            files: [],
+            versions: []
+          }))
+        };
+      }
+
+      function mapLocalTmdbListItemClient(raw, fallbackTypeCode) {
+        if (!raw || !raw.id) return null;
+        const mt = String(raw.media_type || "").toLowerCase();
+        if (mt === "person") return null;
+        const tc = (mt === "tv" || (!mt && fallbackTypeCode === "s")) ? "s" : "m";
+        return {
+          id: Number(raw.id),
+          tmdb_id: Number(raw.id),
+          typeCode: tc,
+          media_type: tc === "s" ? "tv" : "movie",
+          title: String(tc === "s" ? (raw.name || raw.original_name || raw.title || "") : (raw.title || raw.original_title || raw.name || "")),
+          name: String(tc === "s" ? (raw.name || raw.title || "") : (raw.title || raw.name || "")),
+          overview: String(raw.overview || ""),
+          poster_path: String(raw.poster_path || ""),
+          backdrop_path: String(raw.backdrop_path || ""),
+          vote_average: Number(raw.vote_average || 0),
+          vote_count: Number(raw.vote_count || 0),
+          release_date: String(raw.release_date || ""),
+          first_air_date: String(raw.first_air_date || ""),
+          genre_ids: Array.isArray(raw.genre_ids) ? raw.genre_ids : [],
+          popularity: Number(raw.popularity || 0),
+          _fromLocalTmdbFallback: true
+        };
+      }
+
+      function applyUserSettingsToLocalTmdbDiscoverParamsClient(params, tc, explicitGenreId, explicitCompanyId, bypassFilters) {
+        const isMovie = tc !== "s";
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const s = (!bypassFilters && state && state.settings && typeof state.settings === "object") ? state.settings : null;
+        const showUnreleased = Boolean(s && s.showUnreleased);
+        const filtersOn = Boolean(s && s.filtersActive !== false);
+        let hasRestrictiveFilter = false;
+
+        const incGenreIds = new Set();
+        const gStr = String(explicitGenreId || "all").trim();
+        if (gStr && gStr !== "all" && /^\\d+$/.test(gStr)) {
+          incGenreIds.add(gStr);
+        }
+
+        const genreMapObj = isMovie ? (MOVIE_GENRES_CLIENT || {}) : (SERIES_GENRES_CLIENT || {});
+        const nameToGenreIds = (namesArr) => {
+          const out = new Set();
+          if (!Array.isArray(namesArr) || namesArr.length === 0) return out;
+          const lowerNeedles = new Set(namesArr.map(n => String(n || "").trim().toLowerCase()).filter(Boolean));
+          for (const gid of Object.keys(genreMapObj)) {
+            const gName = String(genreMapObj[gid] || "").trim().toLowerCase();
+            if (gName && lowerNeedles.has(gName)) out.add(String(gid));
+          }
+          return out;
+        };
+
+        if (filtersOn && s) {
+          const incG = nameToGenreIds(s.includedGenres);
+          for (const id of incG) { incGenreIds.add(id); hasRestrictiveFilter = true; }
+          const excG = nameToGenreIds(s.excludedGenres);
+          for (const incId of incGenreIds) excG.delete(incId);
+          if (excG.size > 0) {
+            params.without_genres = Array.from(excG).join(",");
+            hasRestrictiveFilter = true;
+          }
+
+          const incStudios = Array.isArray(s.includedStudios) ? s.includedStudios : [];
+          const excStudios = Array.isArray(s.excludedStudios) ? s.excludedStudios : [];
+          const companyIds = [];
+          if (incStudios.length > 0 && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+            STUDIO_OPTIONS_CLIENT.filter(st => st && incStudios.includes(st.id)).forEach(st => {
+              if (Array.isArray(st.companyIds)) companyIds.push(...st.companyIds);
+            });
+            if (companyIds.length > 0) hasRestrictiveFilter = true;
+          }
+          const cStr = String(explicitCompanyId || "").trim();
+          if (cStr && /^\\d+$/.test(cStr)) companyIds.push(cStr);
+          if (companyIds.length > 0) {
+            params.with_companies = Array.from(new Set(companyIds.map(String))).join("|");
+          }
+          if (excStudios.length > 0 && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+            const excComp = [];
+            STUDIO_OPTIONS_CLIENT.filter(st => st && excStudios.includes(st.id)).forEach(st => {
+              if (Array.isArray(st.companyIds)) excComp.push(...st.companyIds);
+            });
+            if (excComp.length > 0) {
+              params.without_companies = Array.from(new Set(excComp.map(String))).join("|");
+              hasRestrictiveFilter = true;
+            }
+          }
+
+          const incPlatRaw = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
+          const excPlatRaw = Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [];
+          if ((incPlatRaw.length > 0 || excPlatRaw.length > 0) && Array.isArray(PLATFORM_OPTIONS_CLIENT)) {
+            const normPlat = (p) => (typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient(p) : String(p || ""));
+            const incP = incPlatRaw.map(normPlat);
+            const excP = excPlatRaw.map(normPlat);
+            params.watch_region = "DE";
+            if (incP.length > 0) {
+              const pIds = [];
+              PLATFORM_OPTIONS_CLIENT.filter(pl => pl && incP.includes(pl.id)).forEach(pl => {
+                if (Array.isArray(pl.providerIds)) pIds.push(...pl.providerIds);
+              });
+              if (pIds.length > 0) {
+                params.with_watch_providers = Array.from(new Set(pIds.map(String))).join("|");
+                hasRestrictiveFilter = true;
+              }
+            }
+            if (excP.length > 0) {
+              const pIds = [];
+              PLATFORM_OPTIONS_CLIENT.filter(pl => pl && excP.includes(pl.id)).forEach(pl => {
+                if (Array.isArray(pl.providerIds)) pIds.push(...pl.providerIds);
+              });
+              if (pIds.length > 0) {
+                params.without_watch_providers = Array.from(new Set(pIds.map(String))).join("|");
+                hasRestrictiveFilter = true;
+              }
+            }
+          }
+
+          const incFsk = Array.isArray(s.includedFsk) ? s.includedFsk : [];
+          const excFsk = Array.isArray(s.excludedFsk) ? s.excludedFsk : [];
+          if (isMovie && (incFsk.length > 0 || excFsk.length > 0)) {
+            const fskMap = [
+              { label: "FSK 0", cert: "0" },
+              { label: "FSK 6", cert: "6" },
+              { label: "FSK 12", cert: "12" },
+              { label: "FSK 16", cert: "16" },
+              { label: "FSK 18", cert: "18" }
+            ];
+            let allowed = incFsk.length > 0
+              ? fskMap.filter(f => incFsk.includes(f.label)).map(f => f.cert)
+              : fskMap.map(f => f.cert);
+            if (excFsk.length > 0) {
+              const blocked = new Set(fskMap.filter(f => excFsk.includes(f.label)).map(f => f.cert));
+              allowed = allowed.filter(c => !blocked.has(c));
+            }
+            if (allowed.length > 0 && allowed.length < fskMap.length) {
+              params.certification_country = "DE";
+              params.certification = allowed.join("|");
+              hasRestrictiveFilter = true;
+            }
+          }
+
+          const incEras = Array.isArray(s.includedEras) ? s.includedEras : [];
+          const excEras = Array.isArray(s.excludedEras) ? s.excludedEras : [];
+          if ((incEras.length > 0 || excEras.length > 0) && Array.isArray(ERA_OPTIONS_CLIENT) && ERA_OPTIONS_CLIENT.length > 0) {
+            const activeEras = incEras.length > 0
+              ? ERA_OPTIONS_CLIENT.filter(e => e && incEras.includes(e.id) && !excEras.includes(e.id))
+              : ERA_OPTIONS_CLIENT.filter(e => e && !excEras.includes(e.id));
+            if (activeEras.length > 0) {
+              const minYr = Math.max(1900, Math.min(...activeEras.map(e => Number(e.min || 1900))));
+              const maxYr = Math.max(...activeEras.map(e => Number(e.max || 9999)));
+              const minDate = minYr + "-01-01";
+              const maxDate = (maxYr >= 9000 || (!showUnreleased && (maxYr + "-12-31") > todayStr)) ? todayStr : (maxYr + "-12-31");
+              if (isMovie) {
+                params["primary_release_date.gte"] = minDate;
+                if (!(maxYr >= 9000 && showUnreleased)) params["primary_release_date.lte"] = maxDate;
+              } else {
+                params["first_air_date.gte"] = minDate;
+                if (!(maxYr >= 9000 && showUnreleased)) params["first_air_date.lte"] = maxDate;
+              }
+              hasRestrictiveFilter = true;
+            }
+          }
+        } else {
+          const cStr = String(explicitCompanyId || "").trim();
+          if (cStr && /^\\d+$/.test(cStr)) params.with_companies = cStr;
+        }
+
+        if (incGenreIds.size > 0) {
+          params.with_genres = Array.from(incGenreIds).join("|");
+        }
+        if (!showUnreleased && !params["primary_release_date.lte"] && !params["first_air_date.lte"]) {
+          if (isMovie) params["primary_release_date.lte"] = todayStr;
+          else params["first_air_date.lte"] = todayStr;
+        }
+        return hasRestrictiveFilter;
+      }
+
+      async function fetchLocalTmdbDiscoverFallbackClient(typeCode, genreId, mode, sort, pageNum, companyId, bypassFilters) {
+        const tc = typeCode === "s" ? "s" : "m";
+        const pathType = tc === "s" ? "tv" : "movie";
+        const p = Math.max(1, Number(pageNum) || 1);
+        let endpoint = "/discover/" + pathType;
+        const params = { language: "de-DE", page: p, include_adult: "false" };
+
+        const sortMap = {
+          pop_desc: "popularity.desc",
+          pop_asc: "popularity.asc",
+          rating_desc: "vote_average.desc",
+          rating_asc: "vote_average.asc",
+          year_desc: tc === "s" ? "first_air_date.desc" : "primary_release_date.desc",
+          year_asc: tc === "s" ? "first_air_date.asc" : "primary_release_date.asc",
+          newest: tc === "s" ? "first_air_date.desc" : "primary_release_date.desc",
+          oldest: tc === "s" ? "first_air_date.asc" : "primary_release_date.asc",
+          title_asc: tc === "s" ? "name.asc" : "title.asc"
+        };
+        const mStr = String(mode || "trend").toLowerCase();
+        const gStr = String(genreId || "all").trim();
+        const hasGenre = gStr && gStr !== "all" && /^\\d+$/.test(gStr);
+        const cStr = String(companyId || "").trim();
+        const hasCompany = Boolean(cStr && /^\\d+$/.test(cStr));
+        const isRandomMode = mStr === "random";
+        const hasUserFilters = applyUserSettingsToLocalTmdbDiscoverParamsClient(params, tc, genreId, companyId, Boolean(bypassFilters));
+
+        if (isRandomMode) {
+          params.page = p > 1 ? p : (1 + Math.floor(Math.random() * 5));
+          params.sort_by = sortMap[sort] || "popularity.desc";
+          params["vote_count.gte"] = 50;
+        } else if (mStr === "trend" && !hasGenre && !hasCompany && !hasUserFilters && (!sort || sort === "default" || sort === "pop_desc")) {
+          endpoint = "/trending/" + pathType + "/week";
+          delete params["primary_release_date.lte"];
+          delete params["first_air_date.lte"];
+        } else if ((mStr === "new" || mStr === "now_playing") && !hasGenre && !hasCompany && !hasUserFilters) {
+          endpoint = tc === "s" ? "/tv/on_the_air" : "/movie/now_playing";
+          delete params["primary_release_date.lte"];
+          delete params["first_air_date.lte"];
+          if (tc === "m") params.region = "DE";
+        } else {
+          params.sort_by = sortMap[sort] || (mStr === "top" || mStr === "gems" ? "vote_average.desc" : (mStr === "new" ? (tc === "s" ? "first_air_date.desc" : "primary_release_date.desc") : "popularity.desc"));
+          if (mStr === "top" || sort === "rating_desc") {
+            params["vote_count.gte"] = 150;
+          } else if (mStr === "secret" || mStr === "gems") {
+            params["vote_average.gte"] = 7.2;
+            params["vote_count.gte"] = 25;
+            params["vote_count.lte"] = 650;
+          }
+        }
+
+        let data = await tpDirectTmdbFetchJsonClient(endpoint, params, { ttlMs: isRandomMode ? (30 * 1000) : (5 * 60 * 1000) });
+        if (isRandomMode && (!data || !Array.isArray(data.results) || data.results.length === 0) && params.page > 1) {
+          params.page = 1;
+          data = await tpDirectTmdbFetchJsonClient(endpoint, params, { ttlMs: 30 * 1000 });
+        }
+        if (!data || !Array.isArray(data.results)) return null;
+        const items = data.results.map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
+        if (isRandomMode && items.length > 1) {
+          for (let i = items.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            const tmp = items[i];
+            items[i] = items[j];
+            items[j] = tmp;
+          }
+        }
+        const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          items,
+          totalPages,
+          totalResults: Number(data.total_results || items.length),
+          hasMore: p < totalPages
+        };
+      }
+
+      async function fetchLocalTmdbSearchFallbackClient(query, scope, pageNum) {
+        const cleanQ = String(query || "").trim();
+        if (!cleanQ) return null;
+        const p = Math.max(1, Number(pageNum) || 1);
+        const sc = String(scope || "all").toLowerCase();
+        const endpoint = sc === "m" || sc === "movie"
+          ? "/search/movie"
+          : (sc === "s" || sc === "tv" ? "/search/tv" : "/search/multi");
+        const data = await tpDirectTmdbFetchJsonClient(endpoint, {
+          query: cleanQ,
+          language: "de-DE",
+          include_adult: "false",
+          page: p
+        }, { ttlMs: 3 * 60 * 1000 });
+        if (!data || !Array.isArray(data.results)) return null;
+        const fallbackTc = sc === "s" || sc === "tv" ? "s" : "m";
+        const items = [];
+        const persons = [];
+        for (const r of data.results) {
+          if (!r || !r.id) continue;
+          if (String(r.media_type || "").toLowerCase() === "person") {
+            persons.push({
+              id: Number(r.id),
+              name: String(r.name || "").trim(),
+              profile_path: String(r.profile_path || "").trim(),
+              known_for_department: String(r.known_for_department || "")
+            });
+            continue;
+          }
+          const mapped = mapLocalTmdbListItemClient(r, fallbackTc);
+          if (mapped) items.push(mapped);
+        }
+        const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          items,
+          persons: persons.slice(0, 6),
+          collections: [],
+          universes: [],
+          studios: [],
+          totalPages,
+          totalResults: Number(data.total_results || items.length),
+          hasMore: p < totalPages
+        };
+      }
+
+      async function fetchLocalTmdbSimilarFallbackClient(typeCode, rawId) {
+        const numId = Number(rawId);
+        if (!Number.isInteger(numId) || numId <= 0 || numId >= 8000000) return null;
+        const tc = typeCode === "s" ? "s" : "m";
+        const pathType = tc === "s" ? "tv" : "movie";
+        let data = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId + "/recommendations", { language: "de-DE", page: 1 }, { ttlMs: 15 * 60 * 1000 });
+        if (!data || !Array.isArray(data.results) || data.results.length === 0) {
+          data = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId + "/similar", { language: "de-DE", page: 1 }, { ttlMs: 15 * 60 * 1000 });
+        }
+        if (!data || !Array.isArray(data.results)) return null;
+        const items = data.results.slice(0, 16).map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
+        return { ok: true, _fromLocalTmdbFallback: true, items };
+      }
+
+      async function fetchLocalTmdbCollectionFallbackClient(colId) {
+        const cid = Number(colId);
+        if (!Number.isInteger(cid) || cid <= 0) return null;
+        const data = await tpDirectTmdbFetchJsonClient("/collection/" + cid, { language: "de-DE" }, { ttlMs: 30 * 60 * 1000 });
+        if (!data || !Array.isArray(data.parts)) return null;
+        const items = data.parts
+          .map(r => mapLocalTmdbListItemClient(r, "m"))
+          .filter(Boolean)
+          .sort((a, b) => String(a.release_date || "9999").localeCompare(String(b.release_date || "9999")));
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          id: Number(data.id || cid),
+          name: String(data.name || ""),
+          overview: String(data.overview || ""),
+          poster_path: String(data.poster_path || ""),
+          backdrop_path: String(data.backdrop_path || ""),
+          items
+        };
+      }
+
+      async function fetchLocalTmdbCollectionSearchFallbackClient(query) {
+        const cleanQ = String(query || "").trim();
+        if (!cleanQ) return { ok: true, _fromLocalTmdbFallback: true, results: [] };
+        const data = await tpDirectTmdbFetchJsonClient("/search/collection", {
+          query: cleanQ,
+          language: "de-DE",
+          include_adult: "false",
+          page: 1
+        }, { ttlMs: 10 * 60 * 1000 });
+        if (!data || !Array.isArray(data.results)) return null;
+        const results = data.results
+          .filter(c => c && Number(c.id) > 0 && c.name)
+          .slice(0, 20)
+          .map(c => ({
+            id: Number(c.id),
+            name: String(c.name || "").trim(),
+            poster_path: String(c.poster_path || "").trim(),
+            backdrop_path: String(c.backdrop_path || "").trim(),
+            overview: String(c.overview || "").trim()
+          }));
+        return { ok: true, _fromLocalTmdbFallback: true, results };
+      }
+
+      async function fetchLocalTmdbUniverseFallbackClient(uniId) {
+        const cleanId = String(uniId || "").trim();
+        const uni = (CINEMATIC_UNIVERSES_CLIENT || []).find(u => u && String(u.id) === cleanId);
+        if (!uni) return null;
+        const colIds = Array.isArray(uni.collectionIds) ? uni.collectionIds : [];
+        const movIds = Array.isArray(uni.movieIds || uni.extraMovieIds) ? (uni.movieIds || uni.extraMovieIds) : [];
+        const byId = new Map();
+        const pushMovieRaw = (raw) => {
+          if (!raw || !raw.id) return;
+          const numId = Number(raw.id);
+          if (!Number.isInteger(numId) || numId <= 0 || byId.has(numId)) return;
+          let mapped = raw._fromLocalTmdbFallback ? raw : mapLocalTmdbListItemClient(raw, "m");
+          if (!mapped) return;
+          if (typeof enrichUiItemWithTelePortV1BadgeClient === "function") {
+            mapped = enrichUiItemWithTelePortV1BadgeClient(mapped, "m");
+          }
+          byId.set(numId, mapped);
+        };
+
+        for (let i = 0; i < colIds.length; i += 4) {
+          const batch = colIds.slice(i, i + 4);
+          const batchRes = await Promise.all(batch.map(cid => fetchLocalTmdbCollectionFallbackClient(cid).catch(() => null)));
+          for (const col of batchRes) {
+            if (col && Array.isArray(col.items)) {
+              for (const it of col.items) pushMovieRaw(it);
+            }
+          }
+        }
+
+        if (uni.discoverParams) {
+          const maxPages = Math.max(1, Math.min(2, Number(uni.discoverPages || 2)));
+          const extraParams = {};
+          try {
+            const sp = new URLSearchParams(String(uni.discoverParams));
+            sp.forEach((v, k) => { extraParams[k] = v; });
+          } catch (_e) {}
+          for (let p = 1; p <= maxPages; p++) {
+            const dData = await tpDirectTmdbFetchJsonClient("/discover/movie", {
+              language: "de-DE",
+              include_adult: "false",
+              ...extraParams,
+              page: p
+            }, { ttlMs: 30 * 60 * 1000 }).catch(() => null);
+            if (!dData || !Array.isArray(dData.results) || dData.results.length === 0) break;
+            for (const r of dData.results) pushMovieRaw(r);
+            if (dData.results.length < 20) break;
+          }
+        }
+
+        const missingMovIds = movIds.map(Number).filter(mid => Number.isInteger(mid) && mid > 0 && !byId.has(mid)).slice(0, 12);
+        for (let i = 0; i < missingMovIds.length; i += 4) {
+          const batch = missingMovIds.slice(i, i + 4);
+          const batchRes = await Promise.all(batch.map(mid => tpDirectTmdbFetchJsonClient("/movie/" + mid, { language: "de-DE" }, { ttlMs: 30 * 60 * 1000 }).catch(() => null)));
+          for (const m of batchRes) {
+            if (m && m.id) pushMovieRaw(m);
+          }
+        }
+
+        const items = Array.from(byId.values()).sort((a, b) => String(a.release_date || "9999").localeCompare(String(b.release_date || "9999")));
+        if (items.length === 0) return null;
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          id: uni.id,
+          name: String(uni.name || "Filmuniversum"),
+          icon: String(uni.icon || "🌌"),
+          category: String(uni.category || "universe"),
+          defaultSort: String(uni.defaultSort || "year_asc"),
+          items
+        };
+      }
+
+      async function fetchLocalTmdbLogoFallbackClient(typeCode, rawId) {
+        const numId = Number(rawId);
+        if (!Number.isInteger(numId) || numId <= 0 || numId >= 8000000) return null;
+        const pathType = typeCode === "s" ? "tv" : "movie";
+        const data = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId + "/images", { include_image_language: "de,en,null" }, { ttlMs: 30 * 60 * 1000 });
+        if (!data) return null;
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          logo_path: pickBestClearLogoFromTmdbImagesClient(data)
+        };
+      }
+
+      async function fetchLocalTmdbPersonCreditsFallbackClient(personId, personName) {
+        let pid = Number(personId);
+        const cleanName = String(personName || "").trim();
+        if (!Number.isInteger(pid) || pid <= 0) {
+          if (!cleanName) return null;
+          const searchData = await tpDirectTmdbFetchJsonClient("/search/person", {
+            query: cleanName,
+            language: "de-DE",
+            include_adult: "false",
+            page: 1
+          }, { ttlMs: 10 * 60 * 1000 });
+          const firstMatch = searchData && Array.isArray(searchData.results)
+            ? searchData.results.find(r => r && Number(r.id) > 0)
+            : null;
+          if (!firstMatch) return null;
+          pid = Number(firstMatch.id);
+        }
+        const data = await tpDirectTmdbFetchJsonClient("/person/" + pid, {
+          language: "de-DE",
+          append_to_response: "combined_credits"
+        }, { ttlMs: 15 * 60 * 1000 });
+        if (!data || !data.id) return null;
+        let bioText = String(data.biography || "").trim();
+        if (!bioText) {
+          const enData = await tpDirectTmdbFetchJsonClient("/person/" + pid, { language: "en-US" }, { ttlMs: 30 * 60 * 1000 }).catch(() => null);
+          if (enData && enData.biography) bioText = String(enData.biography || "").trim();
+        }
+        const credits = data.combined_credits && typeof data.combined_credits === "object" ? data.combined_credits : {};
+        const rawEntries = [
+          ...(Array.isArray(credits.cast) ? credits.cast : []),
+          ...(Array.isArray(credits.crew) ? credits.crew : [])
+        ];
+        const seenKeys = new Set();
+        const items = [];
+        for (const raw of rawEntries) {
+          if (!raw || !raw.id) continue;
+          const mt = String(raw.media_type || "").toLowerCase();
+          if (mt !== "movie" && mt !== "tv") continue;
+          const tc = mt === "tv" ? "s" : "m";
+          const dedupKey = tc + "_" + Number(raw.id);
+          if (seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          let mapped = mapLocalTmdbListItemClient(raw, tc);
+          if (!mapped) continue;
+          if (typeof enrichUiItemWithTelePortV1BadgeClient === "function") {
+            mapped = enrichUiItemWithTelePortV1BadgeClient(mapped, tc);
+          }
+          items.push(mapped);
+        }
+        items.sort((a, b) => {
+          const pDiff = (Number(b.popularity) || 0) - (Number(a.popularity) || 0);
+          if (pDiff !== 0) return pDiff;
+          return (Number(b.vote_count) || 0) - (Number(a.vote_count) || 0);
+        });
+        const resolvedName = String(data.name || cleanName || "Person").trim();
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          personName: resolvedName,
+          persons: [{
+            id: Number(data.id),
+            name: resolvedName,
+            profile_path: String(data.profile_path || "").trim(),
+            biography: bioText,
+            birthday: String(data.birthday || "").trim(),
+            place_of_birth: String(data.place_of_birth || "").trim(),
+            known_for_department: String(data.known_for_department || "").trim()
+          }],
+          items: items.slice(0, 80)
+        };
+      }
+
+      async function fetchLocalTmdbCoverHealFallbackClient(typeCode, rawId, size, brokenUrl) {
+        const numId = Number(rawId);
+        if (!Number.isInteger(numId) || numId <= 0 || numId >= 8000000) return "";
+        const pathType = typeCode === "s" ? "tv" : "movie";
+        const allowedSizes = { w92: 1, w154: 1, w185: 1, w342: 1, w500: 1, w780: 1 };
+        const safeSize = allowedSizes[String(size || "").trim()] ? String(size).trim() : "w342";
+        const brokenClean = String(brokenUrl || "").split("?")[0].trim();
+        const brokenFile = brokenClean ? String(brokenClean.split("/").pop() || "").trim() : "";
+        const data = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId, {
+          language: "de-DE",
+          append_to_response: "images",
+          include_image_language: "de,en,null"
+        }, { ttlMs: 30 * 60 * 1000 });
+        if (!data) return "";
+        const candidates = [];
+        if (typeof data.poster_path === "string" && data.poster_path.startsWith("/")) {
+          candidates.push(data.poster_path.trim());
+        }
+        const imgPosters = data.images && Array.isArray(data.images.posters) ? data.images.posters : [];
+        for (const p of imgPosters) {
+          if (p && typeof p.file_path === "string" && p.file_path.startsWith("/")) {
+            candidates.push(p.file_path.trim());
+          }
+        }
+        let chosen = "";
+        for (const c of candidates) {
+          const fname = String(c.split("/").pop() || "").trim();
+          if (!fname) continue;
+          if (!brokenFile || fname !== brokenFile) {
+            chosen = c;
+            break;
+          }
+        }
+        if (!chosen) return "";
+        return "https://image.tmdb.org/t/p/" + safeSize + chosen;
+      }
+
+      function onLocalTmdbKeyInputClient(contextId) {
+        const inp = document.getElementById("tpLocalTmdbKeyInp_" + contextId);
+        const hintEl = document.getElementById("tpLocalTmdbLiveHint_" + contextId);
+        const saveBtn = document.getElementById("tpLocalTmdbSaveBtn_" + contextId);
+        const testBtn = document.getElementById("tpLocalTmdbTestBtn_" + contextId);
+        if (!inp) return;
+        const v = validateTmdbApiKeyClient(inp.value);
+        if (hintEl) {
+          if (!v.clean) {
+            hintEl.style.color = "var(--muted)";
+            hintEl.textContent = "Unterstützt TMDB v3 API-Key (32 Hex-Zeichen) und v4 Read Access Token (JWT). Bleibt verschlüsselt lokal auf diesem Gerät.";
+          } else if (v.valid) {
+            hintEl.style.color = "#34d399";
+            hintEl.textContent = "✓ Format gültig (" + (v.keyType === "v4" ? "TMDB v4 Read Access Token" : "TMDB v3 API-Key") + ").";
+          } else {
+            hintEl.style.color = "#fbbf24";
+            hintEl.textContent = "⚠️ " + v.error;
+          }
+        }
+        if (saveBtn) {
+          saveBtn.setAttribute("aria-disabled", v.valid ? "false" : "true");
+          saveBtn.style.opacity = v.valid ? "" : "0.78";
+        }
+        if (testBtn) {
+          testBtn.setAttribute("aria-disabled", v.valid ? "false" : "true");
+          testBtn.style.opacity = v.valid ? "" : "0.78";
+        }
+      }
+
+      async function testLocalTmdbKeyFromFormClient(contextId) {
+        const inp = document.getElementById("tpLocalTmdbKeyInp_" + contextId);
+        const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
+        const testBtn = document.getElementById("tpLocalTmdbTestBtn_" + contextId);
+        if (!inp) return;
+        const raw = String(inp.value || "").trim();
+        const v = validateTmdbApiKeyClient(raw);
+        if (!v.valid) {
+          if (fbEl) { fbEl.style.color = "#f87171"; fbEl.textContent = "⚠️ " + v.error; }
+          return;
+        }
+        if (testBtn) testBtn.disabled = true;
+        if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "⏳ Prüfe Key direkt bei TMDB…"; }
+        try {
+          const probe = await probeLocalTmdbApiKeyLiveClient(v.clean);
+          if (fbEl) {
+            if (probe.ok) {
+              fbEl.style.color = "#34d399";
+              fbEl.textContent = "✅ TMDB-Key ist gültig & sofort einsatzbereit (" + (probe.keyType === "v4" ? "v4 Token" : "v3 Key") + ").";
+            } else {
+              fbEl.style.color = "#f87171";
+              fbEl.textContent = "❌ " + (probe.error || "Key-Prüfung fehlgeschlagen.");
+            }
+          }
+        } finally {
+          if (testBtn) testBtn.disabled = false;
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+        }
+      }
+
+      async function saveLocalTmdbKeyFromFormClient(contextId) {
+        const inp = document.getElementById("tpLocalTmdbKeyInp_" + contextId);
+        const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
+        const saveBtn = document.getElementById("tpLocalTmdbSaveBtn_" + contextId);
+        if (!inp) return;
+        const v = validateTmdbApiKeyClient(inp.value);
+        inp.value = v.clean;
+        if (!v.valid) {
+          if (fbEl) { fbEl.style.color = "#f87171"; fbEl.textContent = "⚠️ " + v.error; }
+          return;
+        }
+        if (saveBtn) saveBtn.disabled = true;
+        if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "⏳ Verschlüssele & speichere TMDB-Key lokal…"; }
+        try {
+          await saveLocalTmdbApiKeyClient(v.clean);
+          showHudToast("✅ Lokaler TMDB-Fallback verschlüsselt auf diesem Gerät gespeichert.");
+          if (contextId === "modal") {
+            const cb = _tpLocalTmdbModalOnSavedCb;
+            closeLocalTmdbFallbackModalClient(false);
+            if (typeof cb === "function") {
+              try { cb(); } catch (_e) {}
+            }
+          } else {
+            rerenderMountedLocalTmdbCardsClient();
+          }
+        } catch (err) {
+          if (fbEl) {
+            fbEl.style.color = "#f87171";
+            fbEl.textContent = "❌ " + (err?.message || "Fehler beim lokalen Speichern.");
+          }
+          if (saveBtn) saveBtn.disabled = false;
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+        }
+      }
+
+      async function removeLocalTmdbKeyFromFormClient(contextId) {
+        const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
+        if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "Entferne lokalen TMDB-Key…"; }
+        try {
+          await clearLocalTmdbApiKeyClient();
+          showHudToast("🗑️ Lokaler TMDB-Key entfernt.");
+          rerenderMountedLocalTmdbCardsClient();
+        } catch (err) {
+          if (fbEl) {
+            fbEl.style.color = "#f87171";
+            fbEl.textContent = "❌ " + (err?.message || "Fehler beim Entfernen.");
+          }
+        }
+      }
+
+      function renderLocalTmdbFallbackCardHtmlClient(contextId) {
+        const ctx = esc(String(contextId || "settings"));
+        const st = getLocalTmdbApiKeyStatusClient();
+        const isCustom = st.has_custom;
+        const isServerReady = Boolean(st.server_online && st.server_configured === true);
+        const needsUrgently = Boolean(!isCustom && (!st.server_online || st.server_configured === false || window._tpServerDetailsUnavailable));
+
+        const badgeHtml = isCustom
+          ? (isServerReady
+              ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.4)">Server + Lokaler Fallback bereit (' + esc(st.key_type.toUpperCase()) + ')</span>'
+              : '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(52,211,153,0.4)">Lokaler TMDB-Fallback aktiv (' + esc(st.key_type.toUpperCase()) + ')</span>')
+          : isServerReady
+            ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38)">Server-TMDB aktiv · Optional</span>'
+            : needsUrgently
+              ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45)">Lokaler Fallback empfohlen</span>'
+              : '<span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:rgba(148,163,184,0.16);color:var(--muted)">Optional (Offline-Fallback)</span>';
+
+        const guideHtml =
+          '<div class="tp-overlay-guide" style="margin-bottom:9px">' +
+            '<div style="font-weight:700;color:var(--text);margin-bottom:3px">So erhältst du kostenlos deinen eigenen TMDB API-Key (3 Schritte):</div>' +
+            '<div>1. Öffne <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openExternalUrlSafe(\\'https://www.themoviedb.org/settings/api\\')">themoviedb.org/settings/api</a> (kostenloses Konto genügt).</div>' +
+            '<div>2. Wähle <b>Developer</b> und kopiere deinen <b>API-Schlüssel (v3 auth)</b> oder dein <b>API-Lesezugriffstoken (v4)</b>.</div>' +
+            '<div>3. Füge den Key hier ein – er wird ausschließlich verschlüsselt auf diesem Gerät gespeichert (Zero-Knowledge) und niemals an den Worker gesendet.</div>' +
+          '</div>';
+
+        const formHtml =
+          guideHtml +
+          '<div style="display:flex;flex-direction:column;gap:8px">' +
+            '<div>' +
+              '<div style="font-size:11px;color:var(--muted);margin-bottom:3px">Lokaler TMDB API-Key (v3 32-Hex oder v4 Read Access Token):</div>' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                '<input id="tpLocalTmdbKeyInp_' + ctx + '" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (isCustom && st.masked_key ? ('Gespeichert: ' + esc(st.masked_key)) : 'TMDB v3 API-Key oder v4 Bearer-Token…') + '" oninput="onLocalTmdbKeyInputClient(\\'' + ctx + '\\')" onchange="onLocalTmdbKeyInputClient(\\'' + ctx + '\\')" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();saveLocalTmdbKeyFromFormClient(\\'' + ctx + '\\');}" style="flex:1;padding:8px 10px;font-size:13px;font-family:monospace" />' +
+                '<button type="button" class="btn" aria-pressed="false" aria-label="TMDB-Key ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'tpLocalTmdbKeyInp_' + ctx + '\\',this)" title="TMDB-Key ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+              '</div>' +
+            '</div>' +
+            '<div id="tpLocalTmdbLiveHint_' + ctx + '" style="font-size:11px;color:var(--muted)">Unterstützt TMDB v3 API-Key (32 Hex-Zeichen) und v4 Read Access Token (JWT). Bleibt verschlüsselt lokal auf diesem Gerät.</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+              '<button id="tpLocalTmdbSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>TMDB-Key lokal speichern</span></button>' +
+              '<button id="tpLocalTmdbTestBtn_' + ctx + '" type="button" class="btn ui-inline" aria-disabled="true" style="opacity:0.78" onclick="testLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("check", "ui-ico-xs") + '<span>Key testen</span></button>' +
+              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Lokalen Key entfernen</span></button>' : '') +
+            '</div>' +
+          '</div>';
+
+        const borderColor = needsUrgently
+          ? 'rgba(245,158,11,0.55)'
+          : isCustom
+            ? 'rgba(52,211,153,0.42)'
+            : 'rgba(148,163,184,0.28)';
+
+        if (needsUrgently) {
+          return '<div class="panel-box" style="border-color:' + borderColor + ';background:rgba(245,158,11,0.06)">' +
+            '<div class="section-title" style="margin-bottom:6px">' +
+              '<span class="ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>Lokaler TMDB-Fallback einrichten</span></span>' +
+              badgeHtml +
+            '</div>' +
+            '<p style="font-size:12px;color:var(--text);line-height:1.45;margin:0 0 8px 0">' +
+              (!st.server_online
+                ? 'Der Worker ist aktuell offline. Hinterlege einen lokalen TMDB-Key, damit Suche, Details, Episoden, Cast &amp; Trailer direkt im Browser weiterfunktionieren.'
+                : 'Auf diesem Server ist kein <code>TMDB_API_KEY</code> hinterlegt. Hinterlege hier optional deinen eigenen lokalen TMDB-Key.') +
+            '</p>' +
+            formHtml +
+            '<div id="tpLocalTmdbFeedback_' + ctx + '" style="font-size:12px;margin-top:6px"></div>' +
+          '</div>';
+        }
+
+        return '<div class="panel-box" style="border-color:' + borderColor + '">' +
+          '<div class="section-title" style="margin-bottom:6px">' +
+            '<span class="ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>Lokaler TMDB-Fallback (Offline-Absicherung)</span></span>' +
+            badgeHtml +
+          '</div>' +
+          (isCustom ? (
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+              '<span style="font-size:12px;color:var(--muted)">Verschlüsselter lokaler TMDB-Key bereit' + (st.masked_key ? (' · <code>' + esc(st.masked_key) + '</code>') : '') + ' – springt automatisch ein, sobald der Worker offline ist oder kein Server-TMDB verfügbar ist.</span>' +
+              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Entfernen</span></button>' +
+            '</div>' +
+            '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);cursor:pointer;margin-bottom:8px;padding:7px 9px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.22)">' +
+              '<input type="checkbox" ' + (st.prefer_direct ? 'checked ' : '') + 'onchange="setLocalTmdbPreferDirectEnabledClient(this.checked)" style="accent-color:#38bdf8;width:15px;height:15px;cursor:pointer" />' +
+              '<span><b>TMDB direkt im Browser laden</b> <span style="color:var(--muted)">(spart Worker-Quota · V1-Streams bleiben aktiv)</span></span>' +
+            '</label>'
+          ) : isServerReady ? (
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Der Server stellt bereits TMDB-Metadaten bereit. Optional kannst du hier schon jetzt einen eigenen lokalen TMDB-Key hinterlegen, damit die App auch bei einem Worker-Ausfall vollständig nutzbar bleibt.</div>'
+          ) : (
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Optional: Hinterlege einen lokalen TMDB-Key als Ausfallsicherheit für Offline-Modus, 0-Worker-Start &amp; E2E-Importer.</div>'
+          )) +
+          '<details style="margin-top:4px" ontoggle="if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache()">' +
+            '<summary style="cursor:pointer;font-size:12px;font-weight:700;color:#38bdf8;user-select:none;padding:4px 0">' +
+              (isCustom ? 'Lokalen TMDB-Key ändern / prüfen' : 'Optional: Eigenen lokalen TMDB-Key hinterlegen') +
+            '</summary>' +
+            '<div style="margin-top:8px">' + formHtml + '</div>' +
+          '</details>' +
+          '<div id="tpLocalTmdbFeedback_' + ctx + '" style="font-size:12px;margin-top:6px"></div>' +
+        '</div>';
+      }
+
+      function rerenderMountedLocalTmdbCardsClient() {
+        const targets = [
+          { id: "tpLocalTmdbFallbackMountSettings", ctx: "settings" },
+          { id: "tpLocalTmdbFallbackMountAccount", ctx: "account" }
+        ];
+        let didRender = false;
+        for (const t of targets) {
+          const el = document.getElementById(t.id);
+          if (el) {
+            el.innerHTML = renderLocalTmdbFallbackCardHtmlClient(t.ctx);
+            didRender = true;
+          }
+        }
+        if (didRender && typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function closeLocalTmdbFallbackModalClient(markDismissedSession, markOptNeverAsk) {
+        if (markDismissedSession) {
+          if (window._tpLocalTmdbPromptReason === "optional_server_ready") {
+            window._tpLocalTmdbOptPromptShownSession = true;
+          } else {
+            window._tpLocalTmdbOfflinePromptDismissedSession = true;
+          }
+        }
+        if (markOptNeverAsk) {
+          window._tpLocalTmdbOptPromptShownSession = true;
+          try { localStorage.setItem(TP_LOCAL_TMDB_OPT_DISMISSED_KEY, "1"); } catch (_e) {}
+        }
+        _tpLocalTmdbModalOnSavedCb = null;
+        window._tpLocalTmdbPromptOpen = false;
+        window._tpLocalTmdbPromptReason = "";
+        const existing = document.getElementById("tpLocalTmdbFallbackOverlay");
+        if (existing && existing.parentNode) {
+          existing.parentNode.removeChild(existing);
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        const restoreEl = _tpLocalTmdbModalPrevFocusEl;
+        _tpLocalTmdbModalPrevFocusEl = null;
+        const allowRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreEl && restoreEl.isConnected && allowRestore) {
+          setTimeout(() => {
+            if (shouldUseAutoSpatialFocusClient() && restoreEl.isConnected && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl)) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(restoreEl, false);
+            }
+          }, 25);
+        } else if (!allowRestore && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
+        }
+      }
+
+      function openLocalTmdbFallbackModalClient(opts) {
+        const reason = String((opts && opts.reason) || "manual");
+        const isOptional = reason === "optional_server_ready";
+        const isOffline = reason === "offline" || reason === "worker_unavailable";
+        const isServerMissing = reason === "server_missing";
+        const st = getLocalTmdbApiKeyStatusClient();
+
+        closeLocalTmdbFallbackModalClient(false, false);
+        _tpLocalTmdbModalOnSavedCb = (opts && typeof opts.onSaved === "function") ? opts.onSaved : null;
+        const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+        _tpLocalTmdbModalPrevFocusEl = (curEl && curEl !== document.body) ? curEl : null;
+        window._tpLocalTmdbPromptOpen = true;
+        window._tpLocalTmdbPromptReason = reason;
+
+        const titleText = isOptional
+          ? "Optional: Lokaler TMDB-Fallback"
+          : isOffline
+            ? "Worker offline – Lokaler TMDB-Fallback"
+            : isServerMissing
+              ? "Kein Server-TMDB – Lokalen Key einrichten"
+              : "Lokaler TMDB-Fallback";
+
+        const badgeHtml = isOptional
+          ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38)">Optional · Server-TMDB aktiv</span>'
+          : '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45)">Offline- &amp; Ausfallschutz</span>';
+
+        const descText = isOptional
+          ? "Im Worker ist bereits ein TMDB-Key hinterlegt. Du kannst optional schon jetzt einen eigenen lokalen TMDB-Key auf diesem Gerät speichern – dann funktionieren Suche, Details, Episoden, Cast &amp; Trailer nahtlos weiter, selbst wenn der Worker einmal offline ist."
+          : isOffline
+            ? "Der Worker ist aktuell nicht erreichbar. Wenn du deinen eigenen TMDB API-Key lokal hinterlegst, lädt TelePort alle Filmdetails, Staffeln, Cover, Suche &amp; Trailer direkt von TMDB – komplett ohne Worker."
+            : isServerMissing
+              ? "Auf diesem Server ist kein TMDB_API_KEY konfiguriert. Hinterlege deinen eigenen kostenlosen TMDB API-Key lokal auf diesem Gerät, um alle Metadaten, Suche &amp; Trailer freizuschalten."
+              : "Hinterlege deinen kostenlosen TMDB API-Key (v3 oder v4 Token) verschlüsselt auf diesem Gerät. Er wird automatisch genutzt, sobald der Worker offline ist oder keinen eigenen TMDB-Key hat.";
+
+        const overlay = document.createElement("div");
+        overlay.id = "tpLocalTmdbFallbackOverlay";
+        overlay.className = "tp-overlay-backdrop";
+        overlay.style.zIndex = "100450";
+        overlay.setAttribute("role", "dialog");
+        overlay.setAttribute("aria-modal", "true");
+        overlay.setAttribute("aria-label", titleText);
+        overlay.onclick = function(ev) {
+          if (ev.target === overlay) closeLocalTmdbFallbackModalClient(true, false);
+        };
+        overlay.innerHTML =
+          '<div class="tp-overlay-card is-wide' + (isOffline || isServerMissing ? ' is-warn' : '') + '">' +
+            '<div class="tp-overlay-header">' +
+              '<div class="tp-overlay-title ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>' + esc(titleText) + '</span></div>' +
+              '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeLocalTmdbFallbackModalClient(true,false)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' + badgeHtml + '</div>' +
+            '<p class="tp-overlay-desc" style="margin-bottom:10px">' + descText + '</p>' +
+            '<div class="tp-overlay-guide" style="margin-bottom:10px">' +
+              '<div style="font-weight:700;color:var(--text);margin-bottom:3px">Kostenlosen Key in 1 Minute holen:</div>' +
+              '<div>1. Öffne <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openExternalUrlSafe(\\'https://www.themoviedb.org/settings/api\\')">themoviedb.org/settings/api</a></div>' +
+              '<div>2. Kopiere deinen <b>API-Schlüssel (v3 auth)</b> oder dein <b>API-Lesezugriffstoken (v4)</b>.</div>' +
+              '<div>3. Der Key wird ausschließlich AES-256-GCM-verschlüsselt lokal gespeichert und niemals an den Worker gesendet.</div>' +
+            '</div>' +
+            '<div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                '<input id="tpLocalTmdbKeyInp_modal" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (st.has_custom && st.masked_key ? ('Gespeichert: ' + esc(st.masked_key)) : 'TMDB v3 API-Key (32 Hex) oder v4 Token…') + '" oninput="onLocalTmdbKeyInputClient(\\'modal\\')" onchange="onLocalTmdbKeyInputClient(\\'modal\\')" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();saveLocalTmdbKeyFromFormClient(\\'modal\\');}else if(event.key===\\'Escape\\'){event.preventDefault();event.stopPropagation();closeLocalTmdbFallbackModalClient(true,false);}" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />' +
+                '<button type="button" class="btn" aria-pressed="false" aria-label="TMDB-Key ein-/ausblenden" style="padding:9px 11px" onclick="togglePasswordVisibilityClient(\\'tpLocalTmdbKeyInp_modal\\',this)" title="TMDB-Key ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+              '</div>' +
+              '<div id="tpLocalTmdbLiveHint_modal" style="font-size:11px;color:var(--muted)">Unterstützt TMDB v3 API-Key (32 Hex-Zeichen) und v4 Read Access Token (JWT).</div>' +
+              '<div id="tpLocalTmdbFeedback_modal" style="font-size:12px"></div>' +
+            '</div>' +
+            '<div class="tp-overlay-actions" style="justify-content:space-between;flex-wrap:wrap">' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" class="btn" onclick="closeLocalTmdbFallbackModalClient(true,false)">Später</button>' +
+                (isOptional ? '<button type="button" class="btn" onclick="closeLocalTmdbFallbackModalClient(true,true)">Nicht mehr fragen</button>' : '') +
+              '</div>' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                '<button id="tpLocalTmdbTestBtn_modal" type="button" class="btn ui-inline" aria-disabled="true" style="opacity:0.78" onclick="testLocalTmdbKeyFromFormClient(\\'modal\\')">' + uiIcoClient("check", "ui-ico-xs") + '<span>Testen</span></button>' +
+                '<button id="tpLocalTmdbSaveBtn_modal" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveLocalTmdbKeyFromFormClient(\\'modal\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>' + (isOptional ? 'Optional lokal speichern' : 'Lokal speichern &amp; aktivieren') + '</span></button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+
+        document.body.appendChild(overlay);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        setTimeout(() => {
+          const inp = document.getElementById("tpLocalTmdbKeyInp_modal");
+          if (inp) {
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(inp, false);
+            }
+            try { inp.focus({ preventScroll: true }); } catch (_e) {}
+          }
+        }, 40);
+      }
+
+      function maybePromptLocalTmdbFallbackModalClient(opts) {
+        if (hasLocalTmdbApiKeyClient()) return false;
+        if (window._tpLocalTmdbPromptOpen) return false;
+        const reason = String((opts && opts.reason) || "offline");
+        const isOptional = reason === "optional_server_ready";
+
+        if (isOptional) {
+          if (window._tpLocalTmdbOptPromptShownSession) return false;
+          try {
+            if (localStorage.getItem(TP_LOCAL_TMDB_OPT_DISMISSED_KEY) === "1") return false;
+          } catch (_e) {}
+        } else {
+          if (window._tpLocalTmdbOfflinePromptDismissedSession) return false;
+        }
+
+        // Keine Kollision mit bereits offenen System-Overlays (Login, SAS-Pairing, Bestätigungs-Dialog)
+        const existingOverlay = document.querySelector(".tp-overlay-backdrop");
+        if (existingOverlay && existingOverlay.id !== "tpLocalTmdbFallbackOverlay") {
+          return false;
+        }
+        if (isOptional) {
+          window._tpLocalTmdbOptPromptShownSession = true;
+        }
+        openLocalTmdbFallbackModalClient(opts);
+        return true;
+      }
+
+      function scheduleAutoPromptLocalTmdbFallbackClient() {
+        if (_tpLocalTmdbAutoPromptTimer) {
+          clearTimeout(_tpLocalTmdbAutoPromptTimer);
+          _tpLocalTmdbAutoPromptTimer = null;
+        }
+        if (hasLocalTmdbApiKeyClient()) return;
+        const st = getLocalTmdbApiKeyStatusClient();
+        let reason = "";
+        if (!st.server_online || st.is_zero_worker) {
+          reason = "offline";
+        } else if (st.server_checked && st.server_configured === false) {
+          reason = "server_missing";
+        } else if (st.server_checked && st.server_configured === true) {
+          reason = "optional_server_ready";
+        } else {
+          return;
+        }
+        _tpLocalTmdbAutoPromptTimer = setTimeout(() => {
+          _tpLocalTmdbAutoPromptTimer = null;
+          maybePromptLocalTmdbFallbackModalClient({ reason });
+        }, reason === "optional_server_ready" ? 1800 : 700);
+      }
+
+      // Beim Start lokalen verschlüsselten TMDB-Key still in den RAM laden (für 0ms-Zugriff im Offline-Fall & E2E-Importer)
+      if (typeof window !== "undefined") {
+        window.validateTmdbApiKeyClient = validateTmdbApiKeyClient;
+        window.getLocalTmdbApiKeyStatusClient = getLocalTmdbApiKeyStatusClient;
+        window.getLocalTmdbApiKeyAsyncClient = getLocalTmdbApiKeyAsyncClient;
+        window.getLocalTmdbApiKeySyncClient = getLocalTmdbApiKeySyncClient;
+        window.hasLocalTmdbApiKeyClient = hasLocalTmdbApiKeyClient;
+        window.saveLocalTmdbApiKeyClient = saveLocalTmdbApiKeyClient;
+        window.clearLocalTmdbApiKeyClient = clearLocalTmdbApiKeyClient;
+        window.fetchLocalTmdbDetailsFallbackClient = fetchLocalTmdbDetailsFallbackClient;
+        window.fetchLocalTmdbSeasonFallbackClient = fetchLocalTmdbSeasonFallbackClient;
+        window.fetchLocalTmdbDiscoverFallbackClient = fetchLocalTmdbDiscoverFallbackClient;
+        window.fetchLocalTmdbSearchFallbackClient = fetchLocalTmdbSearchFallbackClient;
+        window.fetchLocalTmdbSimilarFallbackClient = fetchLocalTmdbSimilarFallbackClient;
+        window.fetchLocalTmdbCollectionFallbackClient = fetchLocalTmdbCollectionFallbackClient;
+        window.fetchLocalTmdbCollectionSearchFallbackClient = fetchLocalTmdbCollectionSearchFallbackClient;
+        window.fetchLocalTmdbUniverseFallbackClient = fetchLocalTmdbUniverseFallbackClient;
+        window.fetchLocalTmdbLogoFallbackClient = fetchLocalTmdbLogoFallbackClient;
+        window.fetchLocalTmdbPersonCreditsFallbackClient = fetchLocalTmdbPersonCreditsFallbackClient;
+        window.fetchLocalTmdbCoverHealFallbackClient = fetchLocalTmdbCoverHealFallbackClient;
+        window.isLocalTmdbPreferDirectEnabledClient = isLocalTmdbPreferDirectEnabledClient;
+        window.setLocalTmdbPreferDirectEnabledClient = setLocalTmdbPreferDirectEnabledClient;
+        window.shouldUseDirectLocalTmdbFastPathClient = shouldUseDirectLocalTmdbFastPathClient;
+        window.maybeProbeWorkerRecoveryBackgroundClient = maybeProbeWorkerRecoveryBackgroundClient;
+        window.renderLocalTmdbFallbackCardHtmlClient = renderLocalTmdbFallbackCardHtmlClient;
+        window.rerenderMountedLocalTmdbCardsClient = rerenderMountedLocalTmdbCardsClient;
+        window.openLocalTmdbFallbackModalClient = openLocalTmdbFallbackModalClient;
+        window.closeLocalTmdbFallbackModalClient = closeLocalTmdbFallbackModalClient;
+        window.maybePromptLocalTmdbFallbackModalClient = maybePromptLocalTmdbFallbackModalClient;
+        window.scheduleAutoPromptLocalTmdbFallbackClient = scheduleAutoPromptLocalTmdbFallbackClient;
+        hydrateLocalTmdbSessionCacheClient();
+        getLocalTmdbApiKeyAsyncClient().catch(function() {});
+        window.addEventListener("online", function() {
+          maybeProbeWorkerRecoveryBackgroundClient(true);
+        });
+        window.addEventListener("keydown", function(ev) {
+          if (ev && ev.key === "Escape" && window._tpLocalTmdbPromptOpen) {
+            if (
+              document.getElementById("tpSecureContextGuardModal") ||
+              document.getElementById("customDialogRoot")?.firstElementChild ||
+              document.getElementById("tpEmergencyVaultConfigOverlay")
+            ) {
+              return;
+            }
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeLocalTmdbFallbackModalClient(true, false);
+          }
+        }, true);
       }
 
       async function start2faQrSetup() {
@@ -4639,7 +6597,7 @@
               '<div style="font-size:11px;color:var(--muted)">Manueller Setup-Schlüssel (Base32 – wird niemals an externe QR-Server gesendet):<br><code style="color:#fbbf24;font-size:12px;user-select:all;letter-spacing:1px">' + esc(r.secret) + '</code></div>' +
               '<div style="font-size:12px;color:var(--text);font-weight:700;margin-top:4px">2. Gib zur Aktivierung den 6-stelligen Code aus der App ein:</div>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
-                '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirm2faSetupEnable();}" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
+                '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirm2faSetupEnable();}" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
                 '<button class="btn green" onclick="confirm2faSetupEnable()">' + uiIcoClient("check", "ui-ico-sm") + 'Code prüfen &amp; 2FA aktivieren</button>' +
               '</div>' +
             '</div>';
@@ -4649,7 +6607,9 @@
             setTimeout(() => {
               const vInp = document.getElementById("verifyTotpSetupInp");
               if (vInp) {
-                if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(vInp, false);
+                if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                  jumpSpatialFocus(vInp, false);
+                }
                 try { vInp.focus({ preventScroll: true }); } catch (_e) {}
               }
             }, 40);
@@ -4753,7 +6713,9 @@
               invalidateSpatialVisibleFocusablesCache();
             }
             if (tInp) {
-              if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(tInp, false);
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(tInp, false);
+              }
               try { tInp.focus({ preventScroll: true }); } catch (_e) {}
             }
             if (fb) {
@@ -4933,7 +6895,7 @@
         if (curEl && curEl !== document.body && !lb.contains(curEl)) {
           lastLightboxTriggerEl = curEl;
         }
-        lb.innerHTML = '<div class="lightbox-backdrop" onclick="if(event.target===this)closeLightbox()">' +
+        lb.innerHTML = '<div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="' + esc(titleText || 'Großansicht') + '" onclick="if(event.target===this)closeLightbox()">' +
           '<div class="lightbox-toolbar">' +
             '<div style="font-size:13.5px;font-weight:800;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(titleText || 'Großansicht') + '</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0">' +
@@ -4949,7 +6911,7 @@
         }
         setTimeout(() => {
           const closeBtn = document.getElementById("lbCloseBtn");
-          if (closeBtn && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          if (closeBtn && closeBtn.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(closeBtn, false);
           }
         }, 25);
@@ -4964,8 +6926,15 @@
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const restoreEl = lastLightboxTriggerEl;
         lastLightboxTriggerEl = null;
-        if (typeof shouldUseAutoSpatialFocusClient !== "function" || !shouldUseAutoSpatialFocusClient()) return;
+        const allowLightboxRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (!allowLightboxRestore) {
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
+          return;
+        }
         setTimeout(() => {
+          if (!shouldUseAutoSpatialFocusClient()) return;
           if (restoreEl && document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl)) && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(restoreEl, false);
             return;
@@ -5109,20 +7078,42 @@
         const existingPromise = inFlightDetailsFetchMap.get(cacheKey);
         if (existingPromise) return existingPromise;
         const skipSavedParam = (!state?.isAuthenticated || isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
-        const promise = apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(id) + skipSavedParam)
-          .then((d) => {
-            if (d && d.ok !== false) {
-              if ((d.savedSkipped || isLocalSavedKeysHydratedClient()) && typeof savedKeysSet !== "undefined") {
-                d.isSaved = isMediaSavedInWatchlistClient(tc, d.id || id);
-              }
-              setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
-              schedulePersistDetailsCacheClient();
-            }
-            return d;
-          })
-          .finally(() => {
-            inFlightDetailsFetchMap.delete(cacheKey);
-          });
+        const tryLocalTmdbDetails = async () => {
+          if (typeof fetchLocalTmdbDetailsFallbackClient !== "function" || !hasLocalTmdbApiKeyClient()) return null;
+          const localD = await fetchLocalTmdbDetailsFallbackClient(tc, id);
+          if (localD && localD.ok !== false) {
+            setLruMapEntryClient(clientDetailsCache, cacheKey, { data: localD, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
+            schedulePersistDetailsCacheClient();
+          }
+          return localD;
+        };
+        const useDirectLocalDetails = shouldUseDirectLocalTmdbFastPathClient();
+        const promise = (useDirectLocalDetails
+          ? tryLocalTmdbDetails().then((localD) => {
+              if (localD) return localD;
+              return apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(id) + skipSavedParam);
+            })
+          : apiFetchJson(API_BASE + "/details?type=" + tc + "&id=" + encodeURIComponent(id) + skipSavedParam)
+              .then(async (d) => {
+                if (d && d.ok !== false) {
+                  if ((d.savedSkipped || isLocalSavedKeysHydratedClient()) && typeof savedKeysSet !== "undefined") {
+                    d.isSaved = isMediaSavedInWatchlistClient(tc, d.id || id);
+                  }
+                  setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
+                  schedulePersistDetailsCacheClient();
+                  return d;
+                }
+                const localD = await tryLocalTmdbDetails();
+                return localD || d;
+              })
+              .catch(async (err) => {
+                const localD = await tryLocalTmdbDetails();
+                if (localD) return localD;
+                throw err;
+              })
+        ).finally(() => {
+          inFlightDetailsFetchMap.delete(cacheKey);
+        });
         inFlightDetailsFetchMap.set(cacheKey, promise);
         return promise;
       }
@@ -5150,20 +7141,45 @@
         }
         const existingPromise = inFlightSimilarFetchMap.get(cacheKey);
         if (existingPromise) return existingPromise;
-        const promise = apiFetchJson(
-          API_BASE + "/similar?type=" + encodeURIComponent(tc) +
-          "&id=" + encodeURIComponent(id) +
-          "&onlyVip=" + encodeURIComponent(onlyVipFlag)
-        )
-          .then((r) => {
-            if (r && r.ok !== false) {
-              setLruMapEntryClient(clientSimilarCache, cacheKey, { data: r, ts: Date.now() }, CLIENT_SIMILAR_CACHE_MAX);
-            }
-            return r;
-          })
-          .finally(() => {
-            inFlightSimilarFetchMap.delete(cacheKey);
-          });
+        const useDirectLocalSim = shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: onlyVipFlag === "1" });
+        const tryLocalSimilar = async () => {
+          if (!hasLocalTmdbApiKeyClient()) return null;
+          const localSim = await fetchLocalTmdbSimilarFallbackClient(tc, id);
+          if (localSim && localSim.ok !== false) {
+            setLruMapEntryClient(clientSimilarCache, cacheKey, { data: localSim, ts: Date.now() }, CLIENT_SIMILAR_CACHE_MAX);
+          }
+          return localSim;
+        };
+        const promise = (useDirectLocalSim
+          ? tryLocalSimilar().then((localSim) => {
+              if (localSim) return localSim;
+              return apiFetchJson(
+                API_BASE + "/similar?type=" + encodeURIComponent(tc) +
+                "&id=" + encodeURIComponent(id) +
+                "&onlyVip=" + encodeURIComponent(onlyVipFlag)
+              );
+            })
+          : apiFetchJson(
+              API_BASE + "/similar?type=" + encodeURIComponent(tc) +
+              "&id=" + encodeURIComponent(id) +
+              "&onlyVip=" + encodeURIComponent(onlyVipFlag)
+            )
+              .then(async (r) => {
+                if (r && r.ok !== false) {
+                  setLruMapEntryClient(clientSimilarCache, cacheKey, { data: r, ts: Date.now() }, CLIENT_SIMILAR_CACHE_MAX);
+                  return r;
+                }
+                const localSim = await tryLocalSimilar();
+                return localSim || r;
+              })
+              .catch(async (err) => {
+                const localSim = await tryLocalSimilar();
+                if (localSim) return localSim;
+                throw err;
+              })
+        ).finally(() => {
+          inFlightSimilarFetchMap.delete(cacheKey);
+        });
         inFlightSimilarFetchMap.set(cacheKey, promise);
         return promise;
       }
@@ -5193,17 +7209,39 @@
         const existingPromise = inFlightSeasonFetchMap.get(cacheKey);
         if (existingPromise) return existingPromise;
         const skipSavedParam = (!state?.isAuthenticated || isLocalSavedKeysHydratedClient()) ? "&skipSaved=1" : "";
-        const promise = apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(seasonNum) + skipSavedParam)
-          .then((s) => {
-            if (s && s.ok !== false) {
-              if (s.savedSkipped || isLocalSavedKeysHydratedClient()) applyLocalEpisodeSavedFlags(s);
-              setLruMapEntryClient(clientSeasonCache, cacheKey, { data: s, ts: Date.now() }, CLIENT_SEASON_CACHE_MAX);
-            }
-            return s;
-          })
-          .finally(() => {
-            inFlightSeasonFetchMap.delete(cacheKey);
-          });
+        const tryLocalSeason = async () => {
+          if (!hasLocalTmdbApiKeyClient()) return null;
+          const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, seasonNum);
+          if (localS && localS.ok !== false) {
+            applyLocalEpisodeSavedFlags(localS);
+            setLruMapEntryClient(clientSeasonCache, cacheKey, { data: localS, ts: Date.now() }, CLIENT_SEASON_CACHE_MAX);
+          }
+          return localS;
+        };
+        const useDirectLocalSeason = shouldUseDirectLocalTmdbFastPathClient();
+        const promise = (useDirectLocalSeason
+          ? tryLocalSeason().then((localS) => {
+              if (localS) return localS;
+              return apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(seasonNum) + skipSavedParam);
+            })
+          : apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(seasonNum) + skipSavedParam)
+              .then(async (s) => {
+                if (s && s.ok !== false) {
+                  if (s.savedSkipped || isLocalSavedKeysHydratedClient()) applyLocalEpisodeSavedFlags(s);
+                  setLruMapEntryClient(clientSeasonCache, cacheKey, { data: s, ts: Date.now() }, CLIENT_SEASON_CACHE_MAX);
+                  return s;
+                }
+                const localS = await tryLocalSeason();
+                return localS || s;
+              })
+              .catch(async (err) => {
+                const localS = await tryLocalSeason();
+                if (localS) return localS;
+                throw err;
+              })
+        ).finally(() => {
+          inFlightSeasonFetchMap.delete(cacheKey);
+        });
         inFlightSeasonFetchMap.set(cacheKey, promise);
         return promise;
       }
@@ -5401,6 +7439,14 @@
           scheduleHeroBackgroundVideoTeaserClient(false);
         }
         const isHeroEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        const allowDetailCloseFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (!allowDetailCloseFocus) {
+          lastModalHeroReturnId = "";
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
+          return;
+        }
         if (lastModalHeroReturnId && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroReturnBtn = document.getElementById(lastModalHeroReturnId) || document.getElementById("heroBtnDetails");
           lastModalHeroReturnId = "";
@@ -5409,6 +7455,7 @@
             return;
           }
         }
+        lastModalHeroReturnId = "";
         if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && lastModalTriggerEl.closest && lastModalTriggerEl.closest(".hero") && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroDetailsBtn = document.getElementById("heroBtnDetails") || lastModalTriggerEl;
           if (typeof jumpSpatialFocus === "function") {
@@ -6107,6 +8154,7 @@
           document.getElementById("tpWebCodecHintOverlay") ||
           document.getElementById("tpMtprotoLoginModalOverlay") ||
           document.getElementById("tpEmergencyVaultConfigOverlay") ||
+          document.getElementById("tpLocalTmdbFallbackOverlay") ||
           document.getElementById("tpSecureContextGuardModal") ||
           document.getElementById("tpBotNotStartedModal") ||
           document.getElementById("tpVaultOpenBrowserModal") ||
@@ -6651,7 +8699,7 @@
               delActionHtml +
             '</div>';
         }
-        return '<div class="rm-entry-card" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
+        return '<div class="rm-entry-card" role="button" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
           '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
             (thumbUrl
               ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
@@ -6721,7 +8769,10 @@
         listEl.insertAdjacentHTML("beforeend", htmlChunk);
         window._rmLastRenderedCount = nextCount;
         state.rmRenderLimit = nextCount;
-        if (focusFirstNew && typeof setSpatialFocus === "function") {
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (focusFirstNew && typeof setSpatialFocus === "function" && shouldUseAutoSpatialFocusClient()) {
           const cards = listEl.querySelectorAll(".rm-entry-card");
           const firstNewCard = cards[existingCardsCount] || cards[cards.length - 1];
           if (firstNewCard) setSpatialFocus(firstNewCard, true, "down");
@@ -6928,18 +8979,18 @@
                   }).join("") +
                 '</select>' +
                 '<div class="rm-year-input-wrap">' +
-                  '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
+                  '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4" aria-label="Erscheinungsjahr"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuManualYearClient(event);}" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
                   '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
                 '</div>' +
                 (isTvMode ? '' : ('<datalist id="rmAvailableYearsList">' + availableYears.map(y => '<option value="' + y + '"></option>').join("") + '</datalist>')) +
               '</div>' +
-              '<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(8,13,26,0.55);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
+              '<div style="display:inline-flex;align-items:center;gap:4px;background:var(--bg-elevated);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
                 '<span style="font-size:10.5px;color:#fbbf24;font-weight:800">★</span>' +
-                '<input id="rmMinRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
-                '<span style="font-size:10px;color:#64748b">–</span>' +
-                '<input id="rmMaxRatingInput" type="number" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
+                '<input id="rmMinRatingInput" type="number" aria-label="Mindest-Bewertung" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
+                '<span style="font-size:10px;color:var(--muted)">–</span>' +
+                '<input id="rmMaxRatingInput" type="number" aria-label="Maximal-Bewertung" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
               '</div>' +
-              '<input id="rmQueryInput" type="text" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" title="Einträge nach Titel durchsuchen" />' +
+              '<input id="rmQueryInput" type="search" inputmode="search" autocomplete="off" aria-label="Titel filtern" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\\'\\';setRightMenuFilterFieldClient(\\'rmQuery\\',\\'\\',true);}" title="Einträge nach Titel durchsuchen" />' +
             '</div>' +
             azSectionHtml +
           '</div>' +
@@ -6952,8 +9003,11 @@
           newMount.scrollTop = prevEntriesScrollTop;
         }
         bindRightMenuEntriesScrollAutoLoadClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
 
-        if (jumpToFirstEntry && typeof setSpatialFocus === "function") {
+        if (jumpToFirstEntry && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
           focusRightMenuSubPanelBestTarget(false);
         } else if (prevSubFocus && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
           const isVisRestore = (el) => Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
@@ -6988,9 +9042,8 @@
           } else {
             focusRightMenuSubPanelBestTarget(true);
           }
-        }
-        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
-          invalidateSpatialVisibleFocusablesCache();
+        } else if (!shouldUseAutoSpatialFocusClient() && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -7237,6 +9290,13 @@
         const isHidden = box.style.display === "none";
         box.style.display = isHidden ? "flex" : "none";
         if (icon) icon.textContent = isHidden ? "▴" : "▾";
+        const triggerBtn = ev && ev.currentTarget && typeof ev.currentTarget.setAttribute === "function"
+          ? ev.currentTarget
+          : (icon && icon.closest ? icon.closest("button") : null);
+        if (triggerBtn) triggerBtn.setAttribute("aria-expanded", isHidden ? "true" : "false");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
       }
 
       // Live-Synchronisation des Favoriten-Badges (🔖 / ✓) zwischen Detail-Modal, Hintergrund-Grid & Cache (#6)
@@ -8375,25 +10435,8 @@
 
         const p = new Promise((resolve) => {
           const runTask = async () => {
-            try {
-              const qs = new URLSearchParams({ type: tc, id: String(numId), size });
-              if (opts.title) qs.set("title", String(opts.title).slice(0, 120));
-              if (opts.year) qs.set("year", String(opts.year).slice(0, 4));
-              if (brokenUrl && brokenUrl.startsWith("https://")) qs.set("broken", brokenUrl.slice(0, 260));
-              const res = await fetch(API_BASE + "/heal-cover?" + qs.toString(), {
-                method: "GET",
-                credentials: "omit",
-                headers: { Accept: "application/json" }
-              });
-              if (!res || !res.ok) {
-                resolve("");
-                return;
-              }
-              const data = await res.json().catch(() => null);
-              const healedUrl = (data && data.ok && data.healed && typeof data.url === "string" && data.url.startsWith("https://"))
-                ? data.url.trim()
-                : "";
-              if (data && data.ok && !data.transient) {
+            const commitHealedCoverClient = (healedUrl, shouldCache) => {
+              if (shouldCache) {
                 if (_clientCoverHealResultCache.size >= COVER_HEAL_MAX_ENTRIES) {
                   const oldest = _clientCoverHealResultCache.keys().next().value;
                   if (oldest !== undefined) _clientCoverHealResultCache.delete(oldest);
@@ -8406,8 +10449,51 @@
                 syncCardPosterInDom(tc, numId, healedUrl, true);
               }
               resolve(healedUrl);
+            };
+            const tryLocalTmdbCoverHeal = async () => {
+              if (!hasLocalTmdbApiKeyClient()) return "";
+              try {
+                return await fetchLocalTmdbCoverHealFallbackClient(tc, numId, size, brokenUrl);
+              } catch (_localHealErr) {
+                return "";
+              }
+            };
+            const isOfflineCoverHeal = Boolean(
+              (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+              window._tpLastWorkerOffline ||
+              isLocalTmdbPreferDirectEnabledClient()
+            );
+            if (isOfflineCoverHeal) {
+              const localHealedUrl = await tryLocalTmdbCoverHeal();
+              commitHealedCoverClient(localHealedUrl, Boolean(localHealedUrl || hasLocalTmdbApiKeyClient()));
+              return;
+            }
+            try {
+              const qs = new URLSearchParams({ type: tc, id: String(numId), size });
+              if (opts.title) qs.set("title", String(opts.title).slice(0, 120));
+              if (opts.year) qs.set("year", String(opts.year).slice(0, 4));
+              if (brokenUrl && brokenUrl.startsWith("https://")) qs.set("broken", brokenUrl.slice(0, 260));
+              const res = await fetch(API_BASE + "/heal-cover?" + qs.toString(), {
+                method: "GET",
+                credentials: "omit",
+                headers: { Accept: "application/json" }
+              });
+              if (!res || !res.ok) {
+                const localHealedUrl = await tryLocalTmdbCoverHeal();
+                commitHealedCoverClient(localHealedUrl, Boolean(localHealedUrl));
+                return;
+              }
+              const data = await res.json().catch(() => null);
+              let healedUrl = (data && data.ok && data.healed && typeof data.url === "string" && data.url.startsWith("https://"))
+                ? data.url.trim()
+                : "";
+              if (!healedUrl && (!data || !data.ok) && hasLocalTmdbApiKeyClient()) {
+                healedUrl = await tryLocalTmdbCoverHeal();
+              }
+              commitHealedCoverClient(healedUrl, Boolean((data && data.ok && !data.transient) || healedUrl));
             } catch (_e) {
-              resolve("");
+              const localHealedUrl = await tryLocalTmdbCoverHeal();
+              commitHealedCoverClient(localHealedUrl, Boolean(localHealedUrl));
             }
           };
 
@@ -9159,7 +11245,7 @@
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px">' +
                   '<span style="font-size:11.5px;color:var(--text);font-weight:700">Nr.:</span>' +
-                  '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirmPageJumpModalClient(this.value);}" />' +
+                  '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirmPageJumpModalClient(this.value);}" />' +
                 '</div>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px">' +
@@ -9191,7 +11277,7 @@
         const confirmBtn = document.getElementById("pageJumpConfirmBtn");
         if (confirmBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => {
-            if (confirmBtn.isConnected) jumpSpatialFocus(confirmBtn, false);
+            if (confirmBtn.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(confirmBtn, false);
           }, 30);
         }
       }

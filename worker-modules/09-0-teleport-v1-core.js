@@ -3473,7 +3473,18 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const match = pathname.match(/^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/);
-    const mediaId = decodeURIComponent(String(match?.[1] || "")).trim();
+    let mediaId = "";
+    try {
+      mediaId = decodeURIComponent(String(match?.[1] || "")).trim();
+    } catch {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_MEDIA_ID" },
+        400
+      );
+    }
     if (!mediaId) {
       return tpV1JsonResponse(
         request,
@@ -3615,9 +3626,16 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       parsedApiId > 0 &&
       /^[a-fA-F0-9]{32}$/.test(rawApiHash);
 
+    const tmdbConfigured = Boolean(
+      typeof hasTmdbCredentials === "function"
+        ? hasTmdbCredentials(env)
+        : String(env?.TMDB_BEARER_TOKEN || env?.TMDB_API_KEY || env?.TMDB_KEY || "").trim()
+    );
+
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       tg_api_configured: tgApiConfigured,
+      tmdb_configured: tmdbConfigured,
       api_id: tgApiConfigured ? parsedApiId : null,
       api_hash: tgApiConfigured ? rawApiHash : null,
       active_bot_username: activeBotUsername,
@@ -4441,14 +4459,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const previousDeliveredBotMsgId = Number(existingChunk?.delivered_bot_msg_id || 0);
     const previousTargetChatHash = String(existingChunk?.target_chat_hash || "");
     const previousBotNorm = tpV1NormalizeBotUsername(existingChunk?.bot_username || "");
+    const previousSourceChannelId = tpV1NormalizeStorageChannelId(existingChunk?.source_channel_id || "");
+    const previousSourceMsgId = Number(existingChunk?.source_msg_id || 0);
     const matchesActiveBot =
       Boolean(activeBotNorm) && Boolean(previousBotNorm) && previousBotNorm === activeBotNorm;
+    const matchesSourceTuple =
+      previousSourceChannelId === sourceChatId && previousSourceMsgId === sourceMessageId;
 
     if (
       !forceRedeliver &&
       existingChunk &&
       Number(existingChunk.delivered_bot_msg_id || 0) > 0 &&
       matchesActiveBot &&
+      matchesSourceTuple &&
       String(existingChunk.target_chat_hash) === targetChatHash &&
       now - Number(existingChunk.created_at || existingChunk.last_used_at || 0) <
         TP_V1_DELIVERY_TTL_MS
@@ -4456,9 +4479,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
         .prepare(
-          "UPDATE active_delivery_chunks SET last_used_at = ?1, source_channel_id = ?2, source_msg_id = ?3 WHERE user_hash = ?4 AND device_id = ?5 AND source_id = ?6 AND chunk_index = ?7"
+          "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = ?5"
         )
-        .bind(now, sourceChatId, sourceMessageId, caller.user_hash, deviceId, sourceId, chunkIndex)
+        .bind(now, caller.user_hash, deviceId, sourceId, chunkIndex)
         .run();
 
       return tpV1JsonResponse(request, url, env, {
@@ -5153,7 +5176,7 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
         .bind(now),
       rawDb
         .prepare("DELETE FROM active_delivery_chunks WHERE last_used_at < ?1")
-        .bind(now - TP_V1_CLEANUP_INTERVAL_MS),
+        .bind(now - TP_V1_DELIVERY_TTL_MS),
       rawDb
         .prepare("UPDATE system_meta SET last_cleanup_at = ?1 WHERE id = 1")
         .bind(now),

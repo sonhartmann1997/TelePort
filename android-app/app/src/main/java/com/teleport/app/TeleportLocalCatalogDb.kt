@@ -408,7 +408,7 @@ class TeleportLocalCatalogDb(
         batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
     ): DeltaSyncResult = withContext(Dispatchers.IO) {
         val userHash = keystoreVault.getUserHash()
-        if (userHash.isNullOrBlank() || keystoreVault.getAllLiveAppKeys().isEmpty()) {
+        if (userHash.isNullOrBlank() || !keystoreVault.hasAnyLiveAppKey()) {
             val meta = getSyncMeta()
             return@withContext DeltaSyncResult(
                 status = "unpaired",
@@ -1615,7 +1615,7 @@ class TeleportLocalCatalogDb(
 
             var resolvedTmdbId = tmdbId
             var existingRev = 0L
-            var existingKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(1)
+            var existingKv = keystoreVault.getCurrentKeyVersion().coerceAtLeast(1)
             var existingEncryptedB64u = ""
 
             db.rawQuery(
@@ -1760,7 +1760,7 @@ class TeleportLocalCatalogDb(
             episode = episode
         )
         val baseRevisionId = existing?.revisionId ?: 0L
-        val currentKv = keystoreVault.getSnapshot().currentKeyVersion.coerceAtLeast(existing?.keyVersion ?: 1)
+        val currentKv = keystoreVault.getCurrentKeyVersion().coerceAtLeast(existing?.keyVersion ?: 1)
 
         val stateJson = JSONObject().apply {
             put("media_id", mediaId)

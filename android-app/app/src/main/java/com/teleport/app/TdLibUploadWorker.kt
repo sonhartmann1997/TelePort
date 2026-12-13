@@ -11,6 +11,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -27,11 +28,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Teleport V1 – Schritt 3.6:
@@ -147,28 +150,49 @@ class TdLibUploadWorker(
                 spec.copy(maxRateKbps = effectiveRateKbps)
             )
 
+            enqueueExistingCheckpointJob(
+                context = appCtx,
+                jobId = persistedCheckpoint.jobId,
+                requireUnmeteredWifiOverride = wifiOnly
+            )
+            return persistedCheckpoint.jobId
+        }
+
+        /**
+         * Lightweight continuation helper for already-persisted encrypted checkpoints (e.g. from Android 15
+         * `Service.onTimeout()` on the Main Thread): enqueues WorkManager strictly with `KEY_JOB_ID` without
+         * performing SAF disk I/O or AndroidKeyStore operations on the caller thread.
+         */
+        fun enqueueExistingCheckpointJob(
+            context: Context,
+            jobId: String,
+            requireUnmeteredWifiOverride: Boolean? = null
+        ) {
+            val cleanJobId = jobId.trim()
+            if (cleanJobId.isEmpty()) return
+            val appCtx = context.applicationContext
+            val wifiOnly = requireUnmeteredWifiOverride ?: isWifiOnlyRequired(appCtx)
+
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
 
-            // Pass strictly ONLY KEY_JOB_ID to WorkManager Data (zero 10-KB crash risk, zero plaintext secret leak in workdb)
             val inputData = Data.Builder()
-                .putString(KEY_JOB_ID, persistedCheckpoint.jobId)
+                .putString(KEY_JOB_ID, cleanJobId)
                 .build()
 
             val workRequest = OneTimeWorkRequestBuilder<TdLibUploadWorker>()
                 .setConstraints(constraints)
                 .setInputData(inputData)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .addTag("tdlib_upload_${persistedCheckpoint.jobId}")
+                .addTag("tdlib_upload_$cleanJobId")
                 .build()
 
             WorkManager.getInstance(appCtx).enqueueUniqueWork(
-                "teleport_v1_upload_${persistedCheckpoint.jobId}",
+                "teleport_v1_upload_$cleanJobId",
                 ExistingWorkPolicy.REPLACE,
                 workRequest
             )
-            return persistedCheckpoint.jobId
         }
 
         /**
@@ -493,8 +517,11 @@ class TdLibUploadWorker(
 class TeleportUploadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wakeLockGuard = Any()
     private var activeJob: Job? = null
-    private var activeJobSpec: TdLibSinglePassUploader.UploadJobSpec? = null
+    @Volatile
+    private var activeJobId: String? = null
+    private val activeStartId = AtomicInteger(-1)
     private var heldWakeLock: PowerManager.WakeLock? = null
     private var heldWifiLock: WifiManager.WifiLock? = null
     private val isStoppingOnTimeout = AtomicBoolean(false)
@@ -502,6 +529,8 @@ class TeleportUploadForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isStoppingOnTimeout.set(false)
+        activeStartId.set(startId)
         TdLibUploadWorker.ensureNotificationChannel(this)
         val notification = TdLibUploadWorker.buildUploadNotification(
             context = this,
@@ -526,53 +555,69 @@ class TeleportUploadForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val uploader = TdLibSinglePassUploader(this)
-        val existingCp = uploader.loadEncryptedCheckpoint(jobId)
-        if (existingCp == null) {
-            stopForegroundAndSelf(startId)
-            return START_NOT_STICKY
+        activeJobId = jobId
+        synchronized(wakeLockGuard) {
+            TdLibUploadWorker.releaseWakeAndWifiLocks(heldWakeLock, heldWifiLock)
+            val locks = TdLibUploadWorker.acquireUploadWakeAndWifiLocks(this, jobId)
+            heldWakeLock = locks.first
+            heldWifiLock = locks.second
         }
-
-        val resumedSpec = existingCp.toUploadJobSpec(
-            rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
-        )
-        activeJobSpec = resumedSpec
-
-        val locks = TdLibUploadWorker.acquireUploadWakeAndWifiLocks(this, jobId)
-        heldWakeLock = locks.first
-        heldWifiLock = locks.second
 
         activeJob?.cancel()
         activeJob = serviceScope.launch {
             try {
+                val uploader = TdLibSinglePassUploader(this@TeleportUploadForegroundService)
+                val existingCp = uploader.loadEncryptedCheckpoint(jobId)
+                if (existingCp == null) {
+                    return@launch
+                }
+                val resumedSpec = existingCp.toUploadJobSpec(
+                    rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this@TeleportUploadForegroundService)
+                )
                 val limiter = TdLibSinglePassUploader.TokenBucketRateLimiter(
                     TdLibUploadWorker.getUploadRateLimitKbps(this@TeleportUploadForegroundService)
                 )
+                var lastNotifyMs = 0L
+                var lastPartIdx = -1
+                var lastPhase = ""
                 uploader.executeUploadOrMirrorJob(
                     spec = resumedSpec,
                     rateLimiter = limiter
                 ) { progress ->
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    nm?.notify(
-                        TdLibUploadWorker.NOTIFICATION_ID_BASE,
-                        TdLibUploadWorker.buildUploadNotification(
-                            context = this@TeleportUploadForegroundService,
-                            title = "TDLib-Upload Part ${progress.currentPartIndex}/${progress.totalParts}",
-                            statusText = progress.phase,
-                            progressPercent = progress.percent
-                        )
-                    )
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val majorChange = progress.currentPartIndex != lastPartIdx || progress.phase != lastPhase || progress.percent >= 100
+                    if (majorChange || (nowMs - lastNotifyMs) >= 1000L) {
+                        lastNotifyMs = nowMs
+                        lastPartIdx = progress.currentPartIndex
+                        lastPhase = progress.phase
+                        try {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.notify(
+                                TdLibUploadWorker.NOTIFICATION_ID_BASE,
+                                TdLibUploadWorker.buildUploadNotification(
+                                    context = this@TeleportUploadForegroundService,
+                                    title = "TDLib-Upload Part ${progress.currentPartIndex}/${progress.totalParts}",
+                                    statusText = progress.phase,
+                                    progressPercent = progress.percent
+                                )
+                            )
+                        } catch (_notifyErr: Exception) {
+                        }
+                    }
                 }
             } catch (vaultLocked: TdLibSinglePassUploader.AdminVaultLockedPendingCommitException) {
-                TdLibUploadWorker.postVaultUnlockRequiredNotification(
-                    context = this@TeleportUploadForegroundService,
-                    jobId = vaultLocked.jobId,
-                    mediaId = vaultLocked.mediaId
-                )
+                try {
+                    TdLibUploadWorker.postVaultUnlockRequiredNotification(
+                        context = this@TeleportUploadForegroundService,
+                        jobId = vaultLocked.jobId,
+                        mediaId = vaultLocked.mediaId
+                    )
+                } catch (_notifyErr: Exception) {
+                }
             } catch (_e: Exception) {
                 // Checkpoint remains safely encrypted in noBackupFilesDir
             } finally {
-                if (!isStoppingOnTimeout.get()) {
+                if (!isStoppingOnTimeout.get() && activeStartId.get() == startId) {
                     stopForegroundAndSelf(startId)
                 }
             }
@@ -584,38 +629,43 @@ class TeleportUploadForegroundService : Service() {
     /**
      * Android 14 / Android 15 (`API 34/35`) Foreground-Service timeout callback (`dataSync` limit).
      * Cleanly cancels the in-flight coroutine, releases WakeLock & WifiLock, reschedules continuation
-     * from the encrypted checkpoint in `context.noBackupFilesDir` via WorkManager, and calls `stopSelf(startId)`
-     * immediately to prevent `ForegroundServiceDidNotStopInTimeException`.
+     * from the already-persisted encrypted checkpoint in `context.noBackupFilesDir` via WorkManager
+     * without blocking the Main Thread on SAF/Keystore I/O, and calls `stopSelf(startId)` immediately
+     * to prevent `ForegroundServiceDidNotStopInTimeException`.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         isStoppingOnTimeout.set(true)
         activeJob?.cancel(CancellationException("Android 15 FGS dataSync onTimeout reached"))
-        TdLibUploadWorker.releaseWakeAndWifiLocks(heldWakeLock, heldWifiLock)
-        heldWakeLock = null
-        heldWifiLock = null
+        releaseHeldLocks()
 
-        activeJobSpec?.let { spec ->
+        val jobIdToResume = activeJobId
+        stopForegroundAndSelf(startId)
+
+        if (!jobIdToResume.isNullOrBlank()) {
             try {
-                TdLibUploadWorker.enqueueUploadJob(applicationContext, spec)
+                TdLibUploadWorker.enqueueExistingCheckpointJob(applicationContext, jobIdToResume)
             } catch (_e: Exception) {
             }
         }
-
-        stopForegroundAndSelf(startId)
     }
 
     override fun onDestroy() {
         activeJob?.cancel()
-        TdLibUploadWorker.releaseWakeAndWifiLocks(heldWakeLock, heldWifiLock)
-        heldWakeLock = null
-        heldWifiLock = null
+        serviceScope.cancel()
+        releaseHeldLocks()
         super.onDestroy()
     }
 
+    private fun releaseHeldLocks() {
+        synchronized(wakeLockGuard) {
+            TdLibUploadWorker.releaseWakeAndWifiLocks(heldWakeLock, heldWifiLock)
+            heldWakeLock = null
+            heldWifiLock = null
+        }
+    }
+
     private fun stopForegroundAndSelf(startId: Int) {
-        TdLibUploadWorker.releaseWakeAndWifiLocks(heldWakeLock, heldWifiLock)
-        heldWakeLock = null
-        heldWifiLock = null
+        releaseHeldLocks()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)

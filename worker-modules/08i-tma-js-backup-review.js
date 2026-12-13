@@ -766,7 +766,11 @@
                 (prevOnclick && Array.from(freshCard.querySelectorAll("button:not(:disabled)")).find(b => b.getAttribute("onclick") === prevOnclick)) ||
                 freshCard.querySelector("button:not(:disabled), input:not([type='hidden']):not(:disabled), select:not(:disabled)");
               if (restored) {
-                if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(restored, false);
+                if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  jumpSpatialFocus(restored, false);
+                } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+                  currentSpatialEl = null;
+                }
                 if (prevFocusId && (restored.tagName === "INPUT" || restored.tagName === "TEXTAREA" || restored.tagName === "SELECT")) {
                   try {
                     restored.focus({ preventScroll: true });
@@ -777,6 +781,8 @@
                 }
               }
             }
+          } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
           }
         }
         updateReviewHeaderCountersInDom();
@@ -836,10 +842,14 @@
         }
         const restoreEl = _manualNoTmdbModalTriggerEl;
         _manualNoTmdbModalTriggerEl = null;
-        if (restoreEl && restoreEl.isConnected && typeof jumpSpatialFocus === "function") {
+        if (restoreEl && restoreEl.isConnected && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => {
-            if (restoreEl.isConnected) jumpSpatialFocus(restoreEl, false);
+            if (restoreEl.isConnected && shouldUseAutoSpatialFocusClient() && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
+              jumpSpatialFocus(restoreEl, false);
+            }
           }, 20);
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -848,6 +858,9 @@
         const seWrap = document.getElementById("manualNoTmdbSeriesRow");
         if (seWrap && typeSel) {
           seWrap.style.display = typeSel.value === "s" ? "grid" : "none";
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
         }
         scheduleManualNoTmdbLivePreviewClient();
       }
@@ -872,10 +885,13 @@
         showHudToast("🔗 Vorhandene 900M-Serie ausgewählt (#" + synthId + ")");
       }
 
+      let manualNoTmdbLivePreviewSeq = 0;
+
       async function updateManualNoTmdbLivePreviewClient() {
         const badgeEl = document.getElementById("manualNoTmdbLivePreviewBox");
         const suggestEl = document.getElementById("manualNoTmdbExistingSeriesSuggestBox");
         if (!badgeEl) return;
+        const reqSeq = ++manualNoTmdbLivePreviewSeq;
         const title = String(document.getElementById("manualNoTmdbTitleInp")?.value || "").trim();
         const typeCode = document.getElementById("manualNoTmdbTypeSel")?.value === "s" ? "s" : "m";
         const year = String(document.getElementById("manualNoTmdbYearInp")?.value || "").trim();
@@ -883,14 +899,30 @@
         const forcedReuseId = Number(reuseInp?.value || 0);
 
         if (!title) {
-          badgeEl.innerHTML = '<span style="color:#94a3b8">Bitte Titel eingeben, um die 900M-ID & Kollisionsprüfung live zu berechnen…</span>';
-          if (suggestEl) suggestEl.style.display = "none";
+          badgeEl.innerHTML = '<span style="color:var(--muted)">Bitte Titel eingeben, um die 900M-ID & Kollisionsprüfung live zu berechnen…</span>';
+          if (suggestEl && suggestEl.style.display !== "none") {
+            suggestEl.style.display = "none";
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          }
+          return;
+        }
+
+        const isZeroWorkerEnv =
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
+        if (isZeroWorkerEnv) {
+          badgeEl.innerHTML = '<span style="color:var(--muted)">Offline-Modus aktiv – Live-900M-Kollisionsprüfung erst bei Server-Verbindung verfügbar.</span>';
+          if (suggestEl && suggestEl.style.display !== "none") {
+            suggestEl.style.display = "none";
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          }
           return;
         }
 
         try {
           const qs = "?type=" + encodeURIComponent(typeCode) + "&title=" + encodeURIComponent(title) + "&year=" + encodeURIComponent(year);
           const r = await apiFetchJson(API_BASE + "/admin/preview-manual-id" + qs);
+          if (reqSeq !== manualNoTmdbLivePreviewSeq || !badgeEl.isConnected) return;
           if (!r || !r.ok) return;
           const displayId = forcedReuseId >= 900000000 ? forcedReuseId : Number(r.allocatedId || 0);
           const isReusing = forcedReuseId >= 900000000 || Boolean(r.isExistingMatch);
@@ -923,8 +955,10 @@
                     return '<button type="button" class="btn ' + (activeSel ? 'blue' : '') + '" style="padding:3px 8px;font-size:10.5px" onclick="selectExisting900mSeriesInModalClient(' + sId + ',\\'' + escJs(sTitle) + '\\',\\'' + escJs(sYear) + '\\')">📺 ' + esc(sTitle) + ' (#' + sId + ')</button>';
                   }).join("") +
                 '</div>';
-            } else {
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            } else if (suggestEl.style.display !== "none") {
               suggestEl.style.display = "none";
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             }
           }
         } catch (e) {}
@@ -1047,6 +1081,7 @@
           overlay.style.zIndex = "12000";
           overlay.setAttribute("role", "dialog");
           overlay.setAttribute("aria-modal", "true");
+          overlay.setAttribute("aria-label", "900M-ID Abgleich-Modal");
           overlay.addEventListener("click", (ev) => {
             if (ev.target === overlay) closeManualNoTmdbConfirmModalClient();
           });
@@ -1099,7 +1134,7 @@
             '<div style="display:flex;flex-direction:column;gap:9px">' +
               '<div>' +
                 '<label style="display:block;font-size:11px;font-weight:800;color:#6366f1;margin-bottom:4px">🎬 Titel (Pflichtfeld)</label>' +
-                '<input id="manualNoTmdbTitleInp" class="tma-input" value="' + esc(initTitle) + '" oninput="document.getElementById(\\'manualNoTmdbReuseIdInp\\').value=\\'0\\';scheduleManualNoTmdbLivePreviewClient()" placeholder="z.B. Seltene Dokumentation / Eigenproduktion" style="width:100%;padding:8px 10px;font-size:12.5px" />' +
+                '<input id="manualNoTmdbTitleInp" class="tma-input" value="' + esc(initTitle) + '" oninput="document.getElementById(\\'manualNoTmdbReuseIdInp\\').value=\\'0\\';scheduleManualNoTmdbLivePreviewClient()" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitManualNoTmdbConfirmModalClient();}" placeholder="z.B. Seltene Dokumentation / Eigenproduktion" style="width:100%;padding:8px 10px;font-size:12.5px" />' +
               '</div>' +
               '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">' +
                 '<div>' +
@@ -1146,7 +1181,7 @@
                 '<input id="manualNoTmdbQueueContinueChk" type="checkbox" ' + ((isQueueActive || openQueueTargets.length > 1) ? 'checked' : '') + ' />' +
                 '<span>⏭️ <b>Queue-Modus:</b> Nach dem Speichern automatisch nächsten offenen <code>TMDB_NOT_FOUND</code>-Treffer öffnen (' + openQueueTargets.length + ' offen)</span>' +
               '</label>' +
-              '<details class="admin-sub-box" style="border-color:rgba(14,165,233,0.35);padding:8px 10px"' + (existingSynthId >= 900000000 ? ' open' : '') + '>' +
+              '<details class="admin-sub-box" style="border-color:rgba(14,165,233,0.35);padding:8px 10px" ontoggle="if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache()"' + (existingSynthId >= 900000000 ? ' open' : '') + '>' +
                 '<summary style="cursor:pointer;font-size:11.5px;font-weight:800;color:#0284c7">🔄 1-Klick-Upgrade: Bestehende 900M-ID später auf echte TMDb-ID umziehen</summary>' +
                 '<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;font-size:11px;color:var(--muted)">' +
                   '<div>Zieht alle Episoden, Videodateien, Aliase und Playlisten einer synthetischen 900M-ID verlustfrei auf eine offizielle TMDb-ID um und löscht den alten 900M-Datensatz.</div>' +
@@ -1173,9 +1208,9 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           const initFocus = document.getElementById("manualNoTmdbTitleInp") || overlay.querySelector(".btn.green, .tp-close-btn");
-          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 25);
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 25);
         }
       }
 
@@ -2106,7 +2141,7 @@
               '<span style="font-size:10.5px;font-weight:800;color:#6366f1">E</span>' +
               '<input id="revEpInp_' + esc(item.id) + '" class="tma-input" type="number" min="1" max="999" value="' + (Number(defaultEpisodeVal) || 1) + '" onchange="syncReviewCardDomInputsToItemState((backupImportJob.reviewItems||[]).find(x=>String(x.id)===\\'' + escJs(item.id) + '\\'))" style="width:48px;padding:2px 4px;border-radius:4px;font-size:11.5px;font-weight:800;text-align:center" />' +
             '</div>' +
-            '<input id="revSearchInp_' + esc(item.id) + '" class="tma-input" value="' + esc(item.manualSearchQuery || item.cleanTitle || '') + '" placeholder="Manueller Titel oder TMDb-ID (z.B. 603)..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();searchManualCandidatesForReviewItem(\\'' + escJs(item.id) + '\\')}" style="flex:1;min-width:160px;padding:5px 9px;font-size:11.5px" />' +
+            '<input id="revSearchInp_' + esc(item.id) + '" class="tma-input" value="' + esc(item.manualSearchQuery || item.cleanTitle || '') + '" placeholder="Manueller Titel oder TMDb-ID (z.B. 603)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();searchManualCandidatesForReviewItem(\\'' + escJs(item.id) + '\\')}" style="flex:1;min-width:160px;padding:5px 9px;font-size:11.5px" />' +
             '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px" onclick="searchManualCandidatesForReviewItem(\\'' + escJs(item.id) + '\\')">🔍 Alle 8 APIs durchsuchen</button>' +
             '<button type="button" class="btn purple" style="padding:5px 10px;font-size:11.5px" onclick="openManualNoTmdbConfirmForReviewItem(\\'' + escJs(item.id) + '\\')">✨ Ohne TMDb-ID zuweisen</button>' +
           '</div>' +
@@ -2857,7 +2892,7 @@
             '</div>' +
 
             /* VERALTETER UNVERSCHLÜSSELTER LEGACY-IMPORT (STANDARDMÄSSIG EINGEKLAPPT) */
-            '<details id="legacyPlaintextImportDetails" ' + (isLegacyExpanderOpen ? 'open ' : '') + 'ontoggle="window._legacyPlaintextImportExpanded=this.open" style="margin-top:8px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.05);border:1px dashed rgba(245,158,11,0.42)">' +
+            '<details id="legacyPlaintextImportDetails" ' + (isLegacyExpanderOpen ? 'open ' : '') + 'ontoggle="window._legacyPlaintextImportExpanded=this.open;if(typeof invalidateSpatialVisibleFocusablesCache===\\'function\\')invalidateSpatialVisibleFocusablesCache()" style="margin-top:8px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.05);border:1px dashed rgba(245,158,11,0.42)">' +
               '<summary style="cursor:pointer;font-size:12px;font-weight:800;color:#fbbf24;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
                 '<span>⚠️ Veralteter unverschlüsselter Legacy-Import (Klartext-D1 / movies &amp; series – nicht empfohlen)</span>' +
                 (j.running ? '<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24">Läuft gerade…</span>' : '') +
@@ -3054,13 +3089,24 @@
         }
       }
 
-      function saveV1AdminTmdbKeyFromInputClient() {
+      async function saveV1AdminTmdbKeyFromInputClient() {
         const inp = document.getElementById("tpV1AdminTmdbKeyInp");
         const val = String(inp ? inp.value : "").trim();
-        if (typeof setLocalAdminTmdbApiKeyClient === "function") {
-          setLocalAdminTmdbApiKeyClient(val);
+        try {
+          if (val && typeof saveLocalTmdbApiKeyClient === "function") {
+            await saveLocalTmdbApiKeyClient(val);
+            if (inp) inp.value = "";
+            showHudToast("🔑 Lokaler TMDB-Key verschlüsselt gespeichert (gilt für Offline-Fallback & E2E-Importer).");
+          } else if (!val && typeof clearLocalTmdbApiKeyClient === "function") {
+            await clearLocalTmdbApiKeyClient();
+            showHudToast("🗑️ Lokaler TMDB-Key entfernt.");
+          } else if (typeof setLocalAdminTmdbApiKeyClient === "function") {
+            setLocalAdminTmdbApiKeyClient(val);
+            showHudToast(val ? "🔑 Lokaler TMDB_API_KEY im Browser gespeichert (verlässt niemals den Admin-Browser)." : "🗑️ Lokaler TMDB_API_KEY entfernt.");
+          }
+        } catch (err) {
+          showHudToast("❌ Ungültiger TMDB-Key: " + String(err?.message || err));
         }
-        showHudToast(val ? "🔑 Lokaler TMDB_API_KEY im Browser gespeichert (verlässt niemals den Admin-Browser)." : "🗑️ Lokaler TMDB_API_KEY entfernt.");
         updateV1E2eImporterCardDom();
       }
 
@@ -3115,7 +3161,10 @@
           throw new Error("Keine gültige normalisierte -100 Kanal-ID vorhanden.");
         }
 
-        const apiKey = typeof getLocalAdminTmdbApiKeyClient === "function" ? getLocalAdminTmdbApiKeyClient() : "";
+        let apiKey = typeof getLocalAdminTmdbApiKeyClient === "function" ? getLocalAdminTmdbApiKeyClient() : "";
+        if (!apiKey && typeof getLocalTmdbApiKeyAsyncClient === "function") {
+          apiKey = String(await getLocalTmdbApiKeyAsyncClient() || "").trim();
+        }
         if (!apiKey) {
           throw new Error("Bitte zuerst deinen lokalen TMDB_API_KEY oben im V1-Importer speichern.");
         }
@@ -3642,13 +3691,13 @@
 
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-bottom:10px">' +
             '<div style="display:flex;gap:6px;align-items:center">' +
-              '<input id="tpV1AdminTmdbKeyInp" type="password" class="backup-input" value="' + esc(savedTmdbKey) + '" placeholder="Lokaler TMDB_API_KEY (v3 oder v4 Token, nur Browser)..." style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
+              '<input id="tpV1AdminTmdbKeyInp" type="password" class="backup-input" value="" placeholder="' + (savedTmdbKey || (typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) ? '🔒 Lokaler TMDB-Key verschlüsselt aktiv (neu eingeben zum Ändern)...' : 'Lokaler TMDB_API_KEY (v3 oder v4 Token, nur Browser)...') + '" style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
               '<button type="button" class="btn blue" style="padding:6px 9px;font-size:11px;white-space:nowrap" onclick="saveV1AdminTmdbKeyFromInputClient()">💾 Key</button>' +
               '<button type="button" class="btn" style="padding:6px 8px;font-size:11px;white-space:nowrap" onclick="clearV1TmdbCacheFromUiClient()" title="Lokalen IndexedDB TMDb-Cache leeren">🧹 Cache</button>' +
             '</div>' +
             (!isAdminUnlocked ? (
               '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="tpV1AdminPassphraseInp" type="password" class="backup-input" placeholder="Ed25519 Admin-Passphrase zum Entsperren..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();unlockV1AdminEd25519FromUiClient()}" style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
+                '<input id="tpV1AdminPassphraseInp" type="password" class="backup-input" placeholder="Ed25519 Admin-Passphrase zum Entsperren..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();unlockV1AdminEd25519FromUiClient()}" style="flex:1;min-width:0;font-size:11.5px;padding:6px 8px" />' +
                 '<button type="button" class="btn amber" style="padding:6px 9px;font-size:11px;white-space:nowrap" onclick="unlockV1AdminEd25519FromUiClient()">🔓 Entsperren</button>' +
               '</div>'
             ) : (

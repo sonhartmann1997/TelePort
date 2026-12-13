@@ -237,8 +237,24 @@ function openKeyringIdb(): Promise<IDBDatabase | null> {
           db.createObjectStore(KEYRING_IDB_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          idbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch (_e) {}
+          idbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
+        idbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
         idbPromise = null;
         resolve(null);
       };
@@ -615,6 +631,7 @@ export class TelePortClientKeyring {
   private activePairingLookup: PairingLookupResult | null = null;
   private activeTvPairingState: PairingStartState | null = null;
   private tvPairingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private tvPairingPollGeneration = 0;
   private initInFlight: Promise<void> | null = null;
   private reauthInFlight: Promise<boolean> | null = null;
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
@@ -1858,20 +1875,35 @@ export class TelePortClientKeyring {
     this.activeTvPairingState = stateObj;
     if (onStatusChange) onStatusChange({ ...stateObj });
 
+    // Stop any timer that might have been started by an overlapping startNewDevicePairing call during await
+    this.stopNewDevicePairingPoll();
+    const pollGen = this.tvPairingPollGeneration;
+    let pollInFlight = false;
+
     this.tvPairingPollTimer = setInterval(async () => {
+      if (pollInFlight || this.tvPairingPollGeneration !== pollGen) return;
+      pollInFlight = true;
       try {
         const pollRes = await this.pollNewDevicePairing(code);
+        if (this.tvPairingPollGeneration !== pollGen) return;
         if (onStatusChange) onStatusChange({ ...pollRes });
         if (pollRes.status === 'approved' || pollRes.status === 'expired') {
           this.stopNewDevicePairingPoll();
         }
-      } catch (_e) {}
+      } catch (err) {
+        if (isTeleportSecurityError(err)) {
+          this.stopNewDevicePairingPoll();
+        }
+      } finally {
+        pollInFlight = false;
+      }
     }, 2200);
 
     return stateObj;
   }
 
   public stopNewDevicePairingPoll(): void {
+    this.tvPairingPollGeneration += 1;
     if (this.tvPairingPollTimer) {
       clearInterval(this.tvPairingPollTimer);
       this.tvPairingPollTimer = null;
@@ -1888,25 +1920,40 @@ export class TelePortClientKeyring {
       throw new Error('Kein aktiver Kopplungscode vorhanden.');
     }
 
-    const pollTs = Math.round(this.getServerNowMs());
-    const pollSigB64u = ed25519Sign(
-      dev.ed25519_priv_b64u,
-      `TP_PAIR_POLL:${code}:${dev.device_id}:${pollTs}`
-    );
+    const sendPoll = async (): Promise<Response> => {
+      const pollTs = Math.round(this.getServerNowMs());
+      const pollSigB64u = ed25519Sign(
+        dev.ed25519_priv_b64u,
+        `TP_PAIR_POLL:${code}:${dev.device_id}:${pollTs}`
+      );
+      return fetch('/api/v1/pairing/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairing_code: code,
+          device_id: dev.device_id,
+          poll_ts: pollTs,
+          poll_sig_b64u: pollSigB64u,
+        }),
+      });
+    };
 
-    const res = await fetch('/api/v1/pairing/poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pairing_code: code,
-        device_id: dev.device_id,
-        poll_ts: pollTs,
-        poll_sig_b64u: pollSigB64u,
-      }),
-    });
+    let res = await sendPoll();
+    const firstDateHdr = res.headers.get('Date');
+    if (firstDateHdr) {
+      const serverMs = Date.parse(firstDateHdr);
+      if (Number.isFinite(serverMs)) {
+        this.serverTimeOffsetMs = Math.round(serverMs - Date.now());
+      }
+    }
+    if (res.status === 401) {
+      await this.syncClockOffsetOnce(true);
+      res = await sendPoll();
+    }
 
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
+      error?: string;
       status?: 'pending' | 'sas_ready' | 'approved' | 'expired';
       phone_enc_pub_key?: string;
       expires_at?: number;
@@ -1929,7 +1976,17 @@ export class TelePortClientKeyring {
     };
 
     if (!res.ok || !data || !data.ok) {
-      current.status = 'expired';
+      const errCode = String(data?.error || '').trim().toUpperCase();
+      const isPermanentlyExpired =
+        res.status === 404 ||
+        res.status === 410 ||
+        data?.status === 'expired' ||
+        errCode === 'PAIRING_EXPIRED' ||
+        errCode === 'PAIRING_NOT_FOUND';
+      if (isPermanentlyExpired) {
+        current.status = 'expired';
+        this.activeTvPairingState = current;
+      }
       return current;
     }
 
@@ -2320,16 +2377,33 @@ export class TelePortClientKeyring {
     if (userKeyBytes.byteLength !== 32) {
       throw new Error('Recovery-Backup enthält keinen gültigen 256-Bit User-Private-Key.');
     }
-    this.userPrivateKey = userKeyBytes;
 
-    if (payload.user_hash) {
-      this.meta.user_hash = payload.user_hash;
+    // Enforce all TOFU pins atomically BEFORE mutating local keys or account metadata
+    const prevPinnedAdmin = this.meta.pinned_admin_ed25519_pubkey;
+    const prevBeaconChatId = this.meta.beacon_chat_id;
+    try {
+      if (payload.admin_ed25519_pubkey) {
+        this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey);
+      }
+      if (payload.beacon_chat_id) {
+        this.pinBeaconChatIdTofu(payload.beacon_chat_id);
+      }
+    } catch (err) {
+      this.meta.pinned_admin_ed25519_pubkey = prevPinnedAdmin;
+      this.meta.beacon_chat_id = prevBeaconChatId;
+      throw err;
     }
-    if (payload.admin_ed25519_pubkey) {
-      this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey);
+
+    const incomingUserHash = String(payload.user_hash || '').trim();
+    if (incomingUserHash && this.meta.user_hash && this.meta.user_hash !== incomingUserHash) {
+      this.liveAppKeys.clear();
+      this.meta.highest_seen_key_version = 0;
+      this.setSessionToken('');
     }
-    if (payload.beacon_chat_id) {
-      this.meta.beacon_chat_id = payload.beacon_chat_id;
+
+    this.userPrivateKey = userKeyBytes;
+    if (incomingUserHash) {
+      this.meta.user_hash = incomingUserHash;
     }
     if (typeof payload.api_id === 'number' && payload.api_id > 0) {
       this.meta.api_id = payload.api_id;

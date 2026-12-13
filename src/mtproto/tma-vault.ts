@@ -276,6 +276,9 @@ let _tabLockReleaseRequested = false;
 let _mtReconnectInFlight: Promise<boolean> | null = null;
 let _swBridgeBound = false;
 let _activeOverlayCleanupFn: ((releaseLock?: boolean) => Promise<void>) | null = null;
+let _activeBotNotStartedCleanup: (() => void) | null = null;
+let _activeEmergencyCfgCleanup: (() => void) | null = null;
+let _activeMtprotoLoginCleanup: (() => void) | null = null;
 let _playWebStreamSeq = 0;
 
 function normalizeMtkrutoChatId(chatId: string | number | bigint | null | undefined): number | string {
@@ -2900,12 +2903,16 @@ function showBotChatNotStartedDialog(
   }
 
   setWebStreamLoadingStatus(null);
+  if (_activeBotNotStartedCleanup) {
+    try { _activeBotNotStartedCleanup(); } catch (_e) {}
+  }
   document.getElementById("tpBotNotStartedModal")?.remove();
   const backdrop = document.createElement("div");
   backdrop.id = "tpBotNotStartedModal";
   backdrop.className = "tp-overlay-backdrop";
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-label", "Bot-Chat einmalig starten");
 
   const card = document.createElement("div");
   card.className = "tp-overlay-card";
@@ -2958,8 +2965,19 @@ function showBotChatNotStartedDialog(
     if (modalClosed) return;
     modalClosed = true;
     cleanupListeners();
+    if (_activeBotNotStartedCleanup === closeModal) {
+      _activeBotNotStartedCleanup = null;
+    }
     backdrop.remove();
+    const w = window as any;
+    if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") {
+      w.invalidateSpatialVisibleFocusablesCache();
+    }
+    if (typeof w.syncTelegramBackButtonClient === "function") {
+      w.syncTelegramBackButtonClient();
+    }
   };
+  _activeBotNotStartedCleanup = closeModal;
 
   headerCloseBtn.addEventListener("click", closeModal);
   window.addEventListener("keydown", onEsc);
@@ -3047,8 +3065,20 @@ function showBotChatNotStartedDialog(
     if (ev.target === backdrop) closeModal();
   });
   document.body.appendChild(backdrop);
+  const wOpen = window as any;
+  if (typeof wOpen.invalidateSpatialVisibleFocusablesCache === "function") {
+    wOpen.invalidateSpatialVisibleFocusablesCache();
+  }
+  if (typeof wOpen.syncTelegramBackButtonClient === "function") {
+    wOpen.syncTelegramBackButtonClient();
+  }
   setTimeout(() => {
-    try { (primaryFocusEl || headerCloseBtn).focus({ preventScroll: true }); } catch (_e) {}
+    const target = primaryFocusEl || headerCloseBtn;
+    if (!target || !target.isConnected) return;
+    if (typeof wOpen.shouldUseAutoSpatialFocusClient === "function" && wOpen.shouldUseAutoSpatialFocusClient() && typeof wOpen.jumpSpatialFocus === "function") {
+      wOpen.jumpSpatialFocus(target, false);
+    }
+    try { target.focus({ preventScroll: true }); } catch (_e) {}
   }, 30);
 }
 
@@ -4925,14 +4955,19 @@ async function promptCustomTgApiCredentialsModal(opts?: {
 }): Promise<TelePortVaultConfig | null> {
   if (typeof document === "undefined") return null;
   setWebStreamLoadingStatus(null);
+  if (_activeEmergencyCfgCleanup) {
+    try { _activeEmergencyCfgCleanup(); } catch (_e) {}
+  }
   document.getElementById("tpEmergencyVaultConfigOverlay")?.remove();
   const existingCustom = await getCustomTgApiCredentials();
   return new Promise((resolve) => {
+    const w = window as any;
     const overlay = document.createElement("div");
     overlay.id = "tpEmergencyVaultConfigOverlay";
     overlay.className = "tp-overlay-backdrop";
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Eigene Telegram API-ID und API-Hash");
     const introText = opts?.workerReachable === false
       ? "Server aktuell nicht erreichbar. Hinterlege deine eigenen Telegram API-Daten strikt lokal in diesem Browser, um Telegram Direct-Stream zu starten."
       : "Auf diesem Server sind keine Telegram API-Zugangsdaten hinterlegt. Hinterlege deine eigenen Telegram API-Daten — sie werden ausschließlich lokal im Browser gespeichert und niemals an den Server gesendet.";
@@ -4955,7 +4990,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
           <label class="tp-overlay-label" for="tpEmergApiHashInp">Telegram API-Hash (32 Hex-Zeichen):</label>
           <div style="display:flex;gap:6px;align-items:center">
             <input id="tpEmergApiHashInp" class="tma-input" type="password" autocomplete="off" value="${existingCustom ? escapeHtml(existingCustom.custom_tg_api_hash) : ""}" placeholder="32-stelliger Hex-Hash (a–f, 0–9)" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />
-            <button type="button" id="tpEmergHashToggleBtn" class="btn" style="padding:8px 10px;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
+            <button type="button" id="tpEmergHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:8px 10px;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
           </div>
           ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" class="tma-input" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:12.5px" />` : ""}
         </div>
@@ -4967,6 +5002,8 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       </div>
     `;
     document.body.appendChild(overlay);
+    if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+    if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
 
     const idInp = overlay.querySelector("#tpEmergApiIdInp") as HTMLInputElement;
     const hashInp = overlay.querySelector("#tpEmergApiHashInp") as HTMLInputElement;
@@ -4983,8 +5020,8 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       if (hashInp) hashInp.style.borderColor = !rawHash ? "" : hashValid ? "#10b981" : "#f43f5e";
       const allValid = idValid && hashValid;
       if (saveBtn) {
-        saveBtn.disabled = !allValid;
-        saveBtn.style.opacity = allValid ? "1" : "0.55";
+        saveBtn.setAttribute("aria-disabled", allValid ? "false" : "true");
+        saveBtn.style.opacity = allValid ? "1" : "0.78";
       }
       if (valMsgEl) {
         if (!rawId && !rawHash) {
@@ -5005,7 +5042,9 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     };
 
     idInp?.addEventListener("input", updateLiveValidation);
+    idInp?.addEventListener("change", updateLiveValidation);
     hashInp?.addEventListener("input", updateLiveValidation);
+    hashInp?.addEventListener("change", updateLiveValidation);
     idInp?.addEventListener("blur", () => {
       idInp.value = idInp.value.trim();
       updateLiveValidation();
@@ -5019,14 +5058,26 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       const isPwd = hashInp.type === "password";
       hashInp.type = isPwd ? "text" : "password";
       hashToggleBtn.textContent = isPwd ? "🙈" : "👁️";
+      hashToggleBtn.setAttribute("aria-pressed", isPwd ? "true" : "false");
     });
     updateLiveValidation();
 
+    let finished = false;
     const finish = (val: TelePortVaultConfig | null) => {
+      if (finished) return;
+      finished = true;
       window.removeEventListener("keydown", onEsc);
+      if (_activeEmergencyCfgCleanup === cancelEmergency) {
+        _activeEmergencyCfgCleanup = null;
+      }
       overlay.remove();
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+      if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
       resolve(val);
     };
+    const cancelEmergency = () => finish(null);
+    _activeEmergencyCfgCleanup = cancelEmergency;
+
     const onEsc = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -5073,14 +5124,21 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     });
     ["#tpEmergApiIdInp", "#tpEmergApiHashInp", "#tpEmergBotUserInp"].forEach((sel) => {
       overlay.querySelector(sel)?.addEventListener("keydown", (ev: Event) => {
-        if ((ev as KeyboardEvent).key === "Enter") {
-          ev.preventDefault();
-          ev.stopPropagation();
+        const kev = ev as KeyboardEvent;
+        if (!kev.isComposing && kev.keyCode !== 229 && kev.key === "Enter") {
+          kev.preventDefault();
+          kev.stopPropagation();
           saveBtn?.click();
         }
       });
     });
-    setTimeout(() => idInp?.focus(), 40);
+    setTimeout(() => {
+      if (!idInp || !idInp.isConnected) return;
+      if (typeof w.shouldUseAutoSpatialFocusClient === "function" && w.shouldUseAutoSpatialFocusClient() && typeof w.jumpSpatialFocus === "function") {
+        w.jumpSpatialFocus(idInp, false);
+      }
+      try { idInp.focus({ preventScroll: true }); } catch (_e) {}
+    }, 40);
   });
 }
 
@@ -5089,10 +5147,14 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     throw new Error("MTProto-Login benötigt eine Browser-Umgebung.");
   }
   setWebStreamLoadingStatus(null);
+  if (_activeMtprotoLoginCleanup) {
+    try { _activeMtprotoLoginCleanup(); } catch (_e) {}
+  }
   document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
   const customCreds = await getCustomTgApiCredentials();
 
   return new Promise<string>((resolve, reject) => {
+    const w = window as any;
     let qrPollTimer: any = null;
     let onLoginEsc: ((ev: KeyboardEvent) => void) | null = null;
     const cleanupModal = () => {
@@ -5104,7 +5166,12 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         window.removeEventListener("keydown", onLoginEsc);
         onLoginEsc = null;
       }
+      if (_activeMtprotoLoginCleanup === cancelLoginModal) {
+        _activeMtprotoLoginCleanup = null;
+      }
       document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+      if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
     };
 
     const isCustomActive = Boolean(customCreds);
@@ -5117,6 +5184,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     overlay.className = "tp-overlay-backdrop";
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "Telegram Direct-Stream Login");
 
     overlay.innerHTML = `
       <div class="tp-overlay-card">
@@ -5177,7 +5245,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
             <input id="tpLoginByoApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;padding:7px 10px;font-size:12.5px" />
             <div style="display:flex;gap:6px;align-items:center">
               <input id="tpLoginByoApiHashInp" class="tma-input" type="password" autocomplete="off" value="${customCreds ? escapeHtml(customCreds.custom_tg_api_hash) : ""}" placeholder="API-Hash (32 Hex-Zeichen)" style="flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace" />
-              <button type="button" id="tpLoginByoHashToggleBtn" class="btn" style="padding:6px 9px;font-size:11.5px" title="API-Hash ein-/ausblenden">👁️</button>
+              <button type="button" id="tpLoginByoHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:6px 9px;font-size:11.5px" title="API-Hash ein-/ausblenden">👁️</button>
             </div>
             <div id="tpLoginByoValMsg" style="font-size:11px;color:var(--muted);min-height:15px"></div>
             <button type="button" id="tpLoginByoSaveBtn" class="btn blue" style="justify-content:center;font-size:12px">Eigene API-Daten lokal speichern &amp; neu verbinden</button>
@@ -5188,9 +5256,16 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       </div>
     `;
     document.body.appendChild(overlay);
+    if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+    if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
 
+    const byoDetails = overlay.querySelector("#tpLoginByoDetails") as HTMLDetailsElement | null;
+    byoDetails?.addEventListener("toggle", () => {
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+    });
     const byoIdInp = overlay.querySelector("#tpLoginByoApiIdInp") as HTMLInputElement | null;
     const byoHashInp = overlay.querySelector("#tpLoginByoApiHashInp") as HTMLInputElement | null;
+    const byoHashToggleBtn = overlay.querySelector("#tpLoginByoHashToggleBtn") as HTMLButtonElement | null;
     const byoValEl = overlay.querySelector("#tpLoginByoValMsg") as HTMLElement | null;
     const byoSaveBtn = overlay.querySelector("#tpLoginByoSaveBtn") as HTMLButtonElement | null;
     const validateByoInline = () => {
@@ -5201,8 +5276,8 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       if (byoIdInp) byoIdInp.style.borderColor = !idVal ? "" : okId ? "#10b981" : "#f43f5e";
       if (byoHashInp) byoHashInp.style.borderColor = !hashVal ? "" : okHash ? "#10b981" : "#f43f5e";
       if (byoSaveBtn) {
-        byoSaveBtn.disabled = !(okId && okHash);
-        byoSaveBtn.style.opacity = okId && okHash ? "1" : "0.55";
+        byoSaveBtn.setAttribute("aria-disabled", okId && okHash ? "false" : "true");
+        byoSaveBtn.style.opacity = okId && okHash ? "1" : "0.78";
       }
       if (byoValEl) {
         if (!idVal && !hashVal) {
@@ -5222,11 +5297,15 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       return okId && okHash;
     };
     byoIdInp?.addEventListener("input", validateByoInline);
+    byoIdInp?.addEventListener("change", validateByoInline);
     byoHashInp?.addEventListener("input", validateByoInline);
-    overlay.querySelector("#tpLoginByoHashToggleBtn")?.addEventListener("click", () => {
+    byoHashInp?.addEventListener("change", validateByoInline);
+    byoHashToggleBtn?.addEventListener("click", () => {
       if (!byoHashInp) return;
       const isPwd = byoHashInp.type === "password";
       byoHashInp.type = isPwd ? "text" : "password";
+      byoHashToggleBtn.textContent = isPwd ? "🙈" : "👁️";
+      byoHashToggleBtn.setAttribute("aria-pressed", isPwd ? "true" : "false");
     });
     validateByoInline();
 
@@ -5288,7 +5367,8 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       twoFaBox.style.display = "none";
       phoneBox.style.display = "block";
       setStatus("");
-      setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus(), 20);
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+      setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus({ preventScroll: true }), 20);
     };
 
     const show2faStepWithHint = async () => {
@@ -5296,6 +5376,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       qrBox.style.display = "none";
       codeBox.style.display = "none";
       twoFaBox.style.display = "block";
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
       const hintLbl = overlay.querySelector("#tp2faHintLabel");
       if (hintLbl && typeof client.getPasswordHint === "function") {
         try {
@@ -5306,7 +5387,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         } catch (_e) {}
       }
       setStatus("🔒 2FA-Passwort erforderlich.");
-      setTimeout(() => (overlay.querySelector("#tpLogin2faInp") as HTMLInputElement | null)?.focus(), 20);
+      setTimeout(() => (overlay.querySelector("#tpLogin2faInp") as HTMLInputElement | null)?.focus({ preventScroll: true }), 20);
     };
 
     const finishSuccess = async (authResult?: any) => {
@@ -5340,6 +5421,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       cleanupModal();
       reject(new Error("MTProto-Login vom Nutzer abgebrochen."));
     };
+    _activeMtprotoLoginCleanup = cancelLoginModal;
     onLoginEsc = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -5355,7 +5437,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     overlay.querySelector("#tpBackFromCodeBtn")?.addEventListener("click", showPhoneStep);
     overlay.querySelector("#tpBackFrom2faBtn")?.addEventListener("click", showPhoneStep);
     tabPhoneBtn?.addEventListener("click", showPhoneStep);
-    setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus(), 30);
+    setTimeout(() => (overlay.querySelector("#tpLoginPhoneInp") as HTMLInputElement | null)?.focus({ preventScroll: true }), 30);
 
     let qrPollInFlight = false;
     tabQrBtn?.addEventListener("click", async () => {
@@ -5372,6 +5454,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       twoFaBox.style.display = "none";
       qrBox.style.display = "block";
       setStatus("");
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
 
       let qrFatalStop = false;
       let qrBackoffUntil = 0;
@@ -5478,8 +5561,9 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         phoneBox.style.display = "none";
         qrBox.style.display = "none";
         codeBox.style.display = "block";
+        if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
         setStatus("📩 Code wurde an deine Telegram-App gesendet.");
-        setTimeout(() => (overlay.querySelector("#tpLoginCodeInp") as HTMLInputElement | null)?.focus(), 20);
+        setTimeout(() => (overlay.querySelector("#tpLoginCodeInp") as HTMLInputElement | null)?.focus({ preventScroll: true }), 20);
       } catch (e: any) {
         setStatus(String(e?.errorMessage || e?.message || "Code-Versand fehlgeschlagen."), true);
       } finally {
@@ -5551,9 +5635,10 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
 
     const wireEnterSubmit = (inputSelector: string, btnSelector: string) => {
       overlay.querySelector(inputSelector)?.addEventListener("keydown", (ev: Event) => {
-        if ((ev as KeyboardEvent).key === "Enter") {
-          ev.preventDefault();
-          ev.stopPropagation();
+        const kev = ev as KeyboardEvent;
+        if (!kev.isComposing && kev.keyCode !== 229 && kev.key === "Enter") {
+          kev.preventDefault();
+          kev.stopPropagation();
           (overlay.querySelector(btnSelector) as HTMLButtonElement | null)?.click();
         }
       });
@@ -5561,6 +5646,8 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     wireEnterSubmit("#tpLoginPhoneInp", "#tpSendCodeBtn");
     wireEnterSubmit("#tpLoginCodeInp", "#tpVerifyCodeBtn");
     wireEnterSubmit("#tpLogin2faInp", "#tpVerify2faBtn");
+    wireEnterSubmit("#tpLoginByoApiIdInp", "#tpLoginByoSaveBtn");
+    wireEnterSubmit("#tpLoginByoApiHashInp", "#tpLoginByoSaveBtn");
   });
 }
 
@@ -5872,12 +5959,15 @@ function openInAppWebStreamPlayerOverlay(payload: {
   document.getElementById("tpWebStreamPlayerOverlay")?.remove();
   const overlay = document.createElement("div");
   overlay.id = "tpWebStreamPlayerOverlay";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
   overlay.style.cssText =
     "position:fixed;inset:0;z-index:999995;background:#000;display:flex;flex-direction:column;";
 
   const headerTitle = [payload.title || "TelePort Stream", payload.episode_title || ""]
     .filter(Boolean)
     .join(" · ");
+  overlay.setAttribute("aria-label", headerTitle);
 
   const isE2eEncrypted = source.stream_enc === "aes-256-ctr";
   const encBadgeHtml = isE2eEncrypted
@@ -5922,8 +6012,10 @@ function openInAppWebStreamPlayerOverlay(payload: {
     if (cleanedUp || !manualPlayOverlay) return;
     manualPlayOverlay.style.display = "flex";
     if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
-    if (manualPlayBtn && typeof win.jumpSpatialFocus === "function") {
-      setTimeout(() => { if (!cleanedUp && manualPlayBtn.isConnected) win.jumpSpatialFocus(manualPlayBtn, false); }, 25);
+    if (manualPlayBtn && typeof win.jumpSpatialFocus === "function" && typeof win.shouldUseAutoSpatialFocusClient === "function" && win.shouldUseAutoSpatialFocusClient()) {
+      setTimeout(() => {
+        if (!cleanedUp && manualPlayBtn.isConnected && win.shouldUseAutoSpatialFocusClient()) win.jumpSpatialFocus(manualPlayBtn, false);
+      }, 25);
     }
   };
   const hideUnmutePrompt = () => {
@@ -5934,8 +6026,10 @@ function openInAppWebStreamPlayerOverlay(payload: {
     if (cleanedUp || !unmuteBtn) return;
     unmuteBtn.style.display = "inline-flex";
     if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") win.invalidateSpatialVisibleFocusablesCache();
-    if (typeof win.jumpSpatialFocus === "function") {
-      setTimeout(() => { if (!cleanedUp && unmuteBtn.isConnected) win.jumpSpatialFocus(unmuteBtn, false); }, 25);
+    if (typeof win.jumpSpatialFocus === "function" && typeof win.shouldUseAutoSpatialFocusClient === "function" && win.shouldUseAutoSpatialFocusClient()) {
+      setTimeout(() => {
+        if (!cleanedUp && unmuteBtn.isConnected && win.shouldUseAutoSpatialFocusClient()) win.jumpSpatialFocus(unmuteBtn, false);
+      }, 25);
     }
   };
 

@@ -24,6 +24,12 @@
 
       function closeSubModalOverlayClient() {
         const el = document.getElementById("subModalOverlayRoot");
+        const spatialWasInSubModal = Boolean(
+          el &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          el.contains(currentSpatialEl)
+        );
         if (el) el.innerHTML = "";
         activeEpisodeCorrectionState = null;
         activeMediaReportState = null;
@@ -39,6 +45,7 @@
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           setTimeout(() => {
             if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return;
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && !shouldUseAutoSpatialFocusClient()) return;
             const isUsable = (node) => Boolean(
               node &&
               node.isConnected &&
@@ -57,9 +64,19 @@
                 modalRoot.querySelector("#modalWishlistBtn"),
                 modalRoot.querySelector(".ep-row button, .btn, .tp-close-btn")
               ].find(isUsable) || null;
-              if (fb) jumpSpatialFocus(fb, false);
+              if (fb) {
+                jumpSpatialFocus(fb, false);
+                return;
+              }
+            }
+            if (spatialWasInSubModal) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
             }
           }, 20);
+        } else if (spatialWasInSubModal) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -377,7 +394,7 @@
                   '</div>' +
 
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
-                    '<input id="epCorrTmdbSearchInp" class="tma-input" value="' + esc(st.title) + '" placeholder="Richtigen Titel oder TMDb-ID suchen..." onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();searchEpisodeCorrectionTmdbClient()}" style="flex:1;min-width:170px;padding:8px 10px;font-size:12px" />' +
+                    '<input id="epCorrTmdbSearchInp" class="tma-input" value="' + esc(st.title) + '" placeholder="Richtigen Titel oder TMDb-ID suchen..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();searchEpisodeCorrectionTmdbClient()}" style="flex:1;min-width:170px;padding:8px 10px;font-size:12px" />' +
                     '<button type="button" class="btn blue ui-inline" onclick="searchEpisodeCorrectionTmdbClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Suchen</span></button>' +
                   '</div>' +
 
@@ -432,7 +449,7 @@
           const curInMount = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && mount.contains(currentSpatialEl));
           if (!curInMount) {
             const initFocus = mount.querySelector(".season-tab-btn.active, .btn.blue, .btn.green, .tp-close-btn");
-            if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+            if (initFocus) setTimeout(() => { if (initFocus.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
           }
         }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
@@ -449,7 +466,28 @@
         const reqSeq = ++epCorrSearchReqSeq;
         resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#0284c7;padding:6px">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Suche auf TMDb & Fallback-APIs...</span></div>';
         try {
-          const r = await apiFetchJson(API_BASE + "/search?q=" + encodeURIComponent(q) + "&bypass=1");
+          const hasLocalTmdbCorr = Boolean(
+            typeof hasLocalTmdbApiKeyClient === "function" &&
+            hasLocalTmdbApiKeyClient() &&
+            typeof fetchLocalTmdbSearchFallbackClient === "function"
+          );
+          const useDirectCorr = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient()
+          );
+          let r = null;
+          if (useDirectCorr && hasLocalTmdbCorr) {
+            r = await fetchLocalTmdbSearchFallbackClient(q, "all", 1).catch(() => null);
+          } else {
+            try {
+              r = await apiFetchJson(API_BASE + "/search?q=" + encodeURIComponent(q) + "&bypass=1");
+            } catch (_corrErr) {
+              r = null;
+            }
+            if ((!r || r.ok === false || !Array.isArray(r.items)) && hasLocalTmdbCorr) {
+              r = await fetchLocalTmdbSearchFallbackClient(q, "all", 1).catch(() => null);
+            }
+          }
           if (reqSeq !== epCorrSearchReqSeq || !activeEpisodeCorrectionState) return;
           const liveResBox = document.getElementById("epCorrTmdbResultsBox");
           if (!liveResBox) return;
@@ -701,7 +739,7 @@
         }
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const initFocus = mount.querySelector(".btn.red") || mount.querySelector(".btn.amber, .tp-close-btn");
-          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
         }
       }
 
@@ -1013,7 +1051,7 @@
           : null;
         const focusTarget = preferredNavBtn || document.getElementById("epStoryPlayBtn") || document.getElementById("epStoryCloseBtn");
         if (focusTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
-          setTimeout(() => { if (focusTarget.isConnected) jumpSpatialFocus(focusTarget, false); }, 25);
+          setTimeout(() => { if (focusTarget.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(focusTarget, false); }, 25);
         }
       }
 
@@ -1189,7 +1227,7 @@
           try { targetRow.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "center" }); } catch (_e) {}
           const focusEl = targetRow.querySelector(".btn-stream-clean, .ep-title");
           if (focusEl && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
-            setTimeout(() => { if (focusEl.isConnected) jumpSpatialFocus(focusEl, false); }, 120);
+            setTimeout(() => { if (focusEl.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(focusEl, false); }, 120);
           }
         }
       }
@@ -1448,8 +1486,11 @@
       }
 
       function clearWishlistSearchQuickClient() {
+        const spatialWasOnClearBtn = Boolean(
+          typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "wishlistSearchClearBtn"
+        );
         const wasOnClearBtn = Boolean(
-          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id === "wishlistSearchClearBtn") ||
+          spatialWasOnClearBtn ||
           (document.activeElement && document.activeElement.id === "wishlistSearchClearBtn")
         );
         state.wlSearchQuery = "";
@@ -1464,8 +1505,11 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (wasOnClearBtn && inp && typeof jumpSpatialFocus === "function") {
+        if (wasOnClearBtn && inp && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(inp, false, "left");
+        } else if (spatialWasOnClearBtn) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -1473,6 +1517,13 @@
 
       async function moveWishlistItemToFolderClient(uid, targetFolderId) {
         if (!state.isAuthenticated || !uid || wishlistFolderMutationInFlight) return;
+        const isZeroWorkerOffline =
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
+        if (isZeroWorkerOffline) {
+          showHudToast("⚠️ Ordner-Zuweisung erfordert eine aktive Server-Verbindung.");
+          return;
+        }
         wishlistFolderMutationInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/wishlist", {
@@ -1522,7 +1573,7 @@
         const curFolder = currentFolderId || defaultCat;
         mount.innerHTML =
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
-            '<div class="submodal-box" style="max-width:440px">' +
+            '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Playlist oder Ordner zuweisen" style="max-width:440px">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline" style="color:#38bdf8">' + uiIcoClient("folder", "ui-ico-sm") + '<span>Playlist / Ordner zuweisen</span></div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -1554,9 +1605,9 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           const initFocus = mount.querySelector(".btn.blue") || mount.querySelector(".submodal-box .btn");
-          if (initFocus) setTimeout(() => { if (initFocus.isConnected) jumpSpatialFocus(initFocus, false); }, 20);
+          if (initFocus) setTimeout(() => { if (initFocus.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
         }
       }
 
@@ -1716,7 +1767,7 @@
           const drawerId = 'wl_' + esc(it.uid || (targetId + '_' + idx));
           const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ('S' + String(e.season !== undefined && e.season !== null ? e.season : 1).padStart(2, '0') + 'E' + String(e.episode || 1).padStart(2, '0'))).join(', ');
           const epSummaryBtnHtml = (isSer && epsList.length > 0)
-            ? ('<button type="button" class="btn ui-inline" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ')</span><span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
+            ? ('<button type="button" class="btn ui-inline" aria-expanded="false" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ')</span><span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
             : '';
           const defaultFolderVal = isSer ? "cat_series" : "cat_movies";
           const curFolderVal = (it.folderId && folderByIdMap.has(it.folderId)) ? it.folderId : defaultFolderVal;
@@ -1748,7 +1799,7 @@
             : '';
           return '<div class="ep-row" style="flex-direction:column;align-items:stretch">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<div class="ep-title" style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)">' +
+              '<div class="ep-title" role="button" style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false);}">' +
                 (thumbUrl
                   ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
                   : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
@@ -1827,7 +1878,7 @@
               const count = allItems.filter(i => i.folderId === f.id).length;
               const badgeType = (f.type === 'playlist' || f.isJsonPlaylist) ? 'Playlist' : 'Ordner';
               return '<div class="ep-row" style="' + (isEn ? '' : 'opacity:0.68;') + '">' +
-                '<div class="ep-title" tabindex="0" onclick="loadWishlist(\\'' + escJs(f.id) + '\\')">' +
+                '<div class="ep-title" role="button" tabindex="0" onclick="loadWishlist(\\'' + escJs(f.id) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();loadWishlist(\\'' + escJs(f.id) + '\\');}">' +
                   '<span class="ui-inline" style="font-size:11px;padding:2px 7px;border-radius:999px;margin-right:6px;background:' + (isEn ? 'rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.18);color:var(--text-muted);border:1px solid rgba(148,163,184,0.3)') + '">' +
                     uiIcoClient(isEn ? "dot" : "radio_off", "ui-ico-xs") + '<span>' + (isEn ? 'Aktiv' : 'Pausiert') + '</span>' +
                   '</span>' +
@@ -1889,8 +1940,8 @@
         const hasSearchTxt = Boolean(state.wlSearchQuery && state.wlSearchQuery.trim());
         const quickFilterBarHtml = '<div class="floating-filter-bar" style="margin-bottom:12px;padding:8px 12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">' +
           '<div style="position:relative;display:flex;align-items:center;min-width:160px;flex:1 1 190px">' +
-            '<input id="wishlistSearchInp" class="tma-input" value="' + esc(state.wlSearchQuery || '') + '" oninput="onWishlistSearchInput(this.value)" placeholder="In Merkliste suchen..." style="width:100%;padding:6px 28px 6px 10px;border-radius:8px;font-size:12px" />' +
-            '<button type="button" id="wishlistSearchClearBtn" style="position:absolute;right:6px;display:' + (hasSearchTxt ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:2px 4px" onclick="clearWishlistSearchQuickClient()" title="Suchtext löschen">✕</button>' +
+            '<input id="wishlistSearchInp" class="tma-input" type="search" inputmode="search" autocomplete="off" aria-label="In Merkliste suchen" value="' + esc(state.wlSearchQuery || '') + '" oninput="onWishlistSearchInput(this.value)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearWishlistSearchQuickClient();}" placeholder="In Merkliste suchen..." style="width:100%;padding:6px 28px 6px 10px;border-radius:8px;font-size:12px" />' +
+            '<button type="button" id="wishlistSearchClearBtn" style="position:absolute;right:6px;display:' + (hasSearchTxt ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:12px;padding:2px 4px" onclick="clearWishlistSearchQuickClient()" title="Suchtext löschen" aria-label="Suchtext löschen">✕</button>' +
           '</div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
             (showSubTypeSelect ? (
@@ -1937,7 +1988,8 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (typeof jumpSpatialFocus === "function") {
+        const allowWlAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (allowWlAutoFocus && typeof jumpSpatialFocus === "function") {
           let restoredEl = null;
           if (prevFocusMeta) {
             if (prevFocusMeta.id) {
@@ -1958,13 +2010,15 @@
             if (restoredEl) {
               jumpSpatialFocus(restoredEl, false);
             }
-          } else if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+          } else {
             const curStillConnected = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected);
             if (!curStillConnected) {
               const initWlEl = root.querySelector("#wishlistItemsMount .card, #wishlistItemsMount .ep-title") || root.querySelector(".chip-grid .btn.active") || document.getElementById("wishlistSearchInp");
               if (initWlEl) jumpSpatialFocus(initWlEl, false);
             }
           }
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
         }
       }
 
@@ -2508,7 +2562,7 @@
           const candidates = Array.from(scope.querySelectorAll("button.btn, input.tma-input, select.tma-select, summary, input[type='checkbox']")).filter(isPickable);
           if (candidates.length > 0) {
             const preferred = candidates.find(el => el.classList && (el.classList.contains("blue") || el.classList.contains("green"))) || candidates[0];
-            if (preferred && typeof jumpSpatialFocus === "function") {
+            if (preferred && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
               jumpSpatialFocus(preferred, true, "down");
               return true;
             }
@@ -2521,7 +2575,9 @@
         triggerTmaHapticClient("selection");
         activeSettingsSectionTab = tabId || "general";
         document.querySelectorAll("[data-settings-tab-btn]").forEach(btn => {
-          btn.classList.toggle("blue", btn.getAttribute("data-settings-tab-btn") === activeSettingsSectionTab);
+          const isAct = btn.getAttribute("data-settings-tab-btn") === activeSettingsSectionTab;
+          btn.classList.toggle("blue", isAct);
+          btn.setAttribute("aria-pressed", isAct ? "true" : "false");
         });
         document.querySelectorAll("[data-settings-sec]").forEach(sec => {
           const secKey = sec.getAttribute("data-settings-sec");
@@ -2558,12 +2614,20 @@
           let r = null;
           let offlineSettingsMode = false;
           let settingsNoticeMsg = "";
-          try {
-            r = await apiFetchJson(API_BASE + "/settings");
-          } catch (netErr) {
+          const isZeroWorkerEnv =
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
+          if (isZeroWorkerEnv) {
             offlineSettingsMode = true;
-            window._tpLastWorkerOffline = true;
-            settingsNoticeMsg = "Server aktuell nicht erreichbar (" + (netErr?.message || "Offline-Modus") + "). Lokale Status-Ampel & Cache-Werkzeuge bleiben voll nutzbar.";
+            settingsNoticeMsg = "0-Worker-Offline-Modus aktiv. Lokale Status-Ampel, Telegram-API-Einstellungen & Cache-Werkzeuge bleiben voll nutzbar.";
+          } else {
+            try {
+              r = await apiFetchJson(API_BASE + "/settings");
+            } catch (netErr) {
+              offlineSettingsMode = true;
+              window._tpLastWorkerOffline = true;
+              settingsNoticeMsg = "Server aktuell nicht erreichbar (" + (netErr?.message || "Offline-Modus") + "). Lokale Status-Ampel & Cache-Werkzeuge bleiben voll nutzbar.";
+            }
           }
           if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
             return;
@@ -2612,10 +2676,10 @@
             '<div class="section-title tp-view-header">' +
               '<span class="tp-view-header-title">' + uiIcoClient("sliders", "ui-ico") + '<span>Einstellungen</span></span>' +
               '<div class="tp-view-header-actions">' +
-                '<button type="button" class="btn ui-inline ' + (curTab === 'general' ? 'blue' : '') + '" data-settings-tab-btn="general" onclick="switchSettingsSectionTabClient(\\'general\\')">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Allgemein &amp; Account</span></button>' +
-                '<button type="button" class="btn ui-inline ' + (curTab === 'delivery' ? 'blue' : '') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">' + uiIcoClient("send", "ui-ico-xs") + '<span>Telegram-Versand</span></button>' +
-                '<button type="button" class="btn ui-inline ' + (curTab === 'shortcuts' ? 'blue' : '') + '" data-settings-tab-btn="shortcuts" onclick="switchSettingsSectionTabClient(\\'shortcuts\\')">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Bot-Befehle</span></button>' +
-                '<button type="button" class="btn ui-inline ' + (curTab === 'all' ? 'blue' : '') + '" data-settings-tab-btn="all" onclick="switchSettingsSectionTabClient(\\'all\\')">' + uiIcoClient("list", "ui-ico-xs") + '<span>Alle zeigen</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'general' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'general' ? 'true' : 'false') + '" data-settings-tab-btn="general" onclick="switchSettingsSectionTabClient(\\'general\\')">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Allgemein &amp; Account</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'delivery' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'delivery' ? 'true' : 'false') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">' + uiIcoClient("send", "ui-ico-xs") + '<span>Telegram-Versand</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'shortcuts' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'shortcuts' ? 'true' : 'false') + '" data-settings-tab-btn="shortcuts" onclick="switchSettingsSectionTabClient(\\'shortcuts\\')">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Bot-Befehle</span></button>' +
+                '<button type="button" class="btn ui-inline ' + (curTab === 'all' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'all' ? 'true' : 'false') + '" data-settings-tab-btn="all" onclick="switchSettingsSectionTabClient(\\'all\\')">' + uiIcoClient("list", "ui-ico-xs") + '<span>Alle zeigen</span></button>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="goHome()" title="Einstellungen schließen · Zurück zum Katalog" aria-label="Einstellungen schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
             '</div>' +
@@ -2623,7 +2687,7 @@
             statusAmpelCardHtml +
             (offlineSettingsMode && settingsNoticeMsg ? (
               '<div class="panel-box" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08)">' +
-                '<div style="font-size:12px;color:#fde68a;line-height:1.45">⚠️ ' + esc(settingsNoticeMsg) + '</div>' +
+                '<div style="font-size:12px;color:var(--text);line-height:1.45">⚠️ ' + esc(settingsNoticeMsg) + '</div>' +
               '</div>'
             ) : '') +
 
@@ -2646,6 +2710,9 @@
             '</div>' +
             '<div id="tpTgApiCredsMountSettings">' +
               (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
+            '</div>' +
+            '<div id="tpLocalTmdbFallbackMountSettings">' +
+              (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("settings") : '') +
             '</div>' +
             '</div>' +
 
@@ -2723,13 +2790,13 @@
                   '<div>' +
                     '<div class="ui-inline" style="font-size:11px;color:var(--muted);margin-bottom:3px">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigenes Bot-Token (@BotFather, optional):</span></div>' +
                     '<div style="display:flex;gap:4px;align-items:center">' +
-                      '<input id="settingsCustomBotTokenInp" class="tma-input" type="password" value="' + esc(deliv.customBotToken || '') + '" placeholder="123456789:ABCdef..." style="width:100%" />' +
-                      '<button type="button" class="btn ui-inline" style="padding:7px 9px;font-size:12px" onclick="togglePasswordVisibilityClient(\\'settingsCustomBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
+                      '<input id="settingsCustomBotTokenInp" class="tma-input" type="password" value="' + esc(deliv.customBotToken || '') + '" placeholder="123456789:ABCdef..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();verifyAndConnectCustomBotInSettingsClient();}" style="width:100%" />' +
+                      '<button type="button" class="btn ui-inline" aria-pressed="false" aria-label="Bot-Token ein-/ausblenden" style="padding:7px 9px;font-size:12px" onclick="togglePasswordVisibilityClient(\\'settingsCustomBotTokenInp\\',this)" title="Bot-Token ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-xs") + '</button>' +
                     '</div>' +
                   '</div>' +
                 '</div>' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-                  '<button class="btn green ui-inline" onclick="verifyAndConnectCustomBotInSettingsClient()">' + uiIcoClient("save", "ui-ico-xs") + '<span>Einstellungen speichern & Bot verbinden</span></button>' +
+                  '<button type="button" class="btn green ui-inline" onclick="verifyAndConnectCustomBotInSettingsClient()">' + uiIcoClient("save", "ui-ico-xs") + '<span>Einstellungen speichern & Bot verbinden</span></button>' +
                   '<span style="font-size:11px;color:var(--muted)">Webhook: <code>' + esc(customHookUrl) + '</code></span>' +
                 '</div>' +
                 '<div id="customBotVerifyStatus" class="ui-inline" style="font-size:12px;color:#0284c7;margin-top:6px">' +
@@ -2742,9 +2809,9 @@
                       '<div style="font-size:11px;color:var(--muted)">Ältere Zustell-Einträge werden nach Ablauf automatisch bereinigt.</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 7 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(7)">7 Tage</button>' +
-                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 30 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(30)">30 Tage</button>' +
-                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 90 ? 'blue' : '') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(90)">90 Tage</button>' +
+                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 7 ? 'blue' : '') + '" aria-pressed="' + (Number(deliv.retentionDays || 30) === 7 ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(7)">7 Tage</button>' +
+                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 30 ? 'blue' : '') + '" aria-pressed="' + (Number(deliv.retentionDays || 30) === 30 ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(30)">30 Tage</button>' +
+                      '<button type="button" class="btn ' + (Number(deliv.retentionDays || 30) === 90 ? 'blue' : '') + '" aria-pressed="' + (Number(deliv.retentionDays || 30) === 90 ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11px" onclick="setTmaRetentionPolicyClient(90)">90 Tage</button>' +
                       '<button type="button" class="btn danger ui-inline" style="padding:4px 8px;font-size:11px" onclick="clearTmaActivityLogClient()" title="Zustellprotokoll sofort leeren">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Protokoll leeren</span></button>' +
                     '</div>' +
                   '</div>' +
@@ -2802,9 +2869,9 @@
             (isAuth ? (
               '<div class="panel-box">' +
                 '<div class="section-title"><span class="ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>Optionale TMDB-Konto Synchronisierung</span></span>' +
-                  (sync.enabled ? '<span class="ui-inline" style="color:#34d399;font-size:12px">' + uiIcoClient("check", "ui-ico-xs") + '<span>Verbunden als ' + esc(sync.username || 'TMDB-User') + '</span></span>' : '<span style="color:#aaa;font-size:12px">Optional</span>') +
+                  (sync.enabled ? '<span class="ui-inline" style="color:#10b981;font-size:12px">' + uiIcoClient("check", "ui-ico-xs") + '<span>Verbunden als ' + esc(sync.username || 'TMDB-User') + '</span></span>' : '<span style="color:var(--muted);font-size:12px">Optional</span>') +
                 '</div>' +
-                '<p style="font-size:12px;color:#aaa;margin-bottom:10px">Verbinde optional dein persönliches TheMovieDB-Konto, um deine TMDB-Watchlist & Favoriten automatisch mit deiner Bot-Merkliste zu synchronisieren.</p>' +
+                '<p style="font-size:12px;color:var(--muted);margin-bottom:10px">Verbinde optional dein persönliches TheMovieDB-Konto, um deine TMDB-Watchlist & Favoriten automatisch mit deiner Bot-Merkliste zu synchronisieren.</p>' +
                 (sync.enabled ? (
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                     '<button class="btn green ui-inline" onclick="runTmdbSyncNow()">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Jetzt Watchlist & Favoriten synchronisieren</span></button>' +
@@ -2816,7 +2883,7 @@
                     (state.pendingTmdbToken ? '<button class="btn green ui-inline" onclick="completeTmdbAuth()">' + uiIcoClient("check", "ui-ico-xs") + '<span>2. Nach Freigabe hier bestätigen</span></button>' : '') +
                   '</div>'
                 )) +
-                '<div id="tmdbSyncStatus" style="font-size:12px;color:#fbbf24;margin-top:8px"></div>' +
+                '<div id="tmdbSyncStatus" style="font-size:12px;color:var(--accent);margin-top:8px"></div>' +
               '</div>'
             ) : '') +
             '</div>' +
@@ -2830,15 +2897,19 @@
           if (typeof refreshServerTgApiConfigStatusClient === "function") {
             refreshServerTgApiConfigStatusClient(false);
           }
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          const allowSettingsAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
           let restoredSettingsFocus = false;
-          if (prevSettingsFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
+          if (allowSettingsAutoFocus && prevSettingsFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
             const restoredEl = root.querySelector('[data-df-id="' + CSS.escape(prevSettingsFocusDfId) + '"]');
             if (restoredEl && typeof setSpatialFocus === "function") {
               setSpatialFocus(restoredEl, false);
               restoredSettingsFocus = true;
             }
           }
-          if (!restoredSettingsFocus && prevSettingsFocusKey && typeof CSS !== "undefined" && CSS.escape) {
+          if (allowSettingsAutoFocus && !restoredSettingsFocus && prevSettingsFocusKey && typeof CSS !== "undefined" && CSS.escape) {
             const safeKey = CSS.escape(prevSettingsFocusKey);
             const restoredByKey =
               root.querySelector('[data-settings-focus-id="' + safeKey + '"]') ||
@@ -2849,11 +2920,13 @@
               restoredSettingsFocus = true;
             }
           }
-          if (!restoredSettingsFocus && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+          if (allowSettingsAutoFocus && !restoredSettingsFocus) {
             const activeTabBtn = root.querySelector('[data-settings-tab-btn="' + curTab + '"]') || root.querySelector("[data-settings-tab-btn]");
             if (activeTabBtn && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(activeTabBtn, false);
             }
+          } else if (!allowSettingsAutoFocus && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
           }
         } finally {
           if (typeof catalogViewReqSeq !== "number" || myViewReqSeq === catalogViewReqSeq) {

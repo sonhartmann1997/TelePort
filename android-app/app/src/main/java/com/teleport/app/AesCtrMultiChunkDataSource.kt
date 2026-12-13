@@ -35,6 +35,7 @@ import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedByInterruptException
+import java.nio.channels.ClosedChannelException
 import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -617,6 +618,8 @@ class AesCtrMultiChunkDataSource(
     private val chunkHandles = ConcurrentHashMap<Int, ActiveChunkHandle>()
     private val chunkCacheOrderLock = Any()
     private val closeLock = Any()
+    private val cipherLock = Any()
+    private val tailCacheLock = Any()
     private val localCachedChunkIndices = LinkedHashSet<Int>()
     private val prefetchJobs = ConcurrentHashMap<Int, Job>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -819,16 +822,24 @@ class AesCtrMultiChunkDataSource(
                 currentGlobalPosition >= finalChunkTailStartGlobalOffset &&
                 currentGlobalPosition < selectedSource.totalSize
             ) {
-                val cacheOffset = (currentGlobalPosition - finalChunkTailStartGlobalOffset).toInt()
-                val cacheAvailable = minOf(maxToRead, tailCacheCapacity - cacheOffset)
-                if (cacheAvailable > 0) {
-                    System.arraycopy(finalChunkTailCache, cacheOffset, buffer, offset, cacheAvailable)
-                    currentGlobalPosition += cacheAvailable.toLong()
-                    bytesRemaining -= cacheAvailable.toLong()
+                var copiedFromTailCache = 0
+                synchronized(tailCacheLock) {
+                    if (isFinalChunkTailCached && !isReleased.get()) {
+                        val cacheOffset = (currentGlobalPosition - finalChunkTailStartGlobalOffset).toInt()
+                        val cacheAvailable = minOf(maxToRead, tailCacheCapacity - cacheOffset)
+                        if (cacheAvailable > 0) {
+                            System.arraycopy(finalChunkTailCache, cacheOffset, buffer, offset, cacheAvailable)
+                            copiedFromTailCache = cacheAvailable
+                        }
+                    }
+                }
+                if (copiedFromTailCache > 0) {
+                    currentGlobalPosition += copiedFromTailCache.toLong()
+                    bytesRemaining -= copiedFromTailCache.toLong()
                     // Keep cipher state invalidated if we bypassed it via RAM tail cache
                     cipherGlobalPosition = -1L
-                    bytesTransferred(cacheAvailable)
-                    return cacheAvailable
+                    bytesTransferred(copiedFromTailCache)
+                    return copiedFromTailCache
                 }
             }
 
@@ -887,13 +898,16 @@ class AesCtrMultiChunkDataSource(
             } else {
                 // AES-256-CTR (stream_enc == "aes-256-ctr"):
                 // Ensure cipher is positioned at exact currentGlobalPosition (128-bit BE counter + 16-byte alignment)
-                ensureCtrCipherAlignedAt(currentGlobalPosition)
-                val cipher = requireNotNull(aesCtrCipher)
-                val produced = cipher.update(ioScratchArray, 0, rawBytesRead, cipherOutScratchArray, 0)
-                if (produced > 0) {
-                    System.arraycopy(cipherOutScratchArray, 0, buffer, offset, produced)
+                synchronized(cipherLock) {
+                    checkNotInterrupted()
+                    ensureCtrCipherAlignedAt(currentGlobalPosition)
+                    val cipher = requireNotNull(aesCtrCipher)
+                    val produced = cipher.update(ioScratchArray, 0, rawBytesRead, cipherOutScratchArray, 0)
+                    if (produced > 0) {
+                        System.arraycopy(cipherOutScratchArray, 0, buffer, offset, produced)
+                    }
+                    cipherGlobalPosition = currentGlobalPosition + rawBytesRead.toLong()
                 }
-                cipherGlobalPosition = currentGlobalPosition + rawBytesRead.toLong()
             }
 
             // Populate 64 KB Final-Chunk Tail-Cache in RAM when reading the end of the final chunk
@@ -1013,10 +1027,15 @@ class AesCtrMultiChunkDataSource(
             } catch (_e: Exception) {
             }
         }
-        activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
-        activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
-        java.util.Arrays.fill(finalChunkTailCache, 0.toByte())
-        isFinalChunkTailCached = false
+        synchronized(cipherLock) {
+            cipherGlobalPosition = -1L
+            activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+            activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+        }
+        synchronized(tailCacheLock) {
+            isFinalChunkTailCached = false
+            java.util.Arrays.fill(finalChunkTailCache, 0.toByte())
+        }
         if (fileIdsToCancel.isNotEmpty()) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 for (fileId in fileIdsToCancel) {
@@ -1048,25 +1067,28 @@ class AesCtrMultiChunkDataSource(
      */
     private fun ensureCtrCipherAlignedAt(targetGlobalOffset: Long, forceReinit: Boolean = false) {
         if (!selectedSource.isAes256Ctr) return
-        if (!forceReinit && cipherGlobalPosition == targetGlobalOffset) {
-            return
-        }
+        synchronized(cipherLock) {
+            checkNotInterrupted()
+            if (!forceReinit && cipherGlobalPosition == targetGlobalOffset) {
+                return
+            }
 
-        val streamIv = requireNotNull(activeStreamIv)
-        val keySpec = requireNotNull(aesSecretKeySpec)
-        val cipher = requireNotNull(aesCtrCipher)
+            val streamIv = requireNotNull(activeStreamIv)
+            val keySpec = requireNotNull(aesSecretKeySpec)
+            val cipher = requireNotNull(aesCtrCipher)
 
-        val seekParams = TeleportCrypto.computeCtrSeekParams(streamIv, targetGlobalOffset)
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            keySpec,
-            IvParameterSpec(seekParams.counterBlock)
-        )
-        if (seekParams.intraBlockSkip > 0) {
-            // Advance keystream by intraBlockSkip (globalOffset % 16) bytes and discard them (zero-alloc)
-            cipher.update(ctrSkipZeroBytes, 0, seekParams.intraBlockSkip, ctrSkipOutBytes, 0)
+            val seekParams = TeleportCrypto.computeCtrSeekParams(streamIv, targetGlobalOffset)
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                keySpec,
+                IvParameterSpec(seekParams.counterBlock)
+            )
+            if (seekParams.intraBlockSkip > 0) {
+                // Advance keystream by intraBlockSkip (globalOffset % 16) bytes and discard them (zero-alloc)
+                cipher.update(ctrSkipZeroBytes, 0, seekParams.intraBlockSkip, ctrSkipOutBytes, 0)
+            }
+            cipherGlobalPosition = targetGlobalOffset
         }
-        cipherGlobalPosition = targetGlobalOffset
     }
 
     // =========================================================================
@@ -1361,6 +1383,7 @@ class AesCtrMultiChunkDataSource(
     ): Int {
         var stallRetryCount = 0
         var cacheEvictionRetryCount = 0
+        var closedChannelRetryCount = 0
         var offlineWaitStartedAtMs = 0L
 
         while (true) {
@@ -1531,6 +1554,19 @@ class AesCtrMultiChunkDataSource(
                 Thread.currentThread().interrupt()
                 throw InterruptedIOException("Media3 seek interrupted FileChannel read").apply {
                     initCause(interrupted)
+                }
+            } catch (closed: ClosedChannelException) {
+                handle.closeChannelQuietly()
+                if (isReleased.get() || Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("FileChannel closed during Media3 seek/release").apply {
+                        initCause(closed)
+                    }
+                }
+                closedChannelRetryCount++
+                if (closedChannelRetryCount > 3) {
+                    throw InterruptedIOException("FileChannel closed repeatedly during read").apply {
+                        initCause(closed)
+                    }
                 }
             } catch (fnf: FileNotFoundException) {
                 // Android OS cleared cacheDir! Close stale channel, delete/reset TDLib file entry, and re-download.
@@ -2314,14 +2350,18 @@ class AesCtrMultiChunkDataSource(
         // Fast path 1: Current read buffer already covers the entire 64 KB tail region
         if (readGlobalStart <= finalChunkTailStartGlobalOffset && readGlobalEnd >= selectedSource.totalSize) {
             val srcShift = (finalChunkTailStartGlobalOffset - readGlobalStart).toInt()
-            System.arraycopy(
-                decryptedBuffer,
-                decryptedOffset + srcShift,
-                finalChunkTailCache,
-                0,
-                tailCacheCapacity
-            )
-            isFinalChunkTailCached = true
+            synchronized(tailCacheLock) {
+                if (!isReleased.get() && !isFinalChunkTailCached) {
+                    System.arraycopy(
+                        decryptedBuffer,
+                        decryptedOffset + srcShift,
+                        finalChunkTailCache,
+                        0,
+                        tailCacheCapacity
+                    )
+                    isFinalChunkTailCached = true
+                }
+            }
             return
         }
 
@@ -2346,15 +2386,28 @@ class AesCtrMultiChunkDataSource(
                 }
                 if (totalRead == tailCacheCapacity) {
                     if (selectedSource.isPassthrough) {
-                        System.arraycopy(ioScratchArray, 0, finalChunkTailCache, 0, tailCacheCapacity)
+                        synchronized(tailCacheLock) {
+                            if (!isReleased.get() && !isFinalChunkTailCached) {
+                                System.arraycopy(ioScratchArray, 0, finalChunkTailCache, 0, tailCacheCapacity)
+                                isFinalChunkTailCached = true
+                            }
+                        }
                     } else {
-                        ensureCtrCipherAlignedAt(finalChunkTailStartGlobalOffset, forceReinit = true)
-                        val cipher = requireNotNull(aesCtrCipher)
-                        cipher.update(ioScratchArray, 0, tailCacheCapacity, finalChunkTailCache, 0)
-                        // Invalidate cipherGlobalPosition so the next read() re-aligns cleanly
-                        cipherGlobalPosition = -1L
+                        synchronized(cipherLock) {
+                            checkNotInterrupted()
+                            ensureCtrCipherAlignedAt(finalChunkTailStartGlobalOffset, forceReinit = true)
+                            val cipher = requireNotNull(aesCtrCipher)
+                            cipher.update(ioScratchArray, 0, tailCacheCapacity, cipherOutScratchArray, 0)
+                            // Invalidate cipherGlobalPosition so the next read() re-aligns cleanly
+                            cipherGlobalPosition = -1L
+                        }
+                        synchronized(tailCacheLock) {
+                            if (!isReleased.get() && !isFinalChunkTailCached) {
+                                System.arraycopy(cipherOutScratchArray, 0, finalChunkTailCache, 0, tailCacheCapacity)
+                                isFinalChunkTailCached = true
+                            }
+                        }
                     }
-                    isFinalChunkTailCached = true
                 }
             } catch (_e: Exception) {
                 // Best-effort RAM tail cache population

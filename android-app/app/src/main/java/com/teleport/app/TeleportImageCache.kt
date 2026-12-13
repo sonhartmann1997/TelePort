@@ -13,8 +13,10 @@ import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -35,6 +37,14 @@ object TeleportImageCache {
     private const val MAX_COIL_DISK_BYTES = 48L * 1024L * 1024L // 48 MB cap for Fire TV sticks
     private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache
     private const val MAX_TV_MEMORY_CACHE_BYTES = 20 * 1024 * 1024 // 20 MB hard ceiling on 1-GB sticks
+    private const val MAX_WEBVIEW_IMAGE_BYTES = 8 * 1024 * 1024 // 8 MB per poster/backdrop cap
+    private val ALLOWED_RASTER_IMAGE_MIMES = setOf(
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/avif",
+        "image/gif"
+    )
     private val TMDB_SIZE_URL_REGEX = Regex("^https?://image\\.tmdb\\.org/t/p/(?:w\\d+|h\\d+|original)(/[^\\s\"'<>?#()\\\\]+)", RegexOption.IGNORE_CASE)
     private val SCHEME_PREFIX_REGEX = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
     private val SAFE_RASTER_DATA_URI_REGEX = Regex("^data:image/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$", RegexOption.IGNORE_CASE)
@@ -279,9 +289,10 @@ object TeleportImageCache {
         if (!isAllowedTmdbImageUrl(urlString)) {
             return null
         }
-        val mimeType = when {
+        val fallbackMimeType = when {
             urlString.endsWith(".webp", ignoreCase = true) -> "image/webp"
             urlString.endsWith(".png", ignoreCase = true) -> "image/png"
+            urlString.endsWith(".avif", ignoreCase = true) -> "image/avif"
             else -> "image/jpeg"
         }
 
@@ -290,15 +301,28 @@ object TeleportImageCache {
         // 1. Check dedicated WebView DiskCache entry first, then fall back to Coil's native DiskCache entry (read-only)
         try {
             loader.diskCache?.openSnapshot(webViewCacheKey)?.use { snapshot ->
-                val bytes = snapshot.data.toFile().readBytes()
-                if (bytes.isNotEmpty()) {
-                    return buildImageWebResponse(mimeType, bytes)
+                val dataFile = snapshot.data.toFile()
+                if (dataFile.length() in 1L..MAX_WEBVIEW_IMAGE_BYTES.toLong()) {
+                    val bytes = dataFile.readBytes()
+                    if (bytes.isNotEmpty()) {
+                        val storedMime = try {
+                            snapshot.metadata.toFile().readText(Charsets.UTF_8).trim().lowercase()
+                        } catch (_e: Exception) {
+                            ""
+                        }
+                        val effectiveMime = normalizeAllowedRasterMime(storedMime) ?: fallbackMimeType
+                        return buildImageWebResponse(effectiveMime, bytes)
+                    }
                 }
             }
             loader.diskCache?.openSnapshot(urlString)?.use { snapshot ->
-                val bytes = snapshot.data.toFile().readBytes()
-                if (bytes.isNotEmpty()) {
-                    return buildImageWebResponse(mimeType, bytes)
+                val dataFile = snapshot.data.toFile()
+                if (dataFile.length() in 1L..MAX_WEBVIEW_IMAGE_BYTES.toLong()) {
+                    val bytes = dataFile.readBytes()
+                    if (bytes.isNotEmpty()) {
+                        val effectiveMime = sniffRasterImageMime(bytes) ?: fallbackMimeType
+                        return buildImageWebResponse(effectiveMime, bytes)
+                    }
                 }
             }
         } catch (_e: Exception) {}
@@ -313,10 +337,17 @@ object TeleportImageCache {
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
+                // Verify final post-redirect URL still points strictly to https://image.tmdb.org
+                if (!isAllowedTmdbImageUrl(resp.request.url.toString())) return null
+                val body = resp.body ?: return null
+                val contentLength = body.contentLength()
+                if (contentLength > MAX_WEBVIEW_IMAGE_BYTES.toLong()) return null
+                val bytes = readBoundedBytes(body, MAX_WEBVIEW_IMAGE_BYTES) ?: return null
                 if (bytes.isEmpty()) return null
-                val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                    ?.takeIf { it.startsWith("image/") } ?: mimeType
+                val rawHeaderMime = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                val contentType = normalizeAllowedRasterMime(rawHeaderMime)
+                    ?: sniffRasterImageMime(bytes)
+                    ?: return null
 
                 // Store under isolated WebView key (never overwriting Coil's HTTP metadata entries)
                 var editor: DiskCache.Editor? = null
@@ -337,6 +368,56 @@ object TeleportImageCache {
             }
         } catch (_e: Exception) {
             null
+        }
+    }
+
+    private fun normalizeAllowedRasterMime(rawMime: String?): String? {
+        val clean = (rawMime ?: "").trim().lowercase()
+        val normalized = if (clean == "image/jpg") "image/jpeg" else clean
+        return normalized.takeIf { it in ALLOWED_RASTER_IMAGE_MIMES }
+    }
+
+    private fun sniffRasterImageMime(bytes: ByteArray): String? {
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) {
+            return "image/webp"
+        }
+        if (bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+        ) {
+            return "image/png"
+        }
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        ) {
+            return "image/jpeg"
+        }
+        if (bytes.size >= 6 &&
+            bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte()
+        ) {
+            return "image/gif"
+        }
+        return null
+    }
+
+    private fun readBoundedBytes(body: ResponseBody, maxBytes: Int): ByteArray? {
+        body.byteStream().use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
         }
     }
 

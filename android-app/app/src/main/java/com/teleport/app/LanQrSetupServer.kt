@@ -109,7 +109,8 @@ class LanQrSetupServer(
                 val rawBuf = java.io.ByteArrayOutputStream()
                 val chunk = ByteArray(2048)
                 var headerEndByteIdx = -1
-                var rawContentLength = 0
+                var rawContentLength: Long = 0L
+                var invalidContentLength = false
                 var contentLength = 0
                 while (rawBuf.size() < 12288) {
                     val n = input.read(chunk)
@@ -121,9 +122,17 @@ class LanQrSetupServer(
                         if (headerEndByteIdx >= 0) {
                             val hdrs = String(bytes, 0, headerEndByteIdx, Charsets.UTF_8)
                             val clLine = hdrs.lineSequence().firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
-                            rawContentLength = clLine?.substringAfter(":")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                            contentLength = rawContentLength.coerceIn(0, 4096)
-                            if (rawContentLength > 4096) break
+                            if (clLine != null) {
+                                val rawVal = clLine.substringAfter(":").trim()
+                                val parsed = rawVal.toLongOrNull()
+                                if (parsed == null || parsed < 0L) {
+                                    invalidContentLength = true
+                                    break
+                                }
+                                rawContentLength = parsed
+                            }
+                            contentLength = rawContentLength.coerceIn(0L, 4096L).toInt()
+                            if (rawContentLength > 4096L) break
                         }
                     }
                     if (headerEndByteIdx >= 0) {
@@ -175,7 +184,11 @@ class LanQrSetupServer(
                 }
 
                 if (method == "POST" && path == "/submit") {
-                    if (rawContentLength > 4096 || bodyPart.length > 4096) {
+                    if (invalidContentLength) {
+                        sendHtml(sock.getOutputStream(), 400, buildFeedbackPage(false, "Ungültige Anfrage.", showBackLink = false))
+                        return
+                    }
+                    if (rawContentLength > 4096L || bodyPart.length > 4096) {
                         sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß.", showBackLink = false))
                         return
                     }

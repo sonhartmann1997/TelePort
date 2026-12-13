@@ -2131,6 +2131,12 @@
       function openLargeJsonHowToModalClient() {
         const modal = document.getElementById("modalRoot");
         if (!modal) return;
+        const triggerEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !modal.contains(currentSpatialEl))
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body && !modal.contains(document.activeElement) ? document.activeElement : null);
+        if (triggerEl && typeof lastModalTriggerEl !== "undefined") {
+          lastModalTriggerEl = triggerEl;
+        }
         modal.innerHTML =
           '<div class="tp-overlay-backdrop" style="z-index:250" onclick="if(event.target===this)closeDetailModal()">' +
             '<div class="tp-overlay-card is-wide" role="dialog" aria-modal="true" aria-label="How-To: Telegram JSON-Backups über 200 MB">' +
@@ -2171,15 +2177,10 @@
         if (pyEl) pyEl.textContent = snippets.pyCmd;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        const shouldAutoFocusModal = Boolean(
-          (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient()) ||
-          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
-          (document.body && document.body.classList.contains("kb-nav-active"))
-        );
-        if (typeof jumpSpatialFocus === "function" && shouldAutoFocusModal) {
+        if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => {
             const closeBtn = document.getElementById("howToLargeJsonCloseBtn");
-            if (closeBtn) jumpSpatialFocus(closeBtn, false);
+            if (closeBtn && closeBtn.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(closeBtn, false);
           }, 40);
         }
       }
@@ -3039,6 +3040,10 @@
       // 2. Lokaler TMDB_API_KEY, IndexedDB Match-Cache & strikte Token-Bucket-Queue (max. 22 Req/s + Auto-Retry bei 429)
       function getLocalAdminTmdbApiKeyClient() {
         try {
+          if (typeof getLocalTmdbApiKeySyncClient === "function") {
+            const unified = String(getLocalTmdbApiKeySyncClient() || "").trim();
+            if (unified) return unified;
+          }
           return String(localStorage.getItem(TP_V1_TMDB_API_KEY_STORAGE) || "").trim();
         } catch (_e) {
           return "";
@@ -3048,6 +3053,16 @@
       function setLocalAdminTmdbApiKeyClient(rawKey) {
         const clean = String(rawKey || "").trim();
         try {
+          if (clean && typeof saveLocalTmdbApiKeyClient === "function") {
+            saveLocalTmdbApiKeyClient(clean, { silent: true }).catch(() => {});
+            try { localStorage.removeItem(TP_V1_TMDB_API_KEY_STORAGE); } catch (_e) {}
+            return clean;
+          }
+          if (!clean && typeof clearLocalTmdbApiKeyClient === "function") {
+            clearLocalTmdbApiKeyClient({ silent: true }).catch(() => {});
+            try { localStorage.removeItem(TP_V1_TMDB_API_KEY_STORAGE); } catch (_e) {}
+            return "";
+          }
           if (clean) localStorage.setItem(TP_V1_TMDB_API_KEY_STORAGE, clean);
           else localStorage.removeItem(TP_V1_TMDB_API_KEY_STORAGE);
         } catch (_e) {}

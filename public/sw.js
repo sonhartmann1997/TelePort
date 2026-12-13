@@ -210,7 +210,11 @@ self.addEventListener("activate", (event) => {
       Promise.all(
         keys
           .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== LOGO_CACHE && k !== STORY_CACHE)
-          .map((k) => caches.delete(k))
+          .map((k) => {
+            delete _swCacheHandles[k];
+            delete _swPutCounts[k];
+            return caches.delete(k);
+          })
       )
     ).then(() => waitForZeroActiveStreams()).then(() => self.clients.claim())
   );
@@ -421,9 +425,19 @@ self.addEventListener("message", (event) => {
   }
 
   if (data.type === "TP_CLEAR_UI_CACHE") {
+    for (const k of Object.keys(_swCacheHandles)) {
+      delete _swCacheHandles[k];
+    }
+    for (const k of Object.keys(_swPutCounts)) {
+      delete _swPutCounts[k];
+    }
     event.waitUntil(
       caches.keys().then((keys) =>
-        Promise.all(keys.map((k) => caches.delete(k).catch(() => false)))
+        Promise.all(keys.map((k) => {
+          delete _swCacheHandles[k];
+          delete _swPutCounts[k];
+          return caches.delete(k).catch(() => false);
+        }))
       ).then(() => {
         if (event.ports && event.ports[0]) {
           event.ports[0].postMessage({ ok: true });

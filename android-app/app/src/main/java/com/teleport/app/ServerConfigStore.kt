@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
+import java.io.ByteArrayOutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -154,7 +155,7 @@ object ServerConfigStore {
                 conn.requestMethod = "GET"
                 conn.connectTimeout = 6000
                 conn.readTimeout = 6000
-                conn.instanceFollowRedirects = true
+                conn.instanceFollowRedirects = false
                 conn.setRequestProperty("Accept", "application/json, text/html")
                 val code = conn.responseCode
                 val localNowMs = System.currentTimeMillis()
@@ -163,23 +164,46 @@ object ServerConfigStore {
                 try {
                     val stream = if (code in 200..399) conn.inputStream else conn.errorStream
                     if (stream != null) {
-                        val buf = ByteArray(4096)
-                        val readLen = stream.read(buf)
-                        if (readLen > 0) {
-                            bodyPreview = String(buf, 0, readLen, Charsets.UTF_8)
+                        stream.use { input ->
+                            val out = ByteArrayOutputStream(1024)
+                            val buf = ByteArray(1024)
+                            var remaining = 4096
+                            while (remaining > 0) {
+                                val readLen = input.read(buf, 0, minOf(buf.size, remaining))
+                                if (readLen <= 0) break
+                                out.write(buf, 0, readLen)
+                                remaining -= readLen
+                            }
+                            if (out.size() > 0) {
+                                bodyPreview = out.toString(Charsets.UTF_8.name())
+                            }
                         }
-                        stream.close()
                     }
                 } catch (_e: Exception) {}
 
                 if (code in 300..399) {
                     val loc = (conn.getHeaderField("Location") ?: "").trim()
+                    if (loc.isEmpty()) {
+                        lastErr = "Server lieferte unvollständige Weiterleitung (HTTP $code)."
+                        continue
+                    }
                     if (loc.startsWith("http://", ignoreCase = true)) {
                         lastErr = "Server leitet unsicher auf HTTP um."
                         continue
                     }
+                    val resolvedTarget = try {
+                        URL(URL(endpoint), loc).toString()
+                    } catch (_e: Exception) {
+                        ""
+                    }
+                    val targetOrigin = extractOrigin(resolvedTarget)
+                    if (targetOrigin == null || !targetOrigin.equals(origin, ignoreCase = true)) {
+                        lastErr = "Server leitet auf eine fremde Domain um."
+                        continue
+                    }
+                    return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                 }
-                if (code in 200..399) {
+                if (code in 200..299) {
                     var parsedServerTimeMs = 0L
                     if (bodyPreview.trim().startsWith("{")) {
                         try {
