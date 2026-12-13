@@ -289,7 +289,7 @@
 
         mount.innerHTML =
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
-            '<div class="submodal-box" style="max-width:580px">' +
+            '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Folge oder Datei gezielt zuordnen" style="max-width:580px">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("edit", "ui-ico-sm") + '<span>Folge / Datei gezielt zuordnen</span></div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -300,7 +300,7 @@
               /* Klare Vorher -> Nachher Vergleichsbox */
               '<div class="ep-remap-compare-grid">' +
                 '<div class="ep-remap-card">' +
-                  '<div class="ui-inline" style="font-size:10px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell zugeordnet (Vorher)</span></div>' +
+                  '<div class="ui-inline" style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:0.4px">' + uiIcoClient("pin", "ui-ico-xs") + '<span>Aktuell zugeordnet (Vorher)</span></div>' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
                     '<span class="ep-code-badge ui-inline">' + (st.typeCode === "s" ? esc(epCodeOnly) : (uiIcoClient("film", "ui-ico-xs") + '<span>Film</span>')) + '</span>' +
                     '<div class="inline-marquee-wrap" data-marquee-always="1"><span class="inline-marquee-text" style="font-size:12.5px">' + esc(st.episodeTitle || st.title) + '</span></div>' +
@@ -322,10 +322,10 @@
               /* Modus-Umschalter im Ozean-Blau-Design */
               '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">' +
                 (st.typeCode === "s" ? (
-                  '<button type="button" class="season-tab-btn ' + (st.mode === 'move_se' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'move_se\\')">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Staffel & Folge anpassen</span></button>'
+                  '<button type="button" class="season-tab-btn ' + (st.mode === 'move_se' ? 'active' : '') + '" aria-pressed="' + (st.mode === 'move_se' ? 'true' : 'false') + '" onclick="switchEpisodeCorrectionModeClient(\\'move_se\\')">' + uiIcoClient("hash", "ui-ico-xs") + '<span>Staffel & Folge anpassen</span></button>'
                 ) : '') +
-                '<button type="button" class="season-tab-btn ' + (st.mode === 'change_version' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'change_version\\')">' + uiIcoClient("film", "ui-ico-xs") + '<span>Version / Schnittfassung</span></button>' +
-                '<button type="button" class="season-tab-btn ' + (st.mode === 'relink_tmdb' ? 'active' : '') + '" onclick="switchEpisodeCorrectionModeClient(\\'relink_tmdb\\')">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Andere TMDb-ID</span></button>' +
+                '<button type="button" class="season-tab-btn ' + (st.mode === 'change_version' ? 'active' : '') + '" aria-pressed="' + (st.mode === 'change_version' ? 'true' : 'false') + '" onclick="switchEpisodeCorrectionModeClient(\\'change_version\\')">' + uiIcoClient("film", "ui-ico-xs") + '<span>Version / Schnittfassung</span></button>' +
+                '<button type="button" class="season-tab-btn ' + (st.mode === 'relink_tmdb' ? 'active' : '') + '" aria-pressed="' + (st.mode === 'relink_tmdb' ? 'true' : 'false') + '" onclick="switchEpisodeCorrectionModeClient(\\'relink_tmdb\\')">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Andere TMDb-ID</span></button>' +
               '</div>' +
 
               /* MODUS 1: Staffel & Folge anpassen */
@@ -336,17 +336,17 @@
                     '<div>' +
                       '<label style="font-size:11px;color:var(--muted);font-weight:700;display:block;margin-bottom:4px">Ziel-Staffel (0 = Special)</label>' +
                       '<div style="display:flex;gap:4px;align-items:center">' +
-                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewSeasonInp\\',-1,0,99)" title="Staffel -1">−</button>' +
+                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewSeasonInp\\',-1,0,99)" title="Staffel -1" aria-label="Staffel um 1 verringern">−</button>' +
                         '<input id="epCorrNewSeasonInp" class="tma-input" type="number" min="0" max="99" value="' + Number(st.targetSeason ?? st.season ?? 1) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" style="width:100%;padding:8px 10px;font-size:13px;font-weight:800;text-align:center" />' +
-                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewSeasonInp\\',1,0,99)" title="Staffel +1">＋</button>' +
+                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewSeasonInp\\',1,0,99)" title="Staffel +1" aria-label="Staffel um 1 erhöhen">＋</button>' +
                       '</div>' +
                     '</div>' +
                     '<div>' +
                       '<label style="font-size:11px;color:var(--muted);font-weight:700;display:block;margin-bottom:4px">Ziel-Folge</label>' +
                       '<div style="display:flex;gap:4px;align-items:center">' +
-                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewEpisodeInp\\',-1,1,999)" title="Folge -1">−</button>' +
+                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewEpisodeInp\\',-1,1,999)" title="Folge -1" aria-label="Folge um 1 verringern">−</button>' +
                         '<input id="epCorrNewEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + Number(st.targetEpisode || st.episode) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" style="width:100%;padding:8px 10px;font-size:13px;font-weight:800;text-align:center" />' +
-                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewEpisodeInp\\',1,1,999)" title="Folge +1">＋</button>' +
+                        '<button type="button" class="btn" style="padding:7px 10px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrNewEpisodeInp\\',1,1,999)" title="Folge +1" aria-label="Folge um 1 erhöhen">＋</button>' +
                       '</div>' +
                     '</div>' +
                   '</div>' +
@@ -358,9 +358,10 @@
                 '<div class="admin-sub-box" style="padding:12px;margin-bottom:12px">' +
                   '<div style="font-size:12px;color:var(--text);margin-bottom:8px">Ordne <b>' + esc(epCodeOnly + ' – ' + (st.episodeTitle || st.title)) + '</b> einer Schnittfassung / Version zu:</div>' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-                    VERSION_PRESETS.map(vp =>
-                      '<button type="button" class="season-tab-btn ' + ((st.targetVersionLabel || st.versionLabel) === vp ? 'active' : '') + '" style="padding:4px 9px;font-size:11.5px" onclick="document.getElementById(\\'epCorrVersionInp\\').value=\\'' + escJs(vp) + '\\';updateEpisodeCorrectionLivePreviewClient()">' + esc(vp) + '</button>'
-                    ).join("") +
+                    VERSION_PRESETS.map(vp => {
+                      const isPresetAct = (st.targetVersionLabel || st.versionLabel) === vp;
+                      return '<button type="button" class="season-tab-btn ' + (isPresetAct ? 'active' : '') + '" aria-pressed="' + (isPresetAct ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11.5px" onclick="document.getElementById(\\'epCorrVersionInp\\').value=\\'' + escJs(vp) + '\\';updateEpisodeCorrectionLivePreviewClient()">' + esc(vp) + '</button>';
+                    }).join("") +
                   '</div>' +
                   '<input id="epCorrVersionInp" class="tma-input" value="' + esc(st.targetVersionLabel || st.versionLabel) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" placeholder="Eigene Versions-Bezeichnung (z.B. Netflix-Fassung)..." style="width:100%;padding:8px 10px;font-size:12.5px" />' +
                 '</div>'
@@ -371,8 +372,8 @@
                 '<div class="admin-sub-box" style="padding:12px;margin-bottom:12px">' +
                   '<div style="font-size:12px;color:var(--text);margin-bottom:8px"><b>Umfang der Neu-Verknüpfung:</b></div>' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'single_episode' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'single_episode\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Nur ' + esc(epCodeOnly) + ' einzeln zuweisen</span></button>' +
-                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'entire_series' ? 'active' : '') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'entire_series\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("box", "ui-ico-xs") + '<span>Ganze Serie / Alle Folgen umziehen</span></button>' +
+                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'single_episode' ? 'active' : '') + '" aria-pressed="' + (st.relinkScope === 'single_episode' ? 'true' : 'false') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'single_episode\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("target", "ui-ico-xs") + '<span>Nur ' + esc(epCodeOnly) + ' einzeln zuweisen</span></button>' +
+                    '<button type="button" class="season-tab-btn ' + (st.relinkScope === 'entire_series' ? 'active' : '') + '" aria-pressed="' + (st.relinkScope === 'entire_series' ? 'true' : 'false') + '" onclick="activeEpisodeCorrectionState.relinkScope=\\'entire_series\\';renderEpisodeCorrectionModalDomClient()">' + uiIcoClient("box", "ui-ico-xs") + '<span>Ganze Serie / Alle Folgen umziehen</span></button>' +
                   '</div>' +
 
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">' +
@@ -658,7 +659,7 @@
 
         mount.innerHTML =
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
-            '<div class="submodal-box">' +
+            '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Fehler melden">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline" style="color:#f59e0b">' + uiIcoClient("alert", "ui-ico-sm") + '<span>Fehler melden</span></div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -673,7 +674,7 @@
               '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">' +
                 REASONS.map(r => {
                   const isSel = st.reasonCode === r.code;
-                  return '<button type="button" class="btn ui-inline ' + (isSel ? 'red' : '') + '" style="justify-content:flex-start;padding:9px 12px;font-size:12.5px;text-align:left;' + (isSel ? '' : 'background:var(--card);') + '" onclick="selectMediaReportReasonClient(\\'' + r.code + '\\')">' +
+                  return '<button type="button" class="btn ui-inline ' + (isSel ? 'red' : '') + '" aria-pressed="' + (isSel ? 'true' : 'false') + '" style="justify-content:flex-start;padding:9px 12px;font-size:12.5px;text-align:left;' + (isSel ? '' : 'background:var(--card);') + '" onclick="selectMediaReportReasonClient(\\'' + r.code + '\\')">' +
                     uiIcoClient(isSel ? "radio_on" : "radio_off", "ui-ico-xs") +
                     uiIcoClient(r.ico, "ui-ico-xs") +
                     '<span>' + esc(r.label) + '</span>' +
@@ -709,6 +710,14 @@
       async function submitMediaReportClient() {
         const st = activeMediaReportState;
         if (!st || mediaReportSubmitInFlight) return;
+        const isZeroWorkerReport = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerReport) {
+          showHudToast("📴 Offline-Modus: Fehlermeldungen benötigen eine Verbindung zum Worker-Server.");
+          return;
+        }
         mediaReportSubmitInFlight = true;
         const note = String(document.getElementById("mediaReportNoteInp")?.value || "").trim();
         setBusyState(true, "Sende Fehlermeldung an Admin...");
@@ -885,7 +894,13 @@
           return cur && cur.getAttribute ? (cur.getAttribute("data-ep-story-nav") || "") : "";
         })();
         const epCode = 'S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0');
-        const cachedList = Array.isArray(activeSeasonCacheEpisodes) ? activeSeasonCacheEpisodes : [];
+        const seasonCacheMatchesStory = Boolean(
+          Array.isArray(activeSeasonCacheEpisodes) &&
+          typeof activeSeasonCacheSeriesId !== "undefined" &&
+          Number(activeSeasonCacheSeriesId) === Number(st.seriesId) &&
+          (typeof activeSeasonCacheSeason === "undefined" || activeSeasonCacheSeason === null || Number(activeSeasonCacheSeason) === Number(st.season))
+        );
+        const cachedList = seasonCacheMatchesStory ? activeSeasonCacheEpisodes : [];
         const curIdx = cachedList.findIndex(e => Number(e.episode_number) === Number(st.episode));
         const prevEp = curIdx > 0 ? cachedList[curIdx - 1] : null;
         const nextEp = (curIdx >= 0 && curIdx < cachedList.length - 1) ? cachedList[curIdx + 1] : null;
@@ -907,14 +922,23 @@
         const activeQual = String(activeFile?.quality || "1080p");
         const activeSizeStr = activeFile ? formatFileSizeClient(activeFile.file_size) : "";
         const activeVerLbl = activeFile ? (cleanUserVisibleStreamTagsClient(activeFile.versionLabel || activeFile.tags || "Originalfassung") || "Originalfassung") : "";
-        const isV1EpStoryBtn = Boolean(activeFile && typeof isTelePortV1StreamFileClient === "function" && isTelePortV1StreamFileClient(activeFile, state.activeDetails));
-        const isSavedEp = Boolean(cachedEpObj?.isSaved);
+        const isActiveFileRar = Boolean(
+          activeFile && (
+            String(activeFile.codec || "").toUpperCase() === "RAR" ||
+            /^RAR/i.test(String(activeFile.part || "")) ||
+            /\\.rar$/i.test(String(activeFile.raw_filename || ""))
+          )
+        );
+        const isV1EpStoryBtn = Boolean(!isActiveFileRar && activeFile && typeof isTelePortV1StreamFileClient === "function" && isTelePortV1StreamFileClient(activeFile, state.activeDetails));
+        const storyEpSaveKey = "ep_" + Number(st.seriesId) + "_" + Number(st.season) + "_" + Number(st.episode);
+        const isSavedEp = Boolean(cachedEpObj?.isSaved || (typeof savedKeysSet !== "undefined" && savedKeysSet.has(storyEpSaveKey)));
+        const seasonBannerLabel = Number(st.season) === 0 ? "Specials" : ("Staffel " + Number(st.season));
 
         mount.innerHTML =
           '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
-            '<div class="submodal-box" style="max-width:560px;padding:0;overflow:hidden">' +
+            '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="' + esc(epCode + ' – ' + (st.epName || ('Folge ' + st.episode))) + '" style="max-width:560px;padding:0;overflow:hidden">' +
               (stillUrl ? (
-                '<div style="position:relative;width:100%;height:175px;background:#050814;overflow:hidden;border-bottom:1px solid rgba(56,189,248,0.22)">' +
+                '<div class="tp-dark-showcase-card" style="position:relative;width:100%;height:175px;background:#050814;overflow:hidden;border-bottom:1px solid rgba(56,189,248,0.22)">' +
                   '<img src="' + esc(stillUrl) + '" alt="' + esc(st.epName) + '" decoding="async" referrerpolicy="no-referrer" onerror="this.style.display=\\'none\\'" style="width:100%;height:100%;object-fit:cover;opacity:0.86" />' +
                   '<div style="position:absolute;inset:0;background:linear-gradient(to top, rgba(7,12,26,0.98) 4%, rgba(7,12,26,0.35) 55%, rgba(7,12,26,0.65) 100%)"></div>' +
                   '<div style="position:absolute;top:12px;left:14px;right:14px;display:flex;justify-content:space-between;align-items:center;gap:10px">' +
@@ -922,7 +946,7 @@
                     '<button type="button" id="epStoryCloseBtn" class="btn close-slate tp-close-btn is-glass" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
                   '</div>' +
                   '<div style="position:absolute;bottom:12px;left:16px;right:16px">' +
-                    '<div style="font-size:11px;color:#7dd3fc;font-weight:700;margin-bottom:2px">' + esc(state.activeDetails?.title || "Serie") + ' · Staffel ' + Number(st.season) + '</div>' +
+                    '<div style="font-size:11px;color:#7dd3fc;font-weight:700;margin-bottom:2px">' + esc(state.activeDetails?.title || "Serie") + ' · ' + esc(seasonBannerLabel) + '</div>' +
                     '<div style="font-size:17px;font-weight:900;color:#fff;line-height:1.25">' + esc(st.epName || ("Folge " + st.episode)) + '</div>' +
                   '</div>' +
                 '</div>'
@@ -953,11 +977,11 @@
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
                     ((vipAllowed && activeFid) ? (
-                      '<button type="button" id="epStoryPlayBtn" class="btn-stream-clean" ' + (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
-                        (isV1EpStoryBtn ? ('▶ Direkt abspielen (' + esc(activeQual) + ')') : ('▶ Stream senden (' + esc(activeQual) + ')')) +
+                      '<button type="button" id="epStoryPlayBtn" class="' + (isActiveFileRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
+                        (isActiveFileRar ? '📦 RAR senden' : (isV1EpStoryBtn ? ('▶ Direkt abspielen (' + esc(activeQual) + ')') : ('▶ Stream senden (' + esc(activeQual) + ')'))) +
                       '</button>'
                     ) : '') +
-                    '<button type="button" class="btn" data-ep-story-save-key="ep_' + Number(st.seriesId) + '_' + Number(st.season) + '_' + Number(st.episode) + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
+                    '<button type="button" class="btn" aria-pressed="' + (isSavedEp ? 'true' : 'false') + '" data-ep-story-save-key="' + storyEpSaveKey + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
                       (isSavedEp ? '✓ Gemerkt' : '🔖 Folge merken') +
                     '</button>' +
                     (st.telegraphUrl ? (
@@ -1010,12 +1034,19 @@
         const epStoryCacheKey = String(Number(seriesId)) + ":" + String(Number(season)) + ":" + String(Number(episode));
         const cachedStoryHit = clientEpisodeStoryCache.get(epStoryCacheKey);
         const hasFreshStoryHit = Boolean(cachedStoryHit && (Date.now() - cachedStoryHit.ts) < 1800000);
-        const cachedList = Array.isArray(activeSeasonCacheEpisodes) ? activeSeasonCacheEpisodes : [];
+        const seasonCacheMatchesOpen = Boolean(
+          Array.isArray(activeSeasonCacheEpisodes) &&
+          typeof activeSeasonCacheSeriesId !== "undefined" &&
+          Number(activeSeasonCacheSeriesId) === Number(seriesId) &&
+          (typeof activeSeasonCacheSeason === "undefined" || activeSeasonCacheSeason === null || Number(activeSeasonCacheSeason) === Number(season))
+        );
+        const cachedList = seasonCacheMatchesOpen ? activeSeasonCacheEpisodes : [];
         const cachedEp = cachedList.find(e => Number(e.episode_number) === Number(episode)) || null;
         const skipServerEpStory = Boolean(
           hasFreshStoryHit ||
           window._tpServerDetailsUnavailable ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
           state._v1OnlyDiscoverMode ||
           state._v1OnlySearchMode
         );
@@ -1043,7 +1074,13 @@
             (state.activeDetails && String(state.activeDetails.id) === String(seriesId) && Number(state.activeDetails._activeLoadedSeason) === Number(season))
           )
         );
-        if (!seasonAlreadyRendered) {
+        const canSyncSeasonInBackground = Boolean(
+          curSeasonBox &&
+          state.activeDetails &&
+          state.activeDetails.typeCode === "s" &&
+          String(state.activeDetails.id) === String(seriesId)
+        );
+        if (!seasonAlreadyRendered && canSyncSeasonInBackground) {
           loadSeason(seriesId, season, false, false);
         }
         if (skipServerEpStory) {
@@ -1098,7 +1135,12 @@
             renderEpisodeStoryModalDomClient();
           }
         } catch (e) {
-          if (activeEpisodeStoryState) {
+          if (
+            activeEpisodeStoryState &&
+            Number(activeEpisodeStoryState.seriesId) === Number(seriesId) &&
+            Number(activeEpisodeStoryState.season) === Number(season) &&
+            Number(activeEpisodeStoryState.episode) === Number(episode)
+          ) {
             activeEpisodeStoryState.loading = false;
             renderEpisodeStoryModalDomClient();
           }
@@ -1139,10 +1181,15 @@
         if (!box) return;
         const targetRow = box.querySelector(".ep-row.ep-next-up, .ep-row.ep-watched");
         if (targetRow) {
+          if (targetRow.style.display === "none") {
+            const filterInp = document.getElementById("seasonEpQuickSearchInp");
+            if (filterInp) filterInp.value = "";
+            filterSeasonEpisodesInlineClient("");
+          }
           try { targetRow.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "center" }); } catch (_e) {}
           const focusEl = targetRow.querySelector(".btn-stream-clean, .ep-title");
-          if (focusEl && typeof jumpSpatialFocus === "function") {
-            setTimeout(() => jumpSpatialFocus(focusEl, false), 120);
+          if (focusEl && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            setTimeout(() => { if (focusEl.isConnected) jumpSpatialFocus(focusEl, false); }, 120);
           }
         }
       }
@@ -1159,6 +1206,16 @@
             savedKeysSet.delete(epKey);
           }
         }
+        if (
+          typeof activeSeasonCacheEpisodes !== "undefined" &&
+          Array.isArray(activeSeasonCacheEpisodes) &&
+          typeof activeSeasonCacheSeriesId !== "undefined" &&
+          Number(activeSeasonCacheSeriesId) === Number(seriesId) &&
+          (typeof activeSeasonCacheSeason === "undefined" || activeSeasonCacheSeason === null || Number(activeSeasonCacheSeason) === sNum)
+        ) {
+          const activeTargetEp = activeSeasonCacheEpisodes.find((ep) => Number(ep.episode_number) === eNum);
+          if (activeTargetEp) activeTargetEp.isSaved = Boolean(isSaved);
+        }
         if (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map) {
           ["_vip", "_std"].forEach((sfx) => {
             const entry = clientSeasonCache.get(seriesId + "_" + sNum + sfx);
@@ -1170,13 +1227,15 @@
         }
         document.querySelectorAll('[data-ep-save-key="' + epKey + '"]').forEach((btn) => {
           btn.classList.toggle("saved", Boolean(isSaved));
+          btn.setAttribute("aria-pressed", isSaved ? "true" : "false");
           btn.innerHTML = isSaved
             ? (uiIcoClient("check", "ui-ico-xs") + "<span>Gemerkt</span>")
             : (uiIcoClient("bookmark", "ui-ico-xs") + "<span>Merken</span>");
           btn.setAttribute("title", isSaved ? "Folge aus Merkliste entfernen" : "Folge auf Merkliste speichern");
         });
         document.querySelectorAll('[data-ep-story-save-key="' + epKey + '"]').forEach((btn) => {
-          btn.textContent = isSaved ? "✓ Gemerkt" : "Folge merken";
+          btn.setAttribute("aria-pressed", isSaved ? "true" : "false");
+          btn.textContent = isSaved ? "✓ Gemerkt" : "🔖 Folge merken";
         });
         if (isSaved && typeof syncCardWishlistBadgeInDom === "function") {
           syncCardWishlistBadgeInDom("s", seriesId, true, false);
@@ -1247,9 +1306,10 @@
         }
 
         const isLocalZeroWorker = Boolean(
-          window.TelePortCatalog &&
-          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         try {
           if (nextSaved && window.TelePortCatalog && typeof window.TelePortCatalog.setWatchlistItem === "function") {

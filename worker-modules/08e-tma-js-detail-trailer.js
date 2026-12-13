@@ -1831,7 +1831,14 @@
       }
 
       function buildSkeletonCardsHtml(count) {
-        const targetCount = count || Math.max(12, (state.items && state.items.length) ? state.items.length : 20);
+        const isLiteOrTvSkel = Boolean(
+          typeof document !== "undefined" &&
+          document.body &&
+          (document.body.getAttribute("data-perf") === "lite" || document.body.getAttribute("data-device") === "tv")
+        );
+        const maxAutoSkel = isLiteOrTvSkel ? 12 : 20;
+        const rawTarget = count || Math.max(12, (state.items && state.items.length) ? state.items.length : maxAutoSkel);
+        const targetCount = count ? Math.max(1, Number(count) || 6) : Math.min(maxAutoSkel, rawTarget);
         let html = "";
         for (let i = 0; i < targetCount; i++) {
           html += '<div class="skeleton-card" data-skeleton="1">' +
@@ -1882,6 +1889,9 @@
         const swrHit = (pageNum === 1 && !bypass) ? readSwrBrowserApiCacheClient(discoverUrl) : null;
         const isInstantFromCache = Boolean((swrHit && swrHit.isFresh) || hasFreshBrowserApiCacheClient(discoverUrl));
         const getV1DiscoverPageClient = () => {
+          if (state.currentCompanyId) {
+            return { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum, pageSize: TELEPORT_V1_PAGE_SIZE };
+          }
           return typeof getPaginatedTelePortV1DiscoverPageClient === "function"
             ? getPaginatedTelePortV1DiscoverPageClient(type, genreId, sort, bypass, pageNum, TELEPORT_V1_PAGE_SIZE)
             : { items: getMatchingTelePortV1DiscoverItemsClient(type, genreId, sort, bypass, pageNum), totalResults: 0, totalPages: 1, hasMore: false, pageNum, pageSize: TELEPORT_V1_PAGE_SIZE };
@@ -2346,7 +2356,11 @@
         const isVipCatalogView = Boolean(vipAllowed && state && state.settings && state.settings.onlyVipStreams);
         const defaultPageNum = Math.max(1, Number(opts.pageNum || it._pageNum || state.page || 1));
         const itemPageNum = Math.max(1, Number(it._pageNum) || defaultPageNum);
-        const tc = it.media_type === "tv" ? "s" : it.media_type === "movie" ? "m" : state.type;
+        const tc = typeof resolveHeroSlideTypeCodeClient === "function"
+          ? resolveHeroSlideTypeCodeClient(it)
+          : ((it.media_type === "tv" || it.media_type === "s" || it.typeCode === "s" || (it.first_air_date && !it.release_date))
+            ? "s"
+            : ((it.media_type === "movie" || it.media_type === "m" || it.typeCode === "m") ? "m" : state.type));
         const cardKey = tc + "_" + it.id;
         const isCardSaved = typeof isMediaSavedInWatchlistClient === "function"
           ? isMediaSavedInWatchlistClient(tc, it.id)
@@ -2361,7 +2375,9 @@
           ? ('<div class="card-vip-added-line" title="' + esc(vipAddedMeta.fullTitle) + '">' + esc(vipAddedMeta.shortLabel) + '</div>')
           : "";
         const itemTitleSafe = esc(it.title || it.name || "");
-        const isTvGridPoster = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
+        const isTvGridPoster = opts.isTvGridPoster !== undefined
+          ? Boolean(opts.isTvGridPoster)
+          : (Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135);
         const gridPosterSize = isTvGridPoster ? "w185" : "w342";
         const rawCardPoster = typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || "");
         const resolvedCardPoster = resolveTmdbImageUrl(rawCardPoster, gridPosterSize);
@@ -2382,7 +2398,7 @@
               rankHtml +
               vipQualityHtml +
             '</div>' +
-            '<button type="button" class="card-quick-save ' + (isCardSaved ? "saved" : "") + '" onclick="quickToggleCardWishlist(event,\\'' + tc + '\\',' + it.id + ')" title="' + (isCardSaved ? "In deiner Merkliste gespeichert (Tipp oder gedrückt halten zum Entfernen)" : "In Merkliste speichern (Tipp oder Karte gedrückt halten)") + '">' + (isCardSaved ? "✓" : "🔖") + '</button>' +
+            '<button type="button" class="card-quick-save ' + (isCardSaved ? "saved" : "") + '" onclick="quickToggleCardWishlist(event,\\'' + tc + '\\',' + it.id + ')" aria-label="' + (isCardSaved ? "Aus Merkliste entfernen" : "In Merkliste speichern") + '" title="' + (isCardSaved ? "In deiner Merkliste gespeichert (Tipp oder gedrückt halten zum Entfernen)" : "In Merkliste speichern (Tipp oder Karte gedrückt halten)") + '">' + (isCardSaved ? "✓" : "🔖") + '</button>' +
             '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + it.id + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
               '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
             '</button>' +
@@ -2401,6 +2417,8 @@
       // Endlos-Scrollen / „Mehr laden“-Pagination für Entdecken- & Such-Grid (nahtloses Anhängen ohne DOM-Reset!)
       async function loadMoreResults(isAutoScroll = false) {
         if (state.loadingMore || !state.hasMorePages) return;
+        if (isAutoScroll && Date.now() < (window._tpLoadMoreAutoCooldownUntil || 0)) return;
+        if (!isAutoScroll) window._tpLoadMoreAutoCooldownUntil = 0;
         const myReqSeq = catalogViewReqSeq;
         const nextPage = (Number(state.page) || 1) + 1;
         state.loadingMore = true;
@@ -2503,9 +2521,13 @@
             liveGridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
             const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
             const isMixedMediaView = Boolean(state.isSearchMode || state.currentView === "collection_items" || state.currentView === "universe_items" || state.currentView === "person_items");
+            const vipAllowedMore = isCurrentUserVip();
+            const isTvGridPosterMore = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
             const appendedHtml = freshItems.map((it, i) => buildCatalogCardHtmlClient(it, prevCount + i, {
               showTop10Ranks,
               isMixedMediaView,
+              vipAllowed: vipAllowedMore,
+              isTvGridPoster: isTvGridPosterMore,
               pageNum: nextPage
             })).join("");
 
@@ -2575,8 +2597,15 @@
           }
         } catch (e) {
           if (myReqSeq === catalogViewReqSeq) {
+            window._tpLoadMoreAutoCooldownUntil = Date.now() + 8000;
             if (gridEl) {
               gridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
+            }
+            const errStatusLbl = document.getElementById("infiniteScrollStatusLabel");
+            if (errStatusLbl) {
+              const curMax = Math.max(1, Number(state.page) || 1);
+              const totP = Math.max(curMax, Number(state.totalPages) || 1);
+              errStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + curMax + ' von ' + totP + ' geladen · Nachladen fehlgeschlagen</span>';
             }
             showHudToast("⚠️ Weitere Ergebnisse konnten nicht geladen werden.");
           }
@@ -3302,20 +3331,38 @@
                 ? '<button type="button" id="sectionPageCounterPill" class="page-counter-pill" onclick="openPageJumpModalClient()" title="Klicken oder Enter für direkte Seitenwahl (TV & Touch)">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + visiblePage + ' / ' + totPages + ' ▾</button>'
                 : '') +
             '</div>' +
-            '<div id="resultsGridContainer" class="carousel">' + (state.items.length > 0 ? state.items.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
-              showTop10Ranks,
-              isMixedMediaView,
-              pageNum: it._pageNum || startPage
-            })).join("") + paginationBarHtml : (
-              '<div class="panel-box" style="grid-column:1 / -1;margin-top:6px">' +
-                '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + 'Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage + '</span></div>' +
-                '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Passe in der linken Sidebar (Filter) einzelne Filter an oder setze alle Filter zurück:</div>' +
+            '<div id="resultsGridContainer" class="carousel">' + (state.items.length > 0 ? (function() {
+              const isTvGridPosterDiscover = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
+              return state.items.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
+                showTop10Ranks,
+                isMixedMediaView,
+                vipAllowed,
+                isTvGridPoster: isTvGridPosterDiscover,
+                pageNum: it._pageNum || startPage
+              })).join("") + paginationBarHtml;
+            })() : (function() {
+              const isSpecialEmpty = Boolean(isStudioView || isColView || isUniView || isPerView);
+              const emptyHeading = state.isSearchMode
+                ? ('Keine Suchtreffer für „' + esc(state.searchQuery || "") + '“' + (curPage > 1 ? (' auf Seite ' + curPage) : ''))
+                : isSpecialEmpty
+                  ? ('Keine Titel in dieser Ansicht' + (curPage > 1 ? (' auf Seite ' + curPage) : ''))
+                  : ('Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage);
+              const emptySub = state.isSearchMode
+                ? 'Prüfe die Schreibweise, wechsle den Suchbereich oder passe aktive Filter an:'
+                : isSpecialEmpty
+                  ? 'Kehre zum Katalog zurück oder passe aktive Filter an:'
+                  : 'Passe in der linken Sidebar (Filter) einzelne Filter an oder setze alle Filter zurück:';
+              return '<div class="panel-box" style="grid-column:1 / -1;margin-top:6px">' +
+                '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + emptyHeading + '</span></div>' +
+                '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + emptySub + '</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                  (curPage > 1 ? '<button type="button" class="btn blue" onclick="jumpToPage(1)">' + uiIcoClient("arrow_left", "ui-ico-sm") + 'Zu Seite 1</button>' : '') +
+                  ((state.isSearchMode || isSpecialEmpty) ? '<button type="button" class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Katalog</button>' : '') +
                   '<button type="button" class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
                   '<button type="button" class="btn danger" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">' + uiIcoClient("trash", "ui-ico-sm") + 'Alle Filter zurücksetzen</button>' +
                 '</div>' +
-              '</div>'
-            )) + '</div>' +
+              '</div>';
+            })()) + '</div>' +
           '</div>';
 
         // Gestaffelte Bild-Ladepipeline (Slider #1 -> Slider #2..N + 1 Seite Cover -> IntersectionObserver + Infinite Scroll) starten
@@ -4582,7 +4629,7 @@
         syncDetailCinemaDockUiClient();
         const nextMeta = getTrailerCandidateMetaClient(detailBgTeaserCandidates[nextIdx]);
         const langSuffix = nextMeta.lang ? (" · " + nextMeta.lang.toUpperCase()) : "";
-        const subSuffix = detailBgTeaserCcMode !== "off" ? " · UT DE" : "";
+        const subSuffix = detailBgTeaserCcMode === "en" ? " · UT EN" : (detailBgTeaserCcMode === "de" ? " · UT DE" : "");
         showDetailSeekRippleBadgeClient("⏭ Clip " + (nextIdx + 1) + "/" + detailBgTeaserCandidates.length + langSuffix + subSuffix, "center");
       }
 
@@ -5155,12 +5202,13 @@
                 syncDetailCinemaDockUiClient();
                 startDetailCinemaEndcardCountdownClient();
                 const endPrimaryBtn = document.getElementById("detailCinemaEndPrimaryBtn");
-                if (endPrimaryBtn) {
+                const allowDetailEndAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+                if (endPrimaryBtn && allowDetailEndAutoFocus) {
                   if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(endPrimaryBtn, false);
                   try { endPrimaryBtn.focus({ preventScroll: true }); } catch (_fe) {}
                   requestAnimationFrame(() => {
                     const liveBtn = document.getElementById("detailCinemaEndPrimaryBtn");
-                    if (liveBtn && document.getElementById("detailHeroStageEl")?.classList.contains("is-cinema-ended")) {
+                    if (liveBtn && document.getElementById("detailHeroStageEl")?.classList.contains("is-cinema-ended") && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
                       if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(liveBtn, false);
                       try { liveBtn.focus({ preventScroll: true }); } catch (_fe2) {}
                     }
@@ -5192,7 +5240,7 @@
               showHudToast("ℹ️ Kein direkt abspielbarer Trailer verfügbar");
             }
             const fallbackFocusBtn = document.getElementById("detailPrimaryPlayBtn") || document.getElementById("detailTrailerBtn") || document.getElementById("modalWishlistBtn");
-            if (fallbackFocusBtn && typeof jumpSpatialFocus === "function") {
+            if (fallbackFocusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
               jumpSpatialFocus(fallbackFocusBtn, false);
             }
           }
@@ -5208,7 +5256,7 @@
           wakeDetailCinemaDockClient();
           syncDetailCinemaDockUiClient();
           const focusBtn = document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn");
-          if (focusBtn && typeof jumpSpatialFocus === "function") {
+          if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(focusBtn, false);
           }
           return;
@@ -5227,6 +5275,8 @@
 
         // Im Hintergrund vorladen (nach 320ms), aber erst beim Tippen auf Hintergrund / Trailer einblenden!
         detailBgTeaserTimer = setTimeout(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
+          if (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient()) return;
           const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
           if (!modalBackdrop || modalBackdrop.scrollTop > 260) return;
           if (document.getElementById("personSpotlightOverlayRoot")?.innerHTML) return;
@@ -5275,7 +5325,7 @@
           wakeDetailCinemaDockClient();
           syncDetailCinemaDockUiClient();
           const centerPlayBtn = document.getElementById("detailCinemaCenterPlayBtn");
-          if (centerPlayBtn && typeof jumpSpatialFocus === "function") {
+          if (centerPlayBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(centerPlayBtn, false);
           }
         }
@@ -5549,7 +5599,7 @@
         }
         syncDetailCinemaDockUiClient();
         const focusBtn = document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn");
-        if (focusBtn && typeof jumpSpatialFocus === "function") {
+        if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(focusBtn, false);
         }
       }
@@ -5973,16 +6023,17 @@
           filterBarEl &&
           filterBarEl.contains(currentSpatialEl)
         );
-        const movieItems = allItems.filter(it => (it.media_type === "tv" || it.type === "s") ? false : true);
-        const seriesItems = allItems.filter(it => (it.media_type === "tv" || it.type === "s") ? true : false);
+        const isSeriesItem = (it) => Boolean(it && (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s"));
+        const movieItems = allItems.filter(it => !isSeriesItem(it));
+        const seriesItems = allItems.filter(it => isSeriesItem(it));
 
         if (filterBarEl) {
           if (movieItems.length > 0 && seriesItems.length > 0) {
             filterBarEl.style.display = "inline-flex";
             filterBarEl.innerHTML =
-              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'all' ? 'blue' : '') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'all\\')">Alle (' + allItems.length + ')</button>' +
-              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'm' ? 'blue' : '') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'m\\')">🎬 Filme (' + movieItems.length + ')</button>' +
-              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 's' ? 'blue' : '') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'s\\')">📺 Serien (' + seriesItems.length + ')</button>';
+              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'all' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 'all' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'all\\')">Alle (' + allItems.length + ')</button>' +
+              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'm' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 'm' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'m\\')">🎬 Filme (' + movieItems.length + ')</button>' +
+              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 's' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 's' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'s\\')">📺 Serien (' + seriesItems.length + ')</button>';
           } else {
             filterBarEl.style.display = "none";
           }
@@ -5998,23 +6049,28 @@
           countEl.textContent = "(" + filtered.length + ")";
         }
 
+        const allowAutoSpotlightFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+
         if (filtered.length === 0) {
-          gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:#94a3b8;padding:10px 2px">Keine Titel in dieser Kategorie gefunden.</div>';
+          gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted);padding:10px 2px">Keine Titel in dieser Kategorie gefunden.</div>';
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          if (prevFocusedInFilterBar && filterBarEl && typeof jumpSpatialFocus === "function") {
+          if (allowAutoSpotlightFocus && prevFocusedInFilterBar && filterBarEl && typeof jumpSpatialFocus === "function") {
             const activeFilterBtn = filterBarEl.querySelector("button.btn.blue") || filterBarEl.querySelector("button");
             if (activeFilterBtn) jumpSpatialFocus(activeFilterBtn, false);
           }
           return;
         }
 
+        const activeDetailTypeCode = state.activeDetails
+          ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
+          : "";
         const isCompactSpotlight = Boolean(document.body && document.body.getAttribute("data-device") === "tv") || (window.innerWidth || 1024) <= 640;
         gridEl.innerHTML = filtered.slice(0, 24).map(it => {
-          const tc = it.media_type === "tv" || it.type === "s" ? "s" : "m";
+          const tc = isSeriesItem(it) ? "s" : "m";
           const itemTitle = String(it.title || it.name || "Titel").trim();
-          const isCur = state.activeDetails && String(state.activeDetails.id) === String(it.id);
+          const isCur = Boolean(state.activeDetails && String(state.activeDetails.id) === String(it.id) && activeDetailTypeCode === tc);
           const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
           const resolvedP = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), isCompactSpotlight ? "w185" : "w342");
           const pUrl = resolvedP || fbSvg;
@@ -6035,7 +6091,7 @@
         }
         unlockCatalogCoversLoadingClient(false);
         observeLazyCoversInContainerClient(gridEl);
-        if (typeof jumpSpatialFocus === "function") {
+        if (allowAutoSpotlightFocus && typeof jumpSpatialFocus === "function") {
           const spotRootNow = document.getElementById("personSpotlightOverlayRoot");
           if (spotRootNow && spotRootNow.firstElementChild) {
             if (prevFocusedInFilterBar && filterBarEl) {
@@ -6119,19 +6175,19 @@
             '</div>' +
             '<div id="personSpotlightBioWrapEl" style="display:none;flex-direction:column;gap:4px">' +
               '<div id="personSpotlightBioEl" class="person-spotlight-bio" tabindex="-1" onclick="togglePersonSpotlightBioExpandClient()" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){if(this.classList.contains(\\'is-expandable\\')){event.preventDefault();event.stopPropagation();togglePersonSpotlightBioExpandClient();}}"></div>' +
-              '<span id="personSpotlightBioHintEl" style="display:none;font-size:11px;font-weight:800;color:#38bdf8;cursor:pointer;align-self:flex-start" onclick="togglePersonSpotlightBioExpandClient()">▾ Biografie ganz lesen</span>' +
+              '<span id="personSpotlightBioHintEl" style="display:none;font-size:11px;font-weight:800;color:var(--accent);cursor:pointer;align-self:flex-start" onclick="togglePersonSpotlightBioExpandClient()">▾ Biografie ganz lesen</span>' +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
-              '<div class="detail-section-heading" style="font-size:calc(15px * var(--scale-text))">Verfügbare Filme & Serien mit ' + esc(cleanName) + ' <span id="personSpotlightCountLbl" style="color:#38bdf8;font-size:13px"></span></div>' +
+              '<div class="detail-section-heading" style="font-size:calc(15px * var(--scale-text))">Verfügbare Filme & Serien mit ' + esc(cleanName) + ' <span id="personSpotlightCountLbl" style="color:var(--accent);font-size:13px"></span></div>' +
               '<div id="personSpotlightFilterBarEl" style="display:none;gap:5px;flex-wrap:wrap"></div>' +
             '</div>' +
             '<div id="personSpotlightGridEl" class="person-spotlight-grid">' +
-              '<div style="grid-column:1 / -1;font-size:13px;color:#94a3b8;padding:12px 2px">⏳ Lade Filmografie aus dem Katalog...</div>' +
+              '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted);padding:12px 2px">⏳ Lade Filmografie aus dem Katalog...</div>' +
             '</div>' +
           '</div>' +
         '</div>';
 
-        if (typeof jumpSpatialFocus === "function") {
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const initSpotlightFocusEl = root.querySelector(".detail-btn-glass, .tp-close-btn");
           if (initSpotlightFocusEl) {
             jumpSpatialFocus(initSpotlightFocusEl, false);
@@ -6172,7 +6228,11 @@
         };
 
         try {
-          if (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+          const isZeroWorkerSpotlight = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          );
+          if (isZeroWorkerSpotlight || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
             if (reqSeq !== personSpotlightReqSeq) return;
             activePersonSpotlightItemsCache = buildLocalV1PersonItemsClient(cleanName);
             renderPersonSpotlightGridCardsClient("all");
@@ -6285,7 +6345,7 @@
             return;
           }
           const gridEl = document.getElementById("personSpotlightGridEl");
-          if (gridEl) gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:#94a3b8">Titel konnten nicht geladen werden.</div>';
+          if (gridEl) gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted)">Titel konnten nicht geladen werden.</div>';
         }
       }
 
@@ -6344,7 +6404,11 @@
         };
         try {
           let items = [];
-          if (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+          const isZeroWorkerSimilar = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          );
+          if (isZeroWorkerSimilar || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
             items = buildLocalV1SimilarItemsClient();
           } else {
             const r = typeof fetchSimilarDedupClient === "function"
@@ -6372,7 +6436,9 @@
           const isCompactSim = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const simPosterSize = isCompactSim ? "w185" : "w342";
           track.innerHTML = items.slice(0, 16).map(it => {
-            const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : type);
+            const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s")
+              ? "s"
+              : ((it.media_type === "movie" || it.media_type === "m" || it.type === "m" || it.typeCode === "m") ? "m" : type);
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
             const resolvedSim = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), simPosterSize);
@@ -6403,7 +6469,11 @@
         const wrap = document.getElementById("detailCollectionSectionWrap");
         const track = document.getElementById("detailCollectionTrackEl");
         if (!track || !colId) return;
-        if (window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+        const isZeroWorkerCol = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
           if (wrap) wrap.style.display = "none";
           return;
         }
@@ -6419,7 +6489,7 @@
           const isCompactCol = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const colPosterSize = isCompactCol ? "w185" : "w342";
           track.innerHTML = items.map(it => {
-            const tc = it.media_type === "tv" ? "s" : "m";
+            const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s") ? "s" : "m";
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const isCurPart = String(it.id) === String(currentMovieId);
             const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
@@ -6486,17 +6556,29 @@
         return [];
       }
 
+      function resolveAdjacentCandidateTypeCodeClient(cand) {
+        if (!cand) return state.type;
+        const raw = String(cand.typeCode || cand.media_type || cand.type || "").toLowerCase();
+        if (raw === "tv" || raw === "s" || raw === "series") return "s";
+        if (raw === "movie" || raw === "m") return "m";
+        return state.type;
+      }
+
       function getAdjacentDetailItem(step) {
         const pool = getActiveDetailNavigationPoolClient();
         if (!state.activeDetails || pool.length <= 1) return null;
         const curId = String(state.activeDetails.id);
-        const idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId);
+        const curType = resolveAdjacentCandidateTypeCodeClient(state.activeDetails);
+        let idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId && resolveAdjacentCandidateTypeCodeClient(x) === curType);
+        if (idx === -1) {
+          idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId);
+        }
         if (idx === -1) return null;
         const nextIdx = (idx + step + pool.length) % pool.length;
         const cand = pool[nextIdx];
         const candId = cand && (cand.id || cand.tmdb_id);
         if (!cand || !candId) return null;
-        const tc = cand.media_type === "tv" || cand.type === "s" ? "s" : cand.media_type === "movie" || cand.type === "m" ? "m" : state.type;
+        const tc = resolveAdjacentCandidateTypeCodeClient(cand);
         return {
           typeCode: tc,
           id: candId,
@@ -6526,6 +6608,7 @@
           }
           setTimeout(() => {
             isDetailAdjacentTransitionBusy = false;
+            if (!state.activeDetails || !document.querySelector("#modalRoot .modal-backdrop")) return;
             openDetails(adj.typeCode, adj.id, false, adj.title, adj.poster_path);
           }, 145);
           return;
@@ -7299,7 +7382,7 @@
         }
 
         let nextItems = enrichedList;
-        if (Number(state.page || 1) === 1) {
+        if (Number(state.page || 1) === 1 && !state.currentCompanyId) {
           const v1Page = getPaginatedTelePortV1DiscoverPageClient(
             state.type || "m",
             state.genreId || "all",
@@ -7459,10 +7542,14 @@
 
         // Serie: Spiele gespeicherte Fortschritts-Folge oder erste verfügbare Folge in der gewählten Version ab
         const prog = getSeriesProgress(d.id);
-        const seasonCacheBelongsToSeries = typeof activeSeasonCacheSeriesId === "undefined" || activeSeasonCacheSeriesId === null || Number(activeSeasonCacheSeriesId) === Number(d.id);
+        const seasonCacheBelongsToSeries = typeof activeSeasonCacheSeriesId !== "undefined" && activeSeasonCacheSeriesId !== null && Number(activeSeasonCacheSeriesId) === Number(d.id);
         const episodes = (seasonCacheBelongsToSeries && Array.isArray(activeSeasonCacheEpisodes)) ? activeSeasonCacheEpisodes : [];
         let targetEp = null;
-        const loadedSeasonNum = Number(d._activeLoadedSeason ?? d.firstVipSeason ?? 1);
+        const loadedSeasonNum = Number(
+          (seasonCacheBelongsToSeries && typeof activeSeasonCacheSeason !== "undefined" && activeSeasonCacheSeason !== null)
+            ? activeSeasonCacheSeason
+            : (d._activeLoadedSeason ?? d.firstVipSeason ?? 1)
+        );
         if (prog && prog.episode) {
           const progSeasonNum = Number(prog.season ?? loadedSeasonNum);
           targetEp = episodes.find(e =>
@@ -7473,6 +7560,8 @@
           if (!targetEp && Number(loadedSeasonNum) !== progSeasonNum) {
             const progSeasonAllFile = (Array.isArray(d.allStreamFiles) ? d.allStreamFiles : []).find(f =>
               f && f.telegram_file_id && !f.is_download_only &&
+              String(f.codec || "").toUpperCase() !== "RAR" &&
+              !/\\.rar$/i.test(String(f.raw_filename || "")) &&
               Number(f.season_number ?? 1) === progSeasonNum &&
               Number(f.episode_number ?? 1) === Number(prog.episode)
             );
@@ -7515,7 +7604,7 @@
             });
             if (matched) chosenFile = matched;
           }
-          const curSeason = Number(targetEp.season_number ?? prog?.season ?? d.firstVipSeason ?? 1);
+          const curSeason = Number(targetEp.season_number ?? loadedSeasonNum ?? prog?.season ?? d.firstVipSeason ?? 1);
           const curEpisode = Number(targetEp.episode_number ?? 1);
           const epCode = "S" + String(curSeason).padStart(2, "0") + "E" + String(curEpisode).padStart(2, "0");
           const sizeLabel = formatFileSizeClient(chosenFile.file_size);
@@ -7539,15 +7628,23 @@
           );
           return;
         }
-        const allSeriesFiles = Array.isArray(d.allStreamFiles) ? d.allStreamFiles.filter(f => f && f.telegram_file_id && !f.is_download_only) : [];
+        const allSeriesFiles = Array.isArray(d.allStreamFiles)
+          ? d.allStreamFiles.filter(f =>
+              f && f.telegram_file_id && !f.is_download_only && !f.isDownloadOnly &&
+              String(f.codec || "").toUpperCase() !== "RAR" &&
+              !/\\.rar$/i.test(String(f.raw_filename || ""))
+            )
+          : [];
         if (allSeriesFiles.length > 0) {
           const f0 = allSeriesFiles[0];
           const sNum = Number(f0.season_number ?? 1);
           const eNum = Number(f0.episode_number ?? 1);
           const epCode = "S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0");
+          const epName0 = resolveClientEpisodeTitle(d.id, sNum, eNum, f0);
+          setSeriesProgress(d.id, sNum, eNum, epName0);
           requestTelegramStream(
             f0.telegram_file_id,
-            d.title + " " + epCode,
+            d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),
             f0.quality || "1080p",
             { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), seasonNumber: sNum, episodeNumber: eNum }
           );
@@ -7840,10 +7937,13 @@
           invalidateSpatialVisibleFocusablesCache();
         }
         if (typeof jumpSpatialFocus === "function") {
+          const allowMoreAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
           if (willOpen) {
-            const firstMoreBtn = box.querySelector("button:not(:disabled), a.btn, .btn, .detail-btn-glass");
-            if (firstMoreBtn) jumpSpatialFocus(firstMoreBtn, true, "down");
-          } else if (btn && (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())) {
+            if (allowMoreAutoFocus) {
+              const firstMoreBtn = box.querySelector("button:not(:disabled), a.btn, .btn, .detail-btn-glass");
+              if (firstMoreBtn) jumpSpatialFocus(firstMoreBtn, true, "down");
+            }
+          } else if (btn && allowMoreAutoFocus) {
             jumpSpatialFocus(btn, false, "up");
           } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && box.contains(currentSpatialEl)) {
             if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
@@ -7856,20 +7956,27 @@
         const mRoot = document.getElementById("modalRoot");
         if (!mRoot || !mRoot.firstElementChild) return false;
         const allowFocus = Boolean(
-          (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) ||
-          (document.body && (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv"))
+          typeof shouldUseAutoSpatialFocusClient === "function"
+            ? shouldUseAutoSpatialFocusClient()
+            : (document.body && (document.body.classList.contains("kb-nav-active") || document.body.getAttribute("data-device") === "tv"))
         );
+        const clearStaleSpatialElClient = () => {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+        };
         const posterBox = document.getElementById("modalPosterPickerBox");
         if (posterBox && posterBox.style.display && posterBox.style.display !== "none") {
           const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && posterBox.contains(currentSpatialEl));
           if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
           posterBox.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-          if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
+          if (allowFocus && typeof jumpSpatialFocus === "function") {
             const moreBox = document.getElementById("modalMoreActionsBox");
             const fallbackBtn = (moreBox && moreBox.style.display !== "none" && moreBox.querySelector("button, .btn, .detail-btn-glass"))
               || document.getElementById("modalMoreActionsBtn");
             if (fallbackBtn) jumpSpatialFocus(fallbackBtn, false, "up");
+          } else if (focusWasIn) {
+            clearStaleSpatialElClient();
           }
           return true;
         }
@@ -7879,22 +7986,19 @@
           if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
           remapBox.style.display = "none";
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-          if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
+          if (allowFocus && typeof jumpSpatialFocus === "function") {
             const moreBox = document.getElementById("modalMoreActionsBox");
             const fallbackBtn = (moreBox && moreBox.style.display !== "none" && moreBox.querySelector("button, .btn, .detail-btn-glass"))
               || document.getElementById("modalMoreActionsBtn");
             if (fallbackBtn) jumpSpatialFocus(fallbackBtn, false, "up");
+          } else if (focusWasIn) {
+            clearStaleSpatialElClient();
           }
           return true;
         }
         const moreBox = document.getElementById("modalMoreActionsBox");
         if (moreBox && moreBox.style.display && moreBox.style.display !== "none") {
-          const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && moreBox.contains(currentSpatialEl));
           toggleModalMoreActions();
-          const moreBtn = document.getElementById("modalMoreActionsBtn");
-          if ((allowFocus || focusWasIn) && moreBtn && typeof jumpSpatialFocus === "function") {
-            jumpSpatialFocus(moreBtn, false, "up");
-          }
           return true;
         }
         if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
@@ -7905,9 +8009,11 @@
             refreshModalDeliveryTargetUiClient();
           }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-          if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
+          if (allowFocus && typeof jumpSpatialFocus === "function") {
             const chipBtn = document.getElementById("detailDeliveryChipBtn");
             if (chipBtn) jumpSpatialFocus(chipBtn, false, "up");
+          } else if (focusWasIn) {
+            clearStaleSpatialElClient();
           }
           return true;
         }
@@ -7915,10 +8021,11 @@
         if (tpV1QualMount && tpV1QualMount.firstElementChild) {
           const focusWasIn = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && tpV1QualMount.contains(currentSpatialEl));
           if (typeof closeTelePortV1MovieQualitiesClient === "function") {
-            closeTelePortV1MovieQualitiesClient(allowFocus || focusWasIn);
+            closeTelePortV1MovieQualitiesClient(allowFocus);
           } else {
             tpV1QualMount.style.display = "none";
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            if (!allowFocus && focusWasIn) clearStaleSpatialElClient();
           }
           return true;
         }
@@ -7933,8 +8040,10 @@
             moreStreamBtn.setAttribute("aria-expanded", "false");
           }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-          if ((allowFocus || focusWasIn) && moreStreamBtn && typeof jumpSpatialFocus === "function") {
+          if (allowFocus && moreStreamBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(moreStreamBtn, false, "up");
+          } else if (focusWasIn) {
+            clearStaleSpatialElClient();
           }
           return true;
         }
@@ -7952,9 +8061,13 @@
             seasonOptsBtn.setAttribute("aria-expanded", "false");
             const caretEl = seasonOptsBtn.querySelector(".season-options-caret");
             if (caretEl) caretEl.textContent = "▾";
-            if ((allowFocus || focusWasIn) && typeof jumpSpatialFocus === "function") {
+            if (allowFocus && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(seasonOptsBtn, false, "up");
+            } else if (focusWasIn) {
+              clearStaleSpatialElClient();
             }
+          } else if (focusWasIn) {
+            clearStaleSpatialElClient();
           }
           return true;
         }
@@ -7974,8 +8087,9 @@
         for (const list of pools) {
           const found = list.find(it => {
             if (!it || String(it.id || it.tmdbId || "") !== idStr) return false;
-            if (it.media_type) {
-              const itTc = it.media_type === "tv" ? "s" : "m";
+            const rawItType = String(it.typeCode || it.media_type || it.type || "").toLowerCase();
+            if (rawItType) {
+              const itTc = (rawItType === "tv" || rawItType === "s" || rawItType === "series") ? "s" : "m";
               return itTc === tc;
             }
             return true;

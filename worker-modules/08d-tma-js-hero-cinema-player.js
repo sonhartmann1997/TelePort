@@ -1450,12 +1450,13 @@
                 syncHeroCinemaDockUiClient();
                 startHeroCinemaEndcardCountdownClient();
                 const endPrimaryBtn = document.getElementById("heroCinemaEndPrimaryBtn");
-                if (endPrimaryBtn) {
+                const allowEndAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+                if (endPrimaryBtn && allowEndAutoFocus) {
                   if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(endPrimaryBtn, false);
                   try { endPrimaryBtn.focus({ preventScroll: true }); } catch (_fe) {}
                   requestAnimationFrame(() => {
                     const liveBtn = document.getElementById("heroCinemaEndPrimaryBtn");
-                    if (liveBtn && document.getElementById("heroStageEl")?.classList.contains("is-cinema-ended")) {
+                    if (liveBtn && document.getElementById("heroStageEl")?.classList.contains("is-cinema-ended") && (typeof shouldUseAutoSpatialFocusClient !== "function" || shouldUseAutoSpatialFocusClient())) {
                       if (typeof jumpSpatialFocus === "function") jumpSpatialFocus(liveBtn, false);
                       try { liveBtn.focus({ preventScroll: true }); } catch (_fe2) {}
                     }
@@ -2125,7 +2126,7 @@
         syncHeroCinemaDockUiClient();
         const nextMeta = getTrailerCandidateMetaClient(heroBgTeaserCandidates[nextIdx]);
         const langSuffix = nextMeta.lang ? (" · " + nextMeta.lang.toUpperCase()) : "";
-        const subSuffix = heroBgTeaserCcMode !== "off" ? " · UT DE" : "";
+        const subSuffix = heroBgTeaserCcMode === "en" ? " · UT EN" : (heroBgTeaserCcMode === "de" ? " · UT DE" : "");
         showHeroSeekRippleBadgeClient("⏭ Clip " + (nextIdx + 1) + "/" + heroBgTeaserCandidates.length + langSuffix + subSuffix, "center");
       }
 
@@ -2440,6 +2441,9 @@
           curtainEl.classList.toggle("is-collapsed", Boolean(state.heroHidden || heroCurtainScrolledToCatalog));
           if (!state.heroHidden) {
             updateHeroBannerDomOnly(false);
+            if (typeof prewarmAllHeroSlidesClearLogosClient === "function") {
+              prewarmAllHeroSlidesClearLogosClient();
+            }
             requestAnimationFrame(() => {
               if (typeof syncExpandableDescriptionsOverflowClient === "function") {
                 syncExpandableDescriptionsOverflowClient();
@@ -2448,6 +2452,9 @@
           }
         } else {
           updateHeroBannerDomOnly(true);
+          if (!state.heroHidden && typeof prewarmAllHeroSlidesClearLogosClient === "function") {
+            prewarmAllHeroSlidesClearLogosClient();
+          }
         }
         syncHeroScrollFadeAndTopBarStateClient();
         syncHeroSearchPlaceholderAndToggleBtnClient();
@@ -3399,6 +3406,13 @@
         if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) {
           return "";
         }
+        const isHeroEffHiddenSingleLogo = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        if (isHeroEffHiddenSingleLogo || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) {
+          return "";
+        }
+        if (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode)) {
+          return "";
+        }
         const fetchPromise = (async () => {
           try {
             const r = await apiFetchJson(API_BASE + "/logo?type=" + encodeURIComponent(normType) + "&id=" + encodeURIComponent(hero.id));
@@ -3433,6 +3447,8 @@
 
       function prewarmAllHeroSlidesClearLogosClient() {
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length === 0) return;
+        const isHeroEffHiddenLogo = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        if (isHeroEffHiddenLogo || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
         const missingKeys = [];
         const slideByKey = new Map();
         state.heroSlides.forEach((sl) => {
@@ -3452,6 +3468,7 @@
           }
         });
         if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) return;
+        if (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode)) return;
         const uniqMissing = Array.from(new Set(missingKeys)).slice(0, 8).sort();
         if (uniqMissing.length === 0) return;
 
@@ -3557,11 +3574,13 @@
         const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
           ? isMediaSavedInWatchlistClient(heroType, hero.id)
           : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
+        const isHeroEffHiddenBuild = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+        const isHeroCollapsedInit = Boolean(isHeroEffHiddenBuild || heroCurtainScrolledToCatalog);
         const cachedAmbi = (!skipAmbilightHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
           ? heroAmbilightColorCache.get(backdropUrl)
           : null;
         if (!skipAmbilightHeroInit) {
-          if (backdropUrl && !cachedAmbi) {
+          if (!isHeroCollapsedInit && backdropUrl && !cachedAmbi) {
             setTimeout(() => applyDynamicHeroAmbilightClient(backdropUrl), 25);
           } else if (cachedAmbi && document.body) {
             document.body.style.setProperty("--ambi-1", cachedAmbi.c1);
@@ -3575,8 +3594,7 @@
         const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
         const posterFallbackClass = hasRealBackdrop ? "" : " is-poster-fallback";
         const brightClass = (!skipAmbilightHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
-        const isHeroEffHiddenBuild = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
-        const collapsedClass = (isHeroEffHiddenBuild || heroCurtainScrolledToCatalog) ? ' is-collapsed' : '';
+        const collapsedClass = isHeroCollapsedInit ? ' is-collapsed' : '';
         const layerAStyle = (backdropUrl ? ('--hero-bg-landscape:url(' + esc(backdropUrl) + ');') : '--hero-bg-landscape:none;') +
           (posterUrl ? ('--hero-bg-portrait:url(' + esc(posterUrl) + ');') : '--hero-bg-portrait:none;');
 
@@ -3596,21 +3614,23 @@
             '</div>'
           : '';
 
-        requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
-        setTimeout(() => {
-          const heroDescNow = document.getElementById("heroDescEl");
-          if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
-        }, 160);
-        if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
-          document.fonts.ready.then(() => {
+        if (!isHeroCollapsedInit) {
+          requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
+          setTimeout(() => {
             const heroDescNow = document.getElementById("heroDescEl");
             if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
-          }).catch(() => {});
+          }, 160);
+          if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+            document.fonts.ready.then(() => {
+              const heroDescNow = document.getElementById("heroDescEl");
+              if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
+            }).catch(() => {});
+          }
+          setTimeout(() => {
+            scheduleHeroBackgroundVideoTeaserClient(false);
+            verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
+          }, 60);
         }
-        setTimeout(() => {
-          scheduleHeroBackgroundVideoTeaserClient(false);
-          verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
-        }, 60);
 
         const ambilightLayersHtml = skipAmbilightHeroInit
           ? ''
@@ -3959,7 +3979,6 @@
               }
               const hintEl = descEl.querySelector(".desc-expand-hint");
               if (hintEl) hintEl.textContent = "▾ Mehr lesen";
-              syncExpandableDescriptionsOverflowClient(descEl);
               requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(descEl));
             }
             const transBtn = document.getElementById("heroDescTranslateBtn");
@@ -4064,13 +4083,26 @@
           invalidateSpatialVisibleFocusablesCache();
         }
         const curHero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
-        if (curHero) {
+        const isHeroCollapsedRebuild = Boolean(
+          (typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden)) ||
+          heroCurtainScrolledToCatalog
+        );
+        if (curHero && !isHeroCollapsedRebuild) {
           const curHeroType = (curHero.typeCode === "m" || curHero.media_type === "movie") ? "m" : ((curHero.typeCode === "s" || curHero.media_type === "tv" || curHero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
-          applyDynamicHeroAmbilightClient(resolveHeroSlideBackdropUrlClient(curHero));
+          const skipAmbiRebuild = Boolean(
+            document.body &&
+            document.body.dataset &&
+            (document.body.dataset.device === "tv" || document.body.dataset.perf === "lite")
+          );
+          if (!skipAmbiRebuild) {
+            applyDynamicHeroAmbilightClient(resolveHeroSlideBackdropUrlClient(curHero));
+          }
           ensureHeroSlideClearLogoClient(curHero, curHeroType);
         }
         syncHeroSearchPlaceholderAndToggleBtnClient();
-        scheduleHeroBackgroundVideoTeaserClient(false);
+        if (!isHeroCollapsedRebuild) {
+          scheduleHeroBackgroundVideoTeaserClient(false);
+        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(container), 40);
         }

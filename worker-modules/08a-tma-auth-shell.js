@@ -2216,6 +2216,9 @@
       body[data-theme="light"] .tp-dark-showcase-card [style*="color:#00f0ff"] {
         color: #38bdf8 !important;
       }
+      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#7dd3fc"] {
+        color: #7dd3fc !important;
+      }
       body[data-theme="light"] .modal-body [style*="color:#c4b5fd"],
       body[data-theme="light"] .modal-body [style*="color:#e9d5ff"],
       body[data-theme="light"] .detail-content-body [style*="color:#c4b5fd"],
