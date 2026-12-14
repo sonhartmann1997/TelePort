@@ -7267,6 +7267,14 @@
         background-color: rgba(255, 255, 255, 0.98);
         box-shadow: none !important;
       }
+      body[data-device="tv"] .sidebar-drawer,
+      body[data-device="tv"] .sidebar-right-subpanel,
+      body[data-device="tv"] .sidebar-backdrop,
+      body[data-device="tv"] .direct-filter-card,
+      body[data-device="tv"] .df-btn,
+      body[data-device="tv"] .genre-overlay-chip,
+      body[data-device="tv"] .worlds-portal-tray,
+      body[data-device="tv"] .world-portal-card,
       body[data-device="tv"] .tv-quick-jump-elevator,
       body[data-device="tv"] .tv-elevator-subpanel,
       body[data-device="tv"] .elevator-backdrop,

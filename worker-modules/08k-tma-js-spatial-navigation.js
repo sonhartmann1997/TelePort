@@ -82,7 +82,8 @@
           document.getElementById("lightboxRoot")?.firstElementChild ||
           document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open") ||
           document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
-          document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")
+          document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded") ||
+          (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient())
         );
       }
 
@@ -207,7 +208,7 @@
         }
         const bar = document.getElementById("catalogFocusInfoBar");
         if (!bar) return;
-        if (!catalogFocusBarHoverBound) {
+        if (!catalogFocusBarHoverBound && !(document.body && document.body.getAttribute("data-device") === "tv")) {
           catalogFocusBarHoverBound = true;
           bar.addEventListener("mouseenter", () => {
             catalogFocusBarHovered = true;
@@ -789,10 +790,10 @@
                     ? lbEl
                     : isSpotlightActive
                       ? spotlightEl
-                      : (state.sidebarOpen && sidebarEl)
-                        ? sidebarEl
-                        : isModalOverlayDialogActive
-                          ? modalEl
+                      : isModalOverlayDialogActive
+                        ? modalEl
+                        : (state.sidebarOpen && sidebarEl)
+                          ? sidebarEl
                           : isGenreDropdownActive
                             ? genreDropdownEl
                             : isModalActive
@@ -2580,6 +2581,8 @@
           state.sidebarOpen &&
           document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
           !getTopTpVaultOverlayClient() &&
+          !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
+          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
@@ -2593,23 +2596,27 @@
           const sbSub = document.getElementById("sidebarRightSubPanel");
           const listSet = new Set(list);
 
-          const isSidebarItemVisible = (el) => {
-            if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
-            if (!listSet.has(el)) return false;
-            if (el.offsetParent === null) return false;
+          const measureSidebarItem = (el) => {
+            if (!el || el.disabled || el.hidden || el.style.display === "none") return null;
+            if (!listSet.has(el)) return null;
+            if (el.offsetParent === null) return null;
             const r = getSpatialLayoutBox(el);
-            return r.width > 4 && r.height > 4;
+            if (r.width <= 4 || r.height <= 4) return null;
+            return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
           };
+          const isSidebarItemVisible = (el) => Boolean(measureSidebarItem(el));
           const groupSidebarItemsIntoRows = (container) => {
             if (!container || container.offsetParent === null) return [];
             const cRect = container.getBoundingClientRect();
             if (cRect.width <= 16 || cRect.height <= 16) return [];
-            const items = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isSidebarItemVisible);
-            if (!items.length) return [];
-            const meta = items.map(el => {
-              const r = getSpatialLayoutBox(el);
-              return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
-            }).sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
+            const rawItems = container.querySelectorAll(FOCUSABLE_SELECTOR);
+            const meta = [];
+            for (let i = 0; i < rawItems.length; i++) {
+              const m = measureSidebarItem(rawItems[i]);
+              if (m) meta.push(m);
+            }
+            if (!meta.length) return [];
+            meta.sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
             const rows = [];
             for (let i = 0; i < meta.length; i++) {
               const it = meta[i];
@@ -2625,7 +2632,7 @@
               }
               if (!placed) rows.push([it]);
             }
-            rows.forEach(row => row.sort((a, b) => a.r.left - b.r.left));
+            for (let r = 0; r < rows.length; r++) rows[r].sort((a, b) => a.r.left - b.r.left);
             return rows;
           };
           const pickClosestByX = (row, targetX) => {
@@ -2658,21 +2665,43 @@
             }
           };
 
-          const headerItems = sbHeader
-            ? Array.from(sbHeader.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isSidebarItemVisible).map(el => {
-                const r = getSpatialLayoutBox(el);
-                return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
-              }).sort((a, b) => a.r.left - b.r.left)
-            : [];
-          const leftRows = groupSidebarItemsIntoRows(sbBody);
-          const rightRows = (sbDrawer && sbDrawer.classList.contains("has-subpanel")) ? groupSidebarItemsIntoRows(sbSub) : [];
+          let _headerItemsCache = null;
+          let _leftRowsCache = null;
+          let _rightRowsCache = null;
+          const getHeaderItems = () => {
+            if (_headerItemsCache !== null) return _headerItemsCache;
+            if (!sbHeader) { _headerItemsCache = []; return _headerItemsCache; }
+            const rawHdr = sbHeader.querySelectorAll(FOCUSABLE_SELECTOR);
+            const out = [];
+            for (let i = 0; i < rawHdr.length; i++) {
+              const m = measureSidebarItem(rawHdr[i]);
+              if (m) out.push(m);
+            }
+            out.sort((a, b) => a.r.left - b.r.left);
+            _headerItemsCache = out;
+            return out;
+          };
+          const getLeftRows = () => {
+            if (_leftRowsCache === null) _leftRowsCache = groupSidebarItemsIntoRows(sbBody);
+            return _leftRowsCache;
+          };
+          const getRightRows = () => {
+            if (_rightRowsCache === null) {
+              _rightRowsCache = (sbDrawer && sbDrawer.classList.contains("has-subpanel"))
+                ? groupSidebarItemsIntoRows(sbSub)
+                : [];
+            }
+            return _rightRowsCache;
+          };
           const inSbHeader = Boolean(sbHeader && sbHeader.contains(currentSpatialEl));
           const inSbBody = Boolean(sbBody && sbBody.contains(currentSpatialEl));
           const inSbSub = Boolean(sbSub && sbSub.contains(currentSpatialEl));
 
           if (inSbHeader) {
+            const headerItems = getHeaderItems();
             const hIdx = headerItems.findIndex(it => it.el === currentSpatialEl);
             if (dir === "left") {
+              if (window._sbSplitPreviewTimer) { clearTimeout(window._sbSplitPreviewTimer); window._sbSplitPreviewTimer = null; }
               window._sbPrefXLeftCol = null;
               window._sbPrefXRightCol = null;
               if (hIdx > 0) {
@@ -2681,18 +2710,24 @@
               return;
             }
             if (dir === "right") {
+              if (window._sbSplitPreviewTimer) { clearTimeout(window._sbSplitPreviewTimer); window._sbSplitPreviewTimer = null; }
               window._sbPrefXLeftCol = null;
               window._sbPrefXRightCol = null;
               if (hIdx !== -1 && hIdx + 1 < headerItems.length) {
                 setSpatialFocus(headerItems[hIdx + 1].el, !suppressScroll, "right");
-              } else if (rightRows.length > 0) {
-                if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
-                else setSpatialFocus(rightRows[0][0].el, true, "right");
+              } else {
+                const rightRows = getRightRows();
+                if (rightRows.length > 0) {
+                  if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
+                  else setSpatialFocus(rightRows[0][0].el, true, "right");
+                }
               }
               return;
             }
             if (dir === "down") {
               const curCx = hIdx !== -1 ? headerItems[hIdx].cx : 0;
+              const leftRows = getLeftRows();
+              const rightRows = getRightRows();
               if (!leftRows.length && rightRows.length > 0) {
                 if (typeof focusFirstSidebarFilterOption === "function") focusFirstSidebarFilterOption();
                 else {
@@ -2723,154 +2758,187 @@
             if (dir === "up") return;
           }
 
-          if (inSbBody && leftRows.length > 0) {
-            let rIdx = -1;
-            let cIdx = -1;
-            for (let r = 0; r < leftRows.length; r++) {
-              const c = leftRows[r].findIndex(it => it.el === currentSpatialEl);
-              if (c !== -1) { rIdx = r; cIdx = c; break; }
-            }
-            if (rIdx !== -1) {
-              const curItem = leftRows[rIdx][cIdx];
-              if (dir === "up" || dir === "down") {
-                const prefX = (typeof window._sbPrefXLeftCol === "number") ? window._sbPrefXLeftCol : curItem.cx;
-                window._sbPrefXLeftCol = prefX;
-                const syncSidebarSplitPreview = (nextTargetEl) => {
-                  if (!nextTargetEl || !sbDrawer || !sbDrawer.classList.contains("has-subpanel") || rightRows.length === 0) return;
-                  const nextCat = nextTargetEl.getAttribute ? nextTargetEl.getAttribute("data-sb-cat") : null;
-                  if (nextCat && nextCat !== state.sidebarTab && typeof switchSidebarCategoryTab === "function") {
-                    switchSidebarCategoryTab(nextCat, "preview");
-                  }
-                };
-                if (dir === "up") {
-                  if (rIdx > 0) {
-                    const target = pickClosestByX(leftRows[rIdx - 1], prefX);
-                    if (target) {
-                      setSpatialFocus(target, true, "up");
-                      syncSidebarSplitPreview(target);
-                    }
-                  } else if (headerItems.length > 0) {
-                    const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[0].el;
-                    setSpatialFocus(hdrTarget, true, "up");
-                  }
-                  return;
-                }
-                if (dir === "down") {
-                  if (rIdx + 1 < leftRows.length) {
-                    const target = pickClosestByX(leftRows[rIdx + 1], prefX);
-                    if (target) {
-                      setSpatialFocus(target, true, "down");
-                      syncSidebarSplitPreview(target);
-                    }
-                  }
-                  return;
-                }
+          if (inSbBody) {
+            const leftRows = getLeftRows();
+            if (leftRows.length > 0) {
+              let rIdx = -1;
+              let cIdx = -1;
+              for (let r = 0; r < leftRows.length; r++) {
+                const c = leftRows[r].findIndex(it => it.el === currentSpatialEl);
+                if (c !== -1) { rIdx = r; cIdx = c; break; }
               }
-              if (dir === "left") {
-                window._sbPrefXLeftCol = null;
-                if (cIdx > 0) {
-                  setSpatialFocus(leftRows[rIdx][cIdx - 1].el, true, "left");
-                }
-                return;
-              }
-              if (dir === "right") {
-                window._sbPrefXLeftCol = null;
-                window._sbPrefXRightCol = null;
-                if (cIdx + 1 < leftRows[rIdx].length) {
-                  setSpatialFocus(leftRows[rIdx][cIdx + 1].el, true, "right");
-                  return;
-                }
-                const sbCat = currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-sb-cat") : null;
-                if (sbCat && typeof switchSidebarCategoryTab === "function") {
-                  isKeyboardNavActive = true;
-                  switchSidebarCategoryTab(sbCat, "force");
-                  return;
-                }
-                if (rightRows.length > 0) {
-                  if (typeof focusFirstSidebarFilterOption === "function") {
-                    focusFirstSidebarFilterOption();
-                  } else {
-                    const subTarget = pickClosestByY(rightRows, curItem.cy) || rightRows[0][0].el;
-                    if (subTarget) {
-                      setSpatialFocus(subTarget, true, "right");
-                      rememberSubFocus(subTarget);
+              if (rIdx !== -1) {
+                const curItem = leftRows[rIdx][cIdx];
+                if (dir === "up" || dir === "down") {
+                  const prefX = (typeof window._sbPrefXLeftCol === "number") ? window._sbPrefXLeftCol : curItem.cx;
+                  window._sbPrefXLeftCol = prefX;
+                  const syncSidebarSplitPreview = (nextTargetEl) => {
+                    if (window._sbSplitPreviewTimer) {
+                      clearTimeout(window._sbSplitPreviewTimer);
+                      window._sbSplitPreviewTimer = null;
                     }
+                    const hasVisibleSplitSub = Boolean(
+                      sbDrawer &&
+                      sbDrawer.classList.contains("has-subpanel") &&
+                      sbSub &&
+                      sbSub.offsetParent !== null &&
+                      sbSub.offsetWidth > 16
+                    );
+                    if (!nextTargetEl || !hasVisibleSplitSub) return;
+                    const nextCat = nextTargetEl.getAttribute ? nextTargetEl.getAttribute("data-sb-cat") : null;
+                    if (!nextCat || nextCat === state.sidebarTab || typeof switchSidebarCategoryTab !== "function") return;
+                    window._sbSplitPreviewTimer = setTimeout(() => {
+                      window._sbSplitPreviewTimer = null;
+                      if (!state.sidebarOpen || !sbDrawer || !sbDrawer.classList.contains("has-subpanel")) return;
+                      if (nextCat !== state.sidebarTab) {
+                        switchSidebarCategoryTab(nextCat, "preview");
+                      }
+                    }, 65);
+                  };
+                  if (dir === "up") {
+                    if (rIdx > 0) {
+                      const target = pickClosestByX(leftRows[rIdx - 1], prefX);
+                      if (target) {
+                        setSpatialFocus(target, true, "up");
+                        syncSidebarSplitPreview(target);
+                      }
+                    } else {
+                      const headerItems = getHeaderItems();
+                      if (headerItems.length > 0) {
+                        const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[0].el;
+                        setSpatialFocus(hdrTarget, true, "up");
+                      }
+                    }
+                    return;
+                  }
+                  if (dir === "down") {
+                    if (rIdx + 1 < leftRows.length) {
+                      const target = pickClosestByX(leftRows[rIdx + 1], prefX);
+                      if (target) {
+                        setSpatialFocus(target, true, "down");
+                        syncSidebarSplitPreview(target);
+                      }
+                    }
+                    return;
                   }
                 }
-                return;
+                if (dir === "left") {
+                  if (window._sbSplitPreviewTimer) { clearTimeout(window._sbSplitPreviewTimer); window._sbSplitPreviewTimer = null; }
+                  window._sbPrefXLeftCol = null;
+                  if (cIdx > 0) {
+                    setSpatialFocus(leftRows[rIdx][cIdx - 1].el, true, "left");
+                  }
+                  return;
+                }
+                if (dir === "right") {
+                  if (window._sbSplitPreviewTimer) { clearTimeout(window._sbSplitPreviewTimer); window._sbSplitPreviewTimer = null; }
+                  window._sbPrefXLeftCol = null;
+                  window._sbPrefXRightCol = null;
+                  if (cIdx + 1 < leftRows[rIdx].length) {
+                    setSpatialFocus(leftRows[rIdx][cIdx + 1].el, true, "right");
+                    return;
+                  }
+                  const sbCat = currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-sb-cat") : null;
+                  if (sbCat && typeof switchSidebarCategoryTab === "function") {
+                    isKeyboardNavActive = true;
+                    switchSidebarCategoryTab(sbCat, "force");
+                    return;
+                  }
+                  const rightRows = getRightRows();
+                  if (rightRows.length > 0) {
+                    if (typeof focusFirstSidebarFilterOption === "function") {
+                      focusFirstSidebarFilterOption();
+                    } else {
+                      const subTarget = pickClosestByY(rightRows, curItem.cy) || rightRows[0][0].el;
+                      if (subTarget) {
+                        setSpatialFocus(subTarget, true, "right");
+                        rememberSubFocus(subTarget);
+                      }
+                    }
+                  }
+                  return;
+                }
               }
             }
           }
 
-          if (inSbSub && rightRows.length > 0) {
-            let rIdx = -1;
-            let cIdx = -1;
-            for (let r = 0; r < rightRows.length; r++) {
-              const c = rightRows[r].findIndex(it => it.el === currentSpatialEl);
-              if (c !== -1) { rIdx = r; cIdx = c; break; }
-            }
-            if (rIdx !== -1) {
-              const curItem = rightRows[rIdx][cIdx];
-              if (dir === "up" || dir === "down") {
-                const prefX = (typeof window._sbPrefXRightCol === "number") ? window._sbPrefXRightCol : curItem.cx;
-                window._sbPrefXRightCol = prefX;
-                if (dir === "up") {
-                  if (rIdx > 0) {
-                    const target = pickClosestByX(rightRows[rIdx - 1], prefX);
-                    if (target) {
-                      setSpatialFocus(target, true, "up");
-                      rememberSubFocus(target);
-                    }
-                  } else if (headerItems.length > 0) {
-                    const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[headerItems.length - 1].el;
-                    setSpatialFocus(hdrTarget, true, "up");
-                  }
-                  return;
-                }
-                if (dir === "down") {
-                  if (rIdx + 1 < rightRows.length) {
-                    const target = pickClosestByX(rightRows[rIdx + 1], prefX);
-                    if (target) {
-                      setSpatialFocus(target, true, "down");
-                      rememberSubFocus(target);
-                    }
-                  }
-                  return;
-                }
+          if (inSbSub) {
+            const rightRows = getRightRows();
+            if (rightRows.length > 0) {
+              let rIdx = -1;
+              let cIdx = -1;
+              for (let r = 0; r < rightRows.length; r++) {
+                const c = rightRows[r].findIndex(it => it.el === currentSpatialEl);
+                if (c !== -1) { rIdx = r; cIdx = c; break; }
               }
-              if (dir === "left") {
-                window._sbPrefXRightCol = null;
-                window._sbPrefXLeftCol = null;
-                if (cIdx > 0) {
-                  const target = rightRows[rIdx][cIdx - 1].el;
-                  setSpatialFocus(target, true, "left");
-                  rememberSubFocus(target);
-                  return;
-                }
-                rememberSubFocus(currentSpatialEl);
-                // Gespiegelt zum rechten Menü: Auf Desktop/TV (Split-View sichtbar) bleibt das Subpanel offen und der Fokus kehrt direkt zur aktiven Kategorie links zurück!
-                if (leftRows.length > 0 && state.sidebarTab) {
-                  const activeCatRow =
-                    document.getElementById("sidebarCatTab_" + state.sidebarTab) ||
-                    document.getElementById("sidebarSecBtn_" + state.sidebarTab);
-                  if (activeCatRow && isSidebarItemVisible(activeCatRow)) {
-                    setSpatialFocus(activeCatRow, true, "left");
+              if (rIdx !== -1) {
+                const curItem = rightRows[rIdx][cIdx];
+                if (dir === "up" || dir === "down") {
+                  const prefX = (typeof window._sbPrefXRightCol === "number") ? window._sbPrefXRightCol : curItem.cx;
+                  window._sbPrefXRightCol = prefX;
+                  if (dir === "up") {
+                    if (rIdx > 0) {
+                      const target = pickClosestByX(rightRows[rIdx - 1], prefX);
+                      if (target) {
+                        setSpatialFocus(target, true, "up");
+                        rememberSubFocus(target);
+                      }
+                    } else {
+                      const headerItems = getHeaderItems();
+                      if (headerItems.length > 0) {
+                        const hdrTarget = pickClosestByX(headerItems, prefX) || headerItems[headerItems.length - 1].el;
+                        setSpatialFocus(hdrTarget, true, "up");
+                      }
+                    }
+                    return;
+                  }
+                  if (dir === "down") {
+                    if (rIdx + 1 < rightRows.length) {
+                      const target = pickClosestByX(rightRows[rIdx + 1], prefX);
+                      if (target) {
+                        setSpatialFocus(target, true, "down");
+                        rememberSubFocus(target);
+                      }
+                    }
                     return;
                   }
                 }
-                if (typeof closeSidebarSubPanelToMain === "function") {
-                  closeSidebarSubPanelToMain();
+                if (dir === "left") {
+                  if (window._sbSplitPreviewTimer) { clearTimeout(window._sbSplitPreviewTimer); window._sbSplitPreviewTimer = null; }
+                  window._sbPrefXRightCol = null;
+                  window._sbPrefXLeftCol = null;
+                  if (cIdx > 0) {
+                    const target = rightRows[rIdx][cIdx - 1].el;
+                    setSpatialFocus(target, true, "left");
+                    rememberSubFocus(target);
+                    return;
+                  }
+                  rememberSubFocus(currentSpatialEl);
+                  // Gespiegelt zum rechten Menü: Auf Desktop/TV (Split-View sichtbar) bleibt das Subpanel offen und der Fokus kehrt direkt zur aktiven Kategorie links zurück!
+                  const leftRows = getLeftRows();
+                  if (leftRows.length > 0 && state.sidebarTab) {
+                    const activeCatRow =
+                      document.getElementById("sidebarCatTab_" + state.sidebarTab) ||
+                      document.getElementById("sidebarSecBtn_" + state.sidebarTab);
+                    if (activeCatRow && isSidebarItemVisible(activeCatRow)) {
+                      setSpatialFocus(activeCatRow, true, "left");
+                      return;
+                    }
+                  }
+                  if (typeof closeSidebarSubPanelToMain === "function") {
+                    closeSidebarSubPanelToMain();
+                  }
+                  return;
                 }
-                return;
-              }
-              if (dir === "right") {
-                window._sbPrefXRightCol = null;
-                if (cIdx + 1 < rightRows[rIdx].length) {
-                  const target = rightRows[rIdx][cIdx + 1].el;
-                  setSpatialFocus(target, true, "right");
-                  rememberSubFocus(target);
+                if (dir === "right") {
+                  window._sbPrefXRightCol = null;
+                  if (cIdx + 1 < rightRows[rIdx].length) {
+                    const target = rightRows[rIdx][cIdx + 1].el;
+                    setSpatialFocus(target, true, "right");
+                    rememberSubFocus(target);
+                  }
+                  return;
                 }
-                return;
               }
             }
           }
@@ -2897,6 +2965,7 @@
           !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
           !getTopTpVaultOverlayClient() &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
+          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
           !document.getElementById("lightboxRoot")?.firstElementChild &&
@@ -2906,25 +2975,32 @@
           const gHeaderEl = genreOverlayEl.querySelector(".genre-overlay-header");
           const gGridEl = genreOverlayEl.querySelector(".genre-overlay-grid");
           const listSetG = new Set(list);
-          const isGenreItemVis = (el) => {
-            if (!el || el.disabled || el.hidden || el.style.display === "none") return false;
-            if (!listSetG.has(el)) return false;
-            if (el.offsetParent === null) return false;
+          const measureGenreItem = (el) => {
+            if (!el || el.disabled || el.hidden || el.style.display === "none") return null;
+            if (!listSetG.has(el)) return null;
+            if (el.offsetParent === null) return null;
             const r = getSpatialLayoutBox(el);
-            return r.width > 4 && r.height > 4;
+            if (r.width <= 4 || r.height <= 4) return null;
+            return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
           };
-          const gHeaderItems = gHeaderEl
-            ? Array.from(gHeaderEl.querySelectorAll(".genre-overlay-type-btn, .genre-overlay-close-btn")).filter(isGenreItemVis).map(el => {
-                const r = getSpatialLayoutBox(el);
-                return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
-              }).sort((a, b) => a.r.left - b.r.left)
-            : [];
-          const gChipMeta = gGridEl
-            ? Array.from(gGridEl.querySelectorAll(".genre-overlay-chip")).filter(isGenreItemVis).map(el => {
-                const r = getSpatialLayoutBox(el);
-                return { el, r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
-              }).sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left))
-            : [];
+          const gHeaderItems = [];
+          if (gHeaderEl) {
+            const rawHdr = gHeaderEl.querySelectorAll(".genre-overlay-type-btn, .genre-overlay-close-btn");
+            for (let i = 0; i < rawHdr.length; i++) {
+              const m = measureGenreItem(rawHdr[i]);
+              if (m) gHeaderItems.push(m);
+            }
+            gHeaderItems.sort((a, b) => a.r.left - b.r.left);
+          }
+          const gChipMeta = [];
+          if (gGridEl) {
+            const rawChips = gGridEl.querySelectorAll(".genre-overlay-chip");
+            for (let i = 0; i < rawChips.length; i++) {
+              const m = measureGenreItem(rawChips[i]);
+              if (m) gChipMeta.push(m);
+            }
+            gChipMeta.sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
+          }
           const gChipRows = [];
           for (let i = 0; i < gChipMeta.length; i++) {
             const it = gChipMeta[i];
@@ -2976,7 +3052,7 @@
             if (dir === "down" && gChipRows.length > 0) {
               const isTypeBtn = currentSpatialEl.classList && currentSpatialEl.classList.contains("genre-overlay-type-btn");
               const activeChip = genreOverlayEl.querySelector(".genre-overlay-chip.active");
-              const targetChip = (isTypeBtn && activeChip && isGenreItemVis(activeChip))
+              const targetChip = (isTypeBtn && activeChip && gChipMeta.some(it => it.el === activeChip))
                 ? activeChip
                 : (pickGenreClosestByX(gChipRows[0], gHeaderItems[gHdrIdx].cx) || gChipRows[0][0].el);
               if (targetChip) setSpatialFocus(targetChip, true, "down");
@@ -3257,6 +3333,7 @@
               syncExpandableDescriptionsOverflowClient(nextDescAfterSlide);
             }
             const nextKeepEl = (prevFocusedId && document.getElementById(prevFocusedId)) || null;
+            const freshActDot = document.querySelector('.hero-dot[data-hero-card="' + state.heroIndex + '"]') || document.querySelector(".hero-dot.active");
             const nextHeroFocus = (nextKeepEl && isSpatialElTrulyVisibleClient(nextKeepEl))
               ? nextKeepEl
               : ([
@@ -3264,7 +3341,7 @@
                   document.getElementById("heroBtnTrailer"),
                   document.getElementById("heroBtnDetails"),
                   document.getElementById("heroBtnWishlist"),
-                  actDot
+                  freshActDot
                 ].find(el => isSpatialElTrulyVisibleClient(el)) || null);
             if (nextHeroFocus) setSpatialFocus(nextHeroFocus, true, dir);
             return;
@@ -4121,6 +4198,35 @@
                 return;
               }
             } else if (dir === "up" || dir === "down") {
+              if (curEpRow.classList.contains("is-drawer-open")) {
+                const rowAllControls = getVisibleInModalContainer(curEpRow).filter(el => isSpatialElTrulyVisibleClient(el));
+                if (rowAllControls.length > 1) {
+                  const curCtrlBox = getSpatialLayoutBox(currentSpatialEl);
+                  const curCtrlCy = curCtrlBox.top + curCtrlBox.height / 2;
+                  const curCtrlCx = curCtrlBox.left + curCtrlBox.width / 2;
+                  const innerDirCands = rowAllControls.filter(cand => {
+                    if (cand === currentSpatialEl) return false;
+                    const r = getSpatialLayoutBox(cand);
+                    const cCy = r.top + r.height / 2;
+                    return dir === "up"
+                      ? (cCy < curCtrlCy - 10 && r.bottom <= curCtrlBox.top + 10)
+                      : (cCy > curCtrlCy + 10 && r.top >= curCtrlBox.bottom - 10);
+                  });
+                  if (innerDirCands.length > 0) {
+                    let bestInner = innerDirCands[0];
+                    let bestInnerScore = Infinity;
+                    for (let i = 0; i < innerDirCands.length; i++) {
+                      const r = getSpatialLayoutBox(innerDirCands[i]);
+                      const vDist = dir === "up" ? Math.max(0, curCtrlBox.top - r.bottom) : Math.max(0, r.top - curCtrlBox.bottom);
+                      const nearestX = Math.max(r.left, Math.min(curCtrlCx, r.right));
+                      const sc = vDist + Math.abs(nearestX - curCtrlCx) * 1.25;
+                      if (sc < bestInnerScore) { bestInnerScore = sc; bestInner = innerDirCands[i]; }
+                    }
+                    setSpatialFocus(bestInner, !suppressScroll, dir);
+                    return;
+                  }
+                }
+              }
               const epListWrap = curEpRow.closest("#seasonEpisodesListWrap") || curEpRow.parentElement;
               const visibleEpRows = epListWrap
                 ? Array.from(epListWrap.querySelectorAll(".ep-row")).filter(rEl => rEl && rEl.style.display !== "none" && rEl.offsetParent !== null)
@@ -4371,7 +4477,7 @@
                 // Am oberen Rand eines offenen Bühnen-Untermenüs: sauber zurück auf den Auslöser in den Aktions-Buttons (kein Festhängen!)
                 const triggerTarget = (
                   (subPanelEl.id === "modalMoreActionsBox" && detailHeroStage.querySelector("#modalMoreActionsBtn")) ||
-                  (subPanelEl.id === "detailDeliveryPopoverMount" && detailHeroStage.querySelector("#modalDeliveryTargetBtn")) ||
+                  (subPanelEl.id === "detailDeliveryPopoverMount" && detailHeroStage.querySelector("#detailDeliveryChipBtn")) ||
                   pickBestInBand(stageBands.find(b => b.key === "action")) ||
                   resolveDetailTopHeaderTarget(false)
                 );
@@ -4549,8 +4655,13 @@
 
         // 2) Oberste Reihe im Cover-Grid + Hoch: gezielt auf das horizontal nächstgelegene Element in der Filter-/Sortierleiste (oder Hero-Slider wieder ausfahren)
         if (isCurrentCatalogCard && dir === "up" && !hasOverlayBlockingElevator && currentSpatialEl.closest && currentSpatialEl.closest("#resultsGridContainer")) {
+          const curCardParent = currentSpatialEl.parentElement;
+          const curCardOffsetTop = currentSpatialEl.offsetTop;
           const hasCardAbove = list.some(cand => {
             if (cand === currentSpatialEl || !(cand.classList && cand.classList.contains("card"))) return false;
+            if (curCardParent && cand.parentElement === curCardParent) {
+              return cand.offsetTop < curCardOffsetTop - 24;
+            }
             if (!cand.closest || !cand.closest("#resultsGridContainer")) return false;
             const r = getSpatialLayoutBox(cand);
             return (r.top + r.height / 2) < cy - 24;
@@ -4597,7 +4708,10 @@
             if (cand === currentSpatialEl) return false;
             if (cand.id === "smartPageIndicatorBtn" || cand.id === "catalogBackToTopFab") return false;
             if (cand.closest && (cand.closest("#tvQuickJumpElevator") || cand.closest("header"))) return false;
-            if (isCurrentCatalogCard && !(cand.classList && cand.classList.contains("card"))) return false;
+            if (isCurrentCatalogCard) {
+              if (!(cand.classList && cand.classList.contains("card"))) return false;
+              if (cand.parentElement === currentSpatialEl.parentElement && Math.abs(cand.offsetTop - currentSpatialEl.offsetTop) > 60) return false;
+            }
             const r = getSpatialLayoutBox(cand);
             const cTx = r.left + r.width / 2;
             const cTy = r.top + r.height / 2;
@@ -4729,8 +4843,13 @@
               if (!cand.classList.contains("hero-dot") || !cand.classList.contains("active")) {
                 continue;
               }
-            } else if (cand.id !== "heroBtnTrailer") {
-              continue;
+            } else {
+              const preferredSingleHeroBtn = ["#heroBtnPlay", "#heroBtnTrailer", "#heroBtnDetails", "#heroBtnWishlist"]
+                .map(sel => candHero.querySelector(sel))
+                .find(b => b && isSpatialElTrulyVisibleClient(b));
+              if (preferredSingleHeroBtn ? (cand !== preferredSingleHeroBtn) : (cand.id !== "heroBtnTrailer")) {
+                continue;
+              }
             }
           }
 
@@ -5413,6 +5532,10 @@
         const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
         if (modalBackdrop && document.getElementById("modalRoot")?.firstElementChild) {
           const detailStageEl = document.getElementById("detailHeroStageEl");
+          if (detailStageEl && detailStageEl.classList.contains("is-trailer-foreground-mode")) {
+            if (typeof wakeDetailCinemaDockClient === "function") wakeDetailCinemaDockClient();
+            return;
+          }
           const detailBodyEl = document.getElementById("detailContentBodyEl");
           if (detailStageEl && detailBodyEl) {
             const pickVisibleIn = (root, selectors) => {
@@ -5494,13 +5617,25 @@
           return;
         }
 
+        const heroStageQuickEl = document.getElementById("heroStageEl");
+        if (heroStageQuickEl && heroStageQuickEl.classList.contains("is-trailer-foreground-mode")) {
+          if (typeof wakeHeroCinemaDockClient === "function") wakeHeroCinemaDockClient();
+          return;
+        }
+
         // 3. Hauptkatalog / Merkliste: 5 Rasterzeilen springen – oder am unteren Rand direkt nächste Seite laden!
         const prevEl = currentSpatialEl;
         moveSpatialFocusMultiRowClient(dir, 5);
         if (stepDir > 0 && (currentSpatialEl === prevEl || (currentSpatialEl && currentSpatialEl.id === "manualLoadMoreBtn"))) {
           if (state.hasMorePages && typeof loadMoreResults === "function") {
+            const prevPageBeforeStepLoad = Number(state.page) || 1;
+            const prevViewSeqBeforeStepLoad = typeof catalogViewReqSeq !== "undefined" ? catalogViewReqSeq : 0;
             await loadMoreResults(false);
-            if (typeof showHudToast === "function") {
+            if (
+              (Number(state.page) || 1) > prevPageBeforeStepLoad &&
+              (typeof catalogViewReqSeq === "undefined" || catalogViewReqSeq === prevViewSeqBeforeStepLoad) &&
+              typeof showHudToast === "function"
+            ) {
               showHudToast("📄 Nächste Katalog-Seite geladen");
             }
             return;
@@ -5596,7 +5731,7 @@
       }
 
       window.addEventListener("keyup", (ev) => {
-        if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        if (ev.key === "ArrowLeft" || ev.key === "Left" || ev.keyCode === 37 || ev.keyCode === 21 || ev.key === "ArrowRight" || ev.key === "Right" || ev.keyCode === 39 || ev.keyCode === 22) {
           cancelModalArrowHold();
         } else if (ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19 || ev.key === "ArrowDown" || ev.key === "Down" || ev.keyCode === 40 || ev.keyCode === 20) {
           resetVerticalTurboStreakClient();
@@ -6074,6 +6209,8 @@
           state.sidebarOpen &&
           document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
           !getTopTpVaultOverlayClient() &&
+          !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
+          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
@@ -6084,46 +6221,105 @@
           const sbDrawer = document.getElementById("filterSidebarDrawer");
           const sbSub = document.getElementById("sidebarRightSubPanel");
           const sbBody = document.getElementById("sidebarDrawerBody");
-          const sbVisibleAll = getVisibleFocusables().filter(el => sbDrawer && sbDrawer.contains(el));
+          let _sbVisibleAllCache = null;
+          const getSbVisibleAll = () => {
+            if (_sbVisibleAllCache === null) {
+              _sbVisibleAllCache = getVisibleFocusables().filter(el => sbDrawer && sbDrawer.contains(el));
+            }
+            return _sbVisibleAllCache;
+          };
 
-          if (ev.key === "Tab" && sbVisibleAll.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            const curIdx = sbVisibleAll.indexOf(currentSpatialEl);
-            const nextIdx = ev.shiftKey
-              ? (curIdx <= 0 ? sbVisibleAll.length - 1 : curIdx - 1)
-              : (curIdx === -1 || curIdx >= sbVisibleAll.length - 1 ? 0 : curIdx + 1);
-            setSpatialFocus(sbVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
-            return;
+          if (ev.key === "Tab") {
+            const sbVisibleAll = getSbVisibleAll();
+            if (sbVisibleAll.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const curIdx = sbVisibleAll.indexOf(currentSpatialEl);
+              const nextIdx = ev.shiftKey
+                ? (curIdx <= 0 ? sbVisibleAll.length - 1 : curIdx - 1)
+                : (curIdx === -1 || curIdx >= sbVisibleAll.length - 1 ? 0 : curIdx + 1);
+              setSpatialFocus(sbVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
+              return;
+            }
           }
 
           const inSbSubKey = Boolean(sbSub && currentSpatialEl && sbSub.contains(currentSpatialEl));
-          const activeColEl = inSbSubKey ? sbSub : ((sbBody && sbBody.offsetParent !== null) ? sbBody : sbSub);
-          const colItems = activeColEl ? sbVisibleAll.filter(el => activeColEl.contains(el)) : sbVisibleAll;
+          const getColItems = () => {
+            const sbVisibleAll = getSbVisibleAll();
+            const activeColEl = inSbSubKey ? sbSub : ((sbBody && sbBody.offsetParent !== null) ? sbBody : sbSub);
+            return activeColEl ? sbVisibleAll.filter(el => activeColEl.contains(el)) : sbVisibleAll;
+          };
 
-          if (ev.key === "Home" && colItems.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setSpatialFocus(colItems[0], true, "up");
-            return;
+          if (ev.key === "Home") {
+            const colItems = getColItems();
+            if (colItems.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setSpatialFocus(colItems[0], true, "up");
+              return;
+            }
           }
-          if (ev.key === "End" && colItems.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setSpatialFocus(colItems[colItems.length - 1], true, "down");
-            return;
+          if (ev.key === "End") {
+            const colItems = getColItems();
+            if (colItems.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setSpatialFocus(colItems[colItems.length - 1], true, "down");
+              return;
+            }
           }
-          if (ev.key === "PageDown" || ev.key === "ChannelDown") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            for (let s = 0; s < 6; s++) moveSpatialFocus("down", s < 5, false);
-            return;
-          }
-          if (ev.key === "PageUp" || ev.key === "ChannelUp") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            for (let s = 0; s < 6; s++) moveSpatialFocus("up", s < 5, false);
-            return;
+          if (ev.key === "PageDown" || ev.key === "ChannelDown" || ev.key === "PageUp" || ev.key === "ChannelUp") {
+            const colItems = getColItems();
+            if (colItems.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const isPageDown = ev.key === "PageDown" || ev.key === "ChannelDown";
+              const meta = [];
+              for (let i = 0; i < colItems.length; i++) {
+                const r = getSpatialLayoutBox(colItems[i]);
+                if (r.width > 4 && r.height > 4) {
+                  meta.push({ el: colItems[i], r, cx: r.left + r.width / 2, cy: r.top + r.height / 2 });
+                }
+              }
+              if (meta.length > 0) {
+                meta.sort((a, b) => (a.r.top - b.r.top) || (a.r.left - b.r.left));
+                const rows = [];
+                for (let i = 0; i < meta.length; i++) {
+                  const it = meta[i];
+                  let placed = false;
+                  for (let j = rows.length - 1; j >= Math.max(0, rows.length - 2); j--) {
+                    const ref = rows[j][0];
+                    const vOv = Math.min(ref.r.bottom, it.r.bottom) - Math.max(ref.r.top, it.r.top);
+                    if (vOv > 4 || Math.abs(it.cy - ref.cy) <= Math.max(ref.r.height, it.r.height) * 0.55) {
+                      rows[j].push(it);
+                      placed = true;
+                      break;
+                    }
+                  }
+                  if (!placed) rows.push([it]);
+                }
+                let curRowIdx = 0;
+                let prefX = rows[0][0].cx;
+                for (let r = 0; r < rows.length; r++) {
+                  const found = rows[r].find(it => it.el === currentSpatialEl);
+                  if (found) { curRowIdx = r; prefX = found.cx; break; }
+                }
+                const nextRowIdx = isPageDown
+                  ? Math.min(rows.length - 1, curRowIdx + 6)
+                  : Math.max(0, curRowIdx - 6);
+                const targetRow = rows[nextRowIdx];
+                let best = targetRow[0];
+                let bestDist = Infinity;
+                for (let k = 0; k < targetRow.length; k++) {
+                  const d = Math.abs(targetRow[k].cx - prefX);
+                  if (d < bestDist) { bestDist = d; best = targetRow[k]; }
+                }
+                if (best && best.el) {
+                  setSpatialFocus(best.el, true, isPageDown ? "down" : "up");
+                }
+              }
+              return;
+            }
           }
           const isSbSpaceKey = (ev.code === "Space" || ev.key === " ") && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
           if (isSbSpaceKey && currentSpatialEl && sbDrawer.contains(currentSpatialEl)) {
@@ -6165,7 +6361,7 @@
                 if (targetBtn) setSpatialFocus(targetBtn, true, "down");
               }
             } else if (sbBody) {
-              const bodyBtns = sbVisibleAll.filter(el => sbBody.contains(el));
+              const bodyBtns = getSbVisibleAll().filter(el => sbBody.contains(el));
               const matches = bodyBtns.filter(el => (el.textContent || "").trim().toLowerCase().startsWith(ch));
               if (matches.length > 0) {
                 const curMatchIdx = matches.indexOf(currentSpatialEl);
@@ -6369,35 +6565,25 @@
           !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
           !getTopTpVaultOverlayClient() &&
           !document.getElementById("customDialogRoot")?.firstElementChild &&
+          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
           !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
           !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
           !document.getElementById("lightboxRoot")?.firstElementChild &&
           !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
         );
         if (isGenreOverlayTopForKeys) {
-          const gVisibleAll = getVisibleFocusables().filter(el => genreOverlayForKeys.contains(el));
-          if (ev.key === "Tab" && gVisibleAll.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            const curIdx = gVisibleAll.indexOf(currentSpatialEl);
-            const nextIdx = ev.shiftKey
-              ? (curIdx <= 0 ? gVisibleAll.length - 1 : curIdx - 1)
-              : (curIdx === -1 || curIdx >= gVisibleAll.length - 1 ? 0 : curIdx + 1);
-            setSpatialFocus(gVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
-            return;
-          }
-          const gChipsAll = Array.from(genreOverlayForKeys.querySelectorAll(".genre-overlay-chip")).filter(el => el.offsetParent !== null);
-          if (ev.key === "Home" && gChipsAll.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setSpatialFocus(gChipsAll[0], true, "up");
-            return;
-          }
-          if (ev.key === "End" && gChipsAll.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setSpatialFocus(gChipsAll[gChipsAll.length - 1], true, "down");
-            return;
+          if (ev.key === "Tab") {
+            const gVisibleAll = getVisibleFocusables().filter(el => genreOverlayForKeys.contains(el));
+            if (gVisibleAll.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const curIdx = gVisibleAll.indexOf(currentSpatialEl);
+              const nextIdx = ev.shiftKey
+                ? (curIdx <= 0 ? gVisibleAll.length - 1 : curIdx - 1)
+                : (curIdx === -1 || curIdx >= gVisibleAll.length - 1 ? 0 : curIdx + 1);
+              setSpatialFocus(gVisibleAll[nextIdx], true, ev.shiftKey ? "up" : "down");
+              return;
+            }
           }
           const isGenreSpaceKey = (ev.code === "Space" || ev.key === " ") && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
           if (isGenreSpaceKey && currentSpatialEl && genreOverlayForKeys.contains(currentSpatialEl)) {
@@ -6406,17 +6592,33 @@
             if (!ev.repeat) handleSpatialConfirmAction();
             return;
           }
-          if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key && ev.key.length === 1 && /[a-zA-ZäöüÄÖÜß]/.test(ev.key)) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            const ch = ev.key.toLowerCase();
-            const matches = gChipsAll.filter(c => (c.textContent || "").trim().toLowerCase().startsWith(ch));
-            if (matches.length > 0) {
-              const curMatchIdx = matches.indexOf(currentSpatialEl);
-              const nextChip = matches[(curMatchIdx + 1) % matches.length];
-              if (nextChip) setSpatialFocus(nextChip, true, "down");
+          const isGenreLetterKey = !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key && ev.key.length === 1 && /[a-zA-ZäöüÄÖÜß]/.test(ev.key);
+          if (ev.key === "Home" || ev.key === "End" || isGenreLetterKey) {
+            const gChipsAll = Array.from(genreOverlayForKeys.querySelectorAll(".genre-overlay-chip")).filter(el => el.offsetParent !== null);
+            if (ev.key === "Home" && gChipsAll.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setSpatialFocus(gChipsAll[0], true, "up");
+              return;
             }
-            return;
+            if (ev.key === "End" && gChipsAll.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setSpatialFocus(gChipsAll[gChipsAll.length - 1], true, "down");
+              return;
+            }
+            if (isGenreLetterKey) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const ch = ev.key.toLowerCase();
+              const matches = gChipsAll.filter(c => (c.textContent || "").trim().toLowerCase().startsWith(ch));
+              if (matches.length > 0) {
+                const curMatchIdx = matches.indexOf(currentSpatialEl);
+                const nextChip = matches[(curMatchIdx + 1) % matches.length];
+                if (nextChip) setSpatialFocus(nextChip, true, "down");
+              }
+              return;
+            }
           }
         }
 
@@ -6519,6 +6721,10 @@
             const openDetailBdHome = document.querySelector("#modalRoot .modal-backdrop");
             if (openDetailBdHome) {
               const detailStageHome = document.getElementById("detailHeroStageEl");
+              if (detailStageHome && detailStageHome.classList.contains("is-trailer-foreground-mode")) {
+                if (typeof wakeDetailCinemaDockClient === "function") wakeDetailCinemaDockClient();
+                return;
+              }
               const isCurtainClosedHome = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
               const alreadyOnOpenStage = Boolean(
                 !isCurtainClosedHome &&
@@ -6561,6 +6767,11 @@
               if (stageTopTarget) jumpSpatialFocus(stageTopTarget, false, "up");
               return;
             }
+            const heroStageHome = document.getElementById("heroStageEl");
+            if (heroStageHome && heroStageHome.classList.contains("is-trailer-foreground-mode")) {
+              if (typeof wakeHeroCinemaDockClient === "function") wakeHeroCinemaDockClient();
+              return;
+            }
             tvElevatorJumpClient("top", false);
             return;
           }
@@ -6576,19 +6787,45 @@
             ev.preventDefault();
             const openDetailBdEnd = document.querySelector("#modalRoot .modal-backdrop");
             if (openDetailBdEnd) {
+              const detailStageEnd = document.getElementById("detailHeroStageEl");
+              if (detailStageEnd && detailStageEnd.classList.contains("is-trailer-foreground-mode")) {
+                if (typeof wakeDetailCinemaDockClient === "function") wakeDetailCinemaDockClient();
+                return;
+              }
+              if (typeof window._triggerDetailBelowFoldNowClient === "function") {
+                window._triggerDetailBelowFoldNowClient();
+              }
               if (typeof setDetailCurtainZoneClient === "function") {
                 setDetailCurtainZoneClient(true);
               }
               invalidateSpatialTickRectCache();
               const detailBodyEnd = document.getElementById("detailContentBodyEl");
               const endCands = detailBodyEnd
-                ? Array.from(detailBodyEnd.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => isSpatialElTrulyVisibleClient(el))
+                ? Array.from(detailBodyEnd.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
+                    if (!isSpatialElTrulyVisibleClient(el)) return false;
+                    const cl = el.classList;
+                    if (cl && cl.contains("detail-info-focus-box")) {
+                      if (el.getAttribute("data-focus-group-active") === "1") return false;
+                      if (!el.querySelector(".detail-credit-pill")) return false;
+                    }
+                    if (el.closest) {
+                      if (el.closest(".detail-credits-drawer-panel[hidden], #detailStickyMiniHeader, .detail-sticky-mini-header, .detail-cinema-player-dock")) return false;
+                      const hostBox = el.closest(".detail-info-focus-box");
+                      if (hostBox && hostBox !== el && hostBox.getAttribute("data-focus-group-active") !== "1") return false;
+                    }
+                    return true;
+                  })
                 : [];
               if (endCands.length > 0) {
                 jumpSpatialFocus(endCands[endCands.length - 1], true, "down");
               } else {
                 openDetailBdEnd.scrollTo({ top: openDetailBdEnd.scrollHeight, behavior: getSpatialScrollBehaviorClient() });
               }
+              return;
+            }
+            const heroStageEnd = document.getElementById("heroStageEl");
+            if (heroStageEnd && heroStageEnd.classList.contains("is-trailer-foreground-mode")) {
+              if (typeof wakeHeroCinemaDockClient === "function") wakeHeroCinemaDockClient();
               return;
             }
             tvElevatorJumpClient("bottom", false);
@@ -8429,7 +8666,7 @@
                 closeDetailModal();
               }
             } else if (ev.type === "trailer:control") {
-              const hasDetailModal = Boolean(document.getElementById("modalRoot")?.firstElementChild);
+              const hasDetailModal = Boolean(document.getElementById("detailHeroStageEl"));
               const heroStageEl = document.getElementById("heroStageEl");
               const heroTrailerActive = Boolean(!hasDetailModal && heroStageEl && heroStageEl.classList.contains("is-trailer-foreground-mode"));
               if (ev.action === "toggle") {
@@ -8457,7 +8694,7 @@
               const sid = Number(ev.seriesId || 0);
               const sNum = Number(ev.seasonNum);
               if (sid > 0 && !isNaN(sNum) && typeof loadSeason === "function") {
-                if (state.activeDetails && Number(state.activeDetails.id) === sid && document.getElementById("seasonBox")) {
+                if (state.activeDetails && state.activeDetails.typeCode === "s" && Number(state.activeDetails.id) === sid && document.getElementById("seasonBox")) {
                   loadSeason(sid, sNum, false, false);
                 }
               }
@@ -8492,6 +8729,15 @@
             updateDetailCastToTvButtonVisibility();
             return [];
           }
+          const isZeroWorkerOrOfflineTvList = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline
+          );
+          if (isZeroWorkerOrOfflineTvList) {
+            updateDetailCastToTvButtonVisibility();
+            return getCachedOnlineTvDevicesClient();
+          }
           if (!force && isCurrentDeviceTvModeClient()) {
             updateDetailCastToTvButtonVisibility();
             return [];
@@ -8515,12 +8761,16 @@
               } else if (r && r.ok && Array.isArray(r.devices)) {
                 cachedOnlineTvs = r.devices;
                 lastTvListFetchAt = Date.now();
+              } else {
+                lastTvListFetchAt = Date.now();
               }
-            } catch (_e) {}
+            } catch (_e) {
+              lastTvListFetchAt = Date.now();
+            }
             tvListFetchPromise = null;
             updateDetailCastToTvButtonVisibility();
             if (state && state.sidebarOpen && state.sidebarTab === "tvsync" && typeof renderFilterSidebarContent === "function") {
-              renderFilterSidebarContent(false);
+              renderFilterSidebarContent(false, { subPanelOnly: true });
             }
             return getCachedOnlineTvDevicesClient();
           })();
@@ -9660,7 +9910,7 @@
             }
 
             // 7. Fokus aus Hero-Buttons / Karten-Unterelementen lösen
-            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && (currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer" || currentSpatialEl.id === "heroBtnWishlist")) {
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && (currentSpatialEl.id === "heroBtnPlay" || currentSpatialEl.id === "heroBtnDetails" || currentSpatialEl.id === "heroBtnTrailer" || currentSpatialEl.id === "heroBtnWishlist")) {
               if (typeof state !== "undefined" && state) state.heroActionsEngaged = false;
               const box = document.getElementById("heroActionsBox");
               if (box) box.classList.remove("engaged");

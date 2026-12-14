@@ -1057,6 +1057,9 @@
         const wasPendingPauseOnly = Boolean(heroBgTeaserDelayedPauseTimer && !heroBgTeaserEnded);
         const wasPreloadedParked = heroBgTeaserPreloadedParked;
         heroBgTeaserPreloadedParked = false;
+        if (typeof cancelHeroCinemaEndcardCountdownClient === "function") {
+          cancelHeroCinemaEndcardCountdownClient(true);
+        }
         if (heroBgTeaserDelayedPauseTimer) {
           clearTimeout(heroBgTeaserDelayedPauseTimer);
           heroBgTeaserDelayedPauseTimer = null;
@@ -1130,10 +1133,34 @@
       function stopHeroBackgroundVideoTeaserClient() {
         heroBgTeaserRequestSeq += 1;
         clearHeroBgTeaserTimersClient();
+        if (typeof heroBannerInitTeaserTimer !== "undefined" && heroBannerInitTeaserTimer) {
+          clearTimeout(heroBannerInitTeaserTimer);
+          heroBannerInitTeaserTimer = null;
+        }
+        if (typeof heroBannerInitAmbiTimer !== "undefined" && heroBannerInitAmbiTimer) {
+          clearTimeout(heroBannerInitAmbiTimer);
+          heroBannerInitAmbiTimer = null;
+        }
+        cancelHeroCinemaEndcardCountdownClient(true);
+        if (heroCinemaDockIdleTimer) {
+          clearTimeout(heroCinemaDockIdleTimer);
+          heroCinemaDockIdleTimer = null;
+        }
+        if (heroSeekRippleTimer) {
+          clearTimeout(heroSeekRippleTimer);
+          heroSeekRippleTimer = null;
+        }
         setHeroTrailerLoadingBadgeClient(false);
+        const heroRippleEl = document.getElementById("heroSeekRippleBadge");
+        if (heroRippleEl) {
+          heroRippleEl.classList.remove("visible", "is-visible", "is-left", "is-right", "is-center", "is-loading-pulse");
+        }
         if (heroFgTapTimer) {
           clearTimeout(heroFgTapTimer);
           heroFgTapTimer = null;
+        }
+        if (typeof syncCinemaVolPopoverFocusStateClient === "function") {
+          syncCinemaVolPopoverFocusStateClient(null);
         }
         heroBgTeaserActiveKey = "";
         heroBgTeaserActiveSlideKey = "";
@@ -1152,7 +1179,7 @@
         heroBgTeaserLastInfoAt = 0;
         const stageEl = document.getElementById("heroStageEl");
         if (stageEl) {
-          stageEl.classList.remove("is-trailer-foreground-mode", "is-cinema-starting", "is-cinema-paused", "is-cinema-ended", "is-cc-safe-framing");
+          stageEl.classList.remove("is-trailer-foreground-mode", "is-cinema-starting", "is-cinema-paused", "is-cinema-ended", "is-cc-safe-framing", "is-cinema-controls-idle");
         }
         const layer = document.getElementById("heroBgVideoLayer");
         if (layer) {
@@ -1161,7 +1188,18 @@
         }
         const dock = document.getElementById("heroCinemaPlayerDock");
         if (dock) {
-          dock.classList.remove("is-ready");
+          dock.classList.remove("is-ready", "is-idle-hidden");
+        }
+        const topHud = document.getElementById("heroCinemaTopHud");
+        if (topHud) {
+          topHud.classList.remove("is-idle-hidden");
+        }
+        const catcher = document.getElementById("heroForegroundStageCatcher");
+        if (catcher) {
+          catcher.classList.remove("is-cursor-idle");
+        }
+        if (typeof window.syncNativeKeepScreenOnClient === "function") {
+          window.syncNativeKeepScreenOnClient();
         }
       }
 
@@ -1172,6 +1210,13 @@
         }
         let ticks = 0;
         const sendHandshake = () => {
+          if (!heroBgTeaserActiveKey) {
+            if (heroBgTeaserHandshakeTimer) {
+              clearInterval(heroBgTeaserHandshakeTimer);
+              heroBgTeaserHandshakeTimer = null;
+            }
+            return;
+          }
           if (typeof document !== "undefined" && document.hidden) return;
           const frame = document.getElementById("heroBgVideoIframe");
           if (!frame || !frame.contentWindow) {
@@ -1311,6 +1356,9 @@
             if (nextIdx < heroBgTeaserCandidates.length) {
               mountHeroTrailerCandidateAtIndexClient(nextIdx, heroBgTeaserPendingUnmute || !heroBgTeaserMuted, 0);
             } else {
+              const errStageEl = document.getElementById("heroStageEl");
+              const wasFgOnErr = Boolean(errStageEl && errStageEl.classList.contains("is-trailer-foreground-mode"));
+              const focusWasInErrStage = Boolean(errStageEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl && errStageEl.contains(currentSpatialEl));
               const failedHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
               if (failedHero) {
                 failedHero._trailerChecked = true;
@@ -1321,6 +1369,21 @@
                 syncHeroTrailerAvailabilityButtonClient("none", 0);
               }
               stopHeroBackgroundVideoTeaserClient();
+              if (wasFgOnErr) {
+                startHeroRotationTimer();
+                if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+                if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+                const allowErrRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+                if (allowErrRestore && typeof jumpSpatialFocus === "function") {
+                  const fbBtn = (document.getElementById("heroBtnPlay") && document.getElementById("heroBtnPlay").style.display !== "none" ? document.getElementById("heroBtnPlay") : null)
+                    || document.getElementById("heroBtnTrailer")
+                    || document.getElementById("heroBtnDetails");
+                  if (fbBtn) jumpSpatialFocus(fbBtn, false);
+                } else if (focusWasInErrStage && typeof currentSpatialEl !== "undefined" && currentSpatialEl && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
+                  if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                  currentSpatialEl = null;
+                }
+              }
             }
             return;
           }
@@ -1490,8 +1553,8 @@
 
       function resolveHeroSlideTypeCodeClient(slideObj) {
         if (!slideObj) return state.type === "s" ? "s" : "m";
-        if (slideObj.typeCode === "m" || slideObj.media_type === "movie") return "m";
-        if (slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s") return "s";
+        if (slideObj.typeCode === "m" || slideObj.media_type === "movie" || slideObj.media_type === "m") return "m";
+        if (slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s" || (slideObj.first_air_date && !slideObj.release_date)) return "s";
         return state.type === "s" ? "s" : "m";
       }
 
@@ -1512,7 +1575,8 @@
           hero._hasEmbeddableTrailer = cleanList.length > 0;
           hero._trailerCount = cleanList.length;
           const activeHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-          if (activeHero && String(activeHero.id) === String(hero.id)) {
+          const expectedTc = heroType === "s" ? "s" : "m";
+          if (activeHero && String(activeHero.id) === String(hero.id) && resolveHeroSlideTypeCodeClient(activeHero) === expectedTc) {
             syncHeroTrailerAvailabilityButtonClient(cleanList.length > 0 ? "available" : "none", cleanList.length);
           }
           return cleanList;
@@ -1550,17 +1614,23 @@
           typeof window !== "undefined" &&
           (
             window._tpServerDetailsUnavailable ||
+            window._tpLastWorkerOffline ||
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
             state._v1OnlyDiscoverMode ||
             state._v1OnlySearchMode
           )
+        );
+        const preferDirectLocalTmdbHeroTr = Boolean(
+          (typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient()) ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient())
         );
         const hasLocalTmdbHeroTr = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if (isOfflineOrServerUnavailHeroTr && !hasLocalTmdbHeroTr) {
           return applyAvailability([]);
         }
         try {
-          const d = (isOfflineOrServerUnavailHeroTr && hasLocalTmdbHeroTr && typeof fetchLocalTmdbDetailsFallbackClient === "function")
+          const d = ((isOfflineOrServerUnavailHeroTr || preferDirectLocalTmdbHeroTr) && hasLocalTmdbHeroTr && typeof fetchLocalTmdbDetailsFallbackClient === "function")
             ? await fetchLocalTmdbDetailsFallbackClient(tc, hero.id)
             : (typeof fetchMediaDetailsDedupClient === "function"
                 ? await fetchMediaDetailsDedupClient(tc, hero.id)
@@ -1583,6 +1653,14 @@
         return [];
       }
 
+      function hasHeroBackgroundTeaserBlockingUiClient() {
+        if (typeof hasHeroSwipeBlockingOverlayClient === "function" && hasHeroSwipeBlockingOverlayClient()) return true;
+        if (typeof isAnySideMenuOpenClient === "function" && isAnySideMenuOpenClient()) return true;
+        if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return true;
+        if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return true;
+        return false;
+      }
+
       // Lädt den schweren YouTube-Iframe im Hero-Slider erst als Letztes – nachdem sichtbare Elemente & Cover Priorität hatten!
       function scheduleDeferredHeroIframeMountClient(reqSeq, slideKey, mountFn) {
         clearHeroBgTeaserDeferHandlesClient();
@@ -1593,7 +1671,7 @@
             const curHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
             const curSlideKey = curHero ? (resolveHeroSlideTypeCodeClient(curHero) + "_" + curHero.id) : "";
             if (!curHero || curSlideKey !== slideKey) return;
-            if (document.getElementById("modalRoot")?.firstElementChild) return;
+            if (hasHeroBackgroundTeaserBlockingUiClient()) return;
             if (heroCurtainScrolledToCatalog || !isHeroStageAvailableForCurrentViewClient()) return;
             mountFn();
           };
@@ -1674,11 +1752,14 @@
           stopHeroBackgroundVideoTeaserClient();
           heroBgTeaserActiveSlideKey = slideKey;
         }
-        const previewDisabled = !immediateForeground && typeof trailerPreviewEnabled !== "undefined" && !trailerPreviewEnabled;
+        const previewDisabled = !immediateForeground && (
+          (typeof trailerPreviewEnabled !== "undefined" && !trailerPreviewEnabled) ||
+          Boolean(typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient())
+        );
         if (hero._trailerChecked) {
           syncHeroTrailerAvailabilityButtonClient(hero._hasEmbeddableTrailer ? "available" : "none", hero._trailerCount || 0);
         } else if (previewDisabled) {
-          // Wenn Hintergrund-Vorschau aus ist, KEINEN /details-Worker-Call bei jeder Slide-Rotation feuern –
+          // Wenn Hintergrund-Vorschau aus ist (oder Handy gerade einen TV steuert), KEINEN /details-Worker-Call bei jeder Slide-Rotation feuern –
           // Trailer-Button bleibt direkt klickbar und lädt bei Klick on-demand!
           syncHeroTrailerAvailabilityButtonClient("available", 1);
           return;
@@ -1687,7 +1768,7 @@
         }
         if (!immediateForeground) {
           if (typeof document !== "undefined" && document.hidden) return;
-          if (document.getElementById("modalRoot")?.firstElementChild) return;
+          if (hasHeroBackgroundTeaserBlockingUiClient()) return;
           if (heroCurtainScrolledToCatalog || (document.body && document.body.classList.contains("hero-scrolled-past"))) return;
         }
         if (heroBgTeaserTimer) {
@@ -1705,8 +1786,9 @@
           if (!curHero || curSlideKey !== slideKey) return;
           if (!immediateForeground) {
             if (typeof document !== "undefined" && document.hidden) return;
-            if (document.getElementById("modalRoot")?.firstElementChild) return;
+            if (hasHeroBackgroundTeaserBlockingUiClient()) return;
             if (heroCurtainScrolledToCatalog || !isHeroStageAvailableForCurrentViewClient()) return;
+            if (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient()) return;
           }
           const cands = await resolveHeroSlideTrailerCandidatesClient(curHero, heroType);
           if (reqSeq !== heroBgTeaserRequestSeq) return;
@@ -1769,6 +1851,7 @@
         stageEl.classList.add("is-trailer-foreground-mode", "is-cinema-starting");
         setHeroTrailerLoadingBadgeClient(false);
         syncHeroCinemaDockUiClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
 
         const candidates = (heroBgTeaserCandidates.length > 0 && heroBgTeaserCandidatesSlideKey === slideKey)
@@ -1780,20 +1863,18 @@
         if (!curHero || curSlideKey !== slideKey) return;
 
         if (candidates.length === 0) {
-          stageEl.classList.remove("is-cinema-starting");
+          stageEl.classList.remove("is-cinema-starting", "is-trailer-foreground-mode", "is-cinema-controls-idle");
           setHeroTrailerLoadingBadgeClient(false);
-          if (fromStageTap) {
-            syncHeroCinemaDockUiClient();
-            return;
-          }
-          stageEl.classList.remove("is-trailer-foreground-mode");
           syncHeroCinemaDockUiClient();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
           startHeroRotationTimer();
-          const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
-          const ytQ = encodeURIComponent((hero.title || hero.name || "") + " " + yearStr + " Trailer Deutsch");
-          showHudToast("ℹ️ Kein einbettbarer Trailer – öffne YouTube-Suche");
-          openExternalUrlSafe("https://www.youtube.com/results?search_query=" + ytQ);
+          if (!fromStageTap) {
+            const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
+            const ytQ = encodeURIComponent((hero.title || hero.name || "") + " " + yearStr + " Trailer Deutsch");
+            showHudToast("ℹ️ Kein einbettbarer Trailer – öffne YouTube-Suche");
+            openExternalUrlSafe("https://www.youtube.com/results?search_query=" + ytQ);
+          }
           return;
         }
         if (heroBgTeaserTimer) {
@@ -1849,6 +1930,7 @@
           mountHeroTrailerCandidateAtIndexClient(0, true, 0);
         }
         syncHeroCinemaDockUiClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         const focusBtn = document.getElementById("heroCinemaPlayBtn") || document.getElementById("heroCinemaModeBtn");
         if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(focusBtn, false);
@@ -1857,6 +1939,16 @@
 
       function exitHeroForegroundTrailerModeClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (heroCinemaDockIdleTimer) {
+          clearTimeout(heroCinemaDockIdleTimer);
+          heroCinemaDockIdleTimer = null;
+        }
+        if (heroSeekRippleTimer) {
+          clearTimeout(heroSeekRippleTimer);
+          heroSeekRippleTimer = null;
+        }
+        const heroRippleEl = document.getElementById("heroSeekRippleBadge");
+        if (heroRippleEl) heroRippleEl.classList.remove("visible", "is-left", "is-right", "is-center");
         cancelHeroCinemaEndcardCountdownClient(true);
         stopHeroCinemaLiveClockClient();
         if (typeof syncCinemaVolPopoverFocusStateClient === "function") {
@@ -2083,6 +2175,9 @@
         const nextSec = Math.max(0, Math.min(maxDur, (heroBgTeaserCurTime || 0) + Number(deltaSec || 0)));
         heroBgTeaserCurTime = nextSec;
         heroBgTeaserEnded = false;
+        if (typeof cancelHeroCinemaEndcardCountdownClient === "function") {
+          cancelHeroCinemaEndcardCountdownClient(true);
+        }
         if (heroBgTeaserDelayedPauseTimer) {
           clearTimeout(heroBgTeaserDelayedPauseTimer);
           heroBgTeaserDelayedPauseTimer = null;
@@ -2110,6 +2205,9 @@
         heroBgTeaserEnded = false;
         heroBgTeaserPaused = false;
         heroBgTeaserStoppedByUser = false;
+        if (typeof cancelHeroCinemaEndcardCountdownClient === "function") {
+          cancelHeroCinemaEndcardCountdownClient(true);
+        }
         if (heroBgTeaserDelayedPauseTimer) {
           clearTimeout(heroBgTeaserDelayedPauseTimer);
           heroBgTeaserDelayedPauseTimer = null;
@@ -2141,6 +2239,9 @@
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         if (!inpEl) return;
         heroBgTeaserScrubbing = true;
+        if (typeof cancelHeroCinemaEndcardCountdownClient === "function") {
+          cancelHeroCinemaEndcardCountdownClient(true);
+        }
         wakeHeroCinemaDockClient();
         heroBgTeaserChromeShieldRequired = true;
         const stageEl = document.getElementById("heroStageEl");
@@ -2171,6 +2272,9 @@
         heroBgTeaserCurTime = targetSec;
         heroBgTeaserScrubbing = false;
         heroBgTeaserEnded = false;
+        if (typeof cancelHeroCinemaEndcardCountdownClient === "function") {
+          cancelHeroCinemaEndcardCountdownClient(true);
+        }
         if (heroBgTeaserDelayedPauseTimer) {
           clearTimeout(heroBgTeaserDelayedPauseTimer);
           heroBgTeaserDelayedPauseTimer = null;
@@ -2322,9 +2426,20 @@
         }
       }
 
+      function cleanupHeroStageOnLeaveDiscoverClient() {
+        stopHeroRotationTimer();
+        if (typeof stopHeroBackgroundVideoTeaserClient === "function") {
+          stopHeroBackgroundVideoTeaserClient();
+        }
+        if (typeof syncHeroExpandedBodyClass === "function") {
+          syncHeroExpandedBodyClass();
+        }
+      }
+
       function startHeroRotationTimer() {
         stopHeroRotationTimer();
         if (typeof document !== "undefined" && document.hidden) return;
+        if (state && state.currentView && state.currentView !== "discover") return;
         const isEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         if (isEffHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
@@ -2333,11 +2448,22 @@
         heroRotationTimer = setInterval(() => {
           if (typeof document !== "undefined" && document.hidden) return;
           if (typeof window !== "undefined" && window._tmaAppDeactivated) return;
+          if ((state && state.currentView && state.currentView !== "discover") || !document.getElementById("heroBannerSlot")) {
+            stopHeroRotationTimer();
+            return;
+          }
           if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
           if (
             document.getElementById("modalRoot")?.firstElementChild ||
             document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("customDialogRoot")?.firstElementChild
+            document.getElementById("customDialogRoot")?.firstElementChild ||
+            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+            (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) ||
+            (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) ||
+            document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open") ||
+            document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
+            (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient())
           ) {
             return;
           }
@@ -2414,8 +2540,10 @@
           } else {
             try { localStorage.setItem("tma_hero_hidden", "0"); } catch (e) {}
             syncHeroExpandedBodyClass();
+            if (!curtainEl) {
+              updateHeroBannerDomOnly(true);
+            }
             animateHeroCatalogSnapScrollClient(0);
-            updateHeroBannerDomOnly(!curtainEl);
           }
           return;
         }
@@ -2427,9 +2555,14 @@
         state.heroHidden = typeof forceHide === "boolean" ? forceHide : !state.heroHidden;
         state.heroActionsEngaged = false;
         if (state.heroHidden) {
+          if (heroBannerInitAmbiTimer) { clearTimeout(heroBannerInitAmbiTimer); heroBannerInitAmbiTimer = null; }
+          if (heroBannerInitTeaserTimer) { clearTimeout(heroBannerInitTeaserTimer); heroBannerInitTeaserTimer = null; }
           stopHeroBackgroundVideoTeaserClient();
           heroCurtainScrolledToCatalog = true;
           heroCurrentZone = 1;
+          if (typeof unlockCatalogCoversLoadingClient === "function") {
+            unlockCatalogCoversLoadingClient(true);
+          }
         }
         if (!state.heroHidden) {
           heroCurtainScrolledToCatalog = false;
@@ -2471,7 +2604,7 @@
         startHeroRotationTimer();
         const allowToggleAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (state.sidebarOpen) {
-          renderFilterSidebarContent(false);
+          renderFilterSidebarContent(false, { subPanelOnly: true });
           const sbHeroBtn = document.getElementById("sidebarHeroToggleBtn");
           if (allowToggleAutoFocus && sbHeroBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbHeroBtn, false);
         }
@@ -2484,6 +2617,9 @@
             if (allowToggleAutoFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
           }
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
         if (state.heroHidden) {
           showHudToast("Hero-Slider dauerhaft eingeklappt");
         } else {
@@ -2493,6 +2629,12 @@
           const hideBtn = document.getElementById("heroHideBtn");
           if (allowToggleAutoFocus && hideBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(hideBtn, false);
+          } else if (state.heroHidden && typeof currentSpatialEl !== "undefined" && currentSpatialEl) {
+            const heroSlotEl = document.getElementById("heroBannerSlot");
+            if (heroSlotEl && heroSlotEl.contains(currentSpatialEl)) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
           }
         }
       }
@@ -2504,10 +2646,27 @@
 
       let lastHeroSwipeGestureHandledAt = 0;
 
+      function isHeroForegroundTrailerModeActiveClient() {
+        return Boolean(document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode"));
+      }
+
+      function hasHeroSwipeBlockingOverlayClient() {
+        return Boolean(
+          document.getElementById("modalRoot")?.firstElementChild ||
+          document.getElementById("lightboxRoot")?.firstElementChild ||
+          document.getElementById("customDialogRoot")?.firstElementChild ||
+          document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+          document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+          (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) ||
+          (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient())
+        );
+      }
+
       window.__tmaHandleHeroSwipe = function(direction, opts) {
         const nowPerf = performance.now();
         if (nowPerf < heroBounceLockUntil && !(opts && opts.bounceLock)) return;
         if (nowPerf - lastHeroSwipeGestureHandledAt < 210) return;
+        if (hasHeroSwipeBlockingOverlayClient() || isHeroForegroundTrailerModeActiveClient()) return;
         lastHeroSwipeGestureHandledAt = nowPerf;
         if (direction === "up") {
           triggerHeroSwipeUpCollapseClient(opts);
@@ -2516,10 +2675,11 @@
           if (heroCurtainScrolledToCatalog || (window.scrollY || window.pageYOffset || 0) > 10) {
             animateHeroCatalogSnapScrollClient(0, opts);
           }
-        } else if (direction === "left") {
-          setHeroSlideIndex(state.heroIndex + 1);
-        } else if (direction === "right") {
-          setHeroSlideIndex(state.heroIndex - 1);
+        } else if (direction === "left" || direction === "right") {
+          const isEffHiddenSwipe = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+          if (!isHeroStageAvailableForCurrentViewClient() || isEffHiddenSwipe || heroCurtainScrolledToCatalog) return;
+          if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
+          setHeroSlideIndex(direction === "left" ? (state.heroIndex + 1) : (state.heroIndex - 1));
         }
       };
 
@@ -2567,7 +2727,7 @@
       function onHeroMouseDown(ev) {
         if (!ev || ev.button !== 0) return;
         if (performance.now() < heroBounceLockUntil) return;
-        if (isHeroInteractiveControlTargetClient(ev.target)) {
+        if (isHeroForegroundTrailerModeActiveClient() || isHeroInteractiveControlTargetClient(ev.target)) {
           heroMouseDragActive = false;
           heroMouseStartTarget = null;
           return;
@@ -2718,14 +2878,14 @@
       }
 
       function onHeroTouchStart(ev) {
-        if (performance.now() < heroBounceLockUntil) {
+        if (performance.now() < heroBounceLockUntil || isHeroForegroundTrailerModeActiveClient()) {
           heroTouchStartX = 0;
           heroTouchStartY = 0;
           heroTouchDraggingUp = false;
           return;
         }
         const el = resolveHeroEventTargetElementClient(ev.target);
-        if (el && el.closest(".expandable-desc-box.is-expanded")) {
+        if ((el && el.closest(".expandable-desc-box.is-expanded")) || isHeroInteractiveControlTargetClient(ev.target)) {
           heroTouchStartX = 0;
           heroTouchStartY = 0;
           heroTouchDraggingUp = false;
@@ -2744,10 +2904,11 @@
         }
       }
       function onHeroTouchMove(ev) {
-        if (window.__tpRandomPullActive) {
+        if (window.__tpRandomPullActive || isHeroForegroundTrailerModeActiveClient()) {
           heroTouchStartX = 0;
           heroTouchStartY = 0;
           heroTouchDraggingUp = false;
+          setHeroRubberBandOffsetClient(0);
           return;
         }
         const el = resolveHeroEventTargetElementClient(ev.target);
@@ -2813,7 +2974,7 @@
         }
       }
       function onHeroTouchEnd(ev) {
-        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) {
+        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320) || isHeroForegroundTrailerModeActiveClient()) {
           heroTouchStartX = 0;
           heroTouchStartY = 0;
           heroTouchDraggingUp = false;
@@ -2886,13 +3047,17 @@
         const isTvMode = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
         const isCompactMobile = typeof window !== "undefined" && (window.innerWidth || 1024) <= 640;
         const bpSize = (isTvMode || isCompactMobile) ? "w780" : "w1280";
-        const ext = String(item.external_poster_url || item.poster || "").trim();
-        const rawBp = String(item.backdrop_path || item.poster_path || "").trim();
+        const rawBp = typeof pickTmdbBackdropRawClient === "function"
+          ? pickTmdbBackdropRawClient(item)
+          : String(item.backdrop_path || item.backdrop || item.backdrop_url || "").trim();
+        const rawP = typeof pickTmdbPosterRawClient === "function"
+          ? pickTmdbPosterRawClient(item)
+          : String(item.poster_path || item.poster || item.poster_url || item.external_poster_url || "").trim();
         if (typeof resolvePosterUrlClient === "function") {
-          return resolvePosterUrlClient(rawBp, bpSize, ext);
+          return resolvePosterUrlClient(rawBp || rawP, bpSize, rawP);
         }
-        if (!rawBp && !ext) return "";
-        const pick = rawBp || ext;
+        const pick = rawBp || rawP;
+        if (!pick) return "";
         if (pick.startsWith("https://")) return pick;
         if (pick.startsWith("http://")) return "https://" + pick.slice(7);
         return "https://image.tmdb.org/t/p/" + bpSize + (pick.startsWith("/") ? pick : ("/" + pick));
@@ -2904,16 +3069,20 @@
         const isCompactMobile = typeof window !== "undefined" && (window.innerWidth || 1024) <= 640;
         let sz = size || "w342";
         if ((isTvMode || isCompactMobile) && sz === "w780") sz = "w500";
-        const ext = String(item.external_poster_url || item.poster || "").trim();
-        const rawP = String(item.poster_path || item.backdrop_path || "").trim();
+        const rawP = typeof pickTmdbPosterRawClient === "function"
+          ? pickTmdbPosterRawClient(item)
+          : String(item.poster_path || item.poster || item.poster_url || item.external_poster_url || "").trim();
+        const rawBp = typeof pickTmdbBackdropRawClient === "function"
+          ? pickTmdbBackdropRawClient(item)
+          : String(item.backdrop_path || item.backdrop || item.backdrop_url || "").trim();
         if (typeof resolvePosterUrlClient === "function") {
-          return resolvePosterUrlClient(rawP, sz, ext);
+          return resolvePosterUrlClient(rawP || rawBp, sz, rawBp);
         }
-        if (ext && ext.startsWith("https://")) return ext;
-        if (!rawP) return "";
-        if (rawP.startsWith("https://")) return rawP;
-        if (rawP.startsWith("http://")) return "https://" + rawP.slice(7);
-        return "https://image.tmdb.org/t/p/" + sz + (rawP.startsWith("/") ? rawP : ("/" + rawP));
+        const pick = rawP || rawBp;
+        if (!pick) return "";
+        if (pick.startsWith("https://")) return pick;
+        if (pick.startsWith("http://")) return "https://" + pick.slice(7);
+        return "https://image.tmdb.org/t/p/" + sz + (pick.startsWith("/") ? pick : ("/" + pick));
       }
 
       function verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl) {
@@ -2925,7 +3094,7 @@
           const safeCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(healedUrl) : healedUrl;
           if (!safeCss) return;
           const curSlide = Array.isArray(state.heroSlides) ? state.heroSlides[state.heroIndex] : null;
-          if (!curSlide || String(curSlide.id) !== String(hero.id)) return;
+          if (!curSlide || String(curSlide.id) !== String(hero.id) || resolveHeroSlideTypeCodeClient(curSlide) !== tc) return;
           const activeL = document.querySelector("#heroStageEl .hero-backdrop-layer.active-layer") || document.getElementById("heroBackdropLayerA");
           if (activeL) {
             activeL.style.setProperty("--hero-bg-landscape", "url('" + safeCss + "')");
@@ -2937,16 +3106,22 @@
             ambiEl.style.setProperty("--hero-bg-portrait", "url('" + safeCss + "')");
           }
         };
-        const isOfflineZeroWorkerHeal = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+        const isOfflineZeroWorkerHeal = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+        const hasLocalTmdbCoverHeal = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        const canCoverHealClient = !isOfflineZeroWorkerHeal || hasLocalTmdbCoverHeal;
         const title = String(hero.title || hero.name || "").trim();
         const year = String(hero.release_date || hero.first_air_date || "").slice(0, 4);
         const primaryUrl = backdropUrl || posterUrl;
         if (!primaryUrl) {
-          if (isOfflineZeroWorkerHeal) return;
+          if (!canCoverHealClient) return;
           requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: "" }).then(applyHealedToHero);
           return;
         }
-        if (isOfflineZeroWorkerHeal && (!posterUrl || posterUrl === primaryUrl)) return;
+        if (!canCoverHealClient && (!posterUrl || posterUrl === primaryUrl)) return;
         if (!window._probedHeroCoverSet) window._probedHeroCoverSet = new Set();
         if (window._probedHeroCoverSet.has(heroKey + "|" + primaryUrl)) return;
         window._probedHeroCoverSet.add(heroKey + "|" + primaryUrl);
@@ -2961,7 +3136,7 @@
             fbProbe.referrerPolicy = "no-referrer";
             fbProbe.onload = () => applyHealedToHero(posterUrl);
             fbProbe.onerror = () => {
-              if (!isOfflineZeroWorkerHeal) {
+              if (canCoverHealClient) {
                 requestServerCoverHealClient(tc, hero.id, { title, year, size: "w780", brokenUrl: primaryUrl }).then(applyHealedToHero);
               }
             };
@@ -3015,11 +3190,19 @@
         return _heroAmbilightCtx;
       }
 
-      function applyDynamicHeroAmbilightClient(backdropUrl) {
+      let heroBannerInitAmbiTimer = null;
+      let heroBannerInitTeaserTimer = null;
+
+      function normalizeHeroAmbilightCacheKeyClient(backdropUrl) {
+        if (!backdropUrl) return "";
+        return String(backdropUrl).replace(/\\/t\\/p\\/(?:w1280|w780|original)\\//i, "/t/p/w300/");
+      }
+
+      function applyDynamicHeroAmbilightClient(backdropUrl, scope = "auto") {
         if (!backdropUrl) return;
         if (document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")) return;
         const reqSeq = ++_heroAmbilightReqSeq;
-        const sampleUrl = String(backdropUrl).replace(/\\/t\\/p\\/(?:w1280|w780|original)\\//i, "/t/p/w300/");
+        const sampleUrl = normalizeHeroAmbilightCacheKeyClient(backdropUrl);
         const setAmbiVarsIfChanged = (el, pal) => {
           if (!el || !el.style) return;
           if (el.style.getPropertyValue("--ambi-1") !== pal.c1) el.style.setProperty("--ambi-1", pal.c1);
@@ -3028,18 +3211,21 @@
         };
         const applyPalette = (pal) => {
           if (!pal) return;
+          const detailStage = document.getElementById("detailHeroStageEl");
+          const isHeroBlockedByDetail = scope === "hero" && Boolean(detailStage);
           const nextSig = pal.c1 + "|" + pal.c2 + "|" + pal.c3;
-          if (document.body && _lastAppliedBodyAmbiSig !== nextSig) {
+          if (document.body && !isHeroBlockedByDetail && _lastAppliedBodyAmbiSig !== nextSig) {
             _lastAppliedBodyAmbiSig = nextSig;
             setAmbiVarsIfChanged(document.body, pal);
           }
-          const target = document.getElementById("heroStageWrapEl") || document.querySelector(".hero-stage-wrap");
-          if (target) {
-            setAmbiVarsIfChanged(target, pal);
-            target.classList.toggle("hero-bright-backdrop", Boolean(pal.isBrightLeft));
+          if (scope !== "detail") {
+            const target = document.getElementById("heroStageWrapEl") || document.querySelector(".hero-stage-wrap");
+            if (target) {
+              setAmbiVarsIfChanged(target, pal);
+              target.classList.toggle("hero-bright-backdrop", Boolean(pal.isBrightLeft));
+            }
           }
-          const detailStage = document.getElementById("detailHeroStageEl");
-          if (detailStage) {
+          if (scope !== "hero" && detailStage) {
             setAmbiVarsIfChanged(detailStage, pal);
             detailStage.classList.toggle("hero-bright-backdrop", Boolean(pal.isBrightLeft));
           }
@@ -3316,6 +3502,7 @@
           try {
             const img = new Image();
             img.decoding = "async";
+            img.referrerPolicy = "no-referrer";
             img.onload = () => {
               clearTimeout(timer);
               if (typeof img.decode === "function") {
@@ -3356,10 +3543,41 @@
         const altText = esc(imgEl.getAttribute("alt") || "Titel");
         const wrap = imgEl.closest ? imgEl.closest(".cinema-clear-logo-wrap") : imgEl.parentElement;
         if (wrap) {
-          wrap.outerHTML =
-            '<div id="heroTitleMarqueeWrap" class="inline-marquee-wrap" data-marquee-always="1">' +
-              '<span id="heroTitleTextEl" class="inline-marquee-text hero-title-text">' + altText + '</span>' +
-            '</div>';
+          const isInsideHeroTitle = Boolean(wrap.closest && wrap.closest("#heroTitleBoxEl"));
+          const fb = wrap.querySelector(".cinema-clear-logo-fallback-title");
+          if (fb) {
+            try { imgEl.remove(); } catch (_e) { if (imgEl.parentNode) imgEl.parentNode.removeChild(imgEl); }
+            wrap.classList.remove("is-logo-loading", "is-logo-ready");
+            fb.style.removeProperty("display");
+            if (isInsideHeroTitle && !document.getElementById("heroTitleMarqueeWrap")) {
+              fb.id = "heroTitleMarqueeWrap";
+              const txtSpan = fb.querySelector(".hero-title-text");
+              if (txtSpan && !document.getElementById("heroTitleTextEl")) {
+                txtSpan.id = "heroTitleTextEl";
+              }
+            }
+            if (typeof window.refreshModalAndEpisodeMarquees === "function") {
+              window.refreshModalAndEpisodeMarquees(wrap);
+            }
+          } else {
+            const clickAttr = wrap.getAttribute("onclick");
+            const titleAttr = wrap.getAttribute("title");
+            const styleAttr = wrap.getAttribute("style");
+            const extraAttrs =
+              (clickAttr ? (' onclick="' + esc(clickAttr) + '"') : '') +
+              (titleAttr ? (' title="' + esc(titleAttr) + '"') : '') +
+              (styleAttr ? (' style="' + esc(styleAttr) + '"') : '');
+            const idWrapAttr = isInsideHeroTitle ? ' id="heroTitleMarqueeWrap"' : '';
+            const idTextAttr = isInsideHeroTitle ? ' id="heroTitleTextEl"' : '';
+            const parentEl = wrap.parentElement;
+            wrap.outerHTML =
+              '<div' + idWrapAttr + ' class="inline-marquee-wrap" data-marquee-always="1"' + extraAttrs + '>' +
+                '<span' + idTextAttr + ' class="inline-marquee-text hero-title-text">' + altText + '</span>' +
+              '</div>';
+            if (parentEl && typeof window.refreshModalAndEpisodeMarquees === "function") {
+              window.refreshModalAndEpisodeMarquees(parentEl);
+            }
+          }
         }
       }
 
@@ -3395,7 +3613,7 @@
           const ready = await preloadClearLogoBitmapClient(lp);
           if (ready) {
             const activeHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-            if (activeHero && String(activeHero.id) === String(hero.id)) {
+            if (activeHero && String(activeHero.id) === String(hero.id) && resolveHeroSlideTypeCodeClient(activeHero) === normType) {
               const heroTitleBox = document.getElementById("heroTitleBoxEl");
               if (heroTitleBox) {
                 heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(hero.title || hero.name || "", lp);
@@ -3410,7 +3628,12 @@
         if (clientClearLogoFetchPromises.has(key)) {
           return clientClearLogoFetchPromises.get(key);
         }
-        const isOfflineZeroWorkerLogo = Boolean(typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment());
+        const isOfflineZeroWorkerLogo = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient())
+        );
         const isV1OnlyModeLogo = Boolean(state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode));
         const hasLocalTmdbLogo = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if ((isOfflineZeroWorkerLogo || isV1OnlyModeLogo) && !hasLocalTmdbLogo) {
@@ -3447,7 +3670,7 @@
             const ready = await preloadClearLogoBitmapClient(fetchedLp);
             if (!ready) return "";
             const activeHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-            if (activeHero && String(activeHero.id) === String(hero.id)) {
+            if (activeHero && String(activeHero.id) === String(hero.id) && resolveHeroSlideTypeCodeClient(activeHero) === normType) {
               const heroTitleBox = document.getElementById("heroTitleBoxEl");
               if (heroTitleBox) {
                 heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(hero.title || hero.name || "", fetchedLp);
@@ -3472,9 +3695,7 @@
         const slideByKey = new Map();
         state.heroSlides.forEach((sl) => {
           if (!sl || !sl.id || Number(sl.id) >= 8000000) return;
-          const slType = (sl.typeCode === "m" || sl.media_type === "movie")
-            ? "m"
-            : ((sl.typeCode === "s" || sl.media_type === "tv" || sl.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+          const slType = resolveHeroSlideTypeCodeClient(sl);
           const key = slType + "_" + Number(sl.id);
           slideByKey.set(key, sl);
           const existingLp = String(sl.logo_path || "").trim() || (clientClearLogoCache.has(key) ? String(clientClearLogoCache.get(key) || "").trim() : "");
@@ -3488,6 +3709,7 @@
         });
         const isOfflineOrV1Logos = Boolean(
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
           window._tpLastWorkerOffline ||
           (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
           (state && (state.isSearchMode ? state._v1OnlySearchMode : state._v1OnlyDiscoverMode))
@@ -3506,10 +3728,11 @@
           const sl = slideByKey.get(key);
           if (sl) sl.logo_path = fetchedLp;
           if (fetchedLp) {
+            const keyType = String(key || "").startsWith("s_") ? "s" : "m";
             preloadClearLogoBitmapClient(fetchedLp).then((ready) => {
               if (!ready || !sl) return;
               const curActive = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
-              if (curActive && String(curActive.id) === String(sl.id)) {
+              if (curActive && String(curActive.id) === String(sl.id) && resolveHeroSlideTypeCodeClient(curActive) === keyType) {
                 const heroTitleBox = document.getElementById("heroTitleBoxEl");
                 if (heroTitleBox) {
                   heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(sl.title || sl.name || "", fetchedLp);
@@ -3623,7 +3846,7 @@
         if (state.isSearchMode && (!Array.isArray(state.items) || state.items.length < 2)) return "";
         const hero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
         if (!hero) return "";
-        const heroType = (hero.typeCode === "m" || hero.media_type === "movie") ? "m" : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+        const heroType = resolveHeroSlideTypeCodeClient(hero);
         const isMovie = heroType === "m";
         const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
         const voteStr = hero.vote_average ? hero.vote_average.toFixed(1) : "–";
@@ -3634,7 +3857,11 @@
         const skipAmbilightHeroInit = isTvDeviceHeroInit || Boolean(document.body && document.body.dataset && document.body.dataset.perf === "lite");
         const isDesktopLandscapeHeroInit = isTvDeviceHeroInit || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
         const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
-        const hasRealBackdropInit = Boolean(String(hero.backdrop_path || "").trim());
+        const hasRealBackdropInit = Boolean(
+          typeof pickTmdbBackdropRawClient === "function"
+            ? pickTmdbBackdropRawClient(hero)
+            : String(hero.backdrop_path || hero.backdrop || hero.backdrop_url || "").trim()
+        );
         const posterUrl = (isDesktopLandscapeHeroInit && hasRealBackdropInit && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
         const heroCardKey = heroType + "_" + hero.id;
         const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
@@ -3642,13 +3869,27 @@
           : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
         const isHeroEffHiddenBuild = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         const isHeroCollapsedInit = Boolean(isHeroEffHiddenBuild || heroCurtainScrolledToCatalog);
-        const cachedAmbi = (!skipAmbilightHeroInit && backdropUrl && heroAmbilightColorCache.has(backdropUrl))
-          ? heroAmbilightColorCache.get(backdropUrl)
+        const ambiCacheKey = normalizeHeroAmbilightCacheKeyClient(backdropUrl);
+        const cachedAmbi = (!skipAmbilightHeroInit && ambiCacheKey && heroAmbilightColorCache.has(ambiCacheKey))
+          ? heroAmbilightColorCache.get(ambiCacheKey)
           : null;
+        if (heroBannerInitAmbiTimer) {
+          clearTimeout(heroBannerInitAmbiTimer);
+          heroBannerInitAmbiTimer = null;
+        }
+        if (heroBannerInitTeaserTimer) {
+          clearTimeout(heroBannerInitTeaserTimer);
+          heroBannerInitTeaserTimer = null;
+        }
         if (!skipAmbilightHeroInit) {
           if (!isHeroCollapsedInit && backdropUrl && !cachedAmbi) {
-            setTimeout(() => applyDynamicHeroAmbilightClient(backdropUrl), 25);
-          } else if (cachedAmbi && document.body) {
+            heroBannerInitAmbiTimer = setTimeout(() => {
+              heroBannerInitAmbiTimer = null;
+              const isHiddenStill = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+              if (isHiddenStill || heroCurtainScrolledToCatalog) return;
+              applyDynamicHeroAmbilightClient(backdropUrl, "hero");
+            }, 25);
+          } else if (cachedAmbi && document.body && !document.getElementById("detailHeroStageEl")) {
             document.body.style.setProperty("--ambi-1", cachedAmbi.c1);
             document.body.style.setProperty("--ambi-2", cachedAmbi.c2);
             document.body.style.setProperty("--ambi-3", cachedAmbi.c3);
@@ -3657,8 +3898,7 @@
         const ambiStyleVars = (!skipAmbilightHeroInit && cachedAmbi)
           ? ('--ambi-1:' + cachedAmbi.c1 + ';--ambi-2:' + cachedAmbi.c2 + ';--ambi-3:' + cachedAmbi.c3 + ';')
           : '';
-        const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
-        const posterFallbackClass = hasRealBackdrop ? "" : " is-poster-fallback";
+        const posterFallbackClass = hasRealBackdropInit ? "" : " is-poster-fallback";
         const brightClass = (!skipAmbilightHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
         const collapsedClass = isHeroCollapsedInit ? ' is-collapsed' : '';
         const layerAStyle = (backdropUrl ? ('--hero-bg-landscape:url(' + esc(backdropUrl) + ');') : '--hero-bg-landscape:none;') +
@@ -3692,9 +3932,16 @@
               if (heroDescNow) syncExpandableDescriptionsOverflowClient(heroDescNow);
             }).catch(() => {});
           }
-          setTimeout(() => {
+          const scheduledHeroId = String(hero.id);
+          const scheduledHeroType = heroType;
+          heroBannerInitTeaserTimer = setTimeout(() => {
+            heroBannerInitTeaserTimer = null;
+            const isHiddenStill = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+            if (isHiddenStill || heroCurtainScrolledToCatalog) return;
+            const curActive = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
+            if (!curActive || String(curActive.id) !== scheduledHeroId || resolveHeroSlideTypeCodeClient(curActive) !== scheduledHeroType) return;
             scheduleHeroBackgroundVideoTeaserClient(false);
-            verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
+            verifyAndSelfHealHeroStageCoverClient(curActive, scheduledHeroType, backdropUrl, posterUrl);
           }, 60);
         }
 
@@ -3775,11 +4022,11 @@
 
       function resolveHeroSlideV1PlayInfoClient(hero, heroType) {
         if (!hero || !hero.id) return null;
-        const cleanType = (hero.typeCode === "m" || hero.media_type === "movie")
+        const cleanType = (hero.typeCode === "m" || hero.media_type === "movie" || hero.media_type === "m")
           ? "m"
-          : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s")
+          : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s" || (hero.first_air_date && !hero.release_date))
               ? "s"
-              : (heroType === "s" ? "s" : "m"));
+              : (heroType === "s" ? "s" : (heroType === "m" ? "m" : resolveHeroSlideTypeCodeClient(hero))));
         const cleanId = Number(hero.id || hero.tmdb_id || 0);
         if (!cleanId) return null;
         const v1Lookup = typeof window.lookupTelePortV1CatalogEntryClient === "function"
@@ -3877,7 +4124,7 @@
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
         const hero = (state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0])) || null;
         if (!hero || !hero.id) return;
-        const heroType = (hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s" || (!hero.typeCode && !hero.media_type && state.type === "s")) ? "s" : "m";
+        const heroType = resolveHeroSlideTypeCodeClient(hero);
         const playInfo = resolveHeroSlideV1PlayInfoClient(hero, heroType);
         if (!playInfo) {
           enterHeroForegroundTrailerModeClient(ev, false);
@@ -3889,8 +4136,12 @@
           openDetails(playInfo.typeCode, playInfo.tmdbId);
           return;
         }
-        const posterRaw = String(hero.poster_path || hero.poster || "");
-        const backdropRaw = String(hero.backdrop_path || hero.backdrop || "");
+        const posterRaw = typeof pickTmdbPosterRawClient === "function"
+          ? pickTmdbPosterRawClient(hero)
+          : String(hero.poster_path || hero.poster || hero.poster_url || hero.external_poster_url || "");
+        const backdropRaw = typeof pickTmdbBackdropRawClient === "function"
+          ? pickTmdbBackdropRawClient(hero)
+          : String(hero.backdrop_path || hero.backdrop || hero.backdrop_url || "");
         if (playInfo.typeCode === "m") {
           requestTelegramStream("tpv1:" + playInfo.mediaId, playInfo.title, hero.vipQuality || "auto", {
             useTelePortV1Sources: true,
@@ -3939,11 +4190,17 @@
         const layerA = document.getElementById("heroBackdropLayerA");
         const layerB = document.getElementById("heroBackdropLayerB");
 
+        const existingDotsCount = container.querySelectorAll(".hero-dot").length;
+        const expectedDotsCount = state.heroSlides.length > 1 ? state.heroSlides.length : 0;
+        const dotsCountMatches = existingDotsCount === expectedDotsCount;
+
         // Butterweicher 0,5s In-Place Crossfade & Tiefen-Gleiten (ohne Zittern) + dynamisches Ambilight-Update + Hochkant-Cover
-        if (!forceFullRebuild && state.heroSlides.length > 0 && (!state.isSearchMode || (Array.isArray(state.items) && state.items.length >= 2)) && existingStage && layerA && layerB) {
+        if (!forceFullRebuild && dotsCountMatches && state.heroSlides.length > 0 && (!state.isSearchMode || (Array.isArray(state.items) && state.items.length >= 2)) && existingStage && layerA && layerB) {
           const hero = state.heroSlides[state.heroIndex] || state.heroSlides[0];
           if (hero) {
-            const heroType = (hero.typeCode === "m" || hero.media_type === "movie") ? "m" : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+            if (heroBannerInitAmbiTimer) { clearTimeout(heroBannerInitAmbiTimer); heroBannerInitAmbiTimer = null; }
+            if (heroBannerInitTeaserTimer) { clearTimeout(heroBannerInitTeaserTimer); heroBannerInitTeaserTimer = null; }
+            const heroType = resolveHeroSlideTypeCodeClient(hero);
             const isMovie = heroType === "m";
             const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
             const voteStr = hero.vote_average ? hero.vote_average.toFixed(1) : "–";
@@ -3954,7 +4211,11 @@
             const skipAmbilightHero = isTvDeviceHero || Boolean(document.body && document.body.dataset && document.body.dataset.perf === "lite");
             const isDesktopLandscapeHero = isTvDeviceHero || ((window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768));
             const backdropUrl = resolveHeroSlideBackdropUrlClient(hero);
-            const hasRealBackdrop = Boolean(String(hero.backdrop_path || "").trim());
+            const hasRealBackdrop = Boolean(
+              typeof pickTmdbBackdropRawClient === "function"
+                ? pickTmdbBackdropRawClient(hero)
+                : String(hero.backdrop_path || hero.backdrop || hero.backdrop_url || "").trim()
+            );
             const posterUrl = (isDesktopLandscapeHero && hasRealBackdrop && backdropUrl) ? "" : (resolveHeroSlidePosterUrlClient(hero, "w780") || backdropUrl);
             const heroCardKey = heroType + "_" + hero.id;
             const isHeroSaved = typeof isMediaSavedInWatchlistClient === "function"
@@ -3970,7 +4231,7 @@
                 else ambiEl.style.removeProperty("--hero-bg-portrait");
               }
               if (backdropUrl) {
-                applyDynamicHeroAmbilightClient(backdropUrl);
+                applyDynamicHeroAmbilightClient(backdropUrl, "hero");
               }
             }
             const activeLayer = layerA.classList.contains("active-layer") ? layerA : layerB;
@@ -4094,12 +4355,22 @@
             const nextArr = document.getElementById("heroNextArrowBtn");
             if (nextArr) nextArr.setAttribute("onclick", "setHeroSlideIndex(" + (state.heroIndex + 1) + ")");
 
+            const heroEndTitleEl = document.getElementById("heroCinemaEndTitle");
+            if (heroEndTitleEl) {
+              heroEndTitleEl.textContent = heroTitleRaw;
+            }
             // 3. Minimalistische Punktleiste + 7s-Fortschrittsbalken aktualisieren (nur beim aktiven Dot Reflow auslösen!)
             const allDots = container.querySelectorAll(".hero-dot");
             let activeDotFill = null;
             allDots.forEach((btn, idx) => {
               const isAct = idx === state.heroIndex;
               btn.classList.toggle("active", isAct);
+              const slObj = state.heroSlides[idx];
+              if (slObj) {
+                const slTitle = String(slObj.title || slObj.name || "");
+                btn.setAttribute("aria-label", "Highlight " + (idx + 1) + ": " + slTitle);
+                btn.setAttribute("title", (idx + 1) + ". " + slTitle);
+              }
               const fill = btn.querySelector(".hero-thumb-progress-fill");
               if (fill) {
                 if (isAct) {
@@ -4150,7 +4421,13 @@
           }
         }
 
-        container.innerHTML = buildHeroBannerInnerHtml();
+        const rebuiltHeroHtml = buildHeroBannerInnerHtml();
+        container.innerHTML = rebuiltHeroHtml;
+        if (!rebuiltHeroHtml) {
+          if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+          if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
+          syncHeroExpandedBodyClass();
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -4160,21 +4437,19 @@
           heroCurtainScrolledToCatalog
         );
         if (curHero && !isHeroCollapsedRebuild) {
-          const curHeroType = (curHero.typeCode === "m" || curHero.media_type === "movie") ? "m" : ((curHero.typeCode === "s" || curHero.media_type === "tv" || curHero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+          const curHeroType = resolveHeroSlideTypeCodeClient(curHero);
           const skipAmbiRebuild = Boolean(
             document.body &&
             document.body.dataset &&
             (document.body.dataset.device === "tv" || document.body.dataset.perf === "lite")
           );
           if (!skipAmbiRebuild) {
-            applyDynamicHeroAmbilightClient(resolveHeroSlideBackdropUrlClient(curHero));
+            if (heroBannerInitAmbiTimer) { clearTimeout(heroBannerInitAmbiTimer); heroBannerInitAmbiTimer = null; }
+            applyDynamicHeroAmbilightClient(resolveHeroSlideBackdropUrlClient(curHero), "hero");
           }
           ensureHeroSlideClearLogoClient(curHero, curHeroType);
         }
         syncHeroSearchPlaceholderAndToggleBtnClient();
-        if (!isHeroCollapsedRebuild) {
-          scheduleHeroBackgroundVideoTeaserClient(false);
-        }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
           setTimeout(() => window.refreshModalAndEpisodeMarquees(container), 40);
         }
@@ -4292,14 +4567,15 @@
         const s = state.settings || {};
         let count = 0;
         const incGenresArr = Array.isArray(s.includedGenres) ? s.includedGenres : [];
+        const incGenresNormSet = new Set(incGenresArr.map(g => String(g || "").trim().toLowerCase()).filter(Boolean));
         if (state.genreId && String(state.genreId) !== "all") {
           const isMovie = state.type !== "s";
           const gMap = (state.genres && Object.keys(state.genres).length > 0)
             ? state.genres
             : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
           const matchEntry = Object.entries(gMap || {}).find(([, id]) => String(id) === String(state.genreId));
-          const headerGenreName = matchEntry ? matchEntry[0] : "";
-          if (!headerGenreName || !incGenresArr.includes(headerGenreName)) {
+          const headerGenreNameNorm = matchEntry ? String(matchEntry[0] || "").trim().toLowerCase() : "";
+          if (!headerGenreNameNorm || !incGenresNormSet.has(headerGenreNameNorm)) {
             count += 1;
           }
         }
@@ -4309,10 +4585,15 @@
         const addArr = (arr) => {
           if (Array.isArray(arr) && arr.length > 0) count += arr.length;
         };
+        const normPlatformCount = (arr) => {
+          if (!Array.isArray(arr) || arr.length === 0) return 0;
+          const normFn = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : (v) => String(v || "").trim().toLowerCase();
+          return new Set(arr.map(normFn).filter(Boolean)).size;
+        };
         addArr(incGenresArr);
         addArr(s.excludedGenres);
-        addArr(s.includedPlatforms);
-        addArr(s.excludedPlatforms);
+        count += normPlatformCount(s.includedPlatforms);
+        count += normPlatformCount(s.excludedPlatforms);
         addArr(s.includedEras);
         addArr(s.excludedEras);
         addArr(s.includedStudios);
@@ -4382,15 +4663,28 @@
           return;
         }
         triggerTmaHapticClient("selection");
+        const prevGenreId = String(state.genreId || "all");
         state.type = cleanType;
         state.genres = cleanType === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
         state.genreId = "all";
+        if (state.isSearchMode && state.searchQuery) {
+          state.searchScope = cleanType === "s" ? "series" : "movie";
+          const scopeSelEl = document.getElementById("searchScopeSelect");
+          if (scopeSelEl) scopeSelEl.value = state.searchScope;
+          if (prevGenreId !== "all" && state.settings && Array.isArray(state.settings.includedGenres) && state.settings.includedGenres.length > 0) {
+            state.settings.includedGenres = [];
+            try {
+              localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+            } catch (e) {}
+            syncTopBarFilterIndicatorsClient();
+          }
+        }
         updateMediaModeIndicatorDom();
         syncSearchGenreSelectDom();
         // Nach Typwechsel (Filme <-> Serien) direkt auf "Alle Genres" im neu gerenderten Menü springen
         focusActiveSearchGenreOverlayChipClient();
         if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
-          runSearch(false, null, null, false);
+          runSearch(false, state.searchQuery, state.searchScope, false);
         } else if (typeof loadDiscover === "function") {
           loadDiscover(cleanType, "all", state.mode || "trend", state.sort || "default", false, false);
         }
@@ -4450,6 +4744,12 @@
           }
           if (typeof closeRightMenuOverlayClient === "function") {
             closeRightMenuOverlayClient(null, false);
+          }
+          if (
+            typeof stopHeroBackgroundVideoTeaserClient === "function" &&
+            !(typeof isHeroForegroundTrailerModeActiveClient === "function" && isHeroForegroundTrailerModeActiveClient())
+          ) {
+            stopHeroBackgroundVideoTeaserClient();
           }
           const activeInpEl = document.activeElement;
           if (activeInpEl && activeInpEl !== document.body && typeof activeInpEl.blur === "function") {
@@ -4683,10 +4983,7 @@
         if (state.isSearchMode && state.searchQuery) {
           s.filtersActive = true;
           if (gName) {
-            if (!Array.isArray(s.includedGenres)) s.includedGenres = [];
-            if (!s.includedGenres.includes(gName)) {
-              s.includedGenres = [gName];
-            }
+            s.includedGenres = [gName];
           } else {
             s.includedGenres = [];
           }
@@ -5335,9 +5632,14 @@
         const s = (state && state.settings) ? state.settings : {};
         if (s.onlyVipStreams) parts.push("VIP");
 
-        const incPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
+        const rawIncPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
+        const normPlat = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : (v) => String(v || "").trim().toLowerCase();
+        const incPlatforms = Array.from(new Set(rawIncPlatforms.map(normPlat).filter(Boolean)));
         if (incPlatforms.length > 0) {
           const pLabels = incPlatforms.slice(0, 2).map((pid) => {
+            if (typeof getPlatformDisplayLabelClient === "function") {
+              return getPlatformDisplayLabelClient(pid);
+            }
             if (typeof PLATFORM_OPTIONS_CLIENT !== "undefined" && Array.isArray(PLATFORM_OPTIONS_CLIENT)) {
               const found = PLATFORM_OPTIONS_CLIENT.find((x) => x.id === pid);
               if (found && found.label) return found.label;

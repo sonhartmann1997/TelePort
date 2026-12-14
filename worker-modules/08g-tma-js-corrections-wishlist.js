@@ -31,6 +31,7 @@
           el.contains(currentSpatialEl)
         );
         if (el) el.innerHTML = "";
+        if (typeof epCorrSearchReqSeq === "number") epCorrSearchReqSeq++;
         activeEpisodeCorrectionState = null;
         activeMediaReportState = null;
         activeEpisodeStoryState = null;
@@ -261,6 +262,7 @@
         const st = activeEpisodeCorrectionState;
         if (!st) return;
         const mount = ensureSubModalMountClient();
+        const hadSpatialFocusInMount = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl));
         const epCodeOnly = st.typeCode === "s"
           ? ('S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode).padStart(2, '0'))
           : 'Film';
@@ -413,17 +415,17 @@
                     '<div>' +
                       '<label style="font-size:10.5px;color:var(--muted);display:block;margin-bottom:2px">Ziel-Staffel (0 = Special)</label>' +
                       '<div style="display:flex;gap:3px;align-items:center">' +
-                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkSeasonInp\\',-1,0,99)">−</button>' +
+                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkSeasonInp\\',-1,0,99)" title="Staffel -1" aria-label="Ziel-Staffel um 1 verringern">−</button>' +
                         '<input id="epCorrRelinkSeasonInp" class="tma-input" type="number" min="0" max="99" value="' + Number(st.targetSeason ?? st.season ?? 1) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" style="width:100%;padding:7px 4px;font-size:12px;font-weight:800;text-align:center" />' +
-                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkSeasonInp\\',1,0,99)">＋</button>' +
+                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkSeasonInp\\',1,0,99)" title="Staffel +1" aria-label="Ziel-Staffel um 1 erhöhen">＋</button>' +
                       '</div>' +
                     '</div>' +
                     '<div>' +
                       '<label style="font-size:10.5px;color:var(--muted);display:block;margin-bottom:2px">Ziel-Folge</label>' +
                       '<div style="display:flex;gap:3px;align-items:center">' +
-                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkEpisodeInp\\',-1,1,999)">−</button>' +
+                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkEpisodeInp\\',-1,1,999)" title="Folge -1" aria-label="Ziel-Folge um 1 verringern">−</button>' +
                         '<input id="epCorrRelinkEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + Number(st.targetEpisode || st.episode) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" style="width:100%;padding:7px 4px;font-size:12px;font-weight:800;text-align:center" />' +
-                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkEpisodeInp\\',1,1,999)">＋</button>' +
+                        '<button type="button" class="btn" style="padding:5px 7px;font-weight:900" onclick="stepEpisodeCorrectionNumberClient(\\'epCorrRelinkEpisodeInp\\',1,1,999)" title="Folge +1" aria-label="Ziel-Folge um 1 erhöhen">＋</button>' +
                       '</div>' +
                     '</div>' +
                   '</div>' +
@@ -451,9 +453,12 @@
             const initFocus = mount.querySelector(".season-tab-btn.active, .btn.blue, .btn.green, .tp-close-btn");
             if (initFocus) setTimeout(() => { if (initFocus.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
           }
+        } else if (hadSpatialFocusInMount) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
-          setTimeout(() => window.refreshModalAndEpisodeMarquees(mount), 40);
+          setTimeout(() => { if (mount.isConnected && mount.firstElementChild) window.refreshModalAndEpisodeMarquees(mount); }, 40);
         }
       }
 
@@ -463,17 +468,25 @@
         const q = (document.getElementById("epCorrTmdbSearchInp")?.value || "").trim();
         const resBox = document.getElementById("epCorrTmdbResultsBox");
         if (!q || !resBox) return;
+        const isZeroWorkerCorr = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        const hasLocalTmdbCorr = Boolean(
+          typeof hasLocalTmdbApiKeyClient === "function" &&
+          hasLocalTmdbApiKeyClient() &&
+          typeof fetchLocalTmdbSearchFallbackClient === "function"
+        );
+        if (isZeroWorkerCorr && !hasLocalTmdbCorr) {
+          resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted);padding:6px">' + uiIcoClient("info", "ui-ico-xs") + '<span>Suche im lokalen 0-Worker-Modus nur mit lokalem TMDB-API-Key verfügbar.</span></div>';
+          return;
+        }
         const reqSeq = ++epCorrSearchReqSeq;
         resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#0284c7;padding:6px">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Suche auf TMDb & Fallback-APIs...</span></div>';
         try {
-          const hasLocalTmdbCorr = Boolean(
-            typeof hasLocalTmdbApiKeyClient === "function" &&
-            hasLocalTmdbApiKeyClient() &&
-            typeof fetchLocalTmdbSearchFallbackClient === "function"
-          );
           const useDirectCorr = Boolean(
-            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
-            shouldUseDirectLocalTmdbFastPathClient()
+            isZeroWorkerCorr ||
+            (typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient())
           );
           let r = null;
           if (useDirectCorr && hasLocalTmdbCorr) {
@@ -510,13 +523,13 @@
               activeEpisodeCorrectionState.selectedNewTypeCode === tc;
             return '<div class="admin-sub-box" data-cand-id="' + Number(item.id) + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-color:' + (isSel ? '#38bdf8' : 'rgba(148,163,184,0.2)') + ';background:' + (isSel ? 'rgba(14,165,233,0.16)' : '') + '">' +
               '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">' +
-                (pUrl ? '<img src="' + esc(pUrl) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
+                (pUrl ? '<img src="' + esc(pUrl) + '" alt="' + esc(tName) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
                 '<div style="min-width:0;flex:1">' +
                   '<div style="font-size:12px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (tc === "s" ? "📺 " : "🎬 ") + esc(tName) + ' (' + esc(yr) + ')</div>' +
                   '<div style="font-size:10.5px;color:#38bdf8">TMDb #' + Number(item.id) + '</div>' +
                 '</div>' +
               '</div>' +
-              '<button type="button" class="season-tab-btn ' + (isSel ? 'active' : '') + '" style="padding:4px 9px;font-size:11px" onclick="selectEpisodeCorrectionTmdbCandidateClient(\\'' + tc + '\\',' + Number(item.id) + ',\\'' + escJs(tName) + '\\')">' + (isSel ? '✓ Gewählt' : 'Auswählen') + '</button>' +
+              '<button type="button" class="season-tab-btn ' + (isSel ? 'active' : '') + '" aria-pressed="' + (isSel ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11px" onclick="selectEpisodeCorrectionTmdbCandidateClient(\\'' + tc + '\\',' + Number(item.id) + ',\\'' + escJs(tName) + '\\')">' + (isSel ? '✓ Gewählt' : 'Auswählen') + '</button>' +
             '</div>';
           }).join("");
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -548,6 +561,7 @@
             const btn = row.querySelector("button");
             if (btn) {
               btn.classList.toggle("active", isMatch);
+              btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
               btn.textContent = isMatch ? "✓ Gewählt" : "Auswählen";
             }
           });
@@ -560,6 +574,14 @@
       async function submitEpisodeCorrectionClient() {
         const st = activeEpisodeCorrectionState;
         if (!st || epCorrSubmitInFlight) return;
+        const isZeroWorkerSubmitCorr = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerSubmitCorr) {
+          showHudToast("📴 Offline-Modus: Korrekturen erfordern eine aktive Server-Verbindung.");
+          return;
+        }
         epCorrSubmitInFlight = true;
         const payload = {
           mode: st.mode,
@@ -683,6 +705,7 @@
         const st = activeMediaReportState;
         if (!st) return;
         const mount = ensureSubModalMountClient();
+        const hadSpatialFocusInReport = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl));
         const epTag = st.typeCode === "s" && st.season != null
           ? (' • S' + String(st.season).padStart(2, '0') + 'E' + String(st.episode || 1).padStart(2, '0') + (st.episodeTitle ? (' (' + esc(st.episodeTitle) + ')') : ''))
           : '';
@@ -740,6 +763,9 @@
         if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const initFocus = mount.querySelector(".btn.red") || mount.querySelector(".btn.amber, .tp-close-btn");
           if (initFocus) setTimeout(() => { if (initFocus.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
+        } else if (hadSpatialFocusInReport) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -824,6 +850,14 @@
       let adminReportMutationInFlight = false;
 
       async function adminResolveMediaReportClient(reportId) {
+        const isZeroWorkerRepMut = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerRepMut) {
+          showHudToast("📴 Offline-Modus: Admin-Meldungen benötigen eine Verbindung zum Worker-Server.");
+          return;
+        }
         if (adminReportMutationInFlight) return;
         adminReportMutationInFlight = true;
         setBusyState(true, "✅ Markiere Meldung als gelöst...");
@@ -859,6 +893,14 @@
       }
 
       async function adminDeleteMediaReportClient(reportId) {
+        const isZeroWorkerRepDel = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerRepDel) {
+          showHudToast("📴 Offline-Modus: Admin-Meldungen benötigen eine Verbindung zum Worker-Server.");
+          return;
+        }
         if (adminReportMutationInFlight) return;
         adminReportMutationInFlight = true;
         setBusyState(true, "🗑️ Lösche Meldung...");
@@ -890,6 +932,14 @@
       }
 
       async function adminClearAllMediaReportsClient(onlyResolved = false) {
+        const isZeroWorkerRepClr = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerRepClr) {
+          showHudToast("📴 Offline-Modus: Admin-Meldungen benötigen eine Verbindung zum Worker-Server.");
+          return;
+        }
         if (adminReportMutationInFlight) return;
         const label = onlyResolved ? "alle bereits gelösten Fehlermeldungen" : "ALLE Fehlermeldungen (offene & gelöste)";
         const ok = await showCustomConfirm("Möchtest du wirklich " + label + " unwiderruflich aus D1 löschen?", "🗑️ Jetzt löschen");
@@ -925,6 +975,7 @@
         const st = activeEpisodeStoryState;
         if (!st) return;
         const mount = ensureSubModalMountClient();
+        const hadSpatialFocusInStory = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl));
         const prevNavDir = (() => {
           const cur = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl))
             ? currentSpatialEl
@@ -945,11 +996,20 @@
         const cachedEpObj = curIdx >= 0 ? cachedList[curIdx] : null;
 
         const isTvEpStory = Boolean(document.body && document.body.dataset && document.body.dataset.device === "tv");
-        const stillUrl = resolvePosterUrlClient(
-          st.stillPath,
-          isTvEpStory ? "w500" : "w780",
-          state.activeDetails?.backdropUrl || state.activeDetails?.posterUrl || ""
-        );
+        const storyImgSize = isTvEpStory ? "w500" : "w780";
+        const activeSeriesDetail = (
+          state.activeDetails &&
+          String(state.activeDetails.id) === String(st.seriesId) &&
+          (state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s")
+        ) ? state.activeDetails : null;
+        const seriesFallbackImg = activeSeriesDetail
+          ? resolvePosterUrlClient(
+              activeSeriesDetail.backdrop_path || activeSeriesDetail.backdrop || activeSeriesDetail.poster_path || activeSeriesDetail.poster || "",
+              storyImgSize,
+              activeSeriesDetail.backdropUrl || activeSeriesDetail.posterUrl || activeSeriesDetail.external_poster_url || ""
+            )
+          : "";
+        const stillUrl = resolvePosterUrlClient(st.stillPath, storyImgSize, seriesFallbackImg);
 
         const v1StoryHit = typeof isTelePortV1TitleObjClient === "function"
           ? isTelePortV1TitleObjClient(state.activeDetails, "s", st.seriesId || state.activeDetails?.id)
@@ -1052,6 +1112,9 @@
         const focusTarget = preferredNavBtn || document.getElementById("epStoryPlayBtn") || document.getElementById("epStoryCloseBtn");
         if (focusTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           setTimeout(() => { if (focusTarget.isConnected && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(focusTarget, false); }, 25);
+        } else if (hadSpatialFocusInStory) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -1083,6 +1146,7 @@
         const skipServerEpStory = Boolean(
           hasFreshStoryHit ||
           window._tpServerDetailsUnavailable ||
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
           state._v1OnlyDiscoverMode ||
@@ -1201,7 +1265,8 @@
           }
           const hay = String(row.getAttribute("data-ep-search") || "");
           const epNumStr = String(row.getAttribute("data-ep-num") || "");
-          const isMatch = hay.includes(q) || epNumStr === q.replace(/^e0*/i, "");
+          const normEpQuery = q.replace(/^(?:s\\d+\\s*)?e?0*/i, "");
+          const isMatch = hay.includes(q) || (normEpQuery !== "" && epNumStr === normEpQuery);
           row.style.display = isMatch ? "" : "none";
           if (isMatch) visibleCount++;
         });
@@ -2173,6 +2238,7 @@
         }
         if (folderFilter !== undefined) state.wlFolder = folderFilter;
         state.currentView = "wishlist";
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         if (typeof window.notifyTvSyncViewChangedClient === "function") {
           window.notifyTvSyncViewChangedClient("wishlist", { refId: state.wlFolder || "root" });
@@ -2604,6 +2670,7 @@
           closeDetailModal();
         }
         state.currentView = "settings";
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         updateMediaModeIndicatorDom();
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {

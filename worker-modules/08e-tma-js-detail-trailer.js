@@ -40,6 +40,10 @@
         }
         if (typeof activeDetailReqSeq === "number") activeDetailReqSeq++;
         if (typeof activeSeasonReqSeq === "number") activeSeasonReqSeq++;
+        if (typeof personSpotlightReqSeq === "number") personSpotlightReqSeq++;
+        if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
+        if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
+        if (typeof tpV1MovieQualitiesReqSeq === "number") tpV1MovieQualitiesReqSeq++;
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
@@ -52,10 +56,33 @@
         if (document.body) {
           document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
         }
+        if (typeof stopBotCodePollClient === "function") {
+          stopBotCodePollClient();
+        }
         const m = document.getElementById("modalRoot");
         if (m) m.innerHTML = "";
+        const spotRoot = document.getElementById("personSpotlightOverlayRoot");
+        if (spotRoot) spotRoot.innerHTML = "";
+        const subRoot = document.getElementById("subModalOverlayRoot");
+        if (subRoot) subRoot.innerHTML = "";
+        if (state) state.activeDetails = null;
+        if (typeof activeSeasonCacheEpisodes !== "undefined") activeSeasonCacheEpisodes = [];
+        if (typeof activeSeasonCacheSeriesId !== "undefined") activeSeasonCacheSeriesId = null;
+        if (typeof activeSeasonCacheSeason !== "undefined") activeSeasonCacheSeason = null;
+        if (typeof activePersonSpotlightItemsCache !== "undefined") activePersonSpotlightItemsCache = [];
+        window._activeModalArchiveDownloads = [];
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof window.syncNativeKeepScreenOnClient === "function") {
+          window.syncNativeKeepScreenOnClient();
+        }
+        if (typeof window.notifyTvSyncDetailClosedClient === "function") {
+          window.notifyTvSyncDetailClosedClient(false);
         }
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
@@ -104,6 +131,7 @@
         }
         state.isSearchMode = true;
         state.currentView = "person";
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
 
         state.currentPersonId = personId;
 
@@ -330,20 +358,20 @@
           : (rawMode && rawMode !== "default" ? rawMode : fallbackSort);
         if (mode === "added_desc") {
           list.sort((a, b) => {
-            const diff = (Number(b.latest_stream_at) || 0) - (Number(a.latest_stream_at) || 0);
+            const diff = (Number(b.latest_stream_at || b.updated_at || b.added_at) || 0) - (Number(a.latest_stream_at || a.updated_at || a.added_at) || 0);
             if (diff !== 0) return diff;
             return String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00"));
           });
         } else if (mode === "added_asc") {
           list.sort((a, b) => {
-            const diff = (Number(a.latest_stream_at) || 0) - (Number(b.latest_stream_at) || 0);
+            const diff = (Number(a.latest_stream_at || a.updated_at || a.added_at) || 0) - (Number(b.latest_stream_at || b.updated_at || b.added_at) || 0);
             if (diff !== 0) return diff;
             return String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99"));
           });
         } else if (mode === "pop_desc") {
-          list.sort((a, b) => (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0)));
+          list.sort((a, b) => (Number(b.popularity || b.vote_count || b.updated_at || 0)) - (Number(a.popularity || a.vote_count || a.updated_at || 0)));
         } else if (mode === "pop_asc") {
-          list.sort((a, b) => (Number(a.popularity || a.vote_count || 0)) - (Number(b.popularity || b.vote_count || 0)));
+          list.sort((a, b) => (Number(a.popularity || a.vote_count || a.updated_at || 0)) - (Number(b.popularity || b.vote_count || b.updated_at || 0)));
         } else if (mode === "rating_desc") {
           list.sort((a, b) => {
             const diff = (Number(b.vote_average || 0)) - (Number(a.vote_average || 0));
@@ -439,6 +467,14 @@
 
       async function onProviderFilterSelectChange(providerVal) {
         if (!providerVal || providerVal === "__multi__") return;
+        if (sidebarFilterDebounceTimer) {
+          clearTimeout(sidebarFilterDebounceTimer);
+          sidebarFilterDebounceTimer = null;
+        }
+        if (activeAbortController) {
+          try { activeAbortController.abort(); } catch (e) {}
+          activeAbortController = null;
+        }
         const rawVal = String(providerVal || "all");
         const val = (rawVal === "all" || rawVal === "vip") ? rawVal : normalizePlatformIdClient(rawVal);
 
@@ -464,12 +500,39 @@
         } catch (e) {}
 
         const filterMount = document.getElementById("floatingFilterMount");
-        if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
-        if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
+        if (filterMount) {
+          const focusedInFilterMount = Boolean(
+            typeof currentSpatialEl !== "undefined" &&
+            currentSpatialEl &&
+            filterMount.contains(currentSpatialEl)
+          );
+          const prevSelectClass = focusedInFilterMount && currentSpatialEl.classList?.contains("new-filter-select");
+          filterMount.innerHTML = buildFloatingFilterBarHtml();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (focusedInFilterMount) {
+            if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+              const restoredSel = (prevSelectClass ? filterMount.querySelector(".new-filter-select") : null) ||
+                filterMount.querySelector(".new-filter-select, button, .btn, .f-pill, select");
+              if (restoredSel) jumpSpatialFocus(restoredSel, false);
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
+          }
+        } else if (typeof syncTopBarFilterIndicatorsClient === "function") {
+          syncTopBarFilterIndicatorsClient();
+        }
         if (state.sidebarOpen) renderFilterSidebarContent(false);
 
-        // Hintergrund-Sync nur für eingeloggte Nutzer + 600ms Debounce gegen schnelle Mehrfach-Klicks (X-Tma-Settings überträgt den Filter sofort!)
-        if (state && state.isAuthenticated && chatId && chatId !== "guest") {
+        const isZeroWorkerProviderSync = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+        // Hintergrund-Sync nur für eingeloggte Nutzer im Online-Modus + 600ms Debounce gegen schnelle Mehrfach-Klicks
+        if (state && state.isAuthenticated && chatId && chatId !== "guest" && !isZeroWorkerProviderSync) {
           if (window._directFilterSyncTimer) clearTimeout(window._directFilterSyncTimer);
           window._directFilterSyncTimer = setTimeout(() => {
             window._directFilterSyncTimer = null;
@@ -703,11 +766,15 @@
           const filtersActive = s.filtersActive !== false;
           const showUnreleased = Boolean(s.showUnreleased);
           const onlyVipStreams = Boolean(vipFlag && s.onlyVipStreams);
-          const normArr = (arr) => {
+          const normArr = (arr, mapper) => {
             if (!filtersActive || !Array.isArray(arr) || arr.length === 0) return "";
-            const uniq = Array.from(new Set(arr.map(v => String(v == null ? "" : v).trim()).filter(Boolean))).sort();
+            const uniq = Array.from(new Set(arr.map(v => {
+              const sVal = String(v == null ? "" : v).trim();
+              return mapper ? mapper(sVal) : sVal;
+            }).filter(Boolean))).sort();
             return uniq.join(",");
           };
+          const platNormFn = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : null;
           const parts = [
             filtersActive ? "1" : "0",
             showUnreleased ? "1" : "0",
@@ -720,8 +787,8 @@
             normArr(s.excludedEras),
             normArr(s.includedStudios),
             normArr(s.excludedStudios),
-            normArr(s.includedPlatforms),
-            normArr(s.excludedPlatforms)
+            normArr(s.includedPlatforms, platNormFn),
+            normArr(s.excludedPlatforms, platNormFn)
           ];
           if (parts[0] === "1" && parts[1] === "0" && parts[2] === "0" && parts.slice(3).every(x => x === "")) {
             return "def";
@@ -1586,8 +1653,13 @@
           clearTimeout(sidebarFilterDebounceTimer);
           sidebarFilterDebounceTimer = null;
         }
+        if (window._directFilterSyncTimer) {
+          clearTimeout(window._directFilterSyncTimer);
+          window._directFilterSyncTimer = null;
+        }
         if (activeAbortController) {
           try { activeAbortController.abort(); } catch (e) {}
+          activeAbortController = null;
         }
 
         const s = state.settings || (state.settings = {});
@@ -1692,7 +1764,7 @@
           const prevChipId = focusedInFilterMount ? (currentSpatialEl.id || "") : "";
           const prevChipOnclick = focusedInFilterMount ? (currentSpatialEl.getAttribute("onclick") || "") : "";
           const prevChipIdx = focusedInFilterMount
-            ? Array.from(filterMount.querySelectorAll("button, .btn, .filter-pill, select")).indexOf(currentSpatialEl)
+            ? Array.from(filterMount.querySelectorAll("button, .btn, .f-pill, select")).indexOf(currentSpatialEl)
             : -1;
           filterMount.innerHTML = buildFloatingFilterBarHtml();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -1700,7 +1772,7 @@
           }
           if (focusedInFilterMount) {
             if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
-              const nextControls = Array.from(filterMount.querySelectorAll("button, .btn, .filter-pill, select"));
+              const nextControls = Array.from(filterMount.querySelectorAll("button, .btn, .f-pill, select"));
               const restoredChip =
                 (prevChipId ? document.getElementById(prevChipId) : null) ||
                 (prevChipOnclick ? nextControls.find(el => el.getAttribute("onclick") === prevChipOnclick) : null) ||
@@ -1716,10 +1788,108 @@
             }
           }
         }
-        if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
+        if (!filterMount && typeof syncTopBarFilterIndicatorsClient === "function") {
+          syncTopBarFilterIndicatorsClient();
+        }
         if (state.sidebarOpen) renderFilterSidebarContent(false);
 
+        const reloadCurrentViewAfterFilterClient = async () => {
+          if (state.currentView === "settings") {
+            await loadSettingsView();
+          } else if (state.currentView === "collection" && state.currentCollectionId) {
+            await openCollectionView(state.currentCollectionId);
+          } else if (state.currentView === "universe" && state.currentUniverseId) {
+            await openUniverseView(state.currentUniverseId);
+          } else if (state.currentView === "person" && state.currentPersonId) {
+            await openPersonView(state.currentPersonId, state.currentPersonName);
+          } else if (state.isSearchMode && state.searchQuery) {
+            await runSearch(false, null, null, !state.sidebarOpen);
+          } else {
+            await loadDiscover(state.type, state.genreId, state.mode, state.sort, false, !state.sidebarOpen);
+          }
+        };
+
+        const mergeDirectFilterItemsWithV1Client = (rawItems, isSearchList) => {
+          const baseList = (Array.isArray(rawItems) ? rawItems : []).map(it => {
+            const base = { ...it, _pageNum: 1 };
+            const tCode = isSearchList
+              ? ((base.typeCode === "s" || base.media_type === "tv" || base.media_type === "s") ? "s" : "m")
+              : state.type;
+            return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
+              ? enrichUiItemWithTelePortV1BadgeClient(base, tCode)
+              : base;
+          });
+          let v1Page = { items: [], totalResults: 0, totalPages: 1, hasMore: false };
+          if (isSearchList) {
+            if (typeof getPaginatedTelePortV1SearchPageClient === "function") {
+              v1Page = getPaginatedTelePortV1SearchPageClient(state.searchQuery, state.searchScope || "all", state.sort, false, 1, TELEPORT_V1_PAGE_SIZE);
+            }
+          } else if (!state.currentCompanyId && typeof getPaginatedTelePortV1DiscoverPageClient === "function") {
+            v1Page = getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, false, 1, TELEPORT_V1_PAGE_SIZE);
+          }
+          const v1Items = Array.isArray(v1Page?.items) ? v1Page.items : [];
+          if (!v1Items.length) return { items: baseList, v1Page };
+          const seenKeys = new Set();
+          for (const it of baseList) {
+            if (!it || !it.id) continue;
+            const tCode = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (it.typeCode === "m" || it.media_type === "movie" ? "m" : state.type);
+            seenKeys.add(tCode + "_" + Number(it.id));
+          }
+          const addedV1 = [];
+          for (const vIt of v1Items) {
+            const k = (vIt.typeCode || state.type || "m") + "_" + Number(vIt.id);
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              addedV1.push(vIt);
+            }
+          }
+          return { items: addedV1.length ? [...addedV1, ...baseList] : baseList, v1Page };
+        };
+
         const executeRemoteFilterSync = async () => {
+          const isZeroWorkerFilterEnv = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline
+          );
+          const isLoggedInFilterSync = Boolean(state && state.isAuthenticated && chatId && chatId !== "guest");
+          const useDirectLocalFilterFastPath = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
+          );
+
+          // 0-Worker / Offline / Gast / Direct-Local-TMDB: Kein schwerer Worker-/settings-Combine-Request (spart Worker-Requests & funktioniert offline!)
+          if (isZeroWorkerFilterEnv || !isLoggedInFilterSync || useDirectLocalFilterFastPath) {
+            if (isLoggedInFilterSync && !isZeroWorkerFilterEnv) {
+              if (window._directFilterSyncTimer) clearTimeout(window._directFilterSyncTimer);
+              const bgActionName = category === "reset_all"
+                ? "reset_all_filters"
+                : category === "unreleased"
+                  ? "toggle_unreleased"
+                  : "set_direct_filter";
+              window._directFilterSyncTimer = setTimeout(() => {
+                window._directFilterSyncTimer = null;
+                apiFetchJson(API_BASE + "/settings", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    chatId,
+                    action: bgActionName,
+                    category,
+                    value: effectiveVal,
+                    mode: mode === "force_include" ? "include" : mode,
+                    clientSettings: state.settings,
+                    clientSettingsAuthoritative: true,
+                    includeDiscover: false,
+                    includeSearch: false
+                  })
+                }).catch(() => {});
+              }, 500);
+            }
+            await reloadCurrentViewAfterFilterClient();
+            return;
+          }
+
           activeAbortController = new AbortController();
           setBusyState(true, "⏳ Filter aktiv – aktualisiere passende " + (state.type === "s" ? "Serien" : "Filme") + "...");
           try {
@@ -1734,6 +1904,8 @@
               state.currentView === "wishlist" ||
               state.currentView === "franchises"
             );
+            let prevSettingsSig = "";
+            try { prevSettingsSig = JSON.stringify(state.settings || {}); } catch (_e) {}
 
             const res = await apiFetchJson(API_BASE + "/settings", {
               method: "POST",
@@ -1761,12 +1933,16 @@
 
             if (mySeq !== filterClickSeq) return;
             if (res && res.settings) {
+              let nextSettingsSig = "";
+              try { nextSettingsSig = JSON.stringify(res.settings); } catch (_e) {}
               state.settings = res.settings;
-              try {
-                localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
-              } catch (e) {}
+              if (!prevSettingsSig || nextSettingsSig !== prevSettingsSig) {
+                try {
+                  localStorage.setItem("tma_cached_settings", nextSettingsSig || JSON.stringify(state.settings));
+                } catch (e) {}
+                if (state.sidebarOpen) renderFilterSidebarContent(false);
+              }
             }
-            if (state.sidebarOpen) renderFilterSidebarContent(false);
 
             if (state.currentView === "settings") {
               await loadSettingsView();
@@ -1777,33 +1953,61 @@
             } else if (state.currentView === "person" && state.currentPersonId) {
               await openPersonView(state.currentPersonId, state.currentPersonName);
             } else if (state.isSearchMode && res && res.search) {
+              state.bypassFilters = false;
+              const mergedSearch = mergeDirectFilterItemsWithV1Client(res.search.items || [], true);
+              if (mergedSearch.items.length === 0 && Number(res.search.filteredOutCount || 0) > 0) {
+                await runSearch(false, null, null, !state.sidebarOpen);
+                return;
+              }
+              if (Array.isArray(res.search.collections)) state.searchMatchedCollections = res.search.collections;
+              if (Array.isArray(res.search.universes)) state.searchMatchedUniverses = res.search.universes;
+              if (Array.isArray(res.search.persons)) state.searchMatchedPersons = res.search.persons;
+              if (Array.isArray(res.search.studios)) state.searchMatchedStudios = res.search.studios;
               state.startPage = 1;
               state.page = 1;
-              state.items = res.search.items || [];
-              state.totalPages = Math.max(1, Number(res.search.totalPages) || 1);
-              state.totalResults = Math.max(state.items.length, Number(res.search.totalResults) || state.items.length);
-              state.hasMorePages = Boolean(res.search.hasMore ?? (state.items.length >= 12));
+              state.visibleCatalogPage = 1;
+              state.items = mergedSearch.items;
+              state.totalPages = Math.max(1, Number(res.search.totalPages) || 1, Number(mergedSearch.v1Page?.totalPages) || 1);
+              state.totalResults = Math.max(state.items.length, Number(res.search.totalResults) || state.items.length, Number(mergedSearch.v1Page?.totalResults) || 0);
+              state.hasMorePages = Boolean(res.search.hasMore || mergedSearch.v1Page?.hasMore || (1 < state.totalPages));
+              if (state.items.length >= 2) {
+                rebuildHeroSlides(state.items);
+              } else {
+                state.heroSlides = [];
+                heroCurtainScrolledToCatalog = true;
+                if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+                if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
+              }
               renderDiscover("🔍 Suchergebnisse: " + state.searchQuery);
               if (!state.sidebarOpen && typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             } else if (res && res.discover) {
+              state.bypassFilters = false;
+              const mergedDisc = mergeDirectFilterItemsWithV1Client(res.discover.items || [], false);
+              if (mergedDisc.items.length === 0 && Number(res.discover.rawCount || 0) > 0) {
+                await loadDiscover(state.type, state.genreId, state.mode, state.sort, false, !state.sidebarOpen);
+                return;
+              }
               state.currentView = "discover";
               state.startPage = 1;
               state.page = 1;
-              state.items = res.discover.items || [];
-              state.totalPages = Math.max(1, Number(res.discover.totalPages) || 1);
-              state.totalResults = Math.max(state.items.length, Number(res.discover.totalResults) || state.items.length);
-              state.hasMorePages = Boolean(res.discover.hasMore ?? (state.items.length >= 12));
+              state.visibleCatalogPage = 1;
+              state._v1OnlyDiscoverMode = false;
+              state.items = mergedDisc.items;
+              state.totalPages = Math.max(1, Number(res.discover.totalPages) || 1, Number(mergedDisc.v1Page?.totalPages) || 1);
+              state.totalResults = Math.max(state.items.length, Number(res.discover.totalResults) || state.items.length, Number(mergedDisc.v1Page?.totalResults) || 0);
+              state.hasMorePages = Boolean(res.discover.hasMore || mergedDisc.v1Page?.hasMore || (1 < state.totalPages));
               state.genres = res.discover.genres || state.genres;
               state.vipHeroHighlights = Array.isArray(res.discover.heroHighlights) ? res.discover.heroHighlights : [];
               rebuildHeroSlides(state.items);
               renderDiscover();
               if (!state.sidebarOpen && typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             } else {
-              if (state.isSearchMode) await runSearch(false);
-              else await loadDiscover(state.type, state.genreId, state.mode, state.sort, false, false);
+              await reloadCurrentViewAfterFilterClient();
             }
           } catch (err) {
             if (err && err.name === "AbortError") return;
+            if (mySeq !== filterClickSeq) return;
+            await reloadCurrentViewAfterFilterClient();
           } finally {
             if (mySeq === filterClickSeq) setBusyState(false);
           }
@@ -1865,33 +2069,67 @@
           }
           showBusy = true;
           setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
-          const isOfflineRandom = Boolean(
+          const isZeroWorkerOrOfflineRandom = Boolean(
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
             window._tpLastWorkerOffline ||
-            (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
             state._v1OnlyDiscoverMode
+          );
+          const isOnlyVipRandom = Boolean(state.settings && state.settings.onlyVipStreams && typeof isCurrentUserVip === "function" && isCurrentUserVip());
+          const useDirectLocalTmdbRandom = Boolean(
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
           );
           const hasLocalTmdbRandom = Boolean(
             typeof hasLocalTmdbApiKeyClient === "function" &&
             hasLocalTmdbApiKeyClient() &&
             typeof fetchLocalTmdbDiscoverFallbackClient === "function"
           );
+          const getLocalV1RandomPoolClient = () => {
+            if (state.currentCompanyId || typeof getPaginatedTelePortV1DiscoverPageClient !== "function") return [];
+            const v1Page = getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, "default", Boolean(state.bypassFilters), 1, 200);
+            return Array.isArray(v1Page?.items) ? v1Page.items : [];
+          };
           const randomCompanyParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
           let r = null;
-          if (isOfflineRandom && hasLocalTmdbRandom) {
+          if (isZeroWorkerOrOfflineRandom) {
+            if (isOnlyVipRandom) {
+              const v1Items = getLocalV1RandomPoolClient();
+              if (v1Items.length > 0) r = { ok: true, items: v1Items };
+            } else if (hasLocalTmdbRandom) {
+              r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+            }
+            if (!r || !Array.isArray(r.items) || r.items.length === 0) {
+              const v1Items = getLocalV1RandomPoolClient();
+              if (v1Items.length > 0) r = { ok: true, items: v1Items };
+            }
+          } else if (useDirectLocalTmdbRandom && hasLocalTmdbRandom) {
             r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+            if (!r || !Array.isArray(r.items) || r.items.length === 0) {
+              const v1Items = getLocalV1RandomPoolClient();
+              if (v1Items.length > 0) r = { ok: true, items: v1Items };
+            }
           } else {
             try {
               r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + randomCompanyParam + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
             } catch (_randErr) {
               r = null;
             }
-            if ((!r || !Array.isArray(r.items) || r.items.length === 0) && hasLocalTmdbRandom) {
+            if ((!r || !Array.isArray(r.items) || r.items.length === 0) && isOnlyVipRandom) {
+              const v1Items = getLocalV1RandomPoolClient();
+              if (v1Items.length > 0) r = { ok: true, items: v1Items };
+            } else if ((!r || !Array.isArray(r.items) || r.items.length === 0) && hasLocalTmdbRandom) {
               r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
             }
+            if (!r || !Array.isArray(r.items) || r.items.length === 0) {
+              const v1Items = getLocalV1RandomPoolClient();
+              if (v1Items.length > 0) r = { ok: true, items: v1Items };
+            }
           }
-          if (r && r.items && r.items.length > 0) {
-            const pick = r.items.find(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id)) || r.items[0];
+          if (r && Array.isArray(r.items) && r.items.length > 0) {
+            const freshPool = r.items.filter(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id));
+            const pickPool = freshPool.length > 0 ? freshPool : r.items.filter(it => it && it.id);
+            const pick = pickPool[Math.floor(Math.random() * pickPool.length)] || r.items[0];
             const pickKey = state.type + "_" + pick.id;
             state.recentRandomKeys.push(pickKey);
             if (state.recentRandomKeys.length > 16) {
@@ -2051,7 +2289,16 @@
             rebuildHeroSlides(state.items);
           }
           if (state.items.length === 0 && res.rawCount > 0 && !bypass) {
+            state.heroSlides = [];
+            if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+            if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
             root.innerHTML = '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button type="button" class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>';
+            if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
             syncSmartPageIndicatorDomClient();
             return;
           }
@@ -2062,7 +2309,10 @@
         };
 
         // 0ms-Fast-Path für 0-Worker-Offline-Modus, Direktmodus & Worker-Offline-Zustand
-        const isOfflineZeroWorkerDiscover = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+        const isOfflineZeroWorkerDiscover = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
         const hasLocalTmdbDiscover = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         const useDirectLocalDiscover = Boolean(
           typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
@@ -2075,7 +2325,7 @@
             try {
               const localRes = await fetchLocalTmdbDiscoverFallbackClient(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass);
               if (myReqSeq !== catalogViewReqSeq) return;
-              if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
+              if (localRes && localRes.ok !== false && Array.isArray(localRes.items)) {
                 applyDiscoverResponseToDom(localRes, jumpToCards, offlineV1Page);
                 return;
               }
@@ -2156,8 +2406,17 @@
               }
               return;
             }
-            // Falls der Nutzer bereits weiter nach unten gescrollt oder ein Detail-Modal geöffnet hat, Fokus nicht stören
-            if (state.page > 1 || document.getElementById("modalRoot")?.firstElementChild) return;
+            // Falls der Nutzer bereits gescrollt, einen Hero-Trailer gestartet oder ein Overlay/Sidebar geöffnet hat, Fokus & Wiedergabe nicht stören
+            const hasBlockingSwrRefreshUi = Boolean(
+              state.page > 1 ||
+              state.sidebarOpen ||
+              document.getElementById("modalRoot")?.firstElementChild ||
+              (typeof isHeroForegroundTrailerModeActiveClient === "function" && isHeroForegroundTrailerModeActiveClient()) ||
+              (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog) ||
+              ((window.scrollY || document.documentElement?.scrollTop || 0) > 120) ||
+              (typeof hasHeroSwipeBlockingOverlayClient === "function" && hasHeroSwipeBlockingOverlayClient())
+            );
+            if (hasBlockingSwrRefreshUi) return;
           }
           applyDiscoverResponseToDom(res, jumpToCards && !swrRenderedSig);
         } catch (err) {
@@ -2179,7 +2438,7 @@
             try {
               const localRes = await fetchLocalTmdbDiscoverFallbackClient(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass);
               if (myReqSeq !== catalogViewReqSeq) return;
-              if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
+              if (localRes && localRes.ok !== false && Array.isArray(localRes.items)) {
                 applyDiscoverResponseToDom(localRes, jumpToCards, offlineV1Page);
                 return;
               }
@@ -2202,7 +2461,17 @@
             }
             return;
           }
+          state.heroSlides = [];
+          if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+          if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
           root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbDiscover ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+          if (typeof syncSmartPageIndicatorDomClient === "function") syncSmartPageIndicatorDomClient(false);
           if (!hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
             maybePromptLocalTmdbFallbackModalClient({
               reason: isMissingTmdbErr ? "server_missing" : "offline",
@@ -2288,7 +2557,9 @@
         }
         document.body.classList.remove("search-active-dim");
         updateMediaModeIndicatorDom();
-        if (heroRotationTimer) clearInterval(heroRotationTimer);
+        if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+        else if (heroRotationTimer) { clearInterval(heroRotationTimer); heroRotationTimer = null; }
+        if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
 
         const root = document.getElementById("appRoot");
         const searchUrl = API_BASE + "/search?q=" + encodeURIComponent(q) +
@@ -2339,8 +2610,15 @@
           const mergedSearchItems = mergeSearchItemsWithTelePortV1Client(rawServerItems, v1SearchPage);
           if (mergedSearchItems.length === 0 && Number(res?.filteredOutCount || 0) > 0 && !bypass) {
             state.heroSlides = [];
-            if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
+            if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+            if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
             root.innerHTML = '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button type="button" class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>';
+            if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
             if (jumpToResults && typeof focusFirstResultCard === "function") focusFirstResultCard(false);
             syncSmartPageIndicatorDomClient();
             return;
@@ -2361,7 +2639,10 @@
 
           if (state.items.length >= 2) {
             rebuildHeroSlides(state.items);
-            heroCurtainScrolledToCatalog = pageNum > 1 || Boolean(state.heroHidden);
+            const isHeroEffHiddenSearch = typeof isHeroEffectivelyHiddenClient === "function"
+              ? isHeroEffectivelyHiddenClient()
+              : Boolean(state.heroHidden);
+            heroCurtainScrolledToCatalog = pageNum > 1 || Boolean(isHeroEffHiddenSearch);
             if (!heroCurtainScrolledToCatalog) {
               document.body.classList.remove("hero-scrolled-past", "page-scrolled");
               if ((window.scrollY || window.pageYOffset || 0) !== 0) {
@@ -2379,7 +2660,9 @@
           if (pageNum === 1 && state.items.length === 1 && detectedEntityCount === 0) {
             const onlyItem = state.items[0];
             if (onlyItem && onlyItem.id) {
-              const onlyType = (onlyItem.media_type === "tv" || onlyItem.media_type === "s" || onlyItem.typeCode === "s") ? "s" : "m";
+              const onlyType = typeof resolveHeroSlideTypeCodeClient === "function"
+                ? resolveHeroSlideTypeCodeClient(onlyItem)
+                : ((onlyItem.media_type === "tv" || onlyItem.media_type === "s" || onlyItem.typeCode === "s" || onlyItem.type === "series" || onlyItem.type === "tv" || (onlyItem.first_air_date && !onlyItem.release_date)) ? "s" : "m");
               if (typeof openDetails === "function") {
                 openDetails(onlyType, onlyItem.id);
               }
@@ -2404,7 +2687,10 @@
         const hasLocalTmdbSearch = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         try {
           const v1SearchPage = getV1SearchPageClient();
-          const isOfflineZeroWorkerSearch = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+          const isOfflineZeroWorkerSearch = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          );
           const useDirectLocalSearch = Boolean(
             typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
             shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
@@ -2414,7 +2700,7 @@
               setBusyState(true, '🔍 Suche "' + q + '" direkt über lokalen TMDB-Key...');
               showedSearchBusy = true;
               try {
-                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum);
+                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum, { applyUserFilters: true, bypassFilters: Boolean(bypass), sort: state.sort });
                 if (myReqSeq !== catalogViewReqSeq) return;
                 if (localRes && localRes.ok !== false) {
                   renderSearchOutcomeClient(localRes, v1SearchPage);
@@ -2470,7 +2756,7 @@
           }
           if (hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
             try {
-              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum);
+              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum, { applyUserFilters: true, bypassFilters: Boolean(bypass), sort: state.sort });
               if (myReqSeq !== catalogViewReqSeq) return;
               if (localRes && localRes.ok !== false) {
                 renderSearchOutcomeClient(localRes, offlineSearchPage);
@@ -2489,7 +2775,17 @@
             }
             return;
           }
+          state.heroSlides = [];
+          if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+          if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
           root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler bei der Suche</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="runSearch(false,\\'' + escJs(q) + '\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbSearch ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){runSearch(false,\\'' + escJs(q) + '\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+          if (typeof syncSmartPageIndicatorDomClient === "function") syncSmartPageIndicatorDomClient(false);
           if (!hasLocalTmdbSearch && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
             maybePromptLocalTmdbFallbackModalClient({
               reason: isMissingTmdbErr ? "server_missing" : "offline",
@@ -2508,12 +2804,16 @@
       async function jumpToPage(targetPage) {
         const p = Math.max(1, Math.min(Number(state.totalPages) || 1, Number(targetPage) || 1));
         if (state.loadingMore) return;
-        closePageJumpModalClient();
-        if (state.isSearchMode && state.searchQuery) {
-          await runSearch(false, state.searchQuery, state.searchScope, true, p);
-        } else {
-          await loadDiscover(state.type, state.genreId, state.mode, state.sort, false, true, p);
+        if (document.getElementById("customDialogRoot")?.firstElementChild && typeof closePageJumpModalClient === "function") {
+          closePageJumpModalClient();
         }
+        const keepBypass = Boolean(state.bypassFilters);
+        const navPromise = (state.isSearchMode && state.searchQuery)
+          ? runSearch(keepBypass, state.searchQuery, state.searchScope, true, p)
+          : loadDiscover(state.type, state.genreId, state.mode, state.sort, keepBypass, true, p);
+        const myJumpReqSeq = catalogViewReqSeq;
+        await navPromise;
+        if (myJumpReqSeq !== catalogViewReqSeq) return;
         if (typeof isHeroScrollCouplingActiveClient === "function" && isHeroScrollCouplingActiveClient() && !heroCurtainScrolledToCatalog) {
           if (typeof animateHeroCatalogSnapScrollClient === "function") {
             animateHeroCatalogSnapScrollClient(100, { bounceLock: false });
@@ -2662,7 +2962,11 @@
             : (!state.currentCompanyId
                 ? getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE)
                 : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: nextPage, pageSize: TELEPORT_V1_PAGE_SIZE });
-          const isOfflineZeroWorkerMore = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+          const isOfflineZeroWorkerMore = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline
+          );
           const hasLocalTmdbMore = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
           const useDirectLocalMore = Boolean(
             typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
@@ -2671,7 +2975,7 @@
           const fetchLocalMorePage = async () => {
             if (!hasLocalTmdbMore) return null;
             if (isSearchNow && typeof fetchLocalTmdbSearchFallbackClient === "function") {
-              return await fetchLocalTmdbSearchFallbackClient(state.searchQuery, state.searchScope || "all", nextPage);
+              return await fetchLocalTmdbSearchFallbackClient(state.searchQuery, state.searchScope || "all", nextPage, { applyUserFilters: true, bypassFilters: Boolean(state.bypassFilters), sort: state.sort });
             }
             if (!isSearchNow && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
               return await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, state.mode, state.sort, nextPage, state.currentCompanyId, Boolean(state.bypassFilters));
@@ -2726,24 +3030,28 @@
           }
           // Race-Condition-Schutz: Falls der Nutzer während des Nachladens die Ansicht/Kategorie/Suche gewechselt hat, Antwort verwerfen!
           if (myReqSeq !== catalogViewReqSeq) return;
+          const resolveMoreItemTypeCode = (it) => {
+            if (typeof resolveHeroSlideTypeCodeClient === "function") {
+              return resolveHeroSlideTypeCodeClient(it);
+            }
+            if (it && (it.media_type === "tv" || it.media_type === "s" || it.typeCode === "s" || (it.first_air_date && !it.release_date))) return "s";
+            if (it && (it.media_type === "movie" || it.media_type === "m" || it.typeCode === "m")) return "m";
+            return isSearchNow ? "m" : state.type;
+          };
           const serverIncoming = (res && Array.isArray(res.items))
             ? res.items.map(it => {
                 const base = { ...it, _pageNum: nextPage };
-                const tCode = (base.typeCode === "s" || base.media_type === "tv" || base.media_type === "s") ? "s" : (isSearchNow ? "m" : state.type);
+                const tCode = resolveMoreItemTypeCode(base);
                 return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
                   ? enrichUiItemWithTelePortV1BadgeClient(base, tCode)
                   : base;
               })
             : [];
           const combinedIncoming = [...(Array.isArray(v1NextPage.items) ? v1NextPage.items : []), ...serverIncoming];
-          const existingKeys = new Set(state.items.map(it => {
-            const tc = it.media_type === "tv" || it.typeCode === "s" ? "s" : (it.media_type === "movie" || it.typeCode === "m" ? "m" : state.type);
-            return tc + "_" + it.id;
-          }));
+          const existingKeys = new Set(state.items.map(it => resolveMoreItemTypeCode(it) + "_" + it.id));
           const freshItems = combinedIncoming.filter(it => {
             if (!it || !it.id) return false;
-            const tc = it.media_type === "tv" || it.typeCode === "s" ? "s" : (it.media_type === "movie" || it.typeCode === "m" ? "m" : state.type);
-            const k = tc + "_" + it.id;
+            const k = resolveMoreItemTypeCode(it) + "_" + it.id;
             if (existingKeys.has(k)) return false;
             existingKeys.add(k);
             return true;
@@ -2763,7 +3071,7 @@
           if (liveGridEl) {
             liveGridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
             const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
-            const isMixedMediaView = Boolean(state.isSearchMode || state.currentView === "collection_items" || state.currentView === "universe_items" || state.currentView === "person_items");
+            const isMixedMediaView = Boolean(state.isSearchMode || state.currentView === "collection" || state.currentView === "universe" || state.currentView === "person");
             const vipAllowedMore = isCurrentUserVip();
             const isTvGridPosterMore = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
             const appendedHtml = freshItems.map((it, i) => buildCatalogCardHtmlClient(it, prevCount + i, {
@@ -2816,7 +3124,12 @@
                   const nextTarget = (fallbackBottom && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackBottom)))
                     ? fallbackBottom
                     : fallbackLastCard;
-                  if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(nextTarget, false);
+                  if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                    jumpSpatialFocus(nextTarget, false);
+                  } else {
+                    if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                    currentSpatialEl = null;
+                  }
                 }
               }
             }
@@ -2825,6 +3138,7 @@
               bottomPill.innerHTML = uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + (state.visibleCatalogPage || state.page) + " / " + state.totalPages + ") ▾";
             }
 
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             observeLazyCoversInContainerClient(liveGridEl);
             ensureCatalogPageTrackObserverClient(liveGridEl);
             ensureInfiniteScrollSentinelObserverClient();
@@ -3141,6 +3455,21 @@
       async function resetAllCatalogFiltersAndSortQuickClient(ev) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         triggerTmaHapticClient("medium");
+        const s = state.settings || {};
+        const hasSettingsFiltersToClear = Boolean(
+          (Array.isArray(s.includedGenres) && s.includedGenres.length > 0) ||
+          (Array.isArray(s.excludedGenres) && s.excludedGenres.length > 0) ||
+          (Array.isArray(s.includedPlatforms) && s.includedPlatforms.length > 0) ||
+          (Array.isArray(s.excludedPlatforms) && s.excludedPlatforms.length > 0) ||
+          (Array.isArray(s.includedEras) && s.includedEras.length > 0) ||
+          (Array.isArray(s.excludedEras) && s.excludedEras.length > 0) ||
+          (Array.isArray(s.includedStudios) && s.includedStudios.length > 0) ||
+          (Array.isArray(s.excludedStudios) && s.excludedStudios.length > 0) ||
+          (Array.isArray(s.includedFsk) && s.includedFsk.length > 0) ||
+          (Array.isArray(s.excludedFsk) && s.excludedFsk.length > 0) ||
+          s.showUnreleased ||
+          s.onlyVipStreams
+        );
         state.currentCompanyId = null;
         state.currentCompanyName = "";
         state.genreId = "all";
@@ -3149,6 +3478,21 @@
           state.mode = "trend";
         }
         syncSearchGenreSelectDom();
+        if (!hasSettingsFiltersToClear) {
+          if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
+          if (state.currentView === "collection" && state.currentCollectionId) {
+            await openCollectionView(state.currentCollectionId);
+          } else if (state.currentView === "universe" && state.currentUniverseId) {
+            await openUniverseView(state.currentUniverseId);
+          } else if (state.currentView === "person" && state.currentPersonId) {
+            await openPersonView(state.currentPersonId, state.currentPersonName);
+          } else if (state.isSearchMode && state.searchQuery) {
+            await runSearch(false, null, null, false);
+          } else {
+            await loadDiscover(state.type, "all", state.mode || "trend", "default", false, false);
+          }
+          return;
+        }
         await setDirectFilter("reset_all", "", "neutral");
       }
 
@@ -3161,6 +3505,13 @@
           currentSpatialEl.closest("#floatingFilterMount")
         );
         state.worldsTrayOpen = typeof forceState === "boolean" ? forceState : !state.worldsTrayOpen;
+        if (!state.worldsTrayOpen) {
+          worldsTraySearchSeq++;
+          if (worldsTraySearchTimer) {
+            clearTimeout(worldsTraySearchTimer);
+            worldsTraySearchTimer = null;
+          }
+        }
         const fm = document.getElementById("floatingFilterMount");
         if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -3220,6 +3571,11 @@
         let p = clientCollectionSearchInflight.get(qKey);
         if (!p) {
           const colSearchUrl = API_BASE + "/collections?q=" + encodeURIComponent(cleanQ);
+          const isZeroWorkerColSearch = Boolean(
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline
+          );
           const hasLocalColSearch = Boolean(
             typeof hasLocalTmdbApiKeyClient === "function" &&
             hasLocalTmdbApiKeyClient() &&
@@ -3230,9 +3586,12 @@
             shouldUseDirectLocalTmdbFastPathClient()
           );
           p = (async () => {
-            if (useDirectColSearch && hasLocalColSearch) {
+            if ((isZeroWorkerColSearch || useDirectColSearch) && hasLocalColSearch) {
               const localR = await fetchLocalTmdbCollectionSearchFallbackClient(cleanQ).catch(() => null);
               if (localR && localR.ok !== false) return localR;
+            }
+            if (isZeroWorkerColSearch) {
+              return { ok: true, results: [] };
             }
             try {
               const srvR = await apiFetchJson(colSearchUrl);
@@ -3263,6 +3622,47 @@
 
       let worldsTraySearchTimer = null;
       let worldsTraySearchSeq = 0;
+
+      function closeWorldsTrayForNavigationClient() {
+        state.worldsTrayOpen = false;
+        worldsTraySearchSeq++;
+        if (worldsTraySearchTimer) {
+          clearTimeout(worldsTraySearchTimer);
+          worldsTraySearchTimer = null;
+        }
+      }
+
+      function updateWorldsPortalGridDomClient(gridEl) {
+        if (!gridEl) return;
+        const hadSpatialInGrid = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          gridEl.contains(currentSpatialEl)
+        );
+        const prevCardName = hadSpatialInGrid
+          ? String(currentSpatialEl.querySelector?.(".world-portal-name")?.textContent || "").trim()
+          : "";
+        gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (hadSpatialInGrid) {
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            const cards = Array.from(gridEl.querySelectorAll(".world-portal-card"));
+            const matchedCard = prevCardName
+              ? cards.find(c => String(c.querySelector?.(".world-portal-name")?.textContent || "").trim() === prevCardName)
+              : null;
+            const nextTarget = matchedCard || cards[0] || document.getElementById("worldsTraySearchInputEl");
+            if (nextTarget) {
+              jumpSpatialFocus(nextTarget, false);
+              return;
+            }
+          }
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+        }
+      }
+
       function onWorldsTraySearchInput(val) {
         worldsTraySearchSeq++;
         const reqSeq = worldsTraySearchSeq;
@@ -3271,51 +3671,43 @@
         if (clearBtn) {
           clearBtn.style.display = state.worldsTrayQuery.trim().length > 0 ? "inline-flex" : "none";
         }
-        const gridEl = document.getElementById("worldsPortalGridMount");
-        if (gridEl) {
-          gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
-          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
-            invalidateSpatialVisibleFocusablesCache();
-          }
-        }
         if (worldsTraySearchTimer) {
           clearTimeout(worldsTraySearchTimer);
           worldsTraySearchTimer = null;
         }
         const q = state.worldsTrayQuery.trim();
-        if (q.length >= 2) {
+        let hasWarmCacheHit = false;
+        if (q.length < 2) {
+          state.worldsTrayRemoteCols = [];
+        } else {
           const cachedCol = clientCollectionSearchCache.get(q.toLowerCase());
           if (cachedCol && (Date.now() - cachedCol.ts) < 600000 && Array.isArray(cachedCol.data?.results)) {
             state.worldsTrayRemoteCols = cachedCol.data.results.slice(0, 12);
-            const gFast = document.getElementById("worldsPortalGridMount");
-            if (gFast) {
-              gFast.innerHTML = buildWorldsPortalCardsOnlyHtml();
-              if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
-                invalidateSpatialVisibleFocusablesCache();
-              }
-            }
-            return;
+            hasWarmCacheHit = true;
+          } else {
+            state.worldsTrayRemoteCols = [];
           }
+        }
+        const gridEl = document.getElementById("worldsPortalGridMount");
+        if (gridEl) {
+          updateWorldsPortalGridDomClient(gridEl);
+        }
+        if (q.length >= 2 && !hasWarmCacheHit) {
           worldsTraySearchTimer = setTimeout(async () => {
             worldsTraySearchTimer = null;
-            if (reqSeq !== worldsTraySearchSeq) return;
+            if (reqSeq !== worldsTraySearchSeq || !state.worldsTrayOpen) return;
             try {
               const r = await fetchCollectionSearchCachedClient(q);
-              if (reqSeq !== worldsTraySearchSeq || state.worldsTrayQuery.trim() !== q) return;
+              if (reqSeq !== worldsTraySearchSeq || !state.worldsTrayOpen || state.worldsTrayQuery.trim() !== q) return;
               if (r && Array.isArray(r.results)) {
                 state.worldsTrayRemoteCols = r.results.slice(0, 12);
                 const g2 = document.getElementById("worldsPortalGridMount");
                 if (g2) {
-                  g2.innerHTML = buildWorldsPortalCardsOnlyHtml();
-                  if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
-                    invalidateSpatialVisibleFocusablesCache();
-                  }
+                  updateWorldsPortalGridDomClient(g2);
                 }
               }
             } catch (e) {}
           }, 260);
-        } else {
-          state.worldsTrayRemoteCols = [];
         }
       }
 
@@ -3364,7 +3756,7 @@
 
         if (curTab === "universes" && !q) {
           return onlyUnis.map(u =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+            '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
@@ -3376,7 +3768,7 @@
 
         if (curTab === "themes" && !q) {
           return onlyThemes.map(u =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+            '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
@@ -3388,7 +3780,7 @@
 
         if (curTab === "collections" && !q) {
           return (FEATURED_COLLECTIONS_CLIENT || []).map(c =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
+            '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openCollectionView(' + Number(c.id) + ')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
@@ -3414,7 +3806,7 @@
           ...matchedUnis.map(u => {
             const prefix = u.category === "theme" ? "Themenwelt" : "Universum";
             const descText = u.description || u.desc || "";
-            return '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openUniverseView(\\'' + escJs(u.id) + '\\')">' +
+            return '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("universe", u.id || u.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(u.name) + '</div>' +
@@ -3423,7 +3815,7 @@
             '</button>';
           }),
           ...matchedLocalCols.map(c =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
+            '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openCollectionView(' + Number(c.id) + ')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
@@ -3432,7 +3824,7 @@
             '</button>'
           ),
           ...extraRemoteCols.map(c =>
-            '<button type="button" class="world-portal-card" onclick="state.worldsTrayOpen=false;openCollectionView(' + Number(c.id) + ')">' +
+            '<button type="button" class="world-portal-card" onclick="closeWorldsTrayForNavigationClient();openCollectionView(' + Number(c.id) + ')">' +
               '<div class="world-portal-icon">' + getWorldIconSvgClient("collection", c.name) + '</div>' +
               '<div class="world-portal-info">' +
                 '<div class="world-portal-name">' + esc(c.name) + '</div>' +
@@ -3468,7 +3860,7 @@
               '<button type="button" id="worldsSearchClearBtn" onclick="clearWorldsTraySearchClient()" title="Suche leeren" aria-label="Suche leeren" style="position:absolute;right:6px;display:' + (hasQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;border:0;background:rgba(148,163,184,0.22);color:var(--text);font-size:11px;cursor:pointer">✕</button>' +
             '</div>' +
             '<div style="display:flex;gap:8px;align-items:center">' +
-              '<button type="button" class="btn" onclick="state.worldsTrayOpen=false;loadFranchisesHub(\\'' + (isColsTab ? 'collections' : (isThemesTab ? 'themes' : 'universes')) + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
+              '<button type="button" class="btn" onclick="closeWorldsTrayForNavigationClient();loadFranchisesHub(\\'' + (isColsTab ? 'collections' : (isThemesTab ? 'themes' : 'universes')) + '\\')" title="Große Vollbild-Übersicht öffnen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Vollbild-Hub</button>' +
               '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="toggleWorldsTray(false)" title="Schließen" aria-label="Welten-Leiste schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
@@ -3487,6 +3879,10 @@
           state.heroSlides.length > 0 &&
           (!state.isSearchMode || state.items.length >= 2)
         );
+        if (!canRenderHeroSlot) {
+          if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
+          if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
+        }
         const heroSectionHtml = canRenderHeroSlot
           ? '<div id="heroBannerSlot">' + buildHeroBannerInnerHtml() + '</div>'
           : (typeof syncHeroExpandedBodyClass === "function" ? (syncHeroExpandedBodyClass(), "") : "");
@@ -3534,7 +3930,7 @@
           ((state.searchMatchedCollections && state.searchMatchedCollections.length) || 0) +
           ((state.searchMatchedPersons && state.searchMatchedPersons.length) || 0);
         const hasSearchEntities = state.isSearchMode && detectedCount > 0;
-        const isEntitiesOpen = Boolean(state.searchEntitiesExpanded);
+        const isEntitiesOpen = Boolean(state.searchEntitiesExpanded || (state.items.length === 0 && detectedCount > 0));
         const searchDetectedEntitiesHtml = hasSearchEntities ? (
           '<div class="panel-box" style="margin-bottom:10px;padding:8px 12px;border-color:rgba(91,70,245,0.45)">' +
             '<button type="button" id="searchDetectedEntitiesToggleBtn" class="search-entities-toggle-btn" aria-expanded="' + (isEntitiesOpen ? 'true' : 'false') + '" onclick="toggleSearchDetectedEntities()">' +
@@ -3667,6 +4063,12 @@
             })()) + '</div>' +
           '</div>';
 
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
+
         // Gestaffelte Bild-Ladepipeline (Slider #1 -> Slider #2..N + 1 Seite Cover -> IntersectionObserver + Infinite Scroll) starten
         preloadHeroSlidesAndUnlockCoversClient();
 
@@ -3715,13 +4117,24 @@
           const isMatch = String(b.dataset.genre || "all") === state.franchiseColGenre;
           b.classList.toggle("active", isMatch);
           b.classList.toggle("blue", isMatch);
+          b.setAttribute("aria-pressed", isMatch ? "true" : "false");
         });
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
       }
 
       function onColHubSearchInputClient(val) {
         const cols = (clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols)) ? clientFranchisesHubCache.cols : (FEATURED_COLLECTIONS_CLIENT || []);
         const grid = document.getElementById("colHubGrid");
         if (grid) grid.innerHTML = buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre || "all", val);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
       }
 
       async function loadFranchisesHub(tab) {
@@ -3730,6 +4143,7 @@
         if (tab) state.franchiseTab = tab;
         if (!state.franchiseColGenre) state.franchiseColGenre = "all";
         state.currentView = "franchises";
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         const root = document.getElementById("appRoot");
         const hasCachedHub = Boolean(clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols) && Array.isArray(clientFranchisesHubCache.unis));
@@ -4022,6 +4436,7 @@
           if (!r || !r.ok) return;
           state.isSearchMode = false;
           state.currentView = "collection";
+          if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
           if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
           state.currentCollectionId = r.id || colId;
           state.currentCollectionName = r.name || "Filmreihe";
@@ -4075,6 +4490,7 @@
           const resolvedDefaultSort = r.defaultSort || uniDefaultSort;
           state.isSearchMode = false;
           state.currentView = "universe";
+          if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
           if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
           state.currentUniverseId = r.id || uniId;
           state.currentUniverseName = r.name || "Filmuniversum";
@@ -4879,6 +5295,15 @@
 
       function activateDetailKenBurnsFallbackClient() {
         clearDetailBgTeaserTimersClient();
+        cancelDetailCinemaEndcardCountdownClient(true);
+        if (detailCinemaDockIdleTimer) {
+          clearTimeout(detailCinemaDockIdleTimer);
+          detailCinemaDockIdleTimer = null;
+        }
+        if (detailSeekRippleTimer) {
+          clearTimeout(detailSeekRippleTimer);
+          detailSeekRippleTimer = null;
+        }
         setDetailTrailerLoadingBadgeClient(false);
         detailBgTeaserActiveKey = "";
         detailBgTeaserIsPlayingConfirmed = false;
@@ -4888,8 +5313,10 @@
         }
         syncDetailTrailerAvailabilityUiClient(false, false, 0);
         const stageEl = document.getElementById("detailHeroStageEl");
+        const wasForeground = Boolean(stageEl && stageEl.classList.contains("is-trailer-foreground-mode"));
+        const focusWasInStage = Boolean(stageEl && typeof currentSpatialEl !== "undefined" && currentSpatialEl && stageEl.contains(currentSpatialEl));
         if (stageEl) {
-          stageEl.classList.remove("is-trailer-foreground-mode", "is-cinema-starting", "is-cinema-paused", "is-cinema-ended", "is-cc-safe-framing");
+          stageEl.classList.remove("is-trailer-foreground-mode", "is-cinema-starting", "is-cinema-paused", "is-cinema-ended", "is-cc-safe-framing", "is-cinema-controls-idle");
           const backdropLayer = stageEl.querySelector(".detail-backdrop-layer");
           if (backdropLayer) backdropLayer.classList.add("is-ken-burns-active");
         }
@@ -4900,7 +5327,23 @@
         }
         const dock = document.getElementById("detailCinemaPlayerDock");
         if (dock) {
-          dock.classList.remove("is-ready");
+          dock.classList.remove("is-ready", "is-idle-hidden");
+        }
+        if (wasForeground) {
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
+          const allowFallbackFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+          if (allowFallbackFocus && typeof jumpSpatialFocus === "function") {
+            const fallbackBtn = document.getElementById("detailPrimaryPlayBtn") || document.getElementById("detailTrailerBtn") || document.getElementById("modalWishlistBtn");
+            if (fallbackBtn) jumpSpatialFocus(fallbackBtn, false);
+          } else if (focusWasInStage && typeof currentSpatialEl !== "undefined" && currentSpatialEl && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
         }
       }
 
@@ -5233,6 +5676,15 @@
       function stopDetailBackgroundVideoTeaserClient(opts = {}) {
         const preserveForeground = Boolean(opts && opts.preserveForeground);
         clearDetailBgTeaserTimersClient();
+        cancelDetailCinemaEndcardCountdownClient(true);
+        if (detailCinemaDockIdleTimer) {
+          clearTimeout(detailCinemaDockIdleTimer);
+          detailCinemaDockIdleTimer = null;
+        }
+        if (detailSeekRippleTimer) {
+          clearTimeout(detailSeekRippleTimer);
+          detailSeekRippleTimer = null;
+        }
         setDetailTrailerLoadingBadgeClient(false);
         if (detailFgTapTimer) {
           clearTimeout(detailFgTapTimer);
@@ -5266,7 +5718,7 @@
         }
         const dock = document.getElementById("detailCinemaPlayerDock");
         if (dock && !preserveForeground) {
-          dock.classList.remove("is-ready");
+          dock.classList.remove("is-ready", "is-idle-hidden");
         }
       }
 
@@ -5291,6 +5743,13 @@
         }
         let ticks = 0;
         const sendHandshake = () => {
+          if (!detailBgTeaserActiveKey) {
+            if (detailBgTeaserHandshakeTimer) {
+              clearInterval(detailBgTeaserHandshakeTimer);
+              detailBgTeaserHandshakeTimer = null;
+            }
+            return;
+          }
           if (typeof document !== "undefined" && document.hidden) return;
           const frame = document.getElementById("detailBgVideoIframe");
           if (!frame || !frame.contentWindow) {
@@ -5619,6 +6078,12 @@
           mountDetailTrailerCandidateAtIndexClient(0, true, 0);
           wakeDetailCinemaDockClient();
           syncDetailCinemaDockUiClient();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
           const focusBtn = document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn");
           if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(focusBtn, false);
@@ -5904,6 +6369,12 @@
             // Auf dem Tablet/Smartphone/Desktop beim Tipp auf das Szenenbild auch ohne Trailer alle Details für den Clean-Cinema-Blick ausblenden!
             stageEl.classList.add("is-trailer-foreground-mode");
             syncDetailCinemaDockUiClient();
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
+            if (typeof syncTelegramBackButtonClient === "function") {
+              syncTelegramBackButtonClient();
+            }
             return;
           }
           const d = state.activeDetails || {};
@@ -5962,6 +6433,12 @@
           mountDetailTrailerCandidateAtIndexClient(0, true, 0);
         }
         syncDetailCinemaDockUiClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
         const focusBtn = document.getElementById("detailCinemaPlayBtn") || document.getElementById("detailCinemaModeBtn");
         if (focusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(focusBtn, false);
@@ -6286,6 +6763,25 @@
             resumeDetailTrailerWithBackdropShieldClient({ restartIfEnded: false });
           }
         }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (goingToBody && typeof currentSpatialEl !== "undefined" && currentSpatialEl && curtainEl.contains(currentSpatialEl)) {
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            const firstBodyTarget = (bodyEl && bodyEl.querySelector("button:not(:disabled), [tabindex='0'], a.btn, .ep-row, .season-tab-btn, .detail-tab-btn"))
+              || (stickyHeader && stickyHeader.querySelector("button:not(:disabled)"))
+              || null;
+            if (firstBodyTarget) {
+              jumpSpatialFocus(firstBodyTarget, false);
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
+          } else {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+        }
         return true;
       }
 
@@ -6438,9 +6934,20 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          if (allowAutoSpotlightFocus && prevFocusedInFilterBar && filterBarEl && typeof jumpSpatialFocus === "function") {
-            const activeFilterBtn = filterBarEl.querySelector("button.btn.blue") || filterBarEl.querySelector("button");
-            if (activeFilterBtn) jumpSpatialFocus(activeFilterBtn, false);
+          if (prevFocusedInFilterBar) {
+            if (allowAutoSpotlightFocus && filterBarEl && typeof jumpSpatialFocus === "function") {
+              const activeFilterBtn = filterBarEl.querySelector("button.btn.blue") || filterBarEl.querySelector("button");
+              if (activeFilterBtn) {
+                jumpSpatialFocus(activeFilterBtn, false);
+              } else {
+                const spotRootEmpty = document.getElementById("personSpotlightOverlayRoot");
+                const fallbackBtn = spotRootEmpty ? spotRootEmpty.querySelector(".detail-btn-glass, .tp-close-btn") : null;
+                if (fallbackBtn) jumpSpatialFocus(fallbackBtn, false);
+              }
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
           }
           return;
         }
@@ -6480,6 +6987,9 @@
               const activeFilterBtn = filterBarEl.querySelector("button.btn.blue") || filterBarEl.querySelector("button");
               if (activeFilterBtn) {
                 jumpSpatialFocus(activeFilterBtn, false);
+              } else {
+                const firstCardOrBtn = gridEl.querySelector(".detail-sim-card") || spotRootNow.querySelector(".detail-btn-glass, .tp-close-btn");
+                if (firstCardOrBtn) jumpSpatialFocus(firstCardOrBtn, false);
               }
             } else {
               const curValidInsideSpot = Boolean(
@@ -6496,6 +7006,9 @@
               }
             }
           }
+        } else if (prevFocusedInFilterBar) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
         }
       }
 
@@ -6544,7 +7057,7 @@
           '<div class="person-spotlight-card" role="dialog" aria-modal="true" aria-label="' + esc(cleanName) + '">' +
             '<div class="person-spotlight-header">' +
               '<div class="person-spotlight-profile">' +
-                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" alt="' + esc(cleanName) + '" decoding="async" referrerpolicy="no-referrer" />' +
+                '<img id="personSpotlightAvatarEl" class="person-spotlight-avatar" src="' + esc(initialAvatar) + '" data-fallback-avatar="' + esc(fbAvatar) + '" onerror="this.onerror=null;if(this.dataset.fallbackAvatar)this.src=this.dataset.fallbackAvatar;" alt="' + esc(cleanName) + '" decoding="async" referrerpolicy="no-referrer" />' +
                 '<div>' +
                   '<h3 class="person-spotlight-name">' + esc(cleanName) + '</h3>' +
                   '<div id="personSpotlightSubEl" class="person-spotlight-sub">' + esc(subText) + '</div>' +
@@ -6557,7 +7070,7 @@
             '</div>' +
             '<div id="personSpotlightBioWrapEl" style="display:none;flex-direction:column;gap:4px">' +
               '<div id="personSpotlightBioEl" class="person-spotlight-bio" tabindex="-1" onclick="togglePersonSpotlightBioExpandClient()" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){if(this.classList.contains(\\'is-expandable\\')){event.preventDefault();event.stopPropagation();togglePersonSpotlightBioExpandClient();}}"></div>' +
-              '<span id="personSpotlightBioHintEl" style="display:none;font-size:11px;font-weight:800;color:var(--accent);cursor:pointer;align-self:flex-start" onclick="togglePersonSpotlightBioExpandClient()">▾ Biografie ganz lesen</span>' +
+              '<button type="button" id="personSpotlightBioHintEl" style="display:none;background:none;border:0;padding:0;font-size:11px;font-weight:800;color:var(--accent);cursor:pointer;align-self:flex-start" onclick="togglePersonSpotlightBioExpandClient()">▾ Biografie ganz lesen</button>' +
             '</div>' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div class="detail-section-heading" style="font-size:calc(15px * var(--scale-text))">Verfügbare Filme & Serien mit ' + esc(cleanName) + ' <span id="personSpotlightCountLbl" style="color:var(--accent);font-size:13px"></span></div>' +
@@ -6816,22 +7329,45 @@
           return scored.slice(0, 16).map(x => convertTelePortV1CatalogEntryToUiItemClient(x.ent, 1)).filter(Boolean);
         };
         try {
+          const targetNormType = type === "s" ? "s" : "m";
+          const isSameActiveDetail = () => {
+            const ad = state.activeDetails;
+            if (!ad || !track.isConnected || String(ad.id) !== String(id)) return false;
+            const adType = (ad.typeCode === "s" || ad.media_type === "tv" || ad.type === "s") ? "s" : "m";
+            return adType === targetNormType;
+          };
           let items = [];
           const isZeroWorkerSimilar = Boolean(
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+            (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+            window._tpLastWorkerOffline
           );
           const hasLocalTmdbSimilar = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
-          if (isZeroWorkerSimilar || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
+          const useDirectLocalSimilar = Boolean(
+            hasLocalTmdbSimilar &&
+            typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+            shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
+          );
+          const enrichAndFilterSimilarItemsClient = (rawList) => {
+            let list = (Array.isArray(rawList) ? rawList : []).map(it => {
+              if (!it || !it.id) return null;
+              const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s") ? "s" : targetNormType;
+              return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
+                ? enrichUiItemWithTelePortV1BadgeClient(it, tc)
+                : it;
+            }).filter(Boolean);
+            if (state.settings?.onlyVipStreams) {
+              list = list.filter(it => Boolean(it.vipQuality || it.hasVipStreams || it.hasVipStream));
+            }
+            return list;
+          };
+          if (isZeroWorkerSimilar || useDirectLocalSimilar || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) {
             if (hasLocalTmdbSimilar && typeof fetchLocalTmdbSimilarFallbackClient === "function") {
               try {
                 const localSim = await fetchLocalTmdbSimilarFallbackClient(type, id);
-                if (!state.activeDetails || String(state.activeDetails.id) !== String(id)) return;
+                if (!isSameActiveDetail()) return;
                 if (localSim && Array.isArray(localSim.items) && localSim.items.length > 0) {
-                  items = localSim.items;
-                  if (state.settings?.onlyVipStreams) {
-                    items = items.filter(it => it && Boolean(it.vipQuality || it.hasVipStream));
-                  }
+                  items = enrichAndFilterSimilarItemsClient(localSim.items);
                 }
               } catch (_localSimErr) {}
             }
@@ -6839,23 +7375,33 @@
               items = buildLocalV1SimilarItemsClient();
             }
           } else {
-            const r = typeof fetchSimilarDedupClient === "function"
-              ? await fetchSimilarDedupClient(type, id, onlyVipFlag)
-              : await apiFetchJson(
-                  API_BASE + "/similar?type=" + encodeURIComponent(type) +
-                  "&id=" + encodeURIComponent(id) +
-                  "&onlyVip=" + onlyVipFlag
-                );
-            if (!state.activeDetails || String(state.activeDetails.id) !== String(id)) return;
-            items = Array.isArray(r?.items) ? r.items : [];
-            if (state.settings?.onlyVipStreams) {
-              items = items.filter(it => it && Boolean(it.vipQuality || it.hasVipStream));
+            try {
+              const r = typeof fetchSimilarDedupClient === "function"
+                ? await fetchSimilarDedupClient(type, id, onlyVipFlag)
+                : await apiFetchJson(
+                    API_BASE + "/similar?type=" + encodeURIComponent(type) +
+                    "&id=" + encodeURIComponent(id) +
+                    "&onlyVip=" + onlyVipFlag
+                  );
+              if (!isSameActiveDetail()) return;
+              items = enrichAndFilterSimilarItemsClient(r?.items);
+            } catch (_srvSimErr) {
+              if (!isSameActiveDetail()) return;
+              if (hasLocalTmdbSimilar && typeof fetchLocalTmdbSimilarFallbackClient === "function") {
+                try {
+                  const localSim = await fetchLocalTmdbSimilarFallbackClient(type, id);
+                  if (!isSameActiveDetail()) return;
+                  if (localSim && Array.isArray(localSim.items) && localSim.items.length > 0) {
+                    items = enrichAndFilterSimilarItemsClient(localSim.items);
+                  }
+                } catch (_localSimCatchErr) {}
+              }
             }
             if (items.length === 0) {
               items = buildLocalV1SimilarItemsClient();
             }
           }
-          if (!state.activeDetails || String(state.activeDetails.id) !== String(id)) return;
+          if (!isSameActiveDetail()) return;
           if (items.length === 0) {
             if (wrap) wrap.style.display = "none";
             return;
@@ -6875,7 +7421,7 @@
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const typeWord = tc === "s" ? "Serie" : "Film";
             const subParts = [voteStr, yearStr, typeWord].filter(Boolean).join(" · ");
-            return '<div class="detail-sim-card" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+            return '<div class="detail-sim-card" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
               '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(simPoster) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedSim ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
                 '<div class="detail-sim-title">' + esc(itemTitle) + '</div>' +
@@ -6887,9 +7433,9 @@
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(track);
           syncDetailCarouselSideButtonsClient(track);
-          setTimeout(() => syncDetailCarouselSideButtonsClient(track), 120);
+          setTimeout(() => { if (track.isConnected) syncDetailCarouselSideButtonsClient(track); }, 120);
         } catch (_err) {
-          if (wrap) wrap.style.display = "none";
+          if (wrap && wrap.isConnected) wrap.style.display = "none";
         }
       }
 
@@ -6899,18 +7445,38 @@
         if (!track || !colId) return;
         const isZeroWorkerCol = Boolean(
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         );
         const hasLocalTmdbCol = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        const useDirectLocalCol = Boolean(
+          hasLocalTmdbCol &&
+          typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+          shouldUseDirectLocalTmdbFastPathClient()
+        );
         if (!hasLocalTmdbCol && (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
           if (wrap) wrap.style.display = "none";
           return;
         }
         try {
-          const r = (isZeroWorkerCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) && hasLocalTmdbCol && typeof fetchLocalTmdbCollectionFallbackClient === "function"
-            ? await fetchLocalTmdbCollectionFallbackClient(colId)
-            : await fetchCollectionDetailCanonicalClient(colId);
-          if (!state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId)) return;
+          let r = null;
+          const preferLocalCol = Boolean(
+            (isZeroWorkerCol || useDirectLocalCol || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode) &&
+            hasLocalTmdbCol &&
+            typeof fetchLocalTmdbCollectionFallbackClient === "function"
+          );
+          if (preferLocalCol) {
+            r = await fetchLocalTmdbCollectionFallbackClient(colId);
+          } else {
+            try {
+              r = await fetchCollectionDetailCanonicalClient(colId);
+            } catch (_srvColErr) {
+              if (hasLocalTmdbCol && typeof fetchLocalTmdbCollectionFallbackClient === "function") {
+                r = await fetchLocalTmdbCollectionFallbackClient(colId);
+              }
+            }
+          }
+          if (!track.isConnected || !state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId) || String(state.activeDetails.id) !== String(currentMovieId)) return;
           const items = Array.isArray(r?.items) ? r.items : [];
           if (items.length <= 1) {
             if (wrap) wrap.style.display = "none";
@@ -6929,7 +7495,7 @@
             const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const subParts = [yearStr, voteStr].filter(Boolean).join(" · ");
-            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
               (isCurPart ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
               '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(colPoster) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
@@ -6942,9 +7508,9 @@
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(track);
           syncDetailCarouselSideButtonsClient(track);
-          setTimeout(() => syncDetailCarouselSideButtonsClient(track), 120);
+          setTimeout(() => { if (track.isConnected) syncDetailCarouselSideButtonsClient(track); }, 120);
         } catch (_err) {
-          if (wrap) wrap.style.display = "none";
+          if (wrap && wrap.isConnected) wrap.style.display = "none";
         }
       }
 
@@ -6973,7 +7539,18 @@
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         state.lastClosedDetailItem = null;
         const fm = document.getElementById("floatingFilterMount");
+        const focusWasInFm = Boolean(fm && typeof currentSpatialEl !== "undefined" && currentSpatialEl && fm.contains(currentSpatialEl));
         if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (focusWasInFm) {
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            const nextEl = (fm && fm.querySelector("button:not(:disabled), [tabindex='0']")) || document.getElementById("searchInp");
+            if (nextEl) jumpSpatialFocus(nextEl, false);
+          } else {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          }
+        }
       }
 
       // Wischgesten (Swipe Touch + Maus + Trackpad) und Pfeil-Wechsel (◀ / ▶) zum nächsten/vorherigen Titel basierend auf der Herkunftsliste (#10)
@@ -7002,7 +7579,7 @@
         const curType = resolveAdjacentCandidateTypeCodeClient(state.activeDetails);
         let idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId && resolveAdjacentCandidateTypeCodeClient(x) === curType);
         if (idx === -1) {
-          idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId);
+          idx = pool.findIndex(x => x && String(x.id || x.tmdb_id) === curId && !x.typeCode && !x.media_type && !x.type);
         }
         if (idx === -1) return null;
         const nextIdx = (idx + step + pool.length) % pool.length;
@@ -7025,6 +7602,8 @@
         if (isDetailAdjacentTransitionBusy) return;
         const adj = getAdjacentDetailItem(step);
         if (!adj) return;
+        const originId = state.activeDetails ? String(state.activeDetails.id || "") : "";
+        const originType = state.activeDetails ? resolveAdjacentCandidateTypeCodeClient(state.activeDetails) : "";
         triggerTmaHapticClient("selection");
         const stageEl = document.getElementById("detailHeroStageEl");
         const bodyEl = document.querySelector("#modalRoot .detail-content-body");
@@ -7040,6 +7619,7 @@
           setTimeout(() => {
             isDetailAdjacentTransitionBusy = false;
             if (!state.activeDetails || !document.querySelector("#modalRoot .modal-backdrop")) return;
+            if (originId && (String(state.activeDetails.id || "") !== originId || resolveAdjacentCandidateTypeCodeClient(state.activeDetails) !== originType)) return;
             openDetails(adj.typeCode, adj.id, false, adj.title, adj.poster_path);
           }, 145);
           return;
@@ -7549,6 +8129,8 @@
           ...(epIdxObj ? { episodes_index: epIdxObj } : {}),
           ...(firstVipSeasonNum !== undefined ? { firstVipSeason: firstVipSeasonNum } : {}),
           vote_average: Number(meta.vote_average || 0),
+          vote_count: Number(meta.vote_count || 0),
+          popularity: Number(meta.popularity || 0),
           fsk: String(meta.fsk || "FSK k.A."),
           genres: genresArr.join(", "),
           genre_ids: genreIdsArr,
@@ -7557,6 +8139,7 @@
           hasVipStreams: true,
           isSaved: isSavedLocal,
           isTelePortV1Catalog: true,
+          latest_stream_at: Number(entry.latest_stream_at || meta.latest_stream_at || entry.updated_at || meta.updated_at || 0),
           updated_at: Number(entry.updated_at || meta.updated_at || Date.now()),
           _pageNum: pageNum
         };
@@ -7599,23 +8182,142 @@
 
       const TELEPORT_V1_PAGE_SIZE = 48;
 
-      function sortTelePortV1RawEntriesClient(entries, sortMode) {
-        const mode = String(sortMode || "default");
+      function sortTelePortV1RawEntriesClient(entries, sortMode, viewMode) {
+        const rawMode = String(sortMode || "default").toLowerCase();
+        const vm = String(viewMode || (state && state.mode) || "trend").toLowerCase();
+        const mode = rawMode === "dir_asc"
+          ? ((vm === "top" || vm === "gems" || vm === "secret")
+              ? "rating_asc"
+              : ((vm === "new" || vm === "now_playing") ? "year_asc" : "pop_asc"))
+          : rawMode;
+        const getEntryYear = (m) => Number(m.year || String(m.release_date || m.first_air_date || "").slice(0, 4) || 0);
+        const getEntryPop = (e, m) => Number(m.popularity || m.vote_count || e.updated_at || m.updated_at || 0);
+        const getEntryAdded = (e, m) => Number(e.updated_at || m.updated_at || e.added_at || m.added_at || 0);
         entries.sort((a, b) => {
           const ma = (a && a.meta && typeof a.meta === "object") ? a.meta : {};
           const mb = (b && b.meta && typeof b.meta === "object") ? b.meta : {};
-          if (mode === "rating") return (Number(mb.vote_average) || 0) - (Number(ma.vote_average) || 0);
-          if (mode === "year") {
-            const ya = Number(ma.year || String(ma.release_date || ma.first_air_date || "").slice(0, 4) || 0);
-            const yb = Number(mb.year || String(mb.release_date || mb.first_air_date || "").slice(0, 4) || 0);
-            return yb - ya;
+          if (mode === "rating" || mode === "rating_desc") return (Number(mb.vote_average) || 0) - (Number(ma.vote_average) || 0);
+          if (mode === "rating_asc") return (Number(ma.vote_average) || 0) - (Number(mb.vote_average) || 0);
+          if (mode === "year" || mode === "year_desc" || mode === "newest") return getEntryYear(mb) - getEntryYear(ma);
+          if (mode === "year_asc" || mode === "oldest") {
+            const ya = getEntryYear(ma) || 9999;
+            const yb = getEntryYear(mb) || 9999;
+            return ya - yb;
           }
-          if (mode === "title") {
+          if (mode === "pop_desc") return getEntryPop(b, mb) - getEntryPop(a, ma);
+          if (mode === "pop_asc") return getEntryPop(a, ma) - getEntryPop(b, mb);
+          if (mode === "added_asc") return getEntryAdded(a, ma) - getEntryAdded(b, mb);
+          if (mode === "added_desc") return getEntryAdded(b, mb) - getEntryAdded(a, ma);
+          if (mode === "title" || mode === "title_asc") {
             return String(ma.title || ma.name || "").localeCompare(String(mb.title || mb.name || ""), "de");
           }
-          return (Number(b.updated_at || mb.updated_at) || 0) - (Number(a.updated_at || ma.updated_at) || 0);
+          if (mode === "title_desc") {
+            return String(mb.title || mb.name || "").localeCompare(String(ma.title || ma.name || ""), "de");
+          }
+          return getEntryAdded(b, mb) - getEntryAdded(a, ma);
         });
         return entries;
+      }
+
+      function buildTelePortV1UserFilterMatcherClient(bypass) {
+        if (bypass) return null;
+        const s = (state && state.settings && typeof state.settings === "object") ? state.settings : null;
+        if (!s) return null;
+        const showUnreleased = Boolean(s.showUnreleased);
+        const todayStr = showUnreleased ? "" : new Date().toISOString().slice(0, 10);
+        const filtersOn = s.filtersActive !== false;
+
+        const buildGenreMatcherForType = (tc) => {
+          const genreMap = tc === "s"
+            ? (typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {})
+            : (typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {});
+          const resolveNamesToSets = (namesArr) => {
+            const ids = new Set();
+            const names = new Set();
+            if (!Array.isArray(namesArr) || namesArr.length === 0) return { ids, names };
+            for (let i = 0; i < namesArr.length; i++) {
+              const raw = String(namesArr[i] || "").trim();
+              if (!raw) continue;
+              names.add(raw.toLowerCase());
+              if (typeof normalizeGenreNameForClient === "function") {
+                const mapped = String(normalizeGenreNameForClient(raw, tc) || "").trim();
+                if (mapped) names.add(mapped.toLowerCase());
+              }
+            }
+            for (const [gNameRaw, gIdRaw] of Object.entries(genreMap)) {
+              const gNameLow = String(gNameRaw || "").trim().toLowerCase();
+              const gNum = Number(gIdRaw);
+              if (gNameLow && names.has(gNameLow) && Number.isFinite(gNum) && gNum > 0) {
+                ids.add(gNum);
+                names.add(gNameLow);
+              }
+            }
+            return { ids, names };
+          };
+          const inc = resolveNamesToSets(s.includedGenres);
+          const exc = resolveNamesToSets(s.excludedGenres);
+          for (const id of inc.ids) exc.ids.delete(id);
+          for (const nm of inc.names) exc.names.delete(nm);
+          return { inc, exc };
+        };
+
+        const movieG = filtersOn ? buildGenreMatcherForType("m") : { inc: { ids: new Set(), names: new Set() }, exc: { ids: new Set(), names: new Set() } };
+        const seriesG = filtersOn ? buildGenreMatcherForType("s") : { inc: { ids: new Set(), names: new Set() }, exc: { ids: new Set(), names: new Set() } };
+
+        const incErasRaw = filtersOn && Array.isArray(s.includedEras) ? s.includedEras : [];
+        const excErasRaw = filtersOn && Array.isArray(s.excludedEras) ? s.excludedEras : [];
+        const eraList = (typeof ERA_OPTIONS_CLIENT !== "undefined" && Array.isArray(ERA_OPTIONS_CLIENT)) ? ERA_OPTIONS_CLIENT : [];
+        const incEraRanges = incErasRaw.length > 0
+          ? eraList.filter(e => e && incErasRaw.includes(e.id) && !excErasRaw.includes(e.id))
+          : [];
+        const excEraRanges = excErasRaw.length > 0
+          ? eraList.filter(e => e && excErasRaw.includes(e.id))
+          : [];
+
+        const hasAnyFilter = Boolean(
+          !showUnreleased ||
+          movieG.inc.ids.size > 0 || movieG.inc.names.size > 0 || movieG.exc.ids.size > 0 || movieG.exc.names.size > 0 ||
+          seriesG.inc.ids.size > 0 || seriesG.inc.names.size > 0 || seriesG.exc.ids.size > 0 || seriesG.exc.names.size > 0 ||
+          incEraRanges.length > 0 || excEraRanges.length > 0
+        );
+        if (!hasAnyFilter) return null;
+
+        return (entry, entryTc) => {
+          const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+          const rawDate = String(meta.release_date || meta.first_air_date || "").trim();
+          if (todayStr && rawDate.length >= 10 && rawDate.slice(0, 10) > todayStr) {
+            return false;
+          }
+          if (incEraRanges.length > 0 || excEraRanges.length > 0) {
+            const yr = Number(meta.year || rawDate.slice(0, 4) || 0);
+            if (incEraRanges.length > 0) {
+              if (!yr || !incEraRanges.some(er => yr >= Number(er.min || 0) && yr <= Number(er.max || 9999))) {
+                return false;
+              }
+            }
+            if (excEraRanges.length > 0 && yr > 0) {
+              if (excEraRanges.some(er => yr >= Number(er.min || 0) && yr <= Number(er.max || 9999))) {
+                return false;
+              }
+            }
+          }
+          const gm = entryTc === "s" ? seriesG : movieG;
+          if (gm.inc.ids.size > 0 || gm.inc.names.size > 0 || gm.exc.ids.size > 0 || gm.exc.names.size > 0) {
+            const gIds = Array.isArray(meta.genre_ids) ? meta.genre_ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+            const gNamesArr = Array.isArray(meta.genres)
+              ? meta.genres.map(g => String(g && typeof g === "object" ? (g.name || "") : g).trim().toLowerCase()).filter(Boolean)
+              : String(meta.genres || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+            if (gm.inc.ids.size > 0 || gm.inc.names.size > 0) {
+              const okInc = gIds.some(id => gm.inc.ids.has(id)) || gNamesArr.some(nm => gm.inc.names.has(nm));
+              if (!okInc) return false;
+            }
+            if (gm.exc.ids.size > 0 || gm.exc.names.size > 0) {
+              const hitExc = gIds.some(id => gm.exc.ids.has(id)) || gNamesArr.some(nm => gm.exc.names.has(nm));
+              if (hitExc) return false;
+            }
+          }
+          return true;
+        };
       }
 
       function getPaginatedTelePortV1DiscoverPageClient(type, genreId, sort, bypass, pageNum = 1, pageSize = TELEPORT_V1_PAGE_SIZE) {
@@ -7632,15 +8334,23 @@
         if (!getAllFn) return emptyRes;
         const rawEntries = getAllFn() || [];
         if (!Array.isArray(rawEntries) || rawEntries.length === 0) return emptyRes;
-        const targetType = type === "s" ? "tv" : "movie";
+        const targetTc = type === "s" ? "s" : "m";
+        const targetType = targetTc === "s" ? "tv" : "movie";
         const activeGenreIdStr = String(genreId || "all").trim();
         const activeGenreNum = activeGenreIdStr !== "all" ? Number(activeGenreIdStr) : 0;
-        const genreMap = type === "s"
-          ? (typeof SERIES_GENRES_CLIENT === "object" ? SERIES_GENRES_CLIENT : {})
-          : (typeof MOVIE_GENRES_CLIENT === "object" ? MOVIE_GENRES_CLIENT : {});
-        const activeGenreName = activeGenreNum && genreMap[activeGenreNum]
-          ? String(genreMap[activeGenreNum]).toLowerCase()
-          : "";
+        const genreMap = targetTc === "s"
+          ? (typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {})
+          : (typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {});
+        let activeGenreName = "";
+        if (activeGenreNum > 0) {
+          for (const [gNameRaw, gIdRaw] of Object.entries(genreMap)) {
+            if (Number(gIdRaw) === activeGenreNum) {
+              activeGenreName = String(gNameRaw || "").trim().toLowerCase();
+              break;
+            }
+          }
+        }
+        const userFilterMatcher = buildTelePortV1UserFilterMatcherClient(Boolean(bypass));
 
         const matchedEntries = [];
         for (const entry of rawEntries) {
@@ -7656,16 +8366,19 @@
             const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
             const gIds = Array.isArray(meta.genre_ids) ? meta.genre_ids : [];
             const hasGenreId = activeGenreNum > 0 && gIds.some(g => Number(g) === activeGenreNum);
-            const gStr = Array.isArray(meta.genres) ? meta.genres.join(", ") : String(meta.genres || "");
-            const hasGenreName = activeGenreName && gStr.toLowerCase().includes(activeGenreName);
+            const gStr = Array.isArray(meta.genres)
+              ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(", ")
+              : String(meta.genres || "");
+            const hasGenreName = Boolean(activeGenreName && gStr.toLowerCase().includes(activeGenreName));
             if (!hasGenreId && !hasGenreName) continue;
           }
+          if (userFilterMatcher && !userFilterMatcher(entry, targetTc)) continue;
           matchedEntries.push(entry);
         }
 
         const totalResults = matchedEntries.length;
         if (totalResults === 0) return emptyRes;
-        sortTelePortV1RawEntriesClient(matchedEntries, sort);
+        sortTelePortV1RawEntriesClient(matchedEntries, sort, state && state.mode);
 
         const totalPages = Math.max(1, Math.ceil(totalResults / safePageSize));
         const startIdx = (safePage - 1) * safePageSize;
@@ -7699,8 +8412,11 @@
         if (typeof window === "undefined" || !window.TelePortCatalog) return emptyRes;
         const q = String(query || "").trim();
         if (!q) return emptyRes;
-        const scope = String(searchScope || "all");
-        const mediaTypeFilter = scope === "m" ? "movie" : scope === "s" ? "tv" : "all";
+        const scope = String(searchScope || "all").toLowerCase();
+        if (scope === "person" || scope === "collection") return emptyRes;
+        const mediaTypeFilter = (scope === "m" || scope === "movie")
+          ? "movie"
+          : ((scope === "s" || scope === "tv" || scope === "series") ? "tv" : "all");
         let entries = [];
         if (typeof window.TelePortCatalog.searchLocalCatalog === "function") {
           entries = window.TelePortCatalog.searchLocalCatalog(q, {
@@ -7712,10 +8428,28 @@
           const qLower = q.toLowerCase();
           entries = (window.TelePortCatalog.getAllCatalogItems() || []).filter(e => {
             if (!e || !e.tmdb_id) return false;
-            if (mediaTypeFilter !== "all" && e.media_type !== mediaTypeFilter) return false;
-            const t = String(e.meta?.title || "").toLowerCase();
-            const ot = String(e.meta?.original_title || "").toLowerCase();
+            const entryType =
+              e.media_type === "tv" ||
+              String(e.media_id || "").startsWith("tv_") ||
+              String(e.media_id || "").startsWith("s_")
+                ? "tv"
+                : "movie";
+            if (mediaTypeFilter !== "all" && entryType !== mediaTypeFilter) return false;
+            const t = String(e.meta?.title || e.meta?.name || "").toLowerCase();
+            const ot = String(e.meta?.original_title || e.meta?.original_name || "").toLowerCase();
             return t.includes(qLower) || ot.includes(qLower);
+          });
+        }
+        const userFilterMatcher = buildTelePortV1UserFilterMatcherClient(Boolean(bypass));
+        if (userFilterMatcher && entries.length > 0) {
+          entries = entries.filter(e => {
+            const eTc =
+              e.media_type === "tv" ||
+              String(e.media_id || "").startsWith("tv_") ||
+              String(e.media_id || "").startsWith("s_")
+                ? "s"
+                : "m";
+            return userFilterMatcher(e, eTc);
           });
         }
         const totalResults = entries.length;
@@ -7723,7 +8457,7 @@
         const sortMode = String(sort || "default");
         if (sortMode !== "default") {
           entries = entries.slice();
-          sortTelePortV1RawEntriesClient(entries, sortMode);
+          sortTelePortV1RawEntriesClient(entries, sortMode, state && state.mode);
         }
         const totalPages = Math.max(1, Math.ceil(totalResults / safePageSize));
         const startIdx = (safePage - 1) * safePageSize;
@@ -7943,8 +8677,12 @@
               });
               return;
             }
-            const seasonSec = document.getElementById("detailStreamsSection");
-            if (seasonSec) seasonSec.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
+            if (typeof scrollToDetailBelowFoldClient === "function") {
+              scrollToDetailBelowFoldClient(null, "detailStreamsSection");
+            } else {
+              const seasonSec = document.getElementById("detailStreamsSection");
+              if (seasonSec) seasonSec.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
+            }
             return;
           }
           const idx = Math.max(0, Math.min(movieFiles.length - 1, Number(selectedVal) || 0));
@@ -7990,9 +8728,7 @@
           );
           if (!targetEp && Number(loadedSeasonNum) !== progSeasonNum) {
             const progSeasonAllFile = (Array.isArray(d.allStreamFiles) ? d.allStreamFiles : []).find(f =>
-              f && f.telegram_file_id && !f.is_download_only &&
-              String(f.codec || "").toUpperCase() !== "RAR" &&
-              !/\\.rar$/i.test(String(f.raw_filename || "")) &&
+              f && f.telegram_file_id && !isTelePortV1ArchiveFileClient(f) &&
               Number(f.season_number ?? 1) === progSeasonNum &&
               Number(f.episode_number ?? 1) === Number(prog.episode)
             );
@@ -8061,9 +8797,7 @@
         }
         const allSeriesFiles = Array.isArray(d.allStreamFiles)
           ? d.allStreamFiles.filter(f =>
-              f && f.telegram_file_id && !f.is_download_only && !f.isDownloadOnly &&
-              String(f.codec || "").toUpperCase() !== "RAR" &&
-              !/\\.rar$/i.test(String(f.raw_filename || ""))
+              f && f.telegram_file_id && !isTelePortV1ArchiveFileClient(f)
             )
           : [];
         if (allSeriesFiles.length > 0) {
@@ -8073,8 +8807,18 @@
           const epCode = "S" + String(sNum).padStart(2, "0") + "E" + String(eNum).padStart(2, "0");
           const epName0 = resolveClientEpisodeTitle(d.id, sNum, eNum, f0);
           setSeriesProgress(d.id, sNum, eNum, epName0);
+          const f0Fid = String(f0.telegram_file_id || f0.file_id || "");
+          if (f0Fid.startsWith("tpv1:")) {
+            requestTelegramStream(
+              f0Fid,
+              d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),
+              f0.quality || "auto",
+              { useTelePortV1Sources: true, typeCode: "s", tmdbId: Number(d.id), season: sNum, episode: eNum, seriesId: Number(d.id), seasonNumber: sNum, episodeNumber: eNum, epName: epName0 }
+            );
+            return;
+          }
           requestTelegramStream(
-            f0.telegram_file_id,
+            f0Fid,
             d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),
             f0.quality || "1080p",
             { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), seasonNumber: sNum, episodeNumber: eNum }
@@ -8097,8 +8841,12 @@
           });
           return;
         }
-        const seasonBox = document.getElementById("seasonBox");
-        if (seasonBox) seasonBox.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
+        if (typeof scrollToDetailBelowFoldClient === "function") {
+          scrollToDetailBelowFoldClient(null, "seasonBox");
+        } else {
+          const seasonBox = document.getElementById("seasonBox");
+          if (seasonBox) seasonBox.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth" });
+        }
       }
 
       function prepareDiscoverContextFromModal() {
@@ -8251,7 +8999,7 @@
           box.innerHTML = '<div class="embed-box"><iframe class="embed-frame" src="' + esc(embedUrl) + '" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1"></iframe></div>';
           return;
         }
-        const activeIframe = document.getElementById("detailBgTeaserIframe");
+        const activeIframe = document.getElementById("detailBgVideoIframe");
         if (activeIframe && embedUrl) {
           activeIframe.src = embedUrl;
         }
@@ -8349,7 +9097,11 @@
         if (willOpen) {
           ["modalPosterPickerBox", "modalRemapMediaBox"].forEach(pId => {
             const pEl = document.getElementById(pId);
-            if (pEl && pEl.style.display !== "none") pEl.style.display = "none";
+            if (pEl && pEl.style.display !== "none") {
+              pEl.style.display = "none";
+              if (pId === "modalPosterPickerBox" && typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
+              if (pId === "modalRemapMediaBox" && typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
+            }
           });
           if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
             modalDeliveryConfigExpanded = false;
@@ -8548,8 +9300,24 @@
         let genresStr = "";
         if (typeof hit?.genres === "string" && hit.genres) {
           genresStr = hit.genres;
-        } else if (Array.isArray(hit?.genre_ids) && hit.genre_ids.length > 0 && state.genres && typeof state.genres === "object") {
-          genresStr = hit.genre_ids.map(gid => state.genres[gid] || "").filter(Boolean).slice(0, 3).join(", ");
+        } else if (Array.isArray(hit?.genre_ids) && hit.genre_ids.length > 0) {
+          const baseGenreMap = tc === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
+          const idToName = {};
+          if (baseGenreMap && typeof baseGenreMap === "object") {
+            for (const [gName, gId] of Object.entries(baseGenreMap)) {
+              idToName[String(gId)] = gName;
+            }
+          }
+          if (state.genres && typeof state.genres === "object") {
+            for (const [gKey, gVal] of Object.entries(state.genres)) {
+              if (typeof gVal === "number" || /^\\d+$/.test(String(gVal || ""))) {
+                idToName[String(gVal)] = gKey;
+              } else if (/^\\d+$/.test(String(gKey || "")) && typeof gVal === "string") {
+                idToName[String(gKey)] = gVal;
+              }
+            }
+          }
+          genresStr = hit.genre_ids.map(gid => idToName[String(gid)] || "").filter(Boolean).slice(0, 3).join(", ");
         }
 
         return {

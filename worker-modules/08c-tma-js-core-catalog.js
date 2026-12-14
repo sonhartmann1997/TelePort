@@ -2122,7 +2122,7 @@
         tvOverscanLevel = normalized;
         try { localStorage.setItem("tma_tv_overscan", normalized); } catch (e) {}
         applyTvOverscanToDom();
-        if (state && state.sidebarOpen) renderFilterSidebarContent(false);
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
         const label = normalized === "0" ? "0 % (Vollbild)" : (normalized.replace(".", ",") + " % Sicherheitsrand");
         showHudToast("📺 TV-Bildrand (Overscan): " + label);
       }
@@ -2141,7 +2141,7 @@
         appTheme = nextTheme || "dark";
         try { localStorage.setItem("tma_theme", appTheme); } catch (e) {}
         applyThemeAndAccessibilityToDom();
-        if (state && state.sidebarOpen) renderFilterSidebarContent();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
         const themeLabel = appTheme === "light" ? "☀️ Light Mode" : appTheme === "cyberpunk" ? "⚡ Cyberpunk / Neon-Cinema Mode" : "🌙 Dark Mode";
         showHudToast("🎨 Design & Telegram-Farben: " + themeLabel);
       }
@@ -2150,9 +2150,23 @@
         colorblindMode = !colorblindMode;
         try { localStorage.setItem("tma_colorblind", colorblindMode ? "1" : "0"); } catch (e) {}
         applyThemeAndAccessibilityToDom();
-        if (state && state.sidebarOpen) renderFilterSidebarContent();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
         const filterMount = document.getElementById("floatingFilterMount");
-        if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
+        if (filterMount) {
+          const hadSpatialInFilterMount = Boolean(
+            typeof currentSpatialEl !== "undefined" &&
+            currentSpatialEl &&
+            filterMount.contains(currentSpatialEl)
+          );
+          filterMount.innerHTML = buildFloatingFilterBarHtml();
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (hadSpatialInFilterMount) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          }
+        }
         showHudToast(colorblindMode ? "👁️ Farbenblind-Modus aktiviert (Blau / Orange + Konturen)" : "👁️ Standard-Farbschema aktiviert");
       }
 
@@ -2160,10 +2174,11 @@
         mouseHoverNavEnabled = !mouseHoverNavEnabled;
         try { localStorage.setItem("tma_mouse_hover_nav", mouseHoverNavEnabled ? "1" : "0"); } catch (e) {}
         applyThemeAndAccessibilityToDom();
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (state && state.sidebarOpen) {
-          renderFilterSidebarContent(false);
+          renderFilterSidebarContent(false, { subPanelOnly: true });
           const sbBtn = document.getElementById("sidebarMouseHoverNavBtn");
-          if (sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
         }
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsMouseHoverNavBtn");
@@ -2171,7 +2186,7 @@
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(mouseHoverNavEnabled));
             stBtn.innerHTML = '<span>🖱️ Maus-Hover Navigation (Mauszeiger verschiebt Auswahl)</span><b>' + (mouseHoverNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
-            if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
         showHudToast(mouseHoverNavEnabled ? "🖱️ Maus-Hover Navigation: AKTIVIERT" : "🖱️ Maus-Hover Navigation: DEAKTIVIERT");
@@ -2180,10 +2195,11 @@
       function toggleModalHoldNav() {
         modalHoldNavEnabled = !modalHoldNavEnabled;
         try { localStorage.setItem("tma_modal_hold_nav", modalHoldNavEnabled ? "1" : "0"); } catch (e) {}
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (state && state.sidebarOpen) {
-          renderFilterSidebarContent(false);
+          renderFilterSidebarContent(false, { subPanelOnly: true });
           const sbBtn = document.getElementById("sidebarModalHoldNavBtn");
-          if (sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
         }
         if (state && state.currentView === "settings") {
           const stBtn = document.getElementById("settingsModalHoldNavBtn");
@@ -2191,7 +2207,7 @@
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(modalHoldNavEnabled));
             stBtn.innerHTML = '<span>⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln</span><b>' + (modalHoldNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
-            if (!state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
         showHudToast(modalHoldNavEnabled ? "⏩ Langer Pfeildruck (Titel wechseln): AKTIV" : "⏩ Langer Pfeildruck (Titel wechseln): AUS");
@@ -2548,9 +2564,11 @@
       let _uiScalePersistDebounceTimer = null;
       function schedulePersistUiScaleRemoteClient() {
         if (!state || !state.isAuthenticated || !chatId || chatId === "guest") return;
+        if (typeof isTeleportV1ZeroWorkerOfflineActiveClient === "function" && isTeleportV1ZeroWorkerOfflineActiveClient()) return;
         if (_uiScalePersistDebounceTimer) clearTimeout(_uiScalePersistDebounceTimer);
         _uiScalePersistDebounceTimer = setTimeout(() => {
           _uiScalePersistDebounceTimer = null;
+          if (typeof isTeleportV1ZeroWorkerOfflineActiveClient === "function" && isTeleportV1ZeroWorkerOfflineActiveClient()) return;
           apiFetchJson(API_BASE + "/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2564,7 +2582,7 @@
         uiScale[key] = clamped;
         schedulePersistUiScaleLocalClient();
         applyUiScaleToDom();
-        if (state && state.sidebarOpen) renderFilterSidebarContent(false);
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
         const labelPrefix = key === "all" ? "🔍 Zoom" : key === "text" ? "🔤 Textgröße" : key === "cover" ? "🖼️ Covergröße" : "🎛️ Menügröße";
         showLiveZoomBadgeClient(labelPrefix + ": " + clamped + "%");
         if (persistRemote) {
@@ -2581,7 +2599,7 @@
         uiScale = { ...DEFAULT_UI_SCALE };
         try { localStorage.setItem("tma_ui_scale", JSON.stringify(uiScale)); } catch (e) {}
         applyUiScaleToDom();
-        if (state && state.sidebarOpen) renderFilterSidebarContent(false);
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
         showLiveZoomBadgeClient("🔍 Zoom: 100% (Standard)");
         schedulePersistUiScaleRemoteClient();
       }
@@ -2671,73 +2689,57 @@
             state.sidebarTab = null;
           }
         }
+        if (!state.sidebarOpen) {
+          closeFilterSidebar(false);
+          return;
+        }
         const drawer = document.getElementById("filterSidebarDrawer");
         const backdrop = document.getElementById("sidebarBackdrop");
-        if (state.sidebarOpen) {
-          const curTrig = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && (!drawer || !drawer.contains(currentSpatialEl)))
-            ? currentSpatialEl
-            : (document.activeElement && document.activeElement !== document.body && (!drawer || !drawer.contains(document.activeElement)) ? document.activeElement : null);
-          if (curTrig && typeof lastElevatorReturnEl !== "undefined" && (!lastElevatorReturnEl || !document.body.contains(lastElevatorReturnEl))) {
-            lastElevatorReturnEl = curTrig;
-          }
+        const curTrig = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && (!drawer || !drawer.contains(currentSpatialEl)))
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body && (!drawer || !drawer.contains(document.activeElement)) ? document.activeElement : null);
+        if (curTrig && typeof lastElevatorReturnEl !== "undefined" && (!lastElevatorReturnEl || !document.body.contains(lastElevatorReturnEl))) {
+          lastElevatorReturnEl = curTrig;
         }
-        if (drawer) drawer.classList.toggle("open", Boolean(state.sidebarOpen));
-        if (backdrop) backdrop.classList.toggle("open", Boolean(state.sidebarOpen));
+        if (drawer) drawer.classList.add("open");
+        if (backdrop) backdrop.classList.add("open");
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
-        if (state.sidebarOpen) {
-          if (typeof closeSearchGenreDropdownOverlay === "function") {
-            closeSearchGenreDropdownOverlay(false);
-          }
-          if (typeof closeRightMenuOverlayClient === "function") {
-            closeRightMenuOverlayClient(null, false);
-          }
-          renderFilterSidebarContent(Boolean(state.sidebarTab) && allowAutoSpatial);
-          if (typeof window.refreshTvSyncDevicesLazyClient === "function") {
-            window.refreshTvSyncDevicesLazyClient(false);
-          }
-          if (!state.sidebarTab && allowAutoSpatial) {
-            const firstCatTab = document.getElementById("sidebarCatTab_genres") || document.querySelector("#sidebarDrawerBody .sidebar-menu-row");
-            if (firstCatTab && typeof jumpSpatialFocus === "function") {
-              jumpSpatialFocus(firstCatTab, false);
-            }
-          }
-        } else {
-          state.sidebarTab = null;
-          if (drawer) drawer.classList.remove("has-subpanel");
-          if (allowAutoSpatial) {
-            const canRestoreReturn = Boolean(
-              typeof lastElevatorReturnEl !== "undefined" &&
-              lastElevatorReturnEl &&
-              document.body.contains(lastElevatorReturnEl) &&
-              (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastElevatorReturnEl))
-            );
-            if (canRestoreReturn && typeof jumpSpatialFocus === "function") {
-              jumpSpatialFocus(lastElevatorReturnEl, false);
-              lastElevatorReturnEl = null;
-            } else {
-              if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
-              if (typeof focusFirstResultCard === "function") {
-                focusFirstResultCard(false);
-              }
-            }
-          } else {
-            if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
-            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && drawer && drawer.contains(currentSpatialEl)) {
-              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
-              currentSpatialEl = null;
-            }
-          }
-          if (typeof triggerSideEdgeHintsAutoFadeClient === "function") {
-            triggerSideEdgeHintsAutoFadeClient(2500, "close");
+        if (typeof closeAutocomplete === "function") {
+          closeAutocomplete();
+        }
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
+        if (typeof closeRightMenuOverlayClient === "function") {
+          closeRightMenuOverlayClient(null, false);
+        }
+        if (
+          typeof stopHeroBackgroundVideoTeaserClient === "function" &&
+          !(typeof isHeroForegroundTrailerModeActiveClient === "function" && isHeroForegroundTrailerModeActiveClient())
+        ) {
+          stopHeroBackgroundVideoTeaserClient();
+        }
+        renderFilterSidebarContent(Boolean(state.sidebarTab) && allowAutoSpatial);
+        if (state.sidebarTab === "tvsync" && typeof window.refreshTvSyncDevicesLazyClient === "function") {
+          window.refreshTvSyncDevicesLazyClient(false);
+        }
+        if (!state.sidebarTab && allowAutoSpatial) {
+          const firstCatTab = document.getElementById("sidebarCatTab_genres") || document.querySelector("#sidebarDrawerBody .sidebar-menu-row");
+          if (firstCatTab && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(firstCatTab, false);
           }
         }
         syncTelegramBackButtonClient();
       }
 
       function closeFilterSidebar(suppressEdgeHint = false) {
+        if (window._sbSplitPreviewTimer) {
+          clearTimeout(window._sbSplitPreviewTimer);
+          window._sbSplitPreviewTimer = null;
+        }
         const wasOpen = Boolean(state.sidebarOpen || document.getElementById("filterSidebarDrawer")?.classList.contains("open"));
         state.sidebarOpen = false;
         state.sidebarTab = null;
@@ -2783,13 +2785,17 @@
       }
 
       function switchSidebarCategoryTab(tabName, jumpIntoRightPanel = true) {
+        if (window._sbSplitPreviewTimer) {
+          clearTimeout(window._sbSplitPreviewTimer);
+          window._sbSplitPreviewTimer = null;
+        }
         const isPreviewReq = jumpIntoRightPanel === "preview";
         const isToggleReq = jumpIntoRightPanel === "toggle";
         const autoSpatial = shouldUseAutoSpatialFocusClient();
         if (isPreviewReq) {
           if (state.sidebarTab === tabName) return;
           state.sidebarTab = tabName;
-          renderFilterSidebarContent(false);
+          renderFilterSidebarContent(false, { previewOnly: true });
           syncTelegramBackButtonClient();
           return;
         }
@@ -2802,6 +2808,9 @@
           ? true
           : (Boolean(jumpIntoRightPanel) && autoSpatial);
         renderFilterSidebarContent(shouldJump);
+        if (tabName === "tvsync" && typeof window.refreshTvSyncDevicesLazyClient === "function") {
+          window.refreshTvSyncDevicesLazyClient(false);
+        }
         syncTelegramBackButtonClient();
       }
 
@@ -2860,16 +2869,36 @@
         showHudToast("Tipp: Öffne die Mini-App in Telegram oder nutze im Browser „Zum Startbildschirm hinzufügen“.");
       }
 
-      function renderFilterSidebarContent(jumpToOptions = false) {
+      function renderFilterSidebarContent(jumpToOptions = false, renderOpts = null) {
         const body = document.getElementById("sidebarDrawerBody");
         const subPanel = document.getElementById("sidebarRightSubPanel");
         const drawer = document.getElementById("filterSidebarDrawer");
         if (!body) return;
         const s = state.settings || {};
         const curTab = state.sidebarTab || null;
+        const isPreviewOnlyUpdate = Boolean(
+          renderOpts &&
+          renderOpts.previewOnly &&
+          !jumpToOptions &&
+          body.children.length > 0 &&
+          body.querySelector(".sidebar-menu-row[data-sb-cat]")
+        );
+        const isSubPanelOnlyUpdate = Boolean(
+          !isPreviewOnlyUpdate &&
+          renderOpts &&
+          renderOpts.subPanelOnly &&
+          !jumpToOptions &&
+          body.children.length > 0 &&
+          body.querySelector(".sidebar-menu-row[data-sb-cat]")
+        );
 
+        const normPlatformIdFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v) => String(v || "").trim().toLowerCase();
+        const incPlatformsSet = new Set((Array.isArray(s.includedPlatforms) ? s.includedPlatforms : []).map(normPlatformIdFn).filter(Boolean));
+        const excPlatformsSet = new Set((Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : []).map(normPlatformIdFn).filter(Boolean));
         const gCount = (s.includedGenres || []).length + (s.excludedGenres || []).length;
-        const pCount = (s.includedPlatforms || []).length + (s.excludedPlatforms || []).length;
+        const pCount = incPlatformsSet.size + excPlatformsSet.size;
         const eCount = (s.includedEras || []).length + (s.excludedEras || []).length + (s.showUnreleased ? 1 : 0);
         const stCount = (s.includedStudios || []).length + (s.excludedStudios || []).length;
         const fCount = (s.includedFsk || []).length + (s.excludedFsk || []).length;
@@ -2924,7 +2953,23 @@
           : !isTvDev;
         const canShowSidebarBackBtn = !isInTelegram && !isNativeApk && Array.isArray(state.history) && state.history.length > 0;
 
-        // Linke Hauptspalte: Kompakter Konto-Kopfbereich -> Direkt darunter Katalog-Filter im Hauptfokus -> Ansicht -> Kompakte Werkzeuge unten
+        // Linke Hauptspalte: Im Preview-/Subpanel-Only-Modus keinen DOM-Rebuild auslösen (0 Layout-Thrash auf TV)
+        if (isPreviewOnlyUpdate) {
+          const catRows = body.querySelectorAll(".sidebar-menu-row[data-sb-cat]");
+          for (let i = 0; i < catRows.length; i++) {
+            const row = catRows[i];
+            row.classList.toggle("active", row.getAttribute("data-sb-cat") === curTab);
+          }
+        } else if (isSubPanelOnlyUpdate) {
+          const designBadgeEl = document.querySelector("#sidebarSecBtn_design .sidebar-menu-row-right");
+          if (designBadgeEl && designBadgeEl.firstChild && designBadgeEl.firstChild.nodeType === 3) {
+            designBadgeEl.firstChild.nodeValue = themeBadge;
+          }
+          const scaleBadgeEl = document.querySelector("#sidebarSecBtn_scale .sidebar-menu-row-right");
+          if (scaleBadgeEl && scaleBadgeEl.firstChild && scaleBadgeEl.firstChild.nodeType === 3) {
+            scaleBadgeEl.firstChild.nodeValue = scaleBadge;
+          }
+        } else {
         body.innerHTML =
           /* 0. Konto & Schnell-Entdecken */
           '<div class="sidebar-section">' +
@@ -3054,6 +3099,7 @@
               '</button>' +
             '</div>' +
           '</div>';
+        }
 
         // Rechtes Optionen-Panel (#sidebarRightSubPanel) aufbauen, sobald eine Kategorie aktiv ist
         if (drawer) {
@@ -3091,8 +3137,8 @@
               catActiveCount = pCount;
               subContentHtml = '<div class="direct-filter-grid">' +
                 PLATFORM_OPTIONS_CLIENT.map(pl => {
-                  const isInc = (s.includedPlatforms || []).includes(pl.id);
-                  const isExc = (s.excludedPlatforms || []).includes(pl.id);
+                  const isInc = incPlatformsSet.has(pl.id);
+                  const isExc = excPlatformsSet.has(pl.id);
                   return renderDirectFilterOptionCard("platform", pl.id, getPlatformIconSvgClient(pl.id) + '<span>' + esc(pl.label) + '</span>', isInc, isExc);
                 }).join("") +
               '</div>';
@@ -3200,7 +3246,9 @@
           }
         }
 
-        body.scrollTop = prevBodyScroll;
+        if (!isPreviewOnlyUpdate && !isSubPanelOnlyUpdate) {
+          body.scrollTop = prevBodyScroll;
+        }
         if (subPanel) {
           subPanel.scrollTop = (_lastSidebarSubPanelTab === curTab) ? prevSubScroll : 0;
         }
@@ -3208,6 +3256,7 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+        if (isPreviewOnlyUpdate) return;
 
         const searchRoot = drawer || body;
         const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
@@ -3227,6 +3276,9 @@
             const fb = document.getElementById("sidebarCatTab_genres") || document.getElementById("sidebarHeaderCloseBtn") || document.getElementById("sidebarBrandLogo");
             if (fb && typeof setSpatialFocus === "function") setSpatialFocus(fb, false);
           }
+        } else if (!allowAutoSpatial && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
       }
 
@@ -5602,10 +5654,20 @@
         const nameToGenreIds = (namesArr) => {
           const out = new Set();
           if (!Array.isArray(namesArr) || namesArr.length === 0) return out;
-          const lowerNeedles = new Set(namesArr.map(n => String(n || "").trim().toLowerCase()).filter(Boolean));
-          for (const gid of Object.keys(genreMapObj)) {
-            const gName = String(genreMapObj[gid] || "").trim().toLowerCase();
-            if (gName && lowerNeedles.has(gName)) out.add(String(gid));
+          const lowerNeedles = new Set();
+          for (let i = 0; i < namesArr.length; i++) {
+            const raw = String(namesArr[i] || "").trim();
+            if (!raw) continue;
+            lowerNeedles.add(raw.toLowerCase());
+            if (typeof normalizeGenreNameForClient === "function") {
+              const mapped = String(normalizeGenreNameForClient(raw, tc) || "").trim();
+              if (mapped) lowerNeedles.add(mapped.toLowerCase());
+            }
+          }
+          for (const [gNameRaw, gIdRaw] of Object.entries(genreMapObj)) {
+            const gName = String(gNameRaw || "").trim().toLowerCase();
+            const gId = String(gIdRaw == null ? "" : gIdRaw).trim();
+            if (gName && gId && lowerNeedles.has(gName)) out.add(gId);
           }
           return out;
         };
@@ -5753,6 +5815,12 @@
           title_asc: tc === "s" ? "name.asc" : "title.asc"
         };
         const mStr = String(mode || "trend").toLowerCase();
+        const rawSort = String(sort || "default");
+        const effectiveSort = rawSort === "dir_asc"
+          ? ((mStr === "top" || mStr === "gems" || mStr === "secret")
+              ? "rating_asc"
+              : ((mStr === "new" || mStr === "now_playing") ? "year_asc" : "pop_asc"))
+          : rawSort;
         const gStr = String(genreId || "all").trim();
         const hasGenre = gStr && gStr !== "all" && /^\\d+$/.test(gStr);
         const cStr = String(companyId || "").trim();
@@ -5762,20 +5830,20 @@
 
         if (isRandomMode) {
           params.page = p > 1 ? p : (1 + Math.floor(Math.random() * 5));
-          params.sort_by = sortMap[sort] || "popularity.desc";
+          params.sort_by = sortMap[effectiveSort] || "popularity.desc";
           params["vote_count.gte"] = 50;
-        } else if (mStr === "trend" && !hasGenre && !hasCompany && !hasUserFilters && (!sort || sort === "default" || sort === "pop_desc")) {
+        } else if (mStr === "trend" && !hasGenre && !hasCompany && !hasUserFilters && (!effectiveSort || effectiveSort === "default" || effectiveSort === "pop_desc")) {
           endpoint = "/trending/" + pathType + "/week";
           delete params["primary_release_date.lte"];
           delete params["first_air_date.lte"];
-        } else if ((mStr === "new" || mStr === "now_playing") && !hasGenre && !hasCompany && !hasUserFilters) {
+        } else if ((mStr === "new" || mStr === "now_playing") && !hasGenre && !hasCompany && !hasUserFilters && (!effectiveSort || effectiveSort === "default")) {
           endpoint = tc === "s" ? "/tv/on_the_air" : "/movie/now_playing";
           delete params["primary_release_date.lte"];
           delete params["first_air_date.lte"];
           if (tc === "m") params.region = "DE";
         } else {
-          params.sort_by = sortMap[sort] || (mStr === "top" || mStr === "gems" ? "vote_average.desc" : (mStr === "new" ? (tc === "s" ? "first_air_date.desc" : "primary_release_date.desc") : "popularity.desc"));
-          if (mStr === "top" || sort === "rating_desc") {
+          params.sort_by = sortMap[effectiveSort] || (mStr === "top" || mStr === "gems" ? "vote_average.desc" : (mStr === "new" ? (tc === "s" ? "first_air_date.desc" : "primary_release_date.desc") : "popularity.desc"));
+          if (mStr === "top" || effectiveSort === "rating_desc" || effectiveSort === "rating_asc") {
             params["vote_count.gte"] = 150;
           } else if (mStr === "secret" || mStr === "gems") {
             params["vote_average.gte"] = 7.2;
@@ -5810,14 +5878,84 @@
         };
       }
 
-      async function fetchLocalTmdbSearchFallbackClient(query, scope, pageNum) {
+      async function fetchLocalTmdbSearchFallbackClient(query, scope, pageNum, opts) {
         const cleanQ = String(query || "").trim();
         if (!cleanQ) return null;
         const p = Math.max(1, Number(pageNum) || 1);
         const sc = String(scope || "all").toLowerCase();
+
+        if (sc === "collection") {
+          const data = await tpDirectTmdbFetchJsonClient("/search/collection", {
+            query: cleanQ,
+            language: "de-DE",
+            include_adult: "false",
+            page: p
+          }, { ttlMs: 5 * 60 * 1000 });
+          if (!data || !Array.isArray(data.results)) return null;
+          const collections = data.results
+            .filter(c => c && Number(c.id) > 0 && c.name)
+            .slice(0, 20)
+            .map(c => ({
+              id: Number(c.id),
+              name: String(c.name || "").trim(),
+              poster_path: String(c.poster_path || "").trim(),
+              backdrop_path: String(c.backdrop_path || "").trim(),
+              overview: String(c.overview || "").trim()
+            }));
+          const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+          return {
+            ok: true,
+            _fromLocalTmdbFallback: true,
+            items: [],
+            persons: [],
+            collections,
+            universes: [],
+            studios: [],
+            filteredOutCount: 0,
+            totalPages,
+            totalResults: Number(data.total_results || collections.length),
+            hasMore: p < totalPages
+          };
+        }
+
+        if (sc === "person") {
+          const data = await tpDirectTmdbFetchJsonClient("/search/person", {
+            query: cleanQ,
+            language: "de-DE",
+            include_adult: "false",
+            page: p
+          }, { ttlMs: 5 * 60 * 1000 });
+          if (!data || !Array.isArray(data.results)) return null;
+          const persons = data.results
+            .filter(r => r && Number(r.id) > 0 && r.name)
+            .slice(0, 20)
+            .map(r => ({
+              id: Number(r.id),
+              name: String(r.name || "").trim(),
+              profile_path: String(r.profile_path || "").trim(),
+              known_for: String(r.known_for_department || ""),
+              known_for_department: String(r.known_for_department || "")
+            }));
+          const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+          return {
+            ok: true,
+            _fromLocalTmdbFallback: true,
+            items: [],
+            persons,
+            collections: [],
+            universes: [],
+            studios: [],
+            filteredOutCount: 0,
+            totalPages,
+            totalResults: Number(data.total_results || persons.length),
+            hasMore: p < totalPages
+          };
+        }
+
+        const isSeriesScope = sc === "s" || sc === "tv" || sc === "series";
         const endpoint = sc === "m" || sc === "movie"
           ? "/search/movie"
-          : (sc === "s" || sc === "tv" ? "/search/tv" : "/search/multi");
+          : (isSeriesScope ? "/search/tv" : "/search/multi");
         const data = await tpDirectTmdbFetchJsonClient(endpoint, {
           query: cleanQ,
           language: "de-DE",
@@ -5825,8 +5963,8 @@
           page: p
         }, { ttlMs: 3 * 60 * 1000 });
         if (!data || !Array.isArray(data.results)) return null;
-        const fallbackTc = sc === "s" || sc === "tv" ? "s" : "m";
-        const items = [];
+        const fallbackTc = isSeriesScope ? "s" : "m";
+        let items = [];
         const persons = [];
         for (const r of data.results) {
           if (!r || !r.id) continue;
@@ -5835,6 +5973,7 @@
               id: Number(r.id),
               name: String(r.name || "").trim(),
               profile_path: String(r.profile_path || "").trim(),
+              known_for: String(r.known_for_department || ""),
               known_for_department: String(r.known_for_department || "")
             });
             continue;
@@ -5842,6 +5981,88 @@
           const mapped = mapLocalTmdbListItemClient(r, fallbackTc);
           if (mapped) items.push(mapped);
         }
+
+        let filteredOutCount = 0;
+        const applyUserFilters = Boolean(opts && opts.applyUserFilters);
+        const bypassFilters = Boolean(opts && opts.bypassFilters);
+        if (applyUserFilters && !bypassFilters && items.length > 0 && state && state.settings && typeof state.settings === "object") {
+          const s = state.settings;
+          const showUnreleased = Boolean(s.showUnreleased);
+          const todayStr = showUnreleased ? "" : new Date().toISOString().slice(0, 10);
+          const filtersOn = s.filtersActive !== false;
+
+          const buildGenreIdsForType = (tc) => {
+            const genreMapObj = tc === "s" ? (SERIES_GENRES_CLIENT || {}) : (MOVIE_GENRES_CLIENT || {});
+            const resolveIds = (namesArr) => {
+              const out = new Set();
+              if (!Array.isArray(namesArr) || namesArr.length === 0) return out;
+              const needles = new Set();
+              for (let i = 0; i < namesArr.length; i++) {
+                const raw = String(namesArr[i] || "").trim();
+                if (!raw) continue;
+                needles.add(raw.toLowerCase());
+                if (typeof normalizeGenreNameForClient === "function") {
+                  const mapped = String(normalizeGenreNameForClient(raw, tc) || "").trim();
+                  if (mapped) needles.add(mapped.toLowerCase());
+                }
+              }
+              for (const [gNameRaw, gIdRaw] of Object.entries(genreMapObj)) {
+                const gName = String(gNameRaw || "").trim().toLowerCase();
+                const gNum = Number(gIdRaw);
+                if (gName && needles.has(gName) && Number.isFinite(gNum) && gNum > 0) out.add(gNum);
+              }
+              return out;
+            };
+            const inc = resolveIds(s.includedGenres);
+            const exc = resolveIds(s.excludedGenres);
+            for (const id of inc) exc.delete(id);
+            return { inc, exc };
+          };
+
+          const mGenres = filtersOn ? buildGenreIdsForType("m") : { inc: new Set(), exc: new Set() };
+          const sGenres = filtersOn ? buildGenreIdsForType("s") : { inc: new Set(), exc: new Set() };
+          const incEras = filtersOn && Array.isArray(s.includedEras) ? s.includedEras : [];
+          const excEras = filtersOn && Array.isArray(s.excludedEras) ? s.excludedEras : [];
+          const eraOpts = Array.isArray(ERA_OPTIONS_CLIENT) ? ERA_OPTIONS_CLIENT : [];
+          const incEraRanges = incEras.length > 0 ? eraOpts.filter(e => e && incEras.includes(e.id) && !excEras.includes(e.id)) : [];
+          const excEraRanges = excEras.length > 0 ? eraOpts.filter(e => e && excEras.includes(e.id)) : [];
+
+          const beforeLen = items.length;
+          items = items.filter(it => {
+            const rawDate = String(it.release_date || it.first_air_date || "").trim();
+            if (todayStr && rawDate.length >= 10 && rawDate.slice(0, 10) > todayStr) return false;
+            if (incEraRanges.length > 0 || excEraRanges.length > 0) {
+              const yr = Number(rawDate.slice(0, 4) || 0);
+              if (incEraRanges.length > 0 && (!yr || !incEraRanges.some(er => yr >= Number(er.min || 0) && yr <= Number(er.max || 9999)))) return false;
+              if (excEraRanges.length > 0 && yr > 0 && excEraRanges.some(er => yr >= Number(er.min || 0) && yr <= Number(er.max || 9999))) return false;
+            }
+            const gSet = it.typeCode === "s" ? sGenres : mGenres;
+            if (gSet.inc.size > 0 || gSet.exc.size > 0) {
+              const gIds = Array.isArray(it.genre_ids) ? it.genre_ids.map(Number) : [];
+              if (gSet.inc.size > 0 && !gIds.some(id => gSet.inc.has(id))) return false;
+              if (gSet.exc.size > 0 && gIds.some(id => gSet.exc.has(id))) return false;
+            }
+            return true;
+          });
+          filteredOutCount = Math.max(0, beforeLen - items.length);
+        }
+
+        const sortOpt = String((opts && opts.sort) || "default").toLowerCase();
+        if (applyUserFilters && sortOpt && sortOpt !== "default" && items.length > 1) {
+          const effSort = sortOpt === "dir_asc" ? "pop_asc" : sortOpt;
+          const getYr = (it) => Number(String(it.release_date || it.first_air_date || "").slice(0, 4) || 0);
+          items.sort((a, b) => {
+            if (effSort === "pop_desc") return (Number(b.popularity) || 0) - (Number(a.popularity) || 0);
+            if (effSort === "pop_asc") return (Number(a.popularity) || 0) - (Number(b.popularity) || 0);
+            if (effSort === "rating_desc" || effSort === "rating") return (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0);
+            if (effSort === "rating_asc") return (Number(a.vote_average) || 0) - (Number(b.vote_average) || 0);
+            if (effSort === "year_desc" || effSort === "newest" || effSort === "year") return getYr(b) - getYr(a);
+            if (effSort === "year_asc" || effSort === "oldest") return (getYr(a) || 9999) - (getYr(b) || 9999);
+            if (effSort === "title_asc" || effSort === "title") return String(a.title || a.name || "").localeCompare(String(b.title || b.name || ""), "de");
+            return 0;
+          });
+        }
+
         const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
         return {
           ok: true,
@@ -5851,6 +6072,7 @@
           collections: [],
           universes: [],
           studios: [],
+          filteredOutCount,
           totalPages,
           totalResults: Number(data.total_results || items.length),
           hasMore: p < totalPages
@@ -8339,6 +8561,8 @@
       // - Blockiert automatisch bei Modals, Hero-Slider, Suchfeld, vertikalem Scrollen, Multi-Touch & horizontal scrollbaren Leisten
       (function initSidebarTouchSwipeGesturesClient() {
         if (typeof window === "undefined" || window.__tpSidebarTouchSwipeBound) return;
+        const isTvNoTouchSidebar = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
+        if (isTvNoTouchSidebar) return;
         window.__tpSidebarTouchSwipeBound = true;
 
         const EDGE_ZONE_PX = 30;
@@ -8367,11 +8591,13 @@
           if (document.getElementById("customDialogRoot")?.firstElementChild) return true;
           if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return true;
           if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return true;
+          if (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) return true;
           const manual900m = document.getElementById("manualNoTmdbConfirmModalOverlay");
           if (manual900m && manual900m.style.display && manual900m.style.display !== "none") return true;
           if (document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open")) return true;
           if (document.getElementById("searchAutocompleteBox")?.classList.contains("open")) return true;
           if (document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")) return true;
+          if (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient()) return true;
           return false;
         };
 
@@ -9199,20 +9425,28 @@
             img._coverTriedUrls.add(safeUrl);
             img._coverTriedUrls.add(safeUrl.split("?")[0]);
             img.dataset.coverServerHealTried = "1";
-            img.dataset.coverHealDone = "0";
+            const srcAlreadyMatches = img.getAttribute("src") === safeUrl;
             if (!img._coverLoadBound) {
               img._coverLoadBound = true;
               img.addEventListener("load", () => {
+                const loadedSrc = String(img.getAttribute("src") || "");
+                if (img.hasAttribute("data-lazy-src") || loadedSrc === LAZY_POSTER_PLACEHOLDER_SVG) return;
                 img.classList.remove("is-loading", "is-poster-broken");
                 img.classList.add("is-loaded");
-                const loadedSrc = String(img.getAttribute("src") || "");
                 if (loadedSrc.startsWith("https://")) img.dataset.coverHealDone = "1";
                 const w = img.closest ? img.closest(".card-poster-wrap") : null;
                 if (w) w.classList.remove("has-poster-fallback");
               });
             }
             img.classList.remove("is-poster-broken");
-            img.classList.add("is-loading");
+            if (srcAlreadyMatches && img.complete && img.naturalWidth > 0) {
+              img.dataset.coverHealDone = "1";
+              img.classList.remove("is-loading");
+              img.classList.add("is-loaded");
+            } else {
+              img.dataset.coverHealDone = "0";
+              img.classList.add("is-loading");
+            }
           } else {
             img.dataset.coverHealDone = "1";
             img.classList.remove("is-loading", "is-poster-broken");
@@ -9437,9 +9671,10 @@
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
         const isLocalZeroWorker = Boolean(
-          window.TelePortCatalog &&
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
           typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         if (!isTelePortV1WatchlistAccessAllowedClient()) { openAccountModal(); return; }
 
@@ -9448,11 +9683,20 @@
         if (wishlistTogglesInFlight.has(canonicalMediaId)) return;
         wishlistTogglesInFlight.add(canonicalMediaId);
 
+        const matchesWlType = (obj) => {
+          if (!obj || String(obj.id) !== String(id)) return false;
+          const objTc = typeof resolveHeroSlideTypeCodeClient === "function"
+            ? resolveHeroSlideTypeCodeClient(obj)
+            : ((obj.typeCode === "s" || obj.media_type === "tv" || obj.media_type === "s" || (obj.first_air_date && !obj.release_date))
+              ? "s"
+              : ((obj.typeCode === "m" || obj.media_type === "movie" || obj.media_type === "m") ? "m" : state.type));
+          return objTc === normType;
+        };
         const matchedHeroForWl = Array.isArray(state.heroSlides)
-          ? state.heroSlides.find(h => h && String(h.id) === String(id))
+          ? state.heroSlides.find(matchesWlType)
           : null;
         const matchedItemForWl = (!matchedHeroForWl && Array.isArray(state.items))
-          ? state.items.find(it => it && String(it.id) === String(id))
+          ? state.items.find(matchesWlType)
           : null;
         const resolvedTitle = String(
           titleText ||
@@ -9543,7 +9787,11 @@
         if (typeof backupImportJob !== "undefined" && backupImportJob && backupImportJob.running) return;
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
           window._tpServerDetailsUnavailable ||
+          (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient()) ||
+          (typeof shouldUseDirectLocalTmdbFastPathClient === "function" && shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })) ||
           state._v1OnlyDiscoverMode ||
           state._v1OnlySearchMode
         ) return;
@@ -9750,68 +9998,70 @@
         }, { passive: true });
       }
 
-      document.addEventListener("touchstart", function(ev) {
-        if (!ev.touches || ev.touches.length !== 1) return;
-        const epTouch = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
-        if (epTouch && typeof window.syncActiveCardMarquee === "function") {
-          window.syncActiveCardMarquee(epTouch);
-        }
-        if (ev.target && ev.target.closest && ev.target.closest("button, a, select, input")) return;
-        const card = ev.target && ev.target.closest ? ev.target.closest(".card[data-card-key]") : null;
-        if (!card) return;
-        if (typeof window.syncActiveCardMarquee === "function") window.syncActiveCardMarquee(card);
-        const rawKey = card.getAttribute("data-card-key") || "";
-        const parts = rawKey.split("_");
-        if (parts.length < 2) return;
-        const tc = parts[0] === "s" ? "s" : "m";
-        const idNum = Number(parts[1]);
-        if (!idNum) return;
-        const titleEl = card.querySelector(".card-title");
-        const titleTxt = card.getAttribute("data-card-title") || (titleEl ? titleEl.textContent : "") || "Titel";
-
-        clearCardLongPressTimer();
-        cardLongPressTriggered = false;
-        cardLongPressStartX = ev.touches[0].clientX;
-        cardLongPressStartY = ev.touches[0].clientY;
-        cardLongPressTarget = card;
-
-        cardLongPressTimer = setTimeout(function() {
-          cardLongPressTimer = null;
-          cardLongPressTriggered = true;
-          lastCardLongPressAt = Date.now();
-          if (cardLongPressTarget) {
-            cardLongPressTarget.classList.add("long-press-active");
-            setTimeout(() => {
-              if (card) card.classList.remove("long-press-active");
-            }, 240);
+      if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
+        document.addEventListener("touchstart", function(ev) {
+          if (!ev.touches || ev.touches.length !== 1) return;
+          const epTouch = ev.target && ev.target.closest ? ev.target.closest(".ep-row, .inline-marquee-wrap") : null;
+          if (epTouch && typeof window.syncActiveCardMarquee === "function") {
+            window.syncActiveCardMarquee(epTouch);
           }
-          quickToggleCardWishlist(null, tc, idNum, titleTxt);
-        }, 420);
-      }, { passive: true });
+          if (ev.target && ev.target.closest && ev.target.closest("button, a, select, input")) return;
+          const card = ev.target && ev.target.closest ? ev.target.closest(".card[data-card-key]") : null;
+          if (!card) return;
+          if (typeof window.syncActiveCardMarquee === "function") window.syncActiveCardMarquee(card);
+          const rawKey = card.getAttribute("data-card-key") || "";
+          const parts = rawKey.split("_");
+          if (parts.length < 2) return;
+          const tc = parts[0] === "s" ? "s" : "m";
+          const idNum = Number(parts[1]);
+          if (!idNum) return;
+          const titleEl = card.querySelector(".card-title");
+          const titleTxt = card.getAttribute("data-card-title") || (titleEl ? titleEl.textContent : "") || "Titel";
 
-      document.addEventListener("touchmove", function(ev) {
-        if (!cardLongPressTimer || !ev.touches || !ev.touches[0]) return;
-        const dx = ev.touches[0].clientX - cardLongPressStartX;
-        const dy = ev.touches[0].clientY - cardLongPressStartY;
-        // Euklidische Distanz: 22px Bewegungstoleranz (dx² + dy² > 484) gegen Android-Finger-Mikrojitter
-        if ((dx * dx + dy * dy) > 484) {
           clearCardLongPressTimer();
-        }
-      }, { passive: true });
-
-      document.addEventListener("touchend", function(ev) {
-        if (cardLongPressTriggered) {
-          lastCardLongPressAt = Date.now();
           cardLongPressTriggered = false;
-          if (ev && ev.cancelable) ev.preventDefault();
-        }
-        clearCardLongPressTimer();
-      }, { passive: false });
+          cardLongPressStartX = ev.touches[0].clientX;
+          cardLongPressStartY = ev.touches[0].clientY;
+          cardLongPressTarget = card;
 
-      document.addEventListener("touchcancel", function() {
-        cardLongPressTriggered = false;
-        clearCardLongPressTimer();
-      }, { passive: true });
+          cardLongPressTimer = setTimeout(function() {
+            cardLongPressTimer = null;
+            cardLongPressTriggered = true;
+            lastCardLongPressAt = Date.now();
+            if (cardLongPressTarget) {
+              cardLongPressTarget.classList.add("long-press-active");
+              setTimeout(() => {
+                if (card) card.classList.remove("long-press-active");
+              }, 240);
+            }
+            quickToggleCardWishlist(null, tc, idNum, titleTxt);
+          }, 420);
+        }, { passive: true });
+
+        document.addEventListener("touchmove", function(ev) {
+          if (!cardLongPressTimer || !ev.touches || !ev.touches[0]) return;
+          const dx = ev.touches[0].clientX - cardLongPressStartX;
+          const dy = ev.touches[0].clientY - cardLongPressStartY;
+          // Euklidische Distanz: 22px Bewegungstoleranz (dx² + dy² > 484) gegen Android-Finger-Mikrojitter
+          if ((dx * dx + dy * dy) > 484) {
+            clearCardLongPressTimer();
+          }
+        }, { passive: true });
+
+        document.addEventListener("touchend", function(ev) {
+          if (cardLongPressTriggered) {
+            lastCardLongPressAt = Date.now();
+            cardLongPressTriggered = false;
+            if (ev && ev.cancelable) ev.preventDefault();
+          }
+          clearCardLongPressTimer();
+        }, { passive: false });
+
+        document.addEventListener("touchcancel", function() {
+          cardLongPressTriggered = false;
+          clearCardLongPressTimer();
+        }, { passive: true });
+      }
 
       // Desktop Mouse Long-Press (~420ms) auf Katalog-Karten zum direkten Speichern/Entfernen in der Merkliste (am TV unnötig)
       if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
@@ -10416,7 +10666,8 @@
         const numId = Number(mediaId || 0);
         if (!Number.isInteger(numId) || numId <= 0) return Promise.resolve("");
         if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve("");
-        if (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) {
+        const hasLocalTmdbKeyHeal = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        if (!hasLocalTmdbKeyHeal && window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) {
           return Promise.resolve("");
         }
         const brokenUrl = String(opts.brokenUrl || "").split("?")[0].trim();
@@ -10460,6 +10711,7 @@
             };
             const isOfflineCoverHeal = Boolean(
               (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+              (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
               window._tpLastWorkerOffline ||
               isLocalTmdbPreferDirectEnabledClient()
             );
@@ -10643,6 +10895,9 @@
         const targetSrc = img.getAttribute("data-lazy-src");
         const isMissingCover = img.getAttribute("data-cover-missing") === "1";
         if (!targetSrc) {
+          if (lazyCoverObserver) {
+            try { lazyCoverObserver.unobserve(img); } catch (_e) {}
+          }
           img.classList.remove("is-loading");
           img.classList.add("is-loaded");
           if (isMissingCover) healBrokenCoverImageClient(img, "missing");
@@ -10656,9 +10911,10 @@
         try { img.decoding = "async"; } catch (_e) {}
         try { img.referrerPolicy = "no-referrer"; img.setAttribute("referrerpolicy", "no-referrer"); } catch (_e) {}
         const finalizeLoaded = () => {
+          const loadedSrc = String(img.getAttribute("src") || "");
+          if (img.hasAttribute("data-lazy-src") || loadedSrc === LAZY_POSTER_PLACEHOLDER_SVG) return;
           img.classList.remove("is-loading", "is-poster-broken");
           img.classList.add("is-loaded");
-          const loadedSrc = String(img.getAttribute("src") || "");
           if (loadedSrc.startsWith("https://")) {
             img.dataset.coverHealDone = "1";
           }
@@ -10821,38 +11077,42 @@
             return;
           }
           let settled = false;
-          const finish = () => {
+          const finish = (loadedOk) => {
             if (settled) return;
             settled = true;
-            if (preloadedHeroSlideUrlsSet.size >= 24) {
-              const oldestUrl = preloadedHeroSlideUrlsSet.values().next().value;
-              if (oldestUrl !== undefined) preloadedHeroSlideUrlsSet.delete(oldestUrl);
+            if (loadedOk) {
+              if (preloadedHeroSlideUrlsSet.size >= 24) {
+                const oldestUrl = preloadedHeroSlideUrlsSet.values().next().value;
+                if (oldestUrl !== undefined) preloadedHeroSlideUrlsSet.delete(oldestUrl);
+              }
+              preloadedHeroSlideUrlsSet.add(url);
             }
-            preloadedHeroSlideUrlsSet.add(url);
-            resolve(true);
+            resolve(Boolean(loadedOk));
           };
-          const timer = setTimeout(finish, highPriority ? 360 : 900);
+          const timer = setTimeout(() => finish(false), highPriority ? 360 : 900);
           try {
             const img = new Image();
             img.referrerPolicy = "no-referrer";
             if (highPriority && "fetchPriority" in img) {
               try { img.fetchPriority = "high"; } catch (_e) {}
             }
-            img.onload = () => { clearTimeout(timer); finish(); };
-            img.onerror = () => { clearTimeout(timer); finish(); };
+            img.onload = () => { clearTimeout(timer); finish(true); };
+            img.onerror = () => { clearTimeout(timer); finish(false); };
             img.src = url;
           } catch (_err) {
             clearTimeout(timer);
-            finish();
+            finish(false);
           }
         });
       }
 
       async function preloadHeroSlideAssetsPairClient(slideObj, highPriority = false) {
         if (!slideObj) return;
-        const slideType = (slideObj.typeCode === "m" || slideObj.media_type === "movie")
-          ? "m"
-          : ((slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+        const slideType = typeof resolveHeroSlideTypeCodeClient === "function"
+          ? resolveHeroSlideTypeCodeClient(slideObj)
+          : ((slideObj.typeCode === "m" || slideObj.media_type === "movie" || slideObj.media_type === "m")
+              ? "m"
+              : ((slideObj.typeCode === "s" || slideObj.media_type === "tv" || slideObj.media_type === "s" || (slideObj.first_air_date && !slideObj.release_date)) ? "s" : (state.type === "s" ? "s" : "m")));
         if (typeof ensureHeroSlideClearLogoClient === "function") {
           ensureHeroSlideClearLogoClient(slideObj, slideType);
         }
@@ -10881,7 +11141,7 @@
         const scope = rootEl || document;
         if (!scope || typeof scope.querySelectorAll !== "function") return;
         const obs = ensureLazyCoverIntersectionObserverClient();
-        const imgs = scope.querySelectorAll("img.lazy-cover-img[data-lazy-src]");
+        const imgs = scope.querySelectorAll('img.lazy-cover-img[data-lazy-src], img.lazy-cover-img[data-cover-missing="1"]');
         if (!obs) {
           for (let i = 0; i < imgs.length; i++) hydrateLazyCoverImageClient(imgs[i]);
           return;
@@ -10919,8 +11179,13 @@
             if (Date.now() < (window._tpLoadMoreAutoCooldownUntil || 0)) return;
             if (
               document.getElementById("modalRoot")?.firstElementChild ||
+              document.getElementById("subModalOverlayRoot")?.firstElementChild ||
+              document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
+              document.getElementById("lightboxRoot")?.firstElementChild ||
               document.querySelector(".tp-overlay-backdrop") ||
-              document.getElementById("customDialogRoot")?.firstElementChild
+              document.getElementById("customDialogRoot")?.firstElementChild ||
+              (typeof isAnySideMenuOpenClient === "function" && isAnySideMenuOpenClient()) ||
+              (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient())
             ) {
               return;
             }
@@ -11069,7 +11334,12 @@
                 const nextTarget = (fallbackBottom && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(fallbackBottom)))
                   ? fallbackBottom
                   : fallbackLastCard;
-                if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(nextTarget, false);
+                if (nextTarget && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  jumpSpatialFocus(nextTarget, false);
+                } else {
+                  if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                  currentSpatialEl = null;
+                }
               }
             }
           }
@@ -11084,7 +11354,12 @@
               floatBtn.style.display = "none";
               if (wasFocusedFloat) {
                 if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-                if (typeof focusFirstResultCard === "function") focusFirstResultCard(false);
+                if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && !(typeof isUserInHeroSliderFront === "function" && isUserInHeroSliderFront()) && typeof focusFirstResultCard === "function") {
+                  focusFirstResultCard(false);
+                } else {
+                  if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                  currentSpatialEl = null;
+                }
               }
             } else {
               floatBtn.style.display = "inline-flex";
@@ -11156,11 +11431,16 @@
         const returnBtn = isUsable(savedReturnEl) ? savedReturnEl : (fallbackCands.find(isUsable) || null);
         if (returnBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
           jumpSpatialFocus(returnBtn, false);
+        } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
         }
       }
 
       async function confirmPageJumpModalClient(targetOverride = null) {
-        const targetP = targetOverride !== null ? Number(targetOverride) : pendingModalJumpPage;
+        const totPages = Math.max(1, Number(state.totalPages) || 1);
+        const rawTarget = targetOverride !== null ? Number(targetOverride) : pendingModalJumpPage;
+        const targetP = Math.max(1, Math.min(totPages, Math.round(Number.isFinite(rawTarget) ? rawTarget : pendingModalJumpPage) || 1));
         const dialogRoot = document.getElementById("customDialogRoot");
         if (dialogRoot) dialogRoot.innerHTML = "";
         window._tpPageJumpReturnEl = null;
@@ -11178,6 +11458,10 @@
           if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(firstCardOnPage, true);
           } else {
+            if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              currentSpatialEl = null;
+            }
             firstCardOnPage.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "start" });
           }
           return;
@@ -11316,6 +11600,7 @@
         const maxWaterfallSlides = Math.min(slidesSnapshot.length, isTvOrLiteHeroWaterfall ? 2 : 3);
         for (let i = 1; i < maxWaterfallSlides; i++) {
           if (mySeq !== heroWaterfallSeq) return;
+          if (heroCurtainScrolledToCatalog || isHeroEffectivelyHiddenClient() || !isHeroStageAvailableForCurrentViewClient()) return;
           await preloadHeroSlideAssetsPairClient(slidesSnapshot[i], false);
         }
       }
@@ -11350,9 +11635,11 @@
 
       function formatCollapsedHeroSearchPlaceholderClient(hero, isCompactMobilePill) {
         if (!hero) return isCompactMobilePill ? "Suchen…" : "Film, Serie, Studio, Person oder (Jahr)...";
-        const heroType = (hero.typeCode === "m" || hero.media_type === "movie")
-          ? "m"
-          : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s") ? "s" : (state.type === "s" ? "s" : "m"));
+        const heroType = typeof resolveHeroSlideTypeCodeClient === "function"
+          ? resolveHeroSlideTypeCodeClient(hero)
+          : ((hero.typeCode === "m" || hero.media_type === "movie" || hero.media_type === "m")
+              ? "m"
+              : ((hero.typeCode === "s" || hero.media_type === "tv" || hero.media_type === "s" || (hero.first_air_date && !hero.release_date)) ? "s" : (state.type === "s" ? "s" : "m")));
         const isMovie = heroType === "m";
         const titleRaw = String(hero.title || hero.name || "").trim();
         if (!titleRaw) return isCompactMobilePill ? "Suchen…" : "Film, Serie, Studio, Person oder (Jahr)...";
@@ -11490,7 +11777,7 @@
           inp.classList.add("hero-placeholder-active");
           if (!(document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite"))) {
             const bpUrl = resolveHeroSlideBackdropUrlClient(hero);
-            if (bpUrl) applyDynamicHeroAmbilightClient(bpUrl);
+            if (bpUrl) applyDynamicHeroAmbilightClient(bpUrl, "hero");
           }
         } else {
           const defaultPh = compactPill ? "Suchen…" : "Film, Serie, Studio, Person oder (Jahr)...";
@@ -11819,15 +12106,23 @@
           if (curtainEl) {
             curtainEl.classList.add("is-collapsed");
           }
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           if ((window.scrollY || window.pageYOffset || 0) !== 0) {
             window.scrollTo(0, 0);
           }
           unlockCatalogCoversLoadingClient(true);
-          syncSmartPageIndicatorDomClient(true);
-          if (typeof focusFirstResultCard === "function") {
+          {
             const curEl = typeof currentSpatialEl !== "undefined" ? currentSpatialEl : null;
-            if (!curEl || (curEl.closest && (curEl.closest(".hero") || curEl.closest("#heroBannerSlot")))) {
-              focusFirstResultCard(false);
+            const inCollapsedHero = Boolean(curEl && curEl.closest && (curEl.closest(".hero") || curEl.closest("#heroBannerSlot")));
+            if (!curEl || !curEl.isConnected || inCollapsedHero) {
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
+                focusFirstResultCard(false);
+              } else if (curEl) {
+                if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                currentSpatialEl = null;
+              }
             }
           }
           // Beim ersten Betreten der Cover-Ansicht Seiten-Hinweise einmalig synchron für 5s anzeigen
@@ -11845,10 +12140,24 @@
           if (curtainEl && !isHeroEffectivelyHiddenClient()) {
             curtainEl.classList.remove("is-collapsed");
           }
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           if ((window.scrollY || window.pageYOffset || 0) !== 0) {
             window.scrollTo(0, 0);
           }
-          syncSmartPageIndicatorDomClient(false);
+          {
+            const curEl = typeof currentSpatialEl !== "undefined" ? currentSpatialEl : null;
+            const inHeroSlot = Boolean(curEl && curEl.isConnected && curEl.closest && (curEl.closest(".hero") || curEl.closest("#heroBannerSlot")));
+            if (!inHeroSlot) {
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof focusFirstResultCard === "function") {
+                focusFirstResultCard(false);
+              } else if (curEl) {
+                if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                currentSpatialEl = null;
+              }
+            }
+          }
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
           if (typeof startHeroRotationTimer === "function") {
             startHeroRotationTimer();
@@ -11981,133 +12290,135 @@
       let heroTouchLastTime = 0;
       let heroTouchInstantVy = 0;
 
-      window.addEventListener("wheel", (ev) => {
-        if (window.__tpRandomPullActive) return;
-        if (handleSideMenuWheelLockClient(ev)) return;
-        onHeroCatalogWheelClient(ev);
-      }, { passive: false });
-      window.addEventListener("touchstart", (ev) => {
-        if (performance.now() < heroBounceLockUntil) {
-          heroPageTouchActive = false;
-          heroCatalogDraggingDown = false;
-          return;
-        }
-        if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar"))) {
-          heroPageTouchActive = false;
-          heroCatalogDraggingDown = false;
-          return;
-        }
-        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".expandable-desc-box.is-expanded")) {
-          heroPageTouchActive = false;
-          heroCatalogDraggingDown = false;
-          return;
-        }
-        heroPageTouchActive = true;
-        heroCatalogDraggingDown = false;
-        heroTouchStartScrollY = window.scrollY || window.pageYOffset || 0;
-        if (ev.touches && ev.touches[0]) {
-          heroTouchStartX = ev.touches[0].clientX;
-          heroTouchStartY = ev.touches[0].clientY;
-          heroTouchLastY = ev.touches[0].clientY;
-          heroTouchStartTime = performance.now();
-          heroTouchLastTime = heroTouchStartTime;
-          heroTouchInstantVy = 0;
-        }
-      }, { passive: true });
-
-      // Aktiver TouchMove-Wächter (Seitenmenü-Lock + oberer Katalogrand scrollY <= 6):
-      // Blockiert Browser-Pull-to-Refresh ("Seite aktualisieren") sofort, baut Gummiband-Widerstand auf und löst bei zu schnellem Wischen direkt den Bounce-Lock aus!
-      window.addEventListener("touchmove", (ev) => {
-        if (window.__tpRandomPullActive) {
-          heroPageTouchActive = false;
-          heroCatalogDraggingDown = false;
-          setCatalogRubberBandOffsetClient(0, false);
-          return;
-        }
-        if (handleSideMenuTouchMoveLockClient(ev)) return;
-        if (!heroPageTouchActive || !ev.touches || !ev.touches[0]) return;
-        const nowPerf = performance.now();
-        if (nowPerf < heroBounceLockUntil) {
-          heroPageTouchActive = false;
-          heroCatalogDraggingDown = false;
-          setCatalogRubberBandOffsetClient(0, false);
-          return;
-        }
-        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".expandable-desc-box.is-expanded")) {
-          return;
-        }
-        if (!heroCurtainScrolledToCatalog || !isHeroScrollCouplingActiveClient() || Date.now() < heroSnapAnimatingUntil) return;
-        const curY = window.scrollY || window.pageYOffset || 0;
-        const curTouchY = ev.touches[0].clientY;
-        const dx = ev.touches[0].clientX - (heroTouchStartX || ev.touches[0].clientX);
-        const dy = curTouchY - (heroTouchStartY || curTouchY);
-        const stepDt = Math.max(8, nowPerf - (heroTouchLastTime || nowPerf));
-        const totalDt = Math.max(12, nowPerf - (heroTouchStartTime || nowPerf));
-        const instVy = (curTouchY - (heroTouchLastY || curTouchY)) / stepDt;
-        const avgVy = dy / totalDt;
-        heroTouchInstantVy = Math.abs(instVy) > Math.abs(avgVy) ? instVy : avgVy;
-        heroTouchLastY = curTouchY;
-        heroTouchLastTime = nowPerf;
-
-        if ((curY <= 6 || heroCatalogDraggingDown) && dy > 4 && dy > Math.abs(dx) * 1.05) {
-          if (ev.cancelable) {
-            ev.preventDefault();
+      if (!(document.body && document.body.getAttribute("data-device") === "tv")) {
+        window.addEventListener("wheel", (ev) => {
+          if (window.__tpRandomPullActive) return;
+          if (handleSideMenuWheelLockClient(ev)) return;
+          onHeroCatalogWheelClient(ev);
+        }, { passive: false });
+        window.addEventListener("touchstart", (ev) => {
+          if (performance.now() < heroBounceLockUntil) {
+            heroPageTouchActive = false;
+            heroCatalogDraggingDown = false;
+            return;
           }
-          // Mid-Gesture Bounce-Lock (Vollständig geöffnet): Bei zu schnellem Wischen nach unten sofort Animation abbrechen & Slider fixieren!
-          if (dy >= HERO_BOUNCE_LOCK_MIN_DIST && heroTouchInstantVy >= HERO_BOUNCE_LOCK_VELOCITY && dy > Math.abs(dx) * 1.15) {
+          if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar"))) {
+            heroPageTouchActive = false;
+            heroCatalogDraggingDown = false;
+            return;
+          }
+          if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".expandable-desc-box.is-expanded")) {
+            heroPageTouchActive = false;
+            heroCatalogDraggingDown = false;
+            return;
+          }
+          heroPageTouchActive = true;
+          heroCatalogDraggingDown = false;
+          heroTouchStartScrollY = window.scrollY || window.pageYOffset || 0;
+          if (ev.touches && ev.touches[0]) {
+            heroTouchStartX = ev.touches[0].clientX;
+            heroTouchStartY = ev.touches[0].clientY;
+            heroTouchLastY = ev.touches[0].clientY;
+            heroTouchStartTime = performance.now();
+            heroTouchLastTime = heroTouchStartTime;
+            heroTouchInstantVy = 0;
+          }
+        }, { passive: true });
+
+        // Aktiver TouchMove-Wächter (Seitenmenü-Lock + oberer Katalogrand scrollY <= 6):
+        // Blockiert Browser-Pull-to-Refresh ("Seite aktualisieren") sofort, baut Gummiband-Widerstand auf und löst bei zu schnellem Wischen direkt den Bounce-Lock aus!
+        window.addEventListener("touchmove", (ev) => {
+          if (window.__tpRandomPullActive) {
             heroPageTouchActive = false;
             heroCatalogDraggingDown = false;
             setCatalogRubberBandOffsetClient(0, false);
-            animateHeroCatalogSnapScrollClient(0, { bounceLock: true });
             return;
           }
-          heroCatalogDraggingDown = true;
-          // Logarithmische Gummiband-Kurve: spürbarer Widerstand beim Ziehen nach unten an der Katalog-Oberkante
-          const rubberPx = Math.round(Math.min(38, Math.pow(Math.max(0, dy - 4), 0.76) * 1.28));
-          setCatalogRubberBandOffsetClient(rubberPx, true);
-        } else if (heroCatalogDraggingDown && dy <= 0) {
+          if (handleSideMenuTouchMoveLockClient(ev)) return;
+          if (!heroPageTouchActive || !ev.touches || !ev.touches[0]) return;
+          const nowPerf = performance.now();
+          if (nowPerf < heroBounceLockUntil) {
+            heroPageTouchActive = false;
+            heroCatalogDraggingDown = false;
+            setCatalogRubberBandOffsetClient(0, false);
+            return;
+          }
+          if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".expandable-desc-box.is-expanded")) {
+            return;
+          }
+          if (!heroCurtainScrolledToCatalog || !isHeroScrollCouplingActiveClient() || Date.now() < heroSnapAnimatingUntil) return;
+          const curY = window.scrollY || window.pageYOffset || 0;
+          const curTouchY = ev.touches[0].clientY;
+          const dx = ev.touches[0].clientX - (heroTouchStartX || ev.touches[0].clientX);
+          const dy = curTouchY - (heroTouchStartY || curTouchY);
+          const stepDt = Math.max(8, nowPerf - (heroTouchLastTime || nowPerf));
+          const totalDt = Math.max(12, nowPerf - (heroTouchStartTime || nowPerf));
+          const instVy = (curTouchY - (heroTouchLastY || curTouchY)) / stepDt;
+          const avgVy = dy / totalDt;
+          heroTouchInstantVy = Math.abs(instVy) > Math.abs(avgVy) ? instVy : avgVy;
+          heroTouchLastY = curTouchY;
+          heroTouchLastTime = nowPerf;
+
+          if ((curY <= 6 || heroCatalogDraggingDown) && dy > 4 && dy > Math.abs(dx) * 1.05) {
+            if (ev.cancelable) {
+              ev.preventDefault();
+            }
+            // Mid-Gesture Bounce-Lock (Vollständig geöffnet): Bei zu schnellem Wischen nach unten sofort Animation abbrechen & Slider fixieren!
+            if (dy >= HERO_BOUNCE_LOCK_MIN_DIST && heroTouchInstantVy >= HERO_BOUNCE_LOCK_VELOCITY && dy > Math.abs(dx) * 1.15) {
+              heroPageTouchActive = false;
+              heroCatalogDraggingDown = false;
+              setCatalogRubberBandOffsetClient(0, false);
+              animateHeroCatalogSnapScrollClient(0, { bounceLock: true });
+              return;
+            }
+            heroCatalogDraggingDown = true;
+            // Logarithmische Gummiband-Kurve: spürbarer Widerstand beim Ziehen nach unten an der Katalog-Oberkante
+            const rubberPx = Math.round(Math.min(38, Math.pow(Math.max(0, dy - 4), 0.76) * 1.28));
+            setCatalogRubberBandOffsetClient(rubberPx, true);
+          } else if (heroCatalogDraggingDown && dy <= 0) {
+            heroCatalogDraggingDown = false;
+            setCatalogRubberBandOffsetClient(0, false);
+          }
+        }, { passive: false });
+
+        window.addEventListener("touchend", (ev) => {
+          const wasDraggingCatalogDown = heroCatalogDraggingDown;
+          heroPageTouchActive = false;
           heroCatalogDraggingDown = false;
           setCatalogRubberBandOffsetClient(0, false);
-        }
-      }, { passive: false });
 
-      window.addEventListener("touchend", (ev) => {
-        const wasDraggingCatalogDown = heroCatalogDraggingDown;
-        heroPageTouchActive = false;
-        heroCatalogDraggingDown = false;
-        setCatalogRubberBandOffsetClient(0, false);
+          if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) return;
+          if (performance.now() < heroBounceLockUntil) return;
+          if (!isHeroScrollCouplingActiveClient() || Date.now() < heroSnapAnimatingUntil) return;
+          const curY = window.scrollY || window.pageYOffset || 0;
 
-        if (window.__tpRandomPullActive || (window.__tpRandomPullJustEndedAt && (Date.now() - window.__tpRandomPullJustEndedAt) < 320)) return;
-        if (performance.now() < heroBounceLockUntil) return;
-        if (!isHeroScrollCouplingActiveClient() || Date.now() < heroSnapAnimatingUntil) return;
-        const curY = window.scrollY || window.pageYOffset || 0;
-
-        // Katalog -> Vollbild-Slider: Erst wenn der Gummiband-Widerstand überwunden wurde (dy >= 88px ODER kräftiger Flick dy >= 48px mit vy >= 0.55)
-        if (heroCurtainScrolledToCatalog && (curY <= 8 || wasDraggingCatalogDown)) {
-          const dyTouch = (ev.changedTouches && ev.changedTouches[0] && heroTouchStartY)
-            ? (ev.changedTouches[0].clientY - heroTouchStartY)
-            : 0;
-          const dxTouch = (ev.changedTouches && ev.changedTouches[0] && heroTouchStartX)
-            ? (ev.changedTouches[0].clientX - heroTouchStartX)
-            : 0;
-          const dtTouch = Math.max(16, performance.now() - (heroTouchStartTime || performance.now()));
-          const avgVyTouch = dyTouch / dtTouch;
-          const vyTouch = Math.abs(heroTouchInstantVy) > Math.abs(avgVyTouch) ? heroTouchInstantVy : avgVyTouch;
-          if (dyTouch >= HERO_BOUNCE_LOCK_MIN_DIST && vyTouch >= HERO_BOUNCE_LOCK_VELOCITY && dyTouch > Math.abs(dxTouch) * 1.15) {
-            animateHeroCatalogSnapScrollClient(0, { bounceLock: true });
-            return;
+          // Katalog -> Vollbild-Slider: Erst wenn der Gummiband-Widerstand überwunden wurde (dy >= 88px ODER kräftiger Flick dy >= 48px mit vy >= 0.55)
+          if (heroCurtainScrolledToCatalog && (curY <= 8 || wasDraggingCatalogDown)) {
+            const dyTouch = (ev.changedTouches && ev.changedTouches[0] && heroTouchStartY)
+              ? (ev.changedTouches[0].clientY - heroTouchStartY)
+              : 0;
+            const dxTouch = (ev.changedTouches && ev.changedTouches[0] && heroTouchStartX)
+              ? (ev.changedTouches[0].clientX - heroTouchStartX)
+              : 0;
+            const dtTouch = Math.max(16, performance.now() - (heroTouchStartTime || performance.now()));
+            const avgVyTouch = dyTouch / dtTouch;
+            const vyTouch = Math.abs(heroTouchInstantVy) > Math.abs(avgVyTouch) ? heroTouchInstantVy : avgVyTouch;
+            if (dyTouch >= HERO_BOUNCE_LOCK_MIN_DIST && vyTouch >= HERO_BOUNCE_LOCK_VELOCITY && dyTouch > Math.abs(dxTouch) * 1.15) {
+              animateHeroCatalogSnapScrollClient(0, { bounceLock: true });
+              return;
+            }
+            if ((dyTouch >= 56 || (dyTouch >= 36 && vyTouch >= 0.45)) && dyTouch > Math.abs(dxTouch) * 1.12) {
+              animateHeroCatalogSnapScrollClient(0);
+            }
           }
-          if ((dyTouch >= 56 || (dyTouch >= 36 && vyTouch >= 0.45)) && dyTouch > Math.abs(dxTouch) * 1.12) {
-            animateHeroCatalogSnapScrollClient(0);
-          }
-        }
-      }, { passive: true });
+        }, { passive: true });
 
-      window.addEventListener("touchcancel", () => {
-        heroPageTouchActive = false;
-        heroCatalogDraggingDown = false;
-        setCatalogRubberBandOffsetClient(0, false);
-      }, { passive: true });
+        window.addEventListener("touchcancel", () => {
+          heroPageTouchActive = false;
+          heroCatalogDraggingDown = false;
+          setCatalogRubberBandOffsetClient(0, false);
+        }, { passive: true });
+      }
 
       function syncHeroScrollFadeAndTopBarStateClient() {
         if (!document.body) return;
@@ -12122,7 +12433,14 @@
         }
         if (!inFrontHero && typeof stopHeroBackgroundVideoTeaserClient === "function") {
           const bgLayer = document.getElementById("heroBgVideoLayer");
-          if (heroBgTeaserActiveKey || (bgLayer && bgLayer.innerHTML)) {
+          const hasPendingHeroTeaser = Boolean(
+            (typeof heroBgTeaserActiveKey !== "undefined" && heroBgTeaserActiveKey) ||
+            (typeof heroBgTeaserTimer !== "undefined" && heroBgTeaserTimer) ||
+            (typeof heroBgTeaserDeferTimer !== "undefined" && heroBgTeaserDeferTimer) ||
+            (typeof heroBgTeaserIdleHandle !== "undefined" && heroBgTeaserIdleHandle) ||
+            (bgLayer && bgLayer.innerHTML)
+          );
+          if (hasPendingHeroTeaser) {
             stopHeroBackgroundVideoTeaserClient();
           }
         }

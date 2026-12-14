@@ -1,26 +1,45 @@
-# TELEPORT V1 – System- & Architektur-Vertrag (`CONTRACT.md`)
+# TELEPORT V1.4-Final (v9 / Phase-0-Lock) – System- & Architektur-Vertrag (`CONTRACT.md`)
 
-> **Geltungsbereich:** Strikt **Teleport V1** (mit zukunftssicheren SQLite-`CHECK`-/PK-Constraints für V1.5).
-> Explizit ausgeschlossen in V1: Backup-Tresor, Shamir Secret Sharing, Multi-Bot-Failover, Invite-Baum, Multi-Profile/PIN, Wunsch-Board, Gastpass, BYOB (Bring Your Own Bot), P2P/WebRTC.
-> Dieses Dokument ist die alleinige verbindliche Referenz („Single Source of Truth“, 100 % Byte-identisch für JS & Kotlin in Schritt `3.1`) für **Cloudflare Worker (D1/Edge)**, **Browser/TMA (WebCrypto/MTProto)** und **Android / Fire TV (Kotlin/javax.crypto/TDLib)**.
+> **Geltungsbereich:** Verbindlicher Vertrag für **TelePort V1 / V1.4** (mit zukunftssicheren Schema-, Krypto-, Slab- & Governance-Ankern für V1.5 / V2.0).
+> Explizit ausgeschlossen in V1.0-Core (erst ab Prio 4/5): Backup-Tresor, SLIP-39-Nachfolge, Multi-Bot-Failover, Invite-Baum, Multi-Profile/Tarn-PIN, Wunsch-Board, Gastpass, LAN-P2P, Nostr-WatchParty.
+> Dieses Dokument ist die alleinige verbindliche Referenz („Single Source of Truth“, 100 % Byte-identisch für JS & Kotlin) für **Cloudflare Worker (D1/Edge)**, **Browser/TMA (WebCrypto/MTProto)**, **Lokales Admin-Tool (`127.0.0.1`)** und **Android / Fire TV (Kotlin / Conscrypt + Tink / TDLib / Media3)**.
+
+---
+
+## 0. Verbindliche ID-, Format- & Kodierungs-Invarianten
+
+1. **Strikte ID-Allowlist (Anti-AAD- & Signatur-Kollision):** Alle IDs, die in `|`- oder `:`-getrennten AAD- oder Signatur-Strings erscheinen (`media_id`, `source_id`, `slab_id`, `device_id`, `user_hash`, `profile_id`, `key_slot`, `pairing_code`), MÜSSEN strikt dem Regex `^[a-zA-Z0-9_-]{1,64}$` genügen. Die Trennzeichen `|`, `:`, `\n` und `\0` sind hart verboten — Worker und Clients lehnen abweichende IDs vor jeder Krypto-Operation mit `400` ab.
+2. **Kanonische `media_id`-Konvention:**
+   - Filme: `m_<tmdb_id>` (z. B. `m_603`).
+   - Serien: kanonisch `tv_<tmdb_id>` (z. B. `tv_1396`); `s_<tmdb_id>` ist ausschließlich als Legacy-Lese-Alias zulässig und wird niemals neu geschrieben.
+3. **Kanonische Binär-Signaturen für neue V1.4/V1.5-Nachrichten:** Neue Signaturen (Merkle-Root, Beacon, Mesh, Succession, Update-Manifest) signieren **niemals** `JSON.stringify()`, sondern feste Binär-Structs mit `u16_be`-Längenpräfixen für variabel lange Felder und eindeutigem ASCII-Kontext-Prefix.
+4. **Constant-Time-Pflicht:** Jeder Vergleich von MACs, `kcommit`, `key_check_value`, `invite_tokens`, `X-Health-Secret`, `X-Telegram-Bot-Api-Secret-Token` und `initData`-HMAC erfolgt strikt zeitkonstant (`crypto.subtle.timingSafeEqual` im Worker/JS; `MessageDigest.isEqual` in Kotlin).
+5. **JS-64-Bit-Bitmasken-Regel:** 64-Bit-Bitmasken (`genre_mask`, `tech_mask`) dürfen in JavaScript **niemals** mit `Number`-Bit-Operatoren (`&`, `|`, `<<`) verarbeitet werden (schneiden auf signed 32-Bit ab!). Entweder strikt `BigInt` (als Dezimal-String/`BLOB(8)`) oder zwei unsigned 32-Bit-Felder (`*_lo`, `*_hi`).
+6. **32-Byte-Raw-Key- & Fire-OS-Provider-Pflicht (JS ↔ Kotlin):**
+   - Alle `Ed25519`- und `X25519`-Public-Keys in DB (`device_pubkey_b64u`, `enc_pub_key`, `phone_enc_pub_key`, `ingest_pub_key`), QR-Code, AAD, `info` und Envelopes sind strikt **32 rohe Key-Bytes** (`43` Base64URL-Zeichen ohne `=`) — **niemals** 44-Byte X.509 SPKI DER.
+   - **Fire-OS-6/7/8-Crash-Schutz (API 25/28/30):** Androids System-Conscrypt unterstützt `Ed25519`/`X25519` erst ab **Android 13 (API 33)**! Auf Android/Fire TV gilt daher strikte Provider-Trennung:
+     - **Symmetrisch & Hash (`AES/CTR/NoPadding`, `AES/GCM/NoPadding`, `SHA-256`, `HmacSHA256`):** Zwingend Android-System-**Conscrypt** (Hardware-AES/SHA2, niemals `"BC"`).
+     - **Asymmetrisch (`Ed25519` & `X25519`):** Zwingend über **Google Tink (`com.google.crypto.tink:tink-android`, SHA-256 gepinnt)**: `Ed25519Sign`/`Ed25519Verify` + `X25519.computeSharedSecret` (arbeitet nativ auf 32-Byte-Raw-Keys, strikt RFC-8032, läuft auf Fire OS 6/7/8 ohne `NoSuchAlgorithmException`!). Niemals `KeyPairGenerator.getInstance("Ed25519")` / `"X25519"` auf Android!
 
 ---
 
 ## 1. D1-Datenbank-Schema & Typen-Vertrag
 
 ### 1.1 Harte Speichertypen-, Batch- & Index-Regeln
-1. **Keine Binär-Spalten für Kryptografie:** Alle verschlüsselten Payloads, Envelopes, Salts und Nonces werden strikt als `TEXT` im Format **Base64URL (ohne Padding `=`)** gespeichert.
+1. **Kodierung verschlüsselter Payloads:** Bestehende V1-Spalten (`*_b64u`) führen Envelopes, Salts und Nonces als `TEXT` im Format **Base64URL ohne Padding (`=`)** (kompatibel zum bestehenden Repo `1.1–3.6`). Neue Massendaten (`slabs`, künftige `catalog_pages`) nutzen kompakte Hex-/Binärfelder.
 2. **ID- & Integer-Sicherheit:**
-   - `revision_id` und `key_version` sind streng monoton steigende 53-Bit-sichere `INTEGER` (`1 .. 9007199254740991`), sodass `Number.isSafeInteger()` in JavaScript jederzeit garantiert ist.
-   - Telegram-IDs (`chat_id`, `tg_user_id`), Hashes (`user_hash`, `sha256`) und UUIDs (`device_id`, `source_id`) werden als `TEXT` geführt, um Vorzeichen-/64-Bit-Präzisionsprobleme zwischen SQLite, V8 und JVM auszuschließen.
-3. **Null-Verbot in `UNIQUE` / `ON CONFLICT`:** Keine Spalte innerhalb eines `PRIMARY KEY` oder `UNIQUE`-Constraints darf `NULL` sein. Für Filme und globale Kontexte gelten feste Sentinel-Werte:
-   - `season = 0`
-   - `episode = 0`
-   - `profile_id = 'default'`
-4. **Epochen- & Schema-Tracking (Kein `PRAGMA user_version`-Write in Cloudflare D1):** Cloudflare D1 lehnt `PRAGMA user_version`-Schreibzugriffe ab. Die Strukturversion wird ausschließlich über `system_meta.schema_version` sowie `schema_migrations` verwaltet; `system_meta.db_epoch_id` erkennt Datenbank-Resets auf Client-Seite sofort.
-5. **D1-Batch-Limits (`d1BatchChunked`):** Maximal `MAX_BATCH = 50` Statements pro Batch, maximal `100` `?`-Parameter pro Statement und maximal `80 KB` SQL pro Statement.
+   - `revision_id`, `catalog_revision_id` und `key_version` sind streng monoton steigende 53-Bit-sichere `INTEGER` (`1 .. 9007199254740991`, `Number.isSafeInteger()` garantiert).
+   - Telegram-IDs (`chat_id`, `tg_user_id`), Hashes (`user_hash`, `slab_root_hex`) und IDs (`device_id`, `source_id`, `slab_id`) werden als `TEXT` geführt (keine 64-Bit-/Vorzeichen-Drift zwischen SQLite, V8 und JVM).
+   - `device_id` ist immer eine frische zufällige **128-Bit-ID** pro Pairing (niemals aus `ANDROID_ID` oder Hardware-IDs abgeleitet!).
+3. **Null-Verbot in `UNIQUE` / `ON CONFLICT`:** Keine Spalte innerhalb eines `PRIMARY KEY` oder `UNIQUE`-Constraints darf `NULL` sein. Feste Sentinel-Werte: `season = 0`, `episode = 0`, `profile_id = 'default'`.
+4. **Epochen- & Schema-Tracking (Kein `PRAGMA user_version`-Write in D1):** Strukturversion ausschließlich über `system_meta.schema_version` & `schema_migrations`; `system_meta.db_epoch_id` erkennt Datenbank-Resets sofort.
+5. **D1-Batch- & Worker-CPU-Limits (`d1BatchChunked`):**
+   - Maximal `MAX_BATCH = 50` Statements pro Batch, maximal `100` `?`-Parameter pro Statement, maximal `80 KB` SQL pro Statement.
+   - **Worker Free-Tier-Schutz (`10 ms` CPU / `50` Subrequests):** Schreib-Endpunkte (z. B. Keyring-Rotation) paginieren auf **max. 25–40 Items pro HTTP-Call**. Der Worker führt niemals `gzip`/`deflate` oder schwere Katalog-Serialisierung aus.
+   - **Kein D1-1-MB-Sprengsatz:** Die `192` 1-MiB-Slot-Hashes liegen **nicht** in D1, sondern im festen `8-KiB`-Kopf jedes Telegram-Slabs (Abschnitt 2.1). D1 speichert pro `192-MiB`-Slab ausschließlich den `32-Byte slab_root_hex`.
+   - **Anti-Duplikat-Schutz:** Ein ungesalzener `SHA-256(Original-MKV)` darf **niemals** in D1 gespeichert werden (Confirmation-of-a-File-Oracle!). Anti-Duplikat-Hashes werden ausschließlich gekeyed (`HMAC-SHA256(dedup_key, file_sha256)`) in der lokalen Admin-DB geführt.
 
-### 1.2 Verbindliches SQL-DDL (Cloudflare D1 / SQLite – V1 + V1.5-kompatibel)
+### 1.2 Verbindliches SQL-DDL (Cloudflare D1 / SQLite – V1.4-Final)
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -36,15 +55,21 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- 2. Globale System- & Schlüssel-Epoche (Singleton: id = 1)
 CREATE TABLE IF NOT EXISTS system_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  schema_version INTEGER NOT NULL DEFAULT 1,
+  schema_version INTEGER NOT NULL DEFAULT 2,
   db_epoch_id TEXT NOT NULL,
   current_key_version INTEGER NOT NULL DEFAULT 1,
   min_write_key_version INTEGER NOT NULL DEFAULT 1,
   min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0',
+  min_web_version TEXT NOT NULL DEFAULT '1.0.0',          -- SW Cache-Reset Trigger
   client_api_version INTEGER NOT NULL DEFAULT 1,
   ingest_pub_key TEXT NOT NULL DEFAULT '',
   beacon_chat_id TEXT NOT NULL DEFAULT '',
   catalog_revision_id INTEGER NOT NULL DEFAULT 0,
+  merkle_item_count INTEGER NOT NULL DEFAULT 0,           -- Anzahl Blätter im RFC-6962-Merkle-Tree
+  catalog_merkle_root TEXT NOT NULL DEFAULT '',           -- RFC-6962 Root (64 hex)
+  prev_catalog_merkle_root TEXT NOT NULL DEFAULT '',      -- Vorherige Root (64 hex; bei Erst-Init 64×'0')
+  revocation_set_hash TEXT NOT NULL DEFAULT '',           -- Anti-Split-View Hash (64 hex)
+  catalog_root_sig_b64u TEXT NOT NULL DEFAULT '',         -- Ed25519 über Merkle-Header
   updated_at INTEGER NOT NULL
 );
 
@@ -53,6 +78,7 @@ CREATE TABLE IF NOT EXISTS allowed_users (
   user_hash TEXT PRIMARY KEY,
   role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'trusted', 'member')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'shadow_quarantine')),
+  started_bots_mask INTEGER NOT NULL DEFAULT 1,           -- Bitmaske gestarteter Pool-Bots (Anti-403)
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -66,8 +92,11 @@ CREATE TABLE IF NOT EXISTS user_devices (
   device_pubkey_b64u TEXT NOT NULL,
   enc_pub_key TEXT NOT NULL DEFAULT '',
   enc_key_sig_b64u TEXT NOT NULL DEFAULT '',
+  reg_mac_b64u TEXT NOT NULL DEFAULT '',                  -- Key-Confirmation-MAC beim Erstgerät-Onboarding (via user_psk)
   wrapped_user_key_b64u TEXT NOT NULL,
   delivery_tg_hash TEXT NOT NULL DEFAULT '',
+  is_ephemeral INTEGER NOT NULL DEFAULT 0 CHECK (is_ephemeral IN (0, 1)), -- TMA/Tab vs. APK/PWA
+  expires_at INTEGER DEFAULT NULL,                        -- Auto-TTL für ephemere Web-Sessions
   revoked_at INTEGER DEFAULT NULL,
   last_seen_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -75,7 +104,15 @@ CREATE TABLE IF NOT EXISTS user_devices (
   FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
 );
 
--- 5. TV-/Geräte-Kopplung (Kurzlebige 2-Schritt-SAS-Pairing-Sessions)
+-- 4b. Grow-Only-Geräte-Widerrufsliste (strikt monoton wachsend, niemals DELETE; bei User-Revoke alle device_ids des Users hier eintragen!)
+CREATE TABLE IF NOT EXISTS device_revocations (
+  device_id TEXT PRIMARY KEY,
+  user_hash TEXT NOT NULL,
+  revoked_by_seq INTEGER NOT NULL,
+  revoked_at INTEGER NOT NULL
+);
+
+-- 5. TV-/Geräte-Kopplung (Kurzlebige 2-Schritt-QR/SAS-Pairing-Sessions)
 CREATE TABLE IF NOT EXISTS pairing_sessions (
   pairing_code TEXT PRIMARY KEY,
   device_id TEXT NOT NULL,
@@ -84,20 +121,23 @@ CREATE TABLE IF NOT EXISTS pairing_sessions (
   device_pubkey_b64u TEXT NOT NULL,
   device_enc_pub_key TEXT NOT NULL DEFAULT '',
   enc_key_sig_b64u TEXT NOT NULL DEFAULT '',
+  reg_mac_b64u TEXT NOT NULL DEFAULT '',                  -- Key-Confirmation-MAC (bei Admin-Invite über user_psk)
+  phone_device_id TEXT NOT NULL DEFAULT '',               -- Freigebendes Gerät des Nutzers
   phone_enc_pub_key TEXT NOT NULL DEFAULT '',
+  phone_commit_sig_b64u TEXT NOT NULL DEFAULT '',         -- Ed25519-Signatur des freigebenden Handys/Admins
   user_hash TEXT NOT NULL DEFAULT '',
   wrapped_app_keys_b64u TEXT NOT NULL DEFAULT '',
-  wrapped_user_key_b64u TEXT NOT NULL DEFAULT '',
+  wrapped_user_key_b64u TEXT NOT NULL DEFAULT '',         -- Einmal-Transfer (key_slot='pair-user', pair_psk); geleert nach 1. /auth/apk/verify
   attempts INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sas_ready', 'approved', 'expired')),
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
 
--- 6. Schlüssel-Umschläge (Live-App-Key pro User, Gerät & key_version)
+-- 6. Schlüssel-Umschläge (Live-App-Key pro User, Gerät & key_version; 2-Phasen: staged -> active)
 CREATE TABLE IF NOT EXISTS key_envelopes (
   user_hash TEXT NOT NULL,
-  device_id TEXT NOT NULL DEFAULT '*',
+  device_id TEXT NOT NULL DEFAULT '*',                    -- Bei Envelope 0x02 STRIKT gerätespezifisch (niemals '*')!
   key_version INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('staged', 'active')),
   wrapped_app_key_b64u TEXT NOT NULL,
@@ -107,17 +147,38 @@ CREATE TABLE IF NOT EXISTS key_envelopes (
   FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
 );
 
--- 7. Telegram-Kanäle ('storage', 'admin', 'airlock')
+-- 7. Telegram-Kanäle ('storage', 'admin', 'airlock', 'parity')
 CREATE TABLE IF NOT EXISTS storage_channels (
   channel_id TEXT PRIMARY KEY,
-  role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock')),
+  role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock', 'parity')),
   zone TEXT NOT NULL DEFAULT 'eu-central',
   account_slot INTEGER NOT NULL DEFAULT 1,
   dc_id INTEGER NOT NULL DEFAULT 2,
-  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  msg_count INTEGER NOT NULL DEFAULT 0,                   -- 800k-Auto-Sharding-Zähler
+  is_writable INTEGER NOT NULL DEFAULT 1 CHECK (is_writable IN (0, 1)), -- 0 ab 800k (Read-Only, bleibt lesbar!)
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),     -- 1 = lesbar/aktiv
   health_status TEXT NOT NULL DEFAULT 'healthy',
   fail_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
+);
+
+-- 7b. Physische 192-MiB+8-KiB-Slabs (D1 speichert NUR 32-B slab_root_hex + veränderbares Routing!)
+CREATE TABLE IF NOT EXISTS slabs (
+  slab_id TEXT PRIMARY KEY,                               -- 32 Hex-Zeichen (16 Zufallsbytes)
+  role TEXT NOT NULL DEFAULT 'data' CHECK (role IN ('data', 'parity')),
+  channel_id TEXT NOT NULL,
+  bot_api_message_id INTEGER NOT NULL,
+  tdlib_message_id INTEGER NOT NULL,
+  byte_size INTEGER NOT NULL CHECK (byte_size = 201334784),
+  slab_root_hex TEXT NOT NULL,                            -- 64 Hex-Zeichen (SHA-256 über 8-KiB-Kopf bzw. Parity-Hash)
+  key_version INTEGER NOT NULL,                           -- Epochen-Reinheit pro Slab!
+  active_slots INTEGER NOT NULL DEFAULT 0 CHECK (active_slots BETWEEN 0 AND 192),
+  stripe_id TEXT NOT NULL DEFAULT '',                     -- Kontinuierliches 4+1-Striped-XOR
+  stripe_pos INTEGER NOT NULL DEFAULT 0 CHECK (stripe_pos BETWEEN 0 AND 4), -- 0..3 = Daten, 4 = Parität P
+  updated_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (channel_id, bot_api_message_id),
+  FOREIGN KEY (channel_id) REFERENCES storage_channels(channel_id)
 );
 
 -- 8. Verschlüsselter Medien-Katalog (AES-256-GCM mit Live-App-Key)
@@ -147,7 +208,7 @@ CREATE TABLE IF NOT EXISTS media_sources (
   PRIMARY KEY (media_id, season, episode)
 );
 
--- 10. Weiterschauen-Fortschritt (AES-256-GCM mit User-Private-Key)
+-- 10. Weiterschauen-Fortschritt (AES-256-GCM mit User-Private-Key; user_key_version != app key_version!)
 CREATE TABLE IF NOT EXISTS watch_progress (
   user_hash TEXT NOT NULL,
   profile_id TEXT NOT NULL DEFAULT 'default',
@@ -155,20 +216,20 @@ CREATE TABLE IF NOT EXISTS watch_progress (
   season INTEGER NOT NULL DEFAULT 0,
   episode INTEGER NOT NULL DEFAULT 0,
   revision_id INTEGER NOT NULL,
-  key_version INTEGER NOT NULL,
+  key_version INTEGER NOT NULL DEFAULT 1,                 -- user_key_version (unabhängig von system_meta.current_key_version!)
   encrypted_state_b64u TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (user_hash, profile_id, media_id, season, episode),
   FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
 );
 
--- 11. Merkliste / Watchlist (AES-256-GCM mit User-Private-Key)
+-- 11. Merkliste / Watchlist (AES-256-GCM mit User-Private-Key; user_key_version != app key_version!)
 CREATE TABLE IF NOT EXISTS watchlist (
   user_hash TEXT NOT NULL,
   profile_id TEXT NOT NULL DEFAULT 'default',
   media_id TEXT NOT NULL,
   revision_id INTEGER NOT NULL,
-  key_version INTEGER NOT NULL,
+  key_version INTEGER NOT NULL DEFAULT 1,                 -- user_key_version (unabhängig von system_meta.current_key_version!)
   is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
   encrypted_item_b64u TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -176,7 +237,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
   FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
 );
 
--- 12. Replay-Schutz für signierte Admin-Befehle & APK-Device-Auth-Challenges
+-- 12. Replay-Schutz mit Namespace-Prefix: 'adm:<nonce>', 'apk:<challenge>', 'tma:<sha256_hex(raw_initData)>'
 CREATE TABLE IF NOT EXISTS admin_nonces (
   nonce TEXT PRIMARY KEY,
   admin_user_hash TEXT NOT NULL,
@@ -184,7 +245,7 @@ CREATE TABLE IF NOT EXISTS admin_nonces (
   created_at INTEGER NOT NULL
 );
 
--- 13. Transiente Chunk-Zuordnung während Ingest & Kanal-Indexierung
+-- 13. Transiente Chunk-Zuordnung (Legacy V1 Passthrough / Bestandsimporte)
 CREATE TABLE IF NOT EXISTS active_stream_chunks (
   source_id TEXT NOT NULL,
   chunk_index INTEGER NOT NULL,
@@ -198,19 +259,18 @@ CREATE TABLE IF NOT EXISTS active_stream_chunks (
   PRIMARY KEY (source_id, chunk_index)
 );
 
--- 14. Privat-Chat-Bot-Bridge Delivery-Tracking (LRU-evicted)
+-- 14. Privat-Chat-Bot-Bridge Delivery-Tracking (LRU-evicted; Slab-basiert gegen Doppel-Delivery!)
 CREATE TABLE IF NOT EXISTS active_delivery_chunks (
   user_hash TEXT NOT NULL,
   device_id TEXT NOT NULL,
   target_chat_hash TEXT NOT NULL,
-  source_id TEXT NOT NULL,
-  chunk_index INTEGER NOT NULL,
+  slab_id TEXT NOT NULL,                                  -- Bei Slab-v2: slab_id; bei Legacy-V1: "<source_id>:<chunk_index>"
   correlation_tag TEXT NOT NULL,
   bot_username TEXT NOT NULL DEFAULT '',
   delivered_bot_msg_id INTEGER NOT NULL,
   last_used_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  PRIMARY KEY (user_hash, device_id, source_id, chunk_index),
+  PRIMARY KEY (user_hash, device_id, slab_id),
   FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
 );
 
@@ -227,8 +287,11 @@ CREATE INDEX IF NOT EXISTS idx_media_sources_tmdb
 CREATE INDEX IF NOT EXISTS idx_media_sources_revision
   ON media_sources (revision_id, media_id, season, episode, key_version, is_deleted);
 
+CREATE INDEX IF NOT EXISTS idx_slabs_stripe
+  ON slabs (stripe_id, stripe_pos, slab_id, role, channel_id, bot_api_message_id);
+
 CREATE INDEX IF NOT EXISTS idx_user_devices_covering
-  ON user_devices (user_hash, device_id, platform, last_seen_at);
+  ON user_devices (user_hash, device_id, platform, revoked_at, last_seen_at);
 
 CREATE INDEX IF NOT EXISTS idx_watch_progress_media_user
   ON watch_progress (media_id, user_hash, profile_id, season, episode, revision_id, key_version);
@@ -242,13 +305,55 @@ CREATE INDEX IF NOT EXISTS idx_active_delivery_lru
 
 ---
 
-## 2. Zukunftssicheres `sources[]`-JSON-Schema (pro `tmdb_id` + `season`/`episode`)
+## 2. `192-MiB + 8-KiB` Slab-Format & `sources[]`-Schema
 
-Der Klartext vor der `AES-256-GCM`-Verschlüsselung von `media_sources.encrypted_sources_b64u` folgt strikt dieser Struktur:
+### 2.1 Physisches Slab-Binärformat (Anti-Release-Fingerprinting & Verify-before-Decrypt)
+Alle neuen verschlüsselten Uploads nutzen exakt gleich große **Slabs** auf Telegram:
+
+```text
+SLAB_HEADER_SIZE =       8.192 Bytes (8 KiB, exakt 2× 4-KiB-Pages)
+SLOT_SIZE        =   1.048.576 Bytes (1 MiB = 65.536 AES-Blöcke)
+SLOTS_PER_SLAB   =         192 Slots (Index 0 .. 191)
+SLAB_PAYLOAD     = 201.326.592 Bytes (192 MiB)
+SLAB_TOTAL_SIZE  = 201.334.784 Bytes (192 MiB + 8 KiB)
+```
+
+**Exaktes Byte-Layout des `8-KiB`-Slab-Headers (Big-Endian):**
+
+| Offset | Länge | Feld | Wert / Regel |
+| :--- | :---: | :--- | :--- |
+| `0..3` | `4 B` | `magic` | ASCII `"TPS1"` (`0x54 0x50 0x53 0x31`) |
+| `4` | `1 B` | `format_version` | `0x01` (reserviert `0x02` für PQ-Erweiterungen) |
+| `5` | `1 B` | `hash_alg` | `0x01 = SHA-256` (V1.4-Pflicht: nativ in WebCrypto & ARMv8-Conscrypt, 0 Extra-Libs); reserviert `0x02 = BLAKE3` |
+| `6..7` | `2 B` | `slot_count` | `u16_be(192)` (`0x00C0`) |
+| `8..11` | `4 B` | `slot_size` | `u32_be(1048576)` (`0x00100000`) |
+| `12..27` | `16 B` | `slab_id` | 16 kryptografisch zufällige Bytes (identisch zu `slabs.slab_id` als 32-Hex-String) |
+| `28..31` | `4 B` | `flags` | `u32_be(0)` |
+| `32..6175` | `6.144 B` | `slot_hashes[0..191]` | 192 × 32-Byte Ciphertext-Hashes (`Encrypt-then-MAC`, schlüssellos!) |
+| `6176..8191` | `2.016 B` | `reserved` | `0x00`-Bytes (werden in `slab_root` mitgehasht) |
+
+**Kanonische Hash-Formeln (Verify-before-Decrypt):**
+- **Pro `1-MiB`-Slot `i` (`0 .. 191`):**
+  `slot_hashes[i] = SHA-256(UTF8("teleport:v1:slot:") || slab_id (16 B) || u16_be(i) || ciphertext_slot_i (1.048.576 B))`
+- **Slab-Wurzel (gespeichert in D1 `slabs.slab_root_hex` und im `sources[]`-Manifest):**
+  `slab_root = SHA-256(UTF8("teleport:v1:slab:") || header_8192_bytes)`
+- **Paritäts-Slab `P` (`4+1-Striped-XOR`, Prio 4):**
+  `P` entsteht durch bitweises XOR über alle `201.334.784` Bytes (inkl. `8-KiB`-Kopf!) der 4 Daten-Slabs eines Streifens (`stripe_pos 0..3`). Sein Hash in `slabs.slab_root_hex` lautet `SHA-256(UTF8("teleport:v1:parity:") || UTF8(stripe_id) || P_bytes)`.
+
+**Harte Sicherheits- & Pack-Regeln:**
+1. **Kein gemeinsamer `slab_key`!** Jeder Film (`media_source`) wird ausschließlich mit seinem eigenen CSPRNG-`media_master_key` + `source_salt` verschlüsselt; der Slab trägt nur fertigen Ciphertext. Das garantiert echte Isolation für 48h-Einzel-Film-Tickets und Epochen.
+2. **CSPRNG-Padding für freie Slots:** Unbelegte Slots am Ende eines Slabs werden mit CSPRNG-Zufallsbytes gefüllt (niemals `0x00`-Klartext!) und regulär in `slot_hashes[]` gehasht → jede Telegram-Datei hat exakt `201.334.784` Bytes.
+3. **Epochen-Reinheit & Anti-Split-Regel:** Bei einer `key_version`-Rotation wird ein noch offener Slab sofort mit CSPRNG versiegelt. Hat ein offener Slab weniger als `4` freie Slots (`< 4 MiB`), startet der nächste Film in einem frischen Slab (hält `moov`/`Cues` in einem einzigen Slab).
+4. **Telegram-Opazität im `storage_channel`:** Dateiname zwingend `<16-Byte-Random-Hex>.bin`, **keine Caption**, **0 Preview-Uploads**.
+5. **Sanitizing-Remux beim Upload:** `ffmpeg -map 0:v:0 -map 0:a -map 0:s? -map_metadata -1 -map_chapters 0 -c copy` + MP4 `+faststart` bzw. MKV `-reserve_index_space 2048k` + harte **4-MiB-Byte-Probe** auf `Cues` (`0x1C53BB6B`) / `moov` vor dem Verschlüsseln.
+
+### 2.2 Zukunftssicheres `sources[]`-JSON-Schema (`schema_version: 2`, Slab-Extents ohne starres URI-Lock)
+
+Der Klartext vor der `AES-256-GCM`-Verschlüsselung von `media_sources.encrypted_sources_b64u` (die Beispielwerte sind kryptografisch valide!):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "tmdb_id": 603,
   "season": 0,
   "episode": 0,
@@ -264,29 +369,34 @@ Der Klartext vor der `AES-256-GCM`-Verschlüsselung von `media_sources.encrypted
       "languages": ["de", "en"],
       "dc_id": 2,
       "target_replicas": 3,
-      "stream_enc": "aes-256-ctr",
-      "stream_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-      "stream_iv": "cmt_vui_Q5-W6T1-EXO3FA",
-      "orig_mime_type": "video/mp4; codecs=\"hev1.2.4.L153.B0, mp4a.40.2\"",
-      "total_size": 425984000,
-      "chunks": [
+      "tech_mask_lo": 13,
+      "tech_mask_hi": 0,
+      "integrated_lufs": -18.4,
+      "audio_offset_ms": 0,
+      "stream_enc": "aes-256-ctr-v2",
+      "media_master_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "source_salt": "_ty6mHZUMhABI0VniavN7w",
+      "key_check_value": "GyMdgxcsQfYUApEaF9ilHA",
+      "orig_mime_type": "video/x-matroska",
+      "real_total_size": 471230412,
+      "extents": [
         {
-          "uri": "tg://-1001987654321/4102",
-          "size": 209715200,
-          "offset": 0,
-          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          "slab_id": "000102030405060708090a0b0c0d0e0f",
+          "slab_root_hex": "f8f14addecf1d3b2d04fc595407c0c95ee7d82c668b83d4ff27443e95459f1fd",
+          "slot_start": 0,
+          "slot_count": 192
         },
         {
-          "uri": "tg://-1001987654321/4103",
-          "size": 209715200,
-          "offset": 209715200,
-          "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4"
+          "slab_id": "a91f4028cc1000229988776655443322",
+          "slab_root_hex": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+          "slot_start": 0,
+          "slot_count": 192
         },
         {
-          "uri": "tg://-1001987654321/4104",
-          "size": 6553600,
-          "offset": 419430400,
-          "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+          "slab_id": "3e119f00112233445566778899aabbcc",
+          "slab_root_hex": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+          "slot_start": 0,
+          "slot_count": 66
         }
       ]
     }
@@ -294,181 +404,259 @@ Der Klartext vor der `AES-256-GCM`-Verschlüsselung von `media_sources.encrypted
 }
 ```
 
-### Feld-Invarianten (`sources[]`) – Variable vs. 200-MB-Chunks
-- `delivery_mode`: In V1 fest `"bot_bridge"`.
-- `target_replicas`: Integer, Standard `3`, Minimum `1`, Maximum `5`.
-- `stream_enc`: Entweder `null` (unverschlüsselter Passthrough-Stream) oder `"aes-256-ctr"`.
-- `stream_key`: 32 Bytes als Base64URL ohne Padding (Pflicht wenn `stream_enc === "aes-256-ctr"`, sonst `null`).
-- `stream_iv`: 16 Bytes als Base64URL ohne Padding (Pflicht wenn `stream_enc === "aes-256-ctr"`, sonst `null`). Neue Uploads erzeugen `stream_iv = [8 Byte Zufall || 8 Byte 0x00]`.
-- `chunks[].uri`: Kanonisches Format `"tg://<chat_id>/<bot_api_message_id>"`.
-- **Variable vs. 200-MB-Chunks:**
-  - **Verschlüsselte Uploads (`stream_enc === "aes-256-ctr"`):** Alle nicht-finalen Chunks haben **exakt** `209715200` Bytes (`200 MB = 200 * 1024 * 1024` B, 16-Byte-aligned). Nur der letzte Chunk darf `< 209715200` B sein (`chunk.offset = chunk_index * 209715200`).
-  - **Unverschlüsselte Passthrough-Quellen (`stream_enc: null`, z. B. `result.json`-Bestandsimporte inkl. CD1/CD2-Mehrteiler):** Dürfen beliebige `chunk.size`-Werte mit kumuliertem `chunk.offset` (`offset_k = sum_{i < k} size_i`) besitzen.
+**Feld-Invarianten (`schema_version: 2` vs. Legacy `schema_version: 1`):**
+- **Entkoppeltes Routing (wichtig für 4+1-XOR-Repair!):** `extents[]` trägt nur die unveränderliche kryptografische Wahrheit (`slab_id`, `slab_root_hex`, `slot_start`, `slot_count`). Das physische Telegram-Routing (`slab_id -> (channel_id, bot_api_message_id)`) liegt ausschließlich in der `slabs`-Tabelle! Wird ein beschädigter Slab später repariert und unter einer neuen Message-ID hochgeladen, genügt ein einziger `UPDATE slabs` — **0 Re-Encryption von `media_sources`**! Und ein kompromittierter Worker kann niemals falsche Slabs unterschieben, weil der Client `slab_root_hex` am ersten Byte prüft.
+- `stream_enc`:
+  - `"aes-256-ctr-v2"` (Pflicht für alle neuen verschlüsselten Uploads): `media_master_key` (32 B = 43 Base64URL-Zeichen), `source_salt` (16 B = 22 Base64URL-Zeichen), `key_check_value` (16 B = 22 Base64URL-Zeichen), `real_total_size` und `extents[]` auf `1-MiB`-Slot-Raster.
+  - `"aes-256-ctr"` (Legacy V1 `schema_version: 1`, `chunks[]` mit `stream_key`/`stream_iv`): read-only unterstützt.
+  - `null` (unverschlüsselter Passthrough-Stream für Bestandsimporte): `chunks[]` mit kumulierten Offsets.
+- `tech_mask_lo` / `tech_mask_hi`: Zwei unsigned 32-Bit-Integer (JS-sicher!). Reservierte Bits in `tech_mask_lo`: Bit 0 = `HDR10`, Bit 1 = `DV_P7`, Bit 2 = `DV_P8`, Bit 3 = `HAS_AC3_EAC3`, Bit 4 = `HAS_TRUEHD`, Bit 5 = `HAS_DTS`, Bit 6 = `HAS_PGS_ONLY`, Bit 7 = `HAS_FORCED_DE`.
+- **Anti-Truncation & Extent-Bounds:** Für jedes Extent MUSS `0 <= slot_start < 192`, `slot_count >= 1` und `slot_start + slot_count <= 192` gelten (`extents.length >= 1`). Die Summe `sum(extent.slot_count) * 1.048.576` MUSS `>= real_total_size` und `< real_total_size + 1.048.576` sein. Der Reader gibt exakt `real_total_size` Bytes an Media3/MSE aus und verwirft die CTR-Padding-Bytes im letzten Slot.
 
 ---
 
-## 3. Harter `AES-256-CTR`-Stream-Vertrag (JS <-> Kotlin)
+## 3. Harter `AES-256-CTR`- & Verify-before-Decrypt-Vertrag (JS <-> Kotlin)
 
-### 3.1 Algorithmus, Passthrough & Seek-Regeln
-1. **Passthrough (`stream_enc: null`):** Ist `stream_enc === null`, werden die Chunk-Bytes unverändert (ohne AES-CTR) an MSE/ExoPlayer durchgereicht.
-2. **Kein Pre-Stream-Hashing:** `chunk.sha256` dient ausschließlich Offline-Integritätsprüfungen/Scrubbing und darf **niemals** vor dem Live-Streaming eines Chunks geprüft werden (Zero-Latency-Start!).
-3. **Chiffre (`stream_enc === "aes-256-ctr"`):** `AES-256-CTR` (`AES/CTR/NoPadding`), 256-Bit-Key (`stream_key`), 128-Bit-Initial-Counter-Block (`stream_iv`). Neue Uploads erzeugen `stream_iv = [8 Byte Zufall || 8 Byte 0x00]`.
-4. **Volle 128-Bit-Big-Endian-Addition:** Entschlüsselung & Seek rechnen zwingend volle **128-Bit-Big-Endian-Addition**:
-   `counterBlock = (BigInt(stream_iv_be128) + BigInt(blockIndex)) mod 2^128`
-   (WebCrypto `AES-CTR` mit `length: 128` bzw. Kotlin `Cipher.getInstance("AES/CTR/NoPadding")` mit 128-Bit-Big-Endian-Inkrement).
-5. **Beliebiger Byte-Seek (`offset`):**
-   - `blockIndex = floor(offset / 16)`
-   - `intraBlockSkip = offset % 16`
-   - `alignedOffset = offset - (offset % 16)`
-   - Der Stream-Read startet ab `alignedOffset` mit `counterBlock`; die ersten `offset % 16` entschlüsselten Bytes werden verworfen.
+### 3.1 Schlüsselableitung, Verify-before-Decrypt & Seek-Regeln (`aes-256-ctr-v2`)
+1. **Schlüsselableitung & Key-Check-Value (`media_master_key` ist rein CSPRNG-zufällig, niemals aus `Live-App-Key` abgeleitet!):**
+   - `enc_key (32 B) = HKDF-SHA256(ikm = media_master_key, salt = source_salt, info = UTF8("teleport:v1:media-ctr:key"),   len = 32)`
+   - `nonce8  (8 B)  = HKDF-SHA256(ikm = media_master_key, salt = source_salt, info = UTF8("teleport:v1:media-ctr:nonce"), len = 8)`
+   - `stream_iv (16 B) = nonce8 || 0x0000000000000000`
+   - `expected_kcv (16 B) = HMAC-SHA256(key = media_master_key, msg = UTF8("teleport:v1:kcv:") || source_salt)[0..15]`
+   - Vor dem ersten entschlüsselten Byte MUSS `timingSafeEqual(expected_kcv, source.key_check_value)` bestehen.
+2. **Strikte `Verify-before-Decrypt`-Pipeline (Zero ungeprüfte Bytes für Media3/FFmpeg!):**
+   - Beim ersten Zugriff auf einen Slab lädt der Client die ersten `8.192` Bytes (`offset = 0, limit = 8192`), prüft `timingSafeEqual(SHA-256("teleport:v1:slab:" || header_8KiB), extent.slab_root_hex)` **sowie** die Header-Felder (`magic == "TPS1"`, `format_version == 0x01`, `hash_alg == 0x01`, `slot_count == 192`, `slot_size == 1048576`, `header.slab_id == extent.slab_id`). Bei Mismatch: sofort abbrechen & `410` / Repair triggern (fängt auch `copyMessages`-Index-Drift sofort ab!).
+   - Vor dem Entschlüsseln eines jeden `1-MiB`-Slots `s` (physischer Byte-Offset im Slab = `8192 + s * 1048576`) prüft der Client `timingSafeEqual(slot_hash_berechnet, header.slot_hashes[s])`. Nur verifizierte `1-MiB`-Blöcke dürfen entschlüsselt werden!
+   - **TDLib-Range-Raster:** `downloadFile(fileId, priority = 32, offset, limit)` rundet Abrufe auf `4-MiB`-Fenster ab (`8192 + (s & ~3) * 1048576`, bricht feine Intro-/Seek-Fingerprints).
+3. **128-Bit-Big-Endian-Addition & 64-Bit-Offsets:**
+   - Alle Offsets strikt `Long` (Kotlin) / `BigInt` (JS).
+   - `blockIndex = BigInt(logicalOffset) >> 4n` (Kotlin: `logicalOffset ushr 4` — **niemals** JS `>>>`, da 32-Bit-Truncation!); `intraBlockSkip = Number(BigInt(logicalOffset) & 0xFn)` (Kotlin: `(logicalOffset and 0xFL).toInt()`).
+   - `counterBlock = (BigInt(stream_iv_be128) + BigInt(blockIndex)) mod 2^128`.
+   - WebCrypto nutzt `length: 128` (bei `stream_iv = nonce8 || 8×0x00` identisch zu 64-Bit-Counter bis 2^64 Blöcke = 256 ZiB); Kotlin nutzt `Cipher.getInstance("AES/CTR/NoPadding")` (Conscrypt Hardware-AES — **niemals** `"BC"` erzwingen!).
+   - Auf 32-Bit-Fire-TV kein `mmap`: `FileChannel.read()` + wiederverwendeter `256-KB-ByteBuffer` mit `Cipher.update(buf, buf)` in-place.
 
-### 3.2 Verbindlicher Golden Test Vector (Ungerader Offset `200 MB + 7 Bytes`)
-Jede Implementierung (Web Worker & Kotlin PlayerDataSource) **muss** diesen Testvektor beim Build/Startup bestehen:
+### 3.2 Verbindliche Golden Test Vectors (JS & Kotlin CI-Pflicht!)
 
-- **Global Byte Offset:** `209715207` (`200 * 1024 * 1024 + 7`)
-- **Abgeleiteter `blockIndex`:** `13107200` (`0x00000000000000000000000000c80000`)
-- **Abgeleiteter `intraBlockSkip`:** `7` Bytes
-- **256-Bit Key (Hex):**
-  `603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4`
-- **128-Bit Initial IV (`stream_iv` bei Offset 0, Hex):**
-  `6bc1bee22e409f96e93d7e1172cb172a`
-- **Effektiver 128-Bit Counter bei Block `13107200` (`IV + 0x00c80000`, Hex):**
-  `6bc1bee22e409f96e93d7e117393172a`
-- **AES-256-ECB Keystream-Block bei Block `13107200` (Hex, NIST SP 800-38A F.1.5):**
-  `f3eed1bdb5d2a03c064b5a7e3db181f8`
-  *(Erste 7 Bytes `f3eed1bdb5d2a0` werden durch `intraBlockSkip = 7` verworfen; relevante Keystream-Bytes ab Offset `209715207`: `3c064b5a7e3db181f8`)*
-- **Klartext ab Offset `209715207` (9 Bytes ASCII `"TELEPORT1"`, Hex):**
-  `54454c45504f525431`
-- **Erwarteter Chiffretext ab Offset `209715207` (9 Bytes, Hex):**
-  `6843071f2e72e3d5c9`
+#### Testvektor A — Legacy & 128-Bit-CTR-Wrap (Offset `200 MiB + 7 Bytes`, NIST SP 800-38A F.1.5)
+- **Global Byte Offset:** `209715207` (`blockIndex = 13107200`, `intraBlockSkip = 7`)
+- **256-Bit Key (Hex):** `603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4`
+- **128-Bit Initial IV (Hex):** `6bc1bee22e409f96e93d7e1172cb172a`
+- **Effektiver Counter (Hex):** `6bc1bee22e409f96e93d7e117393172a`
+- **Keystream-Block (Hex):** `f3eed1bdb5d2a03c064b5a7e3db181f8`
+- **Klartext `"TELEPORT1"` (Hex):** `54454c45504f525431` → **Chiffretext (Hex):** `6843071f2e72e3d5c9`
+
+#### Testvektor B — End-to-End `aes-256-ctr-v2` + 5-GiB-Boundary & Blockgrenzen-Überquerung (fängt 32-Bit-Overflows!)
+- **`media_master_key` (Hex):** `603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4`
+- **`source_salt` (Hex):** `fedcba98765432100123456789abcdef` (b64u: `_ty6mHZUMhABI0VniavN7w`)
+- **Abgeleitetes `key_check_value` (16 B, Hex):** `8c0dab0f9fdcba8e69db61e75917c64b` (b64u: `jA2rD5_cuo5p22HnWRfGSw`)
+- **Abgeleitetes `enc_key` (32 B, Hex):** `6d7a7ab6483659a99383a79326aababf7a675d87832ce2f0802e4fd8ff122ee0`
+- **Abgeleitetes `nonce8` (8 B, Hex):** `4f6a163a84e60881`
+- **Global Byte Offset:** `5368709133` (`5 * 1024^3 + 13`; `blockIndex = 335544320 = 0x14000000`, `intraBlockSkip = 13`)
+- **Effektiver Counter (Hex):** `4f6a163a84e608810000000014000000`
+- **Klartext `"TELEPORT5GB"` (11 B, Hex):** `54454c45504f5254354742` → **Chiffretext (Hex):** `5aa0f22816cbf66e495d58`
+
+#### Testvektor C — `8-KiB`-Slab-Header & `1-MiB`-Slot-Hash (`hash_alg = 0x01` SHA-256)
+- **`slab_id` (16 B, Hex):** `000102030405060708090a0b0c0d0e0f`
+- **Test-Payload:** Slot `0` = `1.048.576` Bytes `0xAA`; Slots `1..191` = je `1.048.576` Bytes `0x00`
+- **`slot_hashes[0]` (Hex):** `fdcff9930d4390c26dabfdcc37088a8396c84f50797e6bd223dbfda3e2d062e9`
+- **`slot_hashes[1]` (Hex):** `00070ca2192aa27dcdbd9cb09958ed29ad8a8590f048c11350da4c92ad1affe8`
+- **`slab_root` über kompletten `8.192`-Byte-Header (Hex):** `f8f14addecf1d3b2d04fc595407c0c95ee7d82c668b83d4ff27443e95459f1fd`
 
 ---
 
-## 4. Harter `AES-256-GCM`-Vertrag (D1-Payloads)
+## 4. Harter `AES-256-GCM`-Vertrag (D1-Payloads — v2 Key-Committing & Anti-Rollback)
 
 ### 4.1 Strikte Schlüssel-Trennung & Kanonische AAD-Strings
-| Tabelle | Master-Schlüssel | Kanonischer AAD-String (UTF-8) | Beispiel |
-| :--- | :--- | :--- | :--- |
-| **`media_catalog`** | `Live-App-Key` (`key_version`) | `v1\|media_catalog\|<media_id>\|<key_version>` | `v1\|media_catalog\|m_603\|1` |
-| **`media_sources`** | `Live-App-Key` (`key_version`) | `v1\|media_sources\|<media_id>:<season>:<episode>\|<key_version>` | `v1\|media_sources\|m_603:0:0\|1` |
-| **`watch_progress`** | `User-Private-Key` | `v1\|watch_progress\|<user_hash>:<profile_id>:<media_id>:<season>:<episode>\|<key_version>` | `v1\|watch_progress\|uh_1:default:m_603:0:0\|1` |
-| **`watchlist`** | `User-Private-Key` | `v1\|watchlist\|<user_hash>:<profile_id>:<media_id>\|<key_version>` | `v1\|watchlist\|uh_1:default:m_603\|1` |
+Um Rollback-Angriffe auf Katalog- und Nutzerdaten zu verhindern, bindet Envelope `0x02` zusätzlich `revision_id` in den AAD. **Wichtig:** `watch_progress.key_version` und `watchlist.key_version` bezeichnen die **`user_key_version`** (Standard `1`, rotiert unabhängig vom `Live-App-Key`!) — der Worker darf bei diesen Tabellen niemals gegen `system_meta.min_write_key_version` prüfen!
 
-### 4.2 Transformations-Pipeline (Write -> D1 `TEXT`)
-1. **Kanonisches JSON -> UTF-8 Bytes:** Serialisierung des Payloads als UTF-8.
-2. **Kompression (`deflate-raw`):** Komprimierung mittels Raw-Deflate (RFC 1951, ohne Zlib-/Gzip-Header).
-3. **256-Byte-Block-Padding (Traffic-Analysis-Schutz):**
-   Format vor Verschlüsselung: `[uint32_be(deflateLen)][deflate-raw][0x00-Padding auf Vielfaches von 256]`.
-   Die Gesamtlänge `L = 4 + deflateLen + padLen` wird mit `0x00`-Bytes auf das nächste Vielfache von **256 Bytes** aufgefüllt (`L % 256 === 0`, mindestens 256 Bytes).
-4. **HKDF-SHA256-Subkey pro Datensatz:**
-   - Erzeuge kryptografisch zufälliges **16-Byte-Salt** (`salt`).
-   - Leite per `HKDF-SHA256(ikm = MasterKey, salt = salt, info = UTF8(AAD), length = 32)` einen einmaligen 256-Bit-AES-GCM-Subkey ab.
+| Tabelle | Master-Schlüssel | Kanonischer AAD-String (`0x02`, UTF-8) | Padding-Bucket |
+| :--- | :--- | :--- | :---: |
+| **`media_catalog`** | `Live-App-Key` (`app_key_version`) | `v2\|media_catalog\|<media_id>\|<key_version>\|<revision_id>` | `1024 B` (1 KiB) |
+| **`media_sources`** | `Live-App-Key` (`app_key_version`) | `v2\|media_sources\|<media_id>:<season>:<episode>\|<key_version>\|<revision_id>` | `1024 B` (1 KiB) |
+| **`watch_progress`** | `User-Private-Key` (`user_key_version`) | `v2\|watch_progress\|<user_hash>:<profile_id>:<media_id>:<season>:<episode>\|<key_version>\|<revision_id>` | `4096 B` (4 KiB) |
+| **`watchlist`** | `User-Private-Key` (`user_key_version`) | `v2\|watchlist\|<user_hash>:<profile_id>:<media_id>\|<key_version>\|<revision_id>` | `4096 B` (4 KiB) |
+
+*(Legacy-Envelope `0x01` mit `v1|...|<key_version>` und `256-B`-Padding bleibt beim Lesen unterstützt; alle neuen Schreibvorgänge nutzen strikt `0x02`.)*
+
+### 4.2 Transformations-Pipeline (`0x02`, Key-Committing + Anti-Gzip-Bombe)
+1. **Kanonisches JSON -> UTF-8 Bytes.**
+2. **Kompression (`deflate-raw`, RFC 1951):** Beim Dekomprimieren erzwingt jeder Client zwingend einen harten Byte-Deckel (`BoundedInputStream`): max. `4 MiB` für Katalog-Seiten, `512 KiB` für `watch_progress`/`watchlist`, `64 KiB` für Airlock/WatchParty, `2 MiB` für `.srt`. Airlock-Daten dürfen niemals mit Admin-Geheimnissen im selben Deflate-Block gemischt werden (Anti-CRIME/BREACH).
+3. **Bucket-Padding (`1024 B` bzw. `4096 B`):**
+   `[uint32_be(deflateLen)][deflate-raw][0x00-Padding auf Vielfaches von BucketSize]`.
+   Beim Entschlüsseln MUSS der Client prüfen: `plaintext.length >= BucketSize`, `plaintext.length % BucketSize === 0`, `4 + deflateLen <= plaintext.length`, und alle Padding-Bytes ab `4 + deflateLen` sind `0x00`.
+4. **HKDF-SHA256-Einmal-Subkey + `16-B` Key-Commitment (Anti-Invisible-Salamander):**
+   - Zufälliges **16-Byte-Salt** (`salt`).
+   - `okm (48 B) = HKDF-SHA256(ikm = MasterKey, salt = salt, info = UTF8(AAD), length = 48)`
+   - `subkey = okm[0..31]` (32 B), `kcommit = okm[32..47]` (16 B).
 5. **AES-256-GCM-Verschlüsselung:**
-   - Erzeuge kryptografisch zufällige **12-Byte-IV** (`nonce`).
-   - Verschlüssele den gepaddeten Puffer mit `AES-256-GCM` (`tagLength = 128 Bit / 16 Bytes`) und den exakten UTF-8-Bytes des kanonischen **AAD**-Strings als GCM-Additional-Authenticated-Data.
-6. **Binär-Envelope & Base64URL-Kodierung:**
-   - Konkateniere `envelope = [0x01][16B salt][12B frische Zufalls-IV][ciphertext+16B tag]`.
-   - Kodiere `envelope` als **Base64URL ohne Padding (`=`)** und speichere ihn als `TEXT`.
+   - Zufällige **12-Byte-IV** (`nonce`), explizit **`tagLength = 128 Bit`** (`GCMParameterSpec(128, nonce)`).
+   - Vor dem Entschlüsseln MUSS `timingSafeEqual(envelope.kcommit, derived_kcommit)` geprüft werden.
+6. **Binär-Envelope `0x02` & Base64URL-Kodierung:**
+   `envelope = [0x02][16 B salt][12 B nonce][16 B kcommit][ciphertext + 16 B tag]` → Base64URL ohne `=`.
+
+#### Golden Test Vector D — `AES-256-GCM v2` HKDF + `kcommit`
+- `MasterKey (Hex)`: `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`
+- `salt (Hex)`: `101112131415161718191a1b1c1d1e1f`
+- `AAD (UTF-8)`: `v2|watchlist|uh_1:default:m_603|1|42`
+- `subkey (32 B, Hex)`: `132ba90752ba4d3185276db00ba78e3b59660fb8dd13e959bef84df292200b9f`
+- `kcommit (16 B, Hex)`: `380c8d466db14d001cb28a1c1b997443`
+
+### 4.3 CAS-Pflicht (Katalog & Multi-Device-Merge mit Unknown-Keys-Erhalt)
+- **Atomares D1-`DB.batch`-Katalog-CAS (`media_catalog` / `media_sources`, Anti-Partial-Write!):** Da `revision_id` im `0x02`-AAD steckt, berechnet das Admin-Tool `next_rev = expected_catalog_revision_id + 1` **vor** dem Verschlüsseln. **Wichtige Cloudflare-D1-Falle:** Ein `UPDATE system_meta ... WHERE catalog_revision_id = ?` mit `changes === 0` bricht nachfolgende Statements in `env.DB.batch([...])` **nicht** ab! Deshalb MUSS jedes Katalog-Write-Statement im Batch über `INSERT INTO ... SELECT ... WHERE EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND catalog_revision_id = ?expected) ON CONFLICT(...) DO UPDATE SET ...` abgesichert sein, und `UPDATE system_meta SET catalog_revision_id = ?next, updated_at = ? WHERE id = 1 AND catalog_revision_id = ?expected` steht als **letztes** Statement im Batch (bei `lastResult.meta.changes === 0` wurden garantiert 0 Zeilen verändert → `409 VERSION_CONFLICT`!).
+- **Composite Keyset-Pagination beim Sync (Anti-Episoden-Drop!):** Da ein Batch (z. B. 60 Serien-Episoden) dieselbe `catalog_revision_id` teilt, ist einfaches `WHERE revision_id > ? LIMIT 50` **verboten** (überspringt Episoden 51+!). Sync nutzt zwingend den zusammengesetzten Cursor `(revision_id, media_id)` für `media_catalog` bzw. `(revision_id, media_id, season, episode)` für `media_sources` (bereits exakt durch `idx_media_catalog_revision` & `idx_media_sources_revision` gedeckt!).
+- **User-State-CAS (`watch_progress` / `watchlist`):** Client schickt `expected_revision_id` (`0` bei Erstanlage → verschlüsselt mit `revision_id = 1` im AAD; bei Update `new_rev = expected_revision_id + 1`). Bei `expected_revision_id == 0` führt der Worker `INSERT ... ON CONFLICT DO NOTHING` aus, sonst `UPDATE ... WHERE ... AND revision_id = ?` — bei `changes === 0` stets `409 VERSION_CONFLICT` inkl. aktuellem Server-Blob.
+- Bei `409` führt der Client einen **feldweisen Last-Write-Wins-Merge** über `(updated_at_ms, device_id)` (plus Tombstones für Löschungen) durch und schreibt als `server_revision_id + 1`.
+- **Multi-Version-Sicherheit:** Der Merge läuft über eine generische Map/JSON-AST, die **alle unbekannten Felder neuerer App-Versionen unverändert erhält**. Anti-Rollback prüft nur gegen `last_acked_server_rev` (niemals gegen lokale Offline-Edits).
 
 ---
 
-## 5. Kanonische Ed25519-Signaturen, X25519-Key-Wrapping & SAS-Pairing
+## 5. Ed25519-Signaturen, 2-Stufen-PQ-PSK (`user_psk` -> `device_psk`) & Pairing
 
-### 5.1 Kanonische Ed25519-Signatur-Strings (JS & Kotlin 100 % identisch)
-1. **Geräte-X25519-Key-Bindung (`enc_key_sig_b64u`):**
-   Ed25519-Signatur des Geräts (`device_pubkey_b64u`) über:
-   `UTF8("TP_ENC_BIND:" + device_id + ":" + enc_pub_key)`
-2. **APK/PWA-Device-Challenge-Verify (`/api/v1/auth/apk/verify`):**
-   Ed25519-Signatur des Geräts (`device_pubkey_b64u`) über:
-   `UTF8("TELEPORT_V1_APK_AUTH:" + challenge_token)`
-3. **Admin-Ed25519-Request (`/api/v1/admin/*`):**
-   Ed25519-Signatur (`ADMIN_ED25519_PUBLIC_KEY`) über:
-   `UTF8([METHOD.toUpperCase(), pathname + search, sha256Hex(rawBodyBytes), timestamp, nonce].join("\n"))`
-   *(Geprüft mit `X-Admin-Timestamp` ±60.000 ms und atomarem Replay-Schutz von `X-Admin-Nonce` per `INSERT INTO admin_nonces`)*.
+### 5.1 Kanonische Ed25519-Signaturen & RFC-8032-Härtung
+- **Strikte Schlüsseltrennung:** `Ed25519`-Signaturschlüssel und `X25519`-Verschlüsselungsschlüssel sind stets zwei unabhängige Schlüsselpaare (`Ed25519 ≠ X25519`, niemals Konvertierung!).
+- **RFC-8032-Konsens (JS & Kotlin):** Strikte Verifikation mit `S < L` (kanonisches `S`), Ablehnung aller 8 Small-Order-Punkte bei Public-Key-Registrierung, Signaturen niemals als DB-Key hashen. CI prüft die *Taming-the-Many-EdDSAs*-Edge-Cases identisch in JS und Kotlin.
+- **Bestehende V1-Signatur-Strings (beibehalten; IDs strikt nach Abschnitt 0.1 validiert):**
+  1. `enc_key_sig_b64u`: `UTF8("TP_ENC_BIND:" + device_id + ":" + enc_pub_key)`
+  2. APK-Auth (`/api/v1/auth/apk/verify`): `UTF8("TELEPORT_V1_APK_AUTH:" + challenge_token)`
+  3. Admin-Request (`/api/v1/admin/*`, Header `X-Admin-Sig`): `UTF8([METHOD.toUpperCase(), pathname + search, sha256Hex(rawBodyBytes), timestamp, nonce].join("\n"))` *(LF `0x0A` als Zeilentrenner; ±60.000 ms, atomarer Replay-Schutz in `admin_nonces`)*.
+  4. Pairing-Commit (`phone_commit_sig_b64u`, signiert vom freigebenden Handy/Admin, vom Worker gegen `user_devices.device_pubkey_b64u` von `phone_device_id` geprüft; bindet **beide** Geräte-Keys!): `UTF8("TP_PAIR_COMMIT:" + pairing_code + ":" + device_id + ":" + device_pubkey_b64u + ":" + device_enc_pub_key + ":" + user_hash)`
+  5. Pairing-Poll (`device_poll_sig_b64u`, signiert vom neuen Gerät, vom Worker gegen `pairing_sessions.device_pubkey_b64u` geprüft, ±60 s): `UTF8("TP_PAIR_POLL:" + pairing_code + ":" + device_id + ":" + timestamp)`
+- **Neue V1.4/V1.5-Binär-Signaturen (mit Kontext-Prefix + `u16_be`-Längenpräfixen):**
+  - Merkle-Checkpoint: `UTF8("teleport:v1:sig:merkle:") || u64_be(catalog_revision_id) || u32_be(merkle_item_count) || merkle_root(32 B) || revocation_set_hash(32 B) || prev_root(32 B)` *(bei Erst-Init: `prev_root = 32 × 0x00`)*
+  - RFC-6962-Merkle-Tree (deterministische Sortierung!): Alle aktiven Blätter (`is_deleted = 0`) strikt nach roher ASCII-/UTF-8-Byte-Order (`COLLATE BINARY`, JS: `<`/`>` ohne `localeCompare`!) sortiert (`leaf_key` = `"cat:" || media_id` für `media_catalog`, `"src:" || media_id || ":" || season || ":" || episode` für `media_sources`; `payload_sha256 = SHA-256(UTF8(encrypted_*_b64u))`):
+    - Blatt: `SHA-256(0x00 || u16_be(len(leaf_key)) || UTF8(leaf_key) || u64_be(revision_id) || payload_sha256(32 B))`
+    - Innenknoten: `SHA-256(0x01 || left_32 || right_32)` (ungerade Knoten ohne Duplizierung direkt eine Ebene hochreichen)
+    - Leerer Baum: `SHA-256(0x02 || UTF8("teleport:v1:empty-tree"))`
+  - Kanonischer `revocation_set_hash`: `SHA-256(UTF8("teleport:v1:revset:") || UTF8(sorted_device_ids_asc.join("\n")))` *(bei leerer Liste: `SHA-256(UTF8("teleport:v1:revset:"))`)*. Bei Nutzer-Widerruf (`allowed_users.status = 'revoked'`) werden alle seine `device_id`s atomar in `device_revocations` eingetragen.
+  - Weitere Kontexte reserviert: `"teleport:v1:sig:beacon:"`, `"teleport:v1:sig:mesh:"`, `"teleport:v1:sig:succession:"`, `"teleport:v1:sig:update:"`.
 
-### 5.2 Kanonisches X25519-Key-Wrapping (ECIES-HKDF-AES256GCM)
-- **Binär-Envelope (Base64URL ohne `=`):**
-  `[0x01] || ephemeral_x25519_pub (32 B) || hkdf_salt (16 B) || gcm_nonce (12 B) || aes_256_gcm_cipher_with_tag`
-- **Schlüsselableitung & AAD:**
-  - `ikm = X25519(eph_priv, recipient_enc_pub)` (32 Bytes Shared Secret)
-  - `info = UTF8("tp-v1-wrap|" + user_hash + "|" + device_id + "|" + key_slot)`
-  - `wrap_key = HKDF-SHA256(ikm = ikm, salt = hkdf_salt, info = info, len = 32)`
-  - `GCM-AAD = info` (dieselbe `info`-Zeichenkette als UTF-8 Bytes)
-  - **`key_slot`-Konvention:**
-    - `key_slot = String(key_version)` für `Live-App-Key` (z. B. `"1"`, `"2"`, ...)
-    - **`key_slot = "user"`** für `User-Private-Key` (`wrapped_user_key_b64u`).
+### 5.2 2-Stufen-Quantenschutz (`user_psk` -> `device_psk`) & X25519-Key-Wrapping `0x02`
+Löst Multi-User-Epoch-Rotation **ohne** dass der Admin jemals die TVs anderer Familienmitglieder scannen muss — bei **0 Byte Extra-D1-Speicher**:
 
-### 5.3 Kanonische 5-Zeichen-SAS-Formel & 2-Schritt-Pairing-Payloads
-- **SAS-Berechnung (Short Authentication String):**
-  - `ikm = X25519(my_enc_priv, peer_enc_pub)`
-  - `salt = UTF8(pairing_code)` (8-Zeichen-Base32-Pairing-Code in Großbuchstaben)
-  - `info = UTF8("tp-v1-sas-v1|" + device_enc_pub_b64u + "|" + phone_enc_pub_b64u)`
-  - `hkdfBytes = HKDF-SHA256(ikm, salt, info, 5)`
-  - `SAS = hkdfBytes[0..4].map(b => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b & 31]).join("")`
-- **2-Schritt-Pairing-Endpunkte:**
-  1. **`POST /api/v1/pairing/start`** (TV/PWA, unauthentifiziert):
-     - Request: `{ device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u }`
-     - Prüft Ed25519-Bindung `enc_key_sig_b64u` über `"TP_ENC_BIND:" + device_id + ":" + device_enc_pub_key`.
-     - Response: `{ ok: true, pairing_code, expires_at, ttl_seconds: 120 }` (`status = "pending"`).
-  2. **`POST /api/v1/pairing/lookup`** (Authentifiziertes Handy):
-     - Request: `{ pairing_code, phone_enc_pub_key }`
-     - Speichert `phone_enc_pub_key` + `user_hash` (`status = "sas_ready"`), lädt **noch keine Schlüssel** hoch.
-     - Response: `{ ok: true, pairing_code, status: "sas_ready", device_id, device_name, platform, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, user_hash, current_key_version }`
-  3. **`POST /api/v1/pairing/commit`** (Authentifiziertes Handy nach SAS-Vergleich):
-     - Request: `{ pairing_code, wrapped_app_keys_b64u, wrapped_user_key_b64u }` (wobei `wrapped_app_keys_b64u` eine JSON-Map `{ "1": "<b64u>", ... }` oder ein Objekt ist).
-     - Prüft Geräte-Limits (max. 4 aktive Geräte, max. 2 Revocations pro 30 Tage), legt `user_devices` + `key_envelopes` an und setzt `status = "approved"`.
-     - Response: `{ ok: true, status: "approved", device_id, user_hash }`
-  4. **`POST /api/v1/pairing/poll`** (TV/PWA):
-     - Request: `{ pairing_code, device_id }`
-     - Response während `"pending"`: `{ ok: true, status: "pending", expires_at }`
-     - Response während `"sas_ready"`: `{ ok: true, status: "sas_ready", phone_enc_pub_key, expires_at }`
-     - Response bei `"approved"` (einmaliger Abruf, danach werden `wrapped_app_keys_b64u` & `wrapped_user_key_b64u` in `pairing_sessions` geleert):
-       `{ ok: true, status: "approved", user_hash, device_id, current_key_version, wrapped_app_keys, wrapped_user_key_b64u, session_token }`
+1. **`user_psk` (32 B CSPRNG pro Benutzer):** Wird einmalig beim Einladen eines Nutzers vom Admin erzeugt und out-of-band (QR-Code oder `#fragment`, **niemals** in D1, Telegram oder `?startapp=`!) an das erste Gerät des Nutzers (Handy) übergeben. Der Admin sichert `(user_hash -> user_psk)` im lokalen Admin-Tresor (+ in `admin_recovery_vault.enc`).
+2. **Deterministischer, gerätespezifischer `device_psk` (32 B):**
+   `device_psk = HKDF-SHA256(ikm = user_psk, salt = UTF8("tp-v2-device-psk"), info = UTF8(user_hash + "|" + device_id), len = 32)`
+   - **Vorteil 1 (Admin-Rotation):** Der Admin kennt `user_psk` jedes Nutzers und berechnet `device_psk` für **jedes** Gerät (inkl. fremder Fire TVs) direkt bei jeder `key_version`-Rotation!
+   - **Vorteil 2 (Geräte-Isolation):** Ein Fire TV (Leaf-Gerät) erhält beim Pairing **nur sein abgeleitetes `device_psk`** und niemals `user_psk` — wird der Stick geklaut, sind die `device_psk`s aller anderen Geräte desselben Nutzers nicht ableitbar!
+3. **Binär-Envelope `0x02` (Base64URL ohne `=`):**
+   `[0x02] || ephemeral_x25519_pub (32 B) || hkdf_salt (16 B) || gcm_nonce (12 B) || kcommit (16 B) || aes_256_gcm_cipher_with_tag`
+   - **Small-Subgroup-Check (RFC 7748):** `x25519_shared = X25519(eph_priv, recipient_enc_pub)` MUSS ungleich `32 × 0x00` sein!
+   - **Dual-Combiner:**
+     - `ikm (64 B) = x25519_shared (32 B) || active_psk (32 B)`
+       *(Laufende `key_envelopes` [`device_id != "*"`] & `user_devices` [`key_slot = "user"`]: `active_psk = device_psk`; einmaliger TV-Pairing-Transport in `pairing_sessions` [`key_slot = "pair-user"`]: `active_psk = pair_psk` aus dem TV-QR-Code!)*
+     - `info = UTF8("tp-v2-wrap|" + user_hash + "|" + device_id + "|" + key_slot + "|" + eph_pub_b64u + "|" + recipient_enc_pub_b64u)`
+     - `okm (48 B) = HKDF-SHA256(ikm = ikm, salt = hkdf_salt, info = info, len = 48)`
+     - `wrap_key = okm[0..31]`, `kcommit = okm[32..47]`, `GCM-AAD = info`, `tagLength = 128 Bit`.
+4. **Exaktes Klartext-Binärformat IM Wrapper (0 JSON, 0 JS↔Kotlin-Drift!):**
+   - `wrapped_app_key_b64u` (`key_slot = String(key_version)`): exakt **32 Rohbytes** = `Live-App-Key`.
+   - `wrapped_user_key_b64u` (`key_slot = "user"`):
+     - **Leaf-Gerät (Fire TV / kein Weiter-Pairing):** `65 Bytes` = `[0x01] || user_private_key (32 B) || device_psk (32 B)`
+     - **Primär-Gerät (Handy / Admin / darf TVs koppeln):** `97 Bytes` = `[0x02] || user_private_key (32 B) || device_psk (32 B) || user_psk (32 B)`
+   *(Legacy-Envelope `0x01` ohne PSK bleibt für Migration lesbar; alle neuen Writes erzeugen strikt `0x02`.)*
+
+#### Golden Test Vector E — `user_psk -> device_psk` & Dual-Combiner `X25519 + device_psk` (RFC-7748-Keys)
+- `user_psk (32 B, Hex)`: `11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff`
+- `user_hash = "uh_test_01"`, `device_id = "dev_test_01"`, `key_slot = "1"`
+- **Abgeleitetes `device_psk` (32 B, Hex):** `d33167909dfa6185e28a83234823467f2a54148f1fc13df2772a5bee9530208e`
+- `eph_priv (Hex)`: `77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a`
+  → `eph_pub_b64u`: `hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo`
+- `dev_priv (Hex)`: `5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb`
+  → `dev_pub_b64u`: `3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08`
+- `x25519_shared (Hex)`: `4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742`
+- `hkdf_salt (Hex)`: `a0a1a2a3a4a5a6a7a8a9aaabacadaeaf`
+- **Erwarteter `wrap_key` (32 B, Hex):** `91158fce18c867c730d7e6306232506dc9a5f0c328b4cbd23f7005bc3a774124`
+- **Erwartetes `kcommit` (16 B, Hex):** `87af361c9fd148c51e4cddec0804e53c`
+
+### 5.3 Gehärtetes 2-Schritt-QR/SAS-Pairing & Zustandsautomat (Funktioniert auch für Nicht-Admins!)
+1. **Atomare Key-Persistenz vor HTTP:** Der TV erzeugt `(device_id [128-Bit rand], device_ed25519, device_x25519, pair_psk [32 B rand])` und persistiert sie atomar im Keystore **bevor** er `POST /api/v1/pairing/start` sendet (verhindert Zombie-Pairing bei Crash/Retry).
+2. **QR-Code am TV (MitM-immun selbst bei kompromittiertem Worker!):**
+   - TV zeigt QR-Code: `tp-pair:#c=<pairing_code>&p=<pair_psk_b64u>&d=<device_id>&h=<fp_16B_hex>`, wobei `h = SHA-256(UTF8("tp-v2-qr-fp:") || raw_device_ed25519_pub(32 B) || raw_device_x25519_pub(32 B))[0..15]` (32 Hex-Zeichen — bindet **beide** Geräte-Keys gegen Ed25519-Key-Swap!).
+   - `pair_psk` berührt niemals Cloudflare D1 oder Telegram!
+   - Handy scannt QR → kennt direkt `device_id`, `pair_psk` und den authentischen 16-Byte-Fingerprint `h` über beide Public Keys.
+3. **Lookup, Prüfung & Commit (durch das Handy des Nutzers):**
+   - Handy ruft `/api/v1/pairing/lookup` auf, prüft `timingSafeEqual(SHA-256("tp-v2-qr-fp:" || raw_ed25519_pub || raw_x25519_pub)[0..15], h)` und `enc_key_sig_b64u`. (Optional Sichtprüfung über 5-Zeichen-SAS: `HKDF-SHA256(X25519_shared || pair_psk, UTF8(pairing_code), UTF8("tp-v2-sas|" + device_enc_pub_b64u + "|" + phone_enc_pub_b64u), 5)`.)
+   - Handy leitet `tv_device_psk = HKDF(user_psk, "tp-v2-device-psk", user_hash || "|" || tv_device_id, 32)` ab.
+   - Handy verpackt getrennt für Einmal-Transfer vs. Dauer-Speicher:
+     - `pairing_wrapped_user_key_b64u` (für `pairing_sessions.wrapped_user_key_b64u`, `active_psk = pair_psk`, `key_slot = "pair-user"`): `[0x01 || user_private_key (32 B) || tv_device_psk (32 B)]` (`65 B`, TV erhält niemals `user_psk`!).
+     - `wrapped_user_key_b64u` (für `user_devices.wrapped_user_key_b64u`, `active_psk = tv_device_psk`, `key_slot = "user"`): derselbe `65-B`-Klartext, dauerhaft mit `tv_device_psk` gewrappt (bleibt nach Löschen von `pair_psk` nutzbar!).
+     - `wrapped_app_keys_b64u`: Map `{ "<kv>": <0x02-Wrapper mit active_psk = tv_device_psk, key_slot = "<kv>"> }` (für `key_envelopes`, strikt `device_id != "*"`).
+   - Handy signiert `phone_commit_sig_b64u` und ruft `/api/v1/pairing/commit` auf; Worker prüft `phone_commit_sig_b64u` gegen `user_devices.device_pubkey_b64u` (`phone_device_id`) und erzwingt Einmal-SQL-CAS (`pending -> sas_ready -> approved`).
+4. **Aktivierung am TV (WLAN-abbruchsicher):** TV pollt `/api/v1/pairing/poll` zwingend signiert mit `device_poll_sig_b64u` (schützt gegen fremdes Abgreifen!). `/poll` gibt **keinen** rohen `session_token` zurück und bleibt während der `120-s`-TTL für den signierenden TV **idempotent** (WLAN-Abbruch verliert keine Keys!); die Pairing-Blobs in `pairing_sessions` werden erst nach dem ersten erfolgreichen `/api/v1/auth/apk/verify` des Geräts (oder bei `expires_at`) geleert (`status = 'expired'`). TV entschlüsselt `pairing_wrapped_user_key_b64u` mit `X25519 || pair_psk` (`key_slot = "pair-user"`), speichert `(user_private_key, tv_device_psk)` atomar im Keystore, löscht `pair_psk` dauerhaft aus RAM/Flash, entschlüsselt `wrapped_app_keys` mit `tv_device_psk` und authentifiziert sich regulär via `/api/v1/auth/apk/verify`.
+5. **Verbindliche JSON-Payloads der 4 Pairing-Endpunkte (JS ↔ Kotlin exakt):**
+   - `POST /api/v1/pairing/start` *(TV/PWA, mit 60-s-PoW)*:
+     - Req: `{ device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, pow_challenge, pow_nonce }`
+     - Res: `{ ok: true, pairing_code, expires_at, ttl_seconds: 120 }` (`status = "pending"`)
+   - `POST /api/v1/pairing/lookup` *(authentifiziertes Handy)*:
+     - Req: `{ pairing_code, phone_device_id, phone_enc_pub_key }`
+     - Res: `{ ok: true, pairing_code, status: "sas_ready", device_id, device_name, platform, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, user_hash, current_key_version }`
+   - `POST /api/v1/pairing/commit` *(authentifiziertes Handy)*:
+     - Req: `{ pairing_code, phone_device_id, phone_commit_sig_b64u, pairing_wrapped_user_key_b64u, wrapped_user_key_b64u, wrapped_app_keys_b64u }`
+     - Res: `{ ok: true, status: "approved", device_id, user_hash }`
+   - `POST /api/v1/pairing/poll` *(TV/PWA, signiert!)*:
+     - Req: `{ pairing_code, device_id, timestamp, device_poll_sig_b64u }`
+     - Res (`pending` / `sas_ready`): `{ ok: true, status, phone_enc_pub_key?, expires_at }`
+     - Res (`approved`, idempotent bis 1. `/auth/apk/verify`, **ohne** `session_token`!): `{ ok: true, status: "approved", user_hash, device_id, current_key_version, pairing_wrapped_user_key_b64u, wrapped_app_keys_b64u }`
+6. **Admin-Ersteinladung eines neuen Nutzers (inkl. TMA-Besonderheit):** Da Telegram `t.me/bot?startapp=` keine eigenen `#fragment`-Parameter zulässt, wird `(invite_token, user_psk, ADMIN_ED25519_PUBLIC_KEY)` beim Erstgerät per **QR-Scan / lokalem Einfügen in der TMA** oder per **standalone PWA-URL mit `#fragment`** übergeben (niemals in `?startapp=`!). Das Erstgerät erzeugt lokal seinen eigenen `User-Private-Key` (self-wrapped als `[0x02 || user_private_key || device_psk || user_psk]` in `user_devices.wrapped_user_key_b64u`), beweist `user_psk`-Besitz und bindet **beide** Public Keys per `user_devices.reg_mac_b64u = HMAC-SHA256(user_psk, UTF8("tp-v2-invite-mac|" + device_id + "|" + device_pubkey_b64u + "|" + device_enc_pub_key + "|" + ADMIN_ED25519_PUBLIC_KEY))`. Das lokale Admin-Tool prüft `user_devices.reg_mac_b64u` und `enc_key_sig_b64u` und schreibt anschließend die `0x02`-`key_envelopes` für dieses Gerät.
+7. **2-Phasen-Epoch-Rotation (`staged -> active`):** Admin schreibt zuerst alle `0x02`-`key_envelopes` (`active_psk = device_psk`) in `status = 'staged'` (max. 25–40 Geräte/Batch), versiegelt offene Slabs der alten Epoche und schaltet erst danach atomar `current_key_version` & `min_write_key_version` hoch. In-Flight-Uploader retried bei `409 KEY_VERSION_STALE` nur das Metadaten-Manifest (**0 Byte Slab-Re-Upload**).
 
 ---
 
-## 6. Protokoll-, Privat-Chat-Brücken- & Sicherheits-Anker
+## 6. Protokoll-, Bridge-, API- & Client-Sicherheits-Anker
 
-### 6.1 Privat-Chat-Brücke (`correlation_tag`) vs. Kanal-Bitshift
-1. **Privat-Chat-Brücke (`correlation_tag`):**
-   - Im privaten 1:1-Chat zwischen Bot und Nutzer hat jede Nachricht für den Bot eine andere `message_id` als für den Nutzer (`bot_message_id ≠ user_message_id`)!
-   - **Kein Bitshift im Privat-Chat!**
-   - Der Worker sendet `copyMessage` mit `caption: "tp:<16-hex>"` (z. B. `"tp:4f9a8c1d2e3b7051"`) und `disable_notification: true` an den Nutzer und gibt `{ ok: true, correlation_tag: "tp:<16-hex>", bot_username }` zurück.
-   - Der Client (GramJS/MTProto im Browser bzw. TDLib auf Android/Fire TV) matched eingehende Medien-Nachrichten anhand des exakten `correlation_tag` in der Medien-Caption (`message.message` in MTProto bzw. `MessageDocument` / `MessageVideo` / `MessageAnimation` / `MessageAudio` caption in TDLib).
-2. **Kanal-Bitshift (`ushr 20` / `<< 20`) ausschließlich für Supergroup-/Kanal-Uploads (`-100...`):**
-   - Nur in Kanälen/Supergroups (`chat_id` beginnt mit `-100`) teilen Bot-API und TDLib denselben Kanal-Message-ID-Raum:
-   - **Hinweg (Bot-API -> TDLib):** `tdlib_message_id = Number(BigInt(bot_api_message_id) << 20n)` (`bot_api_message_id * 1048576`)
-   - **Rückweg (TDLib -> Bot-API):** `bot_api_message_id = Number(BigInt(tdlib_message_id) >> 20n)` (Kotlin: `tdlibMsgId ushr 20`).
+### 6.1 Privat-Chat-Brücke (`correlation_tag`), Routing-Guard & `storage_channel`
+1. **Ruhe-Speicher (`storage_channel`):** Strikte Opazität — Dateiname `<16-B-rand-hex>.bin`, **0 Captions**, **0 Previews**. Kein Delivery-Bot erhält `can_delete_messages` im Storage-Kanal! Ab `msg_count >= 800000` wird `is_writable = 0` gesetzt (`is_active` bleibt `1` für Lesezugriffe!).
+2. **Delivery-Routing-Guard (Anti-Channel-Exfiltration!):** Bei einem Delivery-Request übergibt der Client ausschließlich `slab_id` (niemals rohe `(channel_id, msg_id)`!). Der Worker löst `(channel_id, bot_api_message_id)` zwingend per `JOIN slabs JOIN storage_channels` mit `slabs.role = 'data' AND storage_channels.role = 'storage' AND storage_channels.is_active = 1` auf — kein Client kann den Bot jemals dazu bringen, Nachrichten aus `admin`- oder `airlock`-Kanälen zu kopieren!
+3. **Privat-Chat-Brücke (`copyMessage` / `copyMessages`):**
+   - Im 1:1-Bot-Chat gilt `bot_message_id ≠ user_message_id` (**kein Bitshift im Privat-Chat!**).
+   - Worker nutzt ausschließlich Bots aus `allowed_users.started_bots_mask` (Anti-`403`), prüft `device_revocations` (max. 5 s Cache-TTL + Sofort-Invalidierung), dedupliziert über `active_delivery_chunks (user_hash, device_id, slab_id)` und setzt nur die opake `caption: "tp:<16-hex>"` (`disable_notification: true`).
+   - Nach Matching prüft der Client sofort den `8-KiB`-Slab-Header gegen `slab_root_hex` (entlarvt jeden `copyMessages`-Index-Drift am ersten Byte!).
+   - **`FILE_REFERENCE_EXPIRED`-Self-Heal (TDLib):** Fängt `FILE_REFERENCE_EXPIRED` ab → erst `getMessage`, bei `404` lokalen Msg-Cache verwerfen & Delivery-Endpoint mit **`force_refresh: true`** aufrufen (Worker erzwingt frisches `copyMessage` + `ON CONFLICT(user_hash, device_id, slab_id) DO UPDATE`, damit `active_delivery_chunks`-Dedup nicht in einer Endlosschleife die gelöschte Nachricht zurückgibt!). Jeder Stick führt seine eigene frische TDLib-Session (niemals `tdlib/` klonen!).
+4. **Kanal-Bitshift (`<< 20` / `ushr 20`) ausschließlich für `-100...`-Kanäle:**
+   - Bot-API -> TDLib: `tdlib_message_id = Number(BigInt(bot_api_message_id) << 20n)`
+   - TDLib -> Bot-API: `bot_api_message_id = Number(BigInt(tdlib_message_id) >> 20n)` (Kotlin: `tdlibMsgId ushr 20`).
 
-### 6.2 Zwei-Stufen-`/health`-Vertrag (`GET /health` & `GET /api/v1/health`)
-- **Stufe 1 (Ohne Secret-Header):** Führt **0 D1-Queries** aus und antwortet sofort mit `200 OK`, HTTP-Header `Date` und `{ "ok": true, "status": "healthy", "server_time_ms": <epoch_ms> }`.
-- **Stufe 2 (Mit gültigem `X-Health-Secret` oder `X-Teleport-Health-Secret`, geprüft per `timingSafeEqual`):** Führt zusätzlich einen echten D1-Ping (`SELECT 1 AS ok`) aus und liefert `{ "ok": true, "status": "healthy", "d1": "up", "server_time_ms": <epoch_ms> }`.
+### 6.2 `initData`-Auth, Anti-D1-Kill & Admin-Web-Trust
+1. **Telegram Mini App (`initData`):** Nur der eine dedizierte Auth-Bot ist zulässig; doppelte Query-Keys hart ablehnen; `auth_date` maximal **300 Sekunden** alt; HMAC per `timingSafeEqual`; einmaliger Tausch gegen kurzlebigen Session-Token + Replay-Schutz in `admin_nonces` unter dem Key `"tma:" + sha256Hex(raw_initData)` (Telegram-`initData` besitzt kein `jti`-Feld!).
+2. **Anti-D1-Kill:** IPv6-Rate-Limits auf `/48`-Prefix kürzen; `POST /api/v1/pairing/start` verlangt 60-s-HMAC-Challenge-PoW; Auth-Gate läuft strikt **vor** jedem D1-Read; `hotCache` nutzt Single-Flight + Negative-Caching.
+3. **Lokales Admin-Tool (Anti-Web-Trust-Bruch):** Das Admin-Panel wird **niemals** vom Cloudflare-Worker-Origin ausgeliefert. Es läuft lokal als Hash-geprüftes Bundle über `http://127.0.0.1:<port>` (niemals `file://` / `Origin: null`!) mit LUKS-Key-Slots (`Argon2id` 64 MiB PC / 16 MiB TV, WebAuthn PRF) und eigenem `WebWorker` (`terminate()` nach 10 Min. Inaktivität). Alle schreibenden Admin-Calls laufen ohne Cookies über `X-Admin-Sig`.
 
-### 6.3 Verbindliche HTTP-Fehlercodes & Konflikt-Semantik
-- **`409 KEY_VERSION_STALE`**: Der Client versucht mit einer `key_version < system_meta.min_write_key_version` zu schreiben oder besitzt noch nicht den aktuellen `Live-App-Key`.
-  ```json
-  { "error": "KEY_VERSION_STALE", "current_key_version": 3, "min_write_key_version": 3 }
-  ```
-- **`409 VERSION_CONFLICT`**: Optimistischer Locking-Konflikt (`client_base_revision_id < server_revision_id`) oder `db_epoch_id`-Mismatch.
-  ```json
-  { "error": "VERSION_CONFLICT", "db_epoch_id": "ep_2026_01", "server_revision_id": 1042 }
-  ```
-- **`429 TOO_MANY_REQUESTS`**: Rate-Limit auf Edge/Worker oder Telegram-Bot-Bridge erreicht. Muss zwingend den Header `Retry-After: <seconds>` und JSON `{ "error": "RATE_LIMITED", "retry_after_ms": 5000 }` liefern.
+### 6.3 Android / Fire TV Prozess-, IPC-, Speicher- & Privacy-Anker
+1. **`:player`-Prozess-Isolation:** `PlayerActivity` läuft in `android:process=":player"`. Der `media_master_key` wird **niemals** per `Intent`-Extra oder `Bundle` übergeben, sondern ausschließlich per nicht-exportiertem Bound Service (`Binder.getCallingUid() == Process.myUid()`) oder anonymer `ParcelFileDescriptor`-Pipe.
+2. **Lokale Verschlüsselung & Memory-Hygiene:**
+   - `android:allowBackup="false"` + `dataExtractionRules`; `FLAG_SECURE` auf Pairing-/PIN-/Recovery-Screens.
+   - TDLib `database_encryption_key` (32 B, Keystore-gewrappt) zwingend gesetzt; lokale App-DB via **SQLCipher**; `moov`-Cache & `offline_vault/` niemals entschlüsselt auf Disk; kein `EncryptedSharedPreferences` (stattdessen Keystore-KEK + atomarer `.tmp → fsync → renameTo`-Key-Blob).
+   - Kotlin hält temporäre Key-Bytes Off-Heap (`ByteBuffer.allocateDirect` + `finally`-Zeroize), keine Keys über `suspend`-Grenzen, `SecretBytes`-Wrapper (kein `data class`/`String`).
+   - **Pre-NTP-1970-Schutz:** Bei `System.currentTimeMillis() < BUILD_TIMESTAMP_MS` niemals Auto-Wipe auslösen, sondern auf NTP warten; Keystore-Fehler nach Fire-OS-Update strikt von signierter Revocation trennen.
+3. **WebView, IPC, SSRF & Privacy:**
+   - `WebViewAssetLoader` (externe Navigation blocken, **eisernes `innerHTML`-Verbot**, keine Keys über `@JavascriptInterface`), `FLAG_IMMUTABLE`, `RECEIVER_NOT_EXPORTED`, `filterTouchesWhenObscured = true`, `setHideOverlayWindows(true)`.
+   - OkHttp-`Dns`-Wrapper blockt private/Link-Local/Loopback-IPs (SSRF-Schutz für `NewPipeExtractor`/TMDb/Subs; nur `https://`).
+   - **Zero-Live-TMDb beim Schauen:** Poster (`WebP`) & Episoden-Credits (X-Ray) werden beim Import gecached; Abo-Checks laufen nur im nächtlichen Zufallsfenster mit TMDb v4 Bearer Header.
+   - **Neutral-`MediaSession`** (erzwungen im Tarn-/Blackout-Modus) & **Allowlist-Diagnose-QR** (nur numerische Codes/Versionen).
+   - **PWA/SW:** `navigator.storage.persist()`; SW lässt `/api/*` & `Range`-Requests unberührt durch (`return;`) und erzwingt Cache-Reset bei `min_web_version`-Bump.
 
-### 6.4 TMA-kompatible CSP (Content-Security-Policy) & Security-Header
-Jede HTML-/TMA-Antwort sowie `/sw.js` des Workers muss folgende Header setzen (damit `telegram-web-app.js`, bestehende Inline-Handler in `08a..08k` und YouTube-Trailer funktionieren, während Clickjacking und Fremd-Injections blockiert werden):
+### 6.4 Zwei-Stufen-`/health`-Vertrag (`GET /health` & `GET /api/v1/health`)
+- **Stufe 1 (Ohne Secret-Header):** **0 D1-Queries**, sofort `200 OK`, Header `Date`, `{ "ok": true, "status": "healthy", "server_time_ms": <epoch_ms> }`.
+- **Stufe 2 (Mit `X-Health-Secret` / `X-Teleport-Health-Secret` per `timingSafeEqual`):** Echter D1-Ping (`SELECT 1 AS ok`) → `{ "ok": true, "status": "healthy", "d1": "up", "server_time_ms": <epoch_ms> }`.
+
+### 6.5 Verbindliche HTTP-Fehlercodes & Konflikt-Semantik
+- **`409 KEY_VERSION_STALE`**: `key_version < system_meta.min_write_key_version` (nur für `Live-App-Key`-Tabellen!) oder fehlender Keyring-Eintrag.
+  `{ "error": "KEY_VERSION_STALE", "current_key_version": 3, "min_write_key_version": 3 }`
+- **`409 VERSION_CONFLICT`**: Optimistischer CAS-Konflikt (`expected_revision_id < server_revision_id`) oder `db_epoch_id`-Mismatch.
+  `{ "error": "VERSION_CONFLICT", "db_epoch_id": "ep_2026_01", "server_revision_id": 1042 }`
+- **`410 CHUNK_SOURCE_MISSING`**: Slab/Message im Storage-Kanal fehlt (triggert Repair / 4+1-XOR).
+- **`429 TOO_MANY_REQUESTS`**: Pflicht-Header `Retry-After: <seconds>` + `{ "error": "RATE_LIMITED", "retry_after_ms": 5000 }`.
+
+### 6.6 TMA-kompatible CSP, Security-Header & Edge-WAF
+Jede HTML-/TMA-Antwort sowie `/sw.js` des Workers setzt:
 ```http
-Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com; connect-src 'self' wss://*.web.telegram.org wss://*.telegram.org https://api.themoviedb.org; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com; connect-src 'self' wss://*.web.telegram.org wss://*.telegram.org; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 Access-Control-Expose-Headers: Date, Retry-After, ETag
 ```
-Für `/`, `/app`, `/miniapp` und `/sw.js` gilt zusätzlich `Cache-Control: no-cache, no-store, must-revalidate` (sowie `Service-Worker-Allowed: /` auf `/sw.js`).
+*(`/`, `/app`, `/miniapp`, `/sw.js`: `Cache-Control: no-cache, no-store, must-revalidate`; `/sw.js` zusätzlich `Service-Worker-Allowed: /`; Content-Hash-Assets: `Cache-Control: public, max-age=31536000, immutable`.)*
 
-### 6.5 Edge-WAF- & Cloudflare-Betriebs-Checkliste
-1. **Telegram-Webhook-Absicherung (`/webhook`):**
-   - Cloudflare WAF-Regel lässt auf `POST /webhook` ausschließlich die offiziellen Telegram-Bot-Subnets (`149.154.160.0/20` und `91.108.4.0/22`) durch.
-   - Zwingende Prüfung des Headers `X-Telegram-Bot-Api-Secret-Token` im Worker per zeitkonstantem Vergleich (`crypto.subtle.timingSafeEqual`).
-2. **Rocket Loader: STRIKT AUS (`Off`):** Cloudflare Rocket Loader beschädigt ES-Module, Web-Worker-Bootstrapping und Telegram Mini App Initialisierung.
-3. **Bot Fight Mode / Super Bot Fight Mode: STRIKT AUS (`Off`)** bzw. WAF-Skip-Regel für `/webhook` und `/api/*`, damit Telegram-Webhook-Requests und Fire-TV-Clients nicht durch JS-Challenges blockiert werden.
-
+**Edge-WAF & Supply-Chain-Gates (CI-Pflicht):**
+1. **`POST /webhook`:** Cloudflare WAF lässt nur Telegram-Subnets (`149.154.160.0/20`, `91.108.4.0/22`) durch + erste Zeile im Worker prüft `X-Telegram-Bot-Api-Secret-Token` per `timingSafeEqual` (sonst `404` ohne JSON-Parsing).
+2. **Rocket Loader & Bot Fight Mode:** Strikte `Off`-Regel bzw. WAF-Skip für `/webhook` und `/api/*`.
+3. **CI- & Dependency-Lock:** `gradle/verification-metadata.xml` (`SHA-256` für alle JARs/`.aar`/`.so`), JitPack per `exclusiveContent` auf `com.github.TeamNewPipe` + Commit-SHA, `package.json` ohne `^`/`~` + `npm ci --ignore-scripts`, GitHub Actions auf 40-stellige Commit-SHAs (`permissions: {}`, 0 Secrets in `ci-quality-gate.yml`), `apkanalyzer`-Manifest-Gate (`debuggable=false`, `allowBackup=false`, `usesCleartextTraffic=false`, Permission-/Export-Allowlist) & Offline-Ed25519-Update-Manifest + `GET_SIGNING_CERTIFICATES`-Check im Updater.

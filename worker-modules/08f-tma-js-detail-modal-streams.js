@@ -94,14 +94,20 @@
         const hasRealBackdrop = Boolean(realBackdropUrl);
         const backdropW1280 = realBackdropUrl || posterW780 || posterOrig;
         const portraitBg = posterW780 || realBackdropUrl || posterOrig;
-        if (!isSeedOnly && typeof requestServerCoverHealClient === "function") {
+        const isZeroWorkerNow = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (!isSeedOnly && !isZeroWorkerNow && typeof requestServerCoverHealClient === "function") {
           const stageBgProbeUrl = backdropW1280 || portraitBg;
           const applyDetailStageHealedBg = (healedUrl, isConfirmedBackdrop = false) => {
             if (!healedUrl) return;
             const safeCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(healedUrl) : healedUrl;
             if (!safeCss) return;
             const liveStage = document.getElementById("detailHeroStageEl");
-            if (liveStage && liveStage.getAttribute("data-detail-key") === detailKey) {
+            if (liveStage && liveStage.isConnected && liveStage.getAttribute("data-detail-key") === detailKey) {
               liveStage.style.setProperty("--hero-bg-landscape", "url('" + safeCss + "')");
               if (!isConfirmedBackdrop) {
                 liveStage.style.setProperty("--hero-bg-portrait", "url('" + safeCss + "')");
@@ -399,11 +405,6 @@
           : ('<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel));
 
         const primaryVersionBadgeText = String(d.primaryVersionLabel || (Array.isArray(d.availableVersions) && d.availableVersions[0]) || "").trim();
-        const isZeroWorkerNow = Boolean(
-          window.TelePortCatalog &&
-          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
-        );
         const canReportMedia = Boolean(!isZeroWorkerNow && (isCurrentUserVip() || state.authUser?.isAdmin));
         const isAdminUser = Boolean(state.authUser?.isAdmin);
 
@@ -463,7 +464,7 @@
             '<div class="detail-carousel-wrap">' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div id="detailCollectionTrackEl" class="detail-similar-track">' +
-                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade alle Teile der Filmreihe...</div>' +
+                '<div style="font-size:12.5px;color:var(--muted);padding:12px 4px">Lade alle Teile der Filmreihe...</div>' +
               '</div>' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailCollectionTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>' +
@@ -487,7 +488,7 @@
           (hasVipStreams ? (
             '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer') + '</button>'
           ) : '') +
-          '<button type="button" id="modalWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
+          '<button type="button" id="modalWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
             (d.isSaved
               ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
               : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') +
@@ -530,7 +531,7 @@
             '<div class="detail-carousel-wrap">' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn prev" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',-1,event)" title="Nach links scrollen" aria-label="Nach links scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>' +
               '<div id="detailSimilarTrackEl" class="detail-similar-track">' +
-                '<div style="font-size:12.5px;color:#94a3b8;padding:12px 4px">Lade passende Empfehlungen...</div>' +
+                '<div style="font-size:12.5px;color:var(--muted);padding:12px 4px">Lade passende Empfehlungen...</div>' +
               '</div>' +
               '<button type="button" tabindex="-1" class="detail-carousel-side-btn next" onclick="scrollDetailHorizontalTrackClient(\\'detailSimilarTrackEl\\',1,event)" title="Nach rechts scrollen" aria-label="Nach rechts scrollen"><svg class="ui-ico" style="width:16px;height:16px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>' +
             '</div>' +
@@ -538,7 +539,7 @@
 
         const contentBodyInnerHtml = isSeedOnly
           ? (
-              '<div style="padding:18px 4px;font-size:13px;color:#94a3b8;display:flex;align-items:center;gap:8px">' +
+              '<div style="padding:18px 4px;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px">' +
                 '<span>Lade Besetzung, Streams & Empfehlungen...</span>' +
               '</div>' +
               similarSectionHtml
@@ -622,6 +623,12 @@
             currentSpatialEl.closest &&
             currentSpatialEl.closest("#detailActionPrimaryGroupEl")
           );
+          const hadFocusInReplacedDeltaSubtree = Boolean(
+            typeof currentSpatialEl !== "undefined" &&
+            currentSpatialEl &&
+            currentSpatialEl.closest &&
+            currentSpatialEl.closest("#detailActionPrimaryGroupEl, #modalMoreActionsBox, #detailDeliveryPopoverMount, #detailContentBodyEl")
+          );
           const prevPrimaryFocusId = hadFocusInPrimaryGroup ? String(currentSpatialEl.id || "") : "";
           const actionGroupEl = document.getElementById("detailActionPrimaryGroupEl");
           if (actionGroupEl) {
@@ -635,6 +642,15 @@
             stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
             stickyPlayBtn.setAttribute("title", stickyTrailerMissing ? "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen" : "");
           }
+          const stickyWishBtn = document.getElementById("modalStickyWishlistBtn");
+          if (stickyWishBtn) {
+            stickyWishBtn.classList.toggle("saved", Boolean(d.isSaved));
+            stickyWishBtn.setAttribute("aria-pressed", d.isSaved ? "true" : "false");
+            stickyWishBtn.setAttribute("aria-label", d.isSaved ? "Gespeichert" : "Speichern");
+            stickyWishBtn.innerHTML = d.isSaved
+              ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
+              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>';
+          }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
           if (moreBoxEl) {
             moreBoxEl.innerHTML = moreActionsInnerHtml;
@@ -646,6 +662,9 @@
           const bodyEl = document.getElementById("detailContentBodyEl");
           if (bodyEl) {
             bodyEl.innerHTML = contentBodyInnerHtml;
+          }
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
           }
 
           initDetailHorizontalDragScrollClient(m);
@@ -685,7 +704,9 @@
             }, 160);
           }
           if (typeof window.refreshModalAndEpisodeMarquees === "function") {
-            setTimeout(() => window.refreshModalAndEpisodeMarquees(m), 60);
+            setTimeout(() => {
+              if (m && m.firstElementChild) window.refreshModalAndEpisodeMarquees(m);
+            }, 60);
           }
           if (type === "s") {
             const curSeasonBox = document.getElementById("seasonBox");
@@ -700,7 +721,8 @@
               loadSeason(d.id, initialSeason, false);
             }
           }
-          if (hadFocusInPrimaryGroup && !shouldStayForeground) {
+          const allowDeltaAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+          if (hadFocusInPrimaryGroup && !shouldStayForeground && allowDeltaAutoFocus) {
             const isVisCand = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
               ? window.isSpatialElTrulyVisibleClient(el)
               : Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
@@ -713,9 +735,12 @@
               m.querySelector(".detail-btn-play-white"),
               m.querySelector(".detail-btn-glass")
             ].find(isVisCand);
-            if (firstModalBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            if (firstModalBtn && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(firstModalBtn, false);
             }
+          } else if (hadFocusInReplacedDeltaSubtree) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
           return;
         }
@@ -732,7 +757,7 @@
               '</div>' +
               '<div class="detail-sticky-mini-actions">' +
                 '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' + primaryPlayBtnHtml + '</button>' +
-                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
+                '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
                 '<button type="button" class="detail-btn-glass" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht" aria-label="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="sticky-btn-label">Übersicht</span></button>' +
                 '<button type="button" class="btn close-slate tp-close-btn is-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
               '</div>' +
@@ -923,9 +948,11 @@
             ? window.isSpatialElTrulyVisibleClient(p)
             : Boolean(p && !p.disabled && !p.hidden && p.offsetParent !== null);
           const firstNested = Array.from(drawerEl.querySelectorAll(".detail-credit-pill")).find(isPillVis) || null;
-          if (firstNested && typeof jumpSpatialFocus === "function") {
+          if (firstNested) {
             syncDetailFocusBoxHintClient(firstNested);
-            jumpSpatialFocus(firstNested, false, "down");
+            if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+              jumpSpatialFocus(firstNested, false, "down");
+            }
             return true;
           }
           drawerEl.removeAttribute("data-focus-group-active");
@@ -995,7 +1022,10 @@
           fired = true;
           window._triggerDetailBelowFoldNowClient = null;
           disconnectDetailBelowFoldObserverClient();
-          if (!state.activeDetails || String(state.activeDetails.id) !== String(itemId)) return;
+          const activeNormType = state.activeDetails
+            ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
+            : "";
+          if (!state.activeDetails || String(state.activeDetails.id) !== String(itemId) || activeNormType !== (type === "s" ? "s" : "m")) return;
           if (collectionId) {
             autoLoadCollectionInDetailClient(collectionId, itemId);
           }
@@ -1194,7 +1224,7 @@
             window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         const isOfflineOrServerUnavailableOpen = Boolean(
-          isZeroWorkerEnvOpen || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode
+          isZeroWorkerEnvOpen || window._tpLastWorkerOffline || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode
         );
         const hasLocalTmdbOpen = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if (!hasValidCache && !hasLocalTmdbOpen && ((v1ImmediateDetail && isOfflineOrServerUnavailableOpen) || (isZeroWorkerEnvOpen && seedItem))) {
@@ -1215,6 +1245,30 @@
           return;
         }
 
+        let triedDirectLocalOpen = false;
+        const mergeV1ImmediateIntoDetailClient = (detailObj) => {
+          if (!detailObj || typeof detailObj !== "object") return detailObj;
+          if (!detailObj.backdrop_path && v1ImmediateBackdrop) detailObj.backdrop_path = v1ImmediateBackdrop;
+          if (!detailObj.poster_path && v1ImmediatePoster) detailObj.poster_path = v1ImmediatePoster;
+          if (v1ImmediateDetail) {
+            if (!detailObj.media_id && v1ImmediateDetail.media_id) detailObj.media_id = v1ImmediateDetail.media_id;
+            if (!detailObj._tpV1MediaId && v1ImmediateDetail._tpV1MediaId) detailObj._tpV1MediaId = v1ImmediateDetail._tpV1MediaId;
+            if (!detailObj.vipQuality && v1ImmediateDetail.vipQuality) detailObj.vipQuality = v1ImmediateDetail.vipQuality;
+            if (!detailObj.vipStreamCount && v1ImmediateDetail.vipStreamCount) detailObj.vipStreamCount = v1ImmediateDetail.vipStreamCount;
+            if (type === "s" && v1ImmediateDetail.firstVipSeason && !detailObj.firstVipSeason) detailObj.firstVipSeason = v1ImmediateDetail.firstVipSeason;
+            if (type === "m" && (!Array.isArray(detailObj.files) || detailObj.files.length === 0) && Array.isArray(v1ImmediateDetail.files) && v1ImmediateDetail.files.length > 0) {
+              detailObj.files = v1ImmediateDetail.files;
+            }
+            if (v1ImmediateDetail.episodes_index && !detailObj.episodes_index) {
+              detailObj.episodes_index = v1ImmediateDetail.episodes_index;
+            }
+            if (v1ImmediateDetail.seasonCounts) {
+              detailObj.seasonCounts = { ...v1ImmediateDetail.seasonCounts, ...(detailObj.seasonCounts || {}) };
+            }
+          }
+          return detailObj;
+        };
+
         try {
           let d = null;
           const useDirectLocalOpen = Boolean(
@@ -1224,6 +1278,7 @@
           if (hasValidCache) {
             d = cachedEntry.data;
           } else if (useDirectLocalOpen && hasLocalTmdbOpen && typeof fetchLocalTmdbDetailsFallbackClient === "function") {
+            triedDirectLocalOpen = true;
             d = await fetchLocalTmdbDetailsFallbackClient(type, id);
             if ((!d || d.ok === false) && !isOfflineOrServerUnavailableOpen && window._tpLastWorkerOffline !== true) {
               d = typeof fetchMediaDetailsDedupClient === "function"
@@ -1238,24 +1293,7 @@
           if (!d || d.ok === false) {
             throw new Error(d?.error || "Titeldetails konnten nicht geladen werden.");
           }
-          if (!d.backdrop_path && v1ImmediateBackdrop) d.backdrop_path = v1ImmediateBackdrop;
-          if (!d.poster_path && v1ImmediatePoster) d.poster_path = v1ImmediatePoster;
-          if (v1ImmediateDetail) {
-            if (!d.media_id && v1ImmediateDetail.media_id) d.media_id = v1ImmediateDetail.media_id;
-            if (!d._tpV1MediaId && v1ImmediateDetail._tpV1MediaId) d._tpV1MediaId = v1ImmediateDetail._tpV1MediaId;
-            if (!d.vipQuality && v1ImmediateDetail.vipQuality) d.vipQuality = v1ImmediateDetail.vipQuality;
-            if (!d.vipStreamCount && v1ImmediateDetail.vipStreamCount) d.vipStreamCount = v1ImmediateDetail.vipStreamCount;
-            if (type === "s" && v1ImmediateDetail.firstVipSeason && !d.firstVipSeason) d.firstVipSeason = v1ImmediateDetail.firstVipSeason;
-            if (type === "m" && (!Array.isArray(d.files) || d.files.length === 0) && Array.isArray(v1ImmediateDetail.files) && v1ImmediateDetail.files.length > 0) {
-              d.files = v1ImmediateDetail.files;
-            }
-            if (v1ImmediateDetail.episodes_index && !d.episodes_index) {
-              d.episodes_index = v1ImmediateDetail.episodes_index;
-            }
-            if (v1ImmediateDetail.seasonCounts) {
-              d.seasonCounts = { ...v1ImmediateDetail.seasonCounts, ...(d.seasonCounts || {}) };
-            }
-          }
+          mergeV1ImmediateIntoDetailClient(d);
           if (!hasValidCache) {
             if (typeof setLruMapEntryClient === "function") {
               setLruMapEntryClient(clientDetailsCache, cacheKey, { data: d, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
@@ -1296,16 +1334,48 @@
           } else if (window._pendingEpisodeCorrectionArgs) {
             const pendingArgs = window._pendingEpisodeCorrectionArgs;
             window._pendingEpisodeCorrectionArgs = null;
-            setTimeout(() => openEpisodeCorrectionModal(pendingArgs), 260);
+            setTimeout(() => {
+              if (reqSeq === activeDetailReqSeq) openEpisodeCorrectionModal(pendingArgs);
+            }, 260);
           }
         } catch (err) {
           clientDetailsCache.delete(cacheKey);
           const errStatus = Number(err?.httpStatus || 0);
           const errMsgStr = String(err?.message || "");
+          if (errStatus === 0 || errStatus >= 502) {
+            window._tpLastWorkerOffline = true;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          }
           if (v1ImmediateDetail && (errStatus === 404 || errStatus === 501 || /tmdb_api_key|kein tmdb|no tmdb|not found|nicht gefunden/i.test(errMsgStr))) {
             if (state._v1OnlyDiscoverMode || state._v1OnlySearchMode || /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr)) {
               window._tpServerDetailsUnavailable = true;
             }
+          }
+          if (reqSeq === activeDetailReqSeq && !triedDirectLocalOpen && hasLocalTmdbOpen && typeof fetchLocalTmdbDetailsFallbackClient === "function") {
+            try {
+              const localFallbackD = await fetchLocalTmdbDetailsFallbackClient(type, id);
+              if (reqSeq !== activeDetailReqSeq) return;
+              if (localFallbackD && localFallbackD.ok !== false) {
+                mergeV1ImmediateIntoDetailClient(localFallbackD);
+                if (typeof setLruMapEntryClient === "function") {
+                  setLruMapEntryClient(clientDetailsCache, cacheKey, { data: localFallbackD, ts: Date.now() }, CLIENT_DETAILS_CACHE_MAX);
+                } else {
+                  clientDetailsCache.set(cacheKey, { data: localFallbackD, ts: Date.now() });
+                }
+                if (typeof schedulePersistDetailsCacheClient === "function") {
+                  schedulePersistDetailsCacheClient();
+                }
+                if (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient() && typeof savedKeysSet !== "undefined") {
+                  localFallbackD.isSaved = typeof isMediaSavedInWatchlistClient === "function"
+                    ? isMediaSavedInWatchlistClient(type, localFallbackD.id || id)
+                    : (savedKeysSet.has((type === "s" ? "tv_" : "m_") + (localFallbackD.id || id)) || (type === "s" && savedKeysSet.has("s_" + (localFallbackD.id || id))));
+                }
+                state.activeDetails = { ...localFallbackD, typeCode: type, id: localFallbackD.id || id };
+                addRecentViewedItem(localFallbackD, type);
+                renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem));
+                return;
+              }
+            } catch (_localDetCatchErr) {}
           }
           const v1OfflineHit = v1ImmediateHit || (typeof window.lookupTelePortV1CatalogEntryClient === "function"
             ? window.lookupTelePortV1CatalogEntryClient(type, id)
@@ -1451,16 +1521,24 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
-        if (focusedInPanel && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
-          const nextBtns = Array.from(panel.querySelectorAll("button, .btn, .season-tab-btn, .delivery-pill-btn"));
-          const restored =
-            (prevBtnOnclick ? nextBtns.find(el => el.getAttribute("onclick") === prevBtnOnclick) : null) ||
-            panel.querySelector(".season-tab-btn.active, .delivery-pill-btn.active") ||
-            (prevBtnIdx >= 0 && nextBtns.length ? nextBtns[Math.min(prevBtnIdx, nextBtns.length - 1)] : null) ||
-            nextBtns[0] ||
-            null;
-          if (restored) {
-            jumpSpatialFocus(restored, false);
+        if (focusedInPanel) {
+          if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            const nextBtns = Array.from(panel.querySelectorAll("button, .btn, .season-tab-btn, .delivery-pill-btn"));
+            const restored =
+              (prevBtnOnclick ? nextBtns.find(el => el.getAttribute("onclick") === prevBtnOnclick) : null) ||
+              panel.querySelector(".season-tab-btn.active, .delivery-pill-btn.active") ||
+              (prevBtnIdx >= 0 && nextBtns.length ? nextBtns[Math.min(prevBtnIdx, nextBtns.length - 1)] : null) ||
+              nextBtns[0] ||
+              null;
+            if (restored) {
+              jumpSpatialFocus(restored, false);
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
+          } else {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
         }
         if (typeof window.refreshModalAndEpisodeMarquees === "function") {
@@ -1751,14 +1829,17 @@
         }
         box.style.display = "block";
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
-        setTimeout(() => { try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
+        setTimeout(() => { if (!box.isConnected) return; try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
         box.innerHTML = '<div class="ui-inline" style="font-size:12px;color:var(--muted)">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE &amp; OMDb...</div>';
         try {
           const title = state.activeDetails?.title || "";
           const year = state.activeDetails?.year || "";
           const r = await apiFetchJson(API_BASE + "/admin/posters?type=" + encodeURIComponent(typeCode) + "&id=" + encodeURIComponent(mediaId) + "&title=" + encodeURIComponent(title) + "&year=" + encodeURIComponent(year));
           if (reqSeq !== modalPosterPickerReqSeq) return;
-          if (state.activeDetails && String(state.activeDetails.id) !== String(mediaId)) return;
+          const activePosterNormType = state.activeDetails
+            ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
+            : "";
+          if (state.activeDetails && (String(state.activeDetails.id) !== String(mediaId) || activePosterNormType !== (typeCode === "s" ? "s" : "m"))) return;
           const liveBox = document.getElementById("modalPosterPickerBox");
           if (!liveBox || liveBox.style.display !== "block") return;
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
@@ -1859,9 +1940,14 @@
 
       function selectModalRemapSourceFileClient(fileIdx, typeCode, mediaId) {
         const d = state.activeDetails || {};
-        const allFiles = Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 0
+        const allFiles = (Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 0
           ? d.allStreamFiles
-          : (Array.isArray(d.files) ? d.files : []);
+          : (Array.isArray(d.files) ? d.files : [])).slice().sort((a, b) => {
+            const sa = Number(a.season_number ?? 1);
+            const sb = Number(b.season_number ?? 1);
+            if (sa !== sb) return sa - sb;
+            return Number(a.episode_number ?? 1) - Number(b.episode_number ?? 1);
+          });
         modalRemapSelectedFileIndex = Number(fileIdx);
         const box = document.getElementById("modalRemapMediaBox");
         if (box) {
@@ -1894,6 +1980,10 @@
           }
           return;
         }
+        const prevRemapQuery = keepFileSelection ? (document.getElementById("modalRemapSearchInp")?.value ?? null) : null;
+        const prevRemapType = keepFileSelection ? (document.getElementById("modalRemapTypeSel")?.value ?? null) : null;
+        const prevResultsEl = keepFileSelection ? document.getElementById("modalRemapResultsBox") : null;
+        const prevResultsHtml = (prevResultsEl && prevResultsEl.querySelector("button.btn.green")) ? prevResultsEl.innerHTML : "";
         const posterBox = document.getElementById("modalPosterPickerBox");
         if (posterBox) posterBox.style.display = "none";
         const moreBox = document.getElementById("modalMoreActionsBox");
@@ -1906,7 +1996,7 @@
           }
         }
         box.style.display = "block";
-        setTimeout(() => { try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
+        setTimeout(() => { if (!box.isConnected) return; try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
         const d = state.activeDetails || {};
         const allFiles = (Array.isArray(d.allStreamFiles) && d.allStreamFiles.length > 0
           ? d.allStreamFiles
@@ -2004,12 +2094,31 @@
               '<option value="s">Nur Serien / Anime</option>' +
             '</select>' +
             '<span style="font-size:11px;color:var(--muted);font-weight:700">Ziel-Staffel / Folge:</span>' +
-            '<input id="modalRemapSeasonInp" class="tma-input" type="number" min="1" max="99" value="' + activeS + '" title="Ziel-Staffel" style="width:52px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
-            '<input id="modalRemapEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + activeE + '" title="Ziel-Folge" style="width:58px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
+            '<input id="modalRemapSeasonInp" class="tma-input" type="number" min="0" max="99" value="' + activeS + '" title="Ziel-Staffel" aria-label="Ziel-Staffel" style="width:52px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
+            '<input id="modalRemapEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + activeE + '" title="Ziel-Folge" aria-label="Ziel-Folge" style="width:58px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
             '<button type="button" class="btn blue ui-inline" onclick="searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("search", "ui-ico-xs") + '<span>Suchen (8 APIs)</span></button>' +
           '</div>' +
           '<div id="modalRemapResultsBox" style="display:flex;flex-direction:column;gap:6px"></div>';
 
+        if (keepFileSelection && prevRemapQuery !== null) {
+          const restoredSearchInp = document.getElementById("modalRemapSearchInp");
+          if (restoredSearchInp) restoredSearchInp.value = prevRemapQuery;
+        }
+        if (keepFileSelection && prevRemapType !== null) {
+          const restoredTypeSel = document.getElementById("modalRemapTypeSel");
+          if (restoredTypeSel) restoredTypeSel.value = prevRemapType;
+        }
+        if (prevResultsHtml) {
+          const nextResBox = document.getElementById("modalRemapResultsBox");
+          if (nextResBox) {
+            nextResBox.innerHTML = prevResultsHtml;
+            const nextSelFile = (modalRemapSelectedFileIndex >= 0 && allFiles[modalRemapSelectedFileIndex]) ? allFiles[modalRemapSelectedFileIndex] : null;
+            const nextBtnLabel = "✓ " + (nextSelFile
+              ? ("S" + String(nextSelFile.season_number ?? 1).padStart(2, "0") + "E" + String(nextSelFile.episode_number ?? 1).padStart(2, "0") + " zuordnen")
+              : "Alle zuordnen");
+            nextResBox.querySelectorAll("button.btn.green").forEach(btn => { btn.textContent = nextBtnLabel; });
+          }
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -2024,7 +2133,9 @@
             }
           }, 40);
         }
-        searchModalRemapCandidates(typeCode, mediaId);
+        if (!prevResultsHtml) {
+          searchModalRemapCandidates(typeCode, mediaId);
+        }
       }
 
       let modalRemapSearchReqSeq = 0;
@@ -2243,9 +2354,10 @@
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
         const isLocalZeroWorker = Boolean(
-          window.TelePortCatalog &&
-          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         if (syncServer && !isLocalZeroWorker && state && state.isAuthenticated && chatId && chatId !== "guest") {
           if (deliveryPrefsSyncTimer) {
@@ -2470,6 +2582,7 @@
               scrollDetailModalToHeroStageTopClient();
             }
             setTimeout(() => {
+              if (!popMount.isConnected) return;
               try {
                 popMount.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" });
               } catch (_e) {}
@@ -2522,7 +2635,12 @@
         } catch (e) {}
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = { ...next, resetTopicMap: undefined };
-        const isOfflineZeroWorkerReset = typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment();
+        const isOfflineZeroWorkerReset = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
         if (!isOfflineZeroWorkerReset && state && state.isAuthenticated && chatId && chatId !== "guest") {
           apiFetchJson(API_BASE + "/settings", {
             method: "POST",
@@ -2685,6 +2803,15 @@
           showHudToast("✅ Versand-Einstellungen gespeichert");
           return;
         }
+        const isZeroWorkerBotVerify = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerBotVerify) {
+          if (statusEl) statusEl.textContent = "ℹ️ Lokal gespeichert — Bot-Verifizierung erfordert eine aktive Server-Verbindung.";
+          showHudToast("ℹ️ Bot-Verifizierung im lokalen 0-Worker-Modus nicht verfügbar");
+          return;
+        }
         settingsDeliveryActionInFlight = true;
         if (statusEl) statusEl.textContent = "⏳ Prüfe eigenes Bot-Token & aktiviere Webhook...";
         try {
@@ -2723,9 +2850,18 @@
 
       async function setTmaRetentionPolicyClient(days) {
         if (settingsDeliveryActionInFlight) return;
-        settingsDeliveryActionInFlight = true;
         const cleanDays = (Number(days) === 7 || Number(days) === 90) ? Number(days) : 30;
         saveDeliveryPreferencesClient({ retentionDays: cleanDays }, true);
+        const isZeroWorkerRetention = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerRetention) {
+          showHudToast("🧹 Retention Policy: " + cleanDays + " Tage lokal gespeichert");
+          loadSettingsView();
+          return;
+        }
+        settingsDeliveryActionInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/activity-log", {
             method: "POST",
@@ -2749,6 +2885,14 @@
       }
 
       async function clearTmaActivityLogClient() {
+        const isZeroWorkerClearLog = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerClearLog) {
+          showHudToast("ℹ️ Server-Aktivitätsprotokoll im lokalen 0-Worker-Modus nicht aktiv.");
+          return;
+        }
         if (settingsDeliveryActionInFlight) return;
         settingsDeliveryActionInFlight = true;
         try {
@@ -2773,15 +2917,24 @@
       async function loadTmaActivityLogPreviewClient() {
         const mount = document.getElementById("tmaActivityLogMount");
         if (!mount) return;
+        const isZeroWorkerActivityLog = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerActivityLog) {
+          mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Server-Aktivitätsprotokoll im lokalen 0-Worker-Modus deaktiviert.</div>';
+          return;
+        }
         try {
           const r = await apiFetchJson(API_BASE + "/activity-log");
+          if (!mount.isConnected) return;
           if (!r || !r.ok) {
-            mount.innerHTML = '<div style="font-size:11px;color:#94a3b8">Keine KV-Aktivitätsdaten verfügbar.</div>';
+            mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Keine KV-Aktivitätsdaten verfügbar.</div>';
             return;
           }
           const entries = Array.isArray(r.entries) ? r.entries : [];
           if (!entries.length) {
-            mount.innerHTML = '<div style="font-size:11px;color:#64748b;padding:6px 0">Noch keine Telegram-Zustellungen im aktuellen Aufbewahrungszeitraum (' + (r.retentionDays || 30) + ' Tage).</div>';
+            mount.innerHTML = '<div style="font-size:11px;color:var(--muted);padding:6px 0">Noch keine Telegram-Zustellungen im aktuellen Aufbewahrungszeitraum (' + (r.retentionDays || 30) + ' Tage).</div>';
             return;
           }
           mount.innerHTML = '<div style="display:flex;flex-direction:column;gap:5px;max-height:170px;overflow-y:auto;padding-right:2px">' +
@@ -2801,7 +2954,7 @@
             }).join("") +
           '</div>';
         } catch (e) {
-          mount.innerHTML = '<div style="font-size:11px;color:#64748b">Aktivitätsprotokoll bereit.</div>';
+          if (mount.isConnected) mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Aktivitätsprotokoll bereit.</div>';
         }
       }
 
@@ -2857,9 +3010,10 @@
             return;
           }
           const isZeroWorkerAntiSpam = Boolean(
-            window.TelePortCatalog &&
-            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog &&
+              typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+              window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
           if (isZeroWorkerAntiSpam || !state.isAuthenticated || (!state.authUser?.isVip && !state.authUser?.isAdmin)) {
             authStopped = true;
@@ -3116,6 +3270,14 @@
       let antiSpamManualActionInFlight = false;
 
       async function triggerAntiSpamQueueDrainClient(forceImmediate = false) {
+        const isZeroWorkerManualDrain = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerManualDrain) {
+          showHudToast("ℹ️ Anti-Spam Warteschleife im lokalen 0-Worker-Modus nicht aktiv.");
+          return;
+        }
         if (antiSpamManualActionInFlight) return;
         antiSpamManualActionInFlight = true;
         try {
@@ -3143,6 +3305,14 @@
       }
 
       async function simulateAntiSpamBurstClient(count = 5) {
+        const isZeroWorkerBurst = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerBurst) {
+          showHudToast("ℹ️ Anti-Spam Burst-Test im lokalen 0-Worker-Modus nicht verfügbar.");
+          return;
+        }
         if (antiSpamManualActionInFlight) return;
         antiSpamManualActionInFlight = true;
         try {
@@ -3177,6 +3347,14 @@
       }
 
       async function clearAntiSpamQueueClient() {
+        const isZeroWorkerClearQueue = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroWorkerClearQueue) {
+          showHudToast("ℹ️ Anti-Spam Warteschleife im lokalen 0-Worker-Modus nicht aktiv.");
+          return;
+        }
         if (antiSpamManualActionInFlight) return;
         antiSpamManualActionInFlight = true;
         try {
@@ -3433,7 +3611,9 @@
           overlay.remove();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-          if (spatialWasIn && !(typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient())) {
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            if (typeof window.__restoreLastFocus === "function") window.__restoreLastFocus();
+          } else if (spatialWasIn) {
             if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
             if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
@@ -3464,7 +3644,11 @@
         document.body.appendChild(overlay);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-        try { closeBtn.focus({ preventScroll: true }); } catch (_e) {}
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(closeBtn, false);
+        } else {
+          try { closeBtn.focus({ preventScroll: true }); } catch (_e) {}
+        }
       }
 
       async function startTelePortV1DecryptedStreamClient(v1Res, extraMeta = {}) {
@@ -3479,7 +3663,10 @@
         const mediaId = String(v1Res?.media_id || ((tc === "s" ? "tv_" : "m_") + tid));
         const seasonNum = Number(metaObj.season ?? v1Res?.season ?? 0);
         const episodeNum = Number(metaObj.episode ?? v1Res?.episode ?? 0);
-        const activeMatchesTid = Boolean(state.activeDetails && tid > 0 && Number(state.activeDetails.id || 0) === tid);
+        const activeDetailNormTc = state.activeDetails
+          ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
+          : "";
+        const activeMatchesTid = Boolean(state.activeDetails && tid > 0 && Number(state.activeDetails.id || 0) === tid && activeDetailNormTc === tc);
         const titleStr = String(metaObj.title || (activeMatchesTid ? state.activeDetails?.title : "") || "Stream");
         const epTitleStr = String(metaObj.epName || "");
         let selectedSource = preferred;
@@ -3609,8 +3796,17 @@
         if (!window.TelePortCatalog || typeof window.TelePortCatalog.fetchMediaSourcesOnPlay !== "function") {
           return null;
         }
-        const mediaId = (typeCode === "s" ? "tv_" : "m_") + String(tmdbId || "").trim();
-        if (!tmdbId) return null;
+        const cleanTid = String(tmdbId || "").trim();
+        if (!cleanTid) return null;
+        const tc = (typeCode === "s" || typeCode === "tv") ? "s" : "m";
+        let mediaId = (tc === "s" ? "tv_" : "m_") + cleanTid;
+        if (typeof window.lookupTelePortV1CatalogEntryClient === "function") {
+          const hit = window.lookupTelePortV1CatalogEntryClient(tc, cleanTid);
+          if (hit && hit.mediaId) mediaId = String(hit.mediaId);
+        } else if (typeof window.TelePortCatalog.getCatalogItem === "function") {
+          const ent = window.TelePortCatalog.getCatalogItem(mediaId) || (tc === "s" ? window.TelePortCatalog.getCatalogItem("s_" + cleanTid) : null);
+          if (ent && ent.media_id) mediaId = String(ent.media_id);
+        }
         return window.TelePortCatalog.fetchMediaSourcesOnPlay(
           mediaId,
           Number(season || 0),
@@ -3805,7 +4001,17 @@
                 "✅ „" + cleanTitle + "“ (" + quality + sizeSuffix + ") an " + destLabel + " gesendet" + copyNote + coverNote + subNote + topicNote + "!"
               );
             }
-            if (!isSubtitleOnly && metaObj.seriesId && metaObj.season !== undefined && metaObj.season !== null && metaObj.season !== "") {
+            if (
+              !isSubtitleOnly &&
+              metaObj.seriesId &&
+              metaObj.season !== undefined &&
+              metaObj.season !== null &&
+              metaObj.season !== "" &&
+              state.activeDetails &&
+              state.activeDetails.typeCode === "s" &&
+              String(state.activeDetails.id) === String(metaObj.seriesId) &&
+              document.getElementById("seasonBox")
+            ) {
               loadSeason(metaObj.seriesId, metaObj.season, false, false);
             }
           } else {
@@ -4481,7 +4687,7 @@
         try {
           const v1Res = await resolveTelePortV1PlaySourcesClient("m", numId, 0, 0, {});
           if (reqSeq !== tpV1MovieQualitiesReqSeq) return;
-          if (!state.activeDetails || Number(state.activeDetails.id) !== numId) return;
+          if (!state.activeDetails || Number(state.activeDetails.id) !== numId || state.activeDetails.typeCode === "s") return;
           const liveMount = document.getElementById("tpV1MovieQualitiesMount");
           if (!liveMount || liveMount !== mount) return;
           if (!v1Res || v1Res.ok === false) {
@@ -4503,7 +4709,7 @@
           renderV1MovieQualitiesList(sourcesList);
         } catch (err) {
           if (reqSeq !== tpV1MovieQualitiesReqSeq) return;
-          if (!state.activeDetails || Number(state.activeDetails.id) !== numId) return;
+          if (!state.activeDetails || Number(state.activeDetails.id) !== numId || state.activeDetails.typeCode === "s") return;
           mount.innerHTML = '<div style="font-size:12px;color:var(--text);padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4)">⚠️ ' + esc(String(err?.message || err || "Qualitäten konnten nicht geladen werden.")) + '</div>';
         } finally {
           if (btnEl && btnEl.isConnected) {
@@ -4568,6 +4774,13 @@
           showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
           return;
         }
+        if (
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        ) {
+          showHudToast("ℹ️ Sammelversand erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          return;
+        }
         if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
           showHudToast("⏳ Ein Sammel-Versand läuft bereits...");
           return;
@@ -4576,13 +4789,19 @@
         if (!d || !Array.isArray(d.files)) return;
         const prefs = getDeliveryPreferencesClient();
         if (!validateDeliveryTargetBeforeSendClient(prefs)) return;
+        const isSendableMovieFile = (f) => Boolean(
+          f &&
+          f.telegram_file_id &&
+          !f._isTelePortV1Synthetic &&
+          !String(f.telegram_file_id).startsWith("tpv1:")
+        );
         const partFiles = d.files
           .filter(f => {
-            if (!f || !f.telegram_file_id) return false;
+            if (!isSendableMovieFile(f)) return false;
             const normP = normalizeClientPartLabel(f.part, f.raw_filename || "");
             if (!normP) return false;
             if (releaseGroupKey) {
-              const isRar = String(f.codec || "").toUpperCase() === "RAR" || /^RAR/i.test(normP);
+              const isRar = String(f.codec || "").toUpperCase() === "RAR" || /^RAR/i.test(normP) || /\\.rar$/i.test(String(f.raw_filename || ""));
               const gKey = (isRar ? "RAR" : String(f.quality || "1080p").toUpperCase()) + "|" + String(f.codec || "x264").toUpperCase();
               return gKey === releaseGroupKey;
             }
@@ -4594,8 +4813,11 @@
             _partNum: extractClientPartNumber(normalizeClientPartLabel(f.part, f.raw_filename || ""))
           }))
           .sort((a, b) => (a._partNum - b._partNum) || String(a._normPart).localeCompare(String(b._normPart), "de", { numeric: true }));
-        const targetList = partFiles.length >= 2 ? partFiles : d.files.filter(f => f && f.telegram_file_id);
-        if (targetList.length === 0) return;
+        const targetList = partFiles.length >= 2 ? partFiles : d.files.filter(isSendableMovieFile);
+        if (targetList.length === 0) {
+          showHudToast("⚠️ Keine per Telegram-Bot versendbaren Film-Dateien gefunden.");
+          return;
+        }
 
         bulkTelegramDeliveryInFlight = true;
         try {
@@ -4978,7 +5200,7 @@
             const topicBadge = formatResolvedTopicToastSuffixClient(lastSentRes);
             const msg = queuedCount > 0
               ? ("⏳ " + sSummaryPrefix + ": " + sentCount + " sofort, " + queuedCount + " Folge(n) in Warteschleife!" + batchBadge + topicBadge)
-              : ("✅ " + sSummaryPrefix + ": " + sentCount + "/" + episodesWithStreams.length + " Folgen gesendet!" + batchBadge + topicBadge);
+              : ("✅ " + sSummaryPrefix + ": " + sentCount + "/" + batchEntries.length + " Folgen gesendet!" + batchBadge + topicBadge);
             handleAfterTelegramSendClient(lastSentRes, msg, { skipAutoAction: sentCount === 0 });
           } else {
             showHudToast("⚠️ Folgen konnten nicht gesendet werden.");
@@ -5102,7 +5324,8 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         );
         const shouldFastPathPureV1Season = Boolean(
           v1SeasonHit && (
@@ -5116,6 +5339,13 @@
 
         let s = null;
         const hasLocalTmdbSeason = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        const useDirectLocalSeason = Boolean(
+          hasLocalTmdbSeason &&
+          typeof fetchLocalTmdbSeasonFallbackClient === "function" &&
+          typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
+          shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true }) &&
+          (!isCurrentUserVip() || Boolean(v1SeasonHit))
+        );
         if (shouldFastPathPureV1Season) {
           if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {
             try {
@@ -5151,6 +5381,22 @@
             }
             return;
           }
+        } else if (useDirectLocalSeason) {
+          try {
+            const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, parsedSeasonNum);
+            if (localS && localS.ok !== false && Array.isArray(localS.episodes)) {
+              s = localS;
+            }
+          } catch (_directSeasonErr) {}
+          if (!s) {
+            try {
+              s = typeof fetchSeasonDedupClient === "function"
+                ? await fetchSeasonDedupClient(seriesId, parsedSeasonNum, forceRefresh)
+                : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
+            } catch (_srvSeasonErr) {
+              if (v1SeasonHit && v1SeasonHit.entry) s = buildV1IndexedSeasonFallbackClient();
+            }
+          }
         } else {
           try {
             s = typeof fetchSeasonDedupClient === "function"
@@ -5158,7 +5404,7 @@
               : await apiFetchJson(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedSeasonNum));
           } catch (err) {
             if (seasonReqSeq !== activeSeasonReqSeq) return;
-            if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
+            if (state.activeDetails && (String(state.activeDetails.id) !== String(seriesId) || (state.activeDetails.typeCode !== "s" && state.activeDetails.media_type !== "tv" && state.activeDetails.type !== "s"))) return;
             if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {
               try {
                 const localS = await fetchLocalTmdbSeasonFallbackClient(seriesId, parsedSeasonNum);
@@ -5187,7 +5433,7 @@
         }
         // Race-Condition-Schutz: Veraltete Staffel-Antwort verwerfen, falls inzwischen eine andere Staffel oder Serie geöffnet wurde
         if (seasonReqSeq !== activeSeasonReqSeq) return;
-        if (state.activeDetails && String(state.activeDetails.id) !== String(seriesId)) return;
+        if (state.activeDetails && (String(state.activeDetails.id) !== String(seriesId) || (state.activeDetails.typeCode !== "s" && state.activeDetails.media_type !== "tv" && state.activeDetails.type !== "s"))) return;
         // Free-Plan Schutz: Folge-Staffel erst bei explizitem Staffel-Klick laden (kein automatischer Hintergrund-Prefetch)
         const box = document.getElementById("seasonBox");
         if (!box) return;
@@ -5512,7 +5758,7 @@
           }
 
           const isAdminUser = Boolean(state.authUser?.isAdmin);
-          const canReportMedia = Boolean(vipAllowed || isAdminUser);
+          const canReportMedia = Boolean(!isZeroWorkerSeason && (isCurrentUserVip() || isAdminUser));
           const activeFidStr = String(activeFileForActions?.telegram_file_id || activeFileForActions?.file_id || "");
           const activeVerLblStr = String(activeFileForActions?.versionLabel || activeFileForActions?.version_label || activeFileForActions?.tags || "Originalfassung");
           const activeQualStr = String(activeFileForActions?.quality || "1080p");
@@ -5718,9 +5964,18 @@
           if (focusTarget) {
             if (allowSeasonAutoFocus && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(focusTarget, true);
-            } else if (nextOrFirstEpEl) {
-              try { nextOrFirstEpEl.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_se2) {}
+            } else {
+              if (prevFocusedInSeasonBox) {
+                if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+              }
+              if (nextOrFirstEpEl) {
+                try { nextOrFirstEpEl.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_se2) {}
+              }
             }
+          } else if (prevFocusedInSeasonBox && !allowSeasonAutoFocus) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
           }
         } else if (prevFocusedInSeasonBox && allowSeasonAutoFocus && typeof jumpSpatialFocus === "function") {
           let restoreTarget = null;

@@ -3630,6 +3630,7 @@
         const myLoadSeq = ++_adminPanelLoadSeq;
         const wasAlreadyInAdmin = state.currentView === "admin";
         state.currentView = "admin";
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") cleanupHeroStageOnLeaveDiscoverClient();
         updateFloatingImportStatusBarDom();
         if (!state.adminPlaylistTargetChatId) state.adminPlaylistTargetChatId = String(chatId);
 
