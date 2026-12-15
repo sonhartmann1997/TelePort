@@ -98,6 +98,7 @@ function decodeB64UrlOrHexToBytes(input, expectedBytes) {
     out[i] = bin.charCodeAt(i) & 0xff;
   }
   if (expectedBytes && out.byteLength !== expectedBytes) {
+    out.fill(0);
     throw new Error("Ungültige Schlüssellänge: erwartet " + expectedBytes + ", erhalten " + out.byteLength);
   }
   return out;
@@ -149,12 +150,23 @@ async function decryptAes256CtrAlignedSlice(cryptoKey, ivBytes16, alignedCipherB
     cryptoKey,
     cipherView
   );
-  const maxAvailable = Math.max(0, plainBuf.byteLength - intraBlockSkip);
+  const plainView = new Uint8Array(plainBuf);
+  const maxAvailable = Math.max(0, plainView.byteLength - intraBlockSkip);
   const wantLen = typeof outputByteLength === "number"
     ? Math.max(0, Math.min(outputByteLength, maxAvailable))
     : maxAvailable;
-  if (wantLen === 0) return new Uint8Array(0);
-  return new Uint8Array(plainBuf, intraBlockSkip, wantLen);
+  if (wantLen === 0) {
+    plainView.fill(0);
+    return new Uint8Array(0);
+  }
+  if (intraBlockSkip === 0 && wantLen === plainView.byteLength) {
+    return plainView;
+  }
+  try {
+    return plainView.slice(intraBlockSkip, intraBlockSkip + wantLen);
+  } finally {
+    plainView.fill(0);
+  }
 }
 
 // Golden Vector Selbsttest gemäß docs/CONTRACT.md §3.2 (Offset 200 MB + 7 Bytes = 209715207)
@@ -164,23 +176,32 @@ async function verifyAes256CtrGoldenVectorSw() {
   const ivBytes = decodeB64UrlOrHexToBytes("6bc1bee22e409f96e93d7e1172cb172a", 16);
   const expectedCipher = decodeB64UrlOrHexToBytes("6843071f2e72e3d5c9", 9);
   const expectedPlain = decodeB64UrlOrHexToBytes("54454c45504f525431", 9);
-  const { alignedOffset, intraBlockSkip, blockIndex, counterBlock } = deriveAes256CtrSeekParams(ivBytes, globalOffset);
-  if (alignedOffset !== 209715200 || intraBlockSkip !== 7 || blockIndex !== 13107200n) {
-    throw new Error("Golden-Vector Offset/Counter-Ableitung fehlgeschlagen");
-  }
-  const paddedAlignedCipher = new Uint8Array(intraBlockSkip + expectedCipher.byteLength);
-  paddedAlignedCipher.set(expectedCipher, intraBlockSkip);
-  const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
-  const plainSlice = await decryptAes256CtrAlignedSlice(cryptoKey, ivBytes, paddedAlignedCipher, globalOffset, 9);
-  if (plainSlice.byteLength !== expectedPlain.byteLength) {
-    throw new Error("Golden-Vector Längenfehler");
-  }
-  for (let i = 0; i < expectedPlain.byteLength; i++) {
-    if (plainSlice[i] !== expectedPlain[i]) {
-      throw new Error("Golden-Vector Byte-Mismatch an Index " + i);
+  let paddedAlignedCipher = null;
+  let plainSlice = null;
+  try {
+    const { alignedOffset, intraBlockSkip, blockIndex, counterBlock } = deriveAes256CtrSeekParams(ivBytes, globalOffset);
+    if (alignedOffset !== 209715200 || intraBlockSkip !== 7 || blockIndex !== 13107200n) {
+      throw new Error("Golden-Vector Offset/Counter-Ableitung fehlgeschlagen");
     }
+    paddedAlignedCipher = new Uint8Array(intraBlockSkip + expectedCipher.byteLength);
+    paddedAlignedCipher.set(expectedCipher, intraBlockSkip);
+    const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
+    plainSlice = await decryptAes256CtrAlignedSlice(cryptoKey, ivBytes, paddedAlignedCipher, globalOffset, 9);
+    if (plainSlice.byteLength !== expectedPlain.byteLength) {
+      throw new Error("Golden-Vector Längenfehler");
+    }
+    for (let i = 0; i < expectedPlain.byteLength; i++) {
+      if (plainSlice[i] !== expectedPlain[i]) {
+        throw new Error("Golden-Vector Byte-Mismatch an Index " + i);
+      }
+    }
+    return { ok: true, counterBlock };
+  } finally {
+    keyBytes.fill(0);
+    ivBytes.fill(0);
+    if (paddedAlignedCipher) paddedAlignedCipher.fill(0);
+    if (plainSlice) plainSlice.fill(0);
   }
-  return { ok: true, counterBlock };
 }
 
 // ============================================================================
@@ -260,15 +281,35 @@ function abortAllActiveStreamsForId(streamId) {
   }
 }
 
+const MAX_STREAM_META_ENTRIES = 32;
+const MAX_STREAM_EPOCH_ENTRIES = 256;
+const ALLOWED_STREAM_MIME_RE = /^(?:video|audio)\/[a-z0-9][a-z0-9.+-]{0,63}$/i;
+
 function bumpStreamMetaEpoch(streamId) {
   if (!streamId) return 0;
   const next = (_streamMetaEpochMap.get(streamId) || 0) + 1;
+  _streamMetaEpochMap.delete(streamId);
   _streamMetaEpochMap.set(streamId, next);
+  if (_streamMetaEpochMap.size > MAX_STREAM_EPOCH_ENTRIES) {
+    for (const candidateId of _streamMetaEpochMap.keys()) {
+      if (candidateId === streamId || _streamMetaMap.has(candidateId)) continue;
+      _streamMetaEpochMap.delete(candidateId);
+      if (_streamMetaEpochMap.size <= MAX_STREAM_EPOCH_ENTRIES) break;
+    }
+  }
   return next;
 }
 
-const MAX_STREAM_META_ENTRIES = 32;
-const ALLOWED_STREAM_MIME_RE = /^(?:video|audio)\/[a-z0-9][a-z0-9.+-]{0,63}$/i;
+function zeroizeStreamMetaSecrets(meta) {
+  if (!meta || typeof meta !== "object") return;
+  if (meta._ivBytes && typeof meta._ivBytes.fill === "function") {
+    meta._ivBytes.fill(0);
+  }
+  meta._ivBytes = null;
+  meta.stream_key = null;
+  meta.stream_iv = null;
+  meta._cryptoKeyPromise = null;
+}
 
 function sanitizeStreamMimeType(rawMime) {
   const clean = String(rawMime || "").split(";")[0].trim().toLowerCase();
@@ -279,6 +320,10 @@ function sanitizeStreamMimeType(rawMime) {
 function setStreamMetaBounded(streamId, normalized) {
   if (!streamId || !normalized) return;
   if (_streamMetaMap.has(streamId)) {
+    const prev = _streamMetaMap.get(streamId);
+    if (prev && prev !== normalized) {
+      zeroizeStreamMetaSecrets(prev);
+    }
     _streamMetaMap.delete(streamId);
   }
   _streamMetaMap.set(streamId, normalized);
@@ -287,6 +332,8 @@ function setStreamMetaBounded(streamId, normalized) {
       if (candidateId === streamId) continue;
       const activeHandles = _activeStreamHandlesByStreamId.get(candidateId);
       if (activeHandles && activeHandles.size > 0) continue;
+      const evicted = _streamMetaMap.get(candidateId);
+      zeroizeStreamMetaSecrets(evicted);
       _streamMetaMap.delete(candidateId);
       if (_streamMetaMap.size <= MAX_STREAM_META_ENTRIES) break;
     }
@@ -297,18 +344,31 @@ function normalizeStreamMeta(rawMeta) {
   if (!rawMeta || typeof rawMeta !== "object") return null;
   const src = rawMeta.source && typeof rawMeta.source === "object" ? rawMeta.source : rawMeta;
   const rawChunks = Array.isArray(src.chunks) ? src.chunks : [];
+  if (rawChunks.length > 4096) {
+    throw new Error("Zu viele Chunks in Stream-Metadaten (Limit: 4096)");
+  }
   let runningOffset = 0;
   const normalizedChunks = rawChunks.map((c) => {
     const size = Number(c && c.size);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error("Ungültige Chunk-Größe in Stream-Metadaten");
+    }
     const hasExplicitOffset =
-      c && c.offset !== null && c.offset !== undefined && c.offset !== "" && Number.isFinite(Number(c.offset)) && Number(c.offset) >= 0;
-    const offset = hasExplicitOffset ? Number(c.offset) : runningOffset;
-    runningOffset = offset + (Number.isFinite(size) && size > 0 ? size : 0);
+      c && c.offset !== null && c.offset !== undefined && c.offset !== "";
+    const parsedOffset = hasExplicitOffset ? Number(c.offset) : runningOffset;
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+      throw new Error("Ungültiger Chunk-Offset in Stream-Metadaten");
+    }
+    const nextEnd = parsedOffset + size;
+    if (!Number.isSafeInteger(nextEnd)) {
+      throw new Error("Chunk-Bereich überschreitet sichere Ganzzahlgrenze");
+    }
+    runningOffset = nextEnd;
     return {
       index: 0,
       uri: String((c && c.uri) || ""),
-      size: Number.isFinite(size) && size >= 0 ? size : 0,
-      offset,
+      size,
+      offset: parsedOffset,
       sha256: String((c && c.sha256) || "")
     };
   });
@@ -317,8 +377,16 @@ function normalizeStreamMeta(rawMeta) {
     normalizedChunks[i].index = i;
   }
   const computedTotal = normalizedChunks.reduce((acc, c) => Math.max(acc, c.offset + c.size), 0);
-  const declaredTotal = Number(src.total_size);
-  const totalSize = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : computedTotal;
+  const hasDeclaredTotal =
+    src.total_size !== null && src.total_size !== undefined && src.total_size !== "";
+  const declaredTotal = hasDeclaredTotal ? Number(src.total_size) : 0;
+  if (hasDeclaredTotal && (!Number.isSafeInteger(declaredTotal) || declaredTotal <= 0)) {
+    throw new Error("Ungültige total_size in Stream-Metadaten");
+  }
+  const totalSize = hasDeclaredTotal ? declaredTotal : computedTotal;
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+    throw new Error("Ungültige Gesamtgröße in Stream-Metadaten");
+  }
   const origMimeType = sanitizeStreamMimeType(src.orig_mime_type);
   const streamEnc =
     src.stream_enc === "aes-256-ctr" || (src.stream_enc !== null && Boolean(src.stream_key && src.stream_iv))
@@ -349,13 +417,16 @@ function getOrImportStreamCryptoKey(meta) {
   if (!meta || meta.stream_enc !== "aes-256-ctr") return Promise.resolve(null);
   if (!meta._cryptoKeyPromise) {
     const rawKeyMaterial = meta.stream_key;
-    meta._cryptoKeyPromise = Promise.resolve().then(() => {
+    meta._cryptoKeyPromise = (async () => {
       const keyBytes = decodeB64UrlOrHexToBytes(rawKeyMaterial, 32);
-      return crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
-    }).then((importedKey) => {
-      meta.stream_key = null;
-      return importedKey;
-    }).catch((err) => {
+      try {
+        const importedKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]);
+        meta.stream_key = null;
+        return importedKey;
+      } finally {
+        keyBytes.fill(0);
+      }
+    })().catch((err) => {
       meta._cryptoKeyPromise = null;
       throw err;
     });
@@ -364,6 +435,9 @@ function getOrImportStreamCryptoKey(meta) {
 }
 
 self.addEventListener("message", (event) => {
+  if (event && event.origin && self.location && self.location.origin && event.origin !== self.location.origin) {
+    return;
+  }
   const data = event && event.data;
   if (!data || typeof data !== "object") return;
 
@@ -385,11 +459,20 @@ self.addEventListener("message", (event) => {
 
   if (data.type === "TP_REGISTER_STREAM" || data.type === "TP_STREAM_REGISTER") {
     const streamId = String(data.streamId || (data.source && data.source.source_id) || "").trim();
+    const validStreamId =
+      streamId.length > 0 &&
+      streamId.length <= 160 &&
+      !streamId.includes("/") &&
+      !streamId.includes("\\") &&
+      !streamId.includes("..");
     let normalized = null;
     let regError = "";
     try {
+      if (!validStreamId) {
+        throw new Error("Ungültige streamId");
+      }
       normalized = normalizeStreamMeta(data.source || data.meta || data);
-      if (streamId && normalized && normalized.chunks && normalized.chunks.length > 0 && normalized.total_size > 0) {
+      if (normalized && normalized.chunks && normalized.chunks.length > 0 && normalized.total_size > 0) {
         normalized._ownerClientId = (event.source && event.source.id) || null;
         bumpStreamMetaEpoch(streamId);
         setStreamMetaBounded(streamId, normalized);
@@ -415,7 +498,11 @@ self.addEventListener("message", (event) => {
     const streamId = String(data.streamId || "").trim();
     if (streamId) {
       bumpStreamMetaEpoch(streamId);
-      _streamMetaMap.delete(streamId);
+      const existingMeta = _streamMetaMap.get(streamId);
+      if (existingMeta) {
+        zeroizeStreamMetaSecrets(existingMeta);
+        _streamMetaMap.delete(streamId);
+      }
       abortAllActiveStreamsForId(streamId);
     }
     if (event.ports && event.ports[0]) {
@@ -944,6 +1031,16 @@ async function handleTeleportStreamFetch(event, url) {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox"
   };
+
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: {
+        ...noStoreHeaders,
+        Allow: "GET, HEAD"
+      }
+    });
+  }
 
   let rawStreamId = "";
   try {

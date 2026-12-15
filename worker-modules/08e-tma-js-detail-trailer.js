@@ -4918,7 +4918,8 @@
             const frame = document.getElementById("detailBgVideoIframe");
             if (frame && frame.contentWindow) {
               try {
-                frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), "*");
+                const ytOrigin = typeof getYoutubeEmbedTargetOriginClient === "function" ? getYoutubeEmbedTargetOriginClient(frame) : "https://www.youtube-nocookie.com";
+                frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), ytOrigin);
               } catch (_dpe) {}
             }
           }
@@ -5726,13 +5727,14 @@
         const frame = document.getElementById("detailBgVideoIframe");
         if (!frame || !frame.contentWindow) return;
         try {
+          const ytOrigin = typeof getYoutubeEmbedTargetOriginClient === "function" ? getYoutubeEmbedTargetOriginClient(frame) : "https://www.youtube-nocookie.com";
           frame.contentWindow.postMessage(JSON.stringify({
             event: "command",
             func: funcName,
             args: args,
             id: 2,
             channel: "widget"
-          }), "*");
+          }), ytOrigin);
         } catch (_e) {}
       }
 
@@ -5760,17 +5762,18 @@
             return;
           }
           try {
-            frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onStateChange"], id: 2, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onApiChange"], id: 2, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: 2, channel: "widget" }), "*");
+            const ytOrigin = typeof getYoutubeEmbedTargetOriginClient === "function" ? getYoutubeEmbedTargetOriginClient(frame) : "https://www.youtube-nocookie.com";
+            frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onStateChange"], id: 2, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onApiChange"], id: 2, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: 2, channel: "widget" }), ytOrigin);
             if (!detailBgTeaserPaused && !detailBgTeaserEnded && !detailBgTeaserStoppedByUser) {
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [], id: 2, channel: "widget" }), "*");
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [], id: 2, channel: "widget" }), ytOrigin);
             }
             if (detailBgTeaserPendingUnmute || !detailBgTeaserMuted) {
               const targetVol = getSavedTrailerVolumeClient() > 0 ? getSavedTrailerVolumeClient() : 85;
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [], id: 2, channel: "widget" }), "*");
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [targetVol], id: 2, channel: "widget" }), "*");
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [], id: 2, channel: "widget" }), ytOrigin);
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [targetVol], id: 2, channel: "widget" }), ytOrigin);
             }
             if (ticks === 0 || ticks === 3) {
               applyYoutubeSubtitlesStateClient(sendYoutubeBgTeaserCommandClient, detailBgTeaserCcMode, detailBgTeaserActiveKey);
@@ -5964,7 +5967,10 @@
                 detailBgTeaserPlayingStartedAt = Date.now();
               }
               if (detailBgTeaserDuration <= 0 && detailFrame && detailFrame.contentWindow) {
-                try { detailFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), "*"); } catch (_dle) {}
+                try {
+                  const ytOrigin = typeof getYoutubeEmbedTargetOriginClient === "function" ? getYoutubeEmbedTargetOriginClient(detailFrame) : "https://www.youtube-nocookie.com";
+                  detailFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), ytOrigin);
+                } catch (_dle) {}
               }
               if (isFg) {
                 ensureDetailCinemaLiveClockClient();
@@ -6401,7 +6407,10 @@
             sendYoutubeBgTeaserCommandClient("setPlaybackRate", [detailBgTeaserSpeed]);
           }
           if (detailBgTeaserDuration <= 0 && existingFrame.contentWindow) {
-            try { existingFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), "*"); } catch (_dle2) {}
+            try {
+              const ytOrigin = typeof getYoutubeEmbedTargetOriginClient === "function" ? getYoutubeEmbedTargetOriginClient(existingFrame) : "https://www.youtube-nocookie.com";
+              existingFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 2, channel: "widget" }), ytOrigin);
+            } catch (_dle2) {}
           }
           ensureDetailCinemaLiveClockClient();
           const layer = document.getElementById("detailBgVideoLayer");

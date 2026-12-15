@@ -41,6 +41,7 @@ class TeleportKeystoreVault(context: Context) {
         private const val VAULT_TMP_FILE_NAME = "teleport_v1_keystore_vault.bin.tmp"
         private const val VAULT_VERSION: Byte = 0x01
         private const val GCM_TAG_BITS = 128
+        private const val MAX_VAULT_FILE_BYTES = 2L * 1024L * 1024L
         private val VAULT_AAD = "teleport_v1_android_keystore_vault_aad_v1".toByteArray(Charsets.UTF_8)
 
         val TG_API_ID_REGEX = Regex("^\\d{4,12}$")
@@ -89,6 +90,11 @@ class TeleportKeystoreVault(context: Context) {
     ) {
         val devicePubkeyB64u: String get() = TeleportCrypto.encodeBase64Url(ed25519PublicKey)
         val deviceEncPubKeyB64u: String get() = TeleportCrypto.encodeBase64Url(x25519PublicKey)
+
+        fun zeroizeSensitiveCopies() {
+            Arrays.fill(ed25519PrivateKey, 0.toByte())
+            Arrays.fill(x25519PrivateKey, 0.toByte())
+        }
     }
 
     data class TofuVaultConfig(
@@ -120,6 +126,13 @@ class TeleportKeystoreVault(context: Context) {
     ) {
         val apiId: Int? get() = serverApiId
         val apiHash: String? get() = serverApiHash
+
+        fun zeroizeSensitiveCopies() {
+            Arrays.fill(ed25519PrivateKey, 0.toByte())
+            Arrays.fill(x25519PrivateKey, 0.toByte())
+            liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+        }
     }
 
     private val appContext = context.applicationContext
@@ -430,32 +443,48 @@ class TeleportKeystoreVault(context: Context) {
                 )
             }
             val mergedAppKeys = if (isSameUser) current.liveAppKeys.toMutableMap() else mutableMapOf()
-            for ((kv, keyBytes) in unwrappedAppKeys) {
-                require(kv >= 1) { "Invalid key_version: $kv" }
-                require(keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                    "Live-App-Key v$kv must be 32 bytes"
+            val overwrittenKeys = mutableListOf<ByteArray>()
+            val newlyCopiedKeys = mutableListOf<ByteArray>()
+            try {
+                for ((kv, keyBytes) in unwrappedAppKeys) {
+                    require(kv >= 1) { "Invalid key_version: $kv" }
+                    require(keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
+                        "Live-App-Key v$kv must be 32 bytes"
+                    }
+                    if (isSameUser) {
+                        current.liveAppKeys[kv]?.let { overwrittenKeys.add(it) }
+                    }
+                    val copy = keyBytes.copyOf()
+                    newlyCopiedKeys.add(copy)
+                    mergedAppKeys[kv] = copy
                 }
-                mergedAppKeys[kv] = keyBytes.copyOf()
+                val copiedUserKey = unwrappedUserPrivateKey.copyOf()
+                newlyCopiedKeys.add(copiedUserKey)
+                val effectiveKv = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
+                val updated = current.copy(
+                    userHash = userHash,
+                    sessionToken = if (!sessionToken.isNullOrBlank()) {
+                        sessionToken
+                    } else if (isSameUser) {
+                        current.sessionToken
+                    } else {
+                        null
+                    },
+                    currentKeyVersion = effectiveKv,
+                    highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
+                    liveAppKeys = mergedAppKeys,
+                    userPrivateKey = copiedUserKey,
+                    dbEpochId = if (isSameUser) current.dbEpochId else null
+                )
+                persistSnapshotLocked(updated)
+            } catch (err: Throwable) {
+                newlyCopiedKeys.forEach { Arrays.fill(it, 0.toByte()) }
+                throw err
             }
-            val effectiveKv = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
-            val updated = current.copy(
-                userHash = userHash,
-                sessionToken = if (!sessionToken.isNullOrBlank()) {
-                    sessionToken
-                } else if (isSameUser) {
-                    current.sessionToken
-                } else {
-                    null
-                },
-                currentKeyVersion = effectiveKv,
-                highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
-                liveAppKeys = mergedAppKeys,
-                userPrivateKey = unwrappedUserPrivateKey.copyOf(),
-                dbEpochId = if (isSameUser) current.dbEpochId else null
-            )
-            persistSnapshotLocked(updated)
             if (!isSameUser) {
                 current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            } else {
+                overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
             }
             current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
         }
@@ -474,26 +503,44 @@ class TeleportKeystoreVault(context: Context) {
                 )
             }
             val merged = current.liveAppKeys.toMutableMap()
-            for ((kv, keyBytes) in newAppKeys) {
-                require(kv >= 1 && keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                    "Invalid Live-App-Key for version $kv"
+            val overwrittenKeys = mutableListOf<ByteArray>()
+            val newlyCopiedKeys = mutableListOf<ByteArray>()
+            try {
+                for ((kv, keyBytes) in newAppKeys) {
+                    require(kv >= 1 && keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
+                        "Invalid Live-App-Key for version $kv"
+                    }
+                    val prevKey = current.liveAppKeys[kv]
+                    if (prevKey != null) {
+                        overwrittenKeys.add(prevKey)
+                    }
+                    val copy = keyBytes.copyOf()
+                    newlyCopiedKeys.add(copy)
+                    merged[kv] = copy
                 }
-                merged[kv] = keyBytes.copyOf()
-            }
-            if (unwrappedUserPrivateKey != null) {
-                require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
-                    "User-Private-Key must be 32 bytes"
+                val copiedUserKey = if (unwrappedUserPrivateKey != null) {
+                    require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
+                        "User-Private-Key must be 32 bytes"
+                    }
+                    current.userPrivateKey?.let { overwrittenKeys.add(it) }
+                    unwrappedUserPrivateKey.copyOf().also { newlyCopiedKeys.add(it) }
+                } else {
+                    current.userPrivateKey
                 }
+                val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
+                val effectiveKv = maxOf(current.currentKeyVersion, maxKv)
+                val updated = current.copy(
+                    liveAppKeys = merged,
+                    currentKeyVersion = effectiveKv,
+                    highestSeenKeyVersion = maxOf(current.highestSeenKeyVersion, effectiveKv),
+                    userPrivateKey = copiedUserKey
+                )
+                persistSnapshotLocked(updated)
+            } catch (err: Throwable) {
+                newlyCopiedKeys.forEach { Arrays.fill(it, 0.toByte()) }
+                throw err
             }
-            val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
-            val effectiveKv = maxOf(current.currentKeyVersion, maxKv)
-            val updated = current.copy(
-                liveAppKeys = merged,
-                currentKeyVersion = effectiveKv,
-                highestSeenKeyVersion = maxOf(current.highestSeenKeyVersion, effectiveKv),
-                userPrivateKey = unwrappedUserPrivateKey?.copyOf() ?: current.userPrivateKey
-            )
-            persistSnapshotLocked(updated)
+            overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -639,6 +686,10 @@ class TeleportKeystoreVault(context: Context) {
             for (attempt in 0..2) {
                 var decryptedBytes: ByteArray? = null
                 try {
+                    val fileLen = file.length()
+                    if (fileLen > MAX_VAULT_FILE_BYTES) {
+                        throw IllegalArgumentException("Keystore vault file exceeds safe maximum size: $fileLen")
+                    }
                     val encryptedBytes = file.readBytes()
                     decryptedBytes = decryptWithHardwareKey(encryptedBytes)
                     return parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
@@ -702,7 +753,12 @@ class TeleportKeystoreVault(context: Context) {
             customApiHash = null,
             dbEpochId = null
         )
-        persistSnapshotLocked(fresh)
+        try {
+            persistSnapshotLocked(fresh)
+        } catch (err: Throwable) {
+            fresh.zeroizeSensitiveCopies()
+            throw err
+        }
         return fresh
     }
 
@@ -766,95 +822,115 @@ class TeleportKeystoreVault(context: Context) {
     private fun parseSnapshotJson(jsonStr: String): VaultSnapshot {
         val root = JSONObject(jsonStr)
         val deviceId = root.getString("device_id")
-        val edPriv = TeleportCrypto.decodeBase64Url(root.getString("ed25519_priv_b64u"))
-        val edPub = TeleportCrypto.deriveEd25519PublicKey(edPriv)
-        val xPriv = TeleportCrypto.decodeBase64Url(root.getString("x25519_priv_b64u"))
-        val xPub = TeleportCrypto.deriveX25519PublicKey(xPriv)
-        val currentKv = root.optInt("current_key_version", 1)
-
+        var edPriv: ByteArray? = null
+        var xPriv: ByteArray? = null
         val appKeys = mutableMapOf<Int, ByteArray>()
-        val appKeysObj = root.optJSONObject("live_app_keys")
-        if (appKeysObj != null) {
-            val iter = appKeysObj.keys()
-            while (iter.hasNext()) {
-                val k = iter.next()
-                val kv = k.toIntOrNull() ?: continue
-                val keyB64u = appKeysObj.optString(k, "")
-                if (keyB64u.isNotBlank()) {
-                    val decoded = TeleportCrypto.decodeBase64Url(keyB64u)
-                    if (decoded.size == TeleportCrypto.KEY_BYTES_256) {
-                        appKeys[kv] = decoded
+        var userKey: ByteArray? = null
+        try {
+            edPriv = TeleportCrypto.decodeBase64Url(root.getString("ed25519_priv_b64u"))
+            val edPub = TeleportCrypto.deriveEd25519PublicKey(edPriv)
+            xPriv = TeleportCrypto.decodeBase64Url(root.getString("x25519_priv_b64u"))
+            val xPub = TeleportCrypto.deriveX25519PublicKey(xPriv)
+            val currentKv = root.optInt("current_key_version", 1).coerceAtLeast(1)
+
+            val appKeysObj = root.optJSONObject("live_app_keys")
+            if (appKeysObj != null) {
+                val iter = appKeysObj.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    val kv = k.toIntOrNull() ?: continue
+                    if (kv < 1) continue
+                    val keyB64u = appKeysObj.optString(k, "")
+                    if (keyB64u.isNotBlank()) {
+                        val decoded = TeleportCrypto.decodeBase64Url(keyB64u)
+                        if (decoded.size == TeleportCrypto.KEY_BYTES_256) {
+                            appKeys.put(kv, decoded)?.let { Arrays.fill(it, 0.toByte()) }
+                        } else {
+                            Arrays.fill(decoded, 0.toByte())
+                        }
                     }
                 }
             }
-        }
 
-        val userKeyB64u = root.optString("user_private_key_b64u", "")
-        val userKey = if (userKeyB64u.isNotBlank()) {
-            TeleportCrypto.decodeBase64Url(userKeyB64u).takeIf { it.size == TeleportCrypto.KEY_BYTES_256 }
-        } else {
-            null
-        }
-
-        val rawServerApiId = when {
-            root.has("server_api_id") && !root.isNull("server_api_id") -> root.optInt("server_api_id", 0)
-            root.has("api_id") && !root.isNull("api_id") -> root.optInt("api_id", 0)
-            else -> 0
-        }.takeIf { isValidTgApiId(it) }
-        val rawServerApiHash = normalizeValidTgApiHash(
-            if (root.has("server_api_hash") && !root.isNull("server_api_hash")) {
-                root.optString("server_api_hash", "")
-            } else if (root.has("api_hash") && !root.isNull("api_hash")) {
-                root.optString("api_hash", "")
+            val userKeyB64u = root.optString("user_private_key_b64u", "")
+            userKey = if (userKeyB64u.isNotBlank()) {
+                val decodedUser = TeleportCrypto.decodeBase64Url(userKeyB64u)
+                if (decodedUser.size == TeleportCrypto.KEY_BYTES_256) {
+                    decodedUser
+                } else {
+                    Arrays.fill(decodedUser, 0.toByte())
+                    null
+                }
             } else {
-                ""
+                null
             }
-        )
-        val serverPairValid = rawServerApiId != null && rawServerApiHash != null
 
-        val rawCustomApiId = if (root.has("custom_api_id") && !root.isNull("custom_api_id")) {
-            root.optInt("custom_api_id", 0).takeIf { isValidTgApiId(it) }
-        } else {
-            null
-        }
-        val rawCustomApiHash = normalizeValidTgApiHash(
-            if (root.has("custom_api_hash") && !root.isNull("custom_api_hash")) {
-                root.optString("custom_api_hash", "")
+            val rawServerApiId = when {
+                root.has("server_api_id") && !root.isNull("server_api_id") -> root.optInt("server_api_id", 0)
+                root.has("api_id") && !root.isNull("api_id") -> root.optInt("api_id", 0)
+                else -> 0
+            }.takeIf { isValidTgApiId(it) }
+            val rawServerApiHash = normalizeValidTgApiHash(
+                if (root.has("server_api_hash") && !root.isNull("server_api_hash")) {
+                    root.optString("server_api_hash", "")
+                } else if (root.has("api_hash") && !root.isNull("api_hash")) {
+                    root.optString("api_hash", "")
+                } else {
+                    ""
+                }
+            )
+            val serverPairValid = rawServerApiId != null && rawServerApiHash != null
+
+            val rawCustomApiId = if (root.has("custom_api_id") && !root.isNull("custom_api_id")) {
+                root.optInt("custom_api_id", 0).takeIf { isValidTgApiId(it) }
             } else {
-                ""
+                null
             }
-        )
-        val customPairValid = rawCustomApiId != null && rawCustomApiHash != null
+            val rawCustomApiHash = normalizeValidTgApiHash(
+                if (root.has("custom_api_hash") && !root.isNull("custom_api_hash")) {
+                    root.optString("custom_api_hash", "")
+                } else {
+                    ""
+                }
+            )
+            val customPairValid = rawCustomApiId != null && rawCustomApiHash != null
 
-        val defaultHighestKv = maxOf(
-            if (appKeys.isNotEmpty()) currentKv else 0,
-            appKeys.keys.maxOrNull() ?: 0
-        )
-        val highestSeenKv = if (root.has("highest_seen_key_version") && !root.isNull("highest_seen_key_version")) {
-            maxOf(root.optInt("highest_seen_key_version", defaultHighestKv), defaultHighestKv)
-        } else {
-            defaultHighestKv
+            val defaultHighestKv = maxOf(
+                if (appKeys.isNotEmpty()) currentKv else 0,
+                appKeys.keys.maxOrNull() ?: 0
+            )
+            val highestSeenKv = if (root.has("highest_seen_key_version") && !root.isNull("highest_seen_key_version")) {
+                maxOf(root.optInt("highest_seen_key_version", defaultHighestKv), defaultHighestKv)
+            } else {
+                defaultHighestKv
+            }
+
+            return VaultSnapshot(
+                deviceId = deviceId,
+                ed25519PrivateKey = edPriv,
+                ed25519PublicKey = edPub,
+                x25519PrivateKey = xPriv,
+                x25519PublicKey = xPub,
+                liveAppKeys = appKeys,
+                currentKeyVersion = currentKv,
+                highestSeenKeyVersion = highestSeenKv,
+                userPrivateKey = userKey,
+                sessionToken = root.optString("session_token", "").ifBlank { null },
+                userHash = root.optString("user_hash", "").ifBlank { null },
+                adminEd25519PubkeyB64u = root.optString("admin_ed25519_pubkey", "").ifBlank { null },
+                beaconChatId = root.optString("beacon_chat_id", "").ifBlank { null },
+                serverApiId = if (serverPairValid) rawServerApiId else null,
+                serverApiHash = if (serverPairValid) rawServerApiHash else null,
+                customApiId = if (customPairValid) rawCustomApiId else null,
+                customApiHash = if (customPairValid) rawCustomApiHash else null,
+                dbEpochId = root.optString("db_epoch_id", "").ifBlank { null }
+            )
+        } catch (err: Throwable) {
+            edPriv?.let { Arrays.fill(it, 0.toByte()) }
+            xPriv?.let { Arrays.fill(it, 0.toByte()) }
+            appKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            userKey?.let { Arrays.fill(it, 0.toByte()) }
+            throw err
         }
-
-        return VaultSnapshot(
-            deviceId = deviceId,
-            ed25519PrivateKey = edPriv,
-            ed25519PublicKey = edPub,
-            x25519PrivateKey = xPriv,
-            x25519PublicKey = xPub,
-            liveAppKeys = appKeys,
-            currentKeyVersion = currentKv,
-            highestSeenKeyVersion = highestSeenKv,
-            userPrivateKey = userKey,
-            sessionToken = root.optString("session_token", "").ifBlank { null },
-            userHash = root.optString("user_hash", "").ifBlank { null },
-            adminEd25519PubkeyB64u = root.optString("admin_ed25519_pubkey", "").ifBlank { null },
-            beaconChatId = root.optString("beacon_chat_id", "").ifBlank { null },
-            serverApiId = if (serverPairValid) rawServerApiId else null,
-            serverApiHash = if (serverPairValid) rawServerApiHash else null,
-            customApiId = if (customPairValid) rawCustomApiId else null,
-            customApiHash = if (customPairValid) rawCustomApiHash else null,
-            dbEpochId = root.optString("db_epoch_id", "").ifBlank { null }
-        )
     }
 }

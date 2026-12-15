@@ -9,6 +9,15 @@ import { webcrypto } from 'node:crypto';
 import {
   bytesToBase64Url,
   computeCtrCounterBlock,
+  decryptGcmEnvelopeUtf8,
+  deriveEd25519PublicKey,
+  derivePairingSasCode,
+  deriveX25519PublicKey,
+  ed25519Sign,
+  ed25519Verify,
+  encryptGcmEnvelope,
+  generateEd25519Keypair,
+  generateX25519Keypair,
   hexToBytes,
   xcryptCtrChunkAtOffset,
 } from '../src/crypto/teleport-crypto';
@@ -2736,6 +2745,965 @@ async function testPhase6CiCdSecretGuardsAndBuildHardening(): Promise<void> {
   );
 }
 
+async function testRound22ContractAndMemoryHardening(): Promise<void> {
+  const rootDir = process.cwd();
+  const cryptoMod = await import('../src/crypto/teleport-crypto.ts');
+
+  // 1. Canonical AAD & binding builders reject delimiter injection while accepting valid IDs
+  assert.equal(cryptoMod.buildCatalogAad('m_603', 1), 'v1|media_catalog|m_603|1');
+  assert.equal(
+    cryptoMod.buildProgressAad('uh_' + 'a'.repeat(64), 'default', 'tv_1399', 1, 2, 1),
+    `v1|watch_progress|uh_${'a'.repeat(64)}:default:tv_1399:1:2|1`
+  );
+  for (const badId of ['m_603|1', 'm_603:0:0', 'm_603\nfoo', 'm_603\x00', 'bad id', 'a'.repeat(65)]) {
+    assert.throws(() => cryptoMod.buildCatalogAad(badId, 1), /Invalid mediaId/i);
+    assert.throws(() => cryptoMod.buildSourcesAad(badId, 0, 0, 1), /Invalid mediaId/i);
+    assert.throws(() => cryptoMod.buildProgressAad('uh_1', badId, 'm_1', 0, 0, 1), /Invalid profileId/i);
+    assert.throws(() => cryptoMod.buildWatchlistAad('uh_1', 'default', badId, 1), /Invalid mediaId/i);
+    assert.throws(() => cryptoMod.buildDeviceEncBindString(badId, 'abc123'), /Invalid deviceId/i);
+    assert.throws(() => cryptoMod.buildX25519WrapInfo('uh_1', badId, '1'), /Invalid deviceId/i);
+  }
+
+  // 2. Worker live check: duplicate initData keys rejected + IPv6 /48 rate-limit normalization + ID delimiter rejection
+  const assembledR22 = assembleWorkerFromModules();
+  assert.ok(typeof assembledR22 === 'string' && assembledR22.length > 10000);
+  const tmpR22Path = path.join(os.tmpdir(), `tp-r22-audit-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpR22Path, assembledR22, 'utf8');
+  let worker: { fetch: (request: Request, env: Record<string, any>, ctx: any) => Promise<Response> };
+  try {
+    const workerMod = (await import(pathToFileURL(tmpR22Path).href)) as {
+      default: typeof worker;
+    };
+    worker = workerMod.default;
+  } finally {
+    try {
+      fs.unlinkSync(tmpR22Path);
+    } catch {}
+  }
+  const { DatabaseSync } = await import('node:sqlite');
+  const sqlite = new DatabaseSync(':memory:');
+  const d1 = {
+    prepare(sql: string) {
+      const stmt = sqlite.prepare(sql);
+      let bound: any[] = [];
+      const self = {
+        bind(...args: any[]) {
+          bound = args;
+          return self;
+        },
+        async first() {
+          return stmt.get(...bound) ?? null;
+        },
+        async all() {
+          return { results: stmt.all(...bound), success: true, meta: { changes: 0 } };
+        },
+        async run() {
+          const r = stmt.run(...bound);
+          return { success: true, meta: { changes: Number(r.changes ?? 0) } };
+        },
+        _execSync() {
+          const isSelect = /^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql);
+          if (isSelect) return { results: stmt.all(...bound), success: true, meta: { changes: 0 } };
+          const r = stmt.run(...bound);
+          return { success: true, results: [], meta: { changes: Number(r.changes ?? 0) } };
+        },
+      };
+      return self;
+    },
+    async batch(stmts: Array<{ _execSync: () => unknown }>) {
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        const out = stmts.map((s) => s._execSync());
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (e) {
+        try { sqlite.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+  };
+
+  const botToken = '777777:ROUND22_TEST_BOT_TOKEN';
+  const env = {
+    DB: d1,
+    TELEGRAM_BOT_TOKEN: botToken,
+    BOT_TOKEN: botToken,
+    USER_ID_PEPPER: 'round22-pepper-secret-value-123456',
+    TELEPORT_SESSION_SECRET: 'round22-session-secret-value-123456',
+    ALLOWED_ORIGINS: 'https://tma.example.com',
+  };
+  const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
+
+  // 2a. Duplicate query key in Telegram initData must be rejected (401) even with a valid HMAC over the duplicated string
+  const authDate = Math.floor(Date.now() / 1000);
+  const userJson = JSON.stringify({ id: 91234567, first_name: 'R22' });
+  const dupDataCheck = `auth_date=${authDate}\nuser=${userJson}\nuser=${userJson}`;
+  const webAppKey = await webcrypto.subtle.importKey('raw', cryptoMod.utf8ToBytes('WebAppData'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const secretKeyBytes = new Uint8Array(await webcrypto.subtle.sign('HMAC', webAppKey, cryptoMod.utf8ToBytes(botToken)));
+  const hmacKey = await webcrypto.subtle.importKey('raw', secretKeyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const dupHash = Buffer.from(await webcrypto.subtle.sign('HMAC', hmacKey, cryptoMod.utf8ToBytes(dupDataCheck))).toString('hex');
+  const dupInitData = `auth_date=${authDate}&user=${encodeURIComponent(userJson)}&user=${encodeURIComponent(userJson)}&hash=${dupHash}`;
+  const dupResp = await worker.fetch(
+    new Request('https://tma.example.com/api/v1/auth/tma', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.211',
+      },
+      body: JSON.stringify({ initData: dupInitData }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(dupResp.status, 401, 'Duplicate query keys in Telegram initData must be rejected with 401 on /api/v1/auth/tma');
+
+  const dupLegacyResp = await worker.fetch(
+    new Request('https://tma.example.com/api/tma/tmdb-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Origin': 'https://tma.example.com',
+        'User-Agent': 'Mozilla/5.0 (TelePortTest)',
+        'X-Telegram-Init-Data': dupInitData,
+        'CF-Connecting-IP': '198.51.100.212',
+      },
+      body: JSON.stringify({ action: 'disconnect' }),
+    }),
+    env,
+    ctx
+  );
+  const dupLegacyText = await dupLegacyResp.text();
+  assert.equal(dupLegacyResp.status, 401, `Duplicate query keys in Telegram initData must be rejected with 401 on /api/tma/tmdb-sync (got ${dupLegacyResp.status}: ${dupLegacyText})`);
+
+  // 2b. IPv6 /64 rotation within the same /48 prefix must share the same IP rate-limit bucket
+  let ipv6RateLimited = false;
+  for (let i = 1; i <= 12; i++) {
+    const rotatingIpv6 = `2001:db8:r22a:${i.toString(16)}::${i}`.replace('r22a', 'b22a');
+    const r = await worker.fetch(
+      new Request('https://tma.example.com/api/v1/pairing/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': rotatingIpv6,
+        },
+        body: JSON.stringify({ device_id: 'dev_bad:injected', device_pubkey_b64u: 'a', device_enc_pub_key: 'b', enc_key_sig_b64u: 'c' }),
+      }),
+      env,
+      ctx
+    );
+    if (i === 1) {
+      assert.equal(r.status, 400, 'device_id containing ":" must be rejected with 400');
+      const j = (await r.json()) as { error?: string };
+      assert.equal(j.error, 'INVALID_DEVICE_ID');
+    }
+    if (r.status === 429) {
+      ipv6RateLimited = true;
+      break;
+    }
+  }
+  assert.ok(ipv6RateLimited, 'Rotating IPv6 /64 addresses in the same /48 prefix must hit 429 rate limit');
+
+  // 3. Static verification of Android Round 22 hardening invariants
+  const authClientKt = fs.readFileSync(path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TeleportAuthClient.kt'), 'utf8');
+  const uploaderKt = fs.readFileSync(path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TdLibSinglePassUploader.kt'), 'utf8');
+  const offlineKt = fs.readFileSync(path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TeleportOfflineShellManager.kt'), 'utf8');
+  const cryptoKt = fs.readFileSync(path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TeleportCrypto.kt'), 'utf8');
+  const catalogDbKt = fs.readFileSync(path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'), 'utf8');
+
+  assert.ok(authClientKt.includes('fun readBoundedResponseBody('), 'TeleportAuthClient must cap HTTP response reads');
+  assert.ok(authClientKt.includes('private fun zeroizeIdentityKeys('), 'TeleportAuthClient must zeroize temporary DeviceIdentity keys');
+  assert.ok(authClientKt.includes('Uri.encode(identity.deviceId)'), 'TeleportAuthClient must URL-encode device_id query param');
+  assert.ok(uploaderKt.includes('ivLen in 12..16 && 2 + ivLen + 16 < blob.size'), 'TdLibSinglePassUploader must validate checkpoint ivLen bounds');
+  assert.ok(uploaderKt.includes('TeleportAuthClient.readBoundedResponseBody(response.body)'), 'TdLibSinglePassUploader must bound admin batch responses');
+  assert.ok(offlineKt.includes('private fun isExpectedAssetContentType('), 'TeleportOfflineShellManager must validate asset Content-Type before mirroring');
+  assert.ok(!offlineKt.includes("if (val.indexOf('https://') === 0) return val;"), 'Offline shell must restrict external image URLs to image.tmdb.org');
+  assert.ok(cryptoKt.includes('SAFE_AAD_TOKEN_REGEX'), 'TeleportCrypto.kt must validate canonical AAD tokens');
+  assert.ok(catalogDbKt.includes('TeleportAuthClient.readBoundedResponseBody(response.body'), 'TeleportLocalCatalogDb must bound catalog sync responses');
+}
+
+async function testRound23DeepHardening(): Promise<void> {
+  const rootDir = process.cwd();
+
+  // 1. TelePortClientKeyring behavioral tests: canonical AAD enforcement, RAM zeroization on clearUserSession,
+  //    no plaintext api_hash in DeviceStorage, and same-origin guard in fetchWithKeyringAuth
+  {
+    const lsMap = new Map<string, string>();
+    const prevWindow = (globalThis as any).window;
+    const prevLocalStorage = (globalThis as any).localStorage;
+    const prevFetch = globalThis.fetch;
+    try {
+      const mockStorage = {
+        getItem: (k: string) => (lsMap.has(k) ? lsMap.get(k)! : null),
+        setItem: (k: string, v: string) => { lsMap.set(String(k), String(v)); },
+        removeItem: (k: string) => { lsMap.delete(String(k)); },
+      };
+      (globalThis as any).localStorage = mockStorage;
+      (globalThis as any).window = {
+        location: { origin: 'https://tma.example.com' },
+        localStorage: mockStorage,
+      };
+      globalThis.fetch = (async () => {
+        throw new Error('fetch should not be invoked for blocked cross-origin requests');
+      }) as any;
+
+      const { TelePortClientKeyring, KEYRING_META_KEY } = await import('../src/crypto/teleport-keyring');
+      const { TelePortAdminClient } = await import('../src/crypto/teleport-admin-client');
+      const kr = new TelePortClientKeyring();
+      const liveKeyBuf = new Uint8Array(32).fill(0x5a);
+      const userKeyBuf = new Uint8Array(32).fill(0x7c);
+
+      kr.setMonotonicLiveAppKey(1, liveKeyBuf);
+      (kr as any).userPrivateKey = userKeyBuf;
+      (kr as any).meta.user_hash = 'uh_' + 'b'.repeat(64);
+      (kr as any).meta.api_id = 123456;
+      (kr as any).meta.api_hash = '0123456789abcdef0123456789abcdef';
+      (kr as any).initialized = true;
+      (kr as any).clockSynced = true;
+      kr.setSessionToken('tp1s.dummy-session-token');
+
+      // 1a. Canonical AAD validators must reject delimiter injection via TelePortClientKeyring helpers
+      await assert.rejects(
+        () => kr.decryptCatalogPayload('m_603|1', 1, 'AAAA'),
+        /Invalid mediaId/i,
+        'decryptCatalogPayload must reject delimiter-injected mediaId'
+      );
+      await assert.rejects(
+        () => kr.decryptSourcesPayload('m_603:0:0', 0, 0, 1, 'AAAA'),
+        /Invalid mediaId/i,
+        'decryptSourcesPayload must reject delimiter-injected mediaId'
+      );
+      await assert.rejects(
+        () => kr.encryptWatchProgressPayload('m_603', 0, 0, { pos: 10 }, 'bad|profile'),
+        /Invalid profileId/i,
+        'encryptWatchProgressPayload must reject delimiter-injected profileId'
+      );
+      await assert.rejects(
+        () => kr.encryptWatchlistPayload('m_603|evil', { added: true }),
+        /Invalid mediaId/i,
+        'encryptWatchlistPayload must reject delimiter-injected mediaId'
+      );
+
+      // 1b. persistToHardwareStorage must NEVER write plaintext api_hash into DeviceStorage/localStorage
+      await kr.persistToHardwareStorage();
+      const persistedMetaRaw = lsMap.get(`idb_fallback_dev_${KEYRING_META_KEY}`) || '';
+      assert.ok(persistedMetaRaw.length > 0, 'Keyring metadata must be persisted to deviceStorage fallback');
+      assert.ok(
+        !persistedMetaRaw.includes('0123456789abcdef0123456789abcdef'),
+        'Plaintext Telegram api_hash must never be written to DeviceStorage / localStorage'
+      );
+
+      // 1c. fetchWithKeyringAuth & fetchSignedAdminRequest must block cross-origin URLs
+      await assert.rejects(
+        () => kr.fetchWithKeyringAuth('https://attacker.example/steal'),
+        /fremden Origin blockiert/i,
+        'fetchWithKeyringAuth must reject cross-origin requests before attaching auth headers'
+      );
+
+      const admin = new TelePortAdminClient();
+      (globalThis as any).window.TelePortKeyring = kr;
+      (admin as any).unlockedAdminPrivKeyRam = new Uint8Array(32).fill(0x33);
+      await assert.rejects(
+        () => admin.fetchSignedAdminRequest('https://attacker.example/api/v1/admin/users'),
+        /fremden Origin blockiert/i,
+        'fetchSignedAdminRequest must reject cross-origin URLs'
+      );
+      admin.lockAdminKeyRam();
+
+      // 1d. clearUserSession must zeroize userPrivateKey and liveAppKeys byte buffers in-place
+      await kr.clearUserSession();
+      assert.ok(liveKeyBuf.every((b) => b === 0), 'clearUserSession must zeroize liveAppKeys buffer in RAM');
+      assert.ok(userKeyBuf.every((b) => b === 0), 'clearUserSession must zeroize userPrivateKey buffer in RAM');
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWindow;
+      if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+      else (globalThis as any).localStorage = prevLocalStorage;
+    }
+  }
+
+  // 2. Service Worker Round 23 dynamic checks: 405 on POST, unsafe total_size rejected,
+  //    _ivBytes zeroized on TP_UNREGISTER_STREAM, and bounded _streamMetaEpochMap (<= 256)
+  {
+    const swCode = fs.readFileSync(path.join(rootDir, 'public/sw.js'), 'utf8');
+    const listeners = new Map<string, Function>();
+    const ctx: any = {
+      self: {
+        addEventListener: (name: string, fn: Function) => listeners.set(name, fn),
+        skipWaiting: () => Promise.resolve(),
+        clients: { claim: () => Promise.resolve(), get: async () => null, matchAll: async () => [] },
+        location: new URL('https://teleport.example/sw.js'),
+      },
+      crypto: webcrypto,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      BigInt,
+      URL,
+      Request,
+      Response,
+      Headers,
+      ReadableStream,
+      AbortController,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      JSON,
+      Error,
+      setTimeout,
+      clearTimeout,
+      atob: (b64: string) => Buffer.from(b64, 'base64').toString('binary'),
+      btoa: (bin: string) => Buffer.from(bin, 'binary').toString('base64'),
+      caches: {
+        open: async () => ({ match: async () => undefined, put: async () => undefined, keys: async () => [], delete: async () => false }),
+        keys: async () => [],
+        delete: async () => false,
+      },
+      fetch: async () => new Response('ok'),
+      console,
+    };
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(swCode, ctx);
+
+    const onMessage = listeners.get('message')!;
+
+    // 2a. Non-GET/HEAD on /__tp_stream/ must return 405 Method Not Allowed
+    const postReq = new Request('https://teleport.example/__tp_stream/src_test', { method: 'POST' });
+    const postResp: Response = await ctx.handleTeleportStreamFetch(
+      { request: postReq, clientId: 'c1' },
+      new URL(postReq.url)
+    );
+    assert.equal(postResp.status, 405, 'POST to /__tp_stream/ must return 405');
+    assert.equal(postResp.headers.get('Allow'), 'GET, HEAD');
+
+    // 2b. Unsafe integer total_size must be rejected
+    let unsafeReply: any = null;
+    onMessage({
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: 'src_unsafe_int',
+        source: {
+          source_id: 'src_unsafe_int',
+          stream_enc: null,
+          orig_mime_type: 'video/mp4',
+          total_size: Number.MAX_SAFE_INTEGER + 100,
+          chunks: [{ index: 0, offset: 0, size: 1024, uri: 'tg://-1001234567890/1' }],
+        },
+      },
+      source: { id: 'c1' },
+      ports: [{ postMessage: (m: any) => { unsafeReply = m; } }],
+    });
+    assert.equal(unsafeReply?.ok, false, 'Unsafe integer total_size must be rejected in normalizeStreamMeta');
+
+    // 2c. TP_UNREGISTER_STREAM must zeroize _ivBytes in-place
+    const keyB64 = Buffer.from(new Uint8Array(32).fill(0x11)).toString('base64url');
+    const ivB64 = Buffer.from(new Uint8Array(16).fill(0x22)).toString('base64url');
+    onMessage({
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: 'src_wipe_iv',
+        source: {
+          source_id: 'src_wipe_iv',
+          stream_enc: 'aes-256-ctr',
+          stream_key: keyB64,
+          stream_iv: ivB64,
+          orig_mime_type: 'video/mp4',
+          total_size: 2048,
+          chunks: [{ index: 0, offset: 0, size: 2048, uri: 'tg://-1001234567890/2' }],
+        },
+      },
+      source: { id: 'c1' },
+    });
+    const metaRef = vm.runInContext('_streamMetaMap.get("src_wipe_iv")', ctx);
+    const ivBytesRef: Uint8Array = metaRef._ivBytes;
+    assert.ok(ivBytesRef && ivBytesRef.byteLength === 16 && ivBytesRef[0] === 0x22);
+    onMessage({
+      data: { type: 'TP_UNREGISTER_STREAM', streamId: 'src_wipe_iv' },
+      source: { id: 'c1' },
+    });
+    assert.ok(ivBytesRef.every((b) => b === 0), 'TP_UNREGISTER_STREAM must zeroize _ivBytes in-place');
+    assert.equal(metaRef.stream_key, null);
+    assert.equal(metaRef._ivBytes, null);
+
+    // 2d. _streamMetaEpochMap must stay bounded <= 256
+    for (let i = 0; i < 300; i++) {
+      ctx.bumpStreamMetaEpoch(`ep_${i}`);
+    }
+    const epochSize = vm.runInContext('_streamMetaEpochMap.size', ctx);
+    assert.ok(epochSize <= 256, `Expected _streamMetaEpochMap.size <= 256, got ${epochSize}`);
+  }
+
+  // 3. Static checks for Android Round 23 hardening invariants
+  const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
+  const readKt = (f: string) => fs.readFileSync(path.join(ktDir, f), 'utf8');
+
+  const vaultKt = readKt('TeleportKeystoreVault.kt');
+  assert.ok(vaultKt.includes('fun zeroizeSensitiveCopies()'), 'TeleportKeystoreVault must expose zeroizeSensitiveCopies()');
+  assert.ok(vaultKt.includes('MAX_VAULT_FILE_BYTES'), 'TeleportKeystoreVault must bound vault file size before readBytes()');
+  assert.ok(vaultKt.includes('overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }'), 'saveLiveAppKeys must zeroize overwritten keys');
+
+  assert.ok(readKt('MainActivity.kt').includes('snap.zeroizeSensitiveCopies()'), 'MainActivity must zeroize VaultSnapshot copies');
+  assert.ok(readKt('TdLibManager.kt').includes('snap.zeroizeSensitiveCopies()'), 'TdLibManager must zeroize VaultSnapshot copies');
+  assert.ok(readKt('TeleportAuthClient.kt').includes('cached.zeroizeSensitiveCopies()'), 'TeleportAuthClient must zeroize VaultSnapshot copies');
+
+  const serverStoreKt = readKt('ServerConfigStore.kt');
+  assert.ok(serverStoreKt.includes('val javaUri = URI(withScheme)'), 'ServerConfigStore must cross-check Uri against java.net.URI');
+  assert.ok(serverStoreKt.includes('cleanHost.endsWith(".localhost")'), 'ServerConfigStore must block *.localhost');
+
+  const imgCacheKt = readKt('TeleportImageCache.kt');
+  assert.ok(imgCacheKt.includes('private fun isBlockedNonPublicImageHost('), 'TeleportImageCache must block private/loopback/link-local image hosts');
+  assert.ok(imgCacheKt.includes('throw IOException("Blocked non-public or non-HTTPS image request host")'), 'noReferrerInterceptor must reject non-public or non-HTTPS redirects/requests');
+  assert.ok(imgCacheKt.includes('MAX_WEBVIEW_META_BYTES'), 'TeleportImageCache must bound cached metadata file reads');
+
+  const lanKt = readKt('LanQrSetupServer.kt');
+  assert.ok(lanKt.includes('private val pinLock = Any()'), 'LanQrSetupServer must serialize PIN checks with pinLock');
+  assert.ok(lanKt.includes('Transfer-Encoding:'), 'LanQrSetupServer must reject Transfer-Encoding headers');
+  assert.ok(lanKt.includes('if (headerEndByteIdx < 0)'), 'LanQrSetupServer must reject incomplete HTTP headers');
+
+  const dsKt = readKt('AesCtrMultiChunkDataSource.kt');
+  assert.ok(dsKt.includes('java.util.Arrays.fill(ctrSkipOutBytes, 0.toByte())'), 'AesCtrMultiChunkDataSource.release() must zeroize ctrSkipOutBytes');
+  assert.ok(dsKt.includes('Regex("^https://t\\\\.me/[A-Za-z0-9_]{3,64}'), 'AesCtrMultiChunkDataSource must validate bot_start_url to https://t.me/');
+}
+
+async function testRound24DeepHardening(): Promise<void> {
+  const rootDir = process.cwd();
+
+  // 1. Dynamic resolveTmdbImageUrl hardening tests (SVG XSS, private/loopback SSRF, CSS breakout, size injection, traversal)
+  {
+    const { resolveTmdbImageUrl } = await import('../src/catalog/teleport-catalog-sync');
+    assert.equal(resolveTmdbImageUrl('/abc123.jpg', 'w342'), 'https://image.tmdb.org/t/p/w342/abc123.jpg');
+    assert.equal(
+      resolveTmdbImageUrl('https://image.tmdb.org/t/p/original/xyz987.jpg', 'w500'),
+      'https://image.tmdb.org/t/p/w500/xyz987.jpg'
+    );
+    assert.equal(
+      resolveTmdbImageUrl('https://m.media-amazon.com/images/M/poster.jpg', 'w342'),
+      'https://m.media-amazon.com/images/M/poster.jpg'
+    );
+    assert.equal(
+      resolveTmdbImageUrl('data:image/png;base64,iVBORw0KGgo=', 'w342'),
+      'data:image/png;base64,iVBORw0KGgo='
+    );
+    assert.equal(
+      resolveTmdbImageUrl('/abc123.jpg', 'w342" onclick=alert(1)'),
+      'https://image.tmdb.org/t/p/w342/abc123.jpg',
+      'Invalid size parameter must fall back to safe w342'
+    );
+
+    const rejectedUrls = [
+      'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      'data:image/svg+xml,<svg onload=alert(1)>',
+      'https://m.media-amazon.com/a.jpg");background:url(x)',
+      '/abc.jpg" onclick=alert(1)',
+      'https://127.0.0.1/a.jpg',
+      'https://localhost/a.jpg',
+      'https://169.254.169.254/latest/meta-data',
+      'https://192.168.1.1/a.jpg',
+      'https://10.0.0.1/a.jpg',
+      'https://172.16.0.1/a.jpg',
+      'https://[::1]/a.jpg',
+      'https://router.local/a.jpg',
+      'https://user:pass@example.com/a.jpg',
+      'https://example.com:8443/a.jpg',
+      '../etc/passwd',
+      '/abc.jpg?foo=1',
+      '/abc.jpg#frag',
+    ];
+    for (const bad of rejectedUrls) {
+      assert.equal(
+        resolveTmdbImageUrl(bad, 'w342'),
+        '',
+        `resolveTmdbImageUrl must reject unsafe URL/path: ${bad}`
+      );
+    }
+  }
+
+  // 2. Static Web/TMA & Vault checks (08c, 08d, 08e, 08f, tma-vault.ts)
+  {
+    const c08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+    assert.ok(c08.includes('function isBlockedPrivateOrLocalImageHostClient('), '08c must block private/local image hosts');
+    assert.ok(c08.includes('function normalizeSafePublicHttpsImageUrlClient('), '08c must normalize & validate public HTTPS image URLs');
+    assert.ok(
+      c08.includes('data:image\\\\/(?:png|jpe?g|webp|gif|avif);base64,'),
+      '08c must restrict data:image URIs to raster base64 formats (blocking SVG)'
+    );
+
+    const d08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
+    const e08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+    const f08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08f-tma-js-detail-modal-streams.js'), 'utf8');
+    assert.ok(d08.includes('function getYoutubeEmbedTargetOriginClient('), '08d must resolve exact YouTube embed origin');
+    assert.ok(!/contentWindow\.postMessage\([^;\n]+,\s*["']\*["']\)/.test(d08), '08d must not use wildcard targetOrigin in YouTube postMessage');
+    assert.ok(!/contentWindow\.postMessage\([^;\n]+,\s*["']\*["']\)/.test(e08), '08e must not use wildcard targetOrigin in YouTube postMessage');
+    assert.ok(e08.includes('getYoutubeEmbedTargetOriginClient('), '08e must use exact YouTube embed origin');
+    assert.ok(d08.includes('toSafeCssUrlTokenClient('), '08d must sanitize CSS url() tokens');
+    assert.ok(f08.includes('toSafeCssUrlTokenClient('), '08f must sanitize detail modal CSS url() tokens');
+
+    const vaultSrc = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+    assert.ok(
+      !vaultSrc.includes('escapeHtml(existingCustom.custom_tg_api_hash)'),
+      'tma-vault promptCustomTgApiCredentialsModal must not prefill custom_tg_api_hash into DOM value'
+    );
+    assert.ok(
+      !vaultSrc.includes('escapeHtml(customCreds.custom_tg_api_hash)'),
+      'tma-vault runInteractiveMtprotoLoginDialog must not prefill custom_tg_api_hash into DOM value'
+    );
+    assert.ok(
+      vaultSrc.includes('if (hashInp) hashInp.value = "";') &&
+        vaultSrc.includes('input[type="password"], #tpLoginByoApiHashInp, #tpLogin2faInp'),
+      'tma-vault modals must scrub hashInp and password/2FA inputs on cleanup'
+    );
+  }
+
+  // 3. Worker Telegram Bot API fetch timeouts & bot-token redaction (static + VM dynamic test)
+  {
+    const core09 = fs.readFileSync(path.join(rootDir, 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    assert.ok(core09.includes('function tpV1TimeoutSignal('), '09-0 must define tpV1TimeoutSignal');
+    assert.ok(core09.includes('function tpV1RedactBotToken('), '09-0 must define tpV1RedactBotToken');
+    assert.ok(core09.includes('signal: tpV1TimeoutSignal(6000)'), '09-0 getMe must set timeout signal');
+    assert.ok(core09.includes('signal: tpV1TimeoutSignal(15000)'), '09-0 copyMessage must set timeout signal');
+    assert.ok(core09.includes('signal: tpV1TimeoutSignal(8000)'), '09-0 deleteMessages must set timeout signal');
+    assert.ok(
+      core09.includes('message: tpV1RedactBotToken(err?.message || err, botToken)'),
+      '09-0 TELEGRAM_NETWORK_ERROR must redact bot token from error messages'
+    );
+
+    const fnStart = core09.indexOf('function tpV1RedactBotToken(');
+    const fnEnd = core09.indexOf('\nasync function tpV1ResolveActiveBotUsername(', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'Must locate tpV1RedactBotToken in 09-0');
+    const vmCtx: Record<string, any> = {};
+    vm.createContext(vmCtx);
+    vm.runInContext(core09.slice(fnStart, fnEnd), vmCtx);
+    const fakeToken = ['987654321', 'AAHfakeSecretBotTokenValue1234567890'].join(':');
+    const leaked = `request to https://api.telegram.org/bot${fakeToken}/copyMessage failed`;
+    const redacted = vmCtx.tpV1RedactBotToken(leaked, fakeToken);
+    assert.ok(!redacted.includes(fakeToken), 'tpV1RedactBotToken must strip exact bot token');
+    assert.ok(redacted.includes('<REDACTED>'), 'tpV1RedactBotToken must insert redaction marker');
+    const regexRedacted = vmCtx.tpV1RedactBotToken(`timeout on https://api.telegram.org/bot${fakeToken}/getMe`, '');
+    assert.ok(!regexRedacted.includes(fakeToken), 'tpV1RedactBotToken must strip bot token pattern even without explicit token arg');
+  }
+
+  // 4. Android Kotlin Round 24 hardening checks (zeroization, HTML Content-Type, embedded resolveTmdbImageUrl, dialog hygiene)
+  {
+    const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
+    const readKt = (f: string) => fs.readFileSync(path.join(ktDir, f), 'utf8');
+
+    const cryptoKt = readKt('TeleportCrypto.kt');
+    assert.ok(cryptoKt.includes('Arrays.fill(buffer, 0.toByte())'), 'TeleportCrypto must zeroize deflate/inflate buffers');
+    assert.ok(cryptoKt.includes('Arrays.fill(deflated, 0.toByte())'), 'TeleportCrypto must zeroize deflated temp buffer');
+    assert.ok(cryptoKt.includes('Arrays.fill(plaintextBytes, 0.toByte())'), 'TeleportCrypto encryptGcmEnvelope must zeroize plaintextBytes');
+    assert.ok(cryptoKt.includes('Arrays.fill(bytes, 0.toByte())'), 'TeleportCrypto decryptGcmEnvelope must zeroize decrypted bytes');
+    assert.ok(cryptoKt.includes('ikm?.let { Arrays.fill(it, 0.toByte()) }'), 'TeleportCrypto wrapKeyX25519 must zeroize ephPriv/ikm even on early throw');
+    assert.ok(cryptoKt.includes('hkdfBytes?.let { Arrays.fill(it, 0.toByte()) }'), 'TeleportCrypto computeSasCode must zeroize hkdfBytes');
+    assert.ok(cryptoKt.includes('Arrays.fill(decryptedAligned, 0.toByte())'), 'TeleportCrypto decryptCtrFromAlignedOffset must zeroize decryptedAligned');
+
+    const dbKt = readKt('TeleportLocalCatalogDb.kt');
+    assert.ok(
+      dbKt.includes('currentKeys.values.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportLocalCatalogDb.ensureKeyVersionsAvailable must zeroize decrypted Live-App-Key copies'
+    );
+
+    const uploaderKt = readKt('TdLibSinglePassUploader.kt');
+    assert.ok(
+      uploaderKt.includes('if (!handedOff) {\n                    decryptedPriv32?.let { Arrays.fill(it, 0.toByte()) }'),
+      'AdminLocalPassphraseVault.unlockWithPassphrase must zeroize decryptedPriv32 on failure'
+    );
+    assert.ok(
+      uploaderKt.includes('wrapKey?.let { Arrays.fill(it, 0.toByte()) }'),
+      'AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase must zeroize privBytes/wrapKey on early throw'
+    );
+
+    const offlineKt = readKt('TeleportOfflineShellManager.kt');
+    assert.ok(
+      offlineKt.includes('val isHtmlResponse = respContentType == "text/html" || respContentType == "application/xhtml+xml"'),
+      'TeleportOfflineShellManager must verify HTML Content-Type before mirroring main-frame shell'
+    );
+    const jsStart = offlineKt.indexOf('  function resolveTmdbImageUrl(raw, size) {');
+    const jsEnd = offlineKt.indexOf('  var lastFocusedElement = null;');
+    const vmCtx: Record<string, any> = {};
+    vm.createContext(vmCtx);
+    vm.runInContext(offlineKt.slice(jsStart, jsEnd), vmCtx);
+    assert.equal(vmCtx.resolveTmdbImageUrl('/ok_poster.jpg', 'w342" x'), 'https://image.tmdb.org/t/p/w342/ok_poster.jpg');
+    assert.equal(vmCtx.resolveTmdbImageUrl('../secret.jpg', 'w342'), '');
+    assert.equal(vmCtx.resolveTmdbImageUrl('/abc.jpg?x=1', 'w342'), '');
+
+    const loginDlgKt = readKt('TdLibLoginDialog.kt');
+    assert.ok(loginDlgKt.includes('private fun clearSensitiveInputs()'), 'TdLibLoginDialog must define clearSensitiveInputs()');
+    assert.ok(loginDlgKt.includes('clearSensitiveInputs()'), 'TdLibLoginDialog cleanupScope must clear sensitive EditTexts');
+    assert.ok(
+      loginDlgKt.includes('val passwordInput = primaryEditText.text?.toString().orEmpty()\n                    primaryEditText.setText("")'),
+      'TdLibLoginDialog must clear 2FA password EditText on submit'
+    );
+  }
+}
+
+async function testRound25DeepHardening(): Promise<void> {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+  // 1. Dynamic WebCrypto behavioral & caller-buffer immutability checks
+  {
+    const masterKey = hexToBytes('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff');
+    const masterKeySnapshot = Array.from(masterKey);
+    const plainBytes = new TextEncoder().encode('TelePort-V1-Round25-Zeroize-Check');
+    const plainBytesSnapshot = Array.from(plainBytes);
+    const aad = 'v1|media_catalog|m_12345|kv1';
+
+    const envFromBytes = await encryptGcmEnvelope(masterKey, plainBytes, aad);
+    assert.deepEqual(Array.from(masterKey), masterKeySnapshot, 'encryptGcmEnvelope must not mutate caller Uint8Array key');
+    assert.deepEqual(Array.from(plainBytes), plainBytesSnapshot, 'encryptGcmEnvelope must not mutate caller Uint8Array plaintext');
+    assert.equal(await decryptGcmEnvelopeUtf8(masterKey, envFromBytes, aad), 'TelePort-V1-Round25-Zeroize-Check');
+    assert.deepEqual(Array.from(masterKey), masterKeySnapshot, 'decryptGcmEnvelopeUtf8 must not mutate caller Uint8Array key');
+
+    const envFromStrings = await encryptGcmEnvelope(bytesToBase64Url(masterKey), 'string-secret-payload', aad);
+    assert.equal(await decryptGcmEnvelopeUtf8(bytesToBase64Url(masterKey), envFromStrings, aad), 'string-secret-payload');
+
+    // Unaligned CTR offset (19 % 16 = 3) with Uint8Array key & input
+    const iv = hexToBytes('10203040506070800000000000000000');
+    const ctrCipher = await xcryptCtrChunkAtOffset(masterKey, iv, plainBytes, 19);
+    const ctrDec = await xcryptCtrChunkAtOffset(masterKey, iv, ctrCipher, 19);
+    assert.deepEqual(Array.from(ctrDec), plainBytesSnapshot, 'Unaligned CTR round-trip must succeed');
+    assert.deepEqual(Array.from(masterKey), masterKeySnapshot, 'xcryptCtrChunkAtOffset must not mutate caller Uint8Array key');
+    assert.deepEqual(Array.from(plainBytes), plainBytesSnapshot, 'xcryptCtrChunkAtOffset must not mutate caller chunkBytes');
+
+    // Ed25519 / X25519 helpers with both Uint8Array and string private keys
+    const ed = generateEd25519Keypair();
+    const edPrivCopy = Array.from(ed.privateKeyBytes);
+    assert.deepEqual(Array.from(deriveEd25519PublicKey(ed.privateKeyBytes)), Array.from(ed.publicKeyBytes));
+    assert.deepEqual(Array.from(deriveEd25519PublicKey(ed.privateKeyB64u)), Array.from(ed.publicKeyBytes));
+    const sig1 = ed25519Sign(ed.privateKeyBytes, 'round25-msg');
+    const sig2 = ed25519Sign(ed.privateKeyB64u, 'round25-msg');
+    assert.equal(sig1, sig2);
+    assert.equal(ed25519Verify(ed.publicKeyBytes, 'round25-msg', sig1), true);
+    assert.deepEqual(Array.from(ed.privateKeyBytes), edPrivCopy, 'Ed25519 helpers must not mutate caller Uint8Array privateKey');
+
+    const xDev = generateX25519Keypair();
+    const xPhone = generateX25519Keypair();
+    const xDevPrivCopy = Array.from(xDev.privateKeyBytes);
+    assert.deepEqual(Array.from(deriveX25519PublicKey(xDev.privateKeyBytes)), Array.from(xDev.publicKeyBytes));
+    assert.deepEqual(Array.from(deriveX25519PublicKey(xDev.privateKeyB64u)), Array.from(xDev.publicKeyBytes));
+    const sasDev = await derivePairingSasCode({
+      myEncPrivKey: xDev.privateKeyBytes,
+      peerEncPubKey: xPhone.publicKeyBytes,
+      pairingCode: 'ABCD2345',
+      deviceEncPubB64u: xDev.publicKeyB64u,
+      phoneEncPubB64u: xPhone.publicKeyB64u,
+    });
+    const sasPhone = await derivePairingSasCode({
+      myEncPrivKey: xPhone.privateKeyB64u,
+      peerEncPubKey: xDev.publicKeyB64u,
+      pairingCode: 'abcd2345',
+      deviceEncPubB64u: xDev.publicKeyB64u,
+      phoneEncPubB64u: xPhone.publicKeyB64u,
+    });
+    assert.equal(sasDev.length, 5);
+    assert.equal(sasDev, sasPhone);
+    assert.deepEqual(Array.from(xDev.privateKeyBytes), xDevPrivCopy, 'X25519/SAS helpers must not mutate caller Uint8Array privateKey');
+  }
+
+  // 2. Dynamic Worker bot-token redaction test (synthetic token built dynamically)
+  {
+    const tgEngineJs = fs.readFileSync(path.join(rootDir, 'worker-modules/03-telegram-kv-engine.js'), 'utf8');
+    const fnStart = tgEngineJs.indexOf('function redactTelegramBotTokens(');
+    const fnEnd = tgEngineJs.indexOf('function isGroupOrChannelChatId(', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart, '03-telegram-kv-engine.js must define redactTelegramBotTokens');
+    const vmCtx: Record<string, any> = {};
+    vm.createContext(vmCtx);
+    vm.runInContext(tgEngineJs.slice(fnStart, fnEnd), vmCtx);
+
+    const syntheticTok = ['987654321', 'AAH' + 'AbCdEfGhIjKlMnOpQrStUvWxYz012345'].join(':');
+    const leakedErr = `Fetch failed for https://api.telegram.org/bot${syntheticTok}/copyMessages (raw ${syntheticTok})`;
+    const scrubbed = vmCtx.redactTelegramBotTokens(leakedErr, syntheticTok);
+    assert.ok(!scrubbed.includes(syntheticTok), 'redactTelegramBotTokens must strip explicit bot token');
+    assert.ok(!scrubbed.includes('987654321:'), 'redactTelegramBotTokens must strip token prefix');
+
+    const scrubbedNoExplicit = vmCtx.redactTelegramBotTokens(leakedErr);
+    assert.ok(!scrubbedNoExplicit.includes(syntheticTok), 'redactTelegramBotTokens must regex-scrub bot tokens even without explicitToken');
+    assert.ok(scrubbedNoExplicit.includes('bot<REDACTED>'), 'URL bot<token> pattern must become bot<REDACTED>');
+
+    assert.ok(
+      tgEngineJs.includes('redactTelegramBotTokens(sent.error || sent.description, job.customBotToken)'),
+      'Anti-spam queue error must be redacted'
+    );
+    assert.ok(
+      tgEngineJs.includes('redactTelegramBotTokens(err?.message || "copyMessages Netzwerkfehler", activeToken)'),
+      'copyMessagesBatch catch error must be redacted'
+    );
+
+    const webhookJs = fs.readFileSync(path.join(rootDir, 'worker-modules/07-webhook-callbacks.js'), 'utf8');
+    assert.ok(
+      webhookJs.includes('redactTelegramBotTokens(err?.message || "Netzwerkfehler")'),
+      'Webhook forwardMessage catch error must be redacted'
+    );
+  }
+
+  // 3. Static Web keyring & crypto memory hygiene invariants
+  {
+    const cryptoTs = fs.readFileSync(path.join(rootDir, 'src/crypto/teleport-crypto.ts'), 'utf8');
+    assert.ok(cryptoTs.includes('if (shouldZeroPlainCopy && plainBytes) plainBytes.fill(0);'), 'encryptGcmEnvelope must zeroize string plaintext copy');
+    assert.ok(cryptoTs.includes('if (deflated) deflated.fill(0);'), 'encryptGcmEnvelope must zeroize deflated buffer');
+    assert.ok(cryptoTs.includes('if (padded) padded.fill(0);'), 'GCM encrypt/decrypt must zeroize padded buffers');
+    assert.ok(cryptoTs.includes('if (alignedInputCopy) alignedInputCopy.fill(0);'), 'xcryptCtrChunkAtOffset must zeroize alignedInputCopy');
+    assert.ok(cryptoTs.includes('if (processedBytesToZero) processedBytesToZero.fill(0);'), 'xcryptCtrChunkAtOffset must zeroize processedBytesToZero');
+    assert.ok(cryptoTs.includes('if (hkdfBytes) hkdfBytes.fill(0);'), 'derivePairingSasCode must zeroize hkdfBytes');
+
+    const keyringTs = fs.readFileSync(path.join(rootDir, 'src/crypto/teleport-keyring.ts'), 'utf8');
+    assert.ok(
+      keyringTs.includes("if (legacySess && legacySess.startsWith('tp1s.')) {\n        localStorage.removeItem('tma_session_token');"),
+      'clearUserSession must clear legacy tp1s session token from localStorage'
+    );
+    assert.ok(
+      keyringTs.includes('ed.privateKeyBytes.fill(0);\n      x.privateKeyBytes.fill(0);'),
+      'ensureDeviceKeypair must zeroize transient Ed25519/X25519 privateKeyBytes'
+    );
+  }
+
+  // 4. Static Android SAF URI, JS-bridge bounds, key & TDLib snapshot zeroization invariants
+  {
+    const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
+    const readKt = (f: string) => fs.readFileSync(path.join(ktDir, f), 'utf8');
+
+    const mainKt = readKt('MainActivity.kt');
+    assert.ok(
+      mainKt.includes('!parsedSafUri.scheme.equals("content", ignoreCase = true)'),
+      'MainActivity.startModeASafUpload must strictly enforce content:// SAF URIs'
+    );
+    assert.ok(
+      mainKt.includes('payload.length > 256 * 1024'),
+      'MainActivity.playSource must bound JS-bridge payload size'
+    );
+    assert.ok(
+      mainKt.includes('rawSpec.length > 256 * 1024'),
+      'MainActivity upload bridge methods must bound rawSpec size'
+    );
+    assert.ok(
+      mainKt.includes('id.contains("..")'),
+      'MainActivity must reject path traversal characters in upload jobId'
+    );
+
+    const uploaderKt = readKt('TdLibSinglePassUploader.kt');
+    assert.ok(
+      uploaderKt.includes('private fun requireContentSafUri(uri: Uri)'),
+      'TdLibSinglePassUploader must enforce content:// SAF URIs before openFileDescriptor'
+    );
+    assert.ok(
+      uploaderKt.includes('candidate.parentFile != baseDir'),
+      'checkpointFileForJob must enforce canonical parent directory containment'
+    );
+    assert.ok(
+      uploaderKt.includes('refreshedKeys.values.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TdLibSinglePassUploader must zeroize refreshed Live-App-Key map copies'
+    );
+
+    const authKt = readKt('TeleportAuthClient.kt');
+    assert.ok(
+      authKt.includes('unwrapped.values.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportAuthClient.unwrapAppKeysMap must zeroize unwrapped keys on error'
+    );
+    assert.ok(
+      authKt.includes('var unwrappedHandedOff = false'),
+      'TeleportAuthClient.refreshStaleKeyEnvelopes must zeroize unwrapped keys if not handed off'
+    );
+    assert.ok(
+      authKt.includes('refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportAuthClient.executeAuthenticatedRequestWithAutoRetry must zeroize refreshed key copies'
+    );
+
+    const dbKt = readKt('TeleportLocalCatalogDb.kt');
+    assert.ok(
+      dbKt.includes('refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportLocalCatalogDb.ensureKeyVersionsAvailable must zeroize refreshed key copies'
+    );
+
+    const tdKt = readKt('TdLibManager.kt');
+    assert.ok(tdKt.includes('import java.util.Arrays'), 'TdLibManager must import java.util.Arrays');
+    assert.ok(tdKt.includes('Arrays.fill(bytes, 0.toByte())'), 'TdLibManager.saveEncryptedAuthSnapshot must zeroize binlog bytes');
+    assert.ok(tdKt.includes('Arrays.fill(zipBytes, 0.toByte())'), 'TdLibManager.saveEncryptedAuthSnapshot must zeroize zipBytes');
+    assert.ok(
+      tdKt.includes('authSnapshotFile.length() in 1L..maxEncryptedSnapshotBytes'),
+      'TdLibManager.recoverFromBrokenDatabaseAndRestart must bound encrypted snapshot file size before readBytes'
+    );
+    assert.ok(tdKt.includes('Arrays.fill(copyBuf, 0.toByte())'), 'TdLibManager recovery must zeroize copyBuf');
+    assert.ok(tdKt.includes('snapshotBytes?.let { Arrays.fill(it, 0.toByte()) }'), 'TdLibManager recovery must zeroize snapshotBytes');
+  }
+}
+
+async function testRound26DeepHardening(): Promise<void> {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+  // 1. Dynamic Service Worker hardening checks (origin guard, streamId validation, 4096-chunk cap, tight CTR slice)
+  {
+    const swSrc = fs.readFileSync(path.join(rootDir, 'public/sw.js'), 'utf8');
+    const listeners: Record<string, ((ev: any) => void)[]> = {};
+    const swCtx: Record<string, any> = {
+      self: {
+        location: { origin: 'https://teleport.example' },
+        registration: { active: true },
+        skipWaiting: () => {},
+        clients: { claim: async () => {}, get: async () => null, matchAll: async () => [] },
+        addEventListener: (type: string, fn: (ev: any) => void) => {
+          (listeners[type] ||= []).push(fn);
+        },
+      },
+      caches: {
+        open: async () => ({ addAll: async () => {}, match: async () => null, put: async () => {}, keys: async () => [] }),
+        keys: async () => [],
+        delete: async () => true,
+      },
+      crypto: webcrypto,
+      atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+      Uint8Array,
+      ArrayBuffer,
+      BigInt,
+      Map,
+      Set,
+      Promise,
+      Error,
+      RangeError,
+      DOMException,
+      URL,
+      Request,
+      Response,
+      AbortController,
+      ReadableStream,
+      setTimeout,
+      clearTimeout,
+      Number,
+      String,
+      Object,
+      Array,
+      Math,
+      Date,
+      parseInt,
+    };
+    vm.createContext(swCtx);
+    vm.runInContext(swSrc, swCtx);
+
+    // Verify golden vector self-test still passes with zeroization
+    const gvRes = await swCtx.verifyAes256CtrGoldenVectorSw();
+    assert.equal(gvRes.ok, true, 'SW golden vector self-test must pass');
+
+    // Verify decryptAes256CtrAlignedSlice returns a tightly-sized standalone ArrayBuffer when intraBlockSkip > 0
+    const keyBytes = hexToBytes('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4');
+    const ivBytes = hexToBytes('6bc1bee22e409f96e93d7e1172cb172a');
+    const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, { name: 'AES-CTR' }, false, ['decrypt']);
+    const paddedCipher = new Uint8Array(7 + 9);
+    paddedCipher.set(hexToBytes('6843071f2e72e3d5c9'), 7);
+    const slicedPlain: Uint8Array = await swCtx.decryptAes256CtrAlignedSlice(cryptoKey, ivBytes, paddedCipher, 209715207, 9);
+    assert.equal(slicedPlain.byteLength, 9);
+    assert.equal(slicedPlain.buffer.byteLength, 9, 'Sliced CTR output must not retain skipped alignment bytes in underlying ArrayBuffer');
+    assert.equal(Buffer.from(slicedPlain).toString('utf8'), 'TELEPORT1');
+
+    // Verify normalizeStreamMeta rejects > 4096 chunks
+    const tooManyChunks = Array.from({ length: 4097 }, (_, idx) => ({ uri: `tg://-1001/${idx + 1}`, size: 16, offset: idx * 16 }));
+    assert.throws(
+      () => swCtx.normalizeStreamMeta({ source_id: 'src_huge', stream_enc: null, total_size: 4097 * 16, chunks: tooManyChunks }),
+      /4096/,
+      'SW normalizeStreamMeta must cap chunks[] at 4096'
+    );
+
+    // Verify message listener rejects cross-origin messages and path-traversal streamIds
+    const msgHandler = listeners.message?.[0];
+    assert.ok(typeof msgHandler === 'function', 'SW must register a message listener');
+
+    let crossOriginReplies = 0;
+    msgHandler({
+      origin: 'https://evil.example',
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: 'src_cross_origin',
+        source: { source_id: 'src_cross_origin', stream_enc: null, total_size: 16, chunks: [{ uri: 'tg://-1001/1', size: 16, offset: 0 }] },
+      },
+      ports: [{ postMessage: () => { crossOriginReplies++; } }],
+    });
+    assert.equal(crossOriginReplies, 0, 'SW must ignore cross-origin postMessage');
+
+    let badIdReply: any = null;
+    msgHandler({
+      origin: 'https://teleport.example',
+      data: {
+        type: 'TP_REGISTER_STREAM',
+        streamId: '../escape',
+        source: { source_id: '../escape', stream_enc: null, total_size: 16, chunks: [{ uri: 'tg://-1001/1', size: 16, offset: 0 }] },
+      },
+      ports: [{ postMessage: (msg: any) => { badIdReply = msg; } }],
+    });
+    assert.equal(badIdReply?.ok, false, 'SW must reject streamId containing path traversal characters');
+  }
+
+  // 2. Static TMA Vault memory-hygiene & SW chunk-range validation invariants
+  {
+    const vaultTs = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+    assert.ok(vaultTs.includes('rand.fill(0);'), 'getOrCreateStableEmergencySeed must zeroize rand buffer');
+    assert.ok(vaultTs.includes('if (seedBytes) seedBytes.fill(0);'), 'deriveLegacySeedEmergencyAesKey must zeroize seedBytes');
+    assert.ok(vaultTs.includes('if (hashView) hashView.fill(0);'), 'deriveLegacySeedEmergencyAesKey must zeroize SHA-256 hashView');
+    assert.ok(vaultTs.includes('plain.fill(0);'), 'tma-vault encryption helpers must zeroize plaintext api_hash buffers');
+    assert.ok(vaultTs.includes('plainView.fill(0);'), 'tma-vault decryption helpers must zeroize decrypted api_hash buffers');
+    assert.ok(
+      vaultTs.includes('reqByteLength > 4 * 1024 * 1024'),
+      'bindServiceWorkerStreamBridge must enforce 4 MB max byteLength on TP_FETCH_CHUNK_RANGE'
+    );
+  }
+
+  // 3. Static Android LanQrSetupServer, TeleportKeystoreVault & AesCtrMultiChunkDataSource invariants
+  {
+    const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
+    const readKt = (f: string) => fs.readFileSync(path.join(ktDir, f), 'utf8');
+
+    const lanKt = readKt('LanQrSetupServer.kt');
+    assert.ok(lanKt.includes('if (a.isEmpty() || b.isEmpty()) return false'), 'LanQrSetupServer.constantTimeEquals must reject empty secrets');
+    assert.ok(lanKt.includes('sessionToken = ""\n        pinCode = ""'), 'LanQrSetupServer.stop() must clear sessionToken and pinCode');
+    assert.ok(lanKt.includes('if (!hostAllowed)'), 'LanQrSetupServer must validate Host header against bound LAN IP:port');
+    assert.ok(lanKt.includes('if (secFetchSiteHeader == "cross-site")'), 'LanQrSetupServer must reject cross-site POST /submit');
+    assert.ok(lanKt.includes('if (!originAllowed)'), 'LanQrSetupServer must validate Origin header on POST /submit');
+    assert.ok(lanKt.includes('Arrays.fill(chunk, 0.toByte())'), 'LanQrSetupServer must zeroize request chunk buffer');
+    assert.ok(lanKt.includes('Arrays.fill(bytes, 0.toByte())'), 'LanQrSetupServer.generateHexToken must zeroize entropy bytes');
+
+    const kvKt = readKt('TeleportKeystoreVault.kt');
+    assert.ok(
+      kvKt.includes('newlyCopiedKeys.forEach { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportKeystoreVault must zeroize newly copied keys if persistSnapshotLocked throws'
+    );
+    assert.ok(
+      kvKt.includes('fresh.zeroizeSensitiveCopies()'),
+      'TeleportKeystoreVault.loadFromDiskOrCreateNewLocked must zeroize fresh keypair if persist fails'
+    );
+    assert.ok(
+      kvKt.includes('if (kv < 1) continue'),
+      'TeleportKeystoreVault.parseSnapshotJson must ignore non-positive key_version entries'
+    );
+    assert.ok(
+      kvKt.includes('edPriv?.let { Arrays.fill(it, 0.toByte()) }'),
+      'TeleportKeystoreVault.parseSnapshotJson must zeroize partially decoded keys on error'
+    );
+
+    const dsKt = readKt('AesCtrMultiChunkDataSource.kt');
+    assert.ok(
+      dsKt.includes('require(chunksArr.length() in 1..4096)'),
+      'AesCtrMultiChunkDataSource.parseSingleSourceObject must bound chunks[] count to 4096'
+    );
+    assert.ok(
+      dsKt.includes('require(chunk.size <= Long.MAX_VALUE - expectedOffset)'),
+      'AesCtrMultiChunkDataSource.parseSingleSourceObject must prevent 64-bit offset overflow'
+    );
+    assert.ok(
+      dsKt.includes('streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
+      'AesCtrMultiChunkDataSource.parseSingleSourceObject must zeroize streamKey/streamIv on parse error'
+    );
+  }
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -2751,6 +3719,11 @@ async function main(): Promise<void> {
   await testPhase4WebTmaSwAndStudioUiHardening();
   await testPhase5AndroidFireTvTdlibAndMedia3Hardening();
   await testPhase6CiCdSecretGuardsAndBuildHardening();
+  await testRound22ContractAndMemoryHardening();
+  await testRound23DeepHardening();
+  await testRound24DeepHardening();
+  await testRound25DeepHardening();
+  await testRound26DeepHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

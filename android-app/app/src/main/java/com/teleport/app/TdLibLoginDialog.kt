@@ -154,7 +154,24 @@ class TdLibLoginDialog(
         dialog = null
     }
 
+    private fun clearSensitiveInputs() {
+        try {
+            if (::primaryEditText.isInitialized) {
+                primaryEditText.setText("")
+            }
+        } catch (_e: Exception) {
+        }
+        try {
+            if (::apiHashEditText.isInitialized) {
+                apiHashEditText.setText("")
+            }
+        } catch (_e: Exception) {
+        }
+        isApiHashVisible = false
+    }
+
     private fun cleanupScope() {
+        clearSensitiveInputs()
         qrRenderJob?.cancel()
         qrRenderJob = null
         stateCollectorJob?.cancel()
@@ -645,6 +662,8 @@ class TdLibLoginDialog(
             uiScope?.launch {
                 saveApiCredsBtn.isEnabled = true
                 if (res.ok) {
+                    apiHashEditText.setText("")
+                    isApiHashVisible = false
                     isManualApiCredsFormOpen = false
                     showErrorBannerIfPresent(null)
                     renderAuthState(tdLibManager.authUiState.value)
@@ -810,7 +829,9 @@ class TdLibLoginDialog(
                 primaryEditText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 primarySubmitBtn.text = "2FA-Passwort bestätigen"
                 primarySubmitBtn.setOnClickListener {
-                    tdLibManager.submitTwoFactorPassword(primaryEditText.text?.toString().orEmpty())
+                    val passwordInput = primaryEditText.text?.toString().orEmpty()
+                    primaryEditText.setText("")
+                    tdLibManager.submitTwoFactorPassword(passwordInput)
                 }
                 primaryEditText.requestFocus()
             }

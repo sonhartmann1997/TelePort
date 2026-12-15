@@ -110,9 +110,91 @@ export interface TelePortNativeBridgeApi {
  * Handles full URLs (enforcing memory-friendly size), relative paths (`/abc.jpg` or `abc.jpg`),
  * and invalid tokens (`null`, `"null"`, `""`, `"undefined"`, `"none"`).
  */
+const SAFE_TMDB_SIZE_RE = /^(?:w\d+|h\d+|original)$/i;
+const SAFE_DATA_RASTER_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]{8,680000}$/i;
+const UNSAFE_IMAGE_URL_CHARS_RE = /[\s"'()<>\\\u0000-\u001F\u007F]/;
+const SAFE_TMDB_REL_PATH_RE = /^\/[A-Za-z0-9._/-]{3,240}$/;
+
+function isBlockedPrivateOrLocalImageHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === 'ip6-localhost' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa') ||
+    !host.includes('.')
+  ) {
+    return true;
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    const c = Number(v4[3]);
+    const d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return true;
+  if (host.includes(':')) {
+    if (
+      host === '::1' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('::ffff:')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeSafePublicHttpsImageUrl(rawHttpsOrHttp: string): string {
+  if (!rawHttpsOrHttp || rawHttpsOrHttp.length > 2048 || UNSAFE_IMAGE_URL_CHARS_RE.test(rawHttpsOrHttp)) {
+    return '';
+  }
+  let candidate = rawHttpsOrHttp;
+  if (candidate.startsWith('http://')) {
+    candidate = `https://${candidate.slice(7)}`;
+  } else if (candidate.startsWith('//')) {
+    candidate = `https:${candidate}`;
+  }
+  if (!candidate.startsWith('https://')) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    if (parsed.port && parsed.port !== '443') return '';
+    if (isBlockedPrivateOrLocalImageHost(parsed.hostname)) return '';
+    const serialized = parsed.toString();
+    if (UNSAFE_IMAGE_URL_CHARS_RE.test(serialized)) return '';
+    return serialized;
+  } catch {
+    return '';
+  }
+}
+
 export function resolveTmdbImageUrl(raw: unknown, size = 'w342'): string {
   const val = String(raw ?? '').trim();
-  if (!val) return '';
+  if (!val || val.length > 700_000) return '';
   const low = val.toLowerCase();
   if (
     low === 'null' ||
@@ -125,21 +207,35 @@ export function resolveTmdbImageUrl(raw: unknown, size = 'w342'): string {
   ) {
     return '';
   }
-  const sz = String(size || 'w342').trim() || 'w342';
-  if (val.startsWith('data:image/')) return val;
+  const rawSz = String(size || 'w342').trim();
+  const sz = SAFE_TMDB_SIZE_RE.test(rawSz) ? rawSz : 'w342';
 
-  const tmdbFull = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#]+)/i);
-  if (tmdbFull) {
-    return `https://image.tmdb.org/t/p/${sz}${tmdbFull[1]}`;
+  if (low.startsWith('data:image/')) {
+    return SAFE_DATA_RASTER_IMAGE_RE.test(val) ? val : '';
   }
-  if (val.startsWith('https://')) return val;
-  if (val.startsWith('http://')) return `https://${val.slice(7)}`;
-  if (val.startsWith('//')) return `https:${val}`;
+  if (UNSAFE_IMAGE_URL_CHARS_RE.test(val)) return '';
+
+  const tmdbFull = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[A-Za-z0-9._/-]+)$/i);
+  if (tmdbFull) {
+    const tmdbPath = tmdbFull[1];
+    if (tmdbPath.includes('..') || tmdbPath.includes('//')) return '';
+    return `https://image.tmdb.org/t/p/${sz}${tmdbPath}`;
+  }
+  if (low.startsWith('https://') || low.startsWith('http://') || val.startsWith('//')) {
+    return normalizeSafePublicHttpsImageUrl(val);
+  }
 
   const stripped = val.replace(/^\/?t\/p\/(?:w\d+|h\d+|original)\/?/i, '');
   if (!stripped || /^[a-z][a-z0-9+.-]*:/i.test(stripped)) return '';
   const cleanPath = stripped.startsWith('/') ? stripped : `/${stripped}`;
-  if (cleanPath.length < 4 || /\s/.test(cleanPath)) return '';
+  if (
+    cleanPath.length < 4 ||
+    cleanPath.includes('..') ||
+    cleanPath.includes('//') ||
+    !SAFE_TMDB_REL_PATH_RE.test(cleanPath)
+  ) {
+    return '';
+  }
   return `https://image.tmdb.org/t/p/${sz}${cleanPath}`;
 }
 

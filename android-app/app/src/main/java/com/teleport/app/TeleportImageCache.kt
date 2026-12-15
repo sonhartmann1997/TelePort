@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -38,6 +39,7 @@ object TeleportImageCache {
     private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache
     private const val MAX_TV_MEMORY_CACHE_BYTES = 20 * 1024 * 1024 // 20 MB hard ceiling on 1-GB sticks
     private const val MAX_WEBVIEW_IMAGE_BYTES = 8 * 1024 * 1024 // 8 MB per poster/backdrop cap
+    private const val MAX_WEBVIEW_META_BYTES = 256L
     private val ALLOWED_RASTER_IMAGE_MIMES = setOf(
         "image/jpeg",
         "image/png",
@@ -45,9 +47,16 @@ object TeleportImageCache {
         "image/avif",
         "image/gif"
     )
+    private val TMDB_SIZE_SEGMENT_REGEX = Regex("^(?:w\\d+|h\\d+|original)$", RegexOption.IGNORE_CASE)
     private val TMDB_SIZE_URL_REGEX = Regex("^https?://image\\.tmdb\\.org/t/p/(?:w\\d+|h\\d+|original)(/[^\\s\"'<>?#()\\\\]+)", RegexOption.IGNORE_CASE)
     private val SCHEME_PREFIX_REGEX = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
     private val SAFE_RASTER_DATA_URI_REGEX = Regex("^data:image/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$", RegexOption.IGNORE_CASE)
+    private val RFC1918_172_REGEX = Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")
+    private val CGNAT_100_REGEX = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\..*")
+    private val IPV6_ULA_REGEX = Regex("^f[cd][0-9a-f]{2}:.*")
+    private val IPV4_MAPPED_172_REGEX = Regex("^::ffff:172\\.(1[6-9]|2\\d|3[0-1])\\..*")
+    private val IPV4_MAPPED_HEX_10_REGEX = Regex("^::ffff:0?a[0-9a-f]{2}:.*")
+    private val IPV4_MAPPED_HEX_172_REGEX = Regex("^::ffff:ac1[0-9a-f]:.*")
 
     fun isAllowedTmdbImageUrl(urlString: String?): Boolean {
         if (urlString.isNullOrBlank() || hasUnsafeUrlCharacters(urlString)) return false
@@ -64,6 +73,44 @@ object TeleportImageCache {
         }
     }
 
+    private fun isBlockedNonPublicImageHost(rawHost: String): Boolean {
+        val cleanHost = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+        if (cleanHost.isEmpty() || !cleanHost.contains(".") && !cleanHost.contains(":")) return true
+        if (cleanHost.endsWith(".")) return true
+        return cleanHost == "localhost" ||
+            cleanHost.endsWith(".localhost") ||
+            cleanHost.endsWith(".local") ||
+            cleanHost.startsWith("127.") ||
+            cleanHost.startsWith("0.") ||
+            cleanHost.startsWith("10.") ||
+            cleanHost.startsWith("169.254.") ||
+            cleanHost.startsWith("192.168.") ||
+            RFC1918_172_REGEX.matches(cleanHost) ||
+            CGNAT_100_REGEX.matches(cleanHost) ||
+            cleanHost == "::" ||
+            cleanHost == "::0" ||
+            cleanHost == "::1" ||
+            cleanHost == "0:0:0:0:0:0:0:0" ||
+            cleanHost == "0:0:0:0:0:0:0:1" ||
+            cleanHost.startsWith("fe8") ||
+            cleanHost.startsWith("fe9") ||
+            cleanHost.startsWith("fea") ||
+            cleanHost.startsWith("feb") ||
+            IPV6_ULA_REGEX.matches(cleanHost) ||
+            cleanHost.startsWith("::ffff:127.") ||
+            cleanHost.startsWith("::ffff:0.") ||
+            cleanHost.startsWith("::ffff:10.") ||
+            cleanHost.startsWith("::ffff:169.254.") ||
+            cleanHost.startsWith("::ffff:192.168.") ||
+            IPV4_MAPPED_172_REGEX.matches(cleanHost) ||
+            cleanHost.startsWith("::ffff:7f") ||
+            cleanHost.startsWith("::ffff:a9fe:") ||
+            cleanHost.startsWith("::ffff:c0a8:") ||
+            cleanHost.startsWith("::ffff:0:") ||
+            IPV4_MAPPED_HEX_10_REGEX.matches(cleanHost) ||
+            IPV4_MAPPED_HEX_172_REGEX.matches(cleanHost)
+    }
+
     private fun isValidHttpsImageUrl(urlString: String): Boolean {
         return try {
             val uri = java.net.URI(urlString)
@@ -72,7 +119,9 @@ object TeleportImageCache {
             scheme == "https" &&
                 host.isNotEmpty() &&
                 host.contains(".") &&
-                uri.rawUserInfo.isNullOrEmpty()
+                uri.rawUserInfo.isNullOrEmpty() &&
+                (uri.port == -1 || uri.port == 443) &&
+                !isBlockedNonPublicImageHost(host)
         } catch (_e: Exception) {
             false
         }
@@ -107,12 +156,14 @@ object TeleportImageCache {
             return ""
         }
         if (hasUnsafeUrlCharacters(trimmed)) return ""
-        val cleanSize = size.trim().ifEmpty { "w342" }
+        val rawSize = size.trim()
+        val cleanSize = if (TMDB_SIZE_SEGMENT_REGEX.matches(rawSize)) rawSize.lowercase() else "w342"
 
         // Rewrite full TMDB URLs to enforce memory-friendly target size (e.g. w342 in grids, never original)
         val tmdbMatch = TMDB_SIZE_URL_REGEX.find(trimmed)
         if (tmdbMatch != null) {
             val cleanPath = tmdbMatch.groupValues[1]
+            if (cleanPath.contains("..") || cleanPath.contains("//")) return ""
             return "https://image.tmdb.org/t/p/$cleanSize$cleanPath"
         }
 
@@ -136,7 +187,13 @@ object TeleportImageCache {
         if (stripped.isEmpty()) return ""
         if (SCHEME_PREFIX_REGEX.containsMatchIn(stripped)) return ""
         val cleanPath = if (stripped.startsWith("/")) stripped else "/$stripped"
-        if (cleanPath.length < 4 || cleanPath.contains(" ")) return ""
+        if (cleanPath.length < 4 ||
+            cleanPath.contains(" ") ||
+            cleanPath.contains("..") ||
+            cleanPath.contains("//") ||
+            cleanPath.contains('?') ||
+            cleanPath.contains('#')
+        ) return ""
         return "https://image.tmdb.org/t/p/$cleanSize$cleanPath"
     }
 
@@ -173,6 +230,12 @@ object TeleportImageCache {
     val noReferrerInterceptor = Interceptor { chain ->
         val original = chain.request()
         val host = original.url.host.lowercase()
+        if (original.url.scheme.lowercase() != "https" ||
+            original.url.port != 443 ||
+            isBlockedNonPublicImageHost(host)
+        ) {
+            throw IOException("Blocked non-public or non-HTTPS image request host")
+        }
         val builder = original.newBuilder()
             .removeHeader("Referer")
             .removeHeader("referer")
@@ -306,7 +369,12 @@ object TeleportImageCache {
                     val bytes = dataFile.readBytes()
                     if (bytes.isNotEmpty()) {
                         val storedMime = try {
-                            snapshot.metadata.toFile().readText(Charsets.UTF_8).trim().lowercase()
+                            val metaFile = snapshot.metadata.toFile()
+                            if (metaFile.length() in 1L..MAX_WEBVIEW_META_BYTES) {
+                                metaFile.readText(Charsets.UTF_8).trim().lowercase()
+                            } else {
+                                ""
+                            }
                         } catch (_e: Exception) {
                             ""
                         }

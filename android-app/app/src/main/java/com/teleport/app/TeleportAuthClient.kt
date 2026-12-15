@@ -1,6 +1,7 @@
 package com.teleport.app
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -12,12 +13,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.Arrays
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -51,6 +55,33 @@ class TeleportAuthClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MB hard cap to prevent Fire TV OOM
+
+        fun readBoundedResponseBody(
+            body: ResponseBody?,
+            maxBytes: Int = MAX_API_RESPONSE_BYTES
+        ): String {
+            if (body == null) return ""
+            val declaredLen = body.contentLength()
+            if (declaredLen > maxBytes.toLong()) {
+                throw IOException("HTTP-Antwort überschreitet das Limit von $maxBytes Bytes (Content-Length=$declaredLen).")
+            }
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            body.byteStream().use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw IOException("HTTP-Antwort überschreitet das Limit von $maxBytes Bytes.")
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
 
         /**
          * Builds an SSLSocketFactory + composite X509TrustManager that trusts both the device's
@@ -287,6 +318,11 @@ class TeleportAuthClient(
      * Ensures clock offset is synced, signs `"TP_ENC_BIND:" + device_id + ":" + device_enc_pub_key`
      * with the device's Ed25519 key, and registers a short-lived pairing session.
      */
+    private fun zeroizeIdentityKeys(identity: TeleportKeystoreVault.DeviceIdentity) {
+        Arrays.fill(identity.ed25519PrivateKey, 0.toByte())
+        Arrays.fill(identity.x25519PrivateKey, 0.toByte())
+    }
+
     suspend fun startPairing(
         deviceName: String = defaultDeviceName(),
         serverUrl: String? = null
@@ -294,39 +330,43 @@ class TeleportAuthClient(
         syncServerClockOffset(serverUrl = serverUrl, force = false)
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
-        val encKeySigB64u = TeleportCrypto.signDeviceEncKeyBinding(
-            ed25519PrivateKey32 = identity.ed25519PrivateKey,
-            deviceId = identity.deviceId,
-            encPubKeyB64u = identity.deviceEncPubKeyB64u
-        )
+        try {
+            val encKeySigB64u = TeleportCrypto.signDeviceEncKeyBinding(
+                ed25519PrivateKey32 = identity.ed25519PrivateKey,
+                deviceId = identity.deviceId,
+                encPubKeyB64u = identity.deviceEncPubKeyB64u
+            )
 
-        val reqJson = JSONObject().apply {
-            put("device_id", identity.deviceId)
-            put("platform", contractPlatformValue())
-            put("device_name", deviceName.trim().ifEmpty { defaultDeviceName() })
-            put("device_pubkey_b64u", identity.devicePubkeyB64u)
-            put("device_enc_pub_key", identity.deviceEncPubKeyB64u)
-            put("enc_key_sig_b64u", encKeySigB64u)
-        }
+            val reqJson = JSONObject().apply {
+                put("device_id", identity.deviceId)
+                put("platform", contractPlatformValue())
+                put("device_name", deviceName.trim().ifEmpty { defaultDeviceName() })
+                put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                put("device_enc_pub_key", identity.deviceEncPubKeyB64u)
+                put("enc_key_sig_b64u", encKeySigB64u)
+            }
 
-        val resp = executeJsonPostWithClockRetry(
-            url = "$origin/api/v1/pairing/start",
-            payload = reqJson,
-            bearerToken = null,
-            serverUrl = serverUrl
-        )
-        if (!resp.isSuccessful || resp.json == null) {
-            throw IOException("Pairing-Start fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+            val resp = executeJsonPostWithClockRetry(
+                url = "$origin/api/v1/pairing/start",
+                payload = reqJson,
+                bearerToken = null,
+                serverUrl = serverUrl
+            )
+            if (!resp.isSuccessful || resp.json == null) {
+                throw IOException("Pairing-Start fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+            }
+            val pairingCode = resp.json.getString("pairing_code").trim().uppercase()
+            val expiresAt = resp.json.optLong("expires_at", adjustedCurrentTimeMillis() + 120_000L)
+            val ttlSeconds = resp.json.optInt("ttl_seconds", 120)
+            PairingStartResponse(
+                pairingCode = pairingCode,
+                deviceId = identity.deviceId,
+                expiresAt = expiresAt,
+                ttlSeconds = ttlSeconds
+            )
+        } finally {
+            zeroizeIdentityKeys(identity)
         }
-        val pairingCode = resp.json.getString("pairing_code").trim().uppercase()
-        val expiresAt = resp.json.optLong("expires_at", adjustedCurrentTimeMillis() + 120_000L)
-        val ttlSeconds = resp.json.optInt("ttl_seconds", 120)
-        PairingStartResponse(
-            pairingCode = pairingCode,
-            deviceId = identity.deviceId,
-            expiresAt = expiresAt,
-            ttlSeconds = ttlSeconds
-        )
     }
 
     /**
@@ -345,133 +385,144 @@ class TeleportAuthClient(
         syncServerClockOffset(serverUrl = serverUrl, force = false)
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
-        val cleanCode = pairingCode.trim().uppercase()
+        try {
+            val cleanCode = pairingCode.trim().uppercase()
 
-        val buildPollPayload: () -> JSONObject = {
-            val pollTs = adjustedCurrentTimeMillis()
-            val pollSigB64u = TeleportCrypto.signEd25519B64u(
-                privateKey32 = identity.ed25519PrivateKey,
-                message = "TP_PAIR_POLL:$cleanCode:${identity.deviceId}:$pollTs".toByteArray(Charsets.UTF_8)
+            val buildPollPayload: () -> JSONObject = {
+                val pollTs = adjustedCurrentTimeMillis()
+                val pollSigB64u = TeleportCrypto.signEd25519B64u(
+                    privateKey32 = identity.ed25519PrivateKey,
+                    message = "TP_PAIR_POLL:$cleanCode:${identity.deviceId}:$pollTs".toByteArray(Charsets.UTF_8)
+                )
+                JSONObject().apply {
+                    put("pairing_code", cleanCode)
+                    put("device_id", identity.deviceId)
+                    put("poll_ts", pollTs)
+                    put("poll_sig_b64u", pollSigB64u)
+                }
+            }
+
+            val resp = executeJsonPostWithClockRetry(
+                url = "$origin/api/v1/pairing/poll",
+                payloadBuilder = buildPollPayload,
+                bearerToken = null,
+                serverUrl = serverUrl
             )
-            JSONObject().apply {
-                put("pairing_code", cleanCode)
-                put("device_id", identity.deviceId)
-                put("poll_ts", pollTs)
-                put("poll_sig_b64u", pollSigB64u)
+
+            if (resp.statusCode == 404 || resp.statusCode == 410) {
+                return@withContext PairingPollState.Expired
             }
-        }
-
-        val resp = executeJsonPostWithClockRetry(
-            url = "$origin/api/v1/pairing/poll",
-            payloadBuilder = buildPollPayload,
-            bearerToken = null,
-            serverUrl = serverUrl
-        )
-
-        if (resp.statusCode == 404 || resp.statusCode == 410) {
-            return@withContext PairingPollState.Expired
-        }
-        if (!resp.isSuccessful || resp.json == null) {
-            throw IOException("Pairing-Poll fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
-        }
-
-        val json = resp.json
-        val status = json.optString("status", "pending").lowercase()
-        val expiresAt = json.optLong("expires_at", 0L)
-
-        when (status) {
-            "pending" -> PairingPollState.Pending(expiresAt = expiresAt)
-
-            "sas_ready" -> {
-                val phoneEncPubB64u = json.getString("phone_enc_pub_key").trim()
-                val phoneEncPubBytes = TeleportCrypto.decodeBase64Url(phoneEncPubB64u)
-                val sasCode = TeleportCrypto.computeSasCode(
-                    myEncPrivateKey32 = identity.x25519PrivateKey,
-                    peerEncPublicKey32 = phoneEncPubBytes,
-                    pairingCode = cleanCode,
-                    deviceEncPubB64u = identity.deviceEncPubKeyB64u,
-                    phoneEncPubB64u = phoneEncPubB64u
-                )
-                PairingPollState.SasReady(
-                    sasCode = sasCode,
-                    phoneEncPubKeyB64u = phoneEncPubB64u,
-                    expiresAt = expiresAt
-                )
+            if (!resp.isSuccessful || resp.json == null) {
+                throw IOException("Pairing-Poll fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
             }
 
-            "approved" -> {
-                val userHash = json.getString("user_hash").trim()
-                val responseDeviceId = json.optString("device_id", identity.deviceId).ifBlank { identity.deviceId }
-                require(responseDeviceId == identity.deviceId) {
-                    "Device-ID mismatch in pairing poll response ($responseDeviceId != ${identity.deviceId})"
-                }
-                val currentKeyVersion = json.optInt("current_key_version", 1)
-                val sessionToken = json.optString("session_token", "").trim()
-                val wrappedUserKeyB64u = json.getString("wrapped_user_key_b64u").trim()
+            val json = resp.json
+            val status = json.optString("status", "pending").lowercase()
+            val expiresAt = json.optLong("expires_at", 0L)
 
-                // Unwrap User-Private-Key with key_slot = "user"
-                val unwrappedUserPrivateKey = TeleportCrypto.unwrapKeyX25519(
-                    wrappedEnvelopeB64u = wrappedUserKeyB64u,
-                    myEncPrivateKey32 = identity.x25519PrivateKey,
-                    userHash = userHash,
-                    deviceId = identity.deviceId,
-                    keySlot = TeleportCrypto.KEY_SLOT_USER
-                )
+            when (status) {
+                "pending" -> PairingPollState.Pending(expiresAt = expiresAt)
 
-                // Unwrap all Live-App-Keys with key_slot = String(kv)
-                val wrappedAppKeysObj = when {
-                    json.optJSONObject("wrapped_app_keys") != null -> json.getJSONObject("wrapped_app_keys")
-                    json.optString("wrapped_app_keys", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys"))
-                    json.optJSONObject("wrapped_app_keys_b64u") != null -> json.getJSONObject("wrapped_app_keys_b64u")
-                    json.optString("wrapped_app_keys_b64u", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys_b64u"))
-                    else -> throw IllegalStateException("approved poll response missing wrapped_app_keys")
+                "sas_ready" -> {
+                    val phoneEncPubB64u = json.getString("phone_enc_pub_key").trim()
+                    val phoneEncPubBytes = TeleportCrypto.decodeBase64Url(phoneEncPubB64u)
+                    val sasCode = TeleportCrypto.computeSasCode(
+                        myEncPrivateKey32 = identity.x25519PrivateKey,
+                        peerEncPublicKey32 = phoneEncPubBytes,
+                        pairingCode = cleanCode,
+                        deviceEncPubB64u = identity.deviceEncPubKeyB64u,
+                        phoneEncPubB64u = phoneEncPubB64u
+                    )
+                    PairingPollState.SasReady(
+                        sasCode = sasCode,
+                        phoneEncPubKeyB64u = phoneEncPubB64u,
+                        expiresAt = expiresAt
+                    )
                 }
 
-                val unwrappedAppKeys = unwrapAppKeysMap(
-                    wrappedAppKeysObj = wrappedAppKeysObj,
-                    myEncPrivateKey32 = identity.x25519PrivateKey,
-                    userHash = userHash,
-                    deviceId = identity.deviceId
-                )
-                require(unwrappedAppKeys.isNotEmpty()) {
-                    "No valid Live-App-Keys found in approved pairing response"
+                "approved" -> {
+                    val userHash = json.getString("user_hash").trim()
+                    val responseDeviceId = json.optString("device_id", identity.deviceId).ifBlank { identity.deviceId }
+                    require(responseDeviceId == identity.deviceId) {
+                        "Device-ID mismatch in pairing poll response ($responseDeviceId != ${identity.deviceId})"
+                    }
+                    val currentKeyVersion = json.optInt("current_key_version", 1)
+                    val sessionToken = json.optString("session_token", "").trim()
+                    val wrappedUserKeyB64u = json.getString("wrapped_user_key_b64u").trim()
+
+                    // Unwrap User-Private-Key with key_slot = "user"
+                    val unwrappedUserPrivateKey = TeleportCrypto.unwrapKeyX25519(
+                        wrappedEnvelopeB64u = wrappedUserKeyB64u,
+                        myEncPrivateKey32 = identity.x25519PrivateKey,
+                        userHash = userHash,
+                        deviceId = identity.deviceId,
+                        keySlot = TeleportCrypto.KEY_SLOT_USER
+                    )
+                    var unwrappedAppKeys: Map<Int, ByteArray> = emptyMap()
+                    val unwrappedVersions: Set<Int>
+                    try {
+                        // Unwrap all Live-App-Keys with key_slot = String(kv)
+                        val wrappedAppKeysObj = when {
+                            json.optJSONObject("wrapped_app_keys") != null -> json.getJSONObject("wrapped_app_keys")
+                            json.optString("wrapped_app_keys", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys"))
+                            json.optJSONObject("wrapped_app_keys_b64u") != null -> json.getJSONObject("wrapped_app_keys_b64u")
+                            json.optString("wrapped_app_keys_b64u", "").isNotBlank() -> JSONObject(json.getString("wrapped_app_keys_b64u"))
+                            else -> throw IllegalStateException("approved poll response missing wrapped_app_keys")
+                        }
+
+                        unwrappedAppKeys = unwrapAppKeysMap(
+                            wrappedAppKeysObj = wrappedAppKeysObj,
+                            myEncPrivateKey32 = identity.x25519PrivateKey,
+                            userHash = userHash,
+                            deviceId = identity.deviceId
+                        )
+                        require(unwrappedAppKeys.isNotEmpty()) {
+                            "No valid Live-App-Keys found in approved pairing response"
+                        }
+                        unwrappedVersions = unwrappedAppKeys.keys.toSet()
+
+                        keystoreVault.saveApprovedPairingMaterial(
+                            userHash = userHash,
+                            sessionToken = sessionToken.ifEmpty { null },
+                            currentKeyVersion = currentKeyVersion,
+                            unwrappedAppKeys = unwrappedAppKeys,
+                            unwrappedUserPrivateKey = unwrappedUserPrivateKey
+                        )
+                    } finally {
+                        Arrays.fill(unwrappedUserPrivateKey, 0.toByte())
+                        unwrappedAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                    }
+
+                    // If session_token was not embedded in /poll, immediately obtain one via Ed25519 challenge-response
+                    val finalSessionToken = if (sessionToken.isNotEmpty()) {
+                        sessionToken
+                    } else {
+                        authenticateWithEd25519Challenge(serverUrl = serverUrl).sessionToken
+                    }
+
+                    // Best-effort TOFU config sync (`GET /api/tma/vault/config`) — NEVER swallow TOFU/rollback SecurityException
+                    try {
+                        fetchAndPinTofuVaultConfig(serverUrl = serverUrl)
+                    } catch (se: SecurityException) {
+                        throw se
+                    } catch (_e: Exception) {
+                        // Transient network failure: may be fetched lazily before TDLib starts
+                    }
+
+                    PairingPollState.Approved(
+                        userHash = userHash,
+                        deviceId = identity.deviceId,
+                        currentKeyVersion = currentKeyVersion,
+                        sessionToken = finalSessionToken,
+                        unwrappedAppKeyVersions = unwrappedVersions
+                    )
                 }
 
-                keystoreVault.saveApprovedPairingMaterial(
-                    userHash = userHash,
-                    sessionToken = sessionToken.ifEmpty { null },
-                    currentKeyVersion = currentKeyVersion,
-                    unwrappedAppKeys = unwrappedAppKeys,
-                    unwrappedUserPrivateKey = unwrappedUserPrivateKey
-                )
-
-                // If session_token was not embedded in /poll, immediately obtain one via Ed25519 challenge-response
-                val finalSessionToken = if (sessionToken.isNotEmpty()) {
-                    sessionToken
-                } else {
-                    authenticateWithEd25519Challenge(serverUrl = serverUrl).sessionToken
-                }
-
-                // Best-effort TOFU config sync (`GET /api/tma/vault/config`) — NEVER swallow TOFU/rollback SecurityException
-                try {
-                    fetchAndPinTofuVaultConfig(serverUrl = serverUrl)
-                } catch (se: SecurityException) {
-                    throw se
-                } catch (_e: Exception) {
-                    // Transient network failure: may be fetched lazily before TDLib starts
-                }
-
-                PairingPollState.Approved(
-                    userHash = userHash,
-                    deviceId = identity.deviceId,
-                    currentKeyVersion = currentKeyVersion,
-                    sessionToken = finalSessionToken,
-                    unwrappedAppKeyVersions = unwrappedAppKeys.keys
-                )
+                "expired" -> PairingPollState.Expired
+                else -> throw IOException("Unbekannter Pairing-Status: $status")
             }
-
-            "expired" -> PairingPollState.Expired
-            else -> throw IOException("Unbekannter Pairing-Status: $status")
+        } finally {
+            zeroizeIdentityKeys(identity)
         }
     }
 
@@ -482,25 +533,32 @@ class TeleportAuthClient(
         deviceId: String
     ): Map<Int, ByteArray> {
         val unwrapped = mutableMapOf<Int, ByteArray>()
-        val keysIter = wrappedAppKeysObj.keys()
-        while (keysIter.hasNext()) {
-            val keySlotStr = keysIter.next().trim()
-            val kv = keySlotStr.toIntOrNull() ?: continue
-            val wrappedB64u = wrappedAppKeysObj.optString(keySlotStr, "").trim()
-            if (wrappedB64u.isEmpty()) continue
-            val rawAppKey = TeleportCrypto.unwrapKeyX25519(
-                wrappedEnvelopeB64u = wrappedB64u,
-                myEncPrivateKey32 = myEncPrivateKey32,
-                userHash = userHash,
-                deviceId = deviceId,
-                keySlot = kv.toString()
-            )
-            require(rawAppKey.size == TeleportCrypto.KEY_BYTES_256) {
-                "Unwrapped Live-App-Key v$kv has invalid length: ${rawAppKey.size}"
+        try {
+            val keysIter = wrappedAppKeysObj.keys()
+            while (keysIter.hasNext()) {
+                val keySlotStr = keysIter.next().trim()
+                val kv = keySlotStr.toIntOrNull() ?: continue
+                val wrappedB64u = wrappedAppKeysObj.optString(keySlotStr, "").trim()
+                if (wrappedB64u.isEmpty()) continue
+                val rawAppKey = TeleportCrypto.unwrapKeyX25519(
+                    wrappedEnvelopeB64u = wrappedB64u,
+                    myEncPrivateKey32 = myEncPrivateKey32,
+                    userHash = userHash,
+                    deviceId = deviceId,
+                    keySlot = kv.toString()
+                )
+                if (rawAppKey.size != TeleportCrypto.KEY_BYTES_256) {
+                    Arrays.fill(rawAppKey, 0.toByte())
+                    throw IllegalArgumentException("Unwrapped Live-App-Key v$kv has invalid length: ${rawAppKey.size}")
+                }
+                unwrapped.put(kv, rawAppKey)?.let { Arrays.fill(it, 0.toByte()) }
             }
-            unwrapped[kv] = rawAppKey
+            return unwrapped
+        } catch (err: Throwable) {
+            unwrapped.values.forEach { Arrays.fill(it, 0.toByte()) }
+            unwrapped.clear()
+            throw err
         }
-        return unwrapped
     }
 
     // =========================================================================
@@ -530,80 +588,88 @@ class TeleportAuthClient(
     private suspend fun performChallengeVerifyOnce(serverUrl: String?): ApkAuthVerifyResult {
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
-        val userHash = keystoreVault.getUserHash()
-            ?: throw IllegalStateException("Gerät ist noch nicht gekoppelt (user_hash fehlt).")
+        try {
+            val userHash = keystoreVault.getUserHash()
+                ?: throw IllegalStateException("Gerät ist noch nicht gekoppelt (user_hash fehlt).")
 
-        val challengeReq = JSONObject().apply {
-            put("device_id", identity.deviceId)
-            put("user_hash", userHash)
-            put("timestamp_ms", adjustedCurrentTimeMillis())
-        }
-        val challengeResp = executeRawJsonPost(
-            url = "$origin/api/v1/auth/apk/challenge",
-            payload = challengeReq,
-            bearerToken = null
-        )
-        if (challengeResp.statusCode == 401) {
-            throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/challenge")
-        }
-        if (!challengeResp.isSuccessful || challengeResp.json == null) {
-            throw IOException("Challenge-Anfrage fehlgeschlagen (HTTP ${challengeResp.statusCode}): ${challengeResp.bodyText}")
-        }
-
-        val challengeToken = challengeResp.json.getString("challenge_token").trim()
-        val signatureB64u = TeleportCrypto.signApkChallenge(
-            ed25519PrivateKey32 = identity.ed25519PrivateKey,
-            challengeToken = challengeToken
-        )
-
-        val verifyReq = JSONObject().apply {
-            put("device_id", identity.deviceId)
-            put("user_hash", userHash)
-            put("challenge_token", challengeToken)
-            put("signature_b64u", signatureB64u)
-            put("timestamp_ms", adjustedCurrentTimeMillis())
-        }
-        val verifyResp = executeRawJsonPost(
-            url = "$origin/api/v1/auth/apk/verify",
-            payload = verifyReq,
-            bearerToken = null
-        )
-        if (verifyResp.statusCode == 401) {
-            throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/verify")
-        }
-        if (!verifyResp.isSuccessful || verifyResp.json == null) {
-            throw IOException("Challenge-Verify fehlgeschlagen (HTTP ${verifyResp.statusCode}): ${verifyResp.bodyText}")
-        }
-
-        val vJson = verifyResp.json
-        val sessionToken = vJson.getString("session_token").trim()
-        val currentKv = vJson.optInt("current_key_version", keystoreVault.getCurrentKeyVersion())
-        if (vJson.has("current_key_version") && currentKv >= 1) {
-            keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
-        }
-        val dbEpochId = vJson.optString("db_epoch_id", "").ifBlank { null }
-
-        // If /verify also includes updated wrapped_app_keys, unwrap and store them immediately
-        val wrappedAppKeysObj = vJson.optJSONObject("wrapped_app_keys")
-            ?: vJson.optJSONObject("wrapped_app_keys_b64u")
-        if (wrappedAppKeysObj != null) {
-            val unwrapped = unwrapAppKeysMap(
-                wrappedAppKeysObj = wrappedAppKeysObj,
-                myEncPrivateKey32 = identity.x25519PrivateKey,
-                userHash = userHash,
-                deviceId = identity.deviceId
-            )
-            if (unwrapped.isNotEmpty()) {
-                keystoreVault.saveLiveAppKeys(unwrapped, currentKv)
+            val challengeReq = JSONObject().apply {
+                put("device_id", identity.deviceId)
+                put("user_hash", userHash)
+                put("timestamp_ms", adjustedCurrentTimeMillis())
             }
-        }
+            val challengeResp = executeRawJsonPost(
+                url = "$origin/api/v1/auth/apk/challenge",
+                payload = challengeReq,
+                bearerToken = null
+            )
+            if (challengeResp.statusCode == 401) {
+                throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/challenge")
+            }
+            if (!challengeResp.isSuccessful || challengeResp.json == null) {
+                throw IOException("Challenge-Anfrage fehlgeschlagen (HTTP ${challengeResp.statusCode}): ${challengeResp.bodyText}")
+            }
 
-        keystoreVault.updateSessionToken(sessionToken, dbEpochId)
-        return ApkAuthVerifyResult(
-            sessionToken = sessionToken,
-            userHash = userHash,
-            currentKeyVersion = currentKv
-        )
+            val challengeToken = challengeResp.json.getString("challenge_token").trim()
+            val signatureB64u = TeleportCrypto.signApkChallenge(
+                ed25519PrivateKey32 = identity.ed25519PrivateKey,
+                challengeToken = challengeToken
+            )
+
+            val verifyReq = JSONObject().apply {
+                put("device_id", identity.deviceId)
+                put("user_hash", userHash)
+                put("challenge_token", challengeToken)
+                put("signature_b64u", signatureB64u)
+                put("timestamp_ms", adjustedCurrentTimeMillis())
+            }
+            val verifyResp = executeRawJsonPost(
+                url = "$origin/api/v1/auth/apk/verify",
+                payload = verifyReq,
+                bearerToken = null
+            )
+            if (verifyResp.statusCode == 401) {
+                throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/verify")
+            }
+            if (!verifyResp.isSuccessful || verifyResp.json == null) {
+                throw IOException("Challenge-Verify fehlgeschlagen (HTTP ${verifyResp.statusCode}): ${verifyResp.bodyText}")
+            }
+
+            val vJson = verifyResp.json
+            val sessionToken = vJson.getString("session_token").trim()
+            val currentKv = vJson.optInt("current_key_version", keystoreVault.getCurrentKeyVersion())
+            if (vJson.has("current_key_version") && currentKv >= 1) {
+                keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
+            }
+            val dbEpochId = vJson.optString("db_epoch_id", "").ifBlank { null }
+
+            // If /verify also includes updated wrapped_app_keys, unwrap and store them immediately
+            val wrappedAppKeysObj = vJson.optJSONObject("wrapped_app_keys")
+                ?: vJson.optJSONObject("wrapped_app_keys_b64u")
+            if (wrappedAppKeysObj != null) {
+                val unwrapped = unwrapAppKeysMap(
+                    wrappedAppKeysObj = wrappedAppKeysObj,
+                    myEncPrivateKey32 = identity.x25519PrivateKey,
+                    userHash = userHash,
+                    deviceId = identity.deviceId
+                )
+                try {
+                    if (unwrapped.isNotEmpty()) {
+                        keystoreVault.saveLiveAppKeys(unwrapped, currentKv)
+                    }
+                } finally {
+                    unwrapped.values.forEach { Arrays.fill(it, 0.toByte()) }
+                }
+            }
+
+            keystoreVault.updateSessionToken(sessionToken, dbEpochId)
+            return ApkAuthVerifyResult(
+                sessionToken = sessionToken,
+                userHash = userHash,
+                currentKeyVersion = currentKv
+            )
+        } finally {
+            zeroizeIdentityKeys(identity)
+        }
     }
 
     // =========================================================================
@@ -795,33 +861,37 @@ class TeleportAuthClient(
 
     private fun buildOfflineFallbackTdLibConfig(): TdLibDynamicConfig? {
         val cached = keystoreVault.getSnapshot()
-        val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
-        val validServerApiId = cached.serverApiId.takeIf { TeleportKeystoreVault.isValidTgApiId(it) }
-        val validServerApiHash = TeleportKeystoreVault.normalizeValidTgApiHash(cached.serverApiHash)
-        val serverConfigured = validServerApiId != null && validServerApiHash != null
+        try {
+            val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+            val validServerApiId = cached.serverApiId.takeIf { TeleportKeystoreVault.isValidTgApiId(it) }
+            val validServerApiHash = TeleportKeystoreVault.normalizeValidTgApiHash(cached.serverApiHash)
+            val serverConfigured = validServerApiId != null && validServerApiHash != null
 
-        val effectiveApiId = resolved?.apiId ?: if (serverConfigured) validServerApiId else null
-        val effectiveApiHash = resolved?.apiHash ?: if (serverConfigured) validServerApiHash else null
-        val credentialSource = resolved?.source ?: if (serverConfigured) {
-            TeleportKeystoreVault.TdLibCredentialSource.SERVER
-        } else {
-            null
+            val effectiveApiId = resolved?.apiId ?: if (serverConfigured) validServerApiId else null
+            val effectiveApiHash = resolved?.apiHash ?: if (serverConfigured) validServerApiHash else null
+            val credentialSource = resolved?.source ?: if (serverConfigured) {
+                TeleportKeystoreVault.TdLibCredentialSource.SERVER
+            } else {
+                null
+            }
+
+            if (effectiveApiId == null || effectiveApiHash.isNullOrBlank()) {
+                return null
+            }
+
+            return TdLibDynamicConfig(
+                tgApiConfigured = serverConfigured,
+                serverApiId = if (serverConfigured) validServerApiId else null,
+                serverApiHash = if (serverConfigured) validServerApiHash else null,
+                effectiveApiId = effectiveApiId,
+                effectiveApiHash = effectiveApiHash,
+                credentialSource = credentialSource,
+                activeBotUsername = readCachedBotUsernameOrNull(),
+                beaconChatId = cached.beaconChatId
+            )
+        } finally {
+            cached.zeroizeSensitiveCopies()
         }
-
-        if (effectiveApiId == null || effectiveApiHash.isNullOrBlank()) {
-            return null
-        }
-
-        return TdLibDynamicConfig(
-            tgApiConfigured = serverConfigured,
-            serverApiId = if (serverConfigured) validServerApiId else null,
-            serverApiHash = if (serverConfigured) validServerApiHash else null,
-            effectiveApiId = effectiveApiId,
-            effectiveApiHash = effectiveApiHash,
-            credentialSource = credentialSource,
-            activeBotUsername = readCachedBotUsernameOrNull(),
-            beaconChatId = cached.beaconChatId
-        )
     }
 
     /**
@@ -837,11 +907,16 @@ class TeleportAuthClient(
         require(tgUserId > 0L) { "tgUserId must be positive" }
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val deviceId = try {
+            identity.deviceId
+        } finally {
+            identity.zeroizeSensitiveCopies()
+        }
         val payload = JSONObject().apply {
             put("delivery_tg_id", tgUserId.toString())
             put("tg_user_id", tgUserId.toString())
             put("delivery_tg_user_id", tgUserId.toString())
-            put("device_id", identity.deviceId)
+            put("device_id", deviceId)
         }
         executeAuthenticatedRequestWithAutoRetry(
             method = "POST",
@@ -864,97 +939,115 @@ class TeleportAuthClient(
     ): Map<Int, ByteArray> = withContext(Dispatchers.IO) {
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
-        val userHash = keystoreVault.getUserHash()
-            ?: throw IllegalStateException("user_hash fehlt für Key-Envelope-Refresh")
-        val token = keystoreVault.getSessionToken() ?: authenticateWithEd25519Challenge(serverUrl).sessionToken
+        try {
+            val userHash = keystoreVault.getUserHash()
+                ?: throw IllegalStateException("user_hash fehlt für Key-Envelope-Refresh")
+            val token = keystoreVault.getSessionToken() ?: authenticateWithEd25519Challenge(serverUrl).sessionToken
 
-        val request = Request.Builder()
-            .url("$origin/api/v1/envelopes/self?device_id=${identity.deviceId}")
-            .get()
-            .header("Accept", "application/json")
-            .header("Authorization", "Bearer $token")
-            .header("X-Device-Id", identity.deviceId)
-            .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
-            .build()
+            val request = Request.Builder()
+                .url("$origin/api/v1/envelopes/self?device_id=${Uri.encode(identity.deviceId)}")
+                .get()
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer $token")
+                .header("X-Device-Id", identity.deviceId)
+                .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
+                .build()
 
-        val rawResp = executeCancellableCall(request)
-        run {
-            recordServerDateHeader(rawResp.dateHeader)
-            val bodyStr = rawResp.bodyText
-            if (rawResp.isSuccessful && bodyStr.isNotBlank()) {
-                val json = JSONObject(bodyStr)
-                val currentKv = json.optInt("current_key_version", 1)
-                if (json.has("current_key_version") && currentKv >= 1) {
-                    keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
-                }
-                val unwrapped = mutableMapOf<Int, ByteArray>()
-
-                val envelopesArray = json.optJSONArray("envelopes")
-                if (envelopesArray != null) {
-                    for (i in 0 until envelopesArray.length()) {
-                        val item = envelopesArray.optJSONObject(i) ?: continue
-                        val kv = item.optInt("key_version", 0)
-                        val wrappedB64u = item.optString("wrapped_app_key_b64u", "").trim()
-                        if (kv >= 1 && wrappedB64u.isNotEmpty()) {
-                            val keyBytes = TeleportCrypto.unwrapKeyX25519(
-                                wrappedEnvelopeB64u = wrappedB64u,
-                                myEncPrivateKey32 = identity.x25519PrivateKey,
-                                userHash = userHash,
-                                deviceId = identity.deviceId,
-                                keySlot = kv.toString()
-                            )
-                            unwrapped[kv] = keyBytes
-                        }
+            val rawResp = executeCancellableCall(request)
+            run {
+                recordServerDateHeader(rawResp.dateHeader)
+                val bodyStr = rawResp.bodyText
+                if (rawResp.isSuccessful && bodyStr.isNotBlank()) {
+                    val json = JSONObject(bodyStr)
+                    val currentKv = json.optInt("current_key_version", 1)
+                    if (json.has("current_key_version") && currentKv >= 1) {
+                        keystoreVault.verifyAndUpdateMonotonicKeyVersion(currentKv)
                     }
-                } else {
-                    val wrappedObj = json.optJSONObject("wrapped_app_keys")
-                        ?: json.optJSONObject("wrapped_app_keys_b64u")
-                        ?: json.optJSONObject("envelopes")
-                    if (wrappedObj != null) {
-                        unwrapped.putAll(
-                            unwrapAppKeysMap(
-                                wrappedAppKeysObj = wrappedObj,
-                                myEncPrivateKey32 = identity.x25519PrivateKey,
-                                userHash = userHash,
-                                deviceId = identity.deviceId
-                            )
-                        )
-                    }
-                }
-
-                val wrappedUserKeyB64u = json.optString("wrapped_user_key_b64u", "").trim()
-                val unwrappedUserPrivateKey = if (wrappedUserKeyB64u.isNotEmpty()) {
+                    val unwrapped = mutableMapOf<Int, ByteArray>()
+                    var unwrappedHandedOff = false
+                    var unwrappedUserPrivateKey: ByteArray? = null
                     try {
-                        TeleportCrypto.unwrapKeyX25519(
-                            wrappedEnvelopeB64u = wrappedUserKeyB64u,
-                            myEncPrivateKey32 = identity.x25519PrivateKey,
-                            userHash = userHash,
-                            deviceId = identity.deviceId,
-                            keySlot = TeleportCrypto.KEY_SLOT_USER
-                        )
-                    } catch (_e: Exception) {
-                        null
-                    }
-                } else {
-                    null
-                }
+                        val envelopesArray = json.optJSONArray("envelopes")
+                        if (envelopesArray != null) {
+                            for (i in 0 until envelopesArray.length()) {
+                                val item = envelopesArray.optJSONObject(i) ?: continue
+                                val kv = item.optInt("key_version", 0)
+                                val wrappedB64u = item.optString("wrapped_app_key_b64u", "").trim()
+                                if (kv >= 1 && wrappedB64u.isNotEmpty()) {
+                                    val keyBytes = TeleportCrypto.unwrapKeyX25519(
+                                        wrappedEnvelopeB64u = wrappedB64u,
+                                        myEncPrivateKey32 = identity.x25519PrivateKey,
+                                        userHash = userHash,
+                                        deviceId = identity.deviceId,
+                                        keySlot = kv.toString()
+                                    )
+                                    if (keyBytes.size != TeleportCrypto.KEY_BYTES_256) {
+                                        Arrays.fill(keyBytes, 0.toByte())
+                                        throw IllegalArgumentException("Unwrapped Live-App-Key v$kv has invalid length: ${keyBytes.size}")
+                                    }
+                                    unwrapped.put(kv, keyBytes)?.let { Arrays.fill(it, 0.toByte()) }
+                                }
+                            }
+                        } else {
+                            val wrappedObj = json.optJSONObject("wrapped_app_keys")
+                                ?: json.optJSONObject("wrapped_app_keys_b64u")
+                                ?: json.optJSONObject("envelopes")
+                            if (wrappedObj != null) {
+                                unwrapped.putAll(
+                                    unwrapAppKeysMap(
+                                        wrappedAppKeysObj = wrappedObj,
+                                        myEncPrivateKey32 = identity.x25519PrivateKey,
+                                        userHash = userHash,
+                                        deviceId = identity.deviceId
+                                    )
+                                )
+                            }
+                        }
 
-                if (unwrapped.isNotEmpty() || unwrappedUserPrivateKey != null) {
-                    keystoreVault.saveLiveAppKeys(
-                        newAppKeys = unwrapped,
-                        currentKeyVersion = currentKv,
-                        unwrappedUserPrivateKey = unwrappedUserPrivateKey
-                    )
-                    if (unwrapped.isNotEmpty()) {
-                        return@withContext unwrapped
+                        val wrappedUserKeyB64u = json.optString("wrapped_user_key_b64u", "").trim()
+                        unwrappedUserPrivateKey = if (wrappedUserKeyB64u.isNotEmpty()) {
+                            try {
+                                TeleportCrypto.unwrapKeyX25519(
+                                    wrappedEnvelopeB64u = wrappedUserKeyB64u,
+                                    myEncPrivateKey32 = identity.x25519PrivateKey,
+                                    userHash = userHash,
+                                    deviceId = identity.deviceId,
+                                    keySlot = TeleportCrypto.KEY_SLOT_USER
+                                )
+                            } catch (_e: Exception) {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+
+                        if (unwrapped.isNotEmpty() || unwrappedUserPrivateKey != null) {
+                            keystoreVault.saveLiveAppKeys(
+                                newAppKeys = unwrapped,
+                                currentKeyVersion = currentKv,
+                                unwrappedUserPrivateKey = unwrappedUserPrivateKey
+                            )
+                            if (unwrapped.isNotEmpty()) {
+                                unwrappedHandedOff = true
+                                return@withContext unwrapped
+                            }
+                        }
+                    } finally {
+                        unwrappedUserPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+                        if (!unwrappedHandedOff) {
+                            unwrapped.values.forEach { Arrays.fill(it, 0.toByte()) }
+                            unwrapped.clear()
+                        }
                     }
                 }
             }
-        }
 
-        // Fallback: re-run Ed25519 challenge-verify which refreshes session + key envelopes
-        authenticateWithEd25519Challenge(serverUrl)
-        keystoreVault.getAllLiveAppKeys()
+            // Fallback: re-run Ed25519 challenge-verify which refreshes session + key envelopes
+            authenticateWithEd25519Challenge(serverUrl)
+            keystoreVault.getAllLiveAppKeys()
+        } finally {
+            zeroizeIdentityKeys(identity)
+        }
     }
 
     /**
@@ -1032,7 +1125,8 @@ class TeleportAuthClient(
         // 1x Auto-Refresh on HTTP 409 KEY_VERSION_STALE
         if (resp.statusCode == 409 && resp.json?.optString("error") == "KEY_VERSION_STALE") {
             val serverCurrentKv = resp.json.optInt("current_key_version", 1)
-            refreshStaleKeyEnvelopes(serverUrl)
+            val refreshed = refreshStaleKeyEnvelopes(serverUrl)
+            refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
             val updatedPayload = onKeyVersionStaleReencrypt?.invoke(serverCurrentKv) ?: payload
             resp = executeRawRequest(method, url, updatedPayload, keystoreVault.getSessionToken(), extraHeaders)
         }
@@ -1084,10 +1178,12 @@ class TeleportAuthClient(
         extraHeaders: Map<String, String> = emptyMap()
     ): ApiResponse {
         val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val deviceId = identity.deviceId
+        zeroizeIdentityKeys(identity)
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .header("X-Device-Id", identity.deviceId)
+            .header("X-Device-Id", deviceId)
             .header("X-Client-Timestamp", adjustedCurrentTimeMillis().toString())
 
         if (!bearerToken.isNullOrBlank()) {
@@ -1162,7 +1258,7 @@ class TeleportAuthClient(
                                 statusCode = resp.code,
                                 isSuccessful = resp.isSuccessful,
                                 dateHeader = resp.header("Date"),
-                                bodyText = resp.body?.string().orEmpty()
+                                bodyText = readBoundedResponseBody(resp.body, MAX_API_RESPONSE_BYTES)
                             )
                             if (resumed.compareAndSet(false, true) && cont.isActive) {
                                 cont.resume(result)

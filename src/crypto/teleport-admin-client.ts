@@ -260,23 +260,31 @@ export class TelePortAdminClient {
       privBytes = kp.privateKeyBytes;
     }
 
-    const pubBytes = deriveEd25519PublicKey(privBytes);
-    const pubB64u = bytesToBase64Url(pubBytes);
+    try {
+      const pubBytes = deriveEd25519PublicKey(privBytes);
+      const pubB64u = bytesToBase64Url(pubBytes);
 
-    const encryptedEnvelopeB64u = await encryptAdminPrivateKeyWithPassphrase(
-      privBytes,
-      passphrase,
-      ADMIN_PBKDF2_ITERATIONS
-    );
+      const encryptedEnvelopeB64u = await encryptAdminPrivateKeyWithPassphrase(
+        privBytes,
+        passphrase,
+        ADMIN_PBKDF2_ITERATIONS
+      );
 
-    await adminIdbSet(ADMIN_ENCRYPTED_KEY_SLOT, encryptedEnvelopeB64u);
-    this.unlockedAdminPrivKeyRam = privBytes;
-    this.unlockedAdminPubKeyB64u = pubB64u;
+      await adminIdbSet(ADMIN_ENCRYPTED_KEY_SLOT, encryptedEnvelopeB64u);
+      if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam !== privBytes) {
+        this.unlockedAdminPrivKeyRam.fill(0);
+      }
+      this.unlockedAdminPrivKeyRam = privBytes;
+      this.unlockedAdminPubKeyB64u = pubB64u;
 
-    return {
-      publicKeyB64u: pubB64u,
-      encryptedEnvelopeB64u,
-    };
+      return {
+        publicKeyB64u: pubB64u,
+        encryptedEnvelopeB64u,
+      };
+    } catch (err) {
+      privBytes.fill(0);
+      throw err;
+    }
   }
 
   public async unlockAdminEd25519KeyFromIdb(passphrase: string): Promise<string> {
@@ -290,22 +298,29 @@ export class TelePortAdminClient {
       passphrase,
       ADMIN_PBKDF2_ITERATIONS
     );
-    const pubBytes = deriveEd25519PublicKey(privBytes);
-    const pubB64u = bytesToBase64Url(pubBytes);
+    try {
+      const pubBytes = deriveEd25519PublicKey(privBytes);
+      const pubB64u = bytesToBase64Url(pubBytes);
 
-    // Verify against TOFU-pinned admin_ed25519_pubkey if present
-    const keyring = this.getKeyring();
-    const pinnedPub = keyring.getPinnedAdminPubKey();
-    if (pinnedPub && pinnedPub !== pubB64u) {
+      // Verify against TOFU-pinned admin_ed25519_pubkey if present
+      const keyring = this.getKeyring();
+      const pinnedPub = keyring.getPinnedAdminPubKey();
+      if (pinnedPub && pinnedPub !== pubB64u) {
+        throw new Error(
+          'Der entsperrte Admin-Private-Key passt nicht zum gepinnten ADMIN_ED25519_PUBLIC_KEY des Workers!'
+        );
+      }
+
+      if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam !== privBytes) {
+        this.unlockedAdminPrivKeyRam.fill(0);
+      }
+      this.unlockedAdminPrivKeyRam = privBytes;
+      this.unlockedAdminPubKeyB64u = pubB64u;
+      return pubB64u;
+    } catch (err) {
       privBytes.fill(0);
-      throw new Error(
-        'Der entsperrte Admin-Private-Key passt nicht zum gepinnten ADMIN_ED25519_PUBLIC_KEY des Workers!'
-      );
+      throw err;
     }
-
-    this.unlockedAdminPrivKeyRam = privBytes;
-    this.unlockedAdminPubKeyB64u = pubB64u;
-    return pubB64u;
   }
 
   public async clearEncryptedAdminKeyFromIdb(): Promise<void> {
@@ -342,12 +357,16 @@ export class TelePortAdminClient {
         ? JSON.stringify(options.bodyObj)
         : '';
 
-    const urlObj = new URL(
-      pathWithQuery,
+    const baseOrigin =
       typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
-        : 'https://teleport.local'
-    );
+        : 'https://teleport.local';
+    const urlObj = new URL(pathWithQuery, baseOrigin);
+    if (urlObj.origin !== baseOrigin) {
+      throw new Error(
+        `Sicherheitsfehler: Signierte Admin-Anfrage an fremden Origin blockiert (${urlObj.origin}).`
+      );
+    }
     const pathnameWithSearch = urlObj.pathname + urlObj.search;
 
     const timestamp = keyring.getServerNowMs();
@@ -389,13 +408,22 @@ export class TelePortAdminClient {
   // --------------------------------------------------------------------------
 
   private async loadTofuPins(): Promise<Record<string, TofuDevicePinRecord>> {
+    const safePins: Record<string, TofuDevicePinRecord> = Object.create(null);
     const raw = await adminIdbGet(ADMIN_TOFU_DIRECTORY_SLOT);
-    if (!raw) return {};
+    if (!raw) return safePins;
     try {
       const parsed = JSON.parse(raw) as Record<string, TofuDevicePinRecord>;
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const k of Object.keys(parsed)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (Object.prototype.hasOwnProperty.call(parsed, k)) {
+            safePins[k] = parsed[k];
+          }
+        }
+      }
+      return safePins;
     } catch (_e) {
-      return {};
+      return safePins;
     }
   }
 
@@ -452,7 +480,9 @@ export class TelePortAdminClient {
       }
 
       const pinKey = `${dev.user_hash}|${dev.device_id}`;
-      const existingPin = pins[pinKey];
+      const existingPin = Object.prototype.hasOwnProperty.call(pins, pinKey)
+        ? pins[pinKey]
+        : undefined;
       if (!existingPin) {
         pins[pinKey] = {
           user_hash: dev.user_hash,
@@ -737,81 +767,85 @@ export class TelePortAdminClient {
     const nextKeyVersion = Math.max(report.current_key_version, keyring.getHighestSeenKeyVersion()) + 1;
     const newLiveAppKeyBytes = randomBytes(32);
 
-    const stagedEnvelopes: Array<{
-      user_hash: string;
-      device_id: string;
-      key_version: number;
-      status: 'staged';
-      wrapped_app_key_b64u: string;
-    }> = [];
+    try {
+      const stagedEnvelopes: Array<{
+        user_hash: string;
+        device_id: string;
+        key_version: number;
+        status: 'staged';
+        wrapped_app_key_b64u: string;
+      }> = [];
 
-    for (const dev of report.verifiedDevices) {
-      const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
-        rawKeyToWrap: newLiveAppKeyBytes,
-        recipientEncPubKey: dev.enc_pub_key,
-        userHash: dev.user_hash,
-        deviceId: dev.device_id,
-        keySlot: String(nextKeyVersion),
+      for (const dev of report.verifiedDevices) {
+        const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+          rawKeyToWrap: newLiveAppKeyBytes,
+          recipientEncPubKey: dev.enc_pub_key,
+          userHash: dev.user_hash,
+          deviceId: dev.device_id,
+          keySlot: String(nextKeyVersion),
+        });
+        stagedEnvelopes.push({
+          user_hash: dev.user_hash,
+          device_id: dev.device_id,
+          key_version: nextKeyVersion,
+          status: 'staged',
+          wrapped_app_key_b64u,
+        });
+      }
+
+      // Phase 1: Stage envelopes for new_key_version across all active (user_hash, device_id)
+      const stageRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
+        method: 'POST',
+        bodyObj: {
+          phase: 'stage',
+          action: 'stage',
+          target_key_version: nextKeyVersion,
+          key_version: nextKeyVersion,
+          envelopes: stagedEnvelopes,
+        },
       });
-      stagedEnvelopes.push({
-        user_hash: dev.user_hash,
-        device_id: dev.device_id,
-        key_version: nextKeyVersion,
-        status: 'staged',
-        wrapped_app_key_b64u,
+      const stageData = (await stageRes.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+      } | null;
+
+      if (!stageRes.ok || !stageData || !stageData.ok) {
+        throw new Error(stageData?.error || 'Phase 1 (Staging) der Key-Rotation fehlgeschlagen.');
+      }
+
+      // Phase 2: Commit rotation atomically (promotes staged -> active and bumps current_key_version)
+      // Persist nextKeyVersion locally ONLY after Phase 2 commit succeeds; persisting earlier would
+      // bump highest_seen_key_version before the server advances and trigger KeyVersionRollbackError on failure.
+      const commitRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
+        method: 'POST',
+        bodyObj: {
+          phase: 'commit',
+          action: 'commit',
+          target_key_version: nextKeyVersion,
+          key_version: nextKeyVersion,
+        },
       });
+      const commitData = (await commitRes.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        current_key_version?: number;
+      } | null;
+
+      if (!commitRes.ok || !commitData || !commitData.ok) {
+        throw new Error(commitData?.error || 'Phase 2 (Commit) der Key-Rotation fehlgeschlagen.');
+      }
+
+      keyring.setMonotonicLiveAppKey(nextKeyVersion, newLiveAppKeyBytes.slice());
+      await keyring.persistToHardwareStorage();
+
+      return {
+        ok: true,
+        new_key_version: Number(commitData.current_key_version || nextKeyVersion),
+        devices_wrapped: stagedEnvelopes.length,
+      };
+    } finally {
+      newLiveAppKeyBytes.fill(0);
     }
-
-    // Phase 1: Stage envelopes for new_key_version across all active (user_hash, device_id)
-    const stageRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
-      method: 'POST',
-      bodyObj: {
-        phase: 'stage',
-        action: 'stage',
-        target_key_version: nextKeyVersion,
-        key_version: nextKeyVersion,
-        envelopes: stagedEnvelopes,
-      },
-    });
-    const stageData = (await stageRes.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-    } | null;
-
-    if (!stageRes.ok || !stageData || !stageData.ok) {
-      throw new Error(stageData?.error || 'Phase 1 (Staging) der Key-Rotation fehlgeschlagen.');
-    }
-
-    // Phase 2: Commit rotation atomically (promotes staged -> active and bumps current_key_version)
-    // Persist nextKeyVersion locally ONLY after Phase 2 commit succeeds; persisting earlier would
-    // bump highest_seen_key_version before the server advances and trigger KeyVersionRollbackError on failure.
-    const commitRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
-      method: 'POST',
-      bodyObj: {
-        phase: 'commit',
-        action: 'commit',
-        target_key_version: nextKeyVersion,
-        key_version: nextKeyVersion,
-      },
-    });
-    const commitData = (await commitRes.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-      current_key_version?: number;
-    } | null;
-
-    if (!commitRes.ok || !commitData || !commitData.ok) {
-      throw new Error(commitData?.error || 'Phase 2 (Commit) der Key-Rotation fehlgeschlagen.');
-    }
-
-    keyring.setMonotonicLiveAppKey(nextKeyVersion, newLiveAppKeyBytes);
-    await keyring.persistToHardwareStorage();
-
-    return {
-      ok: true,
-      new_key_version: Number(commitData.current_key_version || nextKeyVersion),
-      devices_wrapped: stagedEnvelopes.length,
-    };
   }
 }
 

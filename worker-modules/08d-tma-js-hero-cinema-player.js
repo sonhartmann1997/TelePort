@@ -452,6 +452,19 @@
           "&start=" + Math.max(0, Math.floor(Number(startSeconds || 0)));
       }
 
+      function getYoutubeEmbedTargetOriginClient(frameEl) {
+        try {
+          const src = frameEl && (frameEl.getAttribute ? frameEl.getAttribute("src") : frameEl.src);
+          if (src) {
+            const orig = new URL(String(src)).origin;
+            if (orig === "https://www.youtube-nocookie.com" || orig === "https://www.youtube.com") {
+              return orig;
+            }
+          }
+        } catch (_e) {}
+        return "https://www.youtube-nocookie.com";
+      }
+
       const youtubeSubtitleRetryTimers = new WeakMap();
       let youtubeSubtitleApplySeq = 0;
 
@@ -647,7 +660,7 @@
             const frame = document.getElementById("heroBgVideoIframe");
             if (frame && frame.contentWindow) {
               try {
-                frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*");
+                frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), getYoutubeEmbedTargetOriginClient(frame));
               } catch (_pe) {}
             }
           }
@@ -664,7 +677,7 @@
             args: args,
             id: 1,
             channel: "widget"
-          }), "*");
+          }), getYoutubeEmbedTargetOriginClient(frame));
         } catch (_e) {}
       }
 
@@ -1227,17 +1240,18 @@
             return;
           }
           try {
-            frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onStateChange"], id: 1, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onApiChange"], id: 1, channel: "widget" }), "*");
-            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: 1, channel: "widget" }), "*");
+            const ytOrigin = getYoutubeEmbedTargetOriginClient(frame);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onStateChange"], id: 1, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onApiChange"], id: 1, channel: "widget" }), ytOrigin);
+            frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: 1, channel: "widget" }), ytOrigin);
             if (!heroBgTeaserPaused && !heroBgTeaserEnded && !heroBgTeaserStoppedByUser) {
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [], id: 1, channel: "widget" }), "*");
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [], id: 1, channel: "widget" }), ytOrigin);
             }
             if (heroBgTeaserPendingUnmute || !heroBgTeaserMuted) {
               const targetVol = getSavedTrailerVolumeClient() > 0 ? getSavedTrailerVolumeClient() : 85;
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [], id: 1, channel: "widget" }), "*");
-              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [targetVol], id: 1, channel: "widget" }), "*");
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [], id: 1, channel: "widget" }), ytOrigin);
+              frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [targetVol], id: 1, channel: "widget" }), ytOrigin);
             }
             if (ticks === 0 || ticks === 3) {
               applyYoutubeSubtitlesStateClient(sendYoutubeHeroTeaserCommandClient, heroBgTeaserCcMode, heroBgTeaserActiveKey);
@@ -1456,7 +1470,7 @@
                 heroBgTeaserPlayingStartedAt = Date.now();
               }
               if (heroBgTeaserDuration <= 0 && heroFrame && heroFrame.contentWindow) {
-                try { heroFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*"); } catch (_le) {}
+                try { heroFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), getYoutubeEmbedTargetOriginClient(heroFrame)); } catch (_le) {}
               }
               if (isFg) {
                 ensureHeroCinemaLiveClockClient();
@@ -1901,7 +1915,7 @@
             sendYoutubeHeroTeaserCommandClient("setPlaybackRate", [heroBgTeaserSpeed]);
           }
           if (heroBgTeaserDuration <= 0 && existingFrame.contentWindow) {
-            try { existingFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*"); } catch (_le2) {}
+            try { existingFrame.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), getYoutubeEmbedTargetOriginClient(existingFrame)); } catch (_le2) {}
           }
           ensureHeroCinemaLiveClockClient();
           const layer = document.getElementById("heroBgVideoLayer");
@@ -3056,11 +3070,10 @@
         if (typeof resolvePosterUrlClient === "function") {
           return resolvePosterUrlClient(rawBp || rawP, bpSize, rawP);
         }
-        const pick = rawBp || rawP;
-        if (!pick) return "";
-        if (pick.startsWith("https://")) return pick;
-        if (pick.startsWith("http://")) return "https://" + pick.slice(7);
-        return "https://image.tmdb.org/t/p/" + bpSize + (pick.startsWith("/") ? pick : ("/" + pick));
+        if (typeof resolveTmdbImageUrl === "function") {
+          return resolveTmdbImageUrl(rawBp || rawP, bpSize) || resolveTmdbImageUrl(rawP, bpSize) || "";
+        }
+        return "";
       }
 
       function resolveHeroSlidePosterUrlClient(item, size) {
@@ -3078,11 +3091,10 @@
         if (typeof resolvePosterUrlClient === "function") {
           return resolvePosterUrlClient(rawP || rawBp, sz, rawBp);
         }
-        const pick = rawP || rawBp;
-        if (!pick) return "";
-        if (pick.startsWith("https://")) return pick;
-        if (pick.startsWith("http://")) return "https://" + pick.slice(7);
-        return "https://image.tmdb.org/t/p/" + sz + (pick.startsWith("/") ? pick : ("/" + pick));
+        if (typeof resolveTmdbImageUrl === "function") {
+          return resolveTmdbImageUrl(rawP || rawBp, sz) || resolveTmdbImageUrl(rawBp, sz) || "";
+        }
+        return "";
       }
 
       function verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl) {
@@ -3478,8 +3490,14 @@
       function resolveClearLogoUrlClient(logoPath) {
         const clean = String(logoPath || "").trim();
         if (!clean) return "";
-        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean;
-        return "https://image.tmdb.org/t/p/w500" + (clean.startsWith("/") ? clean : ("/" + clean));
+        if (typeof resolveTmdbImageUrl === "function") {
+          return resolveTmdbImageUrl(clean, "w500");
+        }
+        if (/[\\s"'()<>\\\\\\u0000-\\u001F\\u007F]/.test(clean) || clean.includes("..") || clean.includes("//")) return "";
+        if (/^\\/?[A-Za-z0-9._/-]{3,240}$/.test(clean)) {
+          return "https://image.tmdb.org/t/p/w500" + (clean.startsWith("/") ? clean : ("/" + clean));
+        }
+        return "";
       }
 
       function preloadClearLogoBitmapClient(logoPathOrUrl) {
@@ -3901,8 +3919,10 @@
         const posterFallbackClass = hasRealBackdropInit ? "" : " is-poster-fallback";
         const brightClass = (!skipAmbilightHeroInit && cachedAmbi && cachedAmbi.isBrightLeft) ? ' hero-bright-backdrop' : '';
         const collapsedClass = isHeroCollapsedInit ? ' is-collapsed' : '';
-        const layerAStyle = (backdropUrl ? ('--hero-bg-landscape:url(' + esc(backdropUrl) + ');') : '--hero-bg-landscape:none;') +
-          (posterUrl ? ('--hero-bg-portrait:url(' + esc(posterUrl) + ');') : '--hero-bg-portrait:none;');
+        const safeHeroLandCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(backdropUrl) : "";
+        const safeHeroPortCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(posterUrl) : "";
+        const layerAStyle = (safeHeroLandCss ? ("--hero-bg-landscape:url('" + esc(safeHeroLandCss) + "');") : "--hero-bg-landscape:none;") +
+          (safeHeroPortCss ? ("--hero-bg-portrait:url('" + esc(safeHeroPortCss) + "');") : "--hero-bg-portrait:none;");
 
         const thumbsNavHtml = state.heroSlides.length > 1
           ? '<div class="hero-dots-nav">' +
@@ -4223,11 +4243,13 @@
               : (typeof savedKeysSet !== "undefined" && savedKeysSet.has(heroCardKey));
 
             // 1. Dynamisches Ambilight (Farb-Extraktion + Backdrop/Poster-Halo hinter der Top-Leiste + Helligkeits-Check) + 0,5s Crossfade
+            const safeSwapLandCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(backdropUrl) : "";
+            const safeSwapPortCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(posterUrl) : "";
             if (!skipAmbilightHero) {
               const ambiEl = document.getElementById("heroAmbilightEl");
               if (ambiEl) {
-                ambiEl.style.setProperty("--hero-bg-landscape", backdropUrl ? ("url(" + backdropUrl + ")") : "none");
-                if (posterUrl) ambiEl.style.setProperty("--hero-bg-portrait", "url(" + posterUrl + ")");
+                ambiEl.style.setProperty("--hero-bg-landscape", safeSwapLandCss ? ("url('" + safeSwapLandCss + "')") : "none");
+                if (safeSwapPortCss) ambiEl.style.setProperty("--hero-bg-portrait", "url('" + safeSwapPortCss + "')");
                 else ambiEl.style.removeProperty("--hero-bg-portrait");
               }
               if (backdropUrl) {
@@ -4238,8 +4260,8 @@
             const nextLayer = activeLayer === layerA ? layerB : layerA;
             nextLayer.classList.remove("active-layer");
             nextLayer.classList.toggle("is-poster-fallback", !hasRealBackdrop);
-            nextLayer.style.setProperty("--hero-bg-landscape", backdropUrl ? ("url(" + backdropUrl + ")") : "none");
-            if (posterUrl) nextLayer.style.setProperty("--hero-bg-portrait", "url(" + posterUrl + ")");
+            nextLayer.style.setProperty("--hero-bg-landscape", safeSwapLandCss ? ("url('" + safeSwapLandCss + "')") : "none");
+            if (safeSwapPortCss) nextLayer.style.setProperty("--hero-bg-portrait", "url('" + safeSwapPortCss + "')");
             else nextLayer.style.removeProperty("--hero-bg-portrait");
             const swapSeq = (window._heroLayerSwapSeq = (window._heroLayerSwapSeq || 0) + 1);
             requestAnimationFrame(() => {

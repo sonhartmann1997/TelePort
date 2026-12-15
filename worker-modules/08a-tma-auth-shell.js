@@ -94,6 +94,13 @@
     try {
       const effectiveBotToken = String(botToken || env?.TELEGRAM_BOT_TOKEN || env?.BOT_TOKEN || "").trim();
       const params = new URLSearchParams(String(rawInitData));
+      const seenKeys = new Set();
+      for (const [k] of params.entries()) {
+        if (seenKeys.has(k)) {
+          return { ok: false, reasonCode: "DUPLICATE_PARAM", error: "Ungültige doppelte Parameter in initData" };
+        }
+        seenKeys.add(k);
+      }
       const receivedHash = params.get("hash");
       if (!receivedHash) return { ok: false, reasonCode: "MISSING_HASH", error: "Kein Hash in initData" };
 
@@ -107,6 +114,10 @@
           return { ok: false, reasonCode: "SIMULATOR_DISABLED", error: "Simulator-initData ist in der Produktivumgebung deaktiviert." };
         }
         return { ok: true, user: userObj, isSimulator: true };
+      }
+
+      if (!/^[0-9a-f]{64}$/i.test(String(receivedHash).trim())) {
+        return { ok: false, reasonCode: "INVALID_HASH_FORMAT", error: "Ungültiges Hash-Format in initData" };
       }
 
       if (!effectiveBotToken) return { ok: false, reasonCode: "MISSING_BOT_TOKEN", error: "Fehlendes Bot-Token" };

@@ -27,6 +27,17 @@
     hydratedFromStorage: false
   };
 
+  function redactTelegramBotTokens(text, explicitToken = "") {
+    let out = String(text ?? "");
+    const tok = String(explicitToken || "").trim();
+    if (tok) {
+      out = out.split(tok).join("<REDACTED_BOT_TOKEN>");
+    }
+    return out
+      .replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, "bot<REDACTED>")
+      .replace(/\b\d{6,15}:[A-Za-z0-9_-]{20,}\b/g, "<REDACTED_BOT_TOKEN>");
+  }
+
   function isGroupOrChannelChatId(chatId) {
     const s = String(chatId || "").trim();
     return s.startsWith("-");
@@ -958,12 +969,12 @@
                 errorMsg = `429 retry_after (${antiSpamState.lastRetryAfterSec || 5}s)`;
                 hitFloodWait429 = true;
               } else if (sent && (sent.error || sent.description)) {
-                errorMsg = String(sent.error || sent.description).slice(0, 180);
+                errorMsg = redactTelegramBotTokens(sent.error || sent.description, job.customBotToken).slice(0, 180);
               }
             }
           }
         } catch (err) {
-          errorMsg = err?.message || "Queue-Versand fehlgeschlagen";
+          errorMsg = redactTelegramBotTokens(err?.message || "Queue-Versand fehlgeschlagen", job.customBotToken).slice(0, 180);
         }
 
         if (deliveredOk) {
@@ -3306,7 +3317,7 @@
             error: String(json?.description || `copyMessages HTTP ${res.status}`)
           };
         } catch (err) {
-          return { ok: false, error: String(err?.message || "copyMessages Netzwerkfehler") };
+          return { ok: false, error: redactTelegramBotTokens(err?.message || "copyMessages Netzwerkfehler", activeToken) };
         }
       },
 

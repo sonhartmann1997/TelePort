@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
+import java.util.Arrays
 
 /**
  * Teleport V1 – Local SQLite Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Cursor-Paginated Delta-Sync.
@@ -777,11 +778,14 @@ class TeleportLocalCatalogDb(
         ifNoneMatchEtag: String?
     ): SyncHttpPageResponse {
         val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val deviceId = identity.deviceId
+        Arrays.fill(identity.ed25519PrivateKey, 0.toByte())
+        Arrays.fill(identity.x25519PrivateKey, 0.toByte())
         val reqBuilder = Request.Builder()
             .url(url)
             .get()
             .header("Accept", "application/json")
-            .header("X-Device-Id", identity.deviceId)
+            .header("X-Device-Id", deviceId)
             .header("X-Client-Timestamp", authClient.adjustedCurrentTimeMillis().toString())
 
         if (!bearerToken.isNullOrBlank()) {
@@ -796,7 +800,7 @@ class TeleportLocalCatalogDb(
             val etag = response.header("ETag")?.trim()
             val dbEpochHeader = response.header("X-DB-Epoch-Id")?.trim()
             val retryAfterHeader = response.header("Retry-After")?.trim()
-            val bodyStr = if (code == 304) "" else response.body?.string().orEmpty()
+            val bodyStr = if (code == 304) "" else TeleportAuthClient.readBoundedResponseBody(response.body, 8 * 1024 * 1024)
             val parsedJson = if (bodyStr.trim().startsWith("{")) {
                 try {
                     JSONObject(bodyStr)
@@ -832,29 +836,34 @@ class TeleportLocalCatalogDb(
     ): Boolean {
         val currentKeys = keystoreVault.getAllLiveAppKeys()
         var missingKeyVersion = false
-        for (i in 0 until itemsArr.length()) {
-            val item = itemsArr.optJSONObject(i) ?: continue
-            if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false) || item.optLong("deleted_at", 0L) > 0L) continue
-            val kv = item.optInt("key_version", 1)
-            if (!currentKeys.containsKey(kv)) {
-                missingKeyVersion = true
-                break
-            }
-        }
-        if (!missingKeyVersion) {
-            for (i in 0 until sourcesArr.length()) {
-                val src = sourcesArr.optJSONObject(i) ?: continue
-                if (src.optInt("is_deleted", 0) != 0 || src.optBoolean("is_deleted", false) || src.optLong("deleted_at", 0L) > 0L) continue
-                val kv = src.optInt("key_version", 1)
+        try {
+            for (i in 0 until itemsArr.length()) {
+                val item = itemsArr.optJSONObject(i) ?: continue
+                if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false) || item.optLong("deleted_at", 0L) > 0L) continue
+                val kv = item.optInt("key_version", 1)
                 if (!currentKeys.containsKey(kv)) {
                     missingKeyVersion = true
                     break
                 }
             }
+            if (!missingKeyVersion) {
+                for (i in 0 until sourcesArr.length()) {
+                    val src = sourcesArr.optJSONObject(i) ?: continue
+                    if (src.optInt("is_deleted", 0) != 0 || src.optBoolean("is_deleted", false) || src.optLong("deleted_at", 0L) > 0L) continue
+                    val kv = src.optInt("key_version", 1)
+                    if (!currentKeys.containsKey(kv)) {
+                        missingKeyVersion = true
+                        break
+                    }
+                }
+            }
+        } finally {
+            currentKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
         }
         if (missingKeyVersion) {
             try {
-                authClient.refreshStaleKeyEnvelopes(serverOrigin)
+                val refreshed = authClient.refreshStaleKeyEnvelopes(serverOrigin)
+                refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
             } catch (_e: Exception) {}
             return true
         }

@@ -16,6 +16,7 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -32,6 +33,7 @@ class LanQrSetupServer(
     private val running = AtomicBoolean(false)
     private val failedAttempts = AtomicInteger(0)
     private val activeClientCount = AtomicInteger(0)
+    private val pinLock = Any()
     private val random = SecureRandom()
 
     private var serverSocket: ServerSocket? = null
@@ -45,6 +47,10 @@ class LanQrSetupServer(
         private set
     @Volatile
     private var sessionToken: String = ""
+    @Volatile
+    private var boundLanIp: String = ""
+    @Volatile
+    private var boundPort: Int = 0
 
     fun start(): Boolean {
         stop()
@@ -54,6 +60,8 @@ class LanQrSetupServer(
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName(lanIp), 0))
             serverSocket = socket
+            boundLanIp = lanIp
+            boundPort = socket.localPort
             pinCode = (1000 + random.nextInt(9000)).toString()
             sessionToken = generateHexToken(12)
             failedAttempts.set(0)
@@ -99,20 +107,37 @@ class LanQrSetupServer(
         try { serverSocket?.close() } catch (_e: Exception) {}
         serverSocket = null
         acceptThread = null
+        sessionToken = ""
+        pinCode = ""
+        setupUrl = null
+        boundLanIp = ""
+        boundPort = 0
     }
 
     private fun handleClient(client: Socket) {
         client.use { sock ->
+            val chunk = ByteArray(2048)
+            var allBytes: ByteArray? = null
             try {
+                if (!running.get()) return
+                val remoteAddr = sock.inetAddress
+                val remoteIp = remoteAddr?.hostAddress.orEmpty()
+                val isAllowedPeer = remoteAddr != null && (
+                    remoteAddr.isLoopbackAddress ||
+                        remoteAddr.isSiteLocalAddress ||
+                        isPrivateLanIpv4(remoteIp)
+                    )
+                if (!isAllowedPeer) return
+
                 sock.soTimeout = 5000
                 val input = BufferedInputStream(sock.getInputStream())
                 val rawBuf = java.io.ByteArrayOutputStream()
-                val chunk = ByteArray(2048)
                 var headerEndByteIdx = -1
+                var headerTooLarge = false
                 var rawContentLength: Long = 0L
                 var invalidContentLength = false
                 var contentLength = 0
-                while (rawBuf.size() < 12288) {
+                while (rawBuf.size() < MAX_HEADER_BYTES + 4 + MAX_BODY_BYTES) {
                     val n = input.read(chunk)
                     if (n <= 0) break
                     rawBuf.write(chunk, 0, n)
@@ -120,19 +145,38 @@ class LanQrSetupServer(
                         val bytes = rawBuf.toByteArray()
                         headerEndByteIdx = findHeaderEndByteIndex(bytes)
                         if (headerEndByteIdx >= 0) {
+                            if (headerEndByteIdx > MAX_HEADER_BYTES) {
+                                headerTooLarge = true
+                                break
+                            }
                             val hdrs = String(bytes, 0, headerEndByteIdx, Charsets.UTF_8)
-                            val clLine = hdrs.lineSequence().firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
-                            if (clLine != null) {
-                                val rawVal = clLine.substringAfter(":").trim()
-                                val parsed = rawVal.toLongOrNull()
-                                if (parsed == null || parsed < 0L) {
+                            var clHeaderCount = 0
+                            for (line in hdrs.lineSequence().drop(1)) {
+                                if (line.startsWith("Transfer-Encoding:", ignoreCase = true)) {
                                     invalidContentLength = true
                                     break
                                 }
-                                rawContentLength = parsed
+                                if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                    clHeaderCount++
+                                    if (clHeaderCount > 1) {
+                                        invalidContentLength = true
+                                        break
+                                    }
+                                    val rawVal = line.substringAfter(":").trim()
+                                    val parsed = rawVal.toLongOrNull()
+                                    if (parsed == null || parsed < 0L) {
+                                        invalidContentLength = true
+                                        break
+                                    }
+                                    rawContentLength = parsed
+                                }
                             }
-                            contentLength = rawContentLength.coerceIn(0L, 4096L).toInt()
-                            if (rawContentLength > 4096L) break
+                            if (invalidContentLength) break
+                            contentLength = rawContentLength.coerceIn(0L, MAX_BODY_BYTES.toLong()).toInt()
+                            if (rawContentLength > MAX_BODY_BYTES.toLong()) break
+                        } else if (rawBuf.size() > MAX_HEADER_BYTES) {
+                            headerTooLarge = true
+                            break
                         }
                     }
                     if (headerEndByteIdx >= 0) {
@@ -142,25 +186,32 @@ class LanQrSetupServer(
                 }
                 if (rawBuf.size() <= 0) return
 
-                val allBytes = rawBuf.toByteArray()
-                val headerPart = if (headerEndByteIdx >= 0) {
-                    String(allBytes, 0, headerEndByteIdx, Charsets.UTF_8)
-                } else {
-                    String(allBytes, Charsets.UTF_8)
+                if (headerTooLarge) {
+                    sendHtml(sock.getOutputStream(), 431, buildFeedbackPage(false, "Anfrage-Header zu groß.", showBackLink = false))
+                    return
                 }
-                val bodyPart = if (headerEndByteIdx >= 0 && allBytes.size > headerEndByteIdx + 4) {
+                if (headerEndByteIdx < 0) {
+                    sendHtml(sock.getOutputStream(), 400, buildFeedbackPage(false, "Unvollständige Anfrage.", showBackLink = false))
+                    return
+                }
+
+                val capturedBytes = rawBuf.toByteArray()
+                allBytes = capturedBytes
+                val headerPart = String(capturedBytes, 0, headerEndByteIdx, Charsets.UTF_8)
+                val bodyPart = if (capturedBytes.size > headerEndByteIdx + 4) {
                     val bodyStart = headerEndByteIdx + 4
                     val bodyLen = if (contentLength > 0) {
-                        minOf(contentLength, allBytes.size - bodyStart)
+                        minOf(contentLength, capturedBytes.size - bodyStart)
                     } else {
-                        allBytes.size - bodyStart
+                        capturedBytes.size - bodyStart
                     }
-                    String(allBytes, bodyStart, bodyLen, Charsets.UTF_8)
+                    String(capturedBytes, bodyStart, bodyLen, Charsets.UTF_8)
                 } else {
                     ""
                 }
 
-                val firstLine = headerPart.lineSequence().firstOrNull() ?: return
+                val headerLines = headerPart.lineSequence().toList()
+                val firstLine = headerLines.firstOrNull() ?: return
                 val parts = firstLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
@@ -168,27 +219,86 @@ class LanQrSetupServer(
                 val path = fullTarget.substringBefore("?")
                 val query = fullTarget.substringAfter("?", "")
 
+                var hostHeader = ""
+                var originHeader = ""
+                var secFetchSiteHeader = ""
+                for (line in headerLines.drop(1)) {
+                    when {
+                        line.startsWith("Host:", ignoreCase = true) -> {
+                            hostHeader = line.substringAfter(":").trim().lowercase()
+                        }
+                        line.startsWith("Origin:", ignoreCase = true) -> {
+                            originHeader = line.substringAfter(":").trim().lowercase()
+                        }
+                        line.startsWith("Sec-Fetch-Site:", ignoreCase = true) -> {
+                            secFetchSiteHeader = line.substringAfter(":").trim().lowercase()
+                        }
+                    }
+                }
+                val expectedHostPort = if (boundLanIp.isNotEmpty() && boundPort > 0) {
+                    "$boundLanIp:$boundPort".lowercase()
+                } else {
+                    ""
+                }
+                val expectedHostOnly = boundLanIp.lowercase()
+                val hostAllowed = expectedHostPort.isNotEmpty() && (
+                    hostHeader == expectedHostPort ||
+                        hostHeader == expectedHostOnly ||
+                        (remoteAddr.isLoopbackAddress && (
+                            hostHeader == "127.0.0.1:$boundPort" ||
+                                hostHeader == "localhost:$boundPort"
+                            ))
+                    )
+                if (!hostAllowed) {
+                    sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültiger Host-Header.", showBackLink = false))
+                    return
+                }
+
                 if (failedAttempts.get() >= 5) {
                     sendHtml(sock.getOutputStream(), 429, buildFeedbackPage(false, "Zu viele falsche PIN-Versuche. Bitte Setup am Fernseher neu öffnen.", showBackLink = false))
                     return
                 }
 
+                val currentSessionToken = sessionToken
+                val currentPinCode = pinCode
+                if (!running.get() || currentSessionToken.isEmpty() || currentPinCode.isEmpty()) {
+                    sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Setup-Sitzung beendet.", showBackLink = false))
+                    return
+                }
+
                 if (method == "GET" && path == "/") {
                     val tokenParam = parseFormOrQuery(query)["t"] ?: ""
-                    if (!constantTimeEquals(tokenParam, sessionToken)) {
+                    if (!constantTimeEquals(tokenParam, currentSessionToken)) {
                         sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültiger oder abgelaufener QR-Link. Bitte QR-Code am Fernseher erneut scannen.", showBackLink = false))
                         return
                     }
-                    sendHtml(sock.getOutputStream(), 200, buildFormPage(sessionToken))
+                    sendHtml(sock.getOutputStream(), 200, buildFormPage(currentSessionToken))
                     return
                 }
 
                 if (method == "POST" && path == "/submit") {
+                    if (secFetchSiteHeader == "cross-site") {
+                        sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültige Herkunft.", showBackLink = false))
+                        return
+                    }
+                    if (originHeader.isNotEmpty()) {
+                        val expectedOrigin = "http://$expectedHostPort"
+                        val originAllowed = originHeader == expectedOrigin ||
+                            originHeader == "null" ||
+                            (remoteAddr.isLoopbackAddress && (
+                                originHeader == "http://127.0.0.1:$boundPort" ||
+                                    originHeader == "http://localhost:$boundPort"
+                                ))
+                        if (!originAllowed) {
+                            sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Ungültige Herkunft.", showBackLink = false))
+                            return
+                        }
+                    }
                     if (invalidContentLength) {
                         sendHtml(sock.getOutputStream(), 400, buildFeedbackPage(false, "Ungültige Anfrage.", showBackLink = false))
                         return
                     }
-                    if (rawContentLength > 4096L || bodyPart.length > 4096) {
+                    if (rawContentLength > MAX_BODY_BYTES.toLong() || bodyPart.length > MAX_BODY_BYTES) {
                         sendHtml(sock.getOutputStream(), 413, buildFeedbackPage(false, "Eingabe zu groß.", showBackLink = false))
                         return
                     }
@@ -197,13 +307,25 @@ class LanQrSetupServer(
                     val pinVal = (fields["pin"] ?: "").trim()
                     val rawWorkerUrl = (fields["url"] ?: "").trim()
 
-                    if (!constantTimeEquals(tokenVal, sessionToken)) {
+                    if (!constantTimeEquals(tokenVal, currentSessionToken)) {
                         sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Sitzung abgelaufen. Bitte QR-Code am TV erneut scannen.", showBackLink = false))
                         return
                     }
-                    if (!constantTimeEquals(pinVal, pinCode)) {
-                        val tries = failedAttempts.incrementAndGet()
-                        val remaining = (5 - tries).coerceAtLeast(0)
+                    val pinStatus = synchronized(pinLock) {
+                        if (failedAttempts.get() >= 5) {
+                            -1
+                        } else if (!constantTimeEquals(pinVal, currentPinCode)) {
+                            failedAttempts.incrementAndGet()
+                        } else {
+                            0
+                        }
+                    }
+                    if (pinStatus < 0) {
+                        sendHtml(sock.getOutputStream(), 429, buildFeedbackPage(false, "Zu viele falsche PIN-Versuche. Bitte Setup am Fernseher neu öffnen.", showBackLink = false))
+                        return
+                    }
+                    if (pinStatus > 0) {
+                        val remaining = (5 - pinStatus).coerceAtLeast(0)
                         sendHtml(sock.getOutputStream(), 403, buildFeedbackPage(false, "Falscher 4-stelliger PIN. Noch $remaining Versuch(e) übrig.", showBackLink = remaining > 0))
                         return
                     }
@@ -220,6 +342,9 @@ class LanQrSetupServer(
 
                 sendHtml(sock.getOutputStream(), 404, buildFeedbackPage(false, "Seite nicht gefunden.", showBackLink = false))
             } catch (_e: Exception) {
+            } finally {
+                Arrays.fill(chunk, 0.toByte())
+                allBytes?.let { Arrays.fill(it, 0.toByte()) }
             }
         }
     }
@@ -242,6 +367,7 @@ class LanQrSetupServer(
         val map = mutableMapOf<String, String>()
         if (raw.isBlank()) return map
         for (pair in raw.split("&")) {
+            if (map.size >= 16) break
             val eq = pair.indexOf("=")
             if (eq <= 0) continue
             try {
@@ -261,6 +387,7 @@ class LanQrSetupServer(
             403 -> "Forbidden"
             413 -> "Payload Too Large"
             429 -> "Too Many Requests"
+            431 -> "Request Header Fields Too Large"
             else -> "Not Found"
         }
         val headers = buildString {
@@ -334,13 +461,18 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
     }
 
     private fun constantTimeEquals(a: String, b: String): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
         return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
     }
 
     private fun generateHexToken(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
-        random.nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
+        return try {
+            random.nextBytes(bytes)
+            bytes.joinToString("") { "%02x".format(it) }
+        } finally {
+            Arrays.fill(bytes, 0.toByte())
+        }
     }
 
     private fun isPrivateLanIpv4(ip: String): Boolean {
@@ -399,6 +531,9 @@ h1{margin:0 0 10px;color:$color;font-size:21px}p{margin:0;color:#cbd5e1;font-siz
     }
 
     companion object {
+        private const val MAX_HEADER_BYTES = 8192
+        private const val MAX_BODY_BYTES = 4096
+
         fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
             return try {
                 val hints = mapOf(

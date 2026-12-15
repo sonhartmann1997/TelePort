@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import java.io.ByteArrayOutputStream
+import java.net.URI
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -44,7 +45,13 @@ object ServerConfigStore {
     fun normalizeAndValidateHttpsUrl(rawInput: String?): String? {
         val trimmed = (rawInput ?: "").trim()
         if (trimmed.isEmpty() || trimmed.length > 512) return null
-        if (trimmed.any { it.isWhitespace() || it.code < 32 }) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 32 || it == '\\' }) return null
+
+        val hasSchemeWithoutSlashes = !trimmed.startsWith("https://", ignoreCase = true) &&
+            !trimmed.contains("://") &&
+            trimmed.contains(":") &&
+            !trimmed.matches(Regex("^[^/:]+:\\d{1,5}(?:/.*)?$"))
+        if (hasSchemeWithoutSlashes) return null
 
         val withScheme = when {
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
@@ -54,22 +61,35 @@ object ServerConfigStore {
 
         return try {
             val uri = Uri.parse(withScheme)
+            val javaUri = URI(withScheme)
             val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme != "https") return null
-            if (!uri.userInfo.isNullOrEmpty()) return null
+            if (scheme != "https" || javaUri.scheme?.lowercase() != "https") return null
+            if (!uri.userInfo.isNullOrEmpty() || !javaUri.rawUserInfo.isNullOrEmpty()) return null
             val host = uri.host?.lowercase()?.trim() ?: return null
+            val javaHost = javaUri.host?.lowercase()?.trim() ?: return null
+            if (host != javaHost) return null
             if (host.isEmpty() || !host.contains(".") || host.endsWith(".")) return null
             val cleanHost = host.removePrefix("[").removeSuffix("]")
             if (cleanHost == "localhost" ||
+                cleanHost.endsWith(".localhost") ||
                 cleanHost.startsWith("127.") ||
                 cleanHost.startsWith("0.") ||
                 cleanHost.startsWith("169.254.") ||
+                cleanHost == "::" ||
+                cleanHost == "::0" ||
                 cleanHost == "::1" ||
+                cleanHost == "0:0:0:0:0:0:0:0" ||
                 cleanHost == "0:0:0:0:0:0:0:1" ||
-                cleanHost.startsWith("fe80:") ||
+                cleanHost.startsWith("fe8") ||
+                cleanHost.startsWith("fe9") ||
+                cleanHost.startsWith("fea") ||
+                cleanHost.startsWith("feb") ||
                 cleanHost.startsWith("::ffff:127.") ||
                 cleanHost.startsWith("::ffff:169.254.") ||
-                cleanHost.startsWith("::ffff:0.")
+                cleanHost.startsWith("::ffff:0.") ||
+                cleanHost.startsWith("::ffff:7f") ||
+                cleanHost.startsWith("::ffff:a9fe:") ||
+                cleanHost.startsWith("::ffff:0:")
             ) return null
 
             val portPart = if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""

@@ -38,6 +38,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
+import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
@@ -456,35 +457,39 @@ class TdLibManager private constructor(
 
     fun getTgApiCredentialStatusJson(): JSONObject {
         val snap = keystoreVault.getSnapshot()
-        val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
-        val hasCustom = TeleportKeystoreVault.isValidTgApiId(snap.customApiId) &&
-            TeleportKeystoreVault.normalizeValidTgApiHash(snap.customApiHash) != null
-        val hasServer = TeleportKeystoreVault.isValidTgApiId(snap.serverApiId) &&
-            TeleportKeystoreVault.normalizeValidTgApiHash(snap.serverApiHash) != null
-        val stateName = when (_authUiState.value) {
-            is AuthUiState.Uninitialized -> "Uninitialized"
-            is AuthUiState.InitializingParameters -> "InitializingParameters"
-            is AuthUiState.WaitingForApiCredentials -> "WaitingForApiCredentials"
-            is AuthUiState.WaitQrCode -> "WaitOtherDeviceConfirmation"
-            is AuthUiState.WaitPhoneNumber -> "WaitPhoneNumber"
-            is AuthUiState.WaitCode -> "WaitCode"
-            is AuthUiState.WaitPassword -> "WaitPassword"
-            is AuthUiState.Ready -> "WaitReady"
-            is AuthUiState.LoggingOut -> "LoggingOut"
-            is AuthUiState.Closed -> "Closed"
-            is AuthUiState.FatalError -> "FatalError"
-        }
-        return JSONObject().apply {
-            put("ok", true)
-            put("source", resolved?.source?.wireName ?: "none")
-            put("has_custom", hasCustom)
-            put("custom_api_id", if (hasCustom) snap.customApiId else JSONObject.NULL)
-            put("custom_api_hash_masked", if (hasCustom) TeleportKeystoreVault.maskTgApiHash(snap.customApiHash) else "")
-            put("server_configured", hasServer)
-            put("server_api_id", if (hasServer) snap.serverApiId else JSONObject.NULL)
-            put("effective_api_id", resolved?.apiId ?: JSONObject.NULL)
-            put("active_session_api_id", activeTdLibApiId.takeIf { it > 0 } ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0).takeIf { it > 0 } ?: JSONObject.NULL)
-            put("tdlib_state", stateName)
+        try {
+            val resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+            val hasCustom = TeleportKeystoreVault.isValidTgApiId(snap.customApiId) &&
+                TeleportKeystoreVault.normalizeValidTgApiHash(snap.customApiHash) != null
+            val hasServer = TeleportKeystoreVault.isValidTgApiId(snap.serverApiId) &&
+                TeleportKeystoreVault.normalizeValidTgApiHash(snap.serverApiHash) != null
+            val stateName = when (_authUiState.value) {
+                is AuthUiState.Uninitialized -> "Uninitialized"
+                is AuthUiState.InitializingParameters -> "InitializingParameters"
+                is AuthUiState.WaitingForApiCredentials -> "WaitingForApiCredentials"
+                is AuthUiState.WaitQrCode -> "WaitOtherDeviceConfirmation"
+                is AuthUiState.WaitPhoneNumber -> "WaitPhoneNumber"
+                is AuthUiState.WaitCode -> "WaitCode"
+                is AuthUiState.WaitPassword -> "WaitPassword"
+                is AuthUiState.Ready -> "WaitReady"
+                is AuthUiState.LoggingOut -> "LoggingOut"
+                is AuthUiState.Closed -> "Closed"
+                is AuthUiState.FatalError -> "FatalError"
+            }
+            return JSONObject().apply {
+                put("ok", true)
+                put("source", resolved?.source?.wireName ?: "none")
+                put("has_custom", hasCustom)
+                put("custom_api_id", if (hasCustom) snap.customApiId else JSONObject.NULL)
+                put("custom_api_hash_masked", if (hasCustom) TeleportKeystoreVault.maskTgApiHash(snap.customApiHash) else "")
+                put("server_configured", hasServer)
+                put("server_api_id", if (hasServer) snap.serverApiId else JSONObject.NULL)
+                put("effective_api_id", resolved?.apiId ?: JSONObject.NULL)
+                put("active_session_api_id", activeTdLibApiId.takeIf { it > 0 } ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0).takeIf { it > 0 } ?: JSONObject.NULL)
+                put("tdlib_state", stateName)
+            }
+        } finally {
+            snap.zeroizeSensitiveCopies()
         }
     }
 
@@ -2196,15 +2201,24 @@ class TdLibManager private constructor(
             ZipOutputStream(zipBuffer).use { zos ->
                 for (file in candidateFiles) {
                     val bytes = file.readBytes()
-                    val entry = ZipEntry(file.name)
-                    entry.time = file.lastModified()
-                    zos.putNextEntry(entry)
-                    zos.write(bytes)
-                    zos.closeEntry()
+                    try {
+                        val entry = ZipEntry(file.name)
+                        entry.time = file.lastModified()
+                        zos.putNextEntry(entry)
+                        zos.write(bytes)
+                        zos.closeEntry()
+                    } finally {
+                        Arrays.fill(bytes, 0.toByte())
+                    }
                 }
             }
 
-            val encryptedBytes = encryptWithSnapshotKey(zipBuffer.toByteArray())
+            val zipBytes = zipBuffer.toByteArray()
+            val encryptedBytes = try {
+                encryptWithSnapshotKey(zipBytes)
+            } finally {
+                Arrays.fill(zipBytes, 0.toByte())
+            }
             FileOutputStream(authSnapshotTmpFile).use { fos ->
                 fos.write(encryptedBytes)
                 fos.fd.sync()
@@ -2246,7 +2260,8 @@ class TdLibManager private constructor(
 
         tdClient = null
         val dbDir = tdlibDatabaseDirectory
-        val snapshotBytes = if (authSnapshotFile.exists() && authSnapshotFile.length() > 0L) {
+        val maxEncryptedSnapshotBytes = 16L * 1024L * 1024L
+        val snapshotBytes = if (authSnapshotFile.exists() && authSnapshotFile.length() in 1L..maxEncryptedSnapshotBytes) {
             try {
                 decryptWithSnapshotKey(authSnapshotFile.readBytes())
             } catch (_e: Exception) {
@@ -2256,59 +2271,67 @@ class TdLibManager private constructor(
             null
         }
 
-        // Remove broken database & binlog files inside noBackupFilesDir/tdlib_db (preserving the encrypted snapshot)
-        dbDir.listFiles()?.forEach { file ->
-            if (file.name != authSnapshotFile.name) {
-                file.deleteRecursively()
+        try {
+            // Remove broken database & binlog files inside noBackupFilesDir/tdlib_db (preserving the encrypted snapshot)
+            dbDir.listFiles()?.forEach { file ->
+                if (file.name != authSnapshotFile.name) {
+                    file.deleteRecursively()
+                }
             }
-        }
 
-        if (snapshotBytes != null && attempt == 1) {
-            try {
-                ZipInputStream(ByteArrayInputStream(snapshotBytes)).use { zis ->
-                    var entry = zis.nextEntry
-                    var totalExtractedBytes = 0L
-                    val maxTotalExtractedBytes = 16L * 1024L * 1024L // 16 MB Zip-Bomb-Schutz
-                    val maxEntries = 32
-                    var entryCount = 0
-                    val copyBuf = ByteArray(16 * 1024)
-                    while (entry != null) {
-                        if (++entryCount > maxEntries) {
-                            throw IOException("Snapshot überschreitet maximale Eintragsanzahl.")
-                        }
-                        if (!entry.isDirectory) {
-                            val safeName = File(entry.name).name
-                            val isAllowedName = safeName.isNotEmpty() &&
-                                !safeName.contains("..") &&
-                                (safeName.startsWith("td.binlog") || safeName.startsWith("db.sqlite"))
-                            if (isAllowedName) {
-                                val targetFile = File(dbDir, safeName)
-                                FileOutputStream(targetFile).use { fos ->
-                                    while (true) {
-                                        val n = zis.read(copyBuf)
-                                        if (n <= 0) break
-                                        totalExtractedBytes += n.toLong()
-                                        if (totalExtractedBytes > maxTotalExtractedBytes) {
-                                            throw IOException("Snapshot überschreitet maximales Entpack-Limit.")
-                                        }
-                                        fos.write(copyBuf, 0, n)
-                                    }
-                                    fos.fd.sync()
+            if (snapshotBytes != null && attempt == 1) {
+                try {
+                    ZipInputStream(ByteArrayInputStream(snapshotBytes)).use { zis ->
+                        var entry = zis.nextEntry
+                        var totalExtractedBytes = 0L
+                        val maxTotalExtractedBytes = 16L * 1024L * 1024L // 16 MB Zip-Bomb-Schutz
+                        val maxEntries = 32
+                        var entryCount = 0
+                        val copyBuf = ByteArray(16 * 1024)
+                        try {
+                            while (entry != null) {
+                                if (++entryCount > maxEntries) {
+                                    throw IOException("Snapshot überschreitet maximale Eintragsanzahl.")
                                 }
+                                if (!entry.isDirectory) {
+                                    val safeName = File(entry.name).name
+                                    val isAllowedName = safeName.isNotEmpty() &&
+                                        !safeName.contains("..") &&
+                                        (safeName.startsWith("td.binlog") || safeName.startsWith("db.sqlite"))
+                                    if (isAllowedName) {
+                                        val targetFile = File(dbDir, safeName)
+                                        FileOutputStream(targetFile).use { fos ->
+                                            while (true) {
+                                                val n = zis.read(copyBuf)
+                                                if (n <= 0) break
+                                                totalExtractedBytes += n.toLong()
+                                                if (totalExtractedBytes > maxTotalExtractedBytes) {
+                                                    throw IOException("Snapshot überschreitet maximales Entpack-Limit.")
+                                                }
+                                                fos.write(copyBuf, 0, n)
+                                            }
+                                            fos.fd.sync()
+                                        }
+                                    }
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
                             }
+                        } finally {
+                            Arrays.fill(copyBuf, 0.toByte())
                         }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
                     }
-                }
-            } catch (_e: Exception) {
-                // If snapshot unzip fails, start with a clean tdlib_db directory
-                dbDir.listFiles()?.forEach { file ->
-                    if (file.name != authSnapshotFile.name) {
-                        file.deleteRecursively()
+                } catch (_e: Exception) {
+                    // If snapshot unzip fails, start with a clean tdlib_db directory
+                    dbDir.listFiles()?.forEach { file ->
+                        if (file.name != authSnapshotFile.name) {
+                            file.deleteRecursively()
+                        }
                     }
                 }
             }
+        } finally {
+            snapshotBytes?.let { Arrays.fill(it, 0.toByte()) }
         }
 
         createAndBindTdClientLocked()

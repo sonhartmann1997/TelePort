@@ -703,11 +703,15 @@ function getOrCreateStableEmergencySeed(): string | null {
       return null;
     }
     const rand = new Uint8Array(24);
-    crypto.getRandomValues(rand);
-    let hex = "";
-    for (let i = 0; i < rand.length; i++) hex += rand[i].toString(16).padStart(2, "0");
-    localStorage.setItem(EMERGENCY_SEED_STORAGE_KEY, hex);
-    return hex;
+    try {
+      crypto.getRandomValues(rand);
+      let hex = "";
+      for (let i = 0; i < rand.length; i++) hex += rand[i].toString(16).padStart(2, "0");
+      localStorage.setItem(EMERGENCY_SEED_STORAGE_KEY, hex);
+      return hex;
+    } finally {
+      rand.fill(0);
+    }
   } catch (_e) {
     return null;
   }
@@ -715,14 +719,20 @@ function getOrCreateStableEmergencySeed(): string | null {
 
 async function deriveLegacySeedEmergencyAesKey(legacySeedOverride?: string): Promise<CryptoKey | null> {
   if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  let seedBytes: Uint8Array | null = null;
+  let hashView: Uint8Array | null = null;
   try {
     const rawSeed = legacySeedOverride !== undefined ? legacySeedOverride : getOrCreateStableEmergencySeed();
     if (!rawSeed || !String(rawSeed).trim()) return null;
-    const seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
+    seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
     const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes as BufferSource);
+    hashView = new Uint8Array(hashBuf);
     return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
   } catch (_e) {
     return null;
+  } finally {
+    if (seedBytes) seedBytes.fill(0);
+    if (hashView) hashView.fill(0);
   }
 }
 
@@ -761,11 +771,16 @@ export async function saveEmergencyVaultProfileEncrypted(cfg: TelePortVaultConfi
     if (!resolved) return;
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const plain = new TextEncoder().encode(JSON.stringify(cfg));
-    const cipherBuf = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
-      resolved.key,
-      plain as BufferSource
-    );
+    let cipherBuf: ArrayBuffer;
+    try {
+      cipherBuf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv as BufferSource },
+        resolved.key,
+        plain as BufferSource
+      );
+    } finally {
+      plain.fill(0);
+    }
     const combined = new Uint8Array(12 + cipherBuf.byteLength);
     combined.set(iv, 0);
     combined.set(new Uint8Array(cipherBuf), 12);
@@ -798,16 +813,21 @@ export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaul
     const decryptWithKey = async (key: CryptoKey | null): Promise<TelePortVaultConfig | null> => {
       if (!key) return null;
       const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, cipher as BufferSource);
-      const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
-      if (parsed && Number(parsed.api_id) > 0 && String(parsed.api_hash || "").trim()) {
-        return {
-          api_id: Number(parsed.api_id),
-          api_hash: String(parsed.api_hash).trim(),
-          active_bot_username: String(parsed.active_bot_username || "").replace(/^@/, "").trim(),
-          serverless_direct_mode: true
-        };
+      const plainView = new Uint8Array(plainBuf);
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(plainView));
+        if (parsed && Number(parsed.api_id) > 0 && String(parsed.api_hash || "").trim()) {
+          return {
+            api_id: Number(parsed.api_id),
+            api_hash: String(parsed.api_hash).trim(),
+            active_bot_username: String(parsed.active_bot_username || "").replace(/^@/, "").trim(),
+            serverless_direct_mode: true
+          };
+        }
+        return null;
+      } finally {
+        plainView.fill(0);
       }
-      return null;
     };
 
     // 1. Primary path: non-extractable IndexedDB CryptoKey
@@ -1291,11 +1311,16 @@ async function encryptCustomTgApiHashEnvelope(
     })
   );
   const aad = buildCustomTgApiAad(apiId);
-  const cipherBuf = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
-    resolved.key,
-    plain as BufferSource
-  );
+  let cipherBuf: ArrayBuffer;
+  try {
+    cipherBuf = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad as BufferSource },
+      resolved.key,
+      plain as BufferSource
+    );
+  } finally {
+    plain.fill(0);
+  }
   const combined = new Uint8Array(12 + cipherBuf.byteLength);
   combined.set(iv, 0);
   combined.set(new Uint8Array(cipherBuf), 12);
@@ -1330,10 +1355,15 @@ async function decryptCustomTgApiHashEnvelope(
         key,
         cipher as BufferSource
       );
-      const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
-      const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id ?? expectedApiId, parsed?.custom_tg_api_hash);
-      if (!v.ok || !v.apiId || !v.apiHash || v.apiId !== expectedApiId) return null;
-      return { apiId: v.apiId, apiHash: v.apiHash };
+      const plainView = new Uint8Array(plainBuf);
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(plainView));
+        const v = validateCustomTgApiCredentials(parsed?.custom_tg_api_id ?? expectedApiId, parsed?.custom_tg_api_hash);
+        if (!v.ok || !v.apiId || !v.apiHash || v.apiId !== expectedApiId) return null;
+        return { apiId: v.apiId, apiHash: v.apiHash };
+      } finally {
+        plainView.fill(0);
+      }
     };
 
     // 1. Primary: non-extractable IndexedDB CryptoKey
@@ -4536,15 +4566,38 @@ export function bindServiceWorkerStreamBridge(): void {
     if (data.type === "TP_FETCH_CHUNK_RANGE") {
       if (!replyPort) return;
       const requestId = String(data.requestId || "req_" + Date.now());
+      const reqByteOffset = Number(data.byteOffset);
+      const reqByteLength = Number(data.byteLength);
+      const reqChunkIndex = Number(data.chunkIndex || 0);
+      const reqChunkSize = Number(data.chunkSize || 209_715_200);
+      if (
+        !Number.isSafeInteger(reqByteOffset) ||
+        reqByteOffset < 0 ||
+        !Number.isSafeInteger(reqByteLength) ||
+        reqByteLength <= 0 ||
+        reqByteLength > 4 * 1024 * 1024 ||
+        !Number.isSafeInteger(reqChunkIndex) ||
+        reqChunkIndex < 0 ||
+        !Number.isSafeInteger(reqChunkSize) ||
+        reqChunkSize <= 0
+      ) {
+        try {
+          replyPort.postMessage({ ok: false, error: "Ungültiger Chunk-Range-Parameter" });
+        } catch (_postErr) {}
+        try {
+          replyPort.close();
+        } catch (_e) {}
+        return;
+      }
       try {
         const slice = await downloadChunkByteRange({
           requestId,
           sourceId: String(data.sourceId || data.streamId || ""),
-          chunkIndex: Number(data.chunkIndex || 0),
+          chunkIndex: reqChunkIndex,
           uri: String(data.uri || ""),
-          chunkSize: Number(data.chunkSize || 209_715_200),
-          byteOffset: Number(data.byteOffset || 0),
-          byteLength: Number(data.byteLength || 0)
+          chunkSize: reqChunkSize,
+          byteOffset: reqByteOffset,
+          byteLength: reqByteLength
         });
         // Copy into standalone transferable ArrayBuffer (auch sicher bei SharedArrayBuffer unter COOP/COEP)
         const copyBuf = new Uint8Array(slice).buffer;
@@ -4971,6 +5024,9 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     const introText = opts?.workerReachable === false
       ? "Server aktuell nicht erreichbar. Hinterlege deine eigenen Telegram API-Daten strikt lokal in diesem Browser, um Telegram Direct-Stream zu starten."
       : "Auf diesem Server sind keine Telegram API-Zugangsdaten hinterlegt. Hinterlege deine eigenen Telegram API-Daten — sie werden ausschließlich lokal im Browser gespeichert und niemals an den Server gesendet.";
+    const savedHashMasked = existingCustom?.custom_tg_api_hash
+      ? `${existingCustom.custom_tg_api_hash.slice(0, 4)}…${existingCustom.custom_tg_api_hash.slice(-4)}`
+      : "";
     overlay.innerHTML = `
       <div class="tp-overlay-card">
         <div class="tp-overlay-header">
@@ -4989,7 +5045,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
           <input id="tpEmergApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${existingCustom ? escapeHtml(String(existingCustom.custom_tg_api_id)) : ""}" placeholder="z. B. 12345678" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px" />
           <label class="tp-overlay-label" for="tpEmergApiHashInp">Telegram API-Hash (32 Hex-Zeichen):</label>
           <div style="display:flex;gap:6px;align-items:center">
-            <input id="tpEmergApiHashInp" class="tma-input" type="password" autocomplete="off" value="${existingCustom ? escapeHtml(existingCustom.custom_tg_api_hash) : ""}" placeholder="32-stelliger Hex-Hash (a–f, 0–9)" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />
+            <input id="tpEmergApiHashInp" class="tma-input" type="password" autocomplete="off" value="" placeholder="${savedHashMasked ? escapeHtml("Gespeichert: " + savedHashMasked + " (leer lassen oder neu eingeben)") : "32-stelliger Hex-Hash (a–f, 0–9)"}" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />
             <button type="button" id="tpEmergHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:8px 10px;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
           </div>
           ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" class="tma-input" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:12.5px" />` : ""}
@@ -5014,8 +5070,9 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     const updateLiveValidation = () => {
       const rawId = String(idInp?.value || "").trim();
       const rawHash = String(hashInp?.value || "").trim();
+      const effectiveHash = rawHash || (existingCustom?.custom_tg_api_hash || "");
       const idValid = TG_API_ID_REGEX.test(rawId);
-      const hashValid = TG_API_HASH_REGEX.test(rawHash);
+      const hashValid = TG_API_HASH_REGEX.test(effectiveHash);
       if (idInp) idInp.style.borderColor = !rawId ? "" : idValid ? "#10b981" : "#f43f5e";
       if (hashInp) hashInp.style.borderColor = !rawHash ? "" : hashValid ? "#10b981" : "#f43f5e";
       const allValid = idValid && hashValid;
@@ -5024,7 +5081,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
         saveBtn.style.opacity = allValid ? "1" : "0.78";
       }
       if (valMsgEl) {
-        if (!rawId && !rawHash) {
+        if (!rawId && !rawHash && !savedHashMasked) {
           valMsgEl.style.color = "var(--muted)";
           valMsgEl.textContent = "API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.";
         } else if (!idValid) {
@@ -5035,7 +5092,9 @@ async function promptCustomTgApiCredentialsModal(opts?: {
           valMsgEl.textContent = `API-Hash ungültig: Exakt 32 Hex-Zeichen erwartet (aktuell ${rawHash.length}).`;
         } else {
           valMsgEl.style.color = "#34d399";
-          valMsgEl.textContent = "✅ Format gültig — bereit zum lokalen Speichern.";
+          valMsgEl.textContent = rawHash
+            ? "✅ Format gültig — bereit zum lokalen Speichern."
+            : "✅ Gespeicherter API-Hash wird beibehalten — bereit zum Fortfahren.";
         }
       }
       return allValid;
@@ -5070,6 +5129,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       if (_activeEmergencyCfgCleanup === cancelEmergency) {
         _activeEmergencyCfgCleanup = null;
       }
+      if (hashInp) hashInp.value = "";
       overlay.remove();
       if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
       if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
@@ -5097,9 +5157,10 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     });
     saveBtn?.addEventListener("click", async () => {
       const cleanId = String(idInp?.value || "").trim();
-      const cleanHash = String(hashInp?.value || "").trim();
+      const enteredHash = String(hashInp?.value || "").trim();
+      const cleanHash = enteredHash || (existingCustom?.custom_tg_api_hash || "");
       idInp.value = cleanId;
-      hashInp.value = cleanHash;
+      hashInp.value = enteredHash;
       if (!updateLiveValidation()) return;
 
       const saveRes = await setCustomTgApiCredentials(cleanId, cleanHash);
@@ -5169,12 +5230,21 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       if (_activeMtprotoLoginCleanup === cancelLoginModal) {
         _activeMtprotoLoginCleanup = null;
       }
-      document.getElementById("tpMtprotoLoginModalOverlay")?.remove();
+      const existingModal = document.getElementById("tpMtprotoLoginModalOverlay");
+      if (existingModal) {
+        existingModal.querySelectorAll('input[type="password"], #tpLoginByoApiHashInp, #tpLogin2faInp').forEach((el) => {
+          (el as HTMLInputElement).value = "";
+        });
+        existingModal.remove();
+      }
       if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
       if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
     };
 
     const isCustomActive = Boolean(customCreds);
+    const loginSavedHashMasked = customCreds?.custom_tg_api_hash
+      ? `${customCreds.custom_tg_api_hash.slice(0, 4)}…${customCreds.custom_tg_api_hash.slice(-4)}`
+      : "";
     const activeSourceBadge = isCustomActive
       ? `<span class="tp-overlay-badge">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
       : `<span class="tp-overlay-badge is-ok">Server-API aktiv</span>`;
@@ -5244,7 +5314,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
             </div>
             <input id="tpLoginByoApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;padding:7px 10px;font-size:12.5px" />
             <div style="display:flex;gap:6px;align-items:center">
-              <input id="tpLoginByoApiHashInp" class="tma-input" type="password" autocomplete="off" value="${customCreds ? escapeHtml(customCreds.custom_tg_api_hash) : ""}" placeholder="API-Hash (32 Hex-Zeichen)" style="flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace" />
+              <input id="tpLoginByoApiHashInp" class="tma-input" type="password" autocomplete="off" value="" placeholder="${loginSavedHashMasked ? escapeHtml("Gespeichert: " + loginSavedHashMasked + " (leer lassen oder neu eingeben)") : "API-Hash (32 Hex-Zeichen)"}" style="flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace" />
               <button type="button" id="tpLoginByoHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:6px 9px;font-size:11.5px" title="API-Hash ein-/ausblenden">👁️</button>
             </div>
             <div id="tpLoginByoValMsg" style="font-size:11px;color:var(--muted);min-height:15px"></div>
@@ -5271,8 +5341,9 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     const validateByoInline = () => {
       const idVal = String(byoIdInp?.value || "").trim();
       const hashVal = String(byoHashInp?.value || "").trim();
+      const effectiveHashVal = hashVal || (customCreds?.custom_tg_api_hash || "");
       const okId = TG_API_ID_REGEX.test(idVal);
-      const okHash = TG_API_HASH_REGEX.test(hashVal);
+      const okHash = TG_API_HASH_REGEX.test(effectiveHashVal);
       if (byoIdInp) byoIdInp.style.borderColor = !idVal ? "" : okId ? "#10b981" : "#f43f5e";
       if (byoHashInp) byoHashInp.style.borderColor = !hashVal ? "" : okHash ? "#10b981" : "#f43f5e";
       if (byoSaveBtn) {
@@ -5280,7 +5351,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
         byoSaveBtn.style.opacity = okId && okHash ? "1" : "0.78";
       }
       if (byoValEl) {
-        if (!idVal && !hashVal) {
+        if (!idVal && !hashVal && !loginSavedHashMasked) {
           byoValEl.style.color = "var(--muted)";
           byoValEl.textContent = "";
         } else if (!okId) {
@@ -5291,7 +5362,7 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
           byoValEl.textContent = `API-Hash: 32 Hex-Zeichen erforderlich (${hashVal.length}/32).`;
         } else {
           byoValEl.style.color = "#34d399";
-          byoValEl.textContent = "✅ Gültiges Format.";
+          byoValEl.textContent = hashVal ? "✅ Gültiges Format." : "✅ Gespeicherter API-Hash bleibt aktiv.";
         }
       }
       return okId && okHash;
@@ -5314,7 +5385,8 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
       byoIdInp.value = byoIdInp.value.trim();
       byoHashInp.value = byoHashInp.value.trim();
       if (!validateByoInline()) return;
-      const res = await setCustomTgApiCredentials(byoIdInp.value, byoHashInp.value);
+      const effectiveHash = byoHashInp.value || (customCreds?.custom_tg_api_hash || "");
+      const res = await setCustomTgApiCredentials(byoIdInp.value, effectiveHash);
       if (!res.ok) {
         if (byoValEl) {
           byoValEl.style.color = "#fb7185";

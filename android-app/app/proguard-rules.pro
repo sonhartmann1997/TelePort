@@ -29,6 +29,12 @@
 -keep interface org.bouncycastle.** { *; }
 -dontwarn org.bouncycastle.**
 
+# Google Tink (Ed25519 / X25519 on Fire OS 6/7/8)
+-keep class com.google.crypto.tink.subtle.X25519** { *; }
+-keep class com.google.crypto.tink.subtle.Ed25519Sign** { *; }
+-keep class com.google.crypto.tink.subtle.Ed25519Verify** { *; }
+-dontwarn com.google.crypto.tink.**
+
 # AndroidX WorkManager & Foreground Service Workers
 -keep class androidx.work.** { *; }
 -keep interface androidx.work.** { *; }

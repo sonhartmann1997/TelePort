@@ -67,8 +67,16 @@ object TeleportCrypto {
     // 1. Canonical AAD Builders & Canonical Ed25519 Signing Strings (§4.1, §5.1)
     // =========================================================================
 
+    private val SAFE_AAD_TOKEN_REGEX = Regex("^[A-Za-z0-9_-]+$")
+
+    private fun requireSafeAadToken(value: String, label: String, maxLen: Int = 64) {
+        require(value.isNotEmpty() && value.length <= maxLen && SAFE_AAD_TOKEN_REGEX.matches(value)) {
+            "$label contains disallowed characters or invalid length for canonical AAD/binding"
+        }
+    }
+
     fun buildMediaCatalogAad(mediaId: String, keyVersion: Int): String {
-        require(mediaId.isNotBlank()) { "mediaId must not be blank" }
+        requireSafeAadToken(mediaId, "mediaId", 64)
         require(keyVersion >= 1) { "keyVersion must be >= 1" }
         return "v1|media_catalog|$mediaId|$keyVersion"
     }
@@ -79,7 +87,7 @@ object TeleportCrypto {
         episode: Int = 0,
         keyVersion: Int
     ): String {
-        require(mediaId.isNotBlank()) { "mediaId must not be blank" }
+        requireSafeAadToken(mediaId, "mediaId", 64)
         require(season >= 0 && episode >= 0) { "season and episode must be >= 0" }
         require(keyVersion >= 1) { "keyVersion must be >= 1" }
         return "v1|media_sources|$mediaId:$season:$episode|$keyVersion"
@@ -93,9 +101,9 @@ object TeleportCrypto {
         episode: Int = 0,
         keyVersion: Int
     ): String {
-        require(userHash.isNotBlank()) { "userHash must not be blank" }
-        require(profileId.isNotBlank()) { "profileId must not be blank" }
-        require(mediaId.isNotBlank()) { "mediaId must not be blank" }
+        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(profileId, "profileId", 64)
+        requireSafeAadToken(mediaId, "mediaId", 64)
         require(season >= 0 && episode >= 0) { "season and episode must be >= 0" }
         require(keyVersion >= 1) { "keyVersion must be >= 1" }
         return "v1|watch_progress|$userHash:$profileId:$mediaId:$season:$episode|$keyVersion"
@@ -107,16 +115,16 @@ object TeleportCrypto {
         mediaId: String,
         keyVersion: Int
     ): String {
-        require(userHash.isNotBlank()) { "userHash must not be blank" }
-        require(profileId.isNotBlank()) { "profileId must not be blank" }
-        require(mediaId.isNotBlank()) { "mediaId must not be blank" }
+        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(profileId, "profileId", 64)
+        requireSafeAadToken(mediaId, "mediaId", 64)
         require(keyVersion >= 1) { "keyVersion must be >= 1" }
         return "v1|watchlist|$userHash:$profileId:$mediaId|$keyVersion"
     }
 
     fun buildEncKeyBindPayload(deviceId: String, encPubKeyB64u: String): ByteArray {
-        require(deviceId.isNotBlank()) { "deviceId must not be blank" }
-        require(encPubKeyB64u.isNotBlank()) { "encPubKeyB64u must not be blank" }
+        requireSafeAadToken(deviceId, "deviceId", 64)
+        requireSafeAadToken(encPubKeyB64u, "encPubKeyB64u", 128)
         return "TP_ENC_BIND:$deviceId:$encPubKeyB64u".toByteArray(Charsets.UTF_8)
     }
 
@@ -144,15 +152,15 @@ object TeleportCrypto {
     }
 
     fun buildKeyWrapInfo(userHash: String, deviceId: String, keySlot: String): ByteArray {
-        require(userHash.isNotBlank()) { "userHash must not be blank" }
-        require(deviceId.isNotBlank()) { "deviceId must not be blank" }
-        require(keySlot.isNotBlank()) { "keySlot must not be blank" }
+        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(deviceId, "deviceId", 64)
+        requireSafeAadToken(keySlot, "keySlot", 64)
         return "tp-v1-wrap|$userHash|$deviceId|$keySlot".toByteArray(Charsets.UTF_8)
     }
 
     fun buildSasInfo(deviceEncPubB64u: String, phoneEncPubB64u: String): ByteArray {
-        require(deviceEncPubB64u.isNotBlank()) { "deviceEncPubB64u must not be blank" }
-        require(phoneEncPubB64u.isNotBlank()) { "phoneEncPubB64u must not be blank" }
+        requireSafeAadToken(deviceEncPubB64u, "deviceEncPubB64u", 128)
+        requireSafeAadToken(phoneEncPubB64u, "phoneEncPubB64u", 128)
         return "tp-v1-sas-v1|$deviceEncPubB64u|$phoneEncPubB64u".toByteArray(Charsets.UTF_8)
     }
 
@@ -218,11 +226,11 @@ object TeleportCrypto {
 
     fun deflateRaw(input: ByteArray): ByteArray {
         val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true) // nowrap = true (RFC 1951 raw)
+        val buffer = ByteArray(4096)
         try {
             deflater.setInput(input)
             deflater.finish()
             val out = ByteArrayOutputStream(maxOf(64, input.size))
-            val buffer = ByteArray(4096)
             while (!deflater.finished()) {
                 val count = deflater.deflate(buffer)
                 if (count > 0) {
@@ -233,6 +241,7 @@ object TeleportCrypto {
             }
             return out.toByteArray()
         } finally {
+            Arrays.fill(buffer, 0.toByte())
             deflater.end()
         }
     }
@@ -242,10 +251,10 @@ object TeleportCrypto {
             "Invalid deflate slice bounds"
         }
         val inflater = Inflater(true) // nowrap = true (RFC 1951 raw)
+        val buffer = ByteArray(4096)
         try {
             inflater.setInput(deflated, offset, length)
             val out = ByteArrayOutputStream(maxOf(128, length * 2))
-            val buffer = ByteArray(4096)
             var totalBytes = 0
             while (!inflater.finished()) {
                 val count = inflater.inflate(buffer)
@@ -264,6 +273,7 @@ object TeleportCrypto {
             }
             return out.toByteArray()
         } finally {
+            Arrays.fill(buffer, 0.toByte())
             inflater.end()
         }
     }
@@ -274,17 +284,21 @@ object TeleportCrypto {
      */
     fun packDeflated256Block(utf8Plaintext: ByteArray): ByteArray {
         val deflated = deflateRaw(utf8Plaintext)
-        val deflateLen = deflated.size
-        val unpaddedLen = 4 + deflateLen
-        val rem = unpaddedLen % GCM_PADDING_BLOCK_BYTES
-        val paddedLen = if (rem == 0) unpaddedLen else unpaddedLen + (GCM_PADDING_BLOCK_BYTES - rem)
-        val frame = ByteArray(paddedLen) // zero-initialized (0x00 padding)
-        frame[0] = ((deflateLen ushr 24) and 0xFF).toByte()
-        frame[1] = ((deflateLen ushr 16) and 0xFF).toByte()
-        frame[2] = ((deflateLen ushr 8) and 0xFF).toByte()
-        frame[3] = (deflateLen and 0xFF).toByte()
-        System.arraycopy(deflated, 0, frame, 4, deflateLen)
-        return frame
+        try {
+            val deflateLen = deflated.size
+            val unpaddedLen = 4 + deflateLen
+            val rem = unpaddedLen % GCM_PADDING_BLOCK_BYTES
+            val paddedLen = if (rem == 0) unpaddedLen else unpaddedLen + (GCM_PADDING_BLOCK_BYTES - rem)
+            val frame = ByteArray(paddedLen) // zero-initialized (0x00 padding)
+            frame[0] = ((deflateLen ushr 24) and 0xFF).toByte()
+            frame[1] = ((deflateLen ushr 16) and 0xFF).toByte()
+            frame[2] = ((deflateLen ushr 8) and 0xFF).toByte()
+            frame[3] = (deflateLen and 0xFF).toByte()
+            System.arraycopy(deflated, 0, frame, 4, deflateLen)
+            return frame
+        } finally {
+            Arrays.fill(deflated, 0.toByte())
+        }
     }
 
     /**
@@ -322,13 +336,18 @@ object TeleportCrypto {
         customSalt: ByteArray? = null,
         customIv: ByteArray? = null
     ): String {
-        return encryptGcmEnvelopeBytes(
-            plaintextBytes = plaintextUtf8.toByteArray(Charsets.UTF_8),
-            masterKey = masterKey,
-            aad = aad,
-            customSalt = customSalt,
-            customIv = customIv
-        )
+        val plaintextBytes = plaintextUtf8.toByteArray(Charsets.UTF_8)
+        return try {
+            encryptGcmEnvelopeBytes(
+                plaintextBytes = plaintextBytes,
+                masterKey = masterKey,
+                aad = aad,
+                customSalt = customSalt,
+                customIv = customIv
+            )
+        } finally {
+            Arrays.fill(plaintextBytes, 0.toByte())
+        }
     }
 
     fun encryptGcmEnvelopeBytes(
@@ -371,7 +390,11 @@ object TeleportCrypto {
         aad: String
     ): String {
         val bytes = decryptGcmEnvelopeBytes(envelopeB64u, masterKey, aad)
-        return String(bytes, Charsets.UTF_8)
+        return try {
+            String(bytes, Charsets.UTF_8)
+        } finally {
+            Arrays.fill(bytes, 0.toByte())
+        }
     }
 
     fun decryptGcmEnvelopeBytes(
@@ -538,19 +561,24 @@ object TeleportCrypto {
             X25519.generatePrivateKey(secureRandom, priv)
             priv
         }
-        require(ephPriv.size == X25519.SCALAR_SIZE) { "Ephemeral private key must be 32 bytes" }
-        val ephPub = deriveX25519PublicKey(ephPriv)
-        val hkdfSalt = customHkdfSalt16 ?: randomBytes(GCM_SALT_BYTES)
-        val gcmNonce = customGcmNonce12 ?: randomBytes(GCM_IV_BYTES)
-        require(hkdfSalt.size == GCM_SALT_BYTES) { "hkdfSalt must be 16 bytes" }
-        require(gcmNonce.size == GCM_IV_BYTES) { "gcmNonce must be 12 bytes" }
-
-        val ikm = calculateX25519SharedSecret(ephPriv, recipientEncPubKey32)
-        val info = buildKeyWrapInfo(userHash, deviceId, keySlot)
-        val wrapKey = hkdfSha256(ikm = ikm, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
+        var ikm: ByteArray? = null
+        var wrapKey: ByteArray? = null
         try {
+            require(ephPriv.size == X25519.SCALAR_SIZE) { "Ephemeral private key must be 32 bytes" }
+            val ephPub = deriveX25519PublicKey(ephPriv)
+            val hkdfSalt = customHkdfSalt16 ?: randomBytes(GCM_SALT_BYTES)
+            val gcmNonce = customGcmNonce12 ?: randomBytes(GCM_IV_BYTES)
+            require(hkdfSalt.size == GCM_SALT_BYTES) { "hkdfSalt must be 16 bytes" }
+            require(gcmNonce.size == GCM_IV_BYTES) { "gcmNonce must be 12 bytes" }
+
+            val shared = calculateX25519SharedSecret(ephPriv, recipientEncPubKey32)
+            ikm = shared
+            val info = buildKeyWrapInfo(userHash, deviceId, keySlot)
+            val derivedWrapKey = hkdfSha256(ikm = shared, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
+            wrapKey = derivedWrapKey
+
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
             cipher.updateAAD(info)
             val cipherWithTag = cipher.doFinal(rawKeyToWrap)
 
@@ -569,8 +597,8 @@ object TeleportCrypto {
             return encodeBase64Url(envelope)
         } finally {
             Arrays.fill(ephPriv, 0.toByte())
-            Arrays.fill(ikm, 0.toByte())
-            Arrays.fill(wrapKey, 0.toByte())
+            ikm?.let { Arrays.fill(it, 0.toByte()) }
+            wrapKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -600,16 +628,18 @@ object TeleportCrypto {
         val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
 
         val ikm = calculateX25519SharedSecret(myEncPrivateKey32, ephPub)
-        val info = buildKeyWrapInfo(userHash, deviceId, keySlot)
-        val wrapKey = hkdfSha256(ikm = ikm, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
+        var wrapKey: ByteArray? = null
         try {
+            val info = buildKeyWrapInfo(userHash, deviceId, keySlot)
+            val derivedWrapKey = hkdfSha256(ikm = ikm, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
+            wrapKey = derivedWrapKey
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
             cipher.updateAAD(info)
             return cipher.doFinal(cipherWithTag)
         } finally {
             Arrays.fill(ikm, 0.toByte())
-            Arrays.fill(wrapKey, 0.toByte())
+            wrapKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -631,18 +661,21 @@ object TeleportCrypto {
         val normalizedPairingCode = pairingCode.trim().uppercase()
         require(normalizedPairingCode.isNotEmpty()) { "pairingCode must not be empty" }
         val ikm = calculateX25519SharedSecret(myEncPrivateKey32, peerEncPublicKey32)
+        var hkdfBytes: ByteArray? = null
         try {
             val salt = normalizedPairingCode.toByteArray(Charsets.UTF_8)
             val info = buildSasInfo(deviceEncPubB64u, phoneEncPubB64u)
-            val hkdfBytes = hkdfSha256(ikm = ikm, salt = salt, info = info, length = SAS_LENGTH)
+            val derived = hkdfSha256(ikm = ikm, salt = salt, info = info, length = SAS_LENGTH)
+            hkdfBytes = derived
             val sb = StringBuilder(SAS_LENGTH)
             for (i in 0 until SAS_LENGTH) {
-                val idx = hkdfBytes[i].toInt() and 31
+                val idx = derived[i].toInt() and 31
                 sb.append(SAS_ALPHABET[idx])
             }
             return sb.toString()
         } finally {
             Arrays.fill(ikm, 0.toByte())
+            hkdfBytes?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -727,9 +760,16 @@ object TeleportCrypto {
             return cipher.doFinal(dataAtOffset)
         }
         val alignedBuffer = ByteArray(seek.intraBlockSkip + dataAtOffset.size)
-        System.arraycopy(dataAtOffset, 0, alignedBuffer, seek.intraBlockSkip, dataAtOffset.size)
-        val fullOut = cipher.doFinal(alignedBuffer)
-        return fullOut.copyOfRange(seek.intraBlockSkip, fullOut.size)
+        var fullOut: ByteArray? = null
+        return try {
+            System.arraycopy(dataAtOffset, 0, alignedBuffer, seek.intraBlockSkip, dataAtOffset.size)
+            val out = cipher.doFinal(alignedBuffer)
+            fullOut = out
+            out.copyOfRange(seek.intraBlockSkip, out.size)
+        } finally {
+            Arrays.fill(alignedBuffer, 0.toByte())
+            fullOut?.let { Arrays.fill(it, 0.toByte()) }
+        }
     }
 
     /**
@@ -754,7 +794,11 @@ object TeleportCrypto {
             IvParameterSpec(seek.counterBlock)
         )
         val decryptedAligned = cipher.doFinal(bytesFromAlignedOffset)
-        return decryptedAligned.copyOfRange(seek.intraBlockSkip, decryptedAligned.size)
+        return try {
+            decryptedAligned.copyOfRange(seek.intraBlockSkip, decryptedAligned.size)
+        } finally {
+            Arrays.fill(decryptedAligned, 0.toByte())
+        }
     }
 
     // =========================================================================

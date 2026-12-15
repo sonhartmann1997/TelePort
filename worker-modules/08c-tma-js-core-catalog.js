@@ -9339,26 +9339,106 @@
         );
       }
 
+      function isBlockedPrivateOrLocalImageHostClient(rawHostname) {
+        const host = String(rawHostname || "").trim().toLowerCase().replace(/^\\[|\\]$/g, "");
+        if (!host) return true;
+        if (
+          host === "localhost" ||
+          host === "ip6-localhost" ||
+          host === "0.0.0.0" ||
+          host === "::" ||
+          host === "::1" ||
+          host.endsWith(".localhost") ||
+          host.endsWith(".local") ||
+          host.endsWith(".internal") ||
+          host.endsWith(".home.arpa") ||
+          !host.includes(".")
+        ) {
+          return true;
+        }
+        const v4 = host.match(/^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/);
+        if (v4) {
+          const a = Number(v4[1]);
+          const b = Number(v4[2]);
+          const c = Number(v4[3]);
+          const d = Number(v4[4]);
+          if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+          if (
+            a === 0 ||
+            a === 10 ||
+            a === 127 ||
+            (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168) ||
+            (a === 100 && b >= 64 && b <= 127)
+          ) {
+            return true;
+          }
+          return false;
+        }
+        if (/^\\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return true;
+        if (host.includes(":")) {
+          if (
+            host === "::1" ||
+            host.startsWith("fe80:") ||
+            host.startsWith("fc") ||
+            host.startsWith("fd") ||
+            host.startsWith("::ffff:")
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function normalizeSafePublicHttpsImageUrlClient(rawHttpsOrHttp) {
+        const unsafeRe = /[\\s"'()<>\\\\\\u0000-\\u001F\\u007F]/;
+        if (!rawHttpsOrHttp || rawHttpsOrHttp.length > 2048 || unsafeRe.test(rawHttpsOrHttp)) return "";
+        let cand = rawHttpsOrHttp;
+        if (cand.startsWith("http://")) cand = "https://" + cand.slice(7);
+        else if (cand.startsWith("//")) cand = "https:" + cand;
+        if (!cand.startsWith("https://")) return "";
+        try {
+          const parsed = new URL(cand);
+          if (parsed.protocol !== "https:") return "";
+          if (parsed.username || parsed.password) return "";
+          if (parsed.port && parsed.port !== "443") return "";
+          if (isBlockedPrivateOrLocalImageHostClient(parsed.hostname)) return "";
+          const serialized = parsed.toString();
+          if (unsafeRe.test(serialized)) return "";
+          return serialized;
+        } catch (_e) {
+          return "";
+        }
+      }
+
       function resolveTmdbImageUrl(raw, size = "w342") {
-        const sz = String(size || "w342").trim() || "w342";
+        const rawSz = String(size || "w342").trim();
+        const sz = /^(?:w\\d+|h\\d+|original)$/i.test(rawSz) ? rawSz : "w342";
         const val = String(raw || "").trim();
-        if (!val || isInvalidPosterTokenClient(val)) return "";
-        if (val.startsWith("data:image/")) return val;
+        if (!val || val.length > 700000 || isInvalidPosterTokenClient(val)) return "";
+        const low = val.toLowerCase();
+        if (low.startsWith("data:image/")) {
+          return /^data:image\\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]{8,680000}$/i.test(val) ? val : "";
+        }
+        if (/[\\s"'()<>\\\\\\u0000-\\u001F\\u007F]/.test(val)) return "";
 
         // Vollständige TMDB-URLs normalisieren (immer HTTPS + gewünschte speicherschonende Größe erzwingen)
-        const tmdbFullMatch = val.match(/^https?:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(?:w\\d+|h\\d+|original)(\\/[^\\s"'<>?#]+)/i);
+        const tmdbFullMatch = val.match(/^https?:\\/\\/image\\.tmdb\\.org\\/t\\/p\\/(?:w\\d+|h\\d+|original)(\\/[A-Za-z0-9._/-]+)$/i);
         if (tmdbFullMatch) {
-          return "https://image.tmdb.org/t/p/" + sz + tmdbFullMatch[1];
+          const tmdbPath = tmdbFullMatch[1];
+          if (tmdbPath.includes("..") || tmdbPath.includes("//")) return "";
+          return "https://image.tmdb.org/t/p/" + sz + tmdbPath;
         }
-        if (val.startsWith("https://")) return val;
-        if (val.startsWith("http://")) return "https://" + val.slice(7);
-        if (val.startsWith("//")) return "https:" + val;
+        if (low.startsWith("https://") || low.startsWith("http://") || val.startsWith("//")) {
+          return normalizeSafePublicHttpsImageUrlClient(val);
+        }
 
         // Relative Pfade (/abc.jpg, abc.jpg oder t/p/w500/abc.jpg) normalisieren
         const stripped = val.replace(/^\\/?t\\/p\\/(?:w\\d+|h\\d+|original)\\/?/i, "");
         if (!stripped || /^[a-z][a-z0-9+.-]*:/i.test(stripped)) return "";
         const cleanPath = stripped.startsWith("/") ? stripped : ("/" + stripped);
-        if (cleanPath.length < 4 || /\\s/.test(cleanPath)) return "";
+        if (cleanPath.length < 4 || cleanPath.includes("..") || cleanPath.includes("//") || !/^\\/[A-Za-z0-9._/-]{3,240}$/.test(cleanPath)) return "";
         return "https://image.tmdb.org/t/p/" + sz + cleanPath;
       }
 
@@ -9393,8 +9473,10 @@
 
       function toSafeCssUrlTokenClient(rawUrl) {
         const u = String(rawUrl || "").trim();
-        if (!u || (!u.startsWith("https://") && !u.startsWith("data:image/"))) return "";
-        return u.replace(/['"()\\\\\\r\\n]/g, "");
+        if (!u || /[\\s'"()<>\\\\;\\u0000-\\u001F\\u007F]/.test(u)) return "";
+        if (u.startsWith("https://")) return normalizeSafePublicHttpsImageUrlClient(u);
+        if (/^data:image\\/(?:png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]{8,680000}$/i.test(u)) return u;
+        return "";
       }
 
       // Live-Synchronisation eines geheilten / nachgeladenen / manuell geänderten Posters zurück in Katalog-Karten, Merkliste, Similar & Hero

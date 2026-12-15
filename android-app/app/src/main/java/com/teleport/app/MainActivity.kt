@@ -3016,7 +3016,7 @@ class MainActivity : Activity() {
         fun playSource(jsonPayloadString: String?) {
             if (!isTrustedBridgeOrigin()) return
             val payload = (jsonPayloadString ?: "").trim()
-            if (payload.isEmpty()) return
+            if (payload.isEmpty() || payload.length > 256 * 1024) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 launchNativePlayerWithPayload(payload)
@@ -3031,31 +3031,35 @@ class MainActivity : Activity() {
             if (!isTrustedBridgeOrigin()) return "{}"
             return try {
                 val snap = keystoreVault.getSnapshot()
-                val syncMeta = catalogDb.getSyncMeta()
-                val tdlibOk = isTdlibNativeAuthorized()
-                val tgApiStatus = TelePortApplication.tdLibManager(this@MainActivity).getTgApiCredentialStatusJson()
-                val liveTdState = tgApiStatus.optString("tdlib_state", if (tdlibOk) "WaitReady" else "WaitOtherDeviceConfirmation")
-                JSONObject().apply {
-                    put("ok", true)
-                    put("platform", platformName)
-                    put("app_version", BuildConfig.VERSION_NAME)
-                    put("device_id", snap.deviceId)
-                    put("paired", !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty())
-                    put("user_hash", snap.userHash ?: "")
-                    put("current_key_version", snap.currentKeyVersion)
-                    put("has_app_key", snap.liveAppKeys.isNotEmpty())
-                    put("has_user_key", snap.userPrivateKey != null)
-                    put("tdlib_authorized", tdlibOk)
-                    put("tdlib_state", liveTdState)
-                    put("tg_api_source", tgApiStatus.optString("source", "none"))
-                    put("has_custom_tg_api", tgApiStatus.optBoolean("has_custom", false))
-                    put("server_tg_api_configured", tgApiStatus.optBoolean("server_configured", false))
-                    put("catalog_count", catalogDb.getTotalActiveCatalogCount())
-                    put("db_epoch_id", syncMeta.dbEpochId)
-                    put("last_revision_id", syncMeta.lastRevisionId)
-                    put("server_origin", configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@MainActivity)).orEmpty())
-                    put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
-                }.toString()
+                try {
+                    val syncMeta = catalogDb.getSyncMeta()
+                    val tdlibOk = isTdlibNativeAuthorized()
+                    val tgApiStatus = TelePortApplication.tdLibManager(this@MainActivity).getTgApiCredentialStatusJson()
+                    val liveTdState = tgApiStatus.optString("tdlib_state", if (tdlibOk) "WaitReady" else "WaitOtherDeviceConfirmation")
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("platform", platformName)
+                        put("app_version", BuildConfig.VERSION_NAME)
+                        put("device_id", snap.deviceId)
+                        put("paired", !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty())
+                        put("user_hash", snap.userHash ?: "")
+                        put("current_key_version", snap.currentKeyVersion)
+                        put("has_app_key", snap.liveAppKeys.isNotEmpty())
+                        put("has_user_key", snap.userPrivateKey != null)
+                        put("tdlib_authorized", tdlibOk)
+                        put("tdlib_state", liveTdState)
+                        put("tg_api_source", tgApiStatus.optString("source", "none"))
+                        put("has_custom_tg_api", tgApiStatus.optBoolean("has_custom", false))
+                        put("server_tg_api_configured", tgApiStatus.optBoolean("server_configured", false))
+                        put("catalog_count", catalogDb.getTotalActiveCatalogCount())
+                        put("db_epoch_id", syncMeta.dbEpochId)
+                        put("last_revision_id", syncMeta.lastRevisionId)
+                        put("server_origin", configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@MainActivity)).orEmpty())
+                        put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
+                    }.toString()
+                } finally {
+                    snap.zeroizeSensitiveCopies()
+                }
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
             }
@@ -3340,11 +3344,19 @@ class MainActivity : Activity() {
         fun startModeASafUpload(specJson: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
             return try {
-                val spec = JSONObject((specJson ?: "{}").trim())
+                val rawSpec = (specJson ?: "{}").trim()
+                if (rawSpec.length > 256 * 1024) {
+                    return JSONObject().put("ok", false).put("error", "Upload-Spezifikation überschreitet das Größenlimit.").toString()
+                }
+                val spec = JSONObject(rawSpec)
                 val safUriStr = spec.optString("saf_uri", "").trim()
                     .ifEmpty { selectedSafVideoUri?.toString().orEmpty() }
                 if (safUriStr.isEmpty()) {
                     return JSONObject().put("ok", false).put("error", "Keine SAF-Videodatei ausgewählt.").toString()
+                }
+                val parsedSafUri = Uri.parse(safUriStr)
+                if (!parsedSafUri.scheme.equals("content", ignoreCase = true)) {
+                    return JSONObject().put("ok", false).put("error", "Nur SAF content://-URIs sind für Uploads erlaubt.").toString()
                 }
                 val tmdbId = spec.optInt("tmdb_id", 0)
                 val rawMediaType = spec.optString("media_type", "movie").trim().lowercase().ifEmpty { "movie" }
@@ -3378,12 +3390,15 @@ class MainActivity : Activity() {
                     ?: JSONObject().put("tmdb_id", tmdbId).put("media_type", mediaType).toString()
                 val jobId = spec.optString("job_id", "").trim()
                     .ifEmpty { "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}" }
+                if (jobId.length > 128 || jobId.contains("..") || jobId.contains('/') || jobId.contains('\\')) {
+                    return JSONObject().put("ok", false).put("error", "Ungültige job_id.").toString()
+                }
                 val wifiOnly = spec.optBoolean("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
 
                 val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
                     jobId = jobId,
                     sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
-                    safUri = Uri.parse(safUriStr),
+                    safUri = parsedSafUri,
                     targetChannelId = targetChannelId,
                     mediaId = spec.optString("media_id", "").trim(),
                     tmdbId = tmdbId,
@@ -3422,7 +3437,11 @@ class MainActivity : Activity() {
         fun startModeBMirrorUpload(specJson: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
             return try {
-                val spec = JSONObject((specJson ?: "{}").trim())
+                val rawSpec = (specJson ?: "{}").trim()
+                if (rawSpec.length > 256 * 1024) {
+                    return JSONObject().put("ok", false).put("error", "Mirror-Spezifikation überschreitet das Größenlimit.").toString()
+                }
+                val spec = JSONObject(rawSpec)
                 val mediaId = spec.optString("media_id", "").trim()
                 val sourceId = spec.optString("source_id", "").trim()
                 val season = spec.optInt("season", 0).coerceAtLeast(0)
@@ -3470,8 +3489,8 @@ class MainActivity : Activity() {
         fun resumeUploadCheckpoint(jobId: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
             val id = (jobId ?: "").trim()
-            if (id.isEmpty()) {
-                return JSONObject().put("ok", false).put("error", "job_id fehlt").toString()
+            if (id.isEmpty() || id.length > 128 || id.contains("..") || id.contains('/') || id.contains('\\')) {
+                return JSONObject().put("ok", false).put("error", "Ungültige job_id").toString()
             }
             val ok = resumeUploadCheckpointById(id)
             return JSONObject().put("ok", ok).put("job_id", id).toString()

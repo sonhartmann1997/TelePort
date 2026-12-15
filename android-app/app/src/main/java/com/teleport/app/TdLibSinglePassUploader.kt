@@ -681,20 +681,22 @@ class TdLibSinglePassUploader(
             } else {
                 TeleportCrypto.decodeBase64Url(clean)
             }
-            require(privBytes.size == 32) {
-                "Ed25519 Private-Key muss exakt 32 Bytes lang sein (erhalten: ${privBytes.size} Bytes)."
-            }
-
-            val salt = TeleportCrypto.randomBytes(ADMIN_SALT_BYTES)
-            val iv = TeleportCrypto.randomBytes(ADMIN_IV_BYTES)
-            val wrapKey = derivePassphraseWrapKey(passphrase, salt, ADMIN_PBKDF2_ITERATIONS_V2)
-
+            var wrapKey: ByteArray? = null
             try {
+                require(privBytes.size == 32) {
+                    "Ed25519 Private-Key muss exakt 32 Bytes lang sein (erhalten: ${privBytes.size} Bytes)."
+                }
+
+                val salt = TeleportCrypto.randomBytes(ADMIN_SALT_BYTES)
+                val iv = TeleportCrypto.randomBytes(ADMIN_IV_BYTES)
+                val derivedWrapKey = derivePassphraseWrapKey(passphrase, salt, ADMIN_PBKDF2_ITERATIONS_V2)
+                wrapKey = derivedWrapKey
+
                 val pubBytes = TeleportCrypto.deriveEd25519PublicKey(privBytes)
                 val pubB64u = TeleportCrypto.encodeBase64Url(pubBytes)
 
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, iv))
+                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(128, iv))
                 cipher.updateAAD(ADMIN_VAULT_AAD)
                 val cipherWithTag = cipher.doFinal(privBytes)
 
@@ -726,7 +728,7 @@ class TdLibSinglePassUploader(
                 return pubB64u
             } finally {
                 Arrays.fill(privBytes, 0.toByte())
-                Arrays.fill(wrapKey, 0.toByte())
+                wrapKey?.let { Arrays.fill(it, 0.toByte()) }
             }
         }
 
@@ -738,6 +740,9 @@ class TdLibSinglePassUploader(
             val file = getVaultFile(context)
             require(file.exists() && file.isFile) {
                 "Kein lokaler Admin-Ed25519-Schlüssel auf diesem Gerät hinterlegt."
+            }
+            require(file.length() in 1L..1024L) {
+                "Ungültige Größe des lokalen Admin-Schlüssel-Tresors."
             }
             val envelope = file.readBytes()
             val headerLen = 1 + ADMIN_SALT_BYTES + ADMIN_IV_BYTES
@@ -755,23 +760,30 @@ class TdLibSinglePassUploader(
             val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
             val wrapKey = derivePassphraseWrapKey(passphrase, salt, iterations)
 
+            var decryptedPriv32: ByteArray? = null
+            var handedOff = false
             try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, iv))
                 cipher.updateAAD(ADMIN_VAULT_AAD)
-                val decryptedPriv32 = cipher.doFinal(cipherWithTag)
-                require(decryptedPriv32.size == 32) {
-                    "Entschlüsselter Admin-Key hat ungültige Länge (${decryptedPriv32.size})."
+                val decrypted = cipher.doFinal(cipherWithTag)
+                decryptedPriv32 = decrypted
+                require(decrypted.size == 32) {
+                    "Entschlüsselter Admin-Key hat ungültige Länge (${decrypted.size})."
                 }
-                val pubB64u = TeleportCrypto.encodeBase64Url(TeleportCrypto.deriveEd25519PublicKey(decryptedPriv32))
+                val pubB64u = TeleportCrypto.encodeBase64Url(TeleportCrypto.deriveEd25519PublicKey(decrypted))
 
                 synchronized(ramLock) {
                     unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
-                    unlockedAdminEd25519PrivKey32 = decryptedPriv32
+                    unlockedAdminEd25519PrivKey32 = decrypted
                     unlockedAdminEd25519PubKeyB64u = pubB64u
+                    handedOff = true
                 }
                 return pubB64u
             } finally {
+                if (!handedOff) {
+                    decryptedPriv32?.let { Arrays.fill(it, 0.toByte()) }
+                }
                 Arrays.fill(wrapKey, 0.toByte())
             }
         }
@@ -882,9 +894,23 @@ class TdLibSinglePassUploader(
         return keyGen.generateKey()
     }
 
+    private fun requireContentSafUri(uri: Uri) {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            throw SecurityException("Unzulässiges URI-Schema für SAF-Upload (nur content:// erlaubt).")
+        }
+    }
+
     private fun checkpointFileForJob(jobId: String): File {
         val safeJobId = jobId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return File(checkpointDirectory, "cp_${safeJobId}.enc")
+            .replace("..", "_")
+            .take(128)
+            .ifEmpty { "job" }
+        val baseDir = checkpointDirectory.canonicalFile
+        val candidate = File(baseDir, "cp_${safeJobId}.enc").canonicalFile
+        if (candidate.parentFile != baseDir) {
+            throw SecurityException("Ungültiger Checkpoint-Pfad außerhalb des Checkpoint-Verzeichnisses.")
+        }
+        return candidate
     }
 
     private fun checkpointAadForJob(jobId: String): ByteArray {
@@ -896,17 +922,22 @@ class TdLibSinglePassUploader(
      */
     fun saveEncryptedCheckpoint(checkpoint: UploadResumeCheckpoint) {
         val plainBytes = checkpoint.toJsonString().toByteArray(Charsets.UTF_8)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateCheckpointSecretKey())
-        cipher.updateAAD(checkpointAadForJob(checkpoint.jobId))
-        val iv = cipher.iv ?: throw IllegalStateException("Missing GCM IV for checkpoint")
-        val cipherWithTag = cipher.doFinal(plainBytes)
+        val blob = try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateCheckpointSecretKey())
+            cipher.updateAAD(checkpointAadForJob(checkpoint.jobId))
+            val iv = cipher.iv ?: throw IllegalStateException("Missing GCM IV for checkpoint")
+            val cipherWithTag = cipher.doFinal(plainBytes)
 
-        val blob = ByteArray(2 + iv.size + cipherWithTag.size)
-        blob[0] = CHECKPOINT_MAGIC_V1
-        blob[1] = iv.size.toByte()
-        System.arraycopy(iv, 0, blob, 2, iv.size)
-        System.arraycopy(cipherWithTag, 0, blob, 2 + iv.size, cipherWithTag.size)
+            val out = ByteArray(2 + iv.size + cipherWithTag.size)
+            out[0] = CHECKPOINT_MAGIC_V1
+            out[1] = iv.size.toByte()
+            System.arraycopy(iv, 0, out, 2, iv.size)
+            System.arraycopy(cipherWithTag, 0, out, 2 + iv.size, cipherWithTag.size)
+            out
+        } finally {
+            Arrays.fill(plainBytes, 0.toByte())
+        }
 
         val target = checkpointFileForJob(checkpoint.jobId)
         val tmp = File(target.parentFile, "${target.name}.tmp")
@@ -928,13 +959,15 @@ class TdLibSinglePassUploader(
      */
     fun loadEncryptedCheckpoint(jobId: String): UploadResumeCheckpoint? {
         val target = checkpointFileForJob(jobId)
-        if (!target.exists() || !target.isFile || target.length() <= 2 + 12 + 16) {
+        val fileLen = target.length()
+        if (!target.exists() || !target.isFile || fileLen <= (2L + 12L + 16L) || fileLen > (4L * 1024L * 1024L)) {
             return null
         }
         return try {
             val blob = target.readBytes()
-            require(blob[0] == CHECKPOINT_MAGIC_V1) { "Invalid checkpoint version" }
+            require(blob.size > 2 + 12 + 16 && blob[0] == CHECKPOINT_MAGIC_V1) { "Invalid checkpoint version" }
             val ivLen = blob[1].toInt() and 0xFF
+            require(ivLen in 12..16 && 2 + ivLen + 16 < blob.size) { "Invalid checkpoint IV length: $ivLen" }
             val iv = blob.copyOfRange(2, 2 + ivLen)
             val cipherWithTag = blob.copyOfRange(2 + ivLen, blob.size)
 
@@ -942,7 +975,11 @@ class TdLibSinglePassUploader(
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateCheckpointSecretKey(), GCMParameterSpec(128, iv))
             cipher.updateAAD(checkpointAadForJob(jobId))
             val plainBytes = cipher.doFinal(cipherWithTag)
-            UploadResumeCheckpoint.fromJsonString(String(plainBytes, Charsets.UTF_8))
+            try {
+                UploadResumeCheckpoint.fromJsonString(String(plainBytes, Charsets.UTF_8))
+            } finally {
+                Arrays.fill(plainBytes, 0.toByte())
+            }
         } catch (_e: Exception) {
             null
         }
@@ -1320,6 +1357,7 @@ class TdLibSinglePassUploader(
         )
         val sha256 = MessageDigest.getInstance("SHA-256")
 
+        requireContentSafUri(safUri)
         val pfd: ParcelFileDescriptor = appContext.contentResolver.openFileDescriptor(safUri, "r")
             ?: throw IOException("openFileDescriptor(uri, \"r\") lieferte null für SAF-URI: $safUri")
 
@@ -1879,7 +1917,10 @@ class TdLibSinglePassUploader(
             val baseOrigin = ServerConfigStore.extractOrigin(baseUrl)
                 ?: throw IllegalStateException("Ungültige Server-URL konfiguriert.")
             val fullUrl = baseOrigin + endpointPath
-            val deviceId = keystoreVault.getOrCreateDeviceIdentity().deviceId
+            val deviceIdentity = keystoreVault.getOrCreateDeviceIdentity()
+            val deviceId = deviceIdentity.deviceId
+            Arrays.fill(deviceIdentity.ed25519PrivateKey, 0.toByte())
+            Arrays.fill(deviceIdentity.x25519PrivateKey, 0.toByte())
 
             // 3. Build encrypted POST /api/v1/admin/batch request body (re-buildable for 409 retries)
             var activeClientBaseRevisionId = clientBaseRevisionId
@@ -2008,7 +2049,7 @@ class TdLibSinglePassUploader(
 
                 return authClient.httpClient.newCall(requestBuilder.build()).execute().use { response ->
                     authClient.recordServerDateHeader(response.header("Date"))
-                    Pair(response.code, response.body?.string().orEmpty())
+                    Pair(response.code, TeleportAuthClient.readBoundedResponseBody(response.body))
                 }
             }
 
@@ -2046,7 +2087,8 @@ class TdLibSinglePassUploader(
                     if (errCode == "KEY_VERSION_STALE" && !retriedKeyVersionStale) {
                         retriedKeyVersionStale = true
                         try {
-                            authClient.refreshStaleKeyEnvelopes(baseOrigin)
+                            val refreshedKeys = authClient.refreshStaleKeyEnvelopes(baseOrigin)
+                            refreshedKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
                         } catch (_e: Exception) {
                         }
                         val refreshedKv = max(1, keystoreVault.getCurrentKeyVersion())
@@ -2212,6 +2254,7 @@ class TdLibSinglePassUploader(
     }
 
     private fun computeSafFirst64KbSha256(uri: Uri): String {
+        requireContentSafUri(uri)
         val pfd = appContext.contentResolver.openFileDescriptor(uri, "r")
             ?: throw IOException("Konnte SAF-Dateideskriptor für SHA-256-Prüfung nicht öffnen: $uri")
         pfd.use { descriptor ->
@@ -2237,6 +2280,7 @@ class TdLibSinglePassUploader(
     }
 
     private fun querySafFileSize(uri: Uri): Long {
+        requireContentSafUri(uri)
         val pfd = appContext.contentResolver.openFileDescriptor(uri, "r")
             ?: throw IOException("Konnte SAF-Dateideskriptor nicht öffnen: $uri")
         pfd.use { descriptor ->

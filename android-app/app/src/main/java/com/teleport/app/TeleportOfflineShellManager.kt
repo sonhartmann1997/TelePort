@@ -126,7 +126,7 @@ class TeleportOfflineShellManager(
         return synchronized(fileLock) {
             try {
                 val file = File(offlineShellDir(), MIRRORED_INDEX_FILE)
-                if (file.exists() && file.length() > 64L) {
+                if (file.exists() && file.length() in 65L..MAX_MIRRORED_HTML_BYTES.toLong()) {
                     file.readText(Charsets.UTF_8)
                 } else {
                     null
@@ -178,7 +178,7 @@ class TeleportOfflineShellManager(
             val fileName = sanitizeAssetFileName(assetPath) ?: return null
             try {
                 val file = File(offlineAssetsDir(), fileName)
-                if (file.exists() && file.length() > 0L) file.readBytes() else null
+                if (file.exists() && file.length() in 1L..MAX_MIRRORED_ASSET_BYTES.toLong()) file.readBytes() else null
             } catch (_e: Exception) {
                 null
             }
@@ -267,7 +267,8 @@ class TeleportOfflineShellManager(
                         .build()
                     httpClient.newCall(netReq).execute().use { resp ->
                         val finalOrigin = ServerConfigStore.extractOrigin(resp.request.url.toString())
-                        if (resp.isSuccessful && finalOrigin == reqOrigin) {
+                        val contentTypeHeader = resp.header("Content-Type")
+                        if (resp.isSuccessful && finalOrigin == reqOrigin && isExpectedAssetContentType(path, contentTypeHeader)) {
                             val netBytes = readBoundedResponseBytes(resp.body, MAX_MIRRORED_ASSET_BYTES)
                             if (netBytes != null && netBytes.isNotEmpty()) {
                                 saveMirroredAsset(path, netBytes)
@@ -308,7 +309,12 @@ class TeleportOfflineShellManager(
                     .build()
                 httpClient.newCall(netReq).execute().use { resp ->
                     val finalOrigin = ServerConfigStore.extractOrigin(resp.request.url.toString())
-                    if (resp.isSuccessful && finalOrigin == reqOrigin) {
+                    val respContentType = (resp.header("Content-Type") ?: "")
+                        .substringBefore(';')
+                        .trim()
+                        .lowercase()
+                    val isHtmlResponse = respContentType == "text/html" || respContentType == "application/xhtml+xml"
+                    if (resp.isSuccessful && finalOrigin == reqOrigin && isHtmlResponse) {
                         val htmlBytes = readBoundedResponseBytes(resp.body, MAX_MIRRORED_HTML_BYTES)
                         val htmlStr = htmlBytes?.toString(Charsets.UTF_8).orEmpty()
                         if (htmlStr.contains("<html", ignoreCase = true)) {
@@ -328,6 +334,24 @@ class TeleportOfflineShellManager(
         }
 
         return null
+    }
+
+    private fun isExpectedAssetContentType(path: String, contentTypeHeader: String?): Boolean {
+        val ct = (contentTypeHeader ?: "").substringBefore(';').trim().lowercase()
+        if (ct.isEmpty()) return false
+        if (ct == "text/html" || ct == "application/xhtml+xml") return false
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".js") || lower.endsWith(".mjs") ->
+                ct == "application/javascript" || ct == "text/javascript" || ct == "application/x-javascript"
+            lower.endsWith(".css") -> ct == "text/css"
+            lower.endsWith(".json") -> ct == "application/json" || ct.endsWith("+json")
+            lower.endsWith(".svg") -> ct == "image/svg+xml"
+            lower.endsWith(".webp") || lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ->
+                ct.startsWith("image/") && ct != "image/svg+xml"
+            lower.endsWith(".woff2") -> ct.startsWith("font/") || ct == "application/octet-stream"
+            else -> ct == "application/octet-stream"
+        }
     }
 
     private fun guessAssetMimeType(path: String): String {
@@ -639,25 +663,30 @@ class TeleportOfflineShellManager(
   };
 
   function resolveTmdbImageUrl(raw, size) {
-    var sz = size || 'w342';
+    var rawSz = String(size || 'w342').trim();
+    var sz = /^(?:w\d+|h\d+|original)$/i.test(rawSz) ? rawSz : 'w342';
     var val = String(raw || '').trim();
     if (!val) return '';
-    if (/[\s"'()<>\\\u0000-\u001F]/.test(val)) return '';
+    if (/[\s"'()<>\\\u0000-\u001F\u007F]/.test(val)) return '';
     var low = val.toLowerCase();
     if (low === 'null' || low === 'undefined' || low === 'none' || low === 'n/a') return '';
     var m = val.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|h\d+|original)(\/[^\s"'<>?#()\\]+)/i);
-    if (m) return 'https://image.tmdb.org/t/p/' + sz + m[1];
-    if (val.indexOf('https://') === 0) return val;
-    if (val.indexOf('http://') === 0) return 'https://' + val.slice(7);
-    if (val.indexOf('//') === 0) return 'https:' + val;
+    if (m) {
+      if (m[1].indexOf('..') !== -1 || m[1].indexOf('//') !== -1) return '';
+      if (!/^\/[A-Za-z0-9._\/-]{3,240}$/.test(m[1])) return '';
+      return 'https://image.tmdb.org/t/p/' + sz + m[1];
+    }
+    if (val.indexOf('https://') === 0 || val.indexOf('http://') === 0 || val.indexOf('//') === 0) return '';
     var stripped = val.replace(/^\/?t\/p\/(?:w\d+|h\d+|original)\/?/i, '');
     if (!stripped || /^[a-z]+:/i.test(stripped)) return '';
     var cleanPath = stripped.charAt(0) === '/' ? stripped : ('/' + stripped);
+    if (cleanPath.indexOf('..') !== -1 || cleanPath.indexOf('//') !== -1 || cleanPath.indexOf('?') !== -1 || cleanPath.indexOf('#') !== -1) return '';
+    if (!/^\/[A-Za-z0-9._\/-]{3,240}$/.test(cleanPath)) return '';
     return 'https://image.tmdb.org/t/p/' + sz + cleanPath;
   }
 
   function isSafeCssImageUrl(url) {
-    return typeof url === 'string' && /^https:\/\/[^\s"'()<>\\\u0000-\u001F]+$/i.test(url);
+    return typeof url === 'string' && /^https:\/\/image\.tmdb\.org\/t\/p\/[^\s"'()<>\\\u0000-\u001F]+$/i.test(url);
   }
 
   var lastFocusedElement = null;

@@ -449,9 +449,11 @@
         ) : "";
 
         const skipDetailPortraitBg = isTvModeNow || (hasRealBackdrop && (typeof window !== "undefined" ? (window.innerWidth || 1024) : 1024) >= 1024);
+        const safeDetailLandCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(backdropW1280 || portraitBg) : "";
+        const safeDetailPortCss = typeof toSafeCssUrlTokenClient === "function" ? toSafeCssUrlTokenClient(portraitBg || backdropW1280) : "";
         const bgVarsStyle =
-          "--hero-bg-landscape:url('" + esc(backdropW1280 || portraitBg) + "');" +
-          (skipDetailPortraitBg ? "" : ("--hero-bg-portrait:url('" + esc(portraitBg || backdropW1280) + "');"));
+          (safeDetailLandCss ? ("--hero-bg-landscape:url('" + esc(safeDetailLandCss) + "');") : "--hero-bg-landscape:none;") +
+          (skipDetailPortraitBg ? "" : (safeDetailPortCss ? ("--hero-bg-portrait:url('" + esc(safeDetailPortCss) + "');") : "--hero-bg-portrait:none;"));
 
         const collectionSectionHtml = (type === "m" && d.collection && d.collection.id) ? (
           '<section id="detailCollectionSectionWrap" class="detail-section-block" style="display:none">' +

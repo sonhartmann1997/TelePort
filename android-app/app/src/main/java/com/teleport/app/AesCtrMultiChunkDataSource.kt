@@ -248,100 +248,108 @@ class AesCtrMultiChunkDataSource(
                 else -> throw IllegalArgumentException("Nicht unterstütztes stream_enc: $rawEnc")
             }
 
-            val streamKey: ByteArray?
-            val streamIv: ByteArray?
-            if (streamEnc == STREAM_ENC_AES_256_CTR) {
-                val keyB64u = srcObj.optString("stream_key", "").trim()
-                val ivB64u = srcObj.optString("stream_iv", "").trim()
-                require(keyB64u.isNotEmpty() && ivB64u.isNotEmpty()) {
-                    "stream_key und stream_iv sind Pflichtfelder für stream_enc == 'aes-256-ctr'."
+            var streamKey: ByteArray? = null
+            var streamIv: ByteArray? = null
+            try {
+                if (streamEnc == STREAM_ENC_AES_256_CTR) {
+                    val keyB64u = srcObj.optString("stream_key", "").trim()
+                    val ivB64u = srcObj.optString("stream_iv", "").trim()
+                    require(keyB64u.isNotEmpty() && ivB64u.isNotEmpty()) {
+                        "stream_key und stream_iv sind Pflichtfelder für stream_enc == 'aes-256-ctr'."
+                    }
+                    streamKey = TeleportCrypto.decodeBase64Url(keyB64u)
+                    streamIv = TeleportCrypto.decodeBase64Url(ivB64u)
+                    require(streamKey.size == TeleportCrypto.KEY_BYTES_256) {
+                        "stream_key muss exakt 32 Bytes lang sein (ist ${streamKey.size})."
+                    }
+                    require(streamIv.size == TeleportCrypto.CTR_BLOCK_BYTES) {
+                        "stream_iv muss exakt 16 Bytes lang sein (ist ${streamIv.size})."
+                    }
                 }
-                streamKey = TeleportCrypto.decodeBase64Url(keyB64u)
-                streamIv = TeleportCrypto.decodeBase64Url(ivB64u)
-                require(streamKey.size == TeleportCrypto.KEY_BYTES_256) {
-                    "stream_key muss exakt 32 Bytes lang sein (ist ${streamKey.size})."
-                }
-                require(streamIv.size == TeleportCrypto.CTR_BLOCK_BYTES) {
-                    "stream_iv muss exakt 16 Bytes lang sein (ist ${streamIv.size})."
-                }
-            } else {
-                streamKey = null
-                streamIv = null
-            }
 
-            val chunksArr = srcObj.optJSONArray("chunks")
-                ?: throw IllegalArgumentException("chunks[] fehlt in source_id=$sourceId")
-            require(chunksArr.length() > 0) { "chunks[] darf nicht leer sein (source_id=$sourceId)." }
-
-            val rawChunks = ArrayList<StreamChunkSpec>(chunksArr.length())
-            for (cIdx in 0 until chunksArr.length()) {
-                val cObj = chunksArr.getJSONObject(cIdx)
-                val uri = cObj.optString("uri", "").trim()
-                val (chatId, botApiMsgId) = parseTelegramChunkUri(uri)
-                val size = cObj.getLong("size")
-                val offset = cObj.getLong("offset")
-                val sha256 = if (cObj.isNull("sha256")) null else cObj.optString("sha256", "").trim().ifEmpty { null }
-                require(size > 0L && offset >= 0L) {
-                    "Ungültige Chunk-Grenzen (offset=$offset, size=$size) in $uri"
+                val chunksArr = srcObj.optJSONArray("chunks")
+                    ?: throw IllegalArgumentException("chunks[] fehlt in source_id=$sourceId")
+                require(chunksArr.length() in 1..4096) {
+                    "chunks[] muss zwischen 1 und 4096 Einträge enthalten (source_id=$sourceId)."
                 }
-                rawChunks.add(
-                    StreamChunkSpec(
-                        index = cIdx,
-                        uri = uri,
-                        sourceChatId = chatId,
-                        botApiMessageId = botApiMsgId,
-                        offset = offset,
-                        size = size,
-                        sha256 = sha256
+
+                val rawChunks = ArrayList<StreamChunkSpec>(chunksArr.length())
+                for (cIdx in 0 until chunksArr.length()) {
+                    val cObj = chunksArr.getJSONObject(cIdx)
+                    val uri = cObj.optString("uri", "").trim()
+                    val (chatId, botApiMsgId) = parseTelegramChunkUri(uri)
+                    val size = cObj.getLong("size")
+                    val offset = cObj.getLong("offset")
+                    val sha256 = if (cObj.isNull("sha256")) null else cObj.optString("sha256", "").trim().ifEmpty { null }
+                    require(size > 0L && offset >= 0L) {
+                        "Ungültige Chunk-Grenzen (offset=$offset, size=$size) in $uri"
+                    }
+                    rawChunks.add(
+                        StreamChunkSpec(
+                            index = cIdx,
+                            uri = uri,
+                            sourceChatId = chatId,
+                            botApiMessageId = botApiMsgId,
+                            offset = offset,
+                            size = size,
+                            sha256 = sha256
+                        )
                     )
+                }
+
+                // Ensure chunks are strictly ordered by real offset and normalize indices
+                val sortedChunks = rawChunks.sortedBy { it.offset }.mapIndexed { idx, chunk ->
+                    chunk.copy(index = idx)
+                }
+                var expectedOffset = 0L
+                for (chunk in sortedChunks) {
+                    require(chunk.offset == expectedOffset) {
+                        "Nicht-kontinuierlicher Chunk-Offset bei Index ${chunk.index}: erwartet $expectedOffset, gefunden ${chunk.offset}"
+                    }
+                    require(chunk.size <= Long.MAX_VALUE - expectedOffset) {
+                        "Chunk-Größe überschreitet 64-Bit-Offset-Grenze bei Index ${chunk.index}"
+                    }
+                    expectedOffset += chunk.size
+                }
+
+                val declaredTotalSize = srcObj.optLong("total_size", expectedOffset)
+                val totalSize = if (declaredTotalSize > 0L) declaredTotalSize else expectedOffset
+                require(totalSize == expectedOffset) {
+                    "total_size ($totalSize) stimmt nicht mit der Summe der Chunk-Größen ($expectedOffset) überein."
+                }
+
+                val langsArr = srcObj.optJSONArray("languages")
+                val languages = ArrayList<String>()
+                if (langsArr != null) {
+                    for (l in 0 until langsArr.length()) {
+                        val lang = langsArr.optString(l, "").trim()
+                        if (lang.isNotEmpty()) languages.add(lang)
+                    }
+                }
+
+                return StreamSourceManifest(
+                    sourceId = sourceId,
+                    zone = srcObj.optString("zone", "eu-central"),
+                    accountSlot = srcObj.optInt("account_slot", 1),
+                    deliveryMode = srcObj.optString("delivery_mode", DELIVERY_MODE_BOT_BRIDGE),
+                    resolution = srcObj.optString("resolution", ""),
+                    hdr = srcObj.optString("hdr", ""),
+                    codec = srcObj.optString("codec", ""),
+                    languages = languages,
+                    dcId = srcObj.optInt("dc_id", 2),
+                    targetReplicas = srcObj.optInt("target_replicas", 3).coerceIn(1, 5),
+                    streamEnc = streamEnc,
+                    streamKey = streamKey,
+                    streamIv = streamIv,
+                    origMimeType = srcObj.optString("orig_mime_type", "video/mp4"),
+                    totalSize = totalSize,
+                    chunks = sortedChunks
                 )
+            } catch (err: Throwable) {
+                streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                throw err
             }
-
-            // Ensure chunks are strictly ordered by real offset and normalize indices
-            val sortedChunks = rawChunks.sortedBy { it.offset }.mapIndexed { idx, chunk ->
-                chunk.copy(index = idx)
-            }
-            var expectedOffset = 0L
-            for (chunk in sortedChunks) {
-                require(chunk.offset == expectedOffset) {
-                    "Nicht-kontinuierlicher Chunk-Offset bei Index ${chunk.index}: erwartet $expectedOffset, gefunden ${chunk.offset}"
-                }
-                expectedOffset += chunk.size
-            }
-
-            val declaredTotalSize = srcObj.optLong("total_size", expectedOffset)
-            val totalSize = if (declaredTotalSize > 0L) declaredTotalSize else expectedOffset
-            require(totalSize == expectedOffset) {
-                "total_size ($totalSize) stimmt nicht mit der Summe der Chunk-Größen ($expectedOffset) überein."
-            }
-
-            val langsArr = srcObj.optJSONArray("languages")
-            val languages = ArrayList<String>()
-            if (langsArr != null) {
-                for (l in 0 until langsArr.length()) {
-                    val lang = langsArr.optString(l, "").trim()
-                    if (lang.isNotEmpty()) languages.add(lang)
-                }
-            }
-
-            return StreamSourceManifest(
-                sourceId = sourceId,
-                zone = srcObj.optString("zone", "eu-central"),
-                accountSlot = srcObj.optInt("account_slot", 1),
-                deliveryMode = srcObj.optString("delivery_mode", DELIVERY_MODE_BOT_BRIDGE),
-                resolution = srcObj.optString("resolution", ""),
-                hdr = srcObj.optString("hdr", ""),
-                codec = srcObj.optString("codec", ""),
-                languages = languages,
-                dcId = srcObj.optInt("dc_id", 2),
-                targetReplicas = srcObj.optInt("target_replicas", 3).coerceIn(1, 5),
-                streamEnc = streamEnc,
-                streamKey = streamKey,
-                streamIv = streamIv,
-                origMimeType = srcObj.optString("orig_mime_type", "video/mp4"),
-                totalSize = totalSize,
-                chunks = sortedChunks
-            )
         }
 
         /**
@@ -1031,6 +1039,7 @@ class AesCtrMultiChunkDataSource(
             cipherGlobalPosition = -1L
             activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
             activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+            java.util.Arrays.fill(ctrSkipOutBytes, 0.toByte())
         }
         synchronized(tailCacheLock) {
             isFinalChunkTailCached = false
@@ -1973,10 +1982,12 @@ class AesCtrMultiChunkDataSource(
                 invalidateCachedChunkHandlesOnBotSwitch(botUser, 0L)
             }
             val cleanBotUser = botUser.removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
-            val startUrl = parsedJson?.optString("bot_start_url", "")?.trim().orEmpty()
-                .ifEmpty {
-                    if (cleanBotUser.isNotEmpty()) "https://t.me/$cleanBotUser?start=play" else ""
-                }
+            val rawStartUrl = parsedJson?.optString("bot_start_url", "")?.trim().orEmpty()
+            val validTelegramStartUrl = rawStartUrl.takeIf {
+                Regex("^https://t\\.me/[A-Za-z0-9_]{3,64}(?:\\?[A-Za-z0-9_=&%.-]{1,128})?$").matches(it)
+            }
+            val startUrl = validTelegramStartUrl
+                ?: if (cleanBotUser.isNotEmpty()) "https://t.me/$cleanBotUser?start=play" else ""
             val errMsg = if (cleanBotUser.isNotEmpty()) {
                 "Bot-Chat mit @$cleanBotUser noch nicht gestartet (403 Forbidden). Bitte öffne @$cleanBotUser in Telegram und tippe auf /start."
             } else {

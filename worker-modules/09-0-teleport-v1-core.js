@@ -348,18 +348,23 @@ async function tpV1VerifyTelegramInitData(initDataRaw, botToken) {
   if (!raw || !token) return null;
   try {
     const params = new URLSearchParams(raw);
+    const seenKeys = new Set();
+    const pairs = [];
+    for (const [k, v] of params.entries()) {
+      if (seenKeys.has(k)) return null;
+      seenKeys.add(k);
+      if (k === "hash") continue;
+      pairs.push(`${k}=${v}`);
+    }
     const hash = String(params.get("hash") || "")
       .trim()
       .toLowerCase();
     const authDateSec = Number(params.get("auth_date") || 0);
-    if (!hash || !Number.isFinite(authDateSec) || authDateSec <= 0) return null;
+    if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isFinite(authDateSec) || authDateSec <= 0) {
+      return null;
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     if (nowSec - authDateSec > 86400 || authDateSec > nowSec + 300) return null;
-    const pairs = [];
-    for (const [k, v] of params.entries()) {
-      if (k === "hash") continue;
-      pairs.push(`${k}=${v}`);
-    }
     pairs.sort();
     const dataCheckString = pairs.join("\n");
     const secretKey = await tpV1HmacSha256Bytes("WebAppData", token);
@@ -370,9 +375,10 @@ async function tpV1VerifyTelegramInitData(initDataRaw, botToken) {
     const userJson = params.get("user");
     if (!userJson) return null;
     const user = JSON.parse(userJson);
-    if (!user || !user.id) return null;
+    const tgIdStr = String(user?.id ?? "").trim();
+    if (!user || !/^\d{1,20}$/.test(tgIdStr)) return null;
     return {
-      telegramId: String(user.id),
+      telegramId: tgIdStr,
       username: String(user.username || ""),
       firstName: String(user.first_name || ""),
       authDateSec,
@@ -408,12 +414,71 @@ function tpV1CheckScopedRateLimit(scopeKey, maxHits = 60, windowMs = 60000) {
   return { ok: true, retryAfterSec: 0 };
 }
 
-function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000) {
-  const ip =
+function tpV1NormalizeClientIpForRateLimit(request) {
+  const rawHeader =
     request.headers.get("CF-Connecting-IP") ||
     request.headers.get("X-Forwarded-For") ||
-    "0.0.0.0";
+    "";
+  let ip = String(rawHeader).split(",")[0].trim();
+  if (ip.startsWith("[") && ip.endsWith("]")) {
+    ip = ip.slice(1, -1).trim();
+  }
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx >= 0) {
+    ip = ip.slice(0, zoneIdx).trim();
+  }
+  if (!ip) return "0.0.0.0";
+  if (!ip.includes(":")) {
+    return ip.slice(0, 64);
+  }
+  // IPv4-mapped IPv6 (e.g. ::ffff:198.51.100.1) -> bucket by IPv4 address
+  const v4Mapped = ip.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  if (v4Mapped) {
+    return v4Mapped[1];
+  }
+  // Normalize IPv6 to /48 prefix so /64 host-bit rotation cannot bypass IP rate limits
+  const halves = ip.split("::");
+  if (halves.length > 2) return ip.slice(0, 64);
+  const expandPart = (part) => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (i === segs.length - 1 && s.includes(".")) {
+        const octs = s.split(".").map((n) => Number(n));
+        if (octs.length === 4 && octs.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+          out.push(((octs[0] << 8) | octs[1]).toString(16).padStart(4, "0"));
+          out.push(((octs[2] << 8) | octs[3]).toString(16).padStart(4, "0"));
+          continue;
+        }
+        return null;
+      }
+      if (!/^[0-9a-f]{1,4}$/i.test(s)) return null;
+      out.push(s.toLowerCase().padStart(4, "0"));
+    }
+    return out;
+  };
+  const left = expandPart(halves[0]);
+  const right = halves.length === 2 ? expandPart(halves[1]) : [];
+  if (!left || !right) return ip.slice(0, 64);
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || left.length + missing + right.length !== 8) {
+    return ip.slice(0, 64);
+  }
+  const full = [...left, ...new Array(missing).fill("0000"), ...right];
+  return `${full[0]}:${full[1]}:${full[2]}::/48`;
+}
+
+function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000) {
+  const ip = tpV1NormalizeClientIpForRateLimit(request);
   return tpV1CheckScopedRateLimit(`${bucketKey}:${ip}`, maxHits, windowMs);
+}
+
+function tpV1IsValidSafeId(raw, maxLen = TP_V1_MAX_ID_LEN) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.length > maxLen) return false;
+  return /^[A-Za-z0-9_-]+$/.test(s);
 }
 
 function tpV1ParseNonNegInt(raw, fallback = 0) {
@@ -673,6 +738,24 @@ function tpV1RandomHex(byteLen = 8) {
   return tpV1BytesToHex(buf);
 }
 
+function tpV1TimeoutSignal(ms) {
+  try {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(ms);
+    }
+  } catch {}
+  return undefined;
+}
+
+function tpV1RedactBotToken(text, botToken = "") {
+  let s = String(text ?? "");
+  const tok = String(botToken || "").trim();
+  if (tok) {
+    s = s.split(tok).join("<REDACTED>");
+  }
+  return s.replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, "bot<REDACTED>");
+}
+
 async function tpV1ResolveActiveBotUsername(env) {
   const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
   const envFallback = String(
@@ -695,6 +778,7 @@ async function tpV1ResolveActiveBotUsername(env) {
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
       method: "GET",
+      signal: tpV1TimeoutSignal(6000),
     });
     if (res.ok) {
       const data = await res.json();
@@ -841,6 +925,12 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
   ).trim();
   if (!tsHeader || !nonceHeader || !sigHeader) {
     return { ok: false, status: 401, error: "ADMIN_HEADERS_MISSING" };
+  }
+  if (!/^\d{10,16}$/.test(tsHeader)) {
+    return { ok: false, status: 401, error: "ADMIN_TIMESTAMP_OUT_OF_WINDOW" };
+  }
+  if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(nonceHeader)) {
+    return { ok: false, status: 400, error: "INVALID_ADMIN_NONCE" };
   }
   const tsMs = Number(tsHeader);
   const now = Date.now();
@@ -1262,6 +1352,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         400
       );
     }
+    if (!tpV1IsValidSafeId(deviceId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DEVICE_ID" },
+        400
+      );
+    }
     if (!tpV1IsValidX25519PubKeyB64u(encPubKey)) {
       return tpV1JsonResponse(
         request,
@@ -1425,6 +1524,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "PAIRING_START_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidSafeId(deviceId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DEVICE_ID" },
         400
       );
     }
@@ -1931,6 +2039,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "PAIRING_POLL_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidSafeId(pairingCode) || !tpV1IsValidSafeId(deviceId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_PAIRING_POLL_FIELDS" },
         400
       );
     }
@@ -2633,6 +2750,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           item.media_id || (mediaType === "tv" ? `tv_${tmdbId}` : `m_${tmdbId}`)
         ).trim();
         if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
+        if (!tpV1IsValidSafeId(mediaId)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_MEDIA_ID", media_id: mediaId.slice(0, 64) },
+            400
+          );
+        }
         const itemKeyVer = Number(item.key_version || reqKeyVersion);
         if (itemKeyVer < minWriteKeyVer) {
           return tpV1JsonResponse(
@@ -2692,6 +2818,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           src.media_id || (season > 0 || episode > 0 ? `tv_${tmdbId}` : `m_${tmdbId}`)
         ).trim();
         if (!mediaId || !Number.isInteger(tmdbId) || tmdbId <= 0) continue;
+        if (!tpV1IsValidSafeId(mediaId)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_MEDIA_ID", media_id: mediaId.slice(0, 64) },
+            400
+          );
+        }
         const srcKeyVer = Number(src.key_version || reqKeyVersion);
         if (srcKeyVer < minWriteKeyVer) {
           return tpV1JsonResponse(
@@ -2838,6 +2973,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           botApiMsgId <= 0
         ) {
           continue;
+        }
+        if (!tpV1IsValidSafeId(sourceId)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SOURCE_ID", source_id: sourceId.slice(0, 64) },
+            400
+          );
         }
         if (
           configuredBatchChannelAllowlist.size > 0 &&
@@ -3494,6 +3638,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         400
       );
     }
+    if (!tpV1IsValidSafeId(mediaId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_MEDIA_ID" },
+        400
+      );
+    }
 
     // Anti-Scraping-Budget using media_id as series group key (binge-watching safe)
     const budget = tpV1EvaluateSeriesScrapingBudget(caller.user_hash, mediaId);
@@ -3766,9 +3919,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
 
+    const rawProfileParam = url.searchParams.get("profile_id");
     const profileId =
-      String(url.searchParams.get("profile_id") || "default").trim().slice(0, TP_V1_MAX_ID_LEN) ||
-      "default";
+      rawProfileParam === null || String(rawProfileParam).trim() === ""
+        ? "default"
+        : String(rawProfileParam).trim();
+    if (!tpV1IsValidSafeId(profileId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_PROFILE_ID" },
+        400
+      );
+    }
     const sinceRevision =
       tpV1ParseNonNegInt(
         url.searchParams.get("since_revision") ?? url.searchParams.get("cursor_rev"),
@@ -3940,9 +4104,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     );
 
     if (
-      !mediaId ||
-      mediaId.length > TP_V1_MAX_ID_LEN ||
-      profileId.length > TP_V1_MAX_ID_LEN ||
+      !tpV1IsValidSafeId(mediaId) ||
+      !tpV1IsValidSafeId(profileId) ||
       !Number.isInteger(baseRevisionId) ||
       baseRevisionId < 0
     ) {
@@ -4333,7 +4496,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     if (
-      !sourceId ||
+      !tpV1IsValidSafeId(sourceId) ||
+      !tpV1IsValidSafeId(deviceId) ||
       !Number.isInteger(chunkIndex) ||
       chunkIndex < 0 ||
       !sourceChatId ||
@@ -4600,6 +4764,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                signal: tpV1TimeoutSignal(8000),
                 body: JSON.stringify({
                   chat_id: targetChatId,
                   message_ids: msgIdsToDelete,
@@ -4754,6 +4919,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: tpV1TimeoutSignal(15000),
           body: JSON.stringify({
             chat_id: targetChatId,
             from_chat_id: sourceChatId,
@@ -4771,7 +4937,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           payload: {
             ok: false,
             error: "TELEGRAM_NETWORK_ERROR",
-            message: String(err?.message || err),
+            message: tpV1RedactBotToken(err?.message || err, botToken),
           },
         };
       }
@@ -4862,6 +5028,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             await fetch(`https://api.telegram.org/bot${botToken}/deleteMessages`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
+              signal: tpV1TimeoutSignal(8000),
               body: JSON.stringify({
                 chat_id: targetChatId,
                 message_ids: [dupMsgId],

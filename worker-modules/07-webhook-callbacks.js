@@ -3756,7 +3756,16 @@
         assignments.map(a =>
           api.forwardMessage(a.ch.channelId, job.sourceChatId, a.msgId, { disableNotification: true })
             .then(res => ({ ...a, res }))
-            .catch(err => ({ ...a, res: { ok: false, networkError: true, error: String(err?.message || "Netzwerkfehler") } }))
+            .catch(err => ({
+              ...a,
+              res: {
+                ok: false,
+                networkError: true,
+                error: typeof redactTelegramBotTokens === "function"
+                  ? redactTelegramBotTokens(err?.message || "Netzwerkfehler")
+                  : String(err?.message || "Netzwerkfehler").replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, "bot<REDACTED>")
+              }
+            }))
         )
       );
 
