@@ -284,7 +284,6 @@ class LanQrSetupServer(
                     if (originHeader.isNotEmpty()) {
                         val expectedOrigin = "http://$expectedHostPort"
                         val originAllowed = originHeader == expectedOrigin ||
-                            originHeader == "null" ||
                             (remoteAddr.isLoopbackAddress && (
                                 originHeader == "http://127.0.0.1:$boundPort" ||
                                     originHeader == "http://localhost:$boundPort"

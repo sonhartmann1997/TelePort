@@ -108,7 +108,7 @@ jobs:
       - name: Install Dependencies, Run Prebuild & Lint
         shell: bash
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts --no-audit --no-fund; fi
           npm run prebuild --if-present
           npm run lint
 
@@ -353,6 +353,93 @@ jobs:
             exit 1
           fi
           echo "Alle ${#ARM64_SO_FILES[@]} Libraries unter lib/arm64-v8a/*.so erfüllen das 16-KB-Alignment (>= 0x4000 / 2**14)."
+
+      - name: Verify APK AndroidManifest Security Gate (allowBackup, cleartext, debuggable, exported)
+        if: steps.apkver.outputs.should_build == 'true'
+        shell: bash
+        env:
+          IS_RELEASE_APK: ${{ startsWith(github.ref, 'refs/tags/v') || steps.keystore.outputs.signed == 'true' }}
+        run: |
+          set -euo pipefail
+          APK_FILE="TelePort-Universal.apk"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          AAPT2_BIN="$(find "$SDK_DIR/build-tools" -name "aapt2" -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$AAPT2_BIN" ]; then
+            echo "::error::aapt2 nicht im Android SDK gefunden – Manifest-Gate konnte nicht ausgeführt werden."
+            exit 1
+          fi
+
+          MANIFEST_DUMP="$("$AAPT2_BIN" dump xmltree "$APK_FILE" --file AndroidManifest.xml)"
+
+          if printf '%s\n' "$MANIFEST_DUMP" | grep -qE 'android:allowBackup(\([^)]*\))?=(\(type 0x12\))?(0xffffffff|0x1|true)([^0-9a-fA-F]|$)'; then
+            echo "::error::MANIFEST-GATE: android:allowBackup darf nicht true sein!"
+            exit 1
+          fi
+          if printf '%s\n' "$MANIFEST_DUMP" | grep -qE 'android:usesCleartextTraffic(\([^)]*\))?=(\(type 0x12\))?(0xffffffff|0x1|true)([^0-9a-fA-F]|$)'; then
+            echo "::error::MANIFEST-GATE: android:usesCleartextTraffic darf nicht true sein!"
+            exit 1
+          fi
+          if [ "$IS_RELEASE_APK" = "true" ] && printf '%s\n' "$MANIFEST_DUMP" | grep -qE 'android:debuggable(\([^)]*\))?=(\(type 0x12\))?(0xffffffff|0x1|true)([^0-9a-fA-F]|$)'; then
+            echo "::error::MANIFEST-GATE: Release-APK darf niemals debuggable=true sein!"
+            exit 1
+          fi
+
+          # Exported components allowlist: only com.teleport.app.MainActivity (+ standard AndroidX system receivers) may be exported
+          EXPORTED_UNEXPECTED="$(printf '%s\n' "$MANIFEST_DUMP" | node -e '
+            const fs = require("fs");
+            const lines = fs.readFileSync(0, "utf8").split(/\r?\n/);
+            const allowed = new Set([
+              "com.teleport.app.MainActivity",
+              "androidx.work.impl.diagnostics.DiagnosticsReceiver",
+              "androidx.work.impl.background.systemalarm.ConstraintProxyUpdateReceiver",
+              "androidx.profileinstaller.ProfileInstallReceiver"
+            ]);
+            let currentTag = "", currentIndent = -1, currentName = "", currentExported = false, inChildElem = false;
+            const bad = [];
+            const flush = () => {
+              if (currentTag && currentExported && currentName && !allowed.has(currentName)) {
+                bad.push(currentTag + ":" + currentName);
+              }
+              currentTag = ""; currentIndent = -1; currentName = ""; currentExported = false; inChildElem = false;
+            };
+            for (const line of lines) {
+              const mElem = line.match(/^(\s*)E:\s+(activity|activity-alias|service|receiver|provider)\b/);
+              if (mElem) {
+                flush();
+                currentIndent = mElem[1].length;
+                currentTag = mElem[2];
+                continue;
+              }
+              if (currentTag) {
+                const mAttr = line.match(/^(\s*)A:\s+(.*)$/);
+                if (mAttr) {
+                  if (!inChildElem && mAttr[1].length > currentIndent) {
+                    const mName = mAttr[2].match(/android:name(\([^)]*\))?="([^"]+)"/);
+                    if (mName) currentName = mName[2];
+                    if (/android:exported(\([^)]*\))?=(\(type 0x12\))?(0xffffffff|0x1|true)([^0-9a-fA-F]|$)/.test(mAttr[2])) {
+                      currentExported = true;
+                    }
+                  }
+                  continue;
+                }
+                const mOtherElem = line.match(/^(\s*)E:/);
+                if (mOtherElem) {
+                  if (mOtherElem[1].length <= currentIndent) {
+                    flush();
+                  } else {
+                    inChildElem = true;
+                  }
+                }
+              }
+            }
+            flush();
+            if (bad.length) console.log(bad.join(", "));
+          ')"
+          if [ -n "$EXPORTED_UNEXPECTED" ]; then
+            echo "::error::MANIFEST-GATE: Unerwartete exportierte Komponenten gefunden: ${EXPORTED_UNEXPECTED}"
+            exit 1
+          fi
+          echo "APK AndroidManifest Security Gate erfolgreich bestanden."
 
       - name: Upload APK Workflow Artifact
         if: steps.apkver.outputs.should_build == 'true'

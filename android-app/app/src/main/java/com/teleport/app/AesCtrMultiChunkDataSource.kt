@@ -417,7 +417,7 @@ class AesCtrMultiChunkDataSource(
             if (seek.blockIndex != 13_107_200L || seek.intraBlockSkip != 7) return false
             if (TeleportCrypto.bytesToHex(seek.counterBlock) != "6bc1bee22e409f96e93d7e117393172a") return false
 
-            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+            val cipher = newAesCtrCipher()
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(seek.counterBlock))
             val skipIn = ByteArray(seek.intraBlockSkip)
             val skipOut = ByteArray(seek.intraBlockSkip)
@@ -426,6 +426,17 @@ class AesCtrMultiChunkDataSource(
             val produced = cipher.update(ciphertext, 0, ciphertext.size, decrypted, 0)
             if (produced != expectedPlaintext.size) return false
             return decrypted.contentEquals(expectedPlaintext)
+        }
+
+        private fun newAesCtrCipher(): Cipher {
+            val prov = TeleportCryptoV2.resolveSymmetricProvider()
+            val cipher = if (prov != null) {
+                Cipher.getInstance("AES/CTR/NoPadding", prov)
+            } else {
+                Cipher.getInstance("AES/CTR/NoPadding")
+            }
+            check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for AES/CTR/NoPadding" }
+            return cipher
         }
     }
 
@@ -450,7 +461,7 @@ class AesCtrMultiChunkDataSource(
     /**
      * Represents a single source inside `sources[]` (`docs/CONTRACT.md` §2).
      */
-    data class StreamSourceManifest(
+    class StreamSourceManifest(
         val sourceId: String,
         val zone: String = "eu-central",
         val accountSlot: Int = 1,
@@ -470,6 +481,9 @@ class AesCtrMultiChunkDataSource(
     ) {
         val isAes256Ctr: Boolean get() = streamEnc == STREAM_ENC_AES_256_CTR
         val isPassthrough: Boolean get() = streamEnc == null
+
+        override fun toString(): String =
+            "StreamSourceManifest[sourceId=$sourceId, enc=$streamEnc, chunks=${chunks.size}, totalSize=$totalSize, key=REDACTED]"
     }
 
     /**
@@ -693,7 +707,7 @@ class AesCtrMultiChunkDataSource(
         null
     }
     private val aesCtrCipher: Cipher? = if (selectedSource.isAes256Ctr) {
-        Cipher.getInstance("AES/CTR/NoPadding")
+        newAesCtrCipher()
     } else {
         null
     }
@@ -1040,6 +1054,8 @@ class AesCtrMultiChunkDataSource(
             activeStreamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
             activeStreamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
             java.util.Arrays.fill(ctrSkipOutBytes, 0.toByte())
+            java.util.Arrays.fill(ioScratchArray, 0.toByte())
+            java.util.Arrays.fill(cipherOutScratchArray, 0.toByte())
         }
         synchronized(tailCacheLock) {
             isFinalChunkTailCached = false

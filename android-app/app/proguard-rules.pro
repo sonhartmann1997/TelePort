@@ -24,11 +24,6 @@
 -keep interface org.jellyfin.media3.** { *; }
 -dontwarn org.jellyfin.media3.**
 
-# BouncyCastle Low-Level RFC 7748 (X25519) & RFC 8032 (Ed25519) Primitives
--keep class org.bouncycastle.** { *; }
--keep interface org.bouncycastle.** { *; }
--dontwarn org.bouncycastle.**
-
 # Google Tink (Ed25519 / X25519 on Fire OS 6/7/8)
 -keep class com.google.crypto.tink.subtle.X25519** { *; }
 -keep class com.google.crypto.tink.subtle.Ed25519Sign** { *; }

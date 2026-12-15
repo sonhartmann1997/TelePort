@@ -27,8 +27,10 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.CharBuffer
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
@@ -36,6 +38,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -94,11 +97,11 @@ class TdLibSinglePassUploader(
         private val TG_URI_REGEX = Regex("^tg://(-100\\d+)/(\\d+)$")
 
         /**
-         * Zero-Knowledge staging filename (`tp_<16_random_hex>.bin`):
+         * Zero-Knowledge staging filename (`tp_<32_random_hex>.bin`, 16 random bytes / 128-bit entropy):
          * Strictly cryptographically random without movie title, TMDB ID, or chunk index.
          */
         fun generateZeroKnowledgeStagingFilename(): String {
-            return "tp_${TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(8))}.bin"
+            return "tp_${TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(16))}.bin"
         }
 
         /**
@@ -695,7 +698,7 @@ class TdLibSinglePassUploader(
                 val pubBytes = TeleportCrypto.deriveEd25519PublicKey(privBytes)
                 val pubB64u = TeleportCrypto.encodeBase64Url(pubBytes)
 
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val cipher = newSoftwareAesGcmCipher()
                 cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(128, iv))
                 cipher.updateAAD(ADMIN_VAULT_AAD)
                 val cipherWithTag = cipher.doFinal(privBytes)
@@ -708,17 +711,7 @@ class TdLibSinglePassUploader(
 
                 val file = getVaultFile(context)
                 val tmp = File(file.parentFile, "${file.name}.tmp")
-                FileOutputStream(tmp).use { fos ->
-                    fos.write(envelope)
-                    fos.fd.sync()
-                }
-                if (!tmp.renameTo(file)) {
-                    FileOutputStream(file).use { fos ->
-                        fos.write(envelope)
-                        fos.fd.sync()
-                    }
-                    tmp.delete()
-                }
+                TeleportKeystoreVault.atomicWriteBytes(target = file, tmp = tmp, bytes = envelope)
 
                 synchronized(ramLock) {
                     unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
@@ -763,7 +756,7 @@ class TdLibSinglePassUploader(
             var decryptedPriv32: ByteArray? = null
             var handedOff = false
             try {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val cipher = newSoftwareAesGcmCipher()
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, iv))
                 cipher.updateAAD(ADMIN_VAULT_AAD)
                 val decrypted = cipher.doFinal(cipherWithTag)
@@ -830,27 +823,84 @@ class TdLibSinglePassUploader(
             }
         }
 
+        private fun newSoftwareAesGcmCipher(): Cipher {
+            val prov = TeleportCryptoV2.resolveSymmetricProvider()
+            val cipher = if (prov != null) {
+                Cipher.getInstance("AES/GCM/NoPadding", prov)
+            } else {
+                Cipher.getInstance("AES/GCM/NoPadding")
+            }
+            check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for AES/GCM/NoPadding" }
+            return cipher
+        }
+
+        private fun pbkdf2HmacSha256Fallback32(
+            passphrase: CharArray,
+            salt: ByteArray,
+            iterations: Int
+        ): ByteArray {
+            require(iterations > 0) { "PBKDF2 iterations must be positive" }
+            val bb = Charsets.UTF_8.encode(CharBuffer.wrap(passphrase))
+            val passwordBytes = ByteArray(bb.remaining())
+            bb.get(passwordBytes)
+            if (bb.hasArray()) {
+                Arrays.fill(bb.array(), 0.toByte())
+            }
+            val saltBlock = ByteArray(salt.size + 4)
+            System.arraycopy(salt, 0, saltBlock, 0, salt.size)
+            saltBlock[salt.size + 3] = 1.toByte() // RFC 2898 block index 1 (32-byte DK = 1 SHA-256 block)
+            var u: ByteArray? = null
+            try {
+                val prov = TeleportCryptoV2.resolveSymmetricProvider()
+                val mac = if (prov != null) Mac.getInstance("HmacSHA256", prov) else Mac.getInstance("HmacSHA256")
+                check(mac.provider.name != "BC") { "Forbidden BouncyCastle provider for HmacSHA256" }
+                mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
+                var prev = mac.doFinal(saltBlock)
+                u = prev
+                val out = prev.copyOf()
+                for (iter in 2..iterations) {
+                    val next = mac.doFinal(prev)
+                    Arrays.fill(prev, 0.toByte())
+                    prev = next
+                    u = next
+                    for (j in out.indices) {
+                        out[j] = (out[j].toInt() xor next[j].toInt()).toByte()
+                    }
+                }
+                return out
+            } finally {
+                u?.let { Arrays.fill(it, 0.toByte()) }
+                Arrays.fill(passwordBytes, 0.toByte())
+                Arrays.fill(saltBlock, 0.toByte())
+            }
+        }
+
         private fun derivePassphraseWrapKey(
             passphrase: CharArray,
             salt: ByteArray,
             iterations: Int = ADMIN_PBKDF2_ITERATIONS_V2
         ): ByteArray {
-            val spec = PBEKeySpec(passphrase, salt, iterations, 256)
-            try {
-                val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                val pbkdf2Bytes = factory.generateSecret(spec).encoded
+            val pbkdf2Bytes = try {
+                val spec = PBEKeySpec(passphrase, salt, iterations, 256)
                 try {
-                    return TeleportCrypto.hkdfSha256(
-                        ikm = pbkdf2Bytes,
-                        salt = salt,
-                        info = ADMIN_VAULT_AAD,
-                        length = 32
-                    )
+                    val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    factory.generateSecret(spec).encoded
                 } finally {
-                    Arrays.fill(pbkdf2Bytes, 0.toByte())
+                    spec.clearPassword()
                 }
+            } catch (_: NoSuchAlgorithmException) {
+                // Android API 24/25 (Fire OS 6) lacks PBKDF2WithHmacSHA256 in SecretKeyFactory.
+                pbkdf2HmacSha256Fallback32(passphrase, salt, iterations)
+            }
+            try {
+                return TeleportCrypto.hkdfSha256(
+                    ikm = pbkdf2Bytes,
+                    salt = salt,
+                    info = ADMIN_VAULT_AAD,
+                    length = 32
+                )
             } finally {
-                spec.clearPassword()
+                Arrays.fill(pbkdf2Bytes, 0.toByte())
             }
         }
     }
@@ -941,17 +991,7 @@ class TdLibSinglePassUploader(
 
         val target = checkpointFileForJob(checkpoint.jobId)
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(blob)
-            fos.fd.sync()
-        }
-        if (!tmp.renameTo(target)) {
-            FileOutputStream(target).use { fos ->
-                fos.write(blob)
-                fos.fd.sync()
-            }
-            tmp.delete()
-        }
+        TeleportKeystoreVault.atomicWriteBytes(target = target, tmp = tmp, bytes = blob)
     }
 
     /**
@@ -1349,13 +1389,24 @@ class TdLibSinglePassUploader(
         val blockIndex = partGlobalOffset / TeleportCrypto.CTR_BLOCK_BYTES
         val counterBlock = TeleportCrypto.computeCtrCounterBlock(streamIv, blockIndex)
 
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val symProv = TeleportCryptoV2.resolveSymmetricProvider()
+        val cipher = if (symProv != null) {
+            Cipher.getInstance("AES/CTR/NoPadding", symProv)
+        } else {
+            Cipher.getInstance("AES/CTR/NoPadding")
+        }
+        check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for AES/CTR/NoPadding" }
         cipher.init(
             Cipher.ENCRYPT_MODE,
             SecretKeySpec(streamKey, "AES"),
             IvParameterSpec(counterBlock)
         )
-        val sha256 = MessageDigest.getInstance("SHA-256")
+        val sha256 = if (symProv != null) {
+            MessageDigest.getInstance("SHA-256", symProv)
+        } else {
+            MessageDigest.getInstance("SHA-256")
+        }
+        check(sha256.provider.name != "BC") { "Forbidden BouncyCastle provider for SHA-256" }
 
         requireContentSafUri(safUri)
         val pfd: ParcelFileDescriptor = appContext.contentResolver.openFileDescriptor(safUri, "r")
@@ -1368,38 +1419,44 @@ class TdLibSinglePassUploader(
 
                 BufferedOutputStream(FileOutputStream(stagingFile), IO_BUFFER_BYTES).use { bos ->
                     val inBuf = ByteArray(IO_BUFFER_BYTES)
+                    val outBuf = ByteArray(IO_BUFFER_BYTES + 32)
                     var remaining = partSize
                     var stagedSoFar = 0L
 
-                    while (remaining > 0L) {
-                        currentCoroutineContext().ensureActive()
-                        val toRead = min(inBuf.size.toLong(), remaining).toInt()
-                        val readCount = fis.read(inBuf, 0, toRead)
-                        if (readCount <= 0) {
-                            throw IOException(
-                                "Unerwartetes Dateiende (EOF) beim Lesen von SAF-URI bei Offset ${partGlobalOffset + stagedSoFar} (noch $remaining Bytes erwartet)."
-                            )
+                    try {
+                        while (remaining > 0L) {
+                            currentCoroutineContext().ensureActive()
+                            val toRead = min(inBuf.size.toLong(), remaining).toInt()
+                            val readCount = fis.read(inBuf, 0, toRead)
+                            if (readCount <= 0) {
+                                throw IOException(
+                                    "Unerwartetes Dateiende (EOF) beim Lesen von SAF-URI bei Offset ${partGlobalOffset + stagedSoFar} (noch $remaining Bytes erwartet)."
+                                )
+                            }
+
+                            rateLimiter.consumeBytes(readCount)
+
+                            val encLen = cipher.update(inBuf, 0, readCount, outBuf, 0)
+                            if (encLen > 0) {
+                                sha256.update(outBuf, 0, encLen)
+                                bos.write(outBuf, 0, encLen)
+                            }
+
+                            remaining -= readCount.toLong()
+                            stagedSoFar += readCount.toLong()
+                            onStagedBytes(stagedSoFar)
                         }
 
-                        rateLimiter.consumeBytes(readCount)
-
-                        val encryptedSlice = cipher.update(inBuf, 0, readCount)
-                        if (encryptedSlice != null && encryptedSlice.isNotEmpty()) {
-                            sha256.update(encryptedSlice)
-                            bos.write(encryptedSlice)
+                        val finalLen = cipher.doFinal(outBuf, 0)
+                        if (finalLen > 0) {
+                            sha256.update(outBuf, 0, finalLen)
+                            bos.write(outBuf, 0, finalLen)
                         }
-
-                        remaining -= readCount.toLong()
-                        stagedSoFar += readCount.toLong()
-                        onStagedBytes(stagedSoFar)
+                        bos.flush()
+                    } finally {
+                        Arrays.fill(inBuf, 0.toByte())
+                        Arrays.fill(outBuf, 0.toByte())
                     }
-
-                    val finalEncrypted = cipher.doFinal()
-                    if (finalEncrypted != null && finalEncrypted.isNotEmpty()) {
-                        sha256.update(finalEncrypted)
-                        bos.write(finalEncrypted)
-                    }
-                    bos.flush()
                 }
             }
         }
@@ -1435,121 +1492,138 @@ class TdLibSinglePassUploader(
         val blockIndex = partGlobalOffset / TeleportCrypto.CTR_BLOCK_BYTES
         val counterBlock = TeleportCrypto.computeCtrCounterBlock(streamIv, blockIndex)
 
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val symProv = TeleportCryptoV2.resolveSymmetricProvider()
+        val cipher = if (symProv != null) {
+            Cipher.getInstance("AES/CTR/NoPadding", symProv)
+        } else {
+            Cipher.getInstance("AES/CTR/NoPadding")
+        }
+        check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for AES/CTR/NoPadding" }
         cipher.init(
             Cipher.ENCRYPT_MODE,
             SecretKeySpec(streamKey, "AES"),
             IvParameterSpec(counterBlock)
         )
-        val sha256 = MessageDigest.getInstance("SHA-256")
+        val sha256 = if (symProv != null) {
+            MessageDigest.getInstance("SHA-256", symProv)
+        } else {
+            MessageDigest.getInstance("SHA-256")
+        }
+        check(sha256.provider.name != "BC") { "Forbidden BouncyCastle provider for SHA-256" }
 
         val windowStart = partGlobalOffset
         val windowEndExclusive = partGlobalOffset + partSize
 
         BufferedOutputStream(FileOutputStream(stagingFile), IO_BUFFER_BYTES).use { bos ->
             val readBuf = ByteArray(IO_BUFFER_BYTES)
+            val outBuf = ByteArray(IO_BUFFER_BYTES + 32)
             var stagedSoFar = 0L
 
-            for (srcChunk in legacyChunks) {
-                val srcStart = srcChunk.offset
-                val srcEndExclusive = srcChunk.offset + srcChunk.size
-                if (srcEndExclusive <= windowStart || srcStart >= windowEndExclusive) {
-                    continue
-                }
+            try {
+                for (srcChunk in legacyChunks) {
+                    val srcStart = srcChunk.offset
+                    val srcEndExclusive = srcChunk.offset + srcChunk.size
+                    if (srcEndExclusive <= windowStart || srcStart >= windowEndExclusive) {
+                        continue
+                    }
 
-                val overlapStartGlobal = max(windowStart, srcStart)
-                val overlapEndGlobal = min(windowEndExclusive, srcEndExclusive)
-                val offsetInSrcChunk = overlapStartGlobal - srcStart
-                val bytesFromThisSrcChunk = overlapEndGlobal - overlapStartGlobal
-                if (bytesFromThisSrcChunk <= 0L) continue
+                    val overlapStartGlobal = max(windowStart, srcStart)
+                    val overlapEndGlobal = min(windowEndExclusive, srcEndExclusive)
+                    val offsetInSrcChunk = overlapStartGlobal - srcStart
+                    val bytesFromThisSrcChunk = overlapEndGlobal - overlapStartGlobal
+                    if (bytesFromThisSrcChunk <= 0L) continue
 
-                // Resolve the unencrypted source message directly from the source channel (-100...) via TDLib
-                val resolvedMsg = tdLibManager.resolveChunkDirectFromSourceChannel(
-                    sourceChatId = srcChunk.channelId,
-                    botApiMsgId = srcChunk.botApiMsgId
-                )
-                var activeFileId = resolvedMsg.file.id
-
-                // Download ONLY the required byte window [offsetInSrcChunk, offsetInSrcChunk + bytesFromThisSrcChunk)
-                val downloadedFile = try {
-                    tdLibManager.awaitFileRangeDownloaded(
-                        fileId = activeFileId,
-                        offset = offsetInSrcChunk,
-                        limit = bytesFromThisSrcChunk,
-                        priority = 32
+                    // Resolve the unencrypted source message directly from the source channel (-100...) via TDLib
+                    val resolvedMsg = tdLibManager.resolveChunkDirectFromSourceChannel(
+                        sourceChatId = srcChunk.channelId,
+                        botApiMsgId = srcChunk.botApiMsgId
                     )
-                } catch (e: TdLibManager.TdLibRpcException) {
-                    if (e.message.contains("FILE_REFERENCE", ignoreCase = true)) {
-                        val refreshed = tdLibManager.refreshExpiredFileReference(
-                            chatId = resolvedMsg.chatId,
-                            localMsgId = resolvedMsg.localMsgId
-                        )
-                        activeFileId = refreshed.id
+                    var activeFileId = resolvedMsg.file.id
+
+                    // Download ONLY the required byte window [offsetInSrcChunk, offsetInSrcChunk + bytesFromThisSrcChunk)
+                    val downloadedFile = try {
                         tdLibManager.awaitFileRangeDownloaded(
                             fileId = activeFileId,
                             offset = offsetInSrcChunk,
                             limit = bytesFromThisSrcChunk,
                             priority = 32
                         )
-                    } else {
-                        throw e
-                    }
-                }
-
-                val localPath = downloadedFile.local?.path.orEmpty()
-                val localFile = File(localPath)
-                if (localPath.isBlank() || !localFile.exists()) {
-                    throw IOException("TDLib-Quellfenster für ${srcChunk.uri} wurde nicht unter '$localPath' bereitgestellt.")
-                }
-
-                RandomAccessFile(localFile, "r").use { raf ->
-                    raf.seek(offsetInSrcChunk)
-                    var remainingInSlice = bytesFromThisSrcChunk
-                    while (remainingInSlice > 0L) {
-                        currentCoroutineContext().ensureActive()
-                        val toRead = min(readBuf.size.toLong(), remainingInSlice).toInt()
-                        val n = raf.read(readBuf, 0, toRead)
-                        if (n <= 0) {
-                            throw IOException(
-                                "Unerwartetes EOF in TDLib-Quelldatei ${srcChunk.uri} bei Quell-Offset ${offsetInSrcChunk + (bytesFromThisSrcChunk - remainingInSlice)}."
+                    } catch (e: TdLibManager.TdLibRpcException) {
+                        if (e.message.contains("FILE_REFERENCE", ignoreCase = true)) {
+                            val refreshed = tdLibManager.refreshExpiredFileReference(
+                                chatId = resolvedMsg.chatId,
+                                localMsgId = resolvedMsg.localMsgId
                             )
+                            activeFileId = refreshed.id
+                            tdLibManager.awaitFileRangeDownloaded(
+                                fileId = activeFileId,
+                                offset = offsetInSrcChunk,
+                                limit = bytesFromThisSrcChunk,
+                                priority = 32
+                            )
+                        } else {
+                            throw e
                         }
+                    }
 
-                        rateLimiter.consumeBytes(n)
+                    val localPath = downloadedFile.local?.path.orEmpty()
+                    val localFile = File(localPath)
+                    if (localPath.isBlank() || !localFile.exists()) {
+                        throw IOException("TDLib-Quellfenster für ${srcChunk.uri} wurde nicht unter '$localPath' bereitgestellt.")
+                    }
 
-                        val encryptedSlice = cipher.update(readBuf, 0, n)
-                        if (encryptedSlice != null && encryptedSlice.isNotEmpty()) {
-                            sha256.update(encryptedSlice)
-                            bos.write(encryptedSlice)
+                    RandomAccessFile(localFile, "r").use { raf ->
+                        raf.seek(offsetInSrcChunk)
+                        var remainingInSlice = bytesFromThisSrcChunk
+                        while (remainingInSlice > 0L) {
+                            currentCoroutineContext().ensureActive()
+                            val toRead = min(readBuf.size.toLong(), remainingInSlice).toInt()
+                            val n = raf.read(readBuf, 0, toRead)
+                            if (n <= 0) {
+                                throw IOException(
+                                    "Unerwartetes EOF in TDLib-Quelldatei ${srcChunk.uri} bei Quell-Offset ${offsetInSrcChunk + (bytesFromThisSrcChunk - remainingInSlice)}."
+                                )
+                            }
+
+                            rateLimiter.consumeBytes(n)
+
+                            val encLen = cipher.update(readBuf, 0, n, outBuf, 0)
+                            if (encLen > 0) {
+                                sha256.update(outBuf, 0, encLen)
+                                bos.write(outBuf, 0, encLen)
+                            }
+
+                            remainingInSlice -= n.toLong()
+                            stagedSoFar += n.toLong()
+                            onStagedBytes(stagedSoFar)
                         }
+                    }
 
-                        remainingInSlice -= n.toLong()
-                        stagedSoFar += n.toLong()
-                        onStagedBytes(stagedSoFar)
+                    // Evict the downloaded source window from TDLib cache if we reached the end of this source chunk
+                    // or if this 200-MB window was a partial slice of a giant 2-GB legacy file so flash usage stays <400 MB!
+                    val consumedEntireSourceChunk = (overlapEndGlobal >= srcEndExclusive)
+                    if (consumedEntireSourceChunk || isFinalPart || srcChunk.size > CHUNK_SIZE_BYTES) {
+                        tdLibManager.cancelDownloadFile(activeFileId, onlyIfPending = false)
+                        tdLibManager.deleteTdFile(activeFileId)
                     }
                 }
 
-                // Evict the downloaded source window from TDLib cache if we reached the end of this source chunk
-                // or if this 200-MB window was a partial slice of a giant 2-GB legacy file so flash usage stays <400 MB!
-                val consumedEntireSourceChunk = (overlapEndGlobal >= srcEndExclusive)
-                if (consumedEntireSourceChunk || isFinalPart || srcChunk.size > CHUNK_SIZE_BYTES) {
-                    tdLibManager.cancelDownloadFile(activeFileId, onlyIfPending = false)
-                    tdLibManager.deleteTdFile(activeFileId)
+                if (stagedSoFar != partSize) {
+                    throw IOException(
+                        "Modus-B-Fenster unvollständig: $stagedSoFar von $partSize Bytes gelesen (partGlobalOffset=$partGlobalOffset)."
+                    )
                 }
-            }
 
-            if (stagedSoFar != partSize) {
-                throw IOException(
-                    "Modus-B-Fenster unvollständig: $stagedSoFar von $partSize Bytes gelesen (partGlobalOffset=$partGlobalOffset)."
-                )
+                val finalLen = cipher.doFinal(outBuf, 0)
+                if (finalLen > 0) {
+                    sha256.update(outBuf, 0, finalLen)
+                    bos.write(outBuf, 0, finalLen)
+                }
+                bos.flush()
+            } finally {
+                Arrays.fill(readBuf, 0.toByte())
+                Arrays.fill(outBuf, 0.toByte())
             }
-
-            val finalEncrypted = cipher.doFinal()
-            if (finalEncrypted != null && finalEncrypted.isNotEmpty()) {
-                sha256.update(finalEncrypted)
-                bos.write(finalEncrypted)
-            }
-            bos.flush()
         }
 
         return TeleportCrypto.bytesToHex(sha256.digest())
@@ -2021,7 +2095,7 @@ class TdLibSinglePassUploader(
             } catch (_e: Exception) {
             }
 
-            fun executeSignedBatchAttempt(): Pair<Int, String> {
+            suspend fun executeSignedBatchAttempt(): Pair<Int, String> {
                 val timestampMs = authClient.adjustedCurrentTimeMillis()
                 val nonce = TeleportCrypto.encodeBase64Url(TeleportCrypto.randomBytes(18))
                 val adminSigB64u = AdminLocalPassphraseVault.signAdminRequest(
@@ -2047,10 +2121,9 @@ class TdLibSinglePassUploader(
                     requestBuilder.header("X-User-Hash", uh)
                 }
 
-                return authClient.httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    authClient.recordServerDateHeader(response.header("Date"))
-                    Pair(response.code, TeleportAuthClient.readBoundedResponseBody(response.body))
-                }
+                val rawResp = authClient.executeCancellableCall(requestBuilder.build())
+                authClient.recordServerDateHeader(rawResp.dateHeader)
+                return Pair(rawResp.statusCode, rawResp.bodyText)
             }
 
             var retried401 = false

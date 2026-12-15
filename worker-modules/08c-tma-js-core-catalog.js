@@ -1417,6 +1417,15 @@
 
       async function sendSharePostToBotChat(typeCode, id) {
         if (shareActionInFlight) return;
+        const isOfflineShare = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+        if (isOfflineShare) {
+          openInBot("sh_" + typeCode + "_" + id);
+          return;
+        }
         shareActionInFlight = true;
         setBusyState(true, "📤 Sende einheitlichen Teilen-Post in deinen Bot-Chat...");
         try {
@@ -3401,6 +3410,18 @@
         stopBotCodePollClient();
         const myRunId = botCodePollRunId;
         const box = document.getElementById("botCodeChallengeBox");
+        const isZeroWorkerOrOfflineBotLogin = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+        if (isZeroWorkerOrOfflineBotLogin) {
+          if (box) {
+            box.innerHTML = '<div style="font-size:12px;color:#fbbf24;padding:8px 0">📴 Offline / 0-Worker-Modus: Bot-Code-Login erfordert eine aktive Worker-Verbindung.</div>';
+          }
+          showHudToast("📴 Offline / 0-Worker-Modus: Bot-Code-Login nicht verfügbar.");
+          return;
+        }
         if (box) {
           box.innerHTML = '<div style="font-size:12px;color:#38bdf8;padding:8px 0">⏳ Erzeuge sicheren 6-stelligen Einmal-Code & Bot-Deep-Link...</div>';
         }
@@ -3440,6 +3461,9 @@
               '</div>' +
               '<div id="botCodePollStatusText" style="font-size:11.5px;color:#fbbf24">⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...</div>' +
             '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
           let botCodePollAttempts = 0;
           let botCodeConsecutiveErrors = 0;
           const activeChallengeId = r.challengeId;
@@ -7623,6 +7647,11 @@
         if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
         if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
         if (typeof tpV1MovieQualitiesReqSeq === "number") tpV1MovieQualitiesReqSeq++;
+        if (typeof epCorrSearchReqSeq === "number") epCorrSearchReqSeq++;
+        if (typeof activeEpisodeCorrectionState !== "undefined") activeEpisodeCorrectionState = null;
+        if (typeof activeMediaReportState !== "undefined") activeMediaReportState = null;
+        if (typeof activeEpisodeStoryState !== "undefined") activeEpisodeStoryState = null;
+        if (typeof lastSubModalTriggerEl !== "undefined") lastSubModalTriggerEl = null;
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
@@ -7639,6 +7668,10 @@
           stopBotCodePollClient();
         }
         if (m) m.innerHTML = "";
+        const spotRoot = document.getElementById("personSpotlightOverlayRoot");
+        if (spotRoot) spotRoot.innerHTML = "";
+        const subRoot = document.getElementById("subModalOverlayRoot");
+        if (subRoot) subRoot.innerHTML = "";
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -10468,7 +10501,11 @@
           return;
         }
 
-        if (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) {
+        if (
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        ) {
           if (typeof showHudToast === "function") {
             showHudToast("ℹ️ Offline-Modus: Übersetzung erfordert Server-Verbindung.");
           }

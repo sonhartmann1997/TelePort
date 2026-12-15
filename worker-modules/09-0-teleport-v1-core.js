@@ -117,12 +117,19 @@ function tpV1TimingSafeEqualStr(a, b) {
   const sb = String(b ?? "");
   const ba = tpV1Utf8Bytes(sa);
   const bb = tpV1Utf8Bytes(sb);
+  if (ba.byteLength === 0 || bb.byteLength === 0) return false;
+  if (
+    ba.byteLength === bb.byteLength &&
+    typeof crypto?.subtle?.timingSafeEqual === "function"
+  ) {
+    return crypto.subtle.timingSafeEqual(ba, bb);
+  }
   const len = Math.max(ba.byteLength, bb.byteLength);
   let diff = ba.byteLength ^ bb.byteLength;
   for (let i = 0; i < len; i++) {
     diff |= (ba[i] || 0) ^ (bb[i] || 0);
   }
-  return diff === 0 && sa.length > 0;
+  return diff === 0;
 }
 
 async function tpV1Sha256Hex(input) {
@@ -342,7 +349,7 @@ async function tpV1VerifyToken(env, expectedPrefix, tokenStr) {
   }
 }
 
-async function tpV1VerifyTelegramInitData(initDataRaw, botToken) {
+async function tpV1VerifyTelegramInitData(initDataRaw, botToken, maxAgeSec = 86400) {
   const raw = String(initDataRaw || "").trim();
   const token = String(botToken || "").trim();
   if (!raw || !token) return null;
@@ -364,7 +371,8 @@ async function tpV1VerifyTelegramInitData(initDataRaw, botToken) {
       return null;
     }
     const nowSec = Math.floor(Date.now() / 1000);
-    if (nowSec - authDateSec > 86400 || authDateSec > nowSec + 300) return null;
+    const effectiveMaxAgeSec = Number.isFinite(maxAgeSec) && maxAgeSec > 0 ? maxAgeSec : 86400;
+    if (nowSec - authDateSec > effectiveMaxAgeSec || authDateSec > nowSec + 300) return null;
     pairs.sort();
     const dataCheckString = pairs.join("\n");
     const secretKey = await tpV1HmacSha256Bytes("WebAppData", token);
@@ -912,6 +920,10 @@ async function tpV1RunD1BatchWithRetry(rawDb, stmts) {
 }
 
 async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes) {
+  const rawOrigin = String(request.headers.get("Origin") || "").trim().toLowerCase();
+  if (rawOrigin === "null") {
+    return { ok: false, status: 403, error: "FORBIDDEN_NULL_ORIGIN" };
+  }
   const tsHeader = String(
     request.headers.get("X-Admin-Timestamp") ||
       request.headers.get("X-TP-Timestamp") ||
@@ -955,13 +967,14 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
   if (!sigValid) {
     return { ok: false, status: 403, error: "ADMIN_SIGNATURE_INVALID" };
   }
+  const namespacedNonce = `adm:${nonceHeader}`;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     await rawDb
       .prepare(
         "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'admin', ?2, ?3)"
       )
-      .bind(nonceHeader, now + 300000, now)
+      .bind(namespacedNonce, now + 300000, now)
       .run();
   } catch {
     return { ok: false, status: 409, error: "ADMIN_NONCE_REPLAYED" };
@@ -1194,7 +1207,28 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ""
     ).trim();
     const botToken = env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
-    const verifiedTg = initDataRaw ? await tpV1VerifyTelegramInitData(initDataRaw, botToken) : null;
+    const verifiedTg = initDataRaw ? await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300) : null;
+    if (verifiedTg) {
+      const tmaNow = Date.now();
+      const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
+          )
+          .bind(tmaReplayNonce, tmaNow + 360000, tmaNow)
+          .run();
+      } catch {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+          409
+        );
+      }
+    }
     let verifiedTelegramId = verifiedTg ? String(verifiedTg.telegramId) : "";
     if (!verifiedTelegramId && typeof verifyTmaSessionToken === "function") {
       const authHdr = String(request.headers.get("Authorization") || "").trim();
@@ -3197,11 +3231,22 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       const stmts = [];
       for (const item of envelopes) {
         const uh = String(item?.user_hash || "").trim();
-        const did = String(item?.device_id || "*").trim();
+        const did = String(item?.device_id || "").trim();
         const kv = Number(item?.key_version || 1);
         const wrapped = String(item?.wrapped_app_key_b64u || "").trim();
         const st = item?.status === "staged" ? "staged" : "active";
-        if (!uh || !wrapped || !Number.isInteger(kv) || kv <= 0) continue;
+        if (did === "*") {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "WILDCARD_DEVICE_ID_FORBIDDEN" },
+            400
+          );
+        }
+        if (!uh || !did || !tpV1IsValidSafeId(did) || !wrapped || !Number.isInteger(kv) || kv <= 0) {
+          continue;
+        }
         stmts.push(
           rawDb
             .prepare(
@@ -3254,9 +3299,18 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const stmts = [];
         for (const item of envelopes) {
           const uh = String(item?.user_hash || "").trim();
-          const did = String(item?.device_id || "*").trim();
+          const did = String(item?.device_id || "").trim();
           const wrapped = String(item?.wrapped_app_key_b64u || "").trim();
-          if (!uh || !wrapped) continue;
+          if (did === "*") {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "WILDCARD_DEVICE_ID_FORBIDDEN" },
+              400
+            );
+          }
+          if (!uh || !did || !tpV1IsValidSafeId(did) || !wrapped) continue;
           stmts.push(
             rawDb
               .prepare(

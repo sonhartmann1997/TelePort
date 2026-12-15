@@ -92,6 +92,8 @@ class TdLibLoginDialog(
 
     private var isApiHashVisible: Boolean = false
     private var isManualApiCredsFormOpen: Boolean = false
+    private var isSubmittingAuthStep: Boolean = false
+    private var currentQrBitmap: Bitmap? = null
     private var lastRenderedState: TdLibManager.AuthUiState = TdLibManager.AuthUiState.Uninitialized
 
     // Retry / Close controls
@@ -170,8 +172,27 @@ class TdLibLoginDialog(
         isApiHashVisible = false
     }
 
+    private fun releaseQrBitmap() {
+        try {
+            if (::qrImageView.isInitialized) {
+                qrImageView.setImageDrawable(null)
+            }
+        } catch (_e: Exception) {
+        }
+        val oldBmp = currentQrBitmap
+        currentQrBitmap = null
+        if (oldBmp != null && !oldBmp.isRecycled) {
+            try {
+                oldBmp.recycle()
+            } catch (_e: Exception) {
+            }
+        }
+    }
+
     private fun cleanupScope() {
         clearSensitiveInputs()
+        releaseQrBitmap()
+        isSubmittingAuthStep = false
         qrRenderJob?.cancel()
         qrRenderJob = null
         stateCollectorJob?.cancel()
@@ -698,6 +719,14 @@ class TdLibLoginDialog(
 
     private fun renderAuthState(state: TdLibManager.AuthUiState) {
         lastRenderedState = state
+        isSubmittingAuthStep = false
+        if (::primarySubmitBtn.isInitialized) {
+            primarySubmitBtn.isEnabled = true
+        }
+        if (state !is TdLibManager.AuthUiState.WaitQrCode) {
+            qrRenderJob?.cancel()
+            releaseQrBitmap()
+        }
         val status = tdLibManager.getTgApiCredentialStatusJson()
         val hasCustom = status.optBoolean("has_custom", false)
         openApiCredsToggleBtn.text = if (hasCustom) {
@@ -761,7 +790,20 @@ class TdLibLoginDialog(
                     }
                     val current = lastRenderedState
                     if (qrBmp != null && current is TdLibManager.AuthUiState.WaitQrCode && current.qrLink == targetQrLink) {
+                        val oldBmp = currentQrBitmap
+                        currentQrBitmap = qrBmp
                         qrImageView.setImageBitmap(qrBmp)
+                        if (oldBmp != null && oldBmp !== qrBmp && !oldBmp.isRecycled) {
+                            try {
+                                oldBmp.recycle()
+                            } catch (_e: Exception) {
+                            }
+                        }
+                    } else if (qrBmp != null && !qrBmp.isRecycled) {
+                        try {
+                            qrBmp.recycle()
+                        } catch (_e: Exception) {
+                        }
                     }
                 }
                 switchToPhoneBtn.requestFocus()
@@ -783,7 +825,16 @@ class TdLibLoginDialog(
                 primaryEditText.inputType = InputType.TYPE_CLASS_PHONE
                 primarySubmitBtn.text = "Bestätigungscode anfordern"
                 primarySubmitBtn.setOnClickListener {
-                    tdLibManager.submitPhoneNumber(primaryEditText.text?.toString().orEmpty())
+                    if (isSubmittingAuthStep) return@setOnClickListener
+                    val phone = primaryEditText.text?.toString()?.trim().orEmpty()
+                    if (phone.isEmpty()) {
+                        showErrorBannerIfPresent("Bitte eine gültige Telefonnummer eingeben.")
+                        return@setOnClickListener
+                    }
+                    isSubmittingAuthStep = true
+                    primarySubmitBtn.isEnabled = false
+                    primarySubmitBtn.text = "Sende Anfrage..."
+                    tdLibManager.submitPhoneNumber(phone)
                 }
                 primaryEditText.requestFocus()
             }
@@ -806,7 +857,16 @@ class TdLibLoginDialog(
                 primaryEditText.inputType = InputType.TYPE_CLASS_NUMBER
                 primarySubmitBtn.text = "Code prüfen"
                 primarySubmitBtn.setOnClickListener {
-                    tdLibManager.submitAuthenticationCode(primaryEditText.text?.toString().orEmpty())
+                    if (isSubmittingAuthStep) return@setOnClickListener
+                    val code = primaryEditText.text?.toString()?.trim().orEmpty()
+                    if (code.isEmpty()) {
+                        showErrorBannerIfPresent("Bitte den Telegram-Bestätigungscode eingeben.")
+                        return@setOnClickListener
+                    }
+                    isSubmittingAuthStep = true
+                    primarySubmitBtn.isEnabled = false
+                    primarySubmitBtn.text = "Prüfe Code..."
+                    tdLibManager.submitAuthenticationCode(code)
                 }
                 primaryEditText.requestFocus()
             }
@@ -829,8 +889,16 @@ class TdLibLoginDialog(
                 primaryEditText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 primarySubmitBtn.text = "2FA-Passwort bestätigen"
                 primarySubmitBtn.setOnClickListener {
+                    if (isSubmittingAuthStep) return@setOnClickListener
                     val passwordInput = primaryEditText.text?.toString().orEmpty()
                     primaryEditText.setText("")
+                    if (passwordInput.isEmpty()) {
+                        showErrorBannerIfPresent("Bitte das 2FA-Passwort eingeben.")
+                        return@setOnClickListener
+                    }
+                    isSubmittingAuthStep = true
+                    primarySubmitBtn.isEnabled = false
+                    primarySubmitBtn.text = "Prüfe Passwort..."
                     tdLibManager.submitTwoFactorPassword(passwordInput)
                 }
                 primaryEditText.requestFocus()
@@ -955,7 +1023,7 @@ class TdLibLoginDialog(
                     pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                 }
             }
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565).apply {
                 setPixels(pixels, 0, width, 0, 0, width, height)
             }
         } catch (_e: Exception) {

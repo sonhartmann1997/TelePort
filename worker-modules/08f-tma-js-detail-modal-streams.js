@@ -215,7 +215,7 @@
             '</button>'
           ) : "",
           d.universe ? (
-            '<button type="button" class="detail-kicker-link" onclick="saveLastClosedDetailItemClient();closeDetailModal();openUniverseView(\\'' + escJs(d.universe.id) + '\\')" title="Universum öffnen: ' + esc(d.universe.name) + '">' +
+            '<button type="button" class="detail-kicker-link" onclick="saveLastClosedDetailItemClient();closeDetailModalForViewNavigationClient();openUniverseView(\\'' + escJs(d.universe.id) + '\\')" title="Universum öffnen: ' + esc(d.universe.name) + '">' +
               uiIcoClient("globe", "ui-ico-xs") + '<span>' + esc(d.universe.name) + '</span>' +
             '</button>'
           ) : "",
@@ -297,7 +297,7 @@
             '<div class="detail-fact-cell">' +
               '<div class="detail-fact-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Land</span></div>' +
               '<div class="detail-fact-values">' +
-                '<button type="button" class="detail-credit-pill detail-fact-item" data-focus-hint="Nach Land suchen" onclick="saveLastClosedDetailItemClient();closeDetailModal();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '"><span class="detail-fact-item-text">' + esc(d.country) + '</span></button>' +
+                '<button type="button" class="detail-credit-pill detail-fact-item" data-focus-hint="Nach Land suchen" onclick="saveLastClosedDetailItemClient();closeDetailModalForViewNavigationClient();runSearch(false,\\'' + escJs(d.country) + '\\')" title="Alle Titel aus ' + esc(d.country) + '"><span class="detail-fact-item-text">' + esc(d.country) + '</span></button>' +
               '</div>' +
             '</div>'
           );
@@ -405,7 +405,7 @@
           : ('<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel));
 
         const primaryVersionBadgeText = String(d.primaryVersionLabel || (Array.isArray(d.availableVersions) && d.availableVersions[0]) || "").trim();
-        const canReportMedia = Boolean(!isZeroWorkerNow && (isCurrentUserVip() || state.authUser?.isAdmin));
+        const canReportMedia = Boolean(!isZeroWorkerNow && !window._tpLastWorkerOffline && (isCurrentUserVip() || state.authUser?.isAdmin));
         const isAdminUser = Boolean(state.authUser?.isAdmin);
 
         const hasAnyMovieStreamsOrArchives = Boolean(
@@ -460,7 +460,7 @@
             '<div class="detail-section-header">' +
               '<h3 class="detail-section-heading">Alle Teile der Filmreihe: ' + esc(d.collection.name || "Filmreihe") + '</h3>' +
               '<div class="detail-section-header-right">' +
-                '<button type="button" class="btn-tool-quiet" onclick="saveLastClosedDetailItemClient();closeDetailModal();openCollectionView(' + Number(d.collection.id) + ')">Komplette Reihe öffnen →</button>' +
+                '<button type="button" class="btn-tool-quiet" onclick="saveLastClosedDetailItemClient();closeDetailModalForViewNavigationClient();openCollectionView(' + Number(d.collection.id) + ')">Komplette Reihe öffnen →</button>' +
               '</div>' +
             '</div>' +
             '<div class="detail-carousel-wrap">' +
@@ -1146,6 +1146,25 @@
         if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
         if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
         if (typeof tpV1MovieQualitiesReqSeq === "number") tpV1MovieQualitiesReqSeq++;
+        if (typeof epCorrSearchReqSeq === "number") epCorrSearchReqSeq++;
+        if (typeof stopDetailBackgroundVideoTeaserClient === "function") {
+          stopDetailBackgroundVideoTeaserClient();
+        }
+        if (typeof window.disconnectDetailBelowFoldObserverClient === "function") {
+          window.disconnectDetailBelowFoldObserverClient();
+        }
+        if (typeof resetDetailStreamDrawersStateClient === "function") {
+          resetDetailStreamDrawersStateClient();
+        }
+        if (typeof activeEpisodeCorrectionState !== "undefined") activeEpisodeCorrectionState = null;
+        if (typeof activeMediaReportState !== "undefined") activeMediaReportState = null;
+        if (typeof activeEpisodeStoryState !== "undefined") activeEpisodeStoryState = null;
+        if (typeof lastSubModalTriggerEl !== "undefined") lastSubModalTriggerEl = null;
+        const prevSpotRoot = document.getElementById("personSpotlightOverlayRoot");
+        if (prevSpotRoot && prevSpotRoot.firstElementChild) prevSpotRoot.innerHTML = "";
+        const prevSubRoot = document.getElementById("subModalOverlayRoot");
+        if (prevSubRoot && prevSubRoot.firstElementChild) prevSubRoot.innerHTML = "";
+        window._activeModalArchiveDownloads = [];
         versionsTabSeasonFilter = -1;
         versionsTabPreferredProfile = "auto";
         activeSeasonCacheEpisodes = [];
@@ -1515,7 +1534,8 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         );
         const isAdminUser = Boolean(state.authUser?.isAdmin);
         const canReportMedia = Boolean(!isZeroWorkerVer && (isCurrentUserVip() || isAdminUser));
@@ -1769,13 +1789,13 @@
                     '</div>' +
                     '<div class="ep-row-bottom">' +
                       '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (!isRar && isTelePortV1StreamFileClient(f, d) ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ((!isRar && isTelePortV1StreamFileClient(f, d) ? '▶ Direkt abspielen · ' : '▶ Stream · ') + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
-                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" data-sid="' + (type === 's' ? Number(d.id) : '') + '" data-sn="' + sNum + '" data-en="' + eNum + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
+                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isRar ? 'data-archive="1" ' : (!isRar && isTelePortV1StreamFileClient(f, d) ? 'data-tpv1-direct-play="1" ' : '')) + 'data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ((!isRar && isTelePortV1StreamFileClient(f, d) ? '▶ Direkt abspielen · ' : '▶ Stream · ') + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
+                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
                         (isAdminUser && f.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-family:monospace;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(f.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(f.raw_filename) + '</span>' : '') +
                       '</div>' +
                       '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + ' (' + epTitleStr + ') korrigieren / zuordnen') + '">' + uiIcoClient("edit", "ui-ico-xs") + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
-                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '" data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden" aria-label="Fehler melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
+                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + (epTitleStr ? (' (' + epTitleStr + ')') : '') + ' korrigieren / zuordnen') + '">' + uiIcoClient("edit", "ui-ico-xs") + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
+                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden" aria-label="Fehler melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                       '</div>' +
                     '</div>' +
                   '</div>';
@@ -1811,15 +1831,19 @@
           return;
         }
         if (
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         ) {
-          showHudToast("ℹ️ Cover-Galerie erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          showHudToast("ℹ️ Cover-Galerie erfordert eine aktive Server-Verbindung (offline / im lokalen 0-Worker-Modus nicht verfügbar).");
           return;
         }
         const reqSeq = ++modalPosterPickerReqSeq;
         const remapBox = document.getElementById("modalRemapMediaBox");
-        if (remapBox) remapBox.style.display = "none";
+        if (remapBox && remapBox.style.display !== "none") {
+          remapBox.style.display = "none";
+          if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
+        }
         const moreBox = document.getElementById("modalMoreActionsBox");
         if (moreBox && moreBox.style.display !== "none") {
           moreBox.style.display = "none";
@@ -1899,6 +1923,7 @@
 
       async function selectModalPosterOption(typeCode, mediaId, posterPath, externalPosterUrl) {
         if (
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         ) {
@@ -1987,7 +2012,10 @@
         const prevResultsEl = keepFileSelection ? document.getElementById("modalRemapResultsBox") : null;
         const prevResultsHtml = (prevResultsEl && prevResultsEl.querySelector("button.btn.green")) ? prevResultsEl.innerHTML : "";
         const posterBox = document.getElementById("modalPosterPickerBox");
-        if (posterBox) posterBox.style.display = "none";
+        if (posterBox && posterBox.style.display !== "none") {
+          posterBox.style.display = "none";
+          if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
+        }
         const moreBox = document.getElementById("modalMoreActionsBox");
         if (moreBox && moreBox.style.display !== "none") {
           moreBox.style.display = "none";
@@ -2149,10 +2177,11 @@
         const resBox = document.getElementById("modalRemapResultsBox");
         if (!resBox || !q) return;
         if (
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         ) {
-          resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("info", "ui-ico-xs") + '<span>Kandidaten-Suche erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).</span></div>';
+          resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("info", "ui-ico-xs") + '<span>Kandidaten-Suche erfordert eine aktive Server-Verbindung (offline / im lokalen 0-Worker-Modus nicht verfügbar).</span></div>';
           return;
         }
         const reqSeq = ++modalRemapSearchReqSeq;
@@ -2224,6 +2253,7 @@
 
       async function executeModalRemapMedia(oldTypeCode, oldTmdbId, newTypeCode, newTmdbId, inferredSeason = null, inferredEpisode = 0) {
         if (
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         ) {
@@ -2356,6 +2386,7 @@
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
         const isLocalZeroWorker = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
@@ -2368,6 +2399,7 @@
           }
           const sendSync = () => {
             deliveryPrefsSyncTimer = null;
+            if (window._tpLastWorkerOffline) return;
             const latestPrefs = getDeliveryPreferencesClient();
             apiFetchJson(API_BASE + "/settings", {
               method: "POST",
@@ -2400,7 +2432,7 @@
         const prefs = getDeliveryPreferencesClient();
         const mode = prefs.targetMode || "dm";
         const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
-        const isOpen = Boolean(modalDeliveryConfigExpanded || needsConfig);
+        const isOpen = Boolean(modalDeliveryConfigExpanded);
         const shortLabel = mode === "group"
           ? "Gruppe"
           : (mode === "custom_bot" ? (prefs.customBotUsername ? ("@" + prefs.customBotUsername) : "Eigener Bot") : "Bot-Chat");
@@ -2420,9 +2452,7 @@
       function buildModalDeliveryPopoverPanelHtml() {
         const prefs = getDeliveryPreferencesClient();
         const mode = prefs.targetMode || "dm";
-        const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
-        const showPanel = Boolean(modalDeliveryConfigExpanded || needsConfig);
-        if (!showPanel) return '';
+        if (!modalDeliveryConfigExpanded) return '';
         const topicMode = prefs.topicRoutingMode || "off";
         return '<div id="detailDeliveryPopoverEl" class="detail-delivery-popover">' +
           '<div class="detail-delivery-popover-head tp-subbox-header">' +
@@ -2619,7 +2649,7 @@
         const clean = (nextMode === "by_type" || nextMode === "per_series" || nextMode === "off") ? nextMode : "off";
         saveDeliveryPreferencesClient({ topicRoutingMode: clean }, true);
         refreshModalDeliveryTargetUiClient();
-        if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
+        if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView(true);
         const labelMap = {
           off: "Auto-Themen aus (Hauptchat / manuelle Topic-ID)",
           by_type: "Auto-Themen aktiv: Filme & Serien",
@@ -2638,6 +2668,7 @@
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = { ...next, resetTopicMap: undefined };
         const isOfflineZeroWorkerReset = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
@@ -2649,10 +2680,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: next })
           }).then(() => {
-            if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView();
+            if (reloadSettings && typeof loadSettingsView === "function") loadSettingsView(true);
           }).catch(() => {});
         } else if (reloadSettings && typeof loadSettingsView === "function") {
-          loadSettingsView();
+          loadSettingsView(true);
         }
         showHudToast("🔄 Themen-Zuordnung zurückgesetzt");
       }
@@ -2775,12 +2806,24 @@
         const tVal = document.getElementById("modalDelivTopicIdInp")?.value.trim() || "";
         const sVal = document.getElementById("modalDelivSourceGroupInp")?.value.trim() || "";
         const bVal = document.getElementById("modalDelivBotTokenInp")?.value.trim() || "";
-        saveDeliveryPreferencesClient({
+        const nextPrefs = saveDeliveryPreferencesClient({
           targetGroupChatId: gVal,
           targetTopicId: tVal,
           sourceBridgeChatId: sVal,
           customBotToken: bVal
         }, true, 650);
+        const chipBtn = document.getElementById("detailDeliveryChipBtn");
+        if (chipBtn) {
+          const mode = nextPrefs.targetMode || "dm";
+          const needsConfig = (mode === "group" && !nextPrefs.targetGroupChatId) || (mode === "custom_bot" && !nextPrefs.customBotToken);
+          chipBtn.classList.toggle("needs-config", needsConfig);
+          const activeModeSummary = mode === "group"
+            ? ("Eigene Gruppe" + (nextPrefs.targetGroupChatId ? (" (" + nextPrefs.targetGroupChatId + ")") : " (ID fehlt)"))
+            : mode === "custom_bot"
+              ? ("Eigener Bot" + (nextPrefs.customBotUsername ? (" (@" + nextPrefs.customBotUsername + ")") : ""))
+              : "Bot-Privatchat (DM)";
+          chipBtn.setAttribute("title", "Versandziel ändern: " + activeModeSummary);
+        }
         syncDynamicDeliveryButtonLabelsClient();
       }
 
@@ -2806,6 +2849,7 @@
           return;
         }
         const isZeroWorkerBotVerify = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -2855,12 +2899,13 @@
         const cleanDays = (Number(days) === 7 || Number(days) === 90) ? Number(days) : 30;
         saveDeliveryPreferencesClient({ retentionDays: cleanDays }, true);
         const isZeroWorkerRetention = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         if (isZeroWorkerRetention) {
           showHudToast("🧹 Retention Policy: " + cleanDays + " Tage lokal gespeichert");
-          loadSettingsView();
+          loadSettingsView(true);
           return;
         }
         settingsDeliveryActionInFlight = true;
@@ -2883,11 +2928,12 @@
         } finally {
           settingsDeliveryActionInFlight = false;
         }
-        loadSettingsView();
+        loadSettingsView(true);
       }
 
       async function clearTmaActivityLogClient() {
         const isZeroWorkerClearLog = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -2920,6 +2966,7 @@
         const mount = document.getElementById("tmaActivityLogMount");
         if (!mount) return;
         const isZeroWorkerActivityLog = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -3012,6 +3059,7 @@
             return;
           }
           const isZeroWorkerAntiSpam = Boolean(
+            window._tpLastWorkerOffline ||
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog &&
               typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
@@ -3273,6 +3321,7 @@
 
       async function triggerAntiSpamQueueDrainClient(forceImmediate = false) {
         const isZeroWorkerManualDrain = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -3308,6 +3357,7 @@
 
       async function simulateAntiSpamBurstClient(count = 5) {
         const isZeroWorkerBurst = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -3350,6 +3400,7 @@
 
       async function clearAntiSpamQueueClient() {
         const isZeroWorkerClearQueue = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -3392,13 +3443,17 @@
         const epName = String(btn.getAttribute("data-epname") || "").trim();
         const fileSize = String(btn.getAttribute("data-size") || "").trim();
         const tags = String(btn.getAttribute("data-tags") || "").trim();
-        const isTpV1 = fid.startsWith("tpv1:");
+        const isArchive = btn.getAttribute("data-archive") === "1";
+        const isTpV1 = !isArchive && fid.startsWith("tpv1:");
         const fidMatch = fid.match(/^tpv1:(m|tv|s)_(\\d+)$/i);
+        const rawBtnType = String(btn.getAttribute("data-type") || "").trim();
         const btnTypeCode = fidMatch
           ? (fidMatch[1].toLowerCase() === "m" ? "m" : "s")
-          : (explicitSid || season !== undefined || episode !== undefined)
-            ? "s"
-            : (state.activeDetails?.typeCode === "s" ? "s" : "m");
+          : (rawBtnType === "s" || rawBtnType === "m")
+            ? rawBtnType
+            : (explicitSid || season !== undefined || episode !== undefined)
+              ? "s"
+              : (state.activeDetails?.typeCode === "s" ? "s" : "m");
         const btnTmdbId = Number(
           (fidMatch ? fidMatch[2] : 0) ||
           btn.getAttribute("data-tmdb-id") ||
@@ -3408,6 +3463,7 @@
         ) || undefined;
         requestTelegramStream(fid, title, isTpV1 ? (qual || "auto") : qual, {
           ...(isTpV1 ? { useTelePortV1Sources: true } : {}),
+          ...(isArchive ? { isArchive: true } : {}),
           typeCode: btnTypeCode,
           tmdbId: btnTmdbId,
           ...(btnTypeCode === "s" ? { seriesId: explicitSid || btnTmdbId } : {}),
@@ -3423,10 +3479,19 @@
         if (!btn) return;
         const fid = String(btn.getAttribute("data-fid") || "").trim();
         const title = String(btn.getAttribute("data-title") || state.activeDetails?.title || "Untertitel").trim();
-        const sid = btn.getAttribute("data-sid") ? Number(btn.getAttribute("data-sid")) : (state.activeDetails?.id || undefined);
+        const rawSidAttr = btn.getAttribute("data-sid");
+        const explicitSid = rawSidAttr ? Number(rawSidAttr) : undefined;
         const season = btn.getAttribute("data-sn") !== null && btn.getAttribute("data-sn") !== "" ? Number(btn.getAttribute("data-sn")) : undefined;
         const episode = btn.getAttribute("data-en") !== null && btn.getAttribute("data-en") !== "" ? Number(btn.getAttribute("data-en")) : undefined;
-        requestTelegramSubtitleOnly(fid, title, { seriesId: sid, season, episode });
+        const isSeriesSub = Boolean(explicitSid || season !== undefined || episode !== undefined || state.activeDetails?.typeCode === "s");
+        const tmdbId = explicitSid || Number(btn.getAttribute("data-tmdb-id") || state.activeDetails?.id || 0) || undefined;
+        requestTelegramSubtitleOnly(fid, title, {
+          typeCode: isSeriesSub ? "s" : "m",
+          tmdbId,
+          ...(isSeriesSub ? { seriesId: explicitSid || tmdbId } : {}),
+          season,
+          episode
+        });
       }
 
       function openEpisodeCorrectionFromBtn(btn) {
@@ -3821,11 +3886,27 @@
       async function requestTelegramStream(fileId, cleanTitle, quality, extraMeta = null) {
         const metaObj = extraMeta && typeof extraMeta === "object" ? extraMeta : {};
         const isSubtitleOnly = Boolean(metaObj.subtitleOnly);
+        const isArchiveDownload = Boolean(
+          metaObj.isArchive ||
+          /^(?:RAR|ZIP|7Z|ISO|TAR|GZ)$/i.test(String(quality || "").trim()) ||
+          /(?:archiv-download|rar-archiv)/i.test(String(metaObj.tags || "")) ||
+          /\\.(?:rar|zip|7z|iso|tar|gz|r\\d{2}|z\\d{2})$/i.test(String(cleanTitle || ""))
+        );
+        const resolvedSeason = (metaObj.season !== undefined && metaObj.season !== null && metaObj.season !== "")
+          ? Number(metaObj.season)
+          : ((metaObj.seasonNumber !== undefined && metaObj.seasonNumber !== null && metaObj.seasonNumber !== "")
+              ? Number(metaObj.seasonNumber)
+              : undefined);
+        const resolvedEpisode = (metaObj.episode !== undefined && metaObj.episode !== null && metaObj.episode !== "")
+          ? Number(metaObj.episode)
+          : ((metaObj.episodeNumber !== undefined && metaObj.episodeNumber !== null && metaObj.episodeNumber !== "")
+              ? Number(metaObj.episodeNumber)
+              : undefined);
 
         // Anti-Scraping Play-Hook: Bei TelePort V1 E2E-Play, bekanntem lokalem V1-Katalogeintrag oder manuellem Qualitätswechsel
         // wird GET /api/media/:media_id/sources?season=S&episode=E STRIKT erst hier abgerufen
         // (automatische Bevorzugung von stream_enc === "aes-256-ctr" mit Fallback auf null).
-        const isExplicitTpV1 = Boolean(metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:"));
+        const isExplicitTpV1 = Boolean(!isArchiveDownload && (metaObj.useTelePortV1Sources || String(fileId || "").startsWith("tpv1:")));
         const tpV1FidMatch = String(fileId || "").match(/^tpv1:(m|tv|s)_(\\d+)$/i);
         const fidTc = tpV1FidMatch ? (tpV1FidMatch[1].toLowerCase() === "m" ? "m" : "s") : "";
         const fidTid = tpV1FidMatch ? Number(tpV1FidMatch[2]) : 0;
@@ -3834,13 +3915,14 @@
         const resolvedTid = Number(metaObj.tmdbId || fidTid || metaObj.seriesId || state.activeDetails?.id || 0) || "";
         const hasLocalV1Entry = Boolean(
           !isSubtitleOnly &&
+          !isArchiveDownload &&
           resolvedTid &&
           window.TelePortCatalog &&
           typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function" &&
           window.TelePortCatalog.getLocalCatalogEntryByTmdb(resolvedTid, resolvedTc === "s" ? "tv" : "movie")
         );
-        if (!isSubtitleOnly && (isExplicitTpV1 || Boolean(window.TelePortNative) || hasLocalV1Entry)) {
-          const tpV1LockKey = "tpv1::" + resolvedTc + "_" + String(resolvedTid || "") + "::" + Number(metaObj.season || 0) + "_" + Number(metaObj.episode || 0) + "::" + String(metaObj.preferredSourceId || quality || "");
+        if (!isSubtitleOnly && !isArchiveDownload && (isExplicitTpV1 || Boolean(window.TelePortNative) || hasLocalV1Entry)) {
+          const tpV1LockKey = "tpv1::" + resolvedTc + "_" + String(resolvedTid || "") + "::" + Number(resolvedSeason || 0) + "_" + Number(resolvedEpisode || 0) + "::" + String(metaObj.preferredSourceId || quality || "");
           if (inFlightTelegramStreamKeys.has(tpV1LockKey)) {
             showHudToast("⏳ Stream wird bereits geladen...");
             return;
@@ -3850,7 +3932,7 @@
             setBusyState(true, "🔐 Entschlüssle Stream-Quellen...");
             let v1Res = null;
             try {
-              v1Res = await resolveTelePortV1PlaySourcesClient(resolvedTc, resolvedTid, metaObj.season || 0, metaObj.episode || 0, {
+              v1Res = await resolveTelePortV1PlaySourcesClient(resolvedTc, resolvedTid, resolvedSeason || 0, resolvedEpisode || 0, {
                 preferredResolution: quality || "",
                 preferredSourceId: metaObj.preferredSourceId || "",
                 preferredLanguage: metaObj.preferredLanguage || ""
@@ -3868,6 +3950,8 @@
               }
               const handled = await startTelePortV1DecryptedStreamClient(v1Res, {
                 ...metaObj,
+                season: resolvedSeason !== undefined ? resolvedSeason : metaObj.season,
+                episode: resolvedEpisode !== undefined ? resolvedEpisode : metaObj.episode,
                 typeCode: resolvedTc,
                 tmdbId: Number(resolvedTid || 0),
                 title: cleanTitle
@@ -3897,9 +3981,10 @@
         }
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         ) {
-          showHudToast("ℹ️ Telegram-Bot-Versand erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          showHudToast("ℹ️ Telegram-Bot-Versand erfordert eine aktive Server-Verbindung (offline / 0-Worker-Modus nicht verfügbar).");
           return;
         }
         const prefs = getDeliveryPreferencesClient();
@@ -3910,12 +3995,19 @@
           return;
         }
         inFlightTelegramStreamKeys.add(sendLockKey);
-        if (!isSubtitleOnly && metaObj.seriesId && metaObj.season !== undefined && metaObj.season !== null && metaObj.episode) {
-          setSeriesProgress(metaObj.seriesId, metaObj.season, metaObj.episode, metaObj.epName || "");
+        if (!isSubtitleOnly && metaObj.seriesId && resolvedSeason !== undefined && resolvedEpisode) {
+          setSeriesProgress(metaObj.seriesId, resolvedSeason, resolvedEpisode, metaObj.epName || "");
           if (window.TelePortCatalog && typeof window.TelePortCatalog.onEpisodeSwitch === "function") {
-            const epMediaId = "tv_" + String(metaObj.seriesId);
-            const epSeason = Number(metaObj.season || 0);
-            const epNumber = Number(metaObj.episode || 0);
+            let epMediaId = "tv_" + String(metaObj.seriesId);
+            if (typeof window.lookupTelePortV1CatalogEntryClient === "function") {
+              const epHit = window.lookupTelePortV1CatalogEntryClient("s", metaObj.seriesId);
+              if (epHit && epHit.mediaId) epMediaId = String(epHit.mediaId);
+            } else if (typeof window.TelePortCatalog.getCatalogItem === "function") {
+              const epEnt = window.TelePortCatalog.getCatalogItem(epMediaId) || window.TelePortCatalog.getCatalogItem("s_" + String(metaObj.seriesId));
+              if (epEnt && epEnt.media_id) epMediaId = String(epEnt.media_id);
+            }
+            const epSeason = Number(resolvedSeason || 0);
+            const epNumber = Number(resolvedEpisode || 0);
             const existingEpProg =
               typeof window.TelePortCatalog.getWatchProgress === "function"
                 ? window.TelePortCatalog.getWatchProgress(epMediaId, epSeason, epNumber)
@@ -3970,8 +4062,8 @@
               tmdbId: resolvedTid || null,
               posterUrl: metaObj.posterUrl || state.activeDetails?.poster || state.activeDetails?.poster_path || "",
               backdropUrl: metaObj.backdropUrl || state.activeDetails?.backdrop || state.activeDetails?.backdrop_path || "",
-              season: (metaObj.season !== undefined && metaObj.season !== null && metaObj.season !== "") ? Number(metaObj.season) : null,
-              episode: metaObj.episode || null
+              season: resolvedSeason !== undefined ? resolvedSeason : null,
+              episode: resolvedEpisode || null
             })
           });
           if (r && r.antiSpam) {
@@ -4006,15 +4098,13 @@
             if (
               !isSubtitleOnly &&
               metaObj.seriesId &&
-              metaObj.season !== undefined &&
-              metaObj.season !== null &&
-              metaObj.season !== "" &&
+              resolvedSeason !== undefined &&
               state.activeDetails &&
               state.activeDetails.typeCode === "s" &&
               String(state.activeDetails.id) === String(metaObj.seriesId) &&
               document.getElementById("seasonBox")
             ) {
-              loadSeason(metaObj.seriesId, metaObj.season, false, false);
+              loadSeason(metaObj.seriesId, resolvedSeason, false, false);
             }
           } else {
             showHudToast("⚠️ " + (r?.error || "Datei konnte nicht gesendet werden."));
@@ -4133,7 +4223,7 @@
                     '<div class="stream-raw-filename" title="' + esc(fnLabel) + '">' + esc(fnLabel) + '</div>' +
                   '</div>' +
                   '<div class="stream-row-actions">' +
-                    '<button type="button" class="btn-stream-clean prerelease ui-inline" data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + esc(btnCaption) + '</button>' +
+                    '<button type="button" class="btn-stream-clean prerelease ui-inline" data-archive="1" data-type="' + (d?.typeCode === "s" || (Array.isArray(d?.seasons) && d.seasons.length > 0) ? "s" : "m") + '" data-tmdb-id="' + Number(d?.id || 0) + '"' + (hasSeEp ? (' data-sid="' + Number(d?.id || 0) + '" data-sn="' + Number(dl.season_number) + '" data-en="' + Number(dl.episode_number) + '"') : '') + ' data-fid="' + esc(fid) + '" data-title="' + esc(streamTitle) + '" data-qual="' + esc(codecLabel) + '" data-size="' + esc(sizeLabel) + '" data-tags="Archiv-Download" onclick="requestTelegramStreamFromBtn(this)">' + esc(btnCaption) + '</button>' +
                   '</div>' +
                 '</div>' +
               '</div>';
@@ -4242,9 +4332,10 @@
         }
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         ) {
-          showHudToast("ℹ️ Archiv-Sammelversand erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          showHudToast("ℹ️ Archiv-Sammelversand erfordert eine aktive Server-Verbindung (offline / 0-Worker-Modus nicht verfügbar).");
           return;
         }
         if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
@@ -4290,7 +4381,7 @@
           let queuedCount = 0;
           let lastSentRes = null;
           let usedCopyMessages = false;
-          let batchAuthError = "";
+          let batchFatalError = "";
           const deliveredIndexSet = new Set();
           let needsSingleFallback = batchItems.length < 2;
           if (batchItems.length >= 2) {
@@ -4304,20 +4395,25 @@
                 usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
                 for (const idx of (bRes.deliveredIndices || [])) deliveredIndexSet.add(Number(idx));
               }
-              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+              const bSt = Number(bRes?.httpStatus || 0);
+              if (bRes && (bSt === 401 || bSt === 403)) {
+                batchFatalError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.fallbackNeeded) {
                 needsSingleFallback = true;
+              } else if (bRes && !bRes.ok && (bSt === 0 || bSt === 429 || bSt === 502 || bSt === 503 || bSt === 504)) {
+                batchFatalError = bRes.error || "Server kurzzeitig überlastet oder nicht erreichbar.";
+              } else if (!bRes || (!bRes.ok && sentCount + queuedCount === 0)) {
+                batchFatalError = bRes?.error || "Archiv-Teile konnten nicht gesendet werden.";
               }
             } catch (e) {
-              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+              batchFatalError = String(e?.message || "Verbindungsfehler beim Batch-Versand.");
             }
           }
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
-          if (needsSingleFallback && !batchAuthError) {
+          if (needsSingleFallback && !batchFatalError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchItems.length; i++) {
@@ -4345,7 +4441,7 @@
                     renderAntiSpamLiveHudBannerClient(r.antiSpam);
                   }
                   if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    batchFatalError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
                     break;
                   }
                   if (r && r.ok) {
@@ -4360,8 +4456,8 @@
             }
           }
           scheduleAntiSpamPollClient(950);
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
           if (sentCount + queuedCount > 0) {
@@ -4508,7 +4604,7 @@
                         const pSubs = Array.isArray(p.subtitles) ? p.subtitles : [];
                         const pRawFn = String(p.raw_filename || "").trim();
                         return '<div class="cd-part-chip-wrap">' +
-                          '<button type="button" class="btn-cd-part" data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '') + (pRawFn ? (' · ' + pRawFn) : '')) + '">' +
+                          '<button type="button" class="btn-cd-part" ' + (isRar ? 'data-archive="1" ' : '') + 'data-fid="' + esc(p.telegram_file_id) + '" data-title="' + esc(d.title + ' (' + pLabel + ')') + '" data-qual="' + esc(p.quality || '1080p') + '" data-size="' + esc(pSize) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(d.title + ' – ' + pLabel + (pSize ? ' (' + pSize + ')' : '') + (pRawFn ? (' · ' + pRawFn) : '')) + '">' +
                             '<span>▶ ' + esc(pLabel) + '</span>' +
                             (pSize ? '<span class="cd-size-sub">· ' + esc(pSize) + '</span>' : '') +
                             (pSubs.length > 0 ? '<span class="cd-size-sub">+UT</span>' : '') +
@@ -4560,7 +4656,7 @@
                     (rawFn ? ('<div class="stream-raw-filename" title="' + esc(rawFn) + '">' + esc(rawFn) + '</div>') : '') +
                   '</div>' +
                   '<div class="stream-row-actions">' +
-                    '<button type="button" class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + streamBtnAttrs + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(deliveryTitle) + '">' + streamBtnLabel + '</button>' +
+                    '<button type="button" class="btn-stream-clean ui-inline ' + (isRarFile || isPrereleaseTag ? 'prerelease' : '') + '" ' + (isRarFile ? 'data-archive="1" ' : '') + streamBtnAttrs + ' data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (partLabel ? ' (' + partLabel + ')' : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" data-size="' + esc(sizeLabel) + '" data-tags="' + esc(tagsLabel) + '" onclick="requestTelegramStreamFromBtn(this)" title="' + esc(deliveryTitle) + '">' + streamBtnLabel + '</button>' +
                     (hasSecondaryTools ? ('<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(rowKey) + '\\',this)" title="Datei-Details &amp; weitere Aktionen" aria-label="Datei-Details und weitere Aktionen" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">⋯</button>') : '') +
                   '</div>' +
                 '</div>' +
@@ -4778,9 +4874,10 @@
         }
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         ) {
-          showHudToast("ℹ️ Sammelversand erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          showHudToast("ℹ️ Sammelversand erfordert eine aktive Server-Verbindung (offline / 0-Worker-Modus nicht verfügbar).");
           return;
         }
         if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
@@ -4842,7 +4939,7 @@
           let queuedCount = 0;
           let lastSentRes = null;
           let usedCopyMessages = false;
-          let batchAuthError = "";
+          let batchFatalError = "";
           const deliveredIndexSet = new Set();
           let needsSingleFallback = batchItems.length < 2;
           if (batchItems.length >= 2) {
@@ -4856,20 +4953,25 @@
                 usedCopyMessages = Boolean(bRes.batchApiCalls > 0);
                 for (const idx of (bRes.deliveredIndices || [])) deliveredIndexSet.add(Number(idx));
               }
-              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+              const bSt = Number(bRes?.httpStatus || 0);
+              if (bRes && (bSt === 401 || bSt === 403)) {
+                batchFatalError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.fallbackNeeded) {
                 needsSingleFallback = true;
+              } else if (bRes && !bRes.ok && (bSt === 0 || bSt === 429 || bSt === 502 || bSt === 503 || bSt === 504)) {
+                batchFatalError = bRes.error || "Server kurzzeitig überlastet oder nicht erreichbar.";
+              } else if (!bRes || (!bRes.ok && sentCount + queuedCount === 0)) {
+                batchFatalError = bRes?.error || "Teile konnten nicht gesendet werden.";
               }
             } catch (e) {
-              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+              batchFatalError = String(e?.message || "Verbindungsfehler beim Batch-Versand.");
             }
           }
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
-          if (needsSingleFallback && !batchAuthError) {
+          if (needsSingleFallback && !batchFatalError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchItems.length; i++) {
@@ -4897,7 +4999,7 @@
                     renderAntiSpamLiveHudBannerClient(r.antiSpam);
                   }
                   if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    batchFatalError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
                     break;
                   }
                   if (r && r.ok) {
@@ -4912,8 +5014,8 @@
             }
           }
           scheduleAntiSpamPollClient(950);
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
           if (sentCount + queuedCount > 0) {
@@ -5048,9 +5150,10 @@
         }
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         ) {
-          showHudToast("ℹ️ Staffel-Sammelversand erfordert eine aktive Server-Verbindung (im lokalen 0-Worker-Modus nicht verfügbar).");
+          showHudToast("ℹ️ Staffel-Sammelversand erfordert eine aktive Server-Verbindung (offline / 0-Worker-Modus nicht verfügbar).");
           return;
         }
         if (bulkTelegramDeliveryInFlight || telegramBatchSendInFlight) {
@@ -5112,7 +5215,7 @@
           let queuedCount = 0;
           let lastSentRes = null;
           let usedCopyMessages = false;
-          let batchAuthError = "";
+          let batchFatalError = "";
           const deliveredIndexSet = new Set();
           let needsSingleFallback = batchEntries.length < 2;
           if (batchEntries.length >= 2) {
@@ -5134,20 +5237,25 @@
                   if (deliveredEp) setSeriesProgress(seriesId, seasonNum, deliveredEp.episode_number, deliveredEp.name || "");
                 }
               }
-              if (bRes && (bRes.httpStatus === 401 || bRes.httpStatus === 403)) {
-                batchAuthError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
-              } else if (!bRes || (!bRes.ok && (bRes.fallbackNeeded || (sentCount + queuedCount === 0)))) {
+              const bSt = Number(bRes?.httpStatus || 0);
+              if (bRes && (bSt === 401 || bSt === 403)) {
+                batchFatalError = bRes.error || "Sitzung abgelaufen oder keine Berechtigung.";
+              } else if (bRes && bRes.fallbackNeeded) {
                 needsSingleFallback = true;
+              } else if (bRes && !bRes.ok && (bSt === 0 || bSt === 429 || bSt === 502 || bSt === 503 || bSt === 504)) {
+                batchFatalError = bRes.error || "Server kurzzeitig überlastet oder nicht erreichbar.";
+              } else if (!bRes || (!bRes.ok && sentCount + queuedCount === 0)) {
+                batchFatalError = bRes?.error || "Folgen konnten nicht gesendet werden.";
               }
             } catch (e) {
-              if (sentCount + queuedCount === 0) needsSingleFallback = true;
+              batchFatalError = String(e?.message || "Verbindungsfehler beim Batch-Versand.");
             }
           }
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
-          if (needsSingleFallback && !batchAuthError) {
+          if (needsSingleFallback && !batchFatalError) {
             telegramBatchSendInFlight = true;
             try {
               for (let i = 0; i < batchEntries.length; i++) {
@@ -5177,7 +5285,7 @@
                     renderAntiSpamLiveHudBannerClient(r.antiSpam);
                   }
                   if (r && (r._httpStatus === 401 || r._httpStatus === 403)) {
-                    batchAuthError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
+                    batchFatalError = r.error || "Sitzung abgelaufen oder keine Berechtigung.";
                     break;
                   }
                   if (r && r.ok) {
@@ -5193,8 +5301,8 @@
             }
           }
           scheduleAntiSpamPollClient(950);
-          if (batchAuthError && sentCount + queuedCount === 0) {
-            showHudToast("⚠️ " + batchAuthError);
+          if (batchFatalError && sentCount + queuedCount === 0) {
+            showHudToast("⚠️ " + batchFatalError);
             return;
           }
           if (sentCount + queuedCount > 0) {
@@ -5480,7 +5588,7 @@
                 name: resolveClientEpisodeTitle(seriesId, seasonNum, en, ef),
                 overview: "",
                 vote_average: 0,
-                isSaved: false,
+                isSaved: Boolean(typeof savedKeysSet !== "undefined" && savedKeysSet.has("ep_" + seriesId + "_" + parsedSeasonNum + "_" + en)),
                 files: [],
                 versions: []
               };
@@ -5511,7 +5619,7 @@
                 name: "Folge " + epNum,
                 overview: "",
                 vote_average: 0,
-                isSaved: false,
+                isSaved: Boolean(typeof savedKeysSet !== "undefined" && savedKeysSet.has("ep_" + seriesId + "_" + parsedSeasonNum + "_" + epNum)),
                 files: [],
                 versions: []
               });
@@ -5526,7 +5634,7 @@
               name: "Folge 1",
               overview: "",
               vote_average: 0,
-              isSaved: false,
+              isSaved: Boolean(typeof savedKeysSet !== "undefined" && savedKeysSet.has("ep_" + seriesId + "_" + parsedSeasonNum + "_1")),
               files: [],
               versions: []
             });

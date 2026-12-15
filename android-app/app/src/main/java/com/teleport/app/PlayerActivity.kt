@@ -95,7 +95,7 @@ import java.util.Locale
 class PlayerActivity : Activity() {
 
     companion object {
-        const val EXTRA_PLAY_PAYLOAD_JSON = MainActivity.EXTRA_PLAY_PAYLOAD_JSON
+        private const val KEY_SAVED_PLAYBACK_TOKEN = "saved_playback_token"
 
         // Hard-capped DefaultLoadControl constants (Rule 2)
         const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 18 * 1024 * 1024 // 18 MB on 1-GB Fire TV sticks
@@ -265,6 +265,8 @@ class PlayerActivity : Activity() {
     // 1. Lifecycle: `onCreate`, `onStart`, `onStop` (Immediate Decoder Release!) & `onDestroy`
     // =========================================================================
 
+    private var playbackSessionToken: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -278,14 +280,15 @@ class PlayerActivity : Activity() {
         hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
         buildSurfaceAndOverlayUi()
 
-        val rawPayload = (MainActivity.activePlaybackPayloadJson?.also {
-            MainActivity.activePlaybackPayloadJson = null
-        } ?: intent?.getStringExtra(EXTRA_PLAY_PAYLOAD_JSON))?.trim().orEmpty()
+        playbackSessionToken = savedInstanceState?.getString(KEY_SAVED_PLAYBACK_TOKEN)
+            ?: intent?.getStringExtra(MainActivity.EXTRA_PLAYBACK_SESSION_TOKEN)
+        val rawPayload = MainActivity.getActivePlaybackPayload(playbackSessionToken)?.trim().orEmpty()
         if (rawPayload.isEmpty()) {
             finish()
             return
         }
         if (!parsePlayPayloadJson(rawPayload)) {
+            MainActivity.clearActivePlaybackPayload(playbackSessionToken)
             Toast.makeText(this, "Ungültiges Stream-Manifest für PlayerActivity.", Toast.LENGTH_LONG).show()
             finish()
             return
@@ -299,6 +302,7 @@ class PlayerActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        playbackSessionToken?.let { outState.putString(KEY_SAVED_PLAYBACK_TOKEN, it) }
         outState.putLong("saved_position_ms", currentPositionMs)
         outState.putBoolean("saved_play_when_ready", shouldPlayWhenReady)
     }
@@ -378,6 +382,9 @@ class PlayerActivity : Activity() {
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         releaseMediaSessionAndPlayerInOnStop()
+        if (isFinishing) {
+            MainActivity.clearActivePlaybackPayload(playbackSessionToken)
+        }
         for (src in sourcesList) {
             src.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
             src.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
@@ -568,20 +575,16 @@ class PlayerActivity : Activity() {
         player.addListener(playerEventListener)
 
         // 6. Build MediaItem passing source.origMimeType explicitly to setMimeType(...) (Rule 1)
+        // Keep system-wide MediaSession metadata strictly neutral (never leak real movie/episode titles to Lockscreen/AVRCP/Launcher!)
         val firstChunkUri = source.chunks.firstOrNull()?.uri ?: "tg://0/1"
-        val displayTitle = if (episodeTitle.isNotEmpty()) {
-            "$mediaTitle – $episodeTitle"
-        } else {
-            mediaTitle
-        }
         val normalizedMimeType = source.origMimeType.substringBefore(';').trim().ifBlank { "video/mp4" }
         val mediaItem = MediaItem.Builder()
-            .setMediaId(mediaId.ifEmpty { source.sourceId })
+            .setMediaId("teleport_media_stream")
             .setUri(Uri.parse(firstChunkUri))
             .setMimeType(normalizedMimeType)
             .setMediaMetadata(
                 MediaMetadata.Builder()
-                    .setTitle(displayTitle)
+                    .setTitle("TelePort")
                     .build()
             )
             .build()
@@ -1214,7 +1217,10 @@ class PlayerActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun configureFullscreenWindow() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                WindowManager.LayoutParams.FLAG_SECURE
+        )
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

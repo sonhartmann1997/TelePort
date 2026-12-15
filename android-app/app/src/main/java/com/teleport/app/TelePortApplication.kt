@@ -52,28 +52,26 @@ class TelePortApplication : Application() {
         // 2. Register ConnectivityManager.NetworkCallback for TDLib SetNetworkType & OkHttp pool eviction
         tdLibManager.registerNetworkCallback()
 
-        // 3. Sync server clock offset in online mode before initial signed V1 API calls (protects Fire TV after power loss),
-        //    and start TDLib whenever either an active paired server OR effective/cached Telegram API credentials exist (true 0-Worker cold start).
-        val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
-        val hasOnlineServer = !activeServer.isNullOrBlank() &&
-            !ServerConfigStore.isOfflineOrigin(activeServer)
-        val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
-        val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
-        val shouldStartTdLib = (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
+        // 3. Offload Keystore vault reads, clock-offset sync, and TDLib cold-start check to Dispatchers.IO
+        //    so Application.onCreate() never blocks the UI thread on 1-GB Fire TV sticks.
+        appScope.launch {
+            val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
+            val hasOnlineServer = !activeServer.isNullOrBlank() &&
+                !ServerConfigStore.isOfflineOrigin(activeServer)
+            val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
+            val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
+            val shouldStartTdLib = (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
 
-        if (hasOnlineServer) {
-            appScope.launch {
+            if (hasOnlineServer) {
                 try {
                     authClient.syncServerClockOffset(serverUrl = activeServer, force = false)
                 } catch (_e: Exception) {
                     // Best-effort clock sync; offline cold-start fallback handles unreachable servers cleanly.
                 }
-                if (shouldStartTdLib) {
-                    tdLibManager.ensureStartedAsync(serverUrl = activeServer)
-                }
             }
-        } else if (shouldStartTdLib) {
-            tdLibManager.ensureStartedAsync(serverUrl = activeServer)
+            if (shouldStartTdLib) {
+                tdLibManager.ensureStartedAsync(serverUrl = activeServer)
+            }
         }
     }
 

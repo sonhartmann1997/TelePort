@@ -407,14 +407,64 @@ class TeleportCryptoTest {
 
     @Test
     fun testZeroKnowledgeStagingFilenameFormat() {
-        val pattern = Regex("^tp_[0-9a-f]{16}\\.bin$")
+        val pattern = Regex("^tp_[0-9a-f]{32}\\.bin$")
         val generated = HashSet<String>()
         repeat(16) {
             val name = TdLibSinglePassUploader.generateZeroKnowledgeStagingFilename()
-            assertTrue("Staging filename '$name' must match tp_<16_random_hex>.bin", pattern.matches(name))
+            assertTrue("Staging filename '$name' must match tp_<32_random_hex>.bin", pattern.matches(name))
             generated.add(name)
         }
         assertEquals("Random staging filenames should be unique", 16, generated.size)
+    }
+
+    @Test
+    fun testNonPublicIpFilterAndRedactedKeyContainers() {
+        val blockedIps = listOf(
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.10"
+        )
+        for (ip in blockedIps) {
+            assertTrue(
+                "Expected non-public IP $ip to be rejected",
+                TeleportAuthClient.isNonPublicIpAddress(java.net.InetAddress.getByName(ip))
+            )
+        }
+        val publicIps = listOf("1.1.1.1", "8.8.8.8", "104.18.10.10", "2606:4700:4700::1111")
+        for (ip in publicIps) {
+            assertFalse(
+                "Expected public IP $ip to be allowed",
+                TeleportAuthClient.isNonPublicIpAddress(java.net.InetAddress.getByName(ip))
+            )
+        }
+
+        val edKp = TeleportCrypto.generateEd25519KeyPair()
+        val skIv = TeleportCrypto.generateStreamKeyIv()
+        assertFalse(edKp.toString().contains(TeleportCrypto.encodeBase64Url(edKp.privateKey)))
+        assertTrue(edKp.toString().contains("REDACTED"))
+        assertFalse(skIv.toString().contains(skIv.streamKeyB64u))
+        assertTrue(skIv.toString().contains("REDACTED"))
+
+        val manifest = AesCtrMultiChunkDataSource.StreamSourceManifest(
+            sourceId = "src_redact_1",
+            streamEnc = "aes-256-ctr",
+            streamKey = skIv.streamKey,
+            streamIv = skIv.streamIv,
+            totalSize = 1024L,
+            chunks = emptyList()
+        )
+        assertTrue(manifest.toString().contains("REDACTED"))
+        assertFalse(manifest.toString().contains(skIv.streamKeyB64u))
     }
 
     @Test
@@ -551,6 +601,33 @@ class TeleportCryptoTest {
         assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org.evil.example/t/p/w342/test.jpg"))
         assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org@evil.example/t/p/w342/test.jpg"))
         assertFalse(TeleportImageCache.isAllowedTmdbImageUrl("https://image.tmdb.org:8443/t/p/w342/test.jpg"))
+    }
+
+    @Test
+    fun testInflateRawTrailingAndTruncatedRejection() {
+        val original = "TelePort Fire OS 6 raw-deflate round-trip payload!".toByteArray(Charsets.UTF_8)
+        val deflated = TeleportCrypto.deflateRaw(original)
+        assertArrayEquals(original, TeleportCrypto.inflateRaw(deflated))
+
+        // Trailing garbage after valid raw-deflate stream must be rejected
+        val withTrailing = ByteArray(deflated.size + 1)
+        System.arraycopy(deflated, 0, withTrailing, 0, deflated.size)
+        withTrailing[deflated.size] = 0x42.toByte()
+        try {
+            TeleportCrypto.inflateRaw(withTrailing)
+            fail("Expected IllegalArgumentException for trailing bytes after raw-deflate stream")
+        } catch (_expected: IllegalArgumentException) {
+            // Expected
+        }
+
+        // Truncated raw-deflate stream must be rejected
+        val truncated = deflated.copyOf(maxOf(1, deflated.size - 2))
+        try {
+            TeleportCrypto.inflateRaw(truncated)
+            fail("Expected IllegalArgumentException for truncated raw-deflate stream")
+        } catch (_expected: IllegalArgumentException) {
+            // Expected
+        }
     }
 
     private fun xcryptCtrAtGlobalOffset(

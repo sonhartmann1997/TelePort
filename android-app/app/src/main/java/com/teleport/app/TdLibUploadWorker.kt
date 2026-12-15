@@ -90,10 +90,14 @@ class TdLibUploadWorker(
         const val KEY_MAX_RATE_KBPS = "max_rate_kbps"
         const val KEY_CLIENT_BASE_REVISION_ID = "client_base_revision_id"
 
-        private val sharedRateLimiter = TdLibSinglePassUploader.TokenBucketRateLimiter(0)
+        internal val sharedRateLimiter = TdLibSinglePassUploader.TokenBucketRateLimiter(0)
 
         private val _liveProgressFlow = MutableStateFlow<TdLibSinglePassUploader.UploadProgressStatus?>(null)
         val liveProgressFlow: StateFlow<TdLibSinglePassUploader.UploadProgressStatus?> = _liveProgressFlow.asStateFlow()
+
+        internal fun publishLiveProgress(status: TdLibSinglePassUploader.UploadProgressStatus?) {
+            _liveProgressFlow.value = status
+        }
 
         fun isWifiOnlyRequired(context: Context): Boolean {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -571,19 +575,19 @@ class TeleportUploadForegroundService : Service() {
                 if (existingCp == null) {
                     return@launch
                 }
+                val configuredKbps = TdLibUploadWorker.getUploadRateLimitKbps(this@TeleportUploadForegroundService)
                 val resumedSpec = existingCp.toUploadJobSpec(
-                    rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this@TeleportUploadForegroundService)
+                    rateLimitOverrideKbps = configuredKbps
                 )
-                val limiter = TdLibSinglePassUploader.TokenBucketRateLimiter(
-                    TdLibUploadWorker.getUploadRateLimitKbps(this@TeleportUploadForegroundService)
-                )
+                TdLibUploadWorker.sharedRateLimiter.setRateLimitKbps(configuredKbps)
                 var lastNotifyMs = 0L
                 var lastPartIdx = -1
                 var lastPhase = ""
                 uploader.executeUploadOrMirrorJob(
                     spec = resumedSpec,
-                    rateLimiter = limiter
+                    rateLimiter = TdLibUploadWorker.sharedRateLimiter
                 ) { progress ->
+                    TdLibUploadWorker.publishLiveProgress(progress)
                     val nowMs = SystemClock.elapsedRealtime()
                     val majorChange = progress.currentPartIndex != lastPartIdx || progress.phase != lastPhase || progress.percent >= 100
                     if (majorChange || (nowMs - lastNotifyMs) >= 1000L) {

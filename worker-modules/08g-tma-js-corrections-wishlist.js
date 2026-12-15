@@ -131,6 +131,14 @@
           st.targetEpisode = Math.max(1, (eValRaw !== undefined && eValRaw !== "") ? Number(eValRaw) : Number(st.episode ?? 1));
         } else if (st.mode === "change_version") {
           st.targetVersionLabel = String(document.getElementById("epCorrVersionInp")?.value || st.versionLabel || "Originalfassung").trim();
+          const subRoot = document.getElementById("subModalOverlayRoot");
+          if (subRoot) {
+            subRoot.querySelectorAll("[data-ep-corr-ver-preset]").forEach(btn => {
+              const isAct = btn.getAttribute("data-ep-corr-ver-preset") === st.targetVersionLabel;
+              btn.classList.toggle("active", isAct);
+              btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+            });
+          }
         } else if (st.mode === "relink_tmdb") {
           st.selectedNewTypeCode = document.getElementById("epCorrNewTypeSel")?.value === "m" ? "m" : "s";
           st.selectedNewTmdbId = Number(document.getElementById("epCorrNewTmdbIdInp")?.value || st.selectedNewTmdbId || 0);
@@ -379,7 +387,7 @@
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
                     VERSION_PRESETS.map(vp => {
                       const isPresetAct = (st.targetVersionLabel || st.versionLabel) === vp;
-                      return '<button type="button" class="season-tab-btn ' + (isPresetAct ? 'active' : '') + '" aria-pressed="' + (isPresetAct ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11.5px" onclick="document.getElementById(\\'epCorrVersionInp\\').value=\\'' + escJs(vp) + '\\';updateEpisodeCorrectionLivePreviewClient()">' + esc(vp) + '</button>';
+                      return '<button type="button" data-ep-corr-ver-preset="' + esc(vp) + '" class="season-tab-btn ' + (isPresetAct ? 'active' : '') + '" aria-pressed="' + (isPresetAct ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11.5px" onclick="document.getElementById(\\'epCorrVersionInp\\').value=\\'' + escJs(vp) + '\\';updateEpisodeCorrectionLivePreviewClient()">' + esc(vp) + '</button>';
                     }).join("") +
                   '</div>' +
                   '<input id="epCorrVersionInp" class="tma-input" value="' + esc(st.targetVersionLabel || st.versionLabel) + '" oninput="updateEpisodeCorrectionLivePreviewClient()" placeholder="Eigene Versions-Bezeichnung (z.B. Netflix-Fassung)..." style="width:100%;padding:8px 10px;font-size:12.5px" />' +
@@ -469,6 +477,7 @@
         const resBox = document.getElementById("epCorrTmdbResultsBox");
         if (!q || !resBox) return;
         const isZeroWorkerCorr = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -521,7 +530,7 @@
             const isSel = activeEpisodeCorrectionState &&
               Number(activeEpisodeCorrectionState.selectedNewTmdbId) === Number(item.id) &&
               activeEpisodeCorrectionState.selectedNewTypeCode === tc;
-            return '<div class="admin-sub-box" data-cand-id="' + Number(item.id) + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-color:' + (isSel ? '#38bdf8' : 'rgba(148,163,184,0.2)') + ';background:' + (isSel ? 'rgba(14,165,233,0.16)' : '') + '">' +
+            return '<div class="admin-sub-box" data-cand-id="' + Number(item.id) + '" data-cand-type="' + tc + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-color:' + (isSel ? '#38bdf8' : 'rgba(148,163,184,0.2)') + ';background:' + (isSel ? 'rgba(14,165,233,0.16)' : '') + '">' +
               '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">' +
                 (pUrl ? '<img src="' + esc(pUrl) + '" alt="' + esc(tName) + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:28px;height:42px;object-fit:cover;border-radius:4px;flex-shrink:0" />' : '') +
                 '<div style="min-width:0;flex:1">' +
@@ -555,7 +564,8 @@
         const resBox = document.getElementById("epCorrTmdbResultsBox");
         if (resBox) {
           resBox.querySelectorAll(".admin-sub-box[data-cand-id]").forEach(row => {
-            const isMatch = Number(row.getAttribute("data-cand-id")) === Number(newTmdbId);
+            const isMatch = Number(row.getAttribute("data-cand-id")) === Number(newTmdbId) &&
+              (row.getAttribute("data-cand-type") || "") === String(newTypeCode || "");
             row.style.borderColor = isMatch ? "#38bdf8" : "rgba(148,163,184,0.2)";
             row.style.background = isMatch ? "rgba(14,165,233,0.16)" : "";
             const btn = row.querySelector("button");
@@ -575,6 +585,7 @@
         const st = activeEpisodeCorrectionState;
         if (!st || epCorrSubmitInFlight) return;
         const isZeroWorkerSubmitCorr = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -775,6 +786,7 @@
         const st = activeMediaReportState;
         if (!st || mediaReportSubmitInFlight) return;
         const isZeroWorkerReport = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
@@ -1075,7 +1087,7 @@
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
                     ((vipAllowed && activeFid) ? (
-                      '<button type="button" id="epStoryPlayBtn" class="' + (isActiveFileRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
+                      '<button type="button" id="epStoryPlayBtn" class="' + (isActiveFileRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isActiveFileRar ? 'data-archive="1" ' : (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '')) + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
                         (isActiveFileRar ? '📦 RAR senden' : (isV1EpStoryBtn ? ('▶ Direkt abspielen (' + esc(activeQual) + ')') : ('▶ Stream senden (' + esc(activeQual) + ')'))) +
                       '</button>'
                     ) : '') +
@@ -1149,6 +1161,7 @@
           window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          (typeof isLocalTmdbPreferDirectEnabledClient === "function" && isLocalTmdbPreferDirectEnabledClient()) ||
           state._v1OnlyDiscoverMode ||
           state._v1OnlySearchMode
         );
@@ -1412,7 +1425,8 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         );
         try {
           if (nextSaved && window.TelePortCatalog && typeof window.TelePortCatalog.setWatchlistItem === "function") {
@@ -1478,9 +1492,11 @@
         }
 
         const isLocalZeroWorker = Boolean(
-          window.TelePortCatalog &&
-          typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-          window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog &&
+            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
         );
         try {
           if (!window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
@@ -1582,9 +1598,11 @@
 
       async function moveWishlistItemToFolderClient(uid, targetFolderId) {
         if (!state.isAuthenticated || !uid || wishlistFolderMutationInFlight) return;
-        const isZeroWorkerOffline =
+        const isZeroWorkerOffline = Boolean(
+          window._tpLastWorkerOffline ||
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
         if (isZeroWorkerOffline) {
           showHudToast("⚠️ Ordner-Zuweisung erfordert eine aktive Server-Verbindung.");
           return;
@@ -1691,9 +1709,10 @@
               ? enabledItems.filter(i => i.contentType === "series" || i.contentType === "episode")
               : allItems.filter(i => i.folderId === cur);
 
-        if (state.wlFilterType === "m") {
+        const applySubTypeFilter = cur !== "cat_movies" && cur !== "cat_series";
+        if (applySubTypeFilter && state.wlFilterType === "m") {
           list = list.filter(i => i.contentType === "movie");
-        } else if (state.wlFilterType === "s") {
+        } else if (applySubTypeFilter && state.wlFilterType === "s") {
           list = list.filter(i => i.contentType === "series" || i.contentType === "episode");
         }
 
@@ -1757,10 +1776,12 @@
         const filteredItems = getFilteredAndSortedWishlistItems();
         if (countEl) countEl.textContent = String(filteredItems.length);
         if (filteredItems.length === 0) {
+          const curWlF = state.wlFolder || "root";
+          const showSubTypeHere = curWlF !== "cat_movies" && curWlF !== "cat_series";
           const hasSubFilter = Boolean(
             (state.wlSearchQuery && state.wlSearchQuery.trim()) ||
             (state.wlLetter && state.wlLetter !== "ALL") ||
-            (state.wlFilterType && state.wlFilterType !== "all")
+            (showSubTypeHere && state.wlFilterType && state.wlFilterType !== "all")
           );
           mount.innerHTML = '<div class="panel-box" style="color:var(--text-muted);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
             '<span>Keine passenden Einträge in dieser Merklisten-Ansicht gefunden.</span>' +
@@ -1988,9 +2009,10 @@
         const azLetters = ["ALL", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""), "#"];
         const curWlLetter = String(state.wlLetter || "ALL").toUpperCase();
         const isAzVisible = Boolean(state.wlAzOpen || curWlLetter !== "ALL");
+        const showSubTypeSelect = (cur !== "cat_movies" && cur !== "cat_series");
         const hasActiveWlFilters = Boolean(
           curWlLetter !== "ALL" ||
-          (state.wlFilterType && state.wlFilterType !== "all") ||
+          (showSubTypeSelect && state.wlFilterType && state.wlFilterType !== "all") ||
           (state.wlSearchQuery && state.wlSearchQuery.trim())
         );
         const azBarHtml = isAzVisible ? (
@@ -2001,7 +2023,6 @@
           '</div>'
         ) : '';
 
-        const showSubTypeSelect = (cur !== "cat_movies" && cur !== "cat_series");
         const hasSearchTxt = Boolean(state.wlSearchQuery && state.wlSearchQuery.trim());
         const quickFilterBarHtml = '<div class="floating-filter-bar" style="margin-bottom:12px;padding:8px 12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">' +
           '<div style="position:relative;display:flex;align-items:center;min-width:160px;flex:1 1 190px">' +
@@ -2203,8 +2224,10 @@
             await window.TelePortCatalog.init();
           }
           const isOffline = Boolean(
-            typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+            window._tpLastWorkerOffline ||
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
           if (!isOffline && typeof window.TelePortCatalog.pullUserStateOnce === "function") {
             await window.TelePortCatalog.pullUserStateOnce(Boolean(options.forceRefresh)).catch(() => null);
@@ -2233,7 +2256,9 @@
 
       async function loadWishlist(folderFilter, forceRefresh = false) {
         const myViewReqSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
-        if (document.getElementById("modalRoot")?.firstElementChild) {
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else if (document.getElementById("modalRoot")?.firstElementChild) {
           closeDetailModal();
         }
         if (folderFilter !== undefined) state.wlFolder = folderFilter;
@@ -2255,11 +2280,20 @@
                 'Richte dein TelePort-V1-Gerät ein oder melde dich an, um deine Ende-zu-Ende-verschlüsselte Merkliste über alle Geräte zu synchronisieren.' +
               '</p>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                '<button class="btn blue" onclick="openAccountModal()">🔐 Jetzt einrichten / anmelden</button>' +
+                '<button id="wlGuestLoginBtn" class="btn blue" onclick="openAccountModal()">🔐 Jetzt einrichten / anmelden</button>' +
                 '<button class="btn" onclick="goHome()">🏠 Zurück zum Katalog</button>' +
               '</div>' +
             '</div>' +
           '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          const guestBtn = document.getElementById("wlGuestLoginBtn");
+          if (guestBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+            jumpSpatialFocus(guestBtn, false);
+          } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
           return;
         }
 
@@ -2280,9 +2314,11 @@
             await window.TelePortCatalog.init();
           }
           const isOffline = Boolean(
-            window.TelePortCatalog &&
+            window._tpLastWorkerOffline ||
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
           if (!isOffline && window.TelePortCatalog && typeof window.TelePortCatalog.pullUserStateOnce === "function") {
             await window.TelePortCatalog.pullUserStateOnce(Boolean(forceRefresh)).catch(() => null);
@@ -2410,8 +2446,20 @@
       }
       window.patchLocalWishlistToggleClient = patchLocalWishlistToggleClient;
 
+      function isWishlistFolderWorkerOfflineClient() {
+        return Boolean(
+          window._tpLastWorkerOffline ||
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+      }
+
       async function createNewFolderPrompt(isPlaylist = true) {
         if (!state.isAuthenticated) { openAccountModal(); return; }
+        if (isWishlistFolderWorkerOfflineClient()) {
+          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
+          return;
+        }
         if (wishlistFolderMutationInFlight) return;
         const name = await showCustomPrompt(isPlaylist ? "🎵 Custom Name für die neue Playlist:" : "📁 Name für den neuen Merklisten-Ordner:", "");
         if (!name || !name.trim() || wishlistFolderMutationInFlight) return;
@@ -2446,6 +2494,10 @@
 
       async function togglePlaylistFolderTma(folderId) {
         if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        if (isWishlistFolderWorkerOfflineClient()) {
+          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
+          return;
+        }
         wishlistFolderMutationInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/wishlist", {
@@ -2477,6 +2529,10 @@
 
       async function renamePlaylistFolderTma(folderId, currentName) {
         if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        if (isWishlistFolderWorkerOfflineClient()) {
+          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
+          return;
+        }
         const nextName = await showCustomPrompt("✏️ Neuer Custom Name für die Playlist / den Ordner:", currentName || "");
         if (!nextName || !nextName.trim() || wishlistFolderMutationInFlight) return;
         wishlistFolderMutationInFlight = true;
@@ -2510,6 +2566,10 @@
 
       async function deletePlaylistFolderTma(folderId, currentName) {
         if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
+        if (isWishlistFolderWorkerOfflineClient()) {
+          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
+          return;
+        }
         const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" inklusive aller zugehörigen Einträge aus der Merkliste löschen?', '🗑️ Löschen');
         if (!ok || wishlistFolderMutationInFlight) return;
         wishlistFolderMutationInFlight = true;
@@ -2579,9 +2639,11 @@
             0
           );
           const isLocalZeroWorker = Boolean(
-            window.TelePortCatalog &&
+            window._tpLastWorkerOffline ||
+            (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+            (window.TelePortCatalog &&
             typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
-            window.TelePortCatalog.isLocalZeroWorkerEnvironment()
+            window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
           if (!window.TelePortCatalog || typeof window.TelePortCatalog.setWatchlistItem !== "function") {
             throw new Error("TelePortCatalog nicht verfügbar");
@@ -2610,6 +2672,20 @@
       }
 
       let activeSettingsSectionTab = "general";
+      let settingsDeliveryWidgetsLoadedForRender = false;
+      let settingsLastOfflineFlag = false;
+
+      function maybeLoadSettingsDeliveryWidgetsClient() {
+        if (settingsDeliveryWidgetsLoadedForRender || settingsLastOfflineFlag) return;
+        if (activeSettingsSectionTab !== "delivery" && activeSettingsSectionTab !== "all") return;
+        settingsDeliveryWidgetsLoadedForRender = true;
+        if (typeof loadTmaActivityLogPreviewClient === "function") {
+          loadTmaActivityLogPreviewClient();
+        }
+        if (typeof pollAntiSpamQueueClient === "function") {
+          pollAntiSpamQueueClient(true);
+        }
+      }
 
       function focusFirstVisibleSettingsOptionClient() {
         const root = document.getElementById("appRoot");
@@ -2649,6 +2725,7 @@
           const secKey = sec.getAttribute("data-settings-sec");
           sec.style.display = (activeSettingsSectionTab === "all" || secKey === activeSettingsSectionTab) ? "block" : "none";
         });
+        maybeLoadSettingsDeliveryWidgetsClient();
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -2662,7 +2739,7 @@
         }
       }
 
-      async function loadSettingsView() {
+      async function loadSettingsView(skipRemoteFetch = false) {
         const myViewReqSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
         if (typeof closeDetailModalForViewNavigationClient === "function") {
           closeDetailModalForViewNavigationClient();
@@ -2676,43 +2753,50 @@
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
           try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
         }
-        setBusyState(true, "Lade Einstellungen...");
+        if (!skipRemoteFetch) {
+          setBusyState(true, "Lade Einstellungen...");
+        }
         try {
-          let r = null;
-          let offlineSettingsMode = false;
-          let settingsNoticeMsg = "";
+          let r = skipRemoteFetch ? (window._lastSettingsApiMeta || null) : null;
+          let offlineSettingsMode = skipRemoteFetch ? Boolean(settingsLastOfflineFlag) : false;
+          let settingsNoticeMsg = skipRemoteFetch ? String(window._lastSettingsNoticeMsg || "") : "";
           const isZeroWorkerEnv =
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
-          if (isZeroWorkerEnv) {
-            offlineSettingsMode = true;
-            settingsNoticeMsg = "0-Worker-Offline-Modus aktiv. Lokale Status-Ampel, Telegram-API-Einstellungen & Cache-Werkzeuge bleiben voll nutzbar.";
-          } else {
-            try {
-              r = await apiFetchJson(API_BASE + "/settings");
-            } catch (netErr) {
+          if (!skipRemoteFetch) {
+            if (isZeroWorkerEnv) {
               offlineSettingsMode = true;
-              window._tpLastWorkerOffline = true;
-              settingsNoticeMsg = "Server aktuell nicht erreichbar (" + (netErr?.message || "Offline-Modus") + "). Lokale Status-Ampel & Cache-Werkzeuge bleiben voll nutzbar.";
+              settingsNoticeMsg = "0-Worker-Offline-Modus aktiv. Lokale Status-Ampel, Telegram-API-Einstellungen & Cache-Werkzeuge bleiben voll nutzbar.";
+            } else {
+              try {
+                r = await apiFetchJson(API_BASE + "/settings");
+              } catch (netErr) {
+                offlineSettingsMode = true;
+                window._tpLastWorkerOffline = true;
+                settingsNoticeMsg = "Server aktuell nicht erreichbar (" + (netErr?.message || "Offline-Modus") + "). Lokale Status-Ampel & Cache-Werkzeuge bleiben voll nutzbar.";
+              }
             }
+            if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
+              return;
+            }
+            if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
+              offlineSettingsMode = true;
+              if (!settingsNoticeMsg) {
+                settingsNoticeMsg = r?.error
+                  ? String(r.error)
+                  : (r?._httpStatus === 401 || r?._httpStatus === 403
+                      ? "Du bist aktuell nicht am Server angemeldet. Über die Status-Ampel kannst du dich direkt anmelden oder deinen Katalog-Schlüssel einrichten."
+                      : "Server-Einstellungen vorübergehend nicht erreichbar (Offline-Modus).");
+              }
+            } else {
+              window._tpLastWorkerOffline = false;
+              window._lastSettingsApiMeta = r;
+            }
+            window._lastSettingsNoticeMsg = settingsNoticeMsg;
           }
-          if ((typeof catalogViewReqSeq === "number" && myViewReqSeq !== catalogViewReqSeq) || state.currentView !== "settings") {
-            return;
-          }
+          settingsLastOfflineFlag = offlineSettingsMode;
           const root = document.getElementById("appRoot");
-          if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            offlineSettingsMode = true;
-            if (!settingsNoticeMsg) {
-              settingsNoticeMsg = r?.error
-                ? String(r.error)
-                : (r?._httpStatus === 401 || r?._httpStatus === 403
-                    ? "Du bist aktuell nicht am Server angemeldet. Über die Status-Ampel kannst du dich direkt anmelden oder deinen Katalog-Schlüssel einrichten."
-                    : "Server-Einstellungen vorübergehend nicht erreichbar (Offline-Modus).");
-            }
-          } else {
-            window._tpLastWorkerOffline = false;
-          }
-          const s = (r && r.settings) ? r.settings : (state.settings || {});
+          const s = (!skipRemoteFetch && r && r.settings) ? r.settings : (state.settings || {});
           state.settings = s;
           const fskList = (r && r.fskOptions) || [];
           const genreList = (r && r.allGenres) || [];
@@ -2797,18 +2881,18 @@
                   'Bestimme, wohin Filme & Serien standardmäßig gesendet werden: in deinen <b>Bot-Privatchat</b>, in eine <b>eigene Ziel-Gruppe</b> oder über deinen <b>eigenen Telegram-Bot</b>.' +
                 '</p>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
-                  '<button class="btn ui-inline ' + (dMode === 'dm' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_dm" onclick="saveDeliveryPreferencesClient({targetMode:\\'dm\\'});loadSettingsView()">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Privatchat</span></button>' +
-                  '<button class="btn ui-inline ' + (dMode === 'group' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_group" onclick="saveDeliveryPreferencesClient({targetMode:\\'group\\'});loadSettingsView()">' + uiIcoClient("users", "ui-ico-xs") + '<span>Eigene Ziel-Gruppe</span></button>' +
-                  '<button class="btn ui-inline ' + (dMode === 'custom_bot' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_custom_bot" onclick="saveDeliveryPreferencesClient({targetMode:\\'custom_bot\\'});loadSettingsView()">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'dm' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_dm" onclick="saveDeliveryPreferencesClient({targetMode:\\'dm\\'});loadSettingsView(true)">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Bot-Privatchat</span></button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'group' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_group" onclick="saveDeliveryPreferencesClient({targetMode:\\'group\\'});loadSettingsView(true)">' + uiIcoClient("users", "ui-ico-xs") + '<span>Eigene Ziel-Gruppe</span></button>' +
+                  '<button class="btn ui-inline ' + (dMode === 'custom_bot' ? 'blue' : '') + '" data-settings-focus-id="deliv_mode_custom_bot" onclick="saveDeliveryPreferencesClient({targetMode:\\'custom_bot\\'});loadSettingsView(true)">' + uiIcoClient("bot", "ui-ico-xs") + '<span>Eigener Bot</span></button>' +
                 '</div>' +
                 (isInTelegram ? (
                   '<div style="margin-bottom:12px;padding:9px 10px;border-radius:10px;background:rgba(14,165,233,0.06);border:1px solid rgba(56,189,248,0.18)">' +
                     '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:var(--text);margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-xs") + '<span>Verhalten direkt nach dem Senden (Telegram Mini-App)</span></div>' +
                     '<div style="font-size:11px;color:var(--muted);margin-bottom:7px">Springt automatisch zur gesendeten Nachricht im Telegram-Chat, damit man sofort sieht, dass der Bot geliefert hat.</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                      '<button class="btn ui-inline ' + ((deliv.afterSendAction || 'open_minimize') === 'open_minimize' ? 'blue' : '') + '" data-settings-focus-id="after_send_open_minimize" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_minimize\\'});loadSettingsView()">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nachricht öffnen &amp; Minimieren</span></button>' +
-                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'open_close' ? 'blue' : '') + '" data-settings-focus-id="after_send_open_close" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_close\\'});loadSettingsView()">' + uiIcoClient("x", "ui-ico-xs") + '<span>Öffnen &amp; Mini-App schließen</span></button>' +
-                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'stay' ? 'blue' : '') + '" data-settings-focus-id="after_send_stay" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'stay\\'});loadSettingsView()">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In Mini-App bleiben</span></button>' +
+                      '<button class="btn ui-inline ' + ((deliv.afterSendAction || 'open_minimize') === 'open_minimize' ? 'blue' : '') + '" data-settings-focus-id="after_send_open_minimize" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_minimize\\'});loadSettingsView(true)">' + uiIcoClient("chat", "ui-ico-xs") + '<span>Nachricht öffnen &amp; Minimieren</span></button>' +
+                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'open_close' ? 'blue' : '') + '" data-settings-focus-id="after_send_open_close" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'open_close\\'});loadSettingsView(true)">' + uiIcoClient("x", "ui-ico-xs") + '<span>Öffnen &amp; Mini-App schließen</span></button>' +
+                      '<button class="btn ui-inline ' + (deliv.afterSendAction === 'stay' ? 'blue' : '') + '" data-settings-focus-id="after_send_stay" style="padding:5px 10px;font-size:11.5px" onclick="saveDeliveryPreferencesClient({afterSendAction:\\'stay\\'});loadSettingsView(true)">' + uiIcoClient("pin", "ui-ico-xs") + '<span>In Mini-App bleiben</span></button>' +
                     '</div>' +
                   '</div>'
                 ) : '') +
@@ -2916,7 +3000,7 @@
               '<p style="font-size:12px;color:var(--muted);margin-bottom:8px">Wähle deinen bevorzugten Video-Anbieter, wenn du auf einer Film-/Serienkarte direkt auf <b>▶ Trailer</b> tippst:</p>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
                 TRAILER_PROVIDERS_CLIENT.map(tp =>
-                  '<button class="btn ' + (trailerProvider === tp.id ? 'blue' : '') + '" data-settings-focus-id="trailer_prov_' + esc(tp.id) + '" onclick="setTrailerProvider(\\'' + escJs(tp.id) + '\\');loadSettingsView()">' + esc(tp.label) + (trailerProvider === tp.id ? ' ✓' : '') + '</button>'
+                  '<button class="btn ' + (trailerProvider === tp.id ? 'blue' : '') + '" data-settings-focus-id="trailer_prov_' + esc(tp.id) + '" onclick="setTrailerProvider(\\'' + escJs(tp.id) + '\\');loadSettingsView(true)">' + esc(tp.label) + (trailerProvider === tp.id ? ' ✓' : '') + '</button>'
                 ).join("") +
               '</div>' +
             '</div>' +
@@ -2924,7 +3008,7 @@
               '<div class="panel-box">' +
                 '<div class="section-title">' +
                   '<span class="ui-inline">' + uiIcoClient("dice", "ui-ico-sm") + '<span>Schütteln für Zufalls-Titel (Smartphone)</span></span>' +
-                  '<button type="button" class="btn ' + ((typeof isShakeRandomEnabledClient === "function" && isShakeRandomEnabledClient()) ? 'blue' : '') + '" data-settings-focus-id="shake_random_toggle" onclick="toggleShakeRandomEnabledClient();loadSettingsView()">' +
+                  '<button type="button" class="btn ' + ((typeof isShakeRandomEnabledClient === "function" && isShakeRandomEnabledClient()) ? 'blue' : '') + '" data-settings-focus-id="shake_random_toggle" onclick="toggleShakeRandomEnabledClient();loadSettingsView(true)">' +
                     ((typeof isShakeRandomEnabledClient === "function" && isShakeRandomEnabledClient()) ? 'Aktiv' : 'Aus') +
                   '</button>' +
                 '</div>' +
@@ -2955,13 +3039,9 @@
             ) : '') +
             '</div>' +
           '</div>';
-          if (typeof loadTmaActivityLogPreviewClient === "function") {
-            loadTmaActivityLogPreviewClient();
-          }
-          if (typeof pollAntiSpamQueueClient === "function") {
-            pollAntiSpamQueueClient(true);
-          }
-          if (typeof refreshServerTgApiConfigStatusClient === "function") {
+          settingsDeliveryWidgetsLoadedForRender = false;
+          maybeLoadSettingsDeliveryWidgetsClient();
+          if (!skipRemoteFetch && typeof refreshServerTgApiConfigStatusClient === "function") {
             refreshServerTgApiConfigStatusClient(false);
           }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {

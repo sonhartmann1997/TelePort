@@ -257,6 +257,7 @@ object TeleportImageCache {
             val appCtx = context.applicationContext
             val httpCacheDir = File(appCtx.cacheDir, OKHTTP_IMAGE_CACHE_DIR)
             val builder = OkHttpClient.Builder()
+                .dns(TeleportAuthClient.PublicOnlyDns)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .followRedirects(true)

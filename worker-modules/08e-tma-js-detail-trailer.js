@@ -44,6 +44,11 @@
         if (typeof modalPosterPickerReqSeq === "number") modalPosterPickerReqSeq++;
         if (typeof modalRemapSearchReqSeq === "number") modalRemapSearchReqSeq++;
         if (typeof tpV1MovieQualitiesReqSeq === "number") tpV1MovieQualitiesReqSeq++;
+        if (typeof epCorrSearchReqSeq === "number") epCorrSearchReqSeq++;
+        if (typeof activeEpisodeCorrectionState !== "undefined") activeEpisodeCorrectionState = null;
+        if (typeof activeMediaReportState !== "undefined") activeMediaReportState = null;
+        if (typeof activeEpisodeStoryState !== "undefined") activeEpisodeStoryState = null;
+        if (typeof lastSubModalTriggerEl !== "undefined") lastSubModalTriggerEl = null;
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
@@ -6372,6 +6377,10 @@
         }
         if (candidates.length === 0) {
           if (fromStageTap) {
+            if (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient() && typeof setDetailCurtainZoneClient === "function") {
+              detailBgTeaserPausedByScroll = false;
+              setDetailCurtainZoneClient(false);
+            }
             // Auf dem Tablet/Smartphone/Desktop beim Tipp auf das Szenenbild auch ohne Trailer alle Details für den Clean-Cinema-Blick ausblenden!
             stageEl.classList.add("is-trailer-foreground-mode");
             syncDetailCinemaDockUiClient();
@@ -6396,6 +6405,9 @@
         detailBgTeaserCandidates = candidates;
         detailBgTeaserStoppedByUser = false;
         detailBgTeaserPausedByScroll = false;
+        if (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient() && typeof setDetailCurtainZoneClient === "function") {
+          setDetailCurtainZoneClient(false);
+        }
         stageEl.classList.add("is-trailer-foreground-mode", "is-cinema-starting");
         setDetailTrailerLoadingBadgeClient(false);
         enforceDetailForegroundUnmuteClient();
@@ -6832,9 +6844,10 @@
       let personSpotlightReqSeq = 0;
       const clientPersonSpotlightInflight = new Map();
 
-      function closePersonSpotlightOverlayClient(ev) {
+      function closePersonSpotlightOverlayClient(ev, opts = null) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         personSpotlightReqSeq++;
+        const skipFocusRestore = Boolean(opts && opts.skipFocusRestore);
         const root = document.getElementById("personSpotlightOverlayRoot");
         const spatialWasInSpotlight = Boolean(
           root &&
@@ -6848,7 +6861,7 @@
         }
         const returnEl = window._tpPersonSpotlightReturnEl || null;
         window._tpPersonSpotlightReturnEl = null;
-        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+        if (!skipFocusRestore && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
           const isReturnUsable = Boolean(
             returnEl &&
             returnEl.isConnected &&
@@ -6975,7 +6988,10 @@
           const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
           const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
           const subLine = [yearStr, voteStr, tc === "s" ? "Serie" : "Film"].filter(Boolean).join(" · ");
-          return '<div class="detail-sim-card' + (isCur ? ' is-current-part' : '') + '" role="button" style="width:100%" tabindex="0" onclick="saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+          const spotCardActionJs = isCur
+            ? 'closePersonSpotlightOverlayClient(event);scrollDetailModalToHeroStageTopClient()'
+            : ('saveLastClosedDetailItemClient();closePersonSpotlightOverlayClient(null,{skipFocusRestore:true});openDetails(\\'' + tc + '\\',' + Number(it.id) + ')');
+          return '<div class="detail-sim-card' + (isCur ? ' is-current-part' : '') + '" role="button" style="width:100%" tabindex="0" onclick="' + spotCardActionJs + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();' + spotCardActionJs + ';}">' +
             (isCur ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
             '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(pUrl) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedP ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" />' +
             '<div class="detail-sim-overlay">' +
@@ -7026,7 +7042,7 @@
         const pid = Number(btn.getAttribute("data-pid") || 0);
         const pname = btn.getAttribute("data-pname") || "";
         saveLastClosedDetailItemClient();
-        closeDetailModal();
+        closeDetailModalForViewNavigationClient();
         if (pid > 0) {
           openPersonView(pid, pname);
         } else {
@@ -7253,6 +7269,9 @@
                     bioEl.removeAttribute("role");
                     bioEl.removeAttribute("aria-expanded");
                     if (bioHint) bioHint.style.display = "none";
+                  }
+                  if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+                    invalidateSpatialVisibleFocusablesCache();
                   }
                 };
                 applySpotlightBioExpandable(bioText.length > 180);
@@ -7504,7 +7523,10 @@
             const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
             const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const subParts = [yearStr, voteStr].filter(Boolean).join(" · ");
-            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
+            const colCardActionJs = isCurPart
+              ? 'scrollDetailModalToHeroStageTopClient()'
+              : ('saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')');
+            return '<div class="detail-sim-card' + (isCurPart ? ' is-current-part' : '') + '" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="' + colCardActionJs + '" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();' + colCardActionJs + ';}">' +
               (isCurPart ? '<span class="detail-sim-current-badge">Aktuell</span>' : '') +
               '<img class="detail-sim-poster lazy-cover-img is-loaded" src="' + esc(colPoster) + '" width="150" height="225" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(tc + "_" + Number(it.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(it.id) + '" data-cover-title="' + esc(itemTitle) + '" data-cover-year="' + esc(yearStr) + '"' + (!resolvedCol ? ' data-cover-missing="1"' : '') + ' alt="' + esc(itemTitle) + '" draggable="false" oncontextmenu="return false;" />' +
               '<div class="detail-sim-overlay">' +
@@ -7553,8 +7575,13 @@
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (focusWasInFm) {
           if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
-            const nextEl = (fm && fm.querySelector("button:not(:disabled), [tabindex='0']")) || document.getElementById("searchInp");
-            if (nextEl) jumpSpatialFocus(nextEl, false);
+            const nextEl = (fm && fm.querySelector("button:not(:disabled), [tabindex='0']")) || document.getElementById("searchInput");
+            if (nextEl) {
+              jumpSpatialFocus(nextEl, false);
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
           } else {
             if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
             if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
@@ -7943,7 +7970,7 @@
         if (!target || typeof target.closest !== "function") return false;
         return Boolean(
           target.closest(
-            "button, a, select, input, .detail-foreground-stage-catcher, .detail-cinema-player-dock, .detail-kicker-link, .return-last-detail-chip, .expandable-desc-box, .hero-scroll-down-hint, .detail-cast-track, .detail-similar-track, #modalPosterPickerBox, #modalRemapMediaBox, #modalMoreActionsBox, #detailDeliveryPopoverEl, #modalDeliveryTargetMount"
+            "button, a, select, input, .detail-foreground-stage-catcher, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-bottom-curtain, .detail-kicker-link, .return-last-detail-chip, .expandable-desc-box, .hero-scroll-down-hint, .detail-cast-track, .detail-similar-track, #modalPosterPickerBox, #modalRemapMediaBox, #modalMoreActionsBox, #detailDeliveryPopoverEl, #modalDeliveryTargetMount"
           )
         );
       }
@@ -7998,7 +8025,8 @@
         modalTouchStartX = 0;
         modalTouchStartY = 0;
         modalTouchStartTime = 0;
-        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        const isFgTrailerTouchNow = Boolean(document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode"));
+        if (!isFgTrailerTouchNow && Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.35) {
           navigateDetailModalAdjacent(dx < 0 ? 1 : -1);
           return;
         }
@@ -8028,7 +8056,8 @@
         modalPointerStartX = 0;
         modalPointerStartY = 0;
         if (Date.now() - modalLastTouchTapAt < 450) return;
-        if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        const isFgTrailerMouseNow = Boolean(document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode"));
+        if (!isFgTrailerMouseNow && Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.35) {
           navigateDetailModalAdjacent(dx < 0 ? 1 : -1);
           return;
         }
@@ -8800,7 +8829,7 @@
             chosenFid,
             d.title + " " + epCode + (targetEp.name ? " - " + targetEp.name : ""),
             chosenFile.quality || "1080p",
-            { fileSize: sizeLabel, tags: tagsLabel, typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), seasonNumber: curSeason, episodeNumber: curEpisode }
+            { fileSize: sizeLabel, tags: tagsLabel, typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), season: curSeason, episode: curEpisode, seasonNumber: curSeason, episodeNumber: curEpisode, epName: targetEp.name || "" }
           );
           return;
         }
@@ -8830,7 +8859,7 @@
             f0Fid,
             d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),
             f0.quality || "1080p",
-            { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), seasonNumber: sNum, episodeNumber: eNum }
+            { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), season: sNum, episode: eNum, seasonNumber: sNum, episodeNumber: eNum, epName: epName0 }
           );
           return;
         }
@@ -8863,7 +8892,7 @@
           ? state.activeDetails.typeCode
           : null;
         saveLastClosedDetailItemClient();
-        closeDetailModal();
+        closeDetailModalForViewNavigationClient();
         closeAutocomplete();
         if (prevDetailType) {
           state.type = prevDetailType;
@@ -8896,14 +8925,14 @@
         const y = String(yearVal || "").trim();
         if (!y) return;
         saveLastClosedDetailItemClient();
-        closeDetailModal();
+        closeDetailModalForViewNavigationClient();
         runSearch(false, "(" + y + ")", "all");
       }
 
       function filterOrSearchStudioFromModal(studioName, companyId = "") {
         saveLastClosedDetailItemClient();
         if (companyId) {
-          closeDetailModal();
+          closeDetailModalForViewNavigationClient();
           openStudioView(companyId, studioName);
           return;
         }
@@ -8917,7 +8946,7 @@
           prepareDiscoverContextFromModal();
           setDirectFilter("studio", matched.id, "force_include");
         } else {
-          closeDetailModal();
+          closeDetailModalForViewNavigationClient();
           runSearch(false, studioName, "all");
         }
       }
@@ -8934,7 +8963,7 @@
           prepareDiscoverContextFromModal();
           setDirectFilter("platform", matched.id, "force_include");
         } else {
-          closeDetailModal();
+          closeDetailModalForViewNavigationClient();
           runSearch(false, provName, "all");
         }
       }

@@ -70,13 +70,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.security.MessageDigest
 import java.util.Arrays
 import kotlin.math.sqrt
 
 class MainActivity : Activity() {
 
     companion object {
-        const val EXTRA_PLAY_PAYLOAD_JSON = "com.teleport.app.EXTRA_PLAY_PAYLOAD_JSON"
+        const val EXTRA_PLAYBACK_SESSION_TOKEN = "com.teleport.app.EXTRA_PLAYBACK_SESSION_TOKEN"
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
         private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
         private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
@@ -84,8 +86,43 @@ class MainActivity : Activity() {
         private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
 
-        @Volatile
-        var activePlaybackPayloadJson: String? = null
+        private val playbackPayloadLock = Any()
+        private var activePlaybackSessionToken: String? = null
+        private var activePlaybackPayloadJson: String? = null
+
+        internal fun setActivePlaybackPayload(payloadJson: String): String {
+            val token = TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(16))
+            synchronized(playbackPayloadLock) {
+                activePlaybackSessionToken = token
+                activePlaybackPayloadJson = payloadJson
+            }
+            return token
+        }
+
+        internal fun getActivePlaybackPayload(token: String?): String? {
+            if (token.isNullOrBlank()) return null
+            synchronized(playbackPayloadLock) {
+                val currentToken = activePlaybackSessionToken ?: return null
+                return if (MessageDigest.isEqual(
+                        currentToken.toByteArray(Charsets.UTF_8),
+                        token.toByteArray(Charsets.UTF_8)
+                    )
+                ) {
+                    activePlaybackPayloadJson
+                } else {
+                    null
+                }
+            }
+        }
+
+        internal fun clearActivePlaybackPayload(token: String?) {
+            synchronized(playbackPayloadLock) {
+                if (token == null || token == activePlaybackSessionToken) {
+                    activePlaybackSessionToken = null
+                    activePlaybackPayloadJson = null
+                }
+            }
+        }
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -192,19 +229,26 @@ class MainActivity : Activity() {
      * configured HTTPS Worker origin or the local HTTPS Secure-Context offline shell origin
      * (`https://teleport.offline.local`).
      */
-    private fun isTrustedBridgeOrigin(): Boolean {
-        val activeWebOrigin = currentWebViewOrigin ?: return false
+    private fun isTrustedOriginString(origin: String?): Boolean {
+        if (origin.isNullOrBlank()) return false
         val expectedOrigin = configuredServerOrigin ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
-        return activeWebOrigin == expectedOrigin ||
-            activeWebOrigin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+        return origin == expectedOrigin ||
+            origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
     }
 
-    private fun isAllowedSubframeHost(host: String): Boolean {
-        val h = host.lowercase()
-        return h == "oauth.telegram.org" ||
-            h == "www.youtube.com" ||
-            h == "youtube.com" ||
-            h == "www.youtube-nocookie.com"
+    private fun isTrustedBridgeOrigin(): Boolean {
+        return isTrustedOriginString(currentWebViewOrigin)
+    }
+
+    private fun isSubframeDocumentNavigationRequest(request: WebResourceRequest): Boolean {
+        if (request.isForMainFrame) return false
+        val headers = request.requestHeaders ?: emptyMap()
+        val fetchDest = headers.entries.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }?.value?.lowercase().orEmpty()
+        if (fetchDest == "iframe" || fetchDest == "frame" || fetchDest == "document" || fetchDest == "fencedframe") {
+            return true
+        }
+        val accept = headers.entries.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value?.lowercase().orEmpty()
+        return accept.contains("text/html") || accept.contains("application/xhtml+xml")
     }
 
     private fun escapeJsonForJs(rawJson: String): String {
@@ -513,7 +557,7 @@ class MainActivity : Activity() {
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(wv, true)
+        cookieManager.setAcceptThirdPartyCookies(wv, false)
 
         wv.addJavascriptInterface(TelePortNativeBridge(), "TelePortNative")
         wv.setDownloadListener { downloadUrl, _, _, _, _ ->
@@ -528,10 +572,27 @@ class MainActivity : Activity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                if (request != null && ::offlineShellManager.isInitialized) {
-                    val intercepted = offlineShellManager.shouldInterceptRequest(request, configuredServerOrigin)
-                    if (intercepted != null) {
-                        return intercepted
+                if (request != null) {
+                    // Strictly block third-party subframe HTML documents inside the privileged WebView
+                    // because addJavascriptInterface("TelePortNative") is exposed to all frames in this WebView.
+                    if (!request.isForMainFrame) {
+                        val reqOrigin = ServerConfigStore.extractOrigin(request.url?.toString())
+                        if (!isTrustedOriginString(reqOrigin) && isSubframeDocumentNavigationRequest(request)) {
+                            return WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                403,
+                                "Forbidden",
+                                mapOf("Cache-Control" to "no-store"),
+                                ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                    }
+                    if (::offlineShellManager.isInitialized) {
+                        val intercepted = offlineShellManager.shouldInterceptRequest(request, configuredServerOrigin)
+                        if (intercepted != null) {
+                            return intercepted
+                        }
                     }
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -572,17 +633,13 @@ class MainActivity : Activity() {
                 }
 
                 // Eigene Worker-Origin oder lokale HTTPS-Offline-Shell-Origin bleibt immer in der WebView
-                if (scheme == "https" && (
-                        (configuredServerOrigin != null && reqOrigin == configuredServerOrigin) ||
-                            reqOrigin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
-                        )
-                ) {
+                if (scheme == "https" && isTrustedOriginString(reqOrigin)) {
                     return false
                 }
 
-                // Nur explizit erlaubte Telegram-Login- / YouTube-Embed-Hosts in Subframes zulassen
+                // Drittanbieter-Subframes werden im privilegierten Bridge-WebView strikt blockiert
                 if (request.isForMainFrame == false) {
-                    return !(scheme == "https" && isAllowedSubframeHost(host))
+                    return true
                 }
 
                 // Externe Links (Telegram, YouTube, Authenticator otpauth://, APK-Download etc.) sicher über Android Intent öffnen
@@ -1795,27 +1852,39 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val vaultStatusView = TextView(this).apply {
-            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity)
-            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam()
-            val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
-            val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
-            text = "Vault: ${if (prov) "Provisioniert" else "Nicht initialisiert"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN (UNMETERED)" else "AUS"} · Bremse: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
             setTextColor(Color.parseColor("#34D399"))
             textSize = 12.5f
             setPadding(0, dp(4), 0, dp(8))
         }
+        var toggleWifiBtnRef: Button? = null
+        fun refreshAdminDialogStatusHeader() {
+            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity)
+            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam()
+            val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
+            val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
+            vaultStatusView.text =
+                "Vault: ${if (prov) "Provisioniert" else "Nicht initialisiert"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN (UNMETERED)" else "AUS"} · Bremse: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
+            toggleWifiBtnRef?.text = if (wifiReq) {
+                "WLAN-Pflicht: AKTIV (NetworkType.UNMETERED) — Umschalten"
+            } else {
+                "WLAN-Pflicht: AUS (Mobilfunk erlaubt) — Umschalten"
+            }
+        }
+        refreshAdminDialogStatusHeader()
         container.addView(titleView)
         container.addView(vaultStatusView)
 
         // 1. AdminLocalPassphraseVault (32-Byte Ed25519 Key Initialize / Unlock / Lock)
         container.addView(createSectionHeader("1. Admin Ed25519-Key Vault (PBKDF2 + AndroidKeyStore)"))
         val adminPrivKeyInput = createInputField(
-            hintText = "Optional: 32-Byte Ed25519 Private-Key (Hex/Base64URL zum Initialisieren)"
+            hintText = "Optional: 32-Byte Ed25519 Private-Key (Hex/Base64URL zum Initialisieren)",
+            isPassword = true
         )
         val adminPassphraseInput = createInputField(
             hintText = "Admin-Vault Passphrase (mind. 8 Zeichen)",
             isPassword = true
         )
+        var unlockOrInitVaultBtnRef: Button? = null
         val unlockOrInitVaultBtn = createCinemaButton("Vault initialisieren / entsperren", primary = true) {
             val passStr = adminPassphraseInput.text?.toString().orEmpty()
             val privKeyStr = adminPrivKeyInput.text?.toString()?.trim().orEmpty()
@@ -1824,36 +1893,49 @@ class MainActivity : Activity() {
                 return@createCinemaButton
             }
             val passChars = passStr.toCharArray()
-            try {
-                if (privKeyStr.isNotEmpty()) {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
-                        context = this,
-                        rawPrivateKeyB64uOrHex = privKeyStr,
-                        passphrase = passChars
-                    )
-                    adminPrivKeyInput.setText("")
-                    Toast.makeText(this, "32-Byte Ed25519 Admin-Key initialisiert & im RAM entsperrt ✓", Toast.LENGTH_SHORT).show()
-                } else {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
-                        context = this,
-                        passphrase = passChars
-                    )
-                    Toast.makeText(this, "Admin-Key Vault im RAM entsperrt ✓", Toast.LENGTH_SHORT).show()
+            unlockOrInitVaultBtnRef?.isEnabled = false
+            unlockOrInitVaultBtnRef?.text = "Leite Schlüssel ab (PBKDF2)..."
+            activityScope.launch {
+                val opResult = withContext(Dispatchers.Default) {
+                    try {
+                        if (privKeyStr.isNotEmpty()) {
+                            TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
+                                context = this@MainActivity,
+                                rawPrivateKeyB64uOrHex = privKeyStr,
+                                passphrase = passChars
+                            )
+                            Pair(true, "32-Byte Ed25519 Admin-Key initialisiert & im RAM entsperrt ✓")
+                        } else {
+                            TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
+                                context = this@MainActivity,
+                                passphrase = passChars
+                            )
+                            Pair(true, "Admin-Key Vault im RAM entsperrt ✓")
+                        }
+                    } catch (e: Exception) {
+                        Pair(false, "Vault-Fehler: ${e.localizedMessage ?: "Unbekannter Fehler"}")
+                    } finally {
+                        passChars.fill('\u0000')
+                    }
                 }
-                adminPassphraseInput.setText("")
-                dialog.dismiss()
-                openNativeAdminUploaderAndVaultDialog()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Vault-Fehler: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-            } finally {
-                passChars.fill('\u0000')
+                if (isFinishing || isDestroyed) return@launch
+                unlockOrInitVaultBtnRef?.isEnabled = true
+                unlockOrInitVaultBtnRef?.text = "Vault initialisieren / entsperren"
+                if (opResult.first) {
+                    if (privKeyStr.isNotEmpty()) adminPrivKeyInput.setText("")
+                    adminPassphraseInput.setText("")
+                    refreshAdminDialogStatusHeader()
+                    Toast.makeText(this@MainActivity, opResult.second, Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, opResult.second, Toast.LENGTH_LONG).show()
+                }
             }
         }
+        unlockOrInitVaultBtnRef = unlockOrInitVaultBtn
         val lockVaultBtn = createCinemaButton("Vault im RAM sperren (Zeroize)", primary = false) {
             TdLibSinglePassUploader.AdminLocalPassphraseVault.lockAndZeroize()
+            refreshAdminDialogStatusHeader()
             Toast.makeText(this, "Admin-Key im RAM genullt & gesperrt.", Toast.LENGTH_SHORT).show()
-            dialog.dismiss()
-            openNativeAdminUploaderAndVaultDialog()
         }
         container.addView(adminPrivKeyInput, btnLp(dp(4)))
         container.addView(adminPassphraseInput, btnLp(dp(6)))
@@ -1869,14 +1951,14 @@ class MainActivity : Activity() {
         ) {
             val next = !TdLibUploadWorker.isWifiOnlyRequired(this)
             TdLibUploadWorker.setWifiOnlyRequired(this, next)
+            refreshAdminDialogStatusHeader()
             Toast.makeText(
                 this,
                 if (next) "WLAN-Pflicht (NetworkType.UNMETERED) aktiviert" else "WLAN-Pflicht deaktiviert",
                 Toast.LENGTH_SHORT
             ).show()
-            dialog.dismiss()
-            openNativeAdminUploaderAndVaultDialog()
         }
+        toggleWifiBtnRef = toggleWifiBtn
         val rateLimitInput = createInputField(
             hintText = "Upload-Bremse in KB/s (0 = unbegrenzt, z. B. 2048)",
             initialValue = TdLibUploadWorker.getUploadRateLimitKbps(this).toString(),
@@ -1885,13 +1967,12 @@ class MainActivity : Activity() {
         val saveRateLimitBtn = createCinemaButton("Upload-Bremse (KB/s) speichern", primary = false) {
             val kbps = rateLimitInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             TdLibUploadWorker.setUploadRateLimitKbps(this, kbps)
+            refreshAdminDialogStatusHeader()
             Toast.makeText(
                 this,
                 if (kbps > 0) "Upload-Bremse auf $kbps KB/s gesetzt" else "Upload-Bremse deaktiviert (Unbegrenzt)",
                 Toast.LENGTH_SHORT
             ).show()
-            dialog.dismiss()
-            openNativeAdminUploaderAndVaultDialog()
         }
         container.addView(toggleWifiBtn, btnLp(dp(4)))
         container.addView(rateLimitInput, btnLp(dp(6)))
@@ -1919,6 +2000,7 @@ class MainActivity : Activity() {
         val modeATitleInput = createInputField("Titel für verschlüsselten Katalog (optional)")
         val modeAChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
 
+        var startModeABtnRef: Button? = null
         val startModeABtn = createCinemaButton("Modus A Upload starten (TdLibUploadWorker)", primary = true) {
             val safUri = selectedSafVideoUri
             if (safUri == null) {
@@ -1959,14 +2041,33 @@ class MainActivity : Activity() {
                 maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
             )
             requestPostNotificationsPermissionIfNeeded()
-            TdLibUploadWorker.enqueueUploadJob(
-                context = this,
-                spec = uploadSpec,
-                requireUnmeteredWifiOverride = wifiOnly
-            )
-            Toast.makeText(this, "Modus A Upload-Job ($jobId) in WorkManager eingereiht ✓", Toast.LENGTH_LONG).show()
-            dialog.dismiss()
+            startModeABtnRef?.isEnabled = false
+            startModeABtnRef?.text = "Erstelle verschlüsselten Checkpoint..."
+            activityScope.launch {
+                val enqueueErr = withContext(Dispatchers.IO) {
+                    try {
+                        TdLibUploadWorker.enqueueUploadJob(
+                            context = this@MainActivity,
+                            spec = uploadSpec,
+                            requireUnmeteredWifiOverride = wifiOnly
+                        )
+                        null
+                    } catch (e: Exception) {
+                        e.localizedMessage ?: "Upload-Start fehlgeschlagen"
+                    }
+                }
+                if (isFinishing || isDestroyed) return@launch
+                startModeABtnRef?.isEnabled = true
+                startModeABtnRef?.text = "Modus A Upload starten (TdLibUploadWorker)"
+                if (enqueueErr == null) {
+                    Toast.makeText(this@MainActivity, "Modus A Upload-Job ($jobId) in WorkManager eingereiht ✓", Toast.LENGTH_LONG).show()
+                    dialog.dismiss()
+                } else {
+                    Toast.makeText(this@MainActivity, "Modus A Fehler: $enqueueErr", Toast.LENGTH_LONG).show()
+                }
+            }
         }
+        startModeABtnRef = startModeABtn
         container.addView(safUriStatusView)
         container.addView(pickSafBtn, btnLp(dp(4)))
         container.addView(modeATmdbInput, btnLp(dp(6)))
@@ -2047,47 +2148,86 @@ class MainActivity : Activity() {
         container.addView(modeBTargetChannelInput, btnLp(dp(6)))
         container.addView(startModeBBtn, btnLp(dp(8)))
 
-        // 5. Offene Resume-Checkpoints einsehen & fortsetzen
+        // 5. Offene Resume-Checkpoints einsehen & fortsetzen (asynchron & in-place aktualisiert)
         container.addView(createSectionHeader("5. Offene Upload-Resume-Checkpoints"))
-        val uploader = TdLibSinglePassUploader(this)
-        val checkpoints = try {
-            uploader.listActiveCheckpoints()
-        } catch (_e: Exception) {
-            emptyList()
+        val checkpointsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        if (checkpoints.isEmpty()) {
-            val emptyCpView = TextView(this).apply {
-                text = "Keine offenen Resume-Checkpoints vorhanden."
+        container.addView(checkpointsContainer, btnLp(dp(2)))
+
+        val uploader = TdLibSinglePassUploader(this)
+        fun reloadCheckpointsInPlace() {
+            checkpointsContainer.removeAllViews()
+            val loadingView = TextView(this@MainActivity).apply {
+                text = "Lade offene Checkpoints..."
                 setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 13f
                 setPadding(0, dp(2), 0, dp(8))
             }
-            container.addView(emptyCpView)
-        } else {
-            for (cp in checkpoints) {
-                val totalParts = ((cp.totalSize + TdLibSinglePassUploader.CHUNK_SIZE_BYTES - 1L) / TdLibSinglePassUploader.CHUNK_SIZE_BYTES)
-                    .toInt()
-                    .coerceAtLeast(1)
-                val cpInfo = TextView(this).apply {
-                    text = "• Job: ${cp.jobId} (${cp.sourceMode.wireName})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/$totalParts · Ziel: ${cp.targetChannelId}"
-                    setTextColor(Color.parseColor("#E2E8F0"))
-                    textSize = 12.5f
-                    setPadding(0, dp(6), 0, dp(4))
+            checkpointsContainer.addView(loadingView)
+            activityScope.launch {
+                val checkpoints = withContext(Dispatchers.IO) {
+                    try {
+                        uploader.listActiveCheckpoints()
+                    } catch (_e: Exception) {
+                        emptyList()
+                    }
                 }
-                val resumeBtn = createCinemaButton("Checkpoint fortsetzen (${cp.jobId.take(18)})", primary = true) {
-                    resumeUploadCheckpointById(cp.jobId)
-                    Toast.makeText(this, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
-                    dialog.dismiss()
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+                checkpointsContainer.removeAllViews()
+                if (checkpoints.isEmpty()) {
+                    val emptyCpView = TextView(this@MainActivity).apply {
+                        text = "Keine offenen Resume-Checkpoints vorhanden."
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        textSize = 13f
+                        setPadding(0, dp(2), 0, dp(8))
+                    }
+                    checkpointsContainer.addView(emptyCpView)
+                } else {
+                    for (cp in checkpoints) {
+                        val totalParts = ((cp.totalSize + TdLibSinglePassUploader.CHUNK_SIZE_BYTES - 1L) / TdLibSinglePassUploader.CHUNK_SIZE_BYTES)
+                            .toInt()
+                            .coerceAtLeast(1)
+                        val cpInfo = TextView(this@MainActivity).apply {
+                            text = "• Job: ${cp.jobId} (${cp.sourceMode.wireName})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/$totalParts · Ziel: ${cp.targetChannelId}"
+                            setTextColor(Color.parseColor("#E2E8F0"))
+                            textSize = 12.5f
+                            setPadding(0, dp(6), 0, dp(4))
+                        }
+                        var resumeBtnRef: Button? = null
+                        val resumeBtn = createCinemaButton("Checkpoint fortsetzen (${cp.jobId.take(18)})", primary = true) {
+                            resumeBtnRef?.isEnabled = false
+                            activityScope.launch {
+                                val resumed = withContext(Dispatchers.IO) {
+                                    resumeUploadCheckpointById(cp.jobId)
+                                }
+                                if (isFinishing || isDestroyed) return@launch
+                                resumeBtnRef?.isEnabled = true
+                                if (resumed) {
+                                    Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
+                                    dialog.dismiss()
+                                } else {
+                                    Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} konnte nicht geladen werden.", Toast.LENGTH_LONG).show()
+                                    reloadCheckpointsInPlace()
+                                }
+                            }
+                        }
+                        resumeBtnRef = resumeBtn
+                        val deleteBtn = createCinemaButton("Checkpoint verwerfen", primary = false) {
+                            activityScope.launch {
+                                withContext(Dispatchers.IO) {
+                                    uploader.deleteCheckpoint(cp.jobId)
+                                }
+                                if (isFinishing || isDestroyed) return@launch
+                                Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} gelöscht.", Toast.LENGTH_SHORT).show()
+                                reloadCheckpointsInPlace()
+                            }
+                        }
+                        checkpointsContainer.addView(cpInfo)
+                        checkpointsContainer.addView(resumeBtn, btnLp(dp(4)))
+                        checkpointsContainer.addView(deleteBtn, btnLp(dp(4)))
+                    }
                 }
-                val deleteBtn = createCinemaButton("Checkpoint verwerfen", primary = false) {
-                    uploader.deleteCheckpoint(cp.jobId)
-                    Toast.makeText(this, "Checkpoint ${cp.jobId} gelöscht.", Toast.LENGTH_SHORT).show()
-                    dialog.dismiss()
-                    openNativeAdminUploaderAndVaultDialog()
-                }
-                container.addView(cpInfo)
-                container.addView(resumeBtn, btnLp(dp(4)))
-                container.addView(deleteBtn, btnLp(dp(4)))
             }
         }
 
@@ -2097,8 +2237,10 @@ class MainActivity : Activity() {
         container.addView(closeSubmenuBtn, btnLp(dp(14)))
 
         dialog.setView(scroll)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        reloadCheckpointsInPlace()
         unlockOrInitVaultBtn.requestFocus()
     }
 
@@ -2658,7 +2800,7 @@ class MainActivity : Activity() {
             evaluateJsOnTrustedOrigin(
                 "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();"
             )
-            activePlaybackPayloadJson = trimmed
+            val playbackToken = setActivePlaybackPayload(trimmed)
             lastPlayedMediaId = mediaId
             lastPlayedProfileId = profileId
             lastPlayedSeason = season
@@ -2669,7 +2811,9 @@ class MainActivity : Activity() {
             webView.onPause()
             webView.pauseTimers()
 
-            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java)
+            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                putExtra(EXTRA_PLAYBACK_SESSION_TOKEN, playbackToken)
+            }
             startActivity(playerIntent)
         } catch (e: Exception) {
             Toast.makeText(

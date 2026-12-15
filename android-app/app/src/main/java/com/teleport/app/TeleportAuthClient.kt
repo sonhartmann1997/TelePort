@@ -8,6 +8,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +18,10 @@ import okhttp3.ResponseBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
@@ -140,8 +145,87 @@ class TeleportAuthClient(
             return Pair(sslContext.socketFactory, compositeTrustManager)
         }
 
+        /**
+         * Returns true if `addr` resolves to any non-public address space (loopback, link-local,
+         * RFC1918 private, CGNAT 100.64.0.0/10, IPv6 ULA fc00::/7, multicast, reserved, or IPv4-mapped non-public).
+         */
+        fun isNonPublicIpAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val raw = addr.address
+            if (addr is Inet4Address && raw.size == 4) {
+                return isNonPublicIpv4Bytes(raw, 0)
+            }
+            if (addr is Inet6Address && raw.size == 16) {
+                val b0 = raw[0].toInt() and 0xFF
+                // Unique Local Addresses (fc00::/7)
+                if ((b0 and 0xFE) == 0xFC) return true
+                // Link-local fe80::/10 (defense-in-depth)
+                if (b0 == 0xFE && ((raw[1].toInt() and 0xC0) == 0x80)) return true
+                // IPv4-mapped IPv6 (::ffff:0:0/96)
+                var isIpv4Mapped = true
+                for (i in 0 until 10) {
+                    if (raw[i] != 0.toByte()) {
+                        isIpv4Mapped = false
+                        break
+                    }
+                }
+                if (isIpv4Mapped && (raw[10].toInt() and 0xFF) == 0xFF && (raw[11].toInt() and 0xFF) == 0xFF) {
+                    return isNonPublicIpv4Bytes(raw, 12)
+                }
+            }
+            return false
+        }
+
+        private fun isNonPublicIpv4Bytes(bytes: ByteArray, offset: Int): Boolean {
+            val a = bytes[offset].toInt() and 0xFF
+            val b = bytes[offset + 1].toInt() and 0xFF
+            val c = bytes[offset + 2].toInt() and 0xFF
+            return when {
+                a == 0 -> true // 0.0.0.0/8
+                a == 10 -> true // 10.0.0.0/8
+                a == 100 && b in 64..127 -> true // 100.64.0.0/10 (CGNAT)
+                a == 127 -> true // 127.0.0.0/8
+                a == 169 && b == 254 -> true // 169.254.0.0/16 (Link-Local / Cloud Metadata)
+                a == 172 && b in 16..31 -> true // 172.16.0.0/12
+                a == 192 && b == 0 && c == 0 -> true // 192.0.0.0/24
+                a == 192 && b == 0 && c == 2 -> true // 192.0.2.0/24 (TEST-NET-1)
+                a == 192 && b == 168 -> true // 192.168.0.0/16
+                a == 198 && b in 18..19 -> true // 198.18.0.0/15 (Benchmark)
+                a == 198 && b == 51 && c == 100 -> true // 198.51.100.0/24
+                a == 203 && b == 0 && c == 113 -> true // 203.0.113.0/24
+                a >= 224 -> true // Multicast / Reserved / Broadcast
+                else -> false
+            }
+        }
+
+        /**
+         * OkHttp DNS resolver that rejects any hostname resolving to loopback, private, link-local,
+         * CGNAT, or ULA IP addresses (prevents DNS rebinding to internal/local network endpoints).
+         */
+        val PublicOnlyDns: Dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val resolved = Dns.SYSTEM.lookup(hostname)
+                if (resolved.isEmpty()) {
+                    throw UnknownHostException("DNS lookup returned no addresses for $hostname")
+                }
+                val publicAddresses = resolved.filterNot { isNonPublicIpAddress(it) }
+                if (publicAddresses.isEmpty()) {
+                    throw UnknownHostException("Blocked non-public resolved IP address for $hostname")
+                }
+                return publicAddresses
+            }
+        }
+
         fun buildOkHttpClient(context: Context): OkHttpClient {
             val builder = OkHttpClient.Builder()
+                .dns(PublicOnlyDns)
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
@@ -1222,11 +1306,14 @@ class TeleportAuthClient(
         )
     }
 
-    private data class RawHttpResult(
+    internal data class RawHttpResult(
         val statusCode: Int,
         val isSuccessful: Boolean,
         val dateHeader: String?,
-        val bodyText: String
+        val bodyText: String,
+        val etagHeader: String? = null,
+        val dbEpochHeader: String? = null,
+        val retryAfterHeader: String? = null
     )
 
     /**
@@ -1234,7 +1321,10 @@ class TeleportAuthClient(
      * invokes `call.cancel()` immediately on cancellation/timeout so sockets and IO threads
      * never stay blocked on half-open connections during network drops or player shutdown.
      */
-    private suspend fun executeCancellableCall(request: Request): RawHttpResult =
+    internal suspend fun executeCancellableCall(
+        request: Request,
+        maxResponseBytes: Int = MAX_API_RESPONSE_BYTES
+    ): RawHttpResult =
         suspendCancellableCoroutine { cont ->
             val call = httpClient.newCall(request)
             val resumed = AtomicBoolean(false)
@@ -1254,11 +1344,20 @@ class TeleportAuthClient(
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use { resp ->
+                            val code = resp.code
+                            val bodyText = if (code == 304) {
+                                ""
+                            } else {
+                                readBoundedResponseBody(resp.body, maxResponseBytes)
+                            }
                             val result = RawHttpResult(
-                                statusCode = resp.code,
+                                statusCode = code,
                                 isSuccessful = resp.isSuccessful,
                                 dateHeader = resp.header("Date"),
-                                bodyText = readBoundedResponseBody(resp.body, MAX_API_RESPONSE_BYTES)
+                                bodyText = bodyText,
+                                etagHeader = resp.header("ETag")?.trim(),
+                                dbEpochHeader = resp.header("X-DB-Epoch-Id")?.trim(),
+                                retryAfterHeader = resp.header("Retry-After")?.trim()
                             )
                             if (resumed.compareAndSet(false, true) && cont.isActive) {
                                 cont.resume(result)

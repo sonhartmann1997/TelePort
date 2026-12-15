@@ -99,8 +99,26 @@ class TeleportLocalCatalogDb(
             db.enableWriteAheadLogging()
         } catch (_e: Exception) {}
         try {
+            db.rawQuery("PRAGMA auto_vacuum = INCREMENTAL", null).use { it.moveToFirst() }
+        } catch (_e: Exception) {}
+        try {
             db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
         } catch (_e: Exception) {}
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        try {
+            db.rawQuery("PRAGMA quick_check", null).use { it.moveToFirst() }
+        } catch (_e: Exception) {}
+        if (!db.isReadOnly) {
+            try {
+                // Scrub any legacy plaintext stream_key/stream_iv JSON once encrypted ciphertext is stored
+                db.execSQL(
+                    "UPDATE media_sources SET decrypted_sources_json = '' WHERE encrypted_sources_b64u != '' AND decrypted_sources_json != '';"
+                )
+            } catch (_e: Exception) {}
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -354,6 +372,9 @@ class TeleportLocalCatalogDb(
             } finally {
                 db.endTransaction()
             }
+            try {
+                db.rawQuery("PRAGMA incremental_vacuum(200)", null).use { it.moveToFirst() }
+            } catch (_e: Exception) {}
             true
         }
     }
@@ -772,7 +793,7 @@ class TeleportLocalCatalogDb(
         return (base + jitter).coerceAtMost(MAX_BACKOFF_MS + 1000L)
     }
 
-    private fun executeRawSyncGet(
+    private suspend fun executeRawSyncGet(
         url: String,
         bearerToken: String?,
         ifNoneMatchEtag: String?
@@ -795,38 +816,40 @@ class TeleportLocalCatalogDb(
             reqBuilder.header("If-None-Match", ifNoneMatchEtag)
         }
 
-        authClient.httpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val code = response.code
-            val etag = response.header("ETag")?.trim()
-            val dbEpochHeader = response.header("X-DB-Epoch-Id")?.trim()
-            val retryAfterHeader = response.header("Retry-After")?.trim()
-            val bodyStr = if (code == 304) "" else TeleportAuthClient.readBoundedResponseBody(response.body, 8 * 1024 * 1024)
-            val parsedJson = if (bodyStr.trim().startsWith("{")) {
-                try {
-                    JSONObject(bodyStr)
-                } catch (_e: Exception) {
-                    null
-                }
-            } else {
+        val rawResp = authClient.executeCancellableCall(
+            request = reqBuilder.build(),
+            maxResponseBytes = 8 * 1024 * 1024
+        )
+        val code = rawResp.statusCode
+        val etag = rawResp.etagHeader
+        val dbEpochHeader = rawResp.dbEpochHeader
+        val retryAfterHeader = rawResp.retryAfterHeader
+        val bodyStr = rawResp.bodyText
+        val parsedJson = if (bodyStr.trim().startsWith("{")) {
+            try {
+                JSONObject(bodyStr)
+            } catch (_e: Exception) {
                 null
             }
-
-            val retryAfterSeconds = retryAfterHeader?.toLongOrNull()
-            val retryAfterMs = when {
-                retryAfterSeconds != null && retryAfterSeconds > 0L -> retryAfterSeconds * 1000L
-                parsedJson?.has("retry_after_ms") == true -> parsedJson.optLong("retry_after_ms", 0L).takeIf { it > 0L }
-                else -> null
-            }
-
-            return SyncHttpPageResponse(
-                statusCode = code,
-                bodyText = bodyStr,
-                json = parsedJson,
-                etag = etag,
-                retryAfterMs = retryAfterMs,
-                dbEpochHeader = dbEpochHeader
-            )
+        } else {
+            null
         }
+
+        val retryAfterSeconds = retryAfterHeader?.toLongOrNull()
+        val retryAfterMs = when {
+            retryAfterSeconds != null && retryAfterSeconds > 0L -> retryAfterSeconds * 1000L
+            parsedJson?.has("retry_after_ms") == true -> parsedJson.optLong("retry_after_ms", 0L).takeIf { it > 0L }
+            else -> null
+        }
+
+        return SyncHttpPageResponse(
+            statusCode = code,
+            bodyText = bodyStr,
+            json = parsedJson,
+            etag = etag,
+            retryAfterMs = retryAfterMs,
+            dbEpochHeader = dbEpochHeader
+        )
     }
 
     private suspend fun ensureKeyVersionsAvailable(
@@ -1218,15 +1241,7 @@ class TeleportLocalCatalogDb(
             return
         }
 
-        var decryptedSourcesJson = ""
-        val appKey = liveAppKeys[keyVersion]
-        if (appKey != null && encryptedSourcesB64u.isNotEmpty()) {
-            try {
-                val aad = TeleportCrypto.buildMediaSourcesAad(mediaId, season, episode, keyVersion)
-                decryptedSourcesJson = TeleportCrypto.decryptGcmEnvelope(encryptedSourcesB64u, appKey, aad)
-            } catch (_e: Exception) {}
-        }
-
+        // Never persist plaintext stream_key/stream_iv JSON in SQLite; decrypt on demand from encrypted_sources_b64u!
         val cv = ContentValues().apply {
             put("media_id", mediaId)
             put("tmdb_id", tmdbId)
@@ -1236,7 +1251,7 @@ class TeleportLocalCatalogDb(
             put("key_version", keyVersion)
             put("is_deleted", 0)
             put("encrypted_sources_b64u", encryptedSourcesB64u)
-            put("decrypted_sources_json", decryptedSourcesJson)
+            put("decrypted_sources_json", "")
             put("updated_at", updatedAt)
         }
         db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -1672,6 +1687,21 @@ class TeleportLocalCatalogDb(
                 }
             }
 
+            var containsSensitiveStreamKeys = false
+            for (i in 0 until sourcesArray.length()) {
+                val srcObj = sourcesArray.optJSONObject(i) ?: continue
+                if (srcObj.optString("stream_key", "").isNotBlank() || srcObj.optString("stream_iv", "").isNotBlank()) {
+                    containsSensitiveStreamKeys = true
+                    break
+                }
+            }
+
+            // Never persist plaintext stream_key/stream_iv JSON on disk.
+            // Plaintext cache is strictly limited to unencrypted passthrough sources when no Live-App-Key exists yet.
+            if (encryptedB64u.isEmpty() && containsSensitiveStreamKeys) {
+                return
+            }
+
             val cv = ContentValues().apply {
                 put("media_id", cleanId)
                 put("tmdb_id", resolvedTmdbId)
@@ -1681,7 +1711,7 @@ class TeleportLocalCatalogDb(
                 put("key_version", existingKv)
                 put("is_deleted", 0)
                 put("encrypted_sources_b64u", encryptedB64u)
-                put("decrypted_sources_json", manifestJson)
+                put("decrypted_sources_json", if (encryptedB64u.isNotEmpty()) "" else manifestJson)
                 put("updated_at", System.currentTimeMillis())
             }
             db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)

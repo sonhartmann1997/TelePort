@@ -1375,6 +1375,22 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         `Valid current initData must pass HMAC verification and reach allowlist check (403), got ${validRes.status}`
       );
       assert.equal(validRes.json.error, 'USER_NOT_AUTHORIZED');
+
+      // Replaying the exact same Telegram initData must be rejected with 409 TMA_INIT_DATA_REPLAYED
+      const replayRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.97',
+        body: { initData: currentInitData },
+      });
+      assert.equal(replayRes.status, 409, 'Replayed Telegram initData must be rejected (409)');
+      assert.equal(replayRes.json.error, 'TMA_INIT_DATA_REPLAYED');
+
+      // Stale Telegram initData (>300s old) must be rejected on /api/v1/auth/tma (401)
+      const staleInitData = await buildSignedInitData(BOT_TOKEN, 880005, nowSec - 600);
+      const staleRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.98',
+        body: { initData: staleInitData },
+      });
+      assert.equal(staleRes.status, 401, 'Stale Telegram initData (>300s) must be rejected on /api/v1/auth/tma (401)');
     }
   } finally {
     globalThis.fetch = origFetch;
@@ -2115,6 +2131,34 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(invalidStage.status, 400);
     assert.equal(invalidStage.json.error, 'NO_VALID_ENVELOPES');
 
+    // Wildcard device_id='*' must be forbidden on both key-rotation stage and envelopes/grant
+    const wildcardStage = await signAdmin(
+      'POST',
+      '/api/v1/admin/key-rotation',
+      { phase: 'stage', key_version: 2, envelopes: [{ user_hash: 'u_test', device_id: '*', wrapped_app_key_b64u: 'AAAA' }] },
+      '198.51.100.74'
+    );
+    assert.equal(wildcardStage.status, 400);
+    assert.equal(wildcardStage.json.error, 'WILDCARD_DEVICE_ID_FORBIDDEN');
+
+    const wildcardGrant = await signAdmin(
+      'POST',
+      '/api/v1/admin/envelopes/grant',
+      { envelopes: [{ user_hash: 'u_test', device_id: '*', key_version: 1, wrapped_app_key_b64u: 'AAAA' }] },
+      '198.51.100.75'
+    );
+    assert.equal(wildcardGrant.status, 400);
+    assert.equal(wildcardGrant.json.error, 'WILDCARD_DEVICE_ID_FORBIDDEN');
+
+    // Admin requests with Origin: null must be rejected with 403 FORBIDDEN_NULL_ORIGIN
+    const nullOriginRes = await callW('POST', '/api/v1/admin/envelopes/grant', {
+      ip: '198.51.100.76',
+      headers: { Origin: 'null' },
+      body: { envelopes: [] },
+    });
+    assert.equal(nullOriginRes.status, 403);
+    assert.equal(nullOriginRes.json.error, 'FORBIDDEN_NULL_ORIGIN');
+
     const badMinWrite = await signAdmin(
       'POST',
       '/api/v1/admin/key-rotation',
@@ -2524,12 +2568,13 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
     'MainActivity must not fall back to configuredServerOrigin when extractOrigin(url) is null'
   );
   assert.ok(
-    mainAct.includes('private fun isAllowedSubframeHost(host: String): Boolean'),
-    'MainActivity must enforce explicit HTTPS subframe host allowlist'
+    mainAct.includes('private fun isSubframeDocumentNavigationRequest(request: WebResourceRequest): Boolean') &&
+      mainAct.includes('if (!isTrustedOriginString(reqOrigin) && isSubframeDocumentNavigationRequest(request))'),
+    'MainActivity shouldInterceptRequest must block third-party subframe documents'
   );
   assert.ok(
-    mainAct.includes('return !(scheme == "https" && isAllowedSubframeHost(host))'),
-    'MainActivity shouldOverrideUrlLoading must block arbitrary third-party HTTPS subframes'
+    mainAct.includes('if (request.isForMainFrame == false) {\n                    return true\n                }'),
+    'MainActivity shouldOverrideUrlLoading must strictly block all third-party subframes'
   );
   assert.ok(
     mainAct.includes('private fun evaluateJsOnTrustedOrigin('),
@@ -2918,11 +2963,17 @@ async function testRound22ContractAndMemoryHardening(): Promise<void> {
   assert.ok(authClientKt.includes('private fun zeroizeIdentityKeys('), 'TeleportAuthClient must zeroize temporary DeviceIdentity keys');
   assert.ok(authClientKt.includes('Uri.encode(identity.deviceId)'), 'TeleportAuthClient must URL-encode device_id query param');
   assert.ok(uploaderKt.includes('ivLen in 12..16 && 2 + ivLen + 16 < blob.size'), 'TdLibSinglePassUploader must validate checkpoint ivLen bounds');
-  assert.ok(uploaderKt.includes('TeleportAuthClient.readBoundedResponseBody(response.body)'), 'TdLibSinglePassUploader must bound admin batch responses');
+  assert.ok(
+    uploaderKt.includes('authClient.executeCancellableCall('),
+    'TdLibSinglePassUploader must route admin batch requests through bounded cancellable HTTP helper'
+  );
   assert.ok(offlineKt.includes('private fun isExpectedAssetContentType('), 'TeleportOfflineShellManager must validate asset Content-Type before mirroring');
   assert.ok(!offlineKt.includes("if (val.indexOf('https://') === 0) return val;"), 'Offline shell must restrict external image URLs to image.tmdb.org');
   assert.ok(cryptoKt.includes('SAFE_AAD_TOKEN_REGEX'), 'TeleportCrypto.kt must validate canonical AAD tokens');
-  assert.ok(catalogDbKt.includes('TeleportAuthClient.readBoundedResponseBody(response.body'), 'TeleportLocalCatalogDb must bound catalog sync responses');
+  assert.ok(
+    catalogDbKt.includes('authClient.executeCancellableCall('),
+    'TeleportLocalCatalogDb must route catalog sync requests through bounded cancellable HTTP helper'
+  );
 }
 
 async function testRound23DeepHardening(): Promise<void> {
@@ -3700,6 +3751,33 @@ async function testRound26DeepHardening(): Promise<void> {
     assert.ok(
       dsKt.includes('streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
       'AesCtrMultiChunkDataSource.parseSingleSourceObject must zeroize streamKey/streamIv on parse error'
+    );
+
+    const cryptoKt = readKt('TeleportCrypto.kt');
+    assert.ok(
+      cryptoKt.includes('inflater.setInput(byteArrayOf(0))') &&
+        cryptoKt.includes('Trailing bytes after raw-deflate stream'),
+      'TeleportCrypto.inflateRaw must include Fire OS 6 dummy-byte EOF fallback and trailing-byte check'
+    );
+
+    const uploaderKt = readKt('TdLibSinglePassUploader.kt');
+    assert.ok(
+      uploaderKt.includes('pbkdf2HmacSha256Fallback32') &&
+        uploaderKt.includes('newSoftwareAesGcmCipher()'),
+      'TdLibSinglePassUploader must provide API 24/25 PBKDF2-HMAC-SHA256 fallback and Conscrypt AES-GCM guard'
+    );
+
+    const playerKt = readKt('PlayerActivity.kt');
+    assert.ok(
+      playerKt.includes('WindowManager.LayoutParams.FLAG_SECURE'),
+      'PlayerActivity must set FLAG_SECURE on its window'
+    );
+
+    const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+    assert.equal(
+      pkgJson.dependencies['@mtkruto/browser'],
+      '0.224.0',
+      'package.json must pin @mtkruto/browser to exact version 0.224.0'
     );
   }
 }

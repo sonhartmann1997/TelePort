@@ -2184,6 +2184,11 @@ class TdLibManager private constructor(
     suspend fun saveEncryptedAuthSnapshot() = withContext(Dispatchers.IO) {
         try {
             val dbDir = tdlibDatabaseDirectory
+            // Never copy a live WAL-mode db.sqlite file while uncommitted WAL frames exist;
+            // doing so produces an inconsistent snapshot that can immediately re-trigger DATABASE_BROKEN.
+            val dbSqliteWal = File(dbDir, "db.sqlite-wal")
+            val hasActiveSqliteWal = dbSqliteWal.exists() && dbSqliteWal.length() > 0L
+
             val candidateFiles = dbDir.listFiles()?.filter { file ->
                 file.isFile &&
                     file.name != authSnapshotFile.name &&
@@ -2191,7 +2196,10 @@ class TdLibManager private constructor(
                     !file.name.endsWith("-journal") &&
                     !file.name.endsWith("-wal") &&
                     !file.name.endsWith("-shm") &&
-                    (file.name.startsWith("td.binlog") || file.name.startsWith("db.sqlite")) &&
+                    (
+                        file.name.startsWith("td.binlog") ||
+                            (!hasActiveSqliteWal && file.name == "db.sqlite")
+                        ) &&
                     file.length() in 1L..(4 * 1024 * 1024L)
             }.orEmpty()
 
@@ -2219,17 +2227,11 @@ class TdLibManager private constructor(
             } finally {
                 Arrays.fill(zipBytes, 0.toByte())
             }
-            FileOutputStream(authSnapshotTmpFile).use { fos ->
-                fos.write(encryptedBytes)
-                fos.fd.sync()
-            }
-            if (!authSnapshotTmpFile.renameTo(authSnapshotFile)) {
-                FileOutputStream(authSnapshotFile).use { fos ->
-                    fos.write(encryptedBytes)
-                    fos.fd.sync()
-                }
-                authSnapshotTmpFile.delete()
-            }
+            TeleportKeystoreVault.atomicWriteBytes(
+                target = authSnapshotFile,
+                tmp = authSnapshotTmpFile,
+                bytes = encryptedBytes
+            )
         } catch (_e: Exception) {
             // Non-fatal: snapshot will be updated on next clean start
         }
@@ -2258,7 +2260,17 @@ class TdLibManager private constructor(
             return@withLock
         }
 
+        val oldClient = tdClient
         tdClient = null
+        if (oldClient != null) {
+            try {
+                withTimeoutOrNull(4_000L) {
+                    sendOnClientSuspend(oldClient, TdApi.Close())
+                }
+            } catch (_e: Exception) {
+                // Best-effort close of the broken native client before touching tdlib_db
+            }
+        }
         val dbDir = tdlibDatabaseDirectory
         val maxEncryptedSnapshotBytes = 16L * 1024L * 1024L
         val snapshotBytes = if (authSnapshotFile.exists() && authSnapshotFile.length() in 1L..maxEncryptedSnapshotBytes) {
@@ -2396,6 +2408,44 @@ class TdLibManager private constructor(
                 }
 
                 override fun onLost(network: Network) {
+                    val lostHandle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        network.networkHandle
+                    } else {
+                        network.hashCode().toLong()
+                    }
+                    val activeHandle = lastActiveNetworkHandle.get()
+                    if (activeHandle != 0L && activeHandle != lostHandle) {
+                        // A newer default network has already taken over via onAvailable(); do not tear it down!
+                        return
+                    }
+                    // Double-check whether Android already promoted another active network with internet access
+                    val replacementNet = try {
+                        cm.activeNetwork
+                    } catch (_e: Exception) {
+                        null
+                    }
+                    if (replacementNet != null) {
+                        val replacementHandle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            replacementNet.networkHandle
+                        } else {
+                            replacementNet.hashCode().toLong()
+                        }
+                        val replacementCaps = try {
+                            cm.getNetworkCapabilities(replacementNet)
+                        } catch (_e: Exception) {
+                            null
+                        }
+                        if (replacementHandle != lostHandle &&
+                            replacementCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                        ) {
+                            lastActiveNetworkHandle.set(replacementHandle)
+                            isDefaultNetworkOnline.set(true)
+                            applyCurrentNetworkTypeToTdLib(replacementCaps)
+                            return
+                        }
+                    }
+
+                    lastActiveNetworkHandle.compareAndSet(lostHandle, 0L)
                     isDefaultNetworkOnline.set(false)
                     try {
                         authClient.httpClient.connectionPool.evictAll()

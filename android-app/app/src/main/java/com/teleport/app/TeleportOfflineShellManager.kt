@@ -11,7 +11,6 @@ import okhttp3.ResponseBody
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 
 /**
  * Teleport V1 – Local Offline Shell Mirror & Secure-Context WebView Request Interceptor.
@@ -110,14 +109,11 @@ class TeleportOfflineShellManager(
             try {
                 val target = File(offlineShellDir(), MIRRORED_INDEX_FILE)
                 val tmp = File(offlineShellDir(), "$MIRRORED_INDEX_FILE.tmp")
-                FileOutputStream(tmp).use { fos ->
-                    fos.write(trimmed.toByteArray(Charsets.UTF_8))
-                    fos.fd.sync()
-                }
-                if (!tmp.renameTo(target)) {
-                    target.writeText(trimmed, Charsets.UTF_8)
-                    tmp.delete()
-                }
+                TeleportKeystoreVault.atomicWriteBytes(
+                    target = target,
+                    tmp = tmp,
+                    bytes = trimmed.toByteArray(Charsets.UTF_8)
+                )
             } catch (_e: Exception) {}
         }
     }
@@ -145,14 +141,11 @@ class TeleportOfflineShellManager(
                 val assetsDir = offlineAssetsDir()
                 val target = File(assetsDir, fileName)
                 val tmp = File(assetsDir, "$fileName.tmp")
-                FileOutputStream(tmp).use { fos ->
-                    fos.write(bytes)
-                    fos.fd.sync()
-                }
-                if (!tmp.renameTo(target)) {
-                    target.writeBytes(bytes)
-                    tmp.delete()
-                }
+                TeleportKeystoreVault.atomicWriteBytes(
+                    target = target,
+                    tmp = tmp,
+                    bytes = bytes
+                )
                 // Prune outdated content-hashed versions sharing the same prefix
                 val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.", "tma-admin.", "tma-admin-v1.")
                 val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
@@ -731,9 +724,15 @@ class TeleportOfflineShellManager(
     } catch (e) {}
   }
 
+  function clearChildren(el) {
+    while (el && el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
   function renderCatalog(items) {
     var grid = document.getElementById('catalogGrid');
-    grid.innerHTML = '';
+    clearChildren(grid);
     if (!items || !items.length) {
       var empty = document.createElement('div');
       empty.style.gridColumn = '1 / -1';
@@ -847,7 +846,7 @@ class TeleportOfflineShellManager(
     if (epSelectEl) {
       if (hasMultiSources) {
         epSelectEl.style.display = 'block';
-        epSelectEl.innerHTML = '';
+        clearChildren(epSelectEl);
         epSources.forEach(function(row, idx) {
           var sn = Number(row && row.season || 0);
           var en = Number(row && row.episode || 0);
@@ -877,7 +876,7 @@ class TeleportOfflineShellManager(
         };
       } else {
         epSelectEl.style.display = 'none';
-        epSelectEl.innerHTML = '';
+        clearChildren(epSelectEl);
         epSelectEl.onchange = null;
       }
     }
@@ -938,7 +937,7 @@ class TeleportOfflineShellManager(
     }
 
     picker.style.display = 'block';
-    seasonTabsEl.innerHTML = '';
+    clearChildren(seasonTabsEl);
     seasonKeys.forEach(function(sn) {
       var tabBtn = document.createElement('button');
       tabBtn.className = 'season-tab' + (sn === selectedSeasonNum ? ' active' : '');
@@ -951,7 +950,7 @@ class TeleportOfflineShellManager(
       seasonTabsEl.appendChild(tabBtn);
     });
 
-    epGridEl.innerHTML = '';
+    clearChildren(epGridEl);
     epsForSeason.forEach(function(en) {
       var epBtn = document.createElement('button');
       epBtn.className = 'ep-btn' + (en === selectedEpisodeNum ? ' active' : '');

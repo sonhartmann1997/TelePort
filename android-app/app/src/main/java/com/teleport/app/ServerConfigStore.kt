@@ -6,16 +6,28 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
-import java.io.ByteArrayOutputStream
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.net.URI
 import java.net.URL
-import javax.net.ssl.HttpsURLConnection
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 
 object ServerConfigStore {
     private const val PREFS_NAME = "teleport_native_prefs"
     private const val KEY_ACTIVE_URL = "active_server_url"
     private const val KEY_RECENT_URLS = "recent_server_urls"
     private const val MAX_RECENT = 5
+
+    private val RFC1918_172_REGEX = Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")
+    private val CGNAT_100_REGEX = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\..*")
+    private val IPV6_ULA_REGEX = Regex("^f[cd][0-9a-f]{2}:.*")
+    private val IPV4_MAPPED_172_REGEX = Regex("^::ffff:172\\.(1[6-9]|2\\d|3[0-1])\\..*")
+    private val IPV4_MAPPED_CGNAT_REGEX = Regex("^::ffff:100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\..*")
+    private val IPV4_MAPPED_HEX_10_REGEX = Regex("^::ffff:0?a[0-9a-f]{2}:.*")
+    private val IPV4_MAPPED_HEX_172_REGEX = Regex("^::ffff:ac1[0-9a-f]:.*")
 
     fun detectDevicePlatform(context: Context): String {
         val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
@@ -72,9 +84,14 @@ object ServerConfigStore {
             val cleanHost = host.removePrefix("[").removeSuffix("]")
             if (cleanHost == "localhost" ||
                 cleanHost.endsWith(".localhost") ||
+                cleanHost.endsWith(".local") ||
                 cleanHost.startsWith("127.") ||
                 cleanHost.startsWith("0.") ||
+                cleanHost.startsWith("10.") ||
                 cleanHost.startsWith("169.254.") ||
+                cleanHost.startsWith("192.168.") ||
+                RFC1918_172_REGEX.matches(cleanHost) ||
+                CGNAT_100_REGEX.matches(cleanHost) ||
                 cleanHost == "::" ||
                 cleanHost == "::0" ||
                 cleanHost == "::1" ||
@@ -84,12 +101,20 @@ object ServerConfigStore {
                 cleanHost.startsWith("fe9") ||
                 cleanHost.startsWith("fea") ||
                 cleanHost.startsWith("feb") ||
+                IPV6_ULA_REGEX.matches(cleanHost) ||
                 cleanHost.startsWith("::ffff:127.") ||
                 cleanHost.startsWith("::ffff:169.254.") ||
                 cleanHost.startsWith("::ffff:0.") ||
+                cleanHost.startsWith("::ffff:10.") ||
+                cleanHost.startsWith("::ffff:192.168.") ||
+                IPV4_MAPPED_172_REGEX.matches(cleanHost) ||
+                IPV4_MAPPED_CGNAT_REGEX.matches(cleanHost) ||
                 cleanHost.startsWith("::ffff:7f") ||
                 cleanHost.startsWith("::ffff:a9fe:") ||
-                cleanHost.startsWith("::ffff:0:")
+                cleanHost.startsWith("::ffff:c0a8:") ||
+                cleanHost.startsWith("::ffff:0:") ||
+                IPV4_MAPPED_HEX_10_REGEX.matches(cleanHost) ||
+                IPV4_MAPPED_HEX_172_REGEX.matches(cleanHost)
             ) return null
 
             val portPart = if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
@@ -149,101 +174,122 @@ object ServerConfigStore {
             .take(MAX_RECENT)
     }
 
+    private fun parseHttpDateHeaderMs(dateHeader: String?): Long {
+        val raw = dateHeader?.trim().orEmpty()
+        if (raw.isEmpty()) return 0L
+        return try {
+            val fmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("GMT")
+            }
+            fmt.parse(raw)?.time ?: 0L
+        } catch (_e: Exception) {
+            0L
+        }
+    }
+
+    private fun buildReachabilityClient(context: Context?): OkHttpClient {
+        if (context != null) {
+            try {
+                val baseClient = TelePortApplication.from(context).authClient.httpClient
+                return baseClient.newBuilder()
+                    .dns(TeleportAuthClient.PublicOnlyDns)
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(6, TimeUnit.SECONDS)
+                    .writeTimeout(6, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .build()
+            } catch (_e: Exception) {
+                return TeleportAuthClient.buildOkHttpClient(context).newBuilder()
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(6, TimeUnit.SECONDS)
+                    .writeTimeout(6, TimeUnit.SECONDS)
+                    .build()
+            }
+        }
+        return OkHttpClient.Builder()
+            .dns(TeleportAuthClient.PublicOnlyDns)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
     fun testServerReachability(httpsUrl: String, context: Context? = null): Pair<Boolean, String> {
-        val origin = extractOrigin(httpsUrl) ?: return Pair(false, "Ungültige HTTPS-Adresse.")
+        val normalized = normalizeAndValidateHttpsUrl(httpsUrl) ?: return Pair(false, "Ungültige HTTPS-Adresse.")
+        val origin = extractOrigin(normalized) ?: return Pair(false, "Ungültige HTTPS-Adresse.")
         val testEndpoints = listOf(
             "$origin/health",
             "$origin/api/v1/health",
             "$origin/",
             "$origin/manifest.json",
             "$origin/api/apk/version",
-            httpsUrl
+            normalized
         ).distinct()
-        val customSslFactory = try {
-            context?.let { TeleportAuthClient.buildFireOsTlsPair(it.applicationContext).first }
-        } catch (_e: Exception) {
-            null
-        }
+        val client = buildReachabilityClient(context)
         var lastErr = "Server nicht erreichbar."
         for (endpoint in testEndpoints) {
-            var conn: HttpsURLConnection? = null
             try {
-                conn = (URL(endpoint).openConnection() as? HttpsURLConnection) ?: continue
-                if (customSslFactory != null) {
-                    conn.sslSocketFactory = customSslFactory
-                }
-                conn.requestMethod = "GET"
-                conn.connectTimeout = 6000
-                conn.readTimeout = 6000
-                conn.instanceFollowRedirects = false
-                conn.setRequestProperty("Accept", "application/json, text/html")
-                val code = conn.responseCode
-                val localNowMs = System.currentTimeMillis()
-                val headerDateMs = conn.date
-                var bodyPreview = ""
-                try {
-                    val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-                    if (stream != null) {
-                        stream.use { input ->
-                            val out = ByteArrayOutputStream(1024)
-                            val buf = ByteArray(1024)
-                            var remaining = 4096
-                            while (remaining > 0) {
-                                val readLen = input.read(buf, 0, minOf(buf.size, remaining))
-                                if (readLen <= 0) break
-                                out.write(buf, 0, readLen)
-                                remaining -= readLen
-                            }
-                            if (out.size() > 0) {
-                                bodyPreview = out.toString(Charsets.UTF_8.name())
-                            }
-                        }
-                    }
-                } catch (_e: Exception) {}
-
-                if (code in 300..399) {
-                    val loc = (conn.getHeaderField("Location") ?: "").trim()
-                    if (loc.isEmpty()) {
-                        lastErr = "Server lieferte unvollständige Weiterleitung (HTTP $code)."
-                        continue
-                    }
-                    if (loc.startsWith("http://", ignoreCase = true)) {
-                        lastErr = "Server leitet unsicher auf HTTP um."
-                        continue
-                    }
-                    val resolvedTarget = try {
-                        URL(URL(endpoint), loc).toString()
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .get()
+                    .header("Accept", "application/json, text/html")
+                    .header("Referrer-Policy", "no-referrer")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    val localNowMs = System.currentTimeMillis()
+                    val headerDateMs = parseHttpDateHeaderMs(resp.header("Date"))
+                    val bodyPreview = try {
+                        TeleportAuthClient.readBoundedResponseBody(resp.body, maxBytes = 4096)
                     } catch (_e: Exception) {
                         ""
                     }
-                    val targetOrigin = extractOrigin(resolvedTarget)
-                    if (targetOrigin == null || !targetOrigin.equals(origin, ignoreCase = true)) {
-                        lastErr = "Server leitet auf eine fremde Domain um."
-                        continue
+
+                    if (code in 300..399) {
+                        val loc = (resp.header("Location") ?: "").trim()
+                        if (loc.isEmpty()) {
+                            lastErr = "Server lieferte unvollständige Weiterleitung (HTTP $code)."
+                            return@use
+                        }
+                        if (loc.startsWith("http://", ignoreCase = true)) {
+                            lastErr = "Server leitet unsicher auf HTTP um."
+                            return@use
+                        }
+                        val resolvedTarget = try {
+                            URL(URL(endpoint), loc).toString()
+                        } catch (_e: Exception) {
+                            ""
+                        }
+                        val targetOrigin = extractOrigin(resolvedTarget)
+                        if (targetOrigin == null || !targetOrigin.equals(origin, ignoreCase = true)) {
+                            lastErr = "Server leitet auf eine fremde Domain um."
+                            return@use
+                        }
+                        return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                     }
-                    return Pair(true, "Verbindung erfolgreich (HTTP $code)")
+                    if (code in 200..299) {
+                        var parsedServerTimeMs = 0L
+                        if (bodyPreview.trim().startsWith("{")) {
+                            try {
+                                val json = org.json.JSONObject(bodyPreview)
+                                parsedServerTimeMs = json.optLong("server_time_ms", 0L)
+                            } catch (_e: Exception) {}
+                        }
+                        if (parsedServerTimeMs <= 0L && headerDateMs > 0L) {
+                            parsedServerTimeMs = headerDateMs
+                        }
+                        if (parsedServerTimeMs > 0L) {
+                            TeleportAuthClient.recordServerTimeMs(parsedServerTimeMs, localNowMs)
+                        }
+                        return Pair(true, "Verbindung erfolgreich (HTTP $code)")
+                    }
+                    lastErr = "Server antwortete mit HTTP $code."
                 }
-                if (code in 200..299) {
-                    var parsedServerTimeMs = 0L
-                    if (bodyPreview.trim().startsWith("{")) {
-                        try {
-                            val json = org.json.JSONObject(bodyPreview)
-                            parsedServerTimeMs = json.optLong("server_time_ms", 0L)
-                        } catch (_e: Exception) {}
-                    }
-                    if (parsedServerTimeMs <= 0L && headerDateMs > 0L) {
-                        parsedServerTimeMs = headerDateMs
-                    }
-                    if (parsedServerTimeMs > 0L) {
-                        TeleportAuthClient.recordServerTimeMs(parsedServerTimeMs, localNowMs)
-                    }
-                    return Pair(true, "Verbindung erfolgreich (HTTP $code)")
-                }
-                lastErr = "Server antwortete mit HTTP $code."
             } catch (e: Exception) {
                 lastErr = e.localizedMessage ?: "TLS- oder Verbindungsfehler."
-            } finally {
-                try { conn?.disconnect() } catch (_e: Exception) {}
             }
         }
         return Pair(false, lastErr)

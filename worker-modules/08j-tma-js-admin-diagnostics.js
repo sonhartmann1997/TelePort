@@ -7537,6 +7537,8 @@
 
       let _tpV1ModalOpen = false;
       let _tpV1ModalTriggerEl = null;
+      let _tpV1DevicesRefreshReqSeq = 0;
+      let _tpV1ActionInFlight = false;
 
       async function openTeleportV1KeyringModalClient(initialTab = "devices", prefillPairCode = "") {
         const wasOpen = Boolean(_tpV1ModalOpen && document.getElementById("tpV1KeyringModalOverlay"));
@@ -7552,6 +7554,10 @@
         }
         _tpV1ModalOpen = true;
         const nextTab = prefillPairCode ? "pair_phone" : (initialTab || "devices");
+        if (nextTab !== "devices") {
+          _tpV1DevicesRefreshReqSeq++;
+          _tpV1ModalState.loading = false;
+        }
         if (nextTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           window.TelePortKeyring.stopNewDevicePairingPoll();
         }
@@ -7576,10 +7582,15 @@
 
       function switchTpV1KeyringTabClient(nextTab) {
         if (!_tpV1ModalOpen) return;
-        if (nextTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
+        const resolvedTab = nextTab || "devices";
+        if (resolvedTab !== "devices") {
+          _tpV1DevicesRefreshReqSeq++;
+          _tpV1ModalState.loading = false;
+        }
+        if (resolvedTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           window.TelePortKeyring.stopNewDevicePairingPoll();
         }
-        _tpV1ModalState.tab = nextTab || "devices";
+        _tpV1ModalState.tab = resolvedTab;
         _tpV1ModalState.statusMsg = "";
         renderTeleportV1KeyringModalDom({ focusKey: "tab:" + _tpV1ModalState.tab });
         if (_tpV1ModalState.tab === "devices") {
@@ -7591,6 +7602,12 @@
 
       function closeTeleportV1KeyringModalClient(restoreFocus = true) {
         _tpV1ModalOpen = false;
+        _tpV1DevicesRefreshReqSeq++;
+        _tpV1ModalState.loading = false;
+        _tpV1ModalState.exportedRecoveryCode = "";
+        _tpV1ModalState.phoneLookupResult = null;
+        _tpV1ModalState.tvPairingState = null;
+        _tpV1ModalState.statusMsg = "";
         if (window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           window.TelePortKeyring.stopNewDevicePairingPoll();
         }
@@ -7663,37 +7680,52 @@
 
       async function refreshTpV1MyDevicesClient() {
         if (!window.TelePortKeyring) return;
+        const reqSeq = ++_tpV1DevicesRefreshReqSeq;
         _tpV1ModalState.loading = true;
-        renderTeleportV1KeyringModalDom();
+        if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
+          renderTeleportV1KeyringModalDom();
+        }
         try {
           const res = await window.TelePortKeyring.listMyDevices();
+          if (reqSeq !== _tpV1DevicesRefreshReqSeq) return;
           _tpV1ModalState.myDevices = res.devices || [];
           _tpV1ModalState.maxDevices = res.max_devices || 4;
           _tpV1ModalState.remainingRevocations = res.remaining_revocations_30d ?? 2;
         } catch (err) {
-          _tpV1ModalState.statusMsg = "⚠️ " + (err?.message || "Geräte konnten nicht geladen werden.");
+          if (reqSeq !== _tpV1DevicesRefreshReqSeq) return;
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
+            _tpV1ModalState.statusMsg = "⚠️ " + (err?.message || "Geräte konnten nicht geladen werden.");
+          }
         } finally {
-          _tpV1ModalState.loading = false;
-          renderTeleportV1KeyringModalDom();
+          if (reqSeq === _tpV1DevicesRefreshReqSeq) {
+            _tpV1ModalState.loading = false;
+            if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
+              renderTeleportV1KeyringModalDom();
+            }
+          }
         }
       }
 
       async function removeTpV1DeviceClient(targetDeviceId) {
-        if (!window.TelePortKeyring || !targetDeviceId) return;
-        const ok = await showCustomConfirm(
-          "Dieses Gerät wirklich entfernen? (Maximal 4 aktive Geräte, maximal 2 Gerätewechsel pro 30 Tage)",
-          "🗑️ Gerät entfernen"
-        );
-        if (!ok) return;
+        if (!window.TelePortKeyring || !targetDeviceId || _tpV1ActionInFlight) return;
+        _tpV1ActionInFlight = true;
+        let busyActive = false;
         try {
+          const ok = await showCustomConfirm(
+            "Dieses Gerät wirklich entfernen? (Maximal 4 aktive Geräte, maximal 2 Gerätewechsel pro 30 Tage)",
+            "🗑️ Gerät entfernen"
+          );
+          if (!ok) return;
           setBusyState(true, "🗑️ Entferne Gerät...");
+          busyActive = true;
           const res = await window.TelePortKeyring.removeMyDevice(targetDeviceId);
           showHudToast("✅ " + res.message);
           await refreshTpV1MyDevicesClient();
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Gerät konnte nicht entfernt werden."));
         } finally {
-          setBusyState(false);
+          if (busyActive) setBusyState(false);
+          _tpV1ActionInFlight = false;
         }
       }
 
@@ -7704,6 +7736,7 @@
         renderTeleportV1KeyringModalDom();
         try {
           await window.TelePortKeyring.startNewDevicePairing((st) => {
+            if (!_tpV1ModalOpen) return;
             _tpV1ModalState.tvPairingState = st;
             if (st.status === "approved") {
               _tpV1ModalState.statusMsg = "✅ Gerät erfolgreich gekoppelt und Schlüssel im Hardware-Keyring gespeichert!";
@@ -7729,25 +7762,32 @@
       }
 
       async function runTpV1PhoneLookupClient(overrideInput = "") {
-        if (!window.TelePortKeyring) return;
+        if (!window.TelePortKeyring || _tpV1ActionInFlight) return;
         const inp = document.getElementById("tpV1PhonePairCodeInp");
         const rawVal = overrideInput || String(inp?.value || "").trim();
         if (!rawVal) {
           showHudToast("⚠️ Bitte 8-stelligen Code eingeben oder QR-Code scannen.");
           return;
         }
+        _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔍 Prüfe Gerätesignatur (TP_ENC_BIND) & berechne 5-stelligen SAS-Code...");
           const lookup = await window.TelePortKeyring.lookupPairingSessionFromPhone(rawVal);
+          if (!_tpV1ModalOpen) return;
           _tpV1ModalState.phoneLookupResult = lookup;
           _tpV1ModalState.statusMsg = "";
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalState.tab === "pair_phone") {
+            renderTeleportV1KeyringModalDom();
+          }
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Kopplungscode ungültig."));
-          _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplungscode ungültig.");
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "pair_phone") {
+            _tpV1ModalState.statusMsg = "⛔ " + (err?.message || "Kopplungscode ungültig.");
+            renderTeleportV1KeyringModalDom();
+          }
         } finally {
           setBusyState(false);
+          _tpV1ActionInFlight = false;
         }
       }
 
@@ -7767,57 +7807,72 @@
       }
 
       async function confirmTpV1SasAndCommitClient() {
-        if (!window.TelePortKeyring || !_tpV1ModalState.phoneLookupResult) return;
+        if (!window.TelePortKeyring || !_tpV1ModalState.phoneLookupResult || _tpV1ActionInFlight) return;
+        _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔐 Verschlüssele Live-App-Keys & User-Private-Key per X25519 für deinen Fernseher...");
           await window.TelePortKeyring.commitPairingSessionFromPhone(_tpV1ModalState.phoneLookupResult);
           _tpV1ModalState.phoneLookupResult = null;
-          _tpV1ModalState.statusMsg = "✅ Fernseher erfolgreich freigegeben! Alle Schlüssel wurden Ende-zu-Ende-verschlüsselt übertragen.";
           showHudToast("🎉 Fernseher erfolgreich verbunden!");
-          _tpV1ModalState.tab = "devices";
-          await refreshTpV1MyDevicesClient();
+          if (_tpV1ModalOpen) {
+            _tpV1ModalState.statusMsg = "✅ Fernseher erfolgreich freigegeben! Alle Schlüssel wurden Ende-zu-Ende-verschlüsselt übertragen.";
+            _tpV1ModalState.tab = "devices";
+            await refreshTpV1MyDevicesClient();
+          }
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Freigabe fehlgeschlagen."));
         } finally {
           setBusyState(false);
+          _tpV1ActionInFlight = false;
         }
       }
 
       async function exportTpV1RecoveryCodeClient() {
-        if (!window.TelePortKeyring) return;
+        if (!window.TelePortKeyring || _tpV1ActionInFlight) return;
         const passInp = document.getElementById("tpV1RecoveryPassInp");
         const cloudChk = document.getElementById("tpV1RecoveryCloudSyncChk");
         const pass = String(passInp?.value || "");
         const saveCloud = Boolean(cloudChk?.checked);
+        _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔐 Verschlüssele Schlüssel-Backup (PBKDF2 600.000 Iter. + AES-256-GCM)...");
           const code = await window.TelePortKeyring.exportEncryptedRecoveryCode(pass, saveCloud);
+          if (!_tpV1ModalOpen) return;
           _tpV1ModalState.exportedRecoveryCode = code;
           _tpV1ModalState.statusMsg = "✅ Recovery-Code erfolgreich erzeugt" + (saveCloud ? " & verschlüsselt in CloudStorage hinterlegt!" : "!");
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalState.tab === "recovery") {
+            renderTeleportV1KeyringModalDom();
+          }
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Export fehlgeschlagen."));
         } finally {
           setBusyState(false);
+          _tpV1ActionInFlight = false;
         }
       }
 
       async function importTpV1RecoveryCodeClient() {
-        if (!window.TelePortKeyring) return;
+        if (!window.TelePortKeyring || _tpV1ActionInFlight) return;
         const codeInp = document.getElementById("tpV1RecoveryImportCodeInp");
         const passInp = document.getElementById("tpV1RecoveryImportPassInp");
         const code = String(codeInp?.value || "").trim();
         const pass = String(passInp?.value || "");
+        _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔓 Entschlüssele & importiere Recovery-Backup in Hardware-SecureStorage...");
           const payload = await window.TelePortKeyring.importEncryptedRecoveryCode(code, pass);
-          _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ")!";
           showHudToast("🎉 Schlüssel-Backup erfolgreich wiederhergestellt!");
-          renderTeleportV1KeyringModalDom();
+          if (_tpV1ModalOpen) {
+            _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ")!";
+            if (_tpV1ModalState.tab === "recovery") {
+              renderTeleportV1KeyringModalDom();
+            }
+          }
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Import fehlgeschlagen."));
         } finally {
           setBusyState(false);
+          _tpV1ActionInFlight = false;
         }
       }
 
@@ -8068,10 +8123,24 @@
 
       let tmdbSyncActionInFlight = false;
 
+      function isTmdbSyncWorkerOfflineClient() {
+        return Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+      }
+
       async function startTmdbAuth() {
         if (tmdbSyncActionInFlight) return;
-        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
+        if (isTmdbSyncWorkerOfflineClient()) {
+          const msg = "📴 Offline / 0-Worker-Modus: TMDB-Konto-Sync erfordert eine aktive Worker-Verbindung.";
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+          return;
+        }
+        tmdbSyncActionInFlight = true;
         if (st) st.textContent = "⏳ Erstelle TMDB-Freigabelink...";
         try {
           const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_token" }) });
@@ -8101,7 +8170,7 @@
             state.pendingTmdbToken = r.requestToken;
             if (typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient() && tg && typeof tg.openLink === "function") tg.openLink(safeTmdbAuthUrl);
             else openExternalUrlSafe(safeTmdbAuthUrl);
-            await loadSettingsView();
+            await loadSettingsView(true);
             const st2 = document.getElementById("tmdbSyncStatus");
             if (st2) st2.textContent = "👉 Bitte im geöffneten TMDB-Fenster auf 'Approve / Zulassen' tippen und danach auf '✅ 2. Nach Freigabe hier bestätigen' klicken.";
           } else if (st) {
@@ -8117,8 +8186,14 @@
       }
       async function completeTmdbAuth() {
         if (tmdbSyncActionInFlight) return;
-        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
+        if (isTmdbSyncWorkerOfflineClient()) {
+          const msg = "📴 Offline / 0-Worker-Modus: TMDB-Konto-Sync erfordert eine aktive Worker-Verbindung.";
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+          return;
+        }
+        tmdbSyncActionInFlight = true;
         if (st) st.textContent = "⏳ Verbinde TMDB-Konto & synchronisiere Merkliste...";
         try {
           const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "create_session", requestToken: state.pendingTmdbToken }) });
@@ -8146,8 +8221,14 @@
       }
       async function runTmdbSyncNow() {
         if (tmdbSyncActionInFlight) return;
-        tmdbSyncActionInFlight = true;
         const st = document.getElementById("tmdbSyncStatus");
+        if (isTmdbSyncWorkerOfflineClient()) {
+          const msg = "📴 Offline / 0-Worker-Modus: TMDB-Konto-Sync erfordert eine aktive Worker-Verbindung.";
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+          return;
+        }
+        tmdbSyncActionInFlight = true;
         if (st) st.textContent = "⏳ Synchronisiere mit TMDB...";
         try {
           const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "sync_now" }) });
@@ -8172,6 +8253,13 @@
       }
       async function disconnectTmdbSync() {
         if (tmdbSyncActionInFlight) return;
+        if (isTmdbSyncWorkerOfflineClient()) {
+          const msg = "📴 Offline / 0-Worker-Modus: TMDB-Verbindung kann nur mit aktiver Worker-Verbindung getrennt werden.";
+          const st = document.getElementById("tmdbSyncStatus");
+          if (st) st.textContent = msg;
+          showHudToast(msg);
+          return;
+        }
         tmdbSyncActionInFlight = true;
         try {
           const r = await apiFetchJson(API_BASE + "/tmdb-sync", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ chatId, action: "disconnect" }) });

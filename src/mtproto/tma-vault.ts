@@ -6041,7 +6041,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
     .join(" · ");
   overlay.setAttribute("aria-label", headerTitle);
 
-  const isE2eEncrypted = source.stream_enc === "aes-256-ctr";
+  const isE2eEncrypted = source.stream_enc === "aes-256-ctr" || source.stream_enc === "aes-256-ctr-v2";
   const encBadgeHtml = isE2eEncrypted
     ? `<span style="flex-shrink:0;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)">🔐 E2E</span>`
     : `<span style="flex-shrink:0;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.18);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35)">🔓 Passthrough</span>`;
@@ -6070,6 +6070,20 @@ function openInAppWebStreamPlayerOverlay(payload: {
   const unmuteBtn = overlay.querySelector("#tpWebStreamUnmuteBtn") as HTMLButtonElement | null;
   const manualPlayOverlay = overlay.querySelector("#tpWebStreamManualPlayOverlay") as HTMLElement | null;
   const manualPlayBtn = overlay.querySelector("#tpWebStreamManualPlayBtn") as HTMLButtonElement | null;
+  if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") {
+    win.invalidateSpatialVisibleFocusablesCache();
+  }
+  if (typeof win.syncTelegramBackButtonClient === "function") {
+    win.syncTelegramBackButtonClient();
+  }
+  if (closeBtn && typeof win.jumpSpatialFocus === "function" && typeof win.shouldUseAutoSpatialFocusClient === "function" && win.shouldUseAutoSpatialFocusClient()) {
+    setTimeout(() => {
+      if (!overlay.isConnected || !win.shouldUseAutoSpatialFocusClient()) return;
+      if (manualPlayOverlay && manualPlayOverlay.style.display === "flex" && manualPlayBtn) return;
+      if (unmuteBtn && unmuteBtn.style.display === "inline-flex") return;
+      win.jumpSpatialFocus(closeBtn, false);
+    }, 30);
+  }
 
   let cleanedUp = false;
   let failoverTriggered = false;
@@ -6355,6 +6369,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
   const onKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === "Escape") {
       ev.preventDefault();
+      ev.stopPropagation();
       void closeAndCleanup(true);
     }
   };
@@ -6450,6 +6465,12 @@ function openInAppWebStreamPlayerOverlay(payload: {
     } catch (_e) {}
 
     overlay.remove();
+    if (typeof win.invalidateSpatialVisibleFocusablesCache === "function") {
+      win.invalidateSpatialVisibleFocusablesCache();
+    }
+    if (typeof win.syncTelegramBackButtonClient === "function") {
+      win.syncTelegramBackButtonClient();
+    }
     await unregisterStreamAndCleanupBotMessages(source.source_id).catch(() => {});
     if (shouldReleaseLock) {
       releaseSingleTabStreamLock();

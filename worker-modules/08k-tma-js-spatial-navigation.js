@@ -9180,6 +9180,15 @@
                 return;
               } catch (_e) {}
             }
+            const isZeroWorkerOrOfflineRelay = Boolean(
+              (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+              (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+              window._tpLastWorkerOffline
+            );
+            if (isZeroWorkerOrOfflineRelay) {
+              showHudToast("📴 Offline / 0-Worker-Modus: TV-Relay ohne aktive P2P-Verbindung nicht verfügbar.");
+              return;
+            }
             const r = await apiFetchJson(API_BASE + "/tv-sync/state", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -9253,7 +9262,9 @@
             document.getElementById("subModalOverlayRoot")?.firstElementChild ||
             document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
             document.getElementById("customDialogRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild
+            document.getElementById("lightboxRoot")?.firstElementChild ||
+            document.getElementById("tpWebStreamPlayerOverlay") ||
+            document.getElementById("tpV1KeyringModalOverlay")
           );
         }
 
@@ -9464,6 +9475,13 @@
           } else if (cmd === "back") {
             sendTvSyncPayloadFromPhone({ type: "remote:back" }, true);
           } else if (cmd === "search") {
+            if (document.getElementById("modalRoot")?.firstElementChild) {
+              if (typeof closeDetailModalForViewNavigationClient === "function") closeDetailModalForViewNavigationClient();
+              else if (typeof closeDetailModal === "function") closeDetailModal();
+            }
+            if (state && state.sidebarOpen && typeof closeFilterSidebar === "function") {
+              closeFilterSidebar(true);
+            }
             const inp = document.getElementById("searchInput");
             if (inp) {
               inp.focus();
@@ -9480,7 +9498,13 @@
         function renderSofaRemoteDock() {
           let dock = document.getElementById("tvSofaRemoteDock");
           if (!phoneControllingTvId) {
-            if (dock) { dock.classList.remove("is-visible"); dock.innerHTML = ""; }
+            if (dock) {
+              dock.classList.remove("is-visible");
+              dock.innerHTML = "";
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+                invalidateSpatialVisibleFocusablesCache();
+              }
+            }
             return;
           }
           if (!dock) {
@@ -9497,6 +9521,9 @@
               '<button type="button" class="tv-sofa-btn" onclick="toggleSofaDockCollapsedClient()" title="TV-Fernbedienung ausklappen">' +
                 '<span class="tv-sync-dot' + dotCls + '"></span> 📺 ' + esc(phoneControllingTvLabel) + ' ▲' +
               '</button>';
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
             return;
           }
           dock.innerHTML =
@@ -9511,6 +9538,9 @@
               '<button type="button" class="tv-sofa-btn" onclick="toggleSofaDockCollapsedClient()" title="Dock minimieren">▼</button>' +
               '<button type="button" class="tv-sofa-btn is-danger" onclick="stopPhoneTvControlClient(false)" title="TV-Steuerung trennen">✖</button>' +
             '</div>';
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
         }
 
         function getTvSyncSidebarBadgeTextClient() {

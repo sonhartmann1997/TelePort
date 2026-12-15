@@ -1,12 +1,14 @@
 package com.teleport.app
 
-import org.bouncycastle.math.ec.rfc7748.X25519
-import org.bouncycastle.math.ec.rfc8032.Ed25519
+import com.google.crypto.tink.subtle.Ed25519Sign
+import com.google.crypto.tink.subtle.X25519
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.zip.DataFormatException
 import java.util.zip.Deflater
 import java.util.zip.Inflater
 import javax.crypto.Cipher
@@ -18,9 +20,9 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Teleport V1 – Canonical Cryptography Implementation (100% Byte-compatible with docs/CONTRACT.md).
  *
- * Uses BouncyCastle low-level RFC 7748 (X25519) & RFC 8032 (Ed25519) primitives so that
- * Fire OS 6 (Android 7.1 / API 25) and Fire OS 7 (Android 9 / API 28) never fail with
- * NoSuchAlgorithmException on KeyPairGenerator.getInstance("X25519" / "Ed25519").
+ * Uses Google Tink (`tink-android`) for RFC 7748 (X25519) & RFC 8032 (Ed25519) raw 32-byte keys
+ * and Android/JVM Conscrypt (never BouncyCastle) for symmetric AES/SHA-256/HMAC primitives so that
+ * Fire OS 6 (Android 7.1 / API 25) and Fire OS 7/8 never fail with NoSuchAlgorithmException.
  */
 object TeleportCrypto {
 
@@ -32,6 +34,7 @@ object TeleportCrypto {
     const val GCM_PADDING_BLOCK_BYTES = 256
     const val MAX_INFLATE_BYTES = 16 * 1024 * 1024 // 16 MB safety guard
     const val KEY_BYTES_256 = 32
+    const val ED25519_SIG_BYTES = 64
     const val CTR_BLOCK_BYTES = 16
     const val SAS_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     const val SAS_LENGTH = 5
@@ -40,19 +43,71 @@ object TeleportCrypto {
     private val TWO_POW_128: BigInteger = BigInteger.ONE.shiftLeft(128)
     private val secureRandom = SecureRandom()
 
-    data class KeyPairBytes(
+    private fun newSha256(): MessageDigest {
+        val prov = TeleportCryptoV2.resolveSymmetricProvider()
+        val md = if (prov != null) MessageDigest.getInstance("SHA-256", prov) else MessageDigest.getInstance("SHA-256")
+        check(md.provider.name != "BC") { "Forbidden BouncyCastle provider for SHA-256" }
+        return md
+    }
+
+    private fun newHmacSha256(): Mac {
+        val prov = TeleportCryptoV2.resolveSymmetricProvider()
+        val mac = if (prov != null) Mac.getInstance("HmacSHA256", prov) else Mac.getInstance("HmacSHA256")
+        check(mac.provider.name != "BC") { "Forbidden BouncyCastle provider for HmacSHA256" }
+        return mac
+    }
+
+    private fun newAesCipher(transformation: String): Cipher {
+        val prov = TeleportCryptoV2.resolveSymmetricProvider()
+        val cipher = if (prov != null) Cipher.getInstance(transformation, prov) else Cipher.getInstance(transformation)
+        check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for $transformation" }
+        return cipher
+    }
+
+    class KeyPairBytes(
         val privateKey: ByteArray,
         val publicKey: ByteArray
     ) {
         val publicKeyB64u: String get() = encodeBase64Url(publicKey)
+
+        fun zeroizePrivateKey() {
+            Arrays.fill(privateKey, 0.toByte())
+        }
+
+        override fun toString(): String = "KeyPairBytes[pub=$publicKeyB64u, priv=REDACTED]"
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is KeyPairBytes) return false
+            return MessageDigest.isEqual(privateKey, other.privateKey) &&
+                MessageDigest.isEqual(publicKey, other.publicKey)
+        }
+
+        override fun hashCode(): Int = 31 * Arrays.hashCode(privateKey) + Arrays.hashCode(publicKey)
     }
 
-    data class StreamKeyIv(
+    class StreamKeyIv(
         val streamKey: ByteArray,
         val streamIv: ByteArray
     ) {
         val streamKeyB64u: String get() = encodeBase64Url(streamKey)
         val streamIvB64u: String get() = encodeBase64Url(streamIv)
+
+        fun zeroize() {
+            Arrays.fill(streamKey, 0.toByte())
+            Arrays.fill(streamIv, 0.toByte())
+        }
+
+        override fun toString(): String = "StreamKeyIv[REDACTED]"
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is StreamKeyIv) return false
+            return MessageDigest.isEqual(streamKey, other.streamKey) &&
+                MessageDigest.isEqual(streamIv, other.streamIv)
+        }
+
+        override fun hashCode(): Int = 31 * Arrays.hashCode(streamKey) + Arrays.hashCode(streamIv)
     }
 
     data class CtrSeekParams(
@@ -178,7 +233,7 @@ object TeleportCrypto {
         val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
         val prk = hmacSha256(actualSalt, ikm)
         try {
-            val mac = Mac.getInstance("HmacSHA256")
+            val mac = newHmacSha256()
             mac.init(SecretKeySpec(prk, "HmacSHA256"))
             val result = ByteArray(length)
             var prev = ByteArray(0)
@@ -207,13 +262,13 @@ object TeleportCrypto {
     }
 
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
+        val mac = newHmacSha256()
         mac.init(SecretKeySpec(key, "HmacSHA256"))
         return mac.doFinal(data)
     }
 
     fun sha256(data: ByteArray): ByteArray {
-        return MessageDigest.getInstance("SHA-256").digest(data)
+        return newSha256().digest(data)
     }
 
     fun sha256Hex(data: ByteArray): String {
@@ -250,26 +305,50 @@ object TeleportCrypto {
         require(offset >= 0 && length >= 0 && offset + length <= deflated.size) {
             "Invalid deflate slice bounds"
         }
+        if (length == 0) {
+            throw IllegalArgumentException("Empty raw-deflate stream")
+        }
         val inflater = Inflater(true) // nowrap = true (RFC 1951 raw)
         val buffer = ByteArray(4096)
         try {
             inflater.setInput(deflated, offset, length)
-            val out = ByteArrayOutputStream(maxOf(128, length * 2))
+            val out = ByteArrayOutputStream(maxOf(128, minOf(length * 2, 65536)))
             var totalBytes = 0
+            var dummyFed = false
             while (!inflater.finished()) {
-                val count = inflater.inflate(buffer)
+                val count = try {
+                    inflater.inflate(buffer)
+                } catch (e: DataFormatException) {
+                    throw IllegalArgumentException("Corrupt raw-deflate stream", e)
+                }
                 if (count > 0) {
-                    totalBytes += count
-                    if (totalBytes > MAX_INFLATE_BYTES) {
+                    if (count > MAX_INFLATE_BYTES - totalBytes) {
                         throw SecurityException("Inflated payload exceeds maximum allowed size ($MAX_INFLATE_BYTES bytes)")
                     }
+                    totalBytes += count
                     out.write(buffer, 0, count)
-                } else if (inflater.needsInput() || inflater.needsDictionary()) {
-                    break
+                } else {
+                    if (inflater.needsDictionary()) {
+                        throw IllegalArgumentException("Unexpected deflate dictionary requirement")
+                    }
+                    if (inflater.needsInput()) {
+                        // Android API 25 (Fire OS 6) zlib Inflater(nowrap=true) may require 1 dummy byte at EOF.
+                        // If the stream was actually truncated, zlib consumes the dummy byte (remaining == 0) -> rejected below.
+                        if (!dummyFed) {
+                            dummyFed = true
+                            inflater.setInput(byteArrayOf(0))
+                        } else {
+                            throw IllegalArgumentException("Truncated or invalid raw-deflate stream")
+                        }
+                    }
                 }
             }
-            if (!inflater.finished()) {
-                throw IllegalArgumentException("Truncated or invalid raw-deflate stream")
+            if (dummyFed) {
+                if (inflater.remaining != 1) {
+                    throw IllegalArgumentException("Truncated or invalid raw-deflate stream")
+                }
+            } else if (inflater.remaining != 0) {
+                throw IllegalArgumentException("Trailing bytes after raw-deflate stream")
             }
             return out.toByteArray()
         } finally {
@@ -367,7 +446,7 @@ object TeleportCrypto {
         val paddedFrame = packDeflated256Block(plaintextBytes)
         val subkey = hkdfSha256(ikm = masterKey, salt = salt, info = aadBytes, length = KEY_BYTES_256)
         try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = newAesCipher("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(subkey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(aadBytes)
             val cipherWithTag = cipher.doFinal(paddedFrame)
@@ -419,7 +498,7 @@ object TeleportCrypto {
 
         val subkey = hkdfSha256(ikm = masterKey, salt = salt, info = aadBytes, length = KEY_BYTES_256)
         try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = newAesCipher("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(subkey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(aadBytes)
             val paddedFrame = cipher.doFinal(cipherWithTag)
@@ -434,29 +513,22 @@ object TeleportCrypto {
     }
 
     // =========================================================================
-    // 4. BouncyCastle Low-Level Ed25519 & X25519 (Fire OS 6/7 Safe) (§5.1 - §5.3)
+    // 4. Google Tink Ed25519 & X25519 (Fire OS 6/7/8 Safe, Raw 32-Byte Keys) (§5.1 - §5.3)
     // =========================================================================
 
     fun generateEd25519KeyPair(): KeyPairBytes {
-        val priv = ByteArray(Ed25519.SECRET_KEY_SIZE)
-        Ed25519.generatePrivateKey(secureRandom, priv)
-        val pub = ByteArray(Ed25519.PUBLIC_KEY_SIZE)
-        Ed25519.generatePublicKey(priv, 0, pub, 0)
-        return KeyPairBytes(privateKey = priv, publicKey = pub)
+        val kp = Ed25519Sign.KeyPair.newKeyPair()
+        return KeyPairBytes(privateKey = kp.privateKey, publicKey = kp.publicKey)
     }
 
     fun deriveEd25519PublicKey(privateKey32: ByteArray): ByteArray {
-        require(privateKey32.size == Ed25519.SECRET_KEY_SIZE) { "Ed25519 private key must be 32 bytes" }
-        val pub = ByteArray(Ed25519.PUBLIC_KEY_SIZE)
-        Ed25519.generatePublicKey(privateKey32, 0, pub, 0)
-        return pub
+        require(privateKey32.size == KEY_BYTES_256) { "Ed25519 private key must be 32 bytes" }
+        return Ed25519Sign.KeyPair.newKeyPairFromSeed(privateKey32).publicKey
     }
 
     fun signEd25519(privateKey32: ByteArray, message: ByteArray): ByteArray {
-        require(privateKey32.size == Ed25519.SECRET_KEY_SIZE) { "Ed25519 private key must be 32 bytes" }
-        val sig = ByteArray(Ed25519.SIGNATURE_SIZE)
-        Ed25519.sign(privateKey32, 0, message, 0, message.size, sig, 0)
-        return sig
+        require(privateKey32.size == KEY_BYTES_256) { "Ed25519 private key must be 32 bytes" }
+        return Ed25519Sign(privateKey32).sign(message)
     }
 
     fun signEd25519B64u(privateKey32: ByteArray, message: ByteArray): String {
@@ -464,11 +536,12 @@ object TeleportCrypto {
     }
 
     fun verifyEd25519(publicKey32: ByteArray, message: ByteArray, signature64: ByteArray): Boolean {
-        if (publicKey32.size != Ed25519.PUBLIC_KEY_SIZE || signature64.size != Ed25519.SIGNATURE_SIZE) {
+        if (publicKey32.size != KEY_BYTES_256 || signature64.size != ED25519_SIG_BYTES) {
             return false
         }
         return try {
-            Ed25519.verify(signature64, 0, publicKey32, 0, message, 0, message.size)
+            val pubB64u = encodeBase64Url(publicKey32)
+            TeleportCryptoV2.ed25519VerifyRaw(pubB64u, signature64, message)
         } catch (_e: Exception) {
             false
         }
@@ -505,18 +578,14 @@ object TeleportCrypto {
     }
 
     fun generateX25519KeyPair(): KeyPairBytes {
-        val priv = ByteArray(X25519.SCALAR_SIZE)
-        X25519.generatePrivateKey(secureRandom, priv)
-        val pub = ByteArray(X25519.POINT_SIZE)
-        X25519.generatePublicKey(priv, 0, pub, 0)
+        val priv = X25519.generatePrivateKey()
+        val pub = X25519.publicFromPrivate(priv)
         return KeyPairBytes(privateKey = priv, publicKey = pub)
     }
 
     fun deriveX25519PublicKey(privateKey32: ByteArray): ByteArray {
-        require(privateKey32.size == X25519.SCALAR_SIZE) { "X25519 private key must be 32 bytes" }
-        val pub = ByteArray(X25519.POINT_SIZE)
-        X25519.generatePublicKey(privateKey32, 0, pub, 0)
-        return pub
+        require(privateKey32.size == KEY_BYTES_256) { "X25519 private key must be 32 bytes" }
+        return X25519.publicFromPrivate(privateKey32)
     }
 
     /**
@@ -524,15 +593,18 @@ object TeleportCrypto {
      * (RFC 7748 §6.1 small-subgroup / low-order point protection).
      */
     fun calculateX25519SharedSecret(myPrivateKey32: ByteArray, peerPublicKey32: ByteArray): ByteArray {
-        require(myPrivateKey32.size == X25519.SCALAR_SIZE) { "X25519 private key must be 32 bytes" }
-        require(peerPublicKey32.size == X25519.POINT_SIZE) { "X25519 peer public key must be 32 bytes" }
-        val shared = ByteArray(X25519.POINT_SIZE)
-        val nonZeroFromBc = X25519.calculateAgreement(myPrivateKey32, 0, peerPublicKey32, 0, shared, 0)
+        require(myPrivateKey32.size == KEY_BYTES_256) { "X25519 private key must be 32 bytes" }
+        require(peerPublicKey32.size == KEY_BYTES_256) { "X25519 peer public key must be 32 bytes" }
+        val shared = try {
+            X25519.computeSharedSecret(myPrivateKey32, peerPublicKey32)
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("Rejected all-zero X25519 shared secret (RFC 7748 §6.1 small-subgroup protection)", e)
+        }
         var orAccumulator = 0
         for (b in shared) {
             orAccumulator = orAccumulator or (b.toInt() and 0xFF)
         }
-        if (!nonZeroFromBc || orAccumulator == 0) {
+        if (orAccumulator == 0) {
             Arrays.fill(shared, 0.toByte())
             throw SecurityException("Rejected all-zero X25519 shared secret (RFC 7748 §6.1 small-subgroup protection)")
         }
@@ -554,17 +626,13 @@ object TeleportCrypto {
         customGcmNonce12: ByteArray? = null
     ): String {
         require(rawKeyToWrap.isNotEmpty()) { "rawKeyToWrap must not be empty" }
-        require(recipientEncPubKey32.size == X25519.POINT_SIZE) { "recipientEncPubKey32 must be 32 bytes" }
+        require(recipientEncPubKey32.size == KEY_BYTES_256) { "recipientEncPubKey32 must be 32 bytes" }
 
-        val ephPriv = customEphemeralPriv32?.copyOf() ?: run {
-            val priv = ByteArray(X25519.SCALAR_SIZE)
-            X25519.generatePrivateKey(secureRandom, priv)
-            priv
-        }
+        val ephPriv = customEphemeralPriv32?.copyOf() ?: X25519.generatePrivateKey()
         var ikm: ByteArray? = null
         var wrapKey: ByteArray? = null
         try {
-            require(ephPriv.size == X25519.SCALAR_SIZE) { "Ephemeral private key must be 32 bytes" }
+            require(ephPriv.size == KEY_BYTES_256) { "Ephemeral private key must be 32 bytes" }
             val ephPub = deriveX25519PublicKey(ephPriv)
             val hkdfSalt = customHkdfSalt16 ?: randomBytes(GCM_SALT_BYTES)
             val gcmNonce = customGcmNonce12 ?: randomBytes(GCM_IV_BYTES)
@@ -577,21 +645,21 @@ object TeleportCrypto {
             val derivedWrapKey = hkdfSha256(ikm = shared, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
             wrapKey = derivedWrapKey
 
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = newAesCipher("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
             cipher.updateAAD(info)
             val cipherWithTag = cipher.doFinal(rawKeyToWrap)
 
-            val envelope = ByteArray(1 + X25519.POINT_SIZE + GCM_SALT_BYTES + GCM_IV_BYTES + cipherWithTag.size)
+            val envelope = ByteArray(1 + KEY_BYTES_256 + GCM_SALT_BYTES + GCM_IV_BYTES + cipherWithTag.size)
             envelope[0] = ENVELOPE_VERSION_V1
-            System.arraycopy(ephPub, 0, envelope, 1, X25519.POINT_SIZE)
-            System.arraycopy(hkdfSalt, 0, envelope, 1 + X25519.POINT_SIZE, GCM_SALT_BYTES)
-            System.arraycopy(gcmNonce, 0, envelope, 1 + X25519.POINT_SIZE + GCM_SALT_BYTES, GCM_IV_BYTES)
+            System.arraycopy(ephPub, 0, envelope, 1, KEY_BYTES_256)
+            System.arraycopy(hkdfSalt, 0, envelope, 1 + KEY_BYTES_256, GCM_SALT_BYTES)
+            System.arraycopy(gcmNonce, 0, envelope, 1 + KEY_BYTES_256 + GCM_SALT_BYTES, GCM_IV_BYTES)
             System.arraycopy(
                 cipherWithTag,
                 0,
                 envelope,
-                1 + X25519.POINT_SIZE + GCM_SALT_BYTES + GCM_IV_BYTES,
+                1 + KEY_BYTES_256 + GCM_SALT_BYTES + GCM_IV_BYTES,
                 cipherWithTag.size
             )
             return encodeBase64Url(envelope)
@@ -612,9 +680,9 @@ object TeleportCrypto {
         deviceId: String,
         keySlot: String
     ): ByteArray {
-        require(myEncPrivateKey32.size == X25519.SCALAR_SIZE) { "myEncPrivateKey32 must be 32 bytes" }
+        require(myEncPrivateKey32.size == KEY_BYTES_256) { "myEncPrivateKey32 must be 32 bytes" }
         val envelope = decodeBase64Url(wrappedEnvelopeB64u)
-        val headerLen = 1 + X25519.POINT_SIZE + GCM_SALT_BYTES + GCM_IV_BYTES
+        val headerLen = 1 + KEY_BYTES_256 + GCM_SALT_BYTES + GCM_IV_BYTES
         require(envelope.size > headerLen + GCM_TAG_BYTES) {
             "Wrapped key envelope too short (${envelope.size} bytes)"
         }
@@ -622,9 +690,9 @@ object TeleportCrypto {
             "Unsupported wrapped key version: 0x${String.format("%02x", envelope[0])}"
         }
 
-        val ephPub = envelope.copyOfRange(1, 1 + X25519.POINT_SIZE)
-        val hkdfSalt = envelope.copyOfRange(1 + X25519.POINT_SIZE, 1 + X25519.POINT_SIZE + GCM_SALT_BYTES)
-        val gcmNonce = envelope.copyOfRange(1 + X25519.POINT_SIZE + GCM_SALT_BYTES, headerLen)
+        val ephPub = envelope.copyOfRange(1, 1 + KEY_BYTES_256)
+        val hkdfSalt = envelope.copyOfRange(1 + KEY_BYTES_256, 1 + KEY_BYTES_256 + GCM_SALT_BYTES)
+        val gcmNonce = envelope.copyOfRange(1 + KEY_BYTES_256 + GCM_SALT_BYTES, headerLen)
         val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
 
         val ikm = calculateX25519SharedSecret(myEncPrivateKey32, ephPub)
@@ -633,7 +701,7 @@ object TeleportCrypto {
             val info = buildKeyWrapInfo(userHash, deviceId, keySlot)
             val derivedWrapKey = hkdfSha256(ikm = ikm, salt = hkdfSalt, info = info, length = KEY_BYTES_256)
             wrapKey = derivedWrapKey
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = newAesCipher("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, gcmNonce))
             cipher.updateAAD(info)
             return cipher.doFinal(cipherWithTag)
@@ -750,7 +818,7 @@ object TeleportCrypto {
     ): ByteArray {
         require(streamKey.size == KEY_BYTES_256) { "streamKey must be 32 bytes" }
         val seek = computeCtrSeekParams(streamIv, offset)
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val cipher = newAesCipher("AES/CTR/NoPadding")
         cipher.init(
             Cipher.ENCRYPT_MODE,
             SecretKeySpec(streamKey, "AES"),
@@ -787,7 +855,7 @@ object TeleportCrypto {
         require(bytesFromAlignedOffset.size >= seek.intraBlockSkip) {
             "bytesFromAlignedOffset (${bytesFromAlignedOffset.size}) shorter than intraBlockSkip (${seek.intraBlockSkip})"
         }
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val cipher = newAesCipher("AES/CTR/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
             SecretKeySpec(streamKey, "AES"),

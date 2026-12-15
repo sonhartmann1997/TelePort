@@ -1,6 +1,7 @@
 package com.teleport.app
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -8,6 +9,9 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.util.Arrays
 import java.util.UUID
@@ -68,6 +72,54 @@ class TeleportKeystoreVault(context: Context) {
             if (clean.length < 10) return ""
             return "${clean.take(4)}••••••••••••••••••••••••${clean.takeLast(4)}"
         }
+
+        /**
+         * Strictly atomic file persistence (`tmp -> fsync -> atomic rename`).
+         * Never falls back to direct in-place truncation/overwrite of `target`, preventing
+         * corrupted/empty files on Fire TV power loss (Steckerziehen).
+         */
+        @Throws(IOException::class)
+        internal fun atomicWriteBytes(target: File, tmp: File, bytes: ByteArray) {
+            target.parentFile?.let { parent ->
+                if (!parent.exists()) {
+                    parent.mkdirs()
+                }
+            }
+            var moved = false
+            try {
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.fd.sync()
+                }
+                if (tmp.renameTo(target)) {
+                    moved = true
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE
+                        )
+                        moved = true
+                    } catch (_atomicUnsupported: Exception) {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                        moved = true
+                    }
+                }
+                if (!moved) {
+                    throw IOException("Atomic rename failed for ${target.name}")
+                }
+            } finally {
+                if (!moved && tmp.exists()) {
+                    tmp.delete()
+                }
+            }
+        }
     }
 
     enum class TdLibCredentialSource(val wireName: String) {
@@ -81,7 +133,7 @@ class TeleportKeystoreVault(context: Context) {
         val source: TdLibCredentialSource
     )
 
-    data class DeviceIdentity(
+    class DeviceIdentity(
         val deviceId: String,
         val ed25519PrivateKey: ByteArray,
         val ed25519PublicKey: ByteArray,
@@ -95,6 +147,8 @@ class TeleportKeystoreVault(context: Context) {
             Arrays.fill(ed25519PrivateKey, 0.toByte())
             Arrays.fill(x25519PrivateKey, 0.toByte())
         }
+
+        override fun toString(): String = "DeviceIdentity[deviceId=$deviceId, keys=REDACTED]"
     }
 
     data class TofuVaultConfig(
@@ -104,7 +158,7 @@ class TeleportKeystoreVault(context: Context) {
         val apiHash: String?
     )
 
-    data class VaultSnapshot(
+    class VaultSnapshot(
         val deviceId: String,
         val ed25519PrivateKey: ByteArray,
         val ed25519PublicKey: ByteArray,
@@ -127,12 +181,55 @@ class TeleportKeystoreVault(context: Context) {
         val apiId: Int? get() = serverApiId
         val apiHash: String? get() = serverApiHash
 
+        internal fun copy(
+            deviceId: String = this.deviceId,
+            ed25519PrivateKey: ByteArray = this.ed25519PrivateKey,
+            ed25519PublicKey: ByteArray = this.ed25519PublicKey,
+            x25519PrivateKey: ByteArray = this.x25519PrivateKey,
+            x25519PublicKey: ByteArray = this.x25519PublicKey,
+            liveAppKeys: Map<Int, ByteArray> = this.liveAppKeys,
+            currentKeyVersion: Int = this.currentKeyVersion,
+            highestSeenKeyVersion: Int = this.highestSeenKeyVersion,
+            userPrivateKey: ByteArray? = this.userPrivateKey,
+            sessionToken: String? = this.sessionToken,
+            userHash: String? = this.userHash,
+            adminEd25519PubkeyB64u: String? = this.adminEd25519PubkeyB64u,
+            beaconChatId: String? = this.beaconChatId,
+            serverApiId: Int? = this.serverApiId,
+            serverApiHash: String? = this.serverApiHash,
+            customApiId: Int? = this.customApiId,
+            customApiHash: String? = this.customApiHash,
+            dbEpochId: String? = this.dbEpochId
+        ): VaultSnapshot = VaultSnapshot(
+            deviceId = deviceId,
+            ed25519PrivateKey = ed25519PrivateKey,
+            ed25519PublicKey = ed25519PublicKey,
+            x25519PrivateKey = x25519PrivateKey,
+            x25519PublicKey = x25519PublicKey,
+            liveAppKeys = liveAppKeys,
+            currentKeyVersion = currentKeyVersion,
+            highestSeenKeyVersion = highestSeenKeyVersion,
+            userPrivateKey = userPrivateKey,
+            sessionToken = sessionToken,
+            userHash = userHash,
+            adminEd25519PubkeyB64u = adminEd25519PubkeyB64u,
+            beaconChatId = beaconChatId,
+            serverApiId = serverApiId,
+            serverApiHash = serverApiHash,
+            customApiId = customApiId,
+            customApiHash = customApiHash,
+            dbEpochId = dbEpochId
+        )
+
         fun zeroizeSensitiveCopies() {
             Arrays.fill(ed25519PrivateKey, 0.toByte())
             Arrays.fill(x25519PrivateKey, 0.toByte())
             liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
             userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
         }
+
+        override fun toString(): String =
+            "VaultSnapshot[deviceId=$deviceId, kv=$currentKeyVersion, secrets=REDACTED]"
     }
 
     private val appContext = context.applicationContext
@@ -776,17 +873,7 @@ class TeleportKeystoreVault(context: Context) {
         }
         val tmp = vaultTmpFile()
         val target = vaultFile()
-        FileOutputStream(tmp).use { fos ->
-            fos.write(encrypted)
-            fos.fd.sync()
-        }
-        if (!tmp.renameTo(target)) {
-            FileOutputStream(target).use { fos ->
-                fos.write(encrypted)
-                fos.fd.sync()
-            }
-            tmp.delete()
-        }
+        atomicWriteBytes(target = target, tmp = tmp, bytes = encrypted)
         cachedSnapshot = snapshot
     }
 
