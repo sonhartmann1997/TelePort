@@ -51,6 +51,8 @@ const tpV14RevocationCache = new Map(); // deviceId -> { revoked: boolean, expir
 const tpV14RevocationInflight = new Map(); // deviceId -> Promise<boolean>
 const tpV14SlabDeliveryInflightMap = new Map();
 const tpV14SchemaCapabilitiesMap = new WeakMap(); // rawDb -> { hasSlabDeliveryPk: boolean, ready: true }
+let tpV14AdditiveSchemaPromise = null;
+let tpV14AdditiveSchemaPromiseDb = null;
 
 function tpV14IsValidSafeId(raw) {
   return TP_V14_SAFE_ID_RE.test(String(raw ?? "").trim());
@@ -241,23 +243,109 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
   if (!rawDb) return { hasSlabDeliveryPk: false, ready: false };
   const cached = tpV14SchemaCapabilitiesMap.get(rawDb);
   if (cached && cached.ready) return cached;
+  if (tpV14AdditiveSchemaPromise && tpV14AdditiveSchemaPromiseDb === rawDb) {
+    return await tpV14AdditiveSchemaPromise;
+  }
 
-  let hasSlabDeliveryPk = false;
-  try {
-    const colsRes = await rawDb.prepare("PRAGMA table_info(active_delivery_chunks)").all();
-    const colNames = new Set((colsRes?.results || []).map((c) => String(c.name || "")));
-    hasSlabDeliveryPk = colNames.has("slab_id");
-  } catch {}
+  const runPromise = (async () => {
+    const inspectTables = [
+      "active_delivery_chunks",
+      "allowed_users",
+      "pairing_sessions",
+      "system_meta",
+      "storage_channels",
+    ];
+    const inspectStmts = [
+      rawDb.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
+      ...inspectTables.map((tbl) => rawDb.prepare(`SELECT name FROM pragma_table_info('${tbl}')`)),
+    ];
 
-  const createTableStmts = [
-    `CREATE TABLE IF NOT EXISTS device_revocations (
+    let inspectResults = null;
+    if (typeof rawDb.batch === "function") {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const batchOut = await rawDb.batch(inspectStmts);
+        if (
+          Array.isArray(batchOut) &&
+          batchOut.length === inspectStmts.length &&
+          Array.isArray(batchOut[0]?.results)
+        ) {
+          inspectResults = batchOut;
+        }
+      } catch {}
+    }
+
+    const existingObjects = new Set();
+    const tableSqlMap = new Map();
+    const tableColsMap = new Map();
+
+    if (inspectResults) {
+      for (const row of inspectResults[0]?.results || []) {
+        if (row?.name) {
+          const objName = String(row.name);
+          existingObjects.add(objName);
+          if (row.type === "table" && row.sql) {
+            tableSqlMap.set(objName, String(row.sql));
+          }
+        }
+      }
+      for (let i = 0; i < inspectTables.length; i++) {
+        const res = inspectResults[i + 1];
+        if (Array.isArray(res?.results) && res.results.length > 0) {
+          tableColsMap.set(
+            inspectTables[i],
+            new Set(res.results.map((c) => String(c?.name || "").toLowerCase()))
+          );
+        }
+      }
+    } else {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const masterRes = await rawDb
+        .prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')")
+        .all();
+      for (const row of masterRes?.results || []) {
+        if (row?.name) {
+          const objName = String(row.name);
+          existingObjects.add(objName);
+          if (row.type === "table" && row.sql) {
+            tableSqlMap.set(objName, String(row.sql));
+          }
+        }
+      }
+      for (const tbl of inspectTables) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const colsRes = await rawDb.prepare(`PRAGMA table_info(${tbl})`).all();
+        if (Array.isArray(colsRes?.results) && colsRes.results.length > 0) {
+          tableColsMap.set(
+            tbl,
+            new Set(colsRes.results.map((c) => String(c?.name || "").toLowerCase()))
+          );
+        }
+      }
+    }
+
+    const hasSlabDeliveryPk = Boolean(tableColsMap.get("active_delivery_chunks")?.has("slab_id"));
+
+    const createTableDefs = [
+      [
+        "device_revocations",
+        null,
+        `CREATE TABLE IF NOT EXISTS device_revocations (
       device_id TEXT PRIMARY KEY,
       user_hash TEXT NOT NULL,
       revoked_by_seq INTEGER NOT NULL CHECK (revoked_by_seq >= 0),
       revoked_at INTEGER NOT NULL
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_device_revocations_user ON device_revocations (user_hash, device_id)`,
-    `CREATE TABLE IF NOT EXISTS slabs (
+      ],
+      [
+        "idx_device_revocations_user",
+        null,
+        `CREATE INDEX IF NOT EXISTS idx_device_revocations_user ON device_revocations (user_hash, device_id)`,
+      ],
+      [
+        "slabs",
+        null,
+        `CREATE TABLE IF NOT EXISTS slabs (
       slab_id TEXT PRIMARY KEY CHECK (length(slab_id) = 32 AND slab_id NOT GLOB '*[^0-9a-f]*'),
       role TEXT NOT NULL DEFAULT 'data' CHECK (role IN ('data', 'parity')),
       channel_id TEXT NOT NULL,
@@ -275,39 +363,129 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       CHECK ((role = 'data' AND stripe_pos BETWEEN 0 AND 3) OR (role = 'parity' AND stripe_pos = 4 AND length(stripe_id) > 0)),
       UNIQUE (channel_id, bot_api_message_id)
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_media_sources_revision ON media_sources (revision_id, media_id, season, episode, key_version, is_deleted)`,
-  ];
+      ],
+      [
+        "idx_media_sources_revision",
+        "media_sources",
+        `CREATE INDEX IF NOT EXISTS idx_media_sources_revision ON media_sources (revision_id, media_id, season, episode, key_version, is_deleted)`,
+      ],
+    ];
 
-  for (const sql of createTableStmts) {
-    try {
-      await rawDb.prepare(sql).run();
-    } catch {}
-  }
+    const missingCreateStmts = [];
+    for (const [objName, requiredTable, sql] of createTableDefs) {
+      if (existingObjects.has(objName)) continue;
+      if (requiredTable && !existingObjects.has(requiredTable)) continue;
+      missingCreateStmts.push(rawDb.prepare(sql));
+    }
+    if (missingCreateStmts.length > 0) {
+      if (typeof rawDb.batch === "function") {
+        await tpV1RunD1BatchWithRetry(rawDb, missingCreateStmts);
+      } else {
+        for (const stmt of missingCreateStmts) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          await stmt.run();
+        }
+      }
+    }
 
-  const additiveAlters = [
-    "ALTER TABLE allowed_users ADD COLUMN started_bots_mask INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE pairing_sessions ADD COLUMN phone_device_id TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE pairing_sessions ADD COLUMN phone_commit_sig_b64u TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE pairing_sessions ADD COLUMN reg_mac_b64u TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE system_meta ADD COLUMN min_web_version TEXT NOT NULL DEFAULT '1.0.0'",
-    "ALTER TABLE system_meta ADD COLUMN merkle_item_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE system_meta ADD COLUMN catalog_merkle_root TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE system_meta ADD COLUMN prev_catalog_merkle_root TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE system_meta ADD COLUMN revocation_set_hash TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE system_meta ADD COLUMN catalog_root_sig_b64u TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE storage_channels ADD COLUMN msg_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE storage_channels ADD COLUMN is_writable INTEGER NOT NULL DEFAULT 1",
-  ];
+    const additiveAlters = [
+      [
+        "allowed_users",
+        "started_bots_mask",
+        "ALTER TABLE allowed_users ADD COLUMN started_bots_mask INTEGER NOT NULL DEFAULT 1",
+      ],
+      [
+        "pairing_sessions",
+        "phone_device_id",
+        "ALTER TABLE pairing_sessions ADD COLUMN phone_device_id TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "pairing_sessions",
+        "phone_commit_sig_b64u",
+        "ALTER TABLE pairing_sessions ADD COLUMN phone_commit_sig_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "pairing_sessions",
+        "reg_mac_b64u",
+        "ALTER TABLE pairing_sessions ADD COLUMN reg_mac_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "system_meta",
+        "min_web_version",
+        "ALTER TABLE system_meta ADD COLUMN min_web_version TEXT NOT NULL DEFAULT '1.0.0'",
+      ],
+      [
+        "system_meta",
+        "merkle_item_count",
+        "ALTER TABLE system_meta ADD COLUMN merkle_item_count INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
+        "system_meta",
+        "catalog_merkle_root",
+        "ALTER TABLE system_meta ADD COLUMN catalog_merkle_root TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "system_meta",
+        "prev_catalog_merkle_root",
+        "ALTER TABLE system_meta ADD COLUMN prev_catalog_merkle_root TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "system_meta",
+        "revocation_set_hash",
+        "ALTER TABLE system_meta ADD COLUMN revocation_set_hash TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "system_meta",
+        "catalog_root_sig_b64u",
+        "ALTER TABLE system_meta ADD COLUMN catalog_root_sig_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "storage_channels",
+        "msg_count",
+        "ALTER TABLE storage_channels ADD COLUMN msg_count INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
+        "storage_channels",
+        "is_writable",
+        "ALTER TABLE storage_channels ADD COLUMN is_writable INTEGER NOT NULL DEFAULT 1",
+      ],
+    ];
 
-  for (const sql of additiveAlters) {
-    try {
-      await rawDb.prepare(sql).run();
-    } catch {}
-  }
+    for (const [tbl, col, sql] of additiveAlters) {
+      const colSet = tableColsMap.get(tbl);
+      if (colSet) {
+        if (colSet.has(col.toLowerCase())) continue;
+      } else {
+        const tblSql = tableSqlMap.get(tbl) || "";
+        if (!tblSql || new RegExp(`\\b${col}\\b`, "i").test(tblSql)) continue;
+      }
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb.prepare(sql).run();
+      } catch (alterErr) {
+        const errMsg = String(alterErr?.message || alterErr?.cause?.message || alterErr || "");
+        if (!/duplicate column name/i.test(errMsg)) throw alterErr;
+      }
+    }
 
-  const caps = { hasSlabDeliveryPk, ready: true };
-  tpV14SchemaCapabilitiesMap.set(rawDb, caps);
-  return caps;
+    const caps = { hasSlabDeliveryPk, ready: true };
+    tpV14SchemaCapabilitiesMap.set(rawDb, caps);
+    if (tpV14AdditiveSchemaPromise === runPromise) {
+      tpV14AdditiveSchemaPromise = null;
+      tpV14AdditiveSchemaPromiseDb = null;
+    }
+    return caps;
+  })().catch((err) => {
+    if (tpV14AdditiveSchemaPromise === runPromise) {
+      tpV14AdditiveSchemaPromise = null;
+      tpV14AdditiveSchemaPromiseDb = null;
+    }
+    throw err;
+  });
+
+  tpV14AdditiveSchemaPromise = runPromise;
+  tpV14AdditiveSchemaPromiseDb = rawDb;
+  return await runPromise;
 }
 
 // ============================================================================
@@ -1348,6 +1526,9 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
 // ============================================================================
 
 async function tpV14HandleSourcesSync(request, url, env, ctx) {
+  if (!tpV1HasAnyAuthHeader(request)) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+  }
   const rawDb = await tpV1GetReadyDb(env);
   if (!rawDb) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1558,6 +1739,9 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
 // ============================================================================
 
 async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = null) {
+  if (!tpV1HasAnyAuthHeader(request)) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+  }
   const rawDb = await tpV1GetReadyDb(env);
   if (!rawDb) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -1669,8 +1853,13 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
 
   // Zero-Knowledge target_chat_id binding check
   const targetChatHash = await tpV1ComputeUserHash(env, targetChatId);
-  let deviceDeliveryHash = caller.delivery_tg_hash || "";
-  if (!deviceDeliveryHash && deviceId !== "default") {
+  const hasPreloadedDeliveryHash =
+    caller.delivery_tg_hash !== undefined &&
+    (!caller.device_id || caller.device_id === deviceId);
+  let deviceDeliveryHash = hasPreloadedDeliveryHash
+    ? String(caller.delivery_tg_hash ?? "")
+    : "";
+  if (!hasPreloadedDeliveryHash && deviceId !== "default") {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const devRow = await rawDb
       .prepare(
@@ -1721,12 +1910,16 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   }
 
   // started_bots_mask selection (BigInt-safe, Anti-403)
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const maskRow = await rawDb
-    .prepare("SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
-    .bind(caller.user_hash)
-    .first();
-  let startedBotsMask = tpV14ParseBigIntMask(maskRow?.started_bots_mask, 1n);
+  let rawStartedBotsMask = caller.started_bots_mask;
+  if (rawStartedBotsMask === undefined || rawStartedBotsMask === null) {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const maskRow = await rawDb
+      .prepare("SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+      .bind(caller.user_hash)
+      .first();
+    rawStartedBotsMask = maskRow?.started_bots_mask;
+  }
+  let startedBotsMask = tpV14ParseBigIntMask(rawStartedBotsMask, 1n);
 
   const botPool = tpV14ResolveDeliveryBotPool(env);
   const startedCandidates = botPool.filter(
@@ -1783,21 +1976,30 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     (prevBotNorm === primaryBotNorm || startedBotNames.has(prevBotNorm)) &&
     now - Number(existingRow.created_at || existingRow.last_used_at || 0) < TP_V1_DELIVERY_TTL_MS
   ) {
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    if (schemaCaps.hasSlabDeliveryPk) {
-      await rawDb
-        .prepare(
-          "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND slab_id = ?4"
-        )
-        .bind(now, caller.user_hash, deviceId, slabId)
-        .run();
+    const touchLastUsedPromise = (async () => {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        if (schemaCaps.hasSlabDeliveryPk) {
+          await rawDb
+            .prepare(
+              "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND slab_id = ?4"
+            )
+            .bind(now, caller.user_hash, deviceId, slabId)
+            .run();
+        } else {
+          await rawDb
+            .prepare(
+              "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = 0"
+            )
+            .bind(now, caller.user_hash, deviceId, slabId)
+            .run();
+        }
+      } catch {}
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(touchLastUsedPromise);
     } else {
-      await rawDb
-        .prepare(
-          "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = 0"
-        )
-        .bind(now, caller.user_hash, deviceId, slabId)
-        .run();
+      await touchLastUsedPromise;
     }
     const matchedBot = startedCandidates.find(
       (b) =>
@@ -2532,6 +2734,9 @@ async function tpV14HandlePairingLookup(request, url, env) {
     );
   }
   const body = parsedBody.body;
+  if (!tpV1HasAnyAuthHeader(request)) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+  }
   const rawDb = await tpV1GetReadyDb(env);
   if (!rawDb) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -2742,6 +2947,9 @@ async function tpV14HandlePairingCommit(request, url, env) {
     );
   }
   const body = parsedBody.body;
+  if (!tpV1HasAnyAuthHeader(request)) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+  }
   const rawDb = await tpV1GetReadyDb(env);
   if (!rawDb) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);

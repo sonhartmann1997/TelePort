@@ -571,6 +571,26 @@ async function tpV1GetReadyDb(env) {
   return rawDb;
 }
 
+function tpV1HasAnyAuthHeader(request) {
+  if (!request || !request.headers) return false;
+  if (String(request.headers.get("Authorization") || "").trim()) return true;
+  if (String(request.headers.get("X-Teleport-Session") || "").trim()) return true;
+  if (String(request.headers.get("X-Telegram-Init-Data") || "").trim()) return true;
+  return false;
+}
+
+async function tpV1QueryAuthRowWithBotsMaskFallback(rawDb, sqlWithMask, sqlWithoutMask, bindings) {
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb.prepare(sqlWithMask).bind(...bindings).first();
+  } catch (err) {
+    const msg = String(err?.message || err?.cause?.message || err || "");
+    if (!/no such column.*started_bots_mask/i.test(msg)) throw err;
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb.prepare(sqlWithoutMask).bind(...bindings).first();
+  }
+}
+
 async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = null) {
   const authHeader = String(request.headers.get("Authorization") || "").trim();
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -590,13 +610,12 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
     const tok = await tpV1VerifyToken(env, "tp1s", sessionHeader);
     if (tok && tok.uh) {
       const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const row = await rawDb
-        .prepare(
-          "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
-        )
-        .bind(String(tok.uh), effectiveDeviceId)
-        .first();
+      const row = await tpV1QueryAuthRowWithBotsMaskFallback(
+        rawDb,
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        [String(tok.uh), effectiveDeviceId]
+      );
       const isTmaBootToken = Boolean(tok.tma);
       const deviceStillValid = !row
         ? false
@@ -621,7 +640,11 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: effectiveDeviceId,
-          delivery_tg_hash: String(row.delivery_tg_hash || ""),
+          delivery_tg_hash: effectiveDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
+          started_bots_mask:
+            row.started_bots_mask !== undefined && row.started_bots_mask !== null
+              ? row.started_bots_mask
+              : undefined,
           current_key_version: Number(row.current_key_version || 1),
           min_write_key_version: Number(row.min_write_key_version || 1),
           db_epoch_id: String(row.db_epoch_id || ""),
@@ -656,13 +679,12 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         return null;
       }
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const row = await rawDb
-        .prepare(
-          "SELECT u.user_hash, u.role, u.status, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
-        )
-        .bind(userHash, reqDeviceId)
-        .first();
+      const row = await tpV1QueryAuthRowWithBotsMaskFallback(
+        rawDb,
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        [userHash, reqDeviceId]
+      );
       if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
         return {
           user_hash: String(row.user_hash),
@@ -670,7 +692,11 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: reqDeviceId,
-          delivery_tg_hash: String(row.delivery_tg_hash || ""),
+          delivery_tg_hash: reqDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
+          started_bots_mask:
+            row.started_bots_mask !== undefined && row.started_bots_mask !== null
+              ? row.started_bots_mask
+              : undefined,
           current_key_version: Number(row.current_key_version || 1),
           min_write_key_version: Number(row.min_write_key_version || 1),
           db_epoch_id: String(row.db_epoch_id || ""),
@@ -715,6 +741,25 @@ function tpV1InvalidateCatalogHeadCache() {
 async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
   const now = Date.now();
   if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
+    return tpV1CatalogHeadCache;
+  }
+  if (
+    fallbackCaller &&
+    typeof fallbackCaller === "object" &&
+    String(fallbackCaller.db_epoch_id || "").trim() !== "" &&
+    fallbackCaller.catalog_revision_id !== undefined &&
+    fallbackCaller.catalog_revision_id !== null &&
+    Number.isFinite(Number(fallbackCaller.catalog_revision_id)) &&
+    Number(fallbackCaller.current_key_version || 0) >= 1 &&
+    Number(fallbackCaller.min_write_key_version || 0) >= 1
+  ) {
+    tpV1CatalogHeadCache = {
+      expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+      db_epoch_id: String(fallbackCaller.db_epoch_id),
+      catalog_head_rev: Number(fallbackCaller.catalog_revision_id),
+      current_key_version: Number(fallbackCaller.current_key_version),
+      min_write_key_version: Number(fallbackCaller.min_write_key_version),
+    };
     return tpV1CatalogHeadCache;
   }
   if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -3194,6 +3239,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     method === "GET" &&
     (pathname === "/api/catalog/sync" || pathname === "/api/v1/catalog/sync")
   ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -3426,6 +3474,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
   // 11. Lazy Sources (GET /api/media/:media_id/sources?season=0&episode=0)
   if (method === "GET" && isLazySourcesRoute) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -3569,6 +3620,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     method === "GET" &&
     (pathname === "/api/tma/vault/config" || pathname === "/api/v1/tma/vault/config")
   ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -3729,6 +3783,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     method === "GET" &&
     (pathname === "/api/user/state" || pathname === "/api/v1/user/state")
   ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -4000,6 +4057,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       pathname === "/api/user/watchlist" ||
       pathname === "/api/v1/user/watchlist")
   ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
