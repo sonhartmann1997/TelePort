@@ -13,6 +13,7 @@ paths = [
   '''^src/components/TestRunnerModal\.tsx$''',
   '''^src/data/workerTemplates\.ts$''',
   '''^scripts/test-teleport-hardening\.ts$''',
+  '''^scripts/simulate-concurrency-collisions\.ts$''',
 ]
 
 [[allowlists]]

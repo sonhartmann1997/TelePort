@@ -419,23 +419,37 @@ jobs:
             exit 1
           fi
 
-          # Exported components allowlist: only com.teleport.app.MainActivity (+ standard AndroidX system receivers) may be exported
-          EXPORTED_UNEXPECTED="$(printf '%s\n' "$MANIFEST_DUMP" | node -e '
+          # Exported components allowlist: only com.teleport.app.MainActivity (+ standard AndroidX system receivers & WorkManager SystemJobService) may be exported
+          printf '%s\n' "$MANIFEST_DUMP" | node -e '
             const fs = require("fs");
             const lines = fs.readFileSync(0, "utf8").split(/\r?\n/);
+            const SYSTEM_JOB_SERVICE = "androidx.work.impl.background.systemjob.SystemJobService";
+            const REQUIRED_JOB_PERMISSION = "android.permission.BIND_JOB_SERVICE";
             const allowed = new Set([
               "com.teleport.app.MainActivity",
               "androidx.work.impl.diagnostics.DiagnosticsReceiver",
               "androidx.work.impl.background.systemalarm.ConstraintProxyUpdateReceiver",
-              "androidx.profileinstaller.ProfileInstallReceiver"
+              "androidx.profileinstaller.ProfileInstallReceiver",
+              "service:androidx.work.impl.background.systemjob.SystemJobService"
             ]);
-            let currentTag = "", currentIndent = -1, currentName = "", currentExported = false, inChildElem = false;
+            let currentTag = "", currentIndent = -1, currentName = "", currentPermission = "", currentExported = false, inChildElem = false;
+            let systemJobServiceCount = 0;
             const bad = [];
+            const permBad = [];
             const flush = () => {
-              if (currentTag && currentExported && currentName && !allowed.has(currentName)) {
-                bad.push(currentTag + ":" + currentName);
+              if (currentTag && currentName) {
+                const typed = currentTag + ":" + currentName;
+                if (currentExported && !allowed.has(currentName) && !allowed.has(typed)) {
+                  bad.push(typed);
+                }
+                if (currentTag === "service" && currentName === SYSTEM_JOB_SERVICE) {
+                  systemJobServiceCount++;
+                  if (currentPermission !== REQUIRED_JOB_PERMISSION) {
+                    permBad.push(currentPermission || "<missing>");
+                  }
+                }
               }
-              currentTag = ""; currentIndent = -1; currentName = ""; currentExported = false; inChildElem = false;
+              currentTag = ""; currentIndent = -1; currentName = ""; currentPermission = ""; currentExported = false; inChildElem = false;
             };
             for (const line of lines) {
               const mElem = line.match(/^(\s*)E:\s+(activity|activity-alias|service|receiver|provider)\b/);
@@ -451,6 +465,8 @@ jobs:
                   if (!inChildElem && mAttr[1].length > currentIndent) {
                     const mName = mAttr[2].match(/android:name(\([^)]*\))?="([^"]+)"/);
                     if (mName) currentName = mName[2];
+                    const mPerm = mAttr[2].match(/(?:^|\/)android:permission(\([^)]*\))?="([^"]+)"/);
+                    if (mPerm) currentPermission = mPerm[2];
                     if (/android:exported(\([^)]*\))?=(\(type 0x12\))?(0xffffffff|0x1|true)([^0-9a-fA-F]|$)/.test(mAttr[2])) {
                       currentExported = true;
                     }
@@ -468,12 +484,20 @@ jobs:
               }
             }
             flush();
-            if (bad.length) console.log(bad.join(", "));
-          ')"
-          if [ -n "$EXPORTED_UNEXPECTED" ]; then
-            echo "::error::MANIFEST-GATE: Unerwartete exportierte Komponenten gefunden: ${EXPORTED_UNEXPECTED}"
-            exit 1
-          fi
+            let failed = false;
+            if (bad.length) {
+              console.log("::error::MANIFEST-GATE: Unerwartete exportierte Komponenten gefunden: " + bad.join(", "));
+              failed = true;
+            }
+            if (systemJobServiceCount === 0) {
+              console.log("::error::MANIFEST-GATE: " + SYSTEM_JOB_SERVICE + " fehlt im gemergten Manifest!");
+              failed = true;
+            } else if (permBad.length) {
+              console.log("::error::MANIFEST-GATE: " + SYSTEM_JOB_SERVICE + " ist nicht explizit mit android:permission=\"" + REQUIRED_JOB_PERMISSION + "\" abgesichert (gefunden: " + permBad.join(", ") + ")!");
+              failed = true;
+            }
+            if (failed) process.exit(1);
+          '
           echo "APK AndroidManifest Security Gate erfolgreich bestanden."
 
       - name: Upload APK Workflow Artifact
