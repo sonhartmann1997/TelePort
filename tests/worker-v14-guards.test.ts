@@ -929,6 +929,192 @@ async function main() {
     console.log('[PASS] 4. Audit Hardening Regressions (0-D1 pre-auth, X-Admin-Sig, s_* write block, Merkle chain CAS)');
   }
 
+  // ==========================================================================
+  // TEST 5: 2-Phase Key Rotation (INCOMPLETE_STAGED_ENVELOPES) & Stale key_version (409 KEY_VERSION_STALE)
+  // ==========================================================================
+  {
+    const tvDevId = 'firetv_living_room_01';
+
+    // Confirm 2 active non-revoked devices exist (phone_primary_01 + firetv_living_room_01)
+    const activeDevCountRow = sqlite
+      .prepare(
+        `SELECT COUNT(1) AS cnt
+         FROM user_devices d
+         JOIN allowed_users u ON u.user_hash = d.user_hash
+         WHERE u.status = 'active' AND d.revoked_at IS NULL`
+      )
+      .get() as { cnt: number };
+    assert.equal(Number(activeDevCountRow.cnt), 2, 'Expected exactly 2 active devices before rotation test');
+
+    // 5a. Partial staging for key_version = 2 (ONLY phone_primary_01 staged; firetv_living_room_01 missing)
+    const partialStageRes = await callWorker('POST', '/api/v1/admin/key-rotation', {
+      adminSign: true,
+      body: {
+        phase: 'stage',
+        key_version: 2,
+        envelopes: [
+          {
+            user_hash: userHash,
+            device_id: phoneDeviceId,
+            wrapped_app_key_b64u: makeWrap02Envelope(32, 201),
+          },
+        ],
+      },
+    });
+    assert.equal(partialStageRes.status, 200);
+    assert.equal(partialStageRes.json.phase, 'staged');
+    assert.equal(partialStageRes.json.staged_count, 1);
+
+    // Commit MUST fail with 409 INCOMPLETE_STAGED_ENVELOPES and leave system_meta & staged status untouched
+    const incompleteCommitRes = await callWorker('POST', '/api/v1/admin/key-rotation', {
+      adminSign: true,
+      body: {
+        phase: 'commit',
+        key_version: 2,
+        min_write_key_version: 2,
+      },
+    });
+    assert.equal(incompleteCommitRes.status, 409);
+    assert.equal(incompleteCommitRes.json.error, 'INCOMPLETE_STAGED_ENVELOPES');
+    assert.equal(incompleteCommitRes.json.missing_device_envelopes, 1);
+
+    const metaAfterFailedCommit = sqlite
+      .prepare('SELECT current_key_version, min_write_key_version FROM system_meta WHERE id = 1')
+      .get() as { current_key_version: number; min_write_key_version: number };
+    assert.equal(Number(metaAfterFailedCommit.current_key_version), 1, 'Failed commit must NOT advance current_key_version');
+    assert.equal(Number(metaAfterFailedCommit.min_write_key_version), 1, 'Failed commit must NOT advance min_write_key_version');
+
+    const stagedPhoneEnv = sqlite
+      .prepare('SELECT status FROM key_envelopes WHERE user_hash = ? AND device_id = ? AND key_version = 2')
+      .get(userHash, phoneDeviceId) as { status: string };
+    assert.equal(stagedPhoneEnv.status, 'staged', 'Failed commit must NOT activate staged envelopes');
+
+    // 5b. Stage the remaining active device (firetv_living_room_01) -> commit succeeds and activates envelopes
+    const completeStageRes = await callWorker('POST', '/api/v1/admin/key-rotation', {
+      adminSign: true,
+      body: {
+        phase: 'stage',
+        key_version: 2,
+        envelopes: [
+          {
+            user_hash: userHash,
+            device_id: tvDevId,
+            wrapped_app_key_b64u: makeWrap02Envelope(32, 202),
+          },
+        ],
+      },
+    });
+    assert.equal(completeStageRes.status, 200);
+    assert.equal(completeStageRes.json.staged_count, 1);
+
+    const completeCommitRes = await callWorker('POST', '/api/v1/admin/key-rotation', {
+      adminSign: true,
+      body: {
+        phase: 'commit',
+        key_version: 2,
+        min_write_key_version: 2,
+      },
+    });
+    assert.equal(completeCommitRes.status, 200);
+    assert.equal(completeCommitRes.json.phase, 'committed');
+    assert.equal(completeCommitRes.json.current_key_version, 2);
+    assert.equal(completeCommitRes.json.min_write_key_version, 2);
+
+    const activeV2Rows = sqlite
+      .prepare("SELECT device_id, status FROM key_envelopes WHERE key_version = 2 AND status = 'active'")
+      .all() as Array<{ device_id: string; status: string }>;
+    assert.equal(activeV2Rows.length, 2, 'Both staged v2 envelopes must be activated after commit');
+
+    // 5c. Stale top-level key_version (1 < min_write_key_version = 2) on POST /api/v1/admin/batch -> 409 KEY_VERSION_STALE
+    const metaBeforeStaleBatch = sqlite
+      .prepare('SELECT catalog_revision_id, db_epoch_id FROM system_meta WHERE id = 1')
+      .get() as { catalog_revision_id: number; db_epoch_id: string };
+    const revBeforeStale = Number(metaBeforeStaleBatch.catalog_revision_id);
+
+    const staleTopLevelRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: metaBeforeStaleBatch.db_epoch_id,
+        expected_catalog_revision_id: revBeforeStale,
+        key_version: 1,
+        media_catalog: [
+          {
+            media_id: 'm_stale_top_1',
+            tmdb_id: 2001,
+            media_type: 'movie',
+            key_version: 1,
+            encrypted_meta_b64u: makeGcm02Envelope(1024, 210),
+          },
+        ],
+      },
+    });
+    assert.equal(staleTopLevelRes.status, 409);
+    assert.equal(staleTopLevelRes.json.error, 'KEY_VERSION_STALE');
+    assert.equal(staleTopLevelRes.json.current_key_version, 2);
+    assert.equal(staleTopLevelRes.json.min_write_key_version, 2);
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM media_catalog WHERE media_id = ?').get('m_stale_top_1'),
+      undefined,
+      'Stale key_version batch must write 0 rows'
+    );
+
+    // 5d. Current top-level key_version = 2, but individual catalog item carries stale key_version = 1 -> 409 KEY_VERSION_STALE
+    const staleItemRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: metaBeforeStaleBatch.db_epoch_id,
+        expected_catalog_revision_id: revBeforeStale,
+        key_version: 2,
+        media_catalog: [
+          {
+            media_id: 'm_stale_item_2',
+            tmdb_id: 2002,
+            media_type: 'movie',
+            key_version: 1,
+            encrypted_meta_b64u: makeGcm02Envelope(1024, 211),
+          },
+        ],
+      },
+    });
+    assert.equal(staleItemRes.status, 409);
+    assert.equal(staleItemRes.json.error, 'KEY_VERSION_STALE');
+    assert.equal(staleItemRes.json.current_key_version, 2);
+    assert.equal(staleItemRes.json.min_write_key_version, 2);
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM media_catalog WHERE media_id = ?').get('m_stale_item_2'),
+      undefined,
+      'Stale item key_version batch must write 0 rows'
+    );
+
+    const revAfterStale = Number(
+      (sqlite.prepare('SELECT catalog_revision_id FROM system_meta WHERE id = 1').get() as { catalog_revision_id: number })
+        .catalog_revision_id
+    );
+    assert.equal(revAfterStale, revBeforeStale, 'Stale key_version rejections must not advance catalog_revision_id');
+
+    // 5e. Valid key_version = 2 batch succeeds (200) and advances catalog_revision_id
+    const freshBatchRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: metaBeforeStaleBatch.db_epoch_id,
+        expected_catalog_revision_id: revBeforeStale,
+        key_version: 2,
+        media_catalog: [
+          {
+            media_id: 'm_fresh_kv2',
+            tmdb_id: 2003,
+            media_type: 'movie',
+            key_version: 2,
+            encrypted_meta_b64u: makeGcm02Envelope(1024, 212),
+          },
+        ],
+      },
+    });
+    assert.equal(freshBatchRes.status, 200);
+    assert.equal(freshBatchRes.json.catalog_revision_id, revBeforeStale + 1);
+    console.log('[PASS] 5. 2-Phase Key Rotation (409 INCOMPLETE_STAGED_ENVELOPES) & Stale key_version (409 KEY_VERSION_STALE)');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL WORKER-GUARDS & 0x02-PAIRING TESTS PASSED');
 }
 
