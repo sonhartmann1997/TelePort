@@ -210,7 +210,8 @@ class TeleportCryptoTest {
         val tvEncPair = TeleportCrypto.generateX25519KeyPair()
         val tvSignPair = TeleportCrypto.generateEd25519KeyPair()
         val deviceId = "dev_firetv_4k_max"
-        val userHash = "uh_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        // docs/CONTRACT.md §0.1: user_hash must strictly match ^[A-Za-z0-9_-]{1,64}$ (64-hex HMAC-SHA256)
+        val userHash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 
         // Ed25519 binding over "TP_ENC_BIND:" + device_id + ":" + enc_pub_key
         val bindSigB64u = TeleportCrypto.signDeviceEncKeyBinding(
@@ -285,6 +286,56 @@ class TeleportCryptoTest {
             fail("Expected SecurityException for all-zero X25519 peer public key")
         } catch (_expected: SecurityException) {
             // Expected
+        }
+    }
+
+    @Test
+    fun testX25519KeyWrapRejectsAadTokensExceeding64Chars() {
+        val tvEncPair = TeleportCrypto.generateX25519KeyPair()
+        val rawKey = TeleportCrypto.randomBytes(32)
+        val valid64 = "a".repeat(64)
+        val tooLong65 = "a".repeat(65)
+        val legacy67UserHash = "uh_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+        // Boundary check: exact 64-char tokens must succeed
+        val wrapped = TeleportCrypto.wrapKeyX25519(
+            rawKeyToWrap = rawKey,
+            recipientEncPubKey32 = tvEncPair.publicKey,
+            userHash = valid64,
+            deviceId = valid64,
+            keySlot = valid64
+        )
+        assertArrayEquals(
+            rawKey,
+            TeleportCrypto.unwrapKeyX25519(
+                wrappedEnvelopeB64u = wrapped,
+                myEncPrivateKey32 = tvEncPair.privateKey,
+                userHash = valid64,
+                deviceId = valid64,
+                keySlot = valid64
+            )
+        )
+
+        // >64 chars for userHash, deviceId, or keySlot must throw IllegalArgumentException
+        val invalidCases = listOf(
+            Triple(legacy67UserHash, "dev_1", "1"),
+            Triple(tooLong65, "dev_1", "1"),
+            Triple(valid64, tooLong65, "1"),
+            Triple(valid64, "dev_1", tooLong65)
+        )
+        for ((badUserHash, badDeviceId, badKeySlot) in invalidCases) {
+            try {
+                TeleportCrypto.wrapKeyX25519(
+                    rawKeyToWrap = rawKey,
+                    recipientEncPubKey32 = tvEncPair.publicKey,
+                    userHash = badUserHash,
+                    deviceId = badDeviceId,
+                    keySlot = badKeySlot
+                )
+                fail("Expected IllegalArgumentException for >64-char AAD token")
+            } catch (_expected: IllegalArgumentException) {
+                // Expected per docs/CONTRACT.md §0.1
+            }
         }
     }
 
