@@ -1,0 +1,76 @@
+name: Refresh Gradle Verification Metadata (One-Off Helper)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: refresh-gradle-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-verification-metadata:
+    name: Refresh android-app/gradle/verification-metadata.xml
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Refresh Gradle Verification Metadata (SHA-256)
+        working-directory: android-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew && ./gradlew --no-daemon --write-verification-metadata sha256 --refresh-dependencies testDebugUnitTest assembleDebug assembleRelease
+          else
+            gradle --no-daemon --write-verification-metadata sha256 --refresh-dependencies testDebugUnitTest assembleDebug assembleRelease
+          fi
+
+      - name: Commit & Push Updated verification-metadata.xml
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_REF" != refs/heads/* ]]; then
+            echo "::error::Workflow muss auf einem Branch (refs/heads/*) ausgeführt werden, aktuell: ${TARGET_REF}"
+            exit 1
+          fi
+          if git diff --quiet -- android-app/gradle/verification-metadata.xml; then
+            echo "Keine Änderungen in android-app/gradle/verification-metadata.xml erkannt."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android-app/gradle/verification-metadata.xml
+          git commit -m "chore(android): refresh gradle/verification-metadata.xml sha256 checksums"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "HEAD:${TARGET_REF}"
