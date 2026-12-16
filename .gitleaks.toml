@@ -1,0 +1,36 @@
+title = "TelePort Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Known test, contract, and template paths containing non-secret crypto vectors or placeholders"
+paths = [
+  '''^docs/CONTRACT\.md$''',
+  '''^tests/crypto-vectors\.json$''',
+  '''^tests/.*\.test\.ts$''',
+  '''^android-app/app/src/test/.*\.kt$''',
+  '''^src/components/TestRunnerModal\.tsx$''',
+  '''^src/data/workerTemplates\.ts$''',
+]
+
+[[allowlists]]
+description = "Known non-secret identifier lines for signatures, key assertions, and webhook secret wiring"
+regexTarget = "line"
+regexes = [
+  '''signature64''',
+  '''assertRawKeyBytes32''',
+  '''enc_key_sig_b64u''',
+  '''WEBHOOK_SECRET''',
+]
+
+[[allowlists]]
+description = "Public NIST and RFC cryptographic test vector constants"
+regexes = [
+  '''603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4''',
+  '''6bc1bee22e409f96e93d7e1172cb172a''',
+  '''f3eed1bdb5d2a03c064b5a7e3db181f8''',
+  '''6d7a7ab6483659a99383a79326aababf7a675d87832ce2f0802e4fd8ff122ee0''',
+  '''8c0dab0f9fdcba8e69db61e75917c64b''',
+  '''AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8''',
+]

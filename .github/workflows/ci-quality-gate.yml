@@ -155,7 +155,7 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/${GITLEAKS_TAR}" -o "${TMP_DIR}/${GITLEAKS_TAR}"
           printf '%s  %s\n' "${GITLEAKS_SHA256}" "${TMP_DIR}/${GITLEAKS_TAR}" | sha256sum -c -
           tar -xzf "${TMP_DIR}/${GITLEAKS_TAR}" -C "${TMP_DIR}" gitleaks
-          "${TMP_DIR}/gitleaks" git --redact --no-banner --verbose .
+          "${TMP_DIR}/gitleaks" git --config .gitleaks.toml --redact --no-banner --verbose .
 
   android-unit-tests:
     name: Android Unit Tests
