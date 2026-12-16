@@ -390,6 +390,7 @@ async function main(): Promise<void> {
     ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
     STORAGE_CHANNEL_IDS: STORAGE_CHANNEL_ID,
     ALLOW_PUBLIC_ORIGIN: WORKER_ORIGIN,
+    HEALTH_SECRET: 'sim_tier2_health_secret_v1',
   };
 
   const pendingWaitUntils: Promise<unknown>[] = [];
@@ -445,11 +446,14 @@ async function main(): Promise<void> {
     return { status: res.status, json, headers: res.headers };
   };
 
-  // Bootstrap schema via /health
+  // Bootstrap schema via authenticated Tier-2 /api/v1/health
   const healthRes = await callWorker('GET', '/health');
   assert.equal(healthRes.status, 200, 'Worker /health must respond 200');
-  // Trigger ensureTeleportV1Schema via a quick call
-  await callWorker('GET', '/api/v1/health');
+  const healthTier2Res = await callWorker('GET', '/api/v1/health', {
+    headers: { 'X-Health-Secret': 'sim_tier2_health_secret_v1' },
+  });
+  assert.equal(healthTier2Res.status, 200, 'Worker Tier-2 /api/v1/health must respond 200');
+  assert.equal(healthTier2Res.json.d1, 'ok', 'Worker Tier-2 /api/v1/health must bootstrap D1 schema');
   // Seed initial users & devices in SQLite (strictly V1.4-Final compliant)
   const now = Date.now();
   const profileId = 'default';
@@ -472,8 +476,9 @@ async function main(): Promise<void> {
   ]);
   const deviceRegistry = new Map<string, SimDeviceIdentity>();
 
-  // Trigger ensureTeleportV1Schema explicitly by calling an authenticated endpoint once (returns 401 after schema init)
-  await callWorker('GET', '/api/user/state');
+  // Verify unauthenticated /api/user/state fails closed with 401
+  const unauthStateRes = await callWorker('GET', '/api/user/state');
+  assert.equal(unauthStateRes.status, 401, 'Unauthenticated /api/user/state must fail closed with 401');
 
   sqlite
     .prepare(

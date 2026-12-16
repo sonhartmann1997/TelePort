@@ -50,9 +50,7 @@ const TP_V14_X25519_LOW_ORDER_HEX = new Set([
 const tpV14RevocationCache = new Map(); // deviceId -> { revoked: boolean, expiresAt: number }
 const tpV14RevocationInflight = new Map(); // deviceId -> Promise<boolean>
 const tpV14SlabDeliveryInflightMap = new Map();
-const tpV14SchemaCapabilitiesMap = new WeakMap(); // rawDb -> { hasSlabDeliveryPk: boolean, ready: true }
-let tpV14AdditiveSchemaPromise = null;
-let tpV14AdditiveSchemaPromiseDb = null;
+const tpV14AdditiveSchemaPromiseByDb = new WeakMap(); // rawDb -> Promise<{ hasSlabDeliveryPk: boolean, ready: true }>
 
 function tpV14IsValidSafeId(raw) {
   return TP_V14_SAFE_ID_RE.test(String(raw ?? "").trim());
@@ -241,13 +239,13 @@ function tpV14BuildMerkleSignMessage(
 
 async function tpV14EnsureAdditiveSchema(rawDb) {
   if (!rawDb) return { hasSlabDeliveryPk: false, ready: false };
-  const cached = tpV14SchemaCapabilitiesMap.get(rawDb);
-  if (cached && cached.ready) return cached;
-  if (tpV14AdditiveSchemaPromise && tpV14AdditiveSchemaPromiseDb === rawDb) {
-    return await tpV14AdditiveSchemaPromise;
+  const existingPromise = tpV14AdditiveSchemaPromiseByDb.get(rawDb);
+  if (existingPromise) {
+    return await existingPromise;
   }
 
-  const runPromise = (async () => {
+  let runPromise;
+  runPromise = (async () => {
     const inspectTables = [
       "active_delivery_chunks",
       "allowed_users",
@@ -468,23 +466,15 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       }
     }
 
-    const caps = { hasSlabDeliveryPk, ready: true };
-    tpV14SchemaCapabilitiesMap.set(rawDb, caps);
-    if (tpV14AdditiveSchemaPromise === runPromise) {
-      tpV14AdditiveSchemaPromise = null;
-      tpV14AdditiveSchemaPromiseDb = null;
-    }
-    return caps;
+    return { hasSlabDeliveryPk, ready: true };
   })().catch((err) => {
-    if (tpV14AdditiveSchemaPromise === runPromise) {
-      tpV14AdditiveSchemaPromise = null;
-      tpV14AdditiveSchemaPromiseDb = null;
+    if (tpV14AdditiveSchemaPromiseByDb.get(rawDb) === runPromise) {
+      tpV14AdditiveSchemaPromiseByDb.delete(rawDb);
     }
     throw err;
   });
 
-  tpV14AdditiveSchemaPromise = runPromise;
-  tpV14AdditiveSchemaPromiseDb = rawDb;
+  tpV14AdditiveSchemaPromiseByDb.set(rawDb, runPromise);
   return await runPromise;
 }
 

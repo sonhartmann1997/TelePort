@@ -2070,10 +2070,17 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     });
   };
 
-  // Initialize V1 schema
-  await callW('GET', '/health', { ip: '198.51.100.10', headers: { 'X-Health-Secret': '' } });
+  // Verify pre-auth 401 early-return without touching D1, then initialize V1 schema via authenticated Tier-2 /health
   const envInitCheck = await callW('GET', '/api/v1/catalog/sync', { ip: '198.51.100.11' });
   assert.equal(envInitCheck.status, 401);
+  const PHASE3_HEALTH_SECRET = 'tp_v1_phase3_health_secret';
+  const healthInit = await callW('GET', '/health', {
+    ip: '198.51.100.10',
+    headers: { 'X-Health-Secret': PHASE3_HEALTH_SECRET },
+    envOverride: { ...env, HEALTH_SECRET: PHASE3_HEALTH_SECRET },
+  });
+  assert.equal(healthInit.status, 200);
+  assert.equal(healthInit.json?.d1, 'ok');
 
   // Seed active user, quarantined user, devices & valid session tokens
   const nowMs = Date.now();
