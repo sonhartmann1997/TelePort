@@ -49,9 +49,165 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew && ./gradlew --no-daemon --write-verification-metadata sha256 --refresh-dependencies buildEnvironment testDebugUnitTest assembleDebug assembleRelease
+            chmod +x ./gradlew
+            ./gradlew --write-verification-metadata sha256 --no-daemon buildEnvironment :app:dependencies :app:checkDebugAarMetadata :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
           else
-            gradle --no-daemon --write-verification-metadata sha256 --refresh-dependencies buildEnvironment testDebugUnitTest assembleDebug assembleRelease
+            gradle --write-verification-metadata sha256 --no-daemon buildEnvironment :app:dependencies :app:checkDebugAarMetadata :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+          fi
+
+      - name: Verify Gradle Dependency Verification (Strict - Initial Check)
+        id: verify_initial
+        continue-on-error: true
+        working-directory: android-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew testDebugUnitTest --no-daemon --dependency-verification=strict
+          else
+            gradle testDebugUnitTest --no-daemon --dependency-verification=strict
+          fi
+
+      - name: Ensure guava-parent:33.3.1-android Parent-POM & Re-Verify Strict
+        working-directory: android-app
+        shell: bash
+        env:
+          INITIAL_VERIFY_OUTCOME: ${{ steps.verify_initial.outcome }}
+        run: |
+          set -euo pipefail
+          PATCHED="$(python3 - <<'PY'
+          import hashlib
+          import os
+          import sys
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          NS_URL = "https://schema.gradle.org/dependency-verification"
+          XSI_URL = "http://www.w3.org/2001/XMLSchema-instance"
+          NS = f"{{{NS_URL}}}"
+
+          GROUP = "com.google.guava"
+          NAME = "guava-parent"
+          VERSION = "33.3.1-android"
+          ARTIFACT = "guava-parent-33.3.1-android.pom"
+          FALLBACK_URL = (
+              "https://repo1.maven.org/maven2/com/google/guava/guava-parent/"
+              "33.3.1-android/guava-parent-33.3.1-android.pom"
+          )
+
+          xml_path = Path("gradle/verification-metadata.xml")
+          if not xml_path.is_file():
+              print("::error::gradle/verification-metadata.xml nicht gefunden!", file=sys.stderr)
+              sys.exit(1)
+
+          ET.register_namespace("", NS_URL)
+          ET.register_namespace("xsi", XSI_URL)
+
+          tree = ET.parse(xml_path)
+          root = tree.getroot()
+          components = root.find(f"{NS}components")
+          if components is None:
+              components = ET.SubElement(root, f"{NS}components")
+
+          existing_comp = None
+          for comp in components.findall(f"{NS}component"):
+              if (
+                  comp.get("group") == GROUP
+                  and comp.get("name") == NAME
+                  and comp.get("version") == VERSION
+              ):
+                  existing_comp = comp
+                  break
+
+          if existing_comp is not None:
+              for art in existing_comp.findall(f"{NS}artifact"):
+                  if art.get("name") == ARTIFACT and art.find(f"{NS}sha256") is not None:
+                      print(
+                          f"Parent-POM {GROUP}:{NAME}:{VERSION} ({ARTIFACT}) bereits in verification-metadata.xml vorhanden.",
+                          file=sys.stderr,
+                      )
+                      print("false")
+                      sys.exit(0)
+
+          gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or (Path.home() / ".gradle"))
+          cache_dir = gradle_home / "caches" / "modules-2" / "files-2.1" / GROUP / NAME / VERSION
+          pom_bytes = None
+          origin = ""
+
+          if cache_dir.is_dir():
+              matches = sorted(p for p in cache_dir.rglob(ARTIFACT) if p.is_file())
+              if matches:
+                  pom_bytes = matches[0].read_bytes()
+                  origin = "Computed from local Gradle cache"
+                  print(f"Parent-POM aus Gradle-Cache gelesen: {matches[0]}", file=sys.stderr)
+
+          if pom_bytes is None:
+              print(f"Parent-POM nicht im Gradle-Cache gefunden, lade Fallback: {FALLBACK_URL}", file=sys.stderr)
+              req = urllib.request.Request(
+                  FALLBACK_URL,
+                  headers={"User-Agent": "TelePort-CI-Gradle-Verification/1.0"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  if getattr(resp, "status", 200) != 200:
+                      print(f"::error::Fallback-Download fehlgeschlagen (HTTP {resp.status})", file=sys.stderr)
+                      sys.exit(1)
+                  pom_bytes = resp.read()
+              origin = "Computed from Maven Central fallback"
+
+          if b"<project" not in pom_bytes:
+              print("::error::Heruntergeladene Datei ist kein gültiges Maven-POM!", file=sys.stderr)
+              sys.exit(1)
+
+          sha256_hex = hashlib.sha256(pom_bytes).hexdigest()
+          print(f"Berechneter SHA-256 für {ARTIFACT}: {sha256_hex}", file=sys.stderr)
+
+          if existing_comp is None:
+              target_key = (GROUP, NAME, VERSION)
+              insert_idx = len(components)
+              for idx, comp in enumerate(list(components)):
+                  comp_key = (
+                      comp.get("group", ""),
+                      comp.get("name", ""),
+                      comp.get("version", ""),
+                  )
+                  if comp_key > target_key:
+                      insert_idx = idx
+                      break
+              existing_comp = ET.Element(
+                  f"{NS}component",
+                  {"group": GROUP, "name": NAME, "version": VERSION},
+              )
+              components.insert(insert_idx, existing_comp)
+
+          art_el = None
+          for art in existing_comp.findall(f"{NS}artifact"):
+              if art.get("name") == ARTIFACT:
+                  art_el = art
+                  break
+          if art_el is None:
+              art_el = ET.SubElement(existing_comp, f"{NS}artifact", {"name": ARTIFACT})
+
+          ET.SubElement(art_el, f"{NS}sha256", {"value": sha256_hex, "origin": origin})
+
+          ET.indent(tree, space="   ")
+          xml_body = ET.tostring(root, encoding="unicode")
+          xml_path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n' + xml_body + "\n", encoding="utf-8")
+          print("true")
+          PY
+          )"
+
+          if [ "$PATCHED" = "true" ] || [ "$INITIAL_VERIFY_OUTCOME" != "success" ]; then
+            echo "Führe finale strikte Gradle-Verifikation aus (patched=${PATCHED}, initial_outcome=${INITIAL_VERIFY_OUTCOME})..."
+            if [ -f "./gradlew" ]; then
+              chmod +x ./gradlew
+              ./gradlew testDebugUnitTest --no-daemon --dependency-verification=strict
+            else
+              gradle testDebugUnitTest --no-daemon --dependency-verification=strict
+            fi
+          else
+            echo "Initiale strikte Verifikation war bereits erfolgreich und guava-parent-33.3.1-android.pom ist vorhanden."
           fi
 
       - name: Commit & Push Updated verification-metadata.xml

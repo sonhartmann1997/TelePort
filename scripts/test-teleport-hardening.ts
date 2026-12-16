@@ -3154,9 +3154,22 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
     'AesCtrMultiChunkDataSource.release() must zero activeStreamKey and activeStreamIv'
   );
   const playerAct = readKt('PlayerActivity.kt');
+  const playerOnDestroyStart = playerAct.indexOf('override fun onDestroy()');
+  const playerOnDestroyEnd =
+    playerOnDestroyStart >= 0 ? playerAct.indexOf('super.onDestroy()', playerOnDestroyStart) : -1;
+  const playerOnDestroyBody =
+    playerOnDestroyStart >= 0 && playerOnDestroyEnd > playerOnDestroyStart
+      ? playerAct.slice(playerOnDestroyStart, playerOnDestroyEnd)
+      : '';
   assert.ok(
-    playerAct.includes('src.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }'),
-    'PlayerActivity.onDestroy() must zero streamKey/streamIv across sourcesList'
+    /is\s+PlayableSourceCandidate\.SlabV2\s*->[\s\S]*?src\.manifest\.close\(\)/.test(playerOnDestroyBody) &&
+      /is\s+PlayableSourceCandidate\.LegacyV1\s*->[\s\S]*?src\.manifest\.streamKey\?\.let\s*\{[^}]*Arrays\.fill\([^)]*,\s*0\.toByte\(\)\)[^}]*\}/.test(
+        playerOnDestroyBody
+      ) &&
+      /is\s+PlayableSourceCandidate\.LegacyV1\s*->[\s\S]*?src\.manifest\.streamIv\?\.let\s*\{[^}]*Arrays\.fill\([^)]*,\s*0\.toByte\(\)\)[^}]*\}/.test(
+        playerOnDestroyBody
+      ),
+    'PlayerActivity.onDestroy() must close SlabV2 manifests and zero LegacyV1 streamKey/streamIv across sourcesList'
   );
   const uploader = readKt('TdLibSinglePassUploader.kt');
   assert.ok(
