@@ -288,19 +288,23 @@ class SlabDataSource(
         }
 
         internal fun zeroizeDirectBufferRange(buf: ByteBuffer, startOffset: Int, endExclusive: Int) {
-            if (startOffset >= endExclusive) return
+            val cap = buf.capacity()
+            val safeStart = startOffset.coerceIn(0, cap)
+            val safeEnd = endExclusive.coerceIn(safeStart, cap)
+            if (safeStart >= safeEnd) return
             val dup = buf.duplicate()
-            dup.position(startOffset)
-            dup.limit(endExclusive)
+            dup.clear()
+            dup.limit(safeEnd)
+            dup.position(safeStart)
             zeroizeRemaining(dup)
         }
 
         private fun zeroizeRemaining(dup: ByteBuffer) {
             var remaining = dup.remaining()
             while (remaining > 0) {
-                val n = minOf(remaining, ZERO_BLOCK.size)
-                dup.put(ZERO_BLOCK, 0, n)
-                remaining -= n
+                val chunk = minOf(remaining, ZERO_BLOCK.size)
+                dup.put(ZERO_BLOCK, 0, chunk)
+                remaining -= chunk
             }
         }
     }

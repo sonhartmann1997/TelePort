@@ -481,8 +481,10 @@ class SlabDataSourceTest {
             // Preserves caller's position/limit while zeroing the entire capacity
             assertEquals(5, buf.position())
             assertEquals(size - 3, buf.limit())
+            val full = buf.duplicate()
+            full.clear()
             for (i in 0 until size) {
-                assertEquals("Byte at $i must be 0", 0.toByte(), buf.get(i))
+                assertEquals("Byte at $i must be 0", 0.toByte(), full.get(i))
             }
         }
 
