@@ -73,6 +73,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Arrays
+import com.teleport.app.TeleportKeystoreVault.Companion.ClockNotSyncedException
 import kotlin.math.sqrt
 
 class MainActivity : Activity() {
@@ -246,7 +247,7 @@ class MainActivity : Activity() {
             } finally {
                 liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
             }
-        } catch (_clockErr: TeleportKeystoreVault.ClockNotSyncedException) {
+        } catch (_clockErr: ClockNotSyncedException) {
             scheduleClockSyncBootstrapRetry()
             false
         }
@@ -1485,7 +1486,7 @@ class MainActivity : Activity() {
                 ) {
                     try {
                         keystoreVault.resetTofuPinForServerSwitch()
-                    } catch (_clockErr: TeleportKeystoreVault.ClockNotSyncedException) {
+                    } catch (_clockErr: ClockNotSyncedException) {
                         // Clock not yet synced; TOFU pin reset will not crash or wipe vault
                     } catch (_e: Exception) {}
                 }
@@ -2959,8 +2960,12 @@ class MainActivity : Activity() {
                         path = path,
                         serverUrl = origin
                     )
-                    if (resp.isSuccessful && resp.body.isNotBlank()) {
-                        val json = JSONObject(resp.body)
+                    val json = if (resp.isSuccessful) {
+                        resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let { JSONObject(it) }
+                    } else {
+                        null
+                    }
+                    if (json != null) {
                         val encB64u = json.optString("encrypted_sources_b64u", "").trim()
                         val kv = json.optInt("key_version", 1).coerceAtLeast(1)
                         val revId = json.optLong("revision_id", 0L)
