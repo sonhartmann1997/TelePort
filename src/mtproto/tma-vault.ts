@@ -4938,6 +4938,15 @@ export async function unregisterStreamAndCleanupBotMessages(sourceId: string): P
 // ============================================================================
 // 11. UI: BANNER, SCHLANKER MTPROTO-LOGIN-DIALOG & WEB-VIDEO-PLAYER
 // ============================================================================
+export function escapeHtml(str: unknown): string {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function createCloseIconSvg(): SVGSVGElement {
   const svgNs = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNs, "svg");
