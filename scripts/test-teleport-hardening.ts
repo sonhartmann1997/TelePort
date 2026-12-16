@@ -21,6 +21,11 @@ import {
   hexToBytes,
   xcryptCtrChunkAtOffset,
 } from '../src/crypto/teleport-crypto';
+import {
+  deriveDevicePsk,
+  encodeWrappedUserKeyPayload,
+  wrapKeyEnvelopeV2,
+} from '../src/crypto/teleport-crypto-v2';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore - ESM build script
 import { assembleWorkerFromModules } from './build-worker.mjs';
@@ -1049,43 +1054,69 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         .run(uhBoot, nowMs, nowMs);
       const bootToken = await signV1Session(SESSION_SECRET, { uh: uhBoot, did: '', tma: true, exp: nowMs + 3600_000 });
 
-      const makeValidX25519Pub = (seed: number): string => {
-        const b = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) b[i] = ((seed * 37 + i + 3) & 0xff) || 1;
-        return bytesToBase64Url(b);
+      const userPsk = crypto.getRandomValues(new Uint8Array(32));
+      const userPrivKey = crypto.getRandomValues(new Uint8Array(32));
+      const makeBootstrapPayload = async (
+        deviceId: string,
+        deviceName: string,
+        existing?: {
+          kp: Awaited<ReturnType<typeof genEd25519>>;
+          encPubKey: string;
+          encKeySig: string;
+        }
+      ) => {
+        const kp = existing?.kp ?? (await genEd25519());
+        const encPubKey = existing?.encPubKey ?? generateX25519Keypair().publicKeyB64u;
+        assert.equal(kp.publicKeyB64u.length, 43, 'Ed25519 device_pubkey_b64u must be 43 unpadded Base64URL chars');
+        assert.equal(encPubKey.length, 43, 'X25519 enc_pub_key must be 43 unpadded Base64URL chars');
+        assert.notEqual(kp.publicKeyB64u, encPubKey, 'Ed25519 device_pubkey_b64u and X25519 enc_pub_key must be distinct');
+        const encKeySig = existing?.encKeySig ?? (await kp.sign(`TP_ENC_BIND:${deviceId}:${encPubKey}`));
+        const devicePsk = await deriveDevicePsk(userPsk, uhBoot, deviceId);
+        const userKeyPlain = encodeWrappedUserKeyPayload({
+          kind: 'primary',
+          userPrivateKey32: userPrivKey,
+          devicePsk32: devicePsk,
+          userPsk32: userPsk,
+        });
+        const wrappedUserKey = await wrapKeyEnvelopeV2({
+          plaintextKeyBytes: userKeyPlain,
+          recipientEncPubB64u: encPubKey,
+          activePsk32: devicePsk,
+          userHash: uhBoot,
+          deviceId,
+          keySlot: 'user',
+        });
+        return {
+          kp,
+          encPubKey,
+          encKeySig,
+          body: {
+            device_id: deviceId,
+            platform: 'web',
+            device_name: deviceName,
+            device_pubkey_b64u: kp.publicKeyB64u,
+            enc_pub_key: encPubKey,
+            enc_key_sig_b64u: encKeySig,
+            wrapped_user_key_b64u: wrappedUserKey,
+          },
+        };
       };
-      const [kp1, kp2] = await Promise.all([genEd25519(), genEd25519()]);
-      const enc1 = makeValidX25519Pub(1);
-      const enc2 = makeValidX25519Pub(2);
-      const sig1 = await kp1.sign(`TP_ENC_BIND:dev_boot_1:${enc1}`);
-      const sig2 = await kp2.sign(`TP_ENC_BIND:dev_boot_2:${enc2}`);
+
+      const [dev1, dev2] = await Promise.all([
+        makeBootstrapPayload('dev_boot_1', 'Boot 1'),
+        makeBootstrapPayload('dev_boot_2', 'Boot 2'),
+      ]);
 
       const [b1, b2] = await Promise.all([
         call('POST', '/api/v1/auth/bootstrap-device', {
           ip: '198.51.100.61',
           headers: { Authorization: `Bearer ${bootToken}` },
-          body: {
-            device_id: 'dev_boot_1',
-            platform: 'web',
-            device_name: 'Boot 1',
-            device_pubkey_b64u: kp1.publicKeyB64u,
-            enc_pub_key: enc1,
-            enc_key_sig_b64u: sig1,
-            wrapped_user_key_b64u: 'wuk_1',
-          },
+          body: dev1.body,
         }),
         call('POST', '/api/v1/auth/bootstrap-device', {
           ip: '198.51.100.62',
           headers: { Authorization: `Bearer ${bootToken}` },
-          body: {
-            device_id: 'dev_boot_2',
-            platform: 'web',
-            device_name: 'Boot 2',
-            device_pubkey_b64u: kp2.publicKeyB64u,
-            enc_pub_key: enc2,
-            enc_key_sig_b64u: sig2,
-            wrapped_user_key_b64u: 'wuk_2',
-          },
+          body: dev2.body,
         }),
       ]);
       const bootStatuses = [b1.status, b2.status].sort((a, b) => a - b);
@@ -1093,25 +1124,20 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
 
       // Revoke the winning device and attempt to resurrect the exact same revoked device_id -> 409 DEVICE_ID_ALREADY_REVOKED
       const winningDevId = b1.status === 200 ? 'dev_boot_1' : 'dev_boot_2';
-      const winningKp = b1.status === 200 ? kp1 : kp2;
-      const winningEnc = b1.status === 200 ? enc1 : enc2;
-      const winningSig = b1.status === 200 ? sig1 : sig2;
+      const winningDev = b1.status === 200 ? dev1 : dev2;
       sqlite
         .prepare('UPDATE user_devices SET revoked_at = ? WHERE user_hash = ? AND device_id = ?')
         .run(nowMs - 5000, uhBoot, winningDevId);
 
+      const resurrectPayload = await makeBootstrapPayload(winningDevId, 'Resurrect Attempt', {
+        kp: winningDev.kp,
+        encPubKey: winningDev.encPubKey,
+        encKeySig: winningDev.encKeySig,
+      });
       const resurrectRes = await call('POST', '/api/v1/auth/bootstrap-device', {
         ip: '198.51.100.63',
         headers: { Authorization: `Bearer ${bootToken}` },
-        body: {
-          device_id: winningDevId,
-          platform: 'web',
-          device_name: 'Resurrect Attempt',
-          device_pubkey_b64u: winningKp.publicKeyB64u,
-          enc_pub_key: winningEnc,
-          enc_key_sig_b64u: winningSig,
-          wrapped_user_key_b64u: 'wuk_res',
-        },
+        body: resurrectPayload.body,
       });
       assert.equal(resurrectRes.status, 409, 'Reusing a revoked device_id in bootstrap-device must be rejected (409)');
       assert.equal(resurrectRes.json.error, 'DEVICE_ID_ALREADY_REVOKED');
@@ -1124,21 +1150,11 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         )
         .run(uhBoot, nowMs - 2000, nowMs - 3000, nowMs - 4000);
 
-      const kp3 = await genEd25519();
-      const enc3 = makeValidX25519Pub(3);
-      const sig3 = await kp3.sign(`TP_ENC_BIND:dev_boot_fresh:${enc3}`);
+      const churnPayload = await makeBootstrapPayload('dev_boot_fresh', 'Fresh After Churn');
       const churnRes = await call('POST', '/api/v1/auth/bootstrap-device', {
         ip: '198.51.100.64',
         headers: { Authorization: `Bearer ${bootToken}` },
-        body: {
-          device_id: 'dev_boot_fresh',
-          platform: 'web',
-          device_name: 'Fresh After Churn',
-          device_pubkey_b64u: kp3.publicKeyB64u,
-          enc_pub_key: enc3,
-          enc_key_sig_b64u: sig3,
-          wrapped_user_key_b64u: 'wuk_3',
-        },
+        body: churnPayload.body,
       });
       assert.equal(churnRes.status, 403, 'bootstrap-device must enforce 30d revocation churn limit (403)');
       assert.equal(churnRes.json.error, 'REVOCATION_CHURN_LIMIT_EXCEEDED');
@@ -1160,16 +1176,48 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         .run(uhPair, phoneKp.publicKeyB64u, nowMs, nowMs);
       const hostToken = await signV1Session(SESSION_SECRET, { uh: uhPair, did: 'dev_pair_host', exp: nowMs + 3600_000 });
 
-      const makeValidX25519PubP1 = (seed: number): string => {
-        const b = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) b[i] = ((seed * 53 + i + 7) & 0xff) || 1;
-        return bytesToBase64Url(b);
-      };
-      const makeWrap02 = (plainLen: number, seed: number): string => {
-        const out = new Uint8Array(93 + plainLen);
-        out[0] = 0x02;
-        for (let i = 1; i < out.length; i++) out[i] = ((seed * 37 + i) & 0xff) || 1;
-        return bytesToBase64Url(out);
+      const pairUserPsk = crypto.getRandomValues(new Uint8Array(32));
+      const pairUserPrivKey = crypto.getRandomValues(new Uint8Array(32));
+      const pairAppKeyV1 = crypto.getRandomValues(new Uint8Array(32));
+      const buildPairingEnvelopes = async (tvDeviceId: string, tvEncPubB64u: string) => {
+        const pairPsk = crypto.getRandomValues(new Uint8Array(32));
+        const tvDevicePsk = await deriveDevicePsk(pairUserPsk, uhPair, tvDeviceId);
+        const leafUserKeyPlain = encodeWrappedUserKeyPayload({
+          kind: 'leaf',
+          userPrivateKey32: pairUserPrivKey,
+          devicePsk32: tvDevicePsk,
+        });
+        const [pairingWrappedUserKey, permanentWrappedUserKey, wrappedAppKeyV1] = await Promise.all([
+          wrapKeyEnvelopeV2({
+            plaintextKeyBytes: leafUserKeyPlain,
+            recipientEncPubB64u: tvEncPubB64u,
+            activePsk32: pairPsk,
+            userHash: uhPair,
+            deviceId: tvDeviceId,
+            keySlot: 'pair-user',
+          }),
+          wrapKeyEnvelopeV2({
+            plaintextKeyBytes: leafUserKeyPlain,
+            recipientEncPubB64u: tvEncPubB64u,
+            activePsk32: tvDevicePsk,
+            userHash: uhPair,
+            deviceId: tvDeviceId,
+            keySlot: 'user',
+          }),
+          wrapKeyEnvelopeV2({
+            plaintextKeyBytes: pairAppKeyV1,
+            recipientEncPubB64u: tvEncPubB64u,
+            activePsk32: tvDevicePsk,
+            userHash: uhPair,
+            deviceId: tvDeviceId,
+            keySlot: '1',
+          }),
+        ]);
+        return {
+          pairing_wrapped_user_key_b64u: pairingWrappedUserKey,
+          wrapped_user_key_b64u: permanentWrappedUserKey,
+          wrapped_app_keys_b64u: { '1': wrappedAppKeyV1 },
+        };
       };
       const solvePow = async (ip: string): Promise<{ pow_challenge: string; pow_nonce: string }> => {
         const powRes = await call('GET', '/api/v1/pairing/pow', { ip });
@@ -1200,7 +1248,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       const tvKp = await genEd25519();
       const wrongKp = await genEd25519();
       const tvDevId = 'tv_p1_audit';
-      const tvEncPub = makeValidX25519PubP1(11);
+      const tvEncPub = generateX25519Keypair().publicKeyB64u;
       const tvBindSig = await tvKp.sign(`TP_ENC_BIND:${tvDevId}:${tvEncPub}`);
       const pow1 = await solvePow('198.51.100.71');
 
@@ -1244,12 +1292,13 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       const luRes = await call('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.74',
         headers: { Authorization: `Bearer ${hostToken}` },
-        body: { pairing_code: code, phone_device_id: 'dev_pair_host', phone_enc_pub_key: makeValidX25519PubP1(12) },
+        body: { pairing_code: code, phone_device_id: 'dev_pair_host', phone_enc_pub_key: generateX25519Keypair().publicKeyB64u },
       });
       assert.equal(luRes.status, 200);
       const commitSig1 = await phoneKp.sign(
         `TP_PAIR_COMMIT:${code}:${tvDevId}:${tvKp.publicKeyB64u}:${tvEncPub}:${uhPair}`
       );
+      const pairEnvs1 = await buildPairingEnvelopes(tvDevId, tvEncPub);
       const cmRes = await call('POST', '/api/v1/pairing/commit', {
         ip: '198.51.100.75',
         headers: { Authorization: `Bearer ${hostToken}` },
@@ -1257,9 +1306,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
           pairing_code: code,
           phone_device_id: 'dev_pair_host',
           phone_commit_sig_b64u: commitSig1,
-          pairing_wrapped_user_key_b64u: makeWrap02(65, 1),
-          wrapped_user_key_b64u: makeWrap02(65, 2),
-          wrapped_app_keys_b64u: { '1': makeWrap02(32, 3) },
+          ...pairEnvs1,
         },
       });
       assert.equal(cmRes.status, 200);
@@ -1279,7 +1326,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       // Start a second approved pairing session, then revoke user via admin/users -> pairing_sessions must be atomically wiped!
       const tvKp2 = await genEd25519();
       const tvDevId2 = 'tv_p1_revoked_user';
-      const tvEncPub2 = makeValidX25519PubP1(13);
+      const tvEncPub2 = generateX25519Keypair().publicKeyB64u;
       const pow2 = await solvePow('198.51.100.77');
       const startRes2 = await call('POST', '/api/v1/pairing/start', {
         ip: '198.51.100.77',
@@ -1297,8 +1344,9 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       await call('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.78',
         headers: { Authorization: `Bearer ${hostToken}` },
-        body: { pairing_code: code2, phone_device_id: 'dev_pair_host', phone_enc_pub_key: makeValidX25519PubP1(14) },
+        body: { pairing_code: code2, phone_device_id: 'dev_pair_host', phone_enc_pub_key: generateX25519Keypair().publicKeyB64u },
       });
+      const pairEnvs2 = await buildPairingEnvelopes(tvDevId2, tvEncPub2);
       await call('POST', '/api/v1/pairing/commit', {
         ip: '198.51.100.79',
         headers: { Authorization: `Bearer ${hostToken}` },
@@ -1308,9 +1356,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
           phone_commit_sig_b64u: await phoneKp.sign(
             `TP_PAIR_COMMIT:${code2}:${tvDevId2}:${tvKp2.publicKeyB64u}:${tvEncPub2}:${uhPair}`
           ),
-          pairing_wrapped_user_key_b64u: makeWrap02(65, 4),
-          wrapped_user_key_b64u: makeWrap02(65, 5),
-          wrapped_app_keys_b64u: { '1': makeWrap02(32, 6) },
+          ...pairEnvs2,
         },
       });
 

@@ -12,6 +12,7 @@ paths = [
   '''^android-app/app/src/test/.*\.kt$''',
   '''^src/components/TestRunnerModal\.tsx$''',
   '''^src/data/workerTemplates\.ts$''',
+  '''^scripts/test-teleport-hardening\.ts$''',
 ]
 
 [[allowlists]]
@@ -33,4 +34,16 @@ regexes = [
   '''6d7a7ab6483659a99383a79326aababf7a675d87832ce2f0802e4fd8ff122ee0''',
   '''8c0dab0f9fdcba8e69db61e75917c64b''',
   '''AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8''',
+]
+
+[[allowlists]]
+description = "Historical false positives in two specific past commits only (HEAD and future commits remain scanned)"
+condition = "AND"
+commits = [
+  "b937b98b13a70867f13742547e4d1bc4e596c2a1",
+  "daac6e0ba0f05612e2f80289ca11bb5b091fbaaa",
+]
+paths = [
+  '''^worker-modules/08c-tma-js-core-catalog\.js$''',
+  '''^android-app/app/src/main/java/com/teleport/app/TdLibSinglePassUploader\.kt$''',
 ]
