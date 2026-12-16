@@ -108,8 +108,11 @@ class MainActivity : Activity() {
     private lateinit var webViewAssetLoader: WebViewAssetLoader
 
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var shellLoadJob: Job? = null
     private var pairingPollJob: Job? = null
     private var deltaSyncJob: Job? = null
+    @Volatile
+    private var cachedPairedKeyringState: Boolean? = null
     private var activeTdLibLoginDialog: TdLibLoginDialog? = null
     private var selectedSafVideoUri: Uri? = null
     private var safSelectionCallback: ((Uri) -> Unit)? = null
@@ -238,15 +241,20 @@ class MainActivity : Activity() {
 
     private var pendingClockSyncBootstrapJob: Job? = null
 
-    private fun hasActivePairedKeyring(): Boolean {
+    private fun hasActivePairedKeyring(forceRefresh: Boolean = false): Boolean {
+        if (!forceRefresh) {
+            cachedPairedKeyringState?.let { return it }
+        }
         return try {
             val userHash = keystoreVault.getUserHash()
             val liveKeys = keystoreVault.getAllLiveAppKeys()
-            try {
+            val isActive = try {
                 !userHash.isNullOrBlank() && liveKeys.isNotEmpty()
             } finally {
                 liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
             }
+            cachedPairedKeyringState = isActive
+            isActive
         } catch (_clockErr: ClockNotSyncedException) {
             scheduleClockSyncBootstrapRetry()
             false
@@ -258,8 +266,8 @@ class MainActivity : Activity() {
         pendingClockSyncBootstrapJob = activityScope.launch(Dispatchers.IO) {
             try {
                 // Blocks cleanly off the UI thread until OS NTP or /health server_time_ms syncs (zero Keystore wipe)
-                val userHash = keystoreVault.getUserHash()
-                if (!userHash.isNullOrBlank()) {
+                val paired = hasActivePairedKeyring(forceRefresh = true)
+                if (paired) {
                     withContext(Dispatchers.Main) {
                         if (!isFinishing && !isDestroyed) {
                             triggerBackgroundCatalogDeltaSync()
@@ -537,7 +545,8 @@ class MainActivity : Activity() {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
             // Guided 0-Typing TV Wizard: If on TV/first start with known URL but no keyring yet,
             // open the 2-Step SAS Pairing overlay automatically after loading the shell!
-            loadTelePortUrl(savedUrl, autoStartWizardIfUnpaired = isTvPlatform() && !hasActivePairedKeyring())
+            // Both Keystore keyring check (cached) and ensureLocalShellIndexFile() run on Dispatchers.IO.
+            loadTelePortUrl(savedUrl, autoStartWizardIfUnpaired = isTvPlatform())
         } else {
             showServerSetupScreen(canCancel = false)
         }
@@ -811,23 +820,32 @@ class MainActivity : Activity() {
         autoRetryAttemptCount = 0
         lastErrorAllowAutoRetry = false
         cancelScheduledAutoRetry()
-        configuredServerOrigin = ServerConfigStore.extractOrigin(httpsUrl)
+        val targetOrigin = ServerConfigStore.extractOrigin(httpsUrl)
+        configuredServerOrigin = targetOrigin
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        // Strictly load local WebViewAssetLoader shell instead of executing remote Worker HTML directly
-        offlineShellManager.ensureLocalShellIndexFile(
-            configuredServerOrigin = configuredServerOrigin,
-            forceBuiltinOfflineGui = false
-        )
-        currentWebViewOrigin = LOCAL_ASSET_ORIGIN
-        webView.loadUrl(LOCAL_SHELL_INDEX_URL)
-        webView.requestFocus()
 
-        if (hasActivePairedKeyring()) {
-            triggerBackgroundCatalogDeltaSync()
-        } else if (autoStartWizardIfUnpaired) {
-            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+        shellLoadJob?.cancel()
+        shellLoadJob = activityScope.launch {
+            // Strictly offload local shell index write (atomicWriteBytes + fos.fd.sync()) and Keystore keyring check to Dispatchers.IO
+            val isPaired = withContext(Dispatchers.IO) {
+                offlineShellManager.ensureLocalShellIndexFile(
+                    configuredServerOrigin = targetOrigin,
+                    forceBuiltinOfflineGui = false
+                )
+                hasActivePairedKeyring()
+            }
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@launch
+            currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+            webView.loadUrl(LOCAL_SHELL_INDEX_URL)
+            webView.requestFocus()
+
+            if (isPaired) {
+                triggerBackgroundCatalogDeltaSync()
+            } else if (autoStartWizardIfUnpaired) {
+                showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+            }
         }
     }
 
@@ -842,16 +860,24 @@ class MainActivity : Activity() {
             configuredServerOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
                 ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
         }
+        val targetOrigin = configuredServerOrigin
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        offlineShellManager.ensureLocalShellIndexFile(
-            configuredServerOrigin = configuredServerOrigin,
-            forceBuiltinOfflineGui = forceBuiltinOfflineGui
-        )
-        currentWebViewOrigin = LOCAL_ASSET_ORIGIN
-        webView.loadUrl(LOCAL_SHELL_INDEX_URL)
-        webView.requestFocus()
+
+        shellLoadJob?.cancel()
+        shellLoadJob = activityScope.launch {
+            withContext(Dispatchers.IO) {
+                offlineShellManager.ensureLocalShellIndexFile(
+                    configuredServerOrigin = targetOrigin,
+                    forceBuiltinOfflineGui = forceBuiltinOfflineGui
+                )
+            }
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@launch
+            currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+            webView.loadUrl(LOCAL_SHELL_INDEX_URL)
+            webView.requestFocus()
+        }
     }
 
     private fun triggerBackgroundCatalogDeltaSync() {
@@ -1084,6 +1110,7 @@ class MainActivity : Activity() {
                             statusHintView.text = "2. Handy erkannt! Bitte bestätige auf dem Handy, dass der 5-stellige SAS-Code exakt übereinstimmt."
                         }
                         is TeleportAuthClient.PairingPollState.Approved -> {
+                            cachedPairedKeyringState = true
                             sasBadgeView.text = "✓ GEKOPPELT"
                             statusHintView.setTextColor(Color.parseColor("#34D399"))
                             statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!"
@@ -1214,10 +1241,16 @@ class MainActivity : Activity() {
 
             if (!savedOrigin.isNullOrBlank()) {
                 configuredServerOrigin = savedOrigin
-                offlineShellManager.ensureLocalShellIndexFile(configuredServerOrigin, forceBuiltinOfflineGui = false)
-                currentWebViewOrigin = LOCAL_ASSET_ORIGIN
-                freshWebView.loadUrl(LOCAL_SHELL_INDEX_URL)
-                freshWebView.requestFocus()
+                shellLoadJob?.cancel()
+                shellLoadJob = activityScope.launch {
+                    withContext(Dispatchers.IO) {
+                        offlineShellManager.ensureLocalShellIndexFile(savedOrigin, forceBuiltinOfflineGui = false)
+                    }
+                    if (isFinishing || isDestroyed || webView !== freshWebView) return@launch
+                    currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+                    freshWebView.loadUrl(LOCAL_SHELL_INDEX_URL)
+                    freshWebView.requestFocus()
+                }
             } else {
                 showServerSetupScreen(canCancel = false)
             }
@@ -1461,7 +1494,7 @@ class MainActivity : Activity() {
         }
 
         lateinit var connectBtn: Button
-        fun triggerConnect(rawUrl: String, receivedFromPhoneQr: Boolean = false) {
+        fun triggerConnect(rawUrl: String, @Suppress("UNUSED_PARAMETER") receivedFromPhoneQr: Boolean = false) {
             if (!connectBtn.isEnabled) return
             val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
             if (normalized == null) {
@@ -1497,8 +1530,7 @@ class MainActivity : Activity() {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
                         configuredServerOrigin = nextOrigin
                         Toast.makeText(this@MainActivity, "Verbunden!", Toast.LENGTH_SHORT).show()
-                        val shouldLaunchZeroTouchWizard = receivedFromPhoneQr || !hasActivePairedKeyring()
-                        loadTelePortUrl(normalized, autoStartWizardIfUnpaired = shouldLaunchZeroTouchWizard)
+                        loadTelePortUrl(normalized, autoStartWizardIfUnpaired = true)
                     } else {
                         feedbackText.setTextColor(Color.parseColor("#F87171"))
                         feedbackText.text = "Verbindung fehlgeschlagen: $msg"
@@ -3325,6 +3357,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
+        shellLoadJob?.cancel()
         pairingPollJob?.cancel()
         deltaSyncJob?.cancel()
         activeTdLibLoginDialog?.dismiss()

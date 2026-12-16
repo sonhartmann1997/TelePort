@@ -14,9 +14,13 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.security.Security
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * TelePort V1.4-Final (Phase 0) — JVM Unit Tests for Android/Fire-TV `SlabDataSource`
@@ -460,5 +464,113 @@ class SlabDataSourceTest {
         assertEquals(3, SlabDataSource.computeSafeMaxRetainedSlabs(1024L * 1024L * 1024L))
         assertEquals(2, SlabDataSource.computeSafeMaxRetainedSlabs(512L * 1024L * 1024L))
         assertEquals(1, SlabDataSource.computeSafeMaxRetainedSlabs(256L * 1024L * 1024L))
+    }
+
+    @Test
+    fun testZeroizeDirectBufferBlockWritesAndRange() {
+        for (size in intArrayOf(17, 16_384, 50_000)) {
+            val buf = ByteBuffer.allocateDirect(size)
+            for (i in 0 until size) {
+                buf.put(i, ((i * 13 + 7) and 0xFF).coerceAtLeast(1).toByte())
+            }
+            buf.position(5)
+            buf.limit(size - 3)
+
+            SlabDataSource.zeroizeDirectBuffer(buf)
+
+            // Preserves caller's position/limit while zeroing the entire capacity
+            assertEquals(5, buf.position())
+            assertEquals(size - 3, buf.limit())
+            for (i in 0 until size) {
+                assertEquals("Byte at $i must be 0", 0.toByte(), buf.get(i))
+            }
+        }
+
+        // Verify zeroizeDirectBufferRange clears strictly [startOffset, endExclusive)
+        val ranged = ByteBuffer.allocateDirect(40_000)
+        for (i in 0 until 40_000) {
+            ranged.put(i, 0x5A.toByte())
+        }
+        SlabDataSource.zeroizeDirectBufferRange(ranged, 1_234, 38_765)
+        for (i in 0 until 1_234) {
+            assertEquals(0x5A.toByte(), ranged.get(i))
+        }
+        for (i in 1_234 until 38_765) {
+            assertEquals(0.toByte(), ranged.get(i))
+        }
+        for (i in 38_765 until 40_000) {
+            assertEquals(0x5A.toByte(), ranged.get(i))
+        }
+    }
+
+    @Test
+    fun testDirectSliceInPlaceDecryptFallbackAndSecretKeySpecReuse() {
+        // 1. Direct verification that Conscrypt Cipher.update/doFinal runs cleanly on duplicate() slices of one 1-MiB DirectBuffer
+        val mat = TeleportCryptoV2.deriveMediaCtrV2Material(mediaMasterKey, sourceSalt)
+        val slotLen = TeleportCryptoV2.SLAB_SLOT_SIZE
+        val plainSlot = expectedPlaintext.copyOfRange(0, slotLen)
+        val cipherSlot = TeleportCryptoV2.xcryptCtrAtOffset(mat.encKey, mat.streamIv, 0L, plainSlot)
+
+        val direct1MiB = ByteBuffer.allocateDirect(slotLen)
+        direct1MiB.put(cipherSlot)
+        val cipher = SlabDataSource.newConscryptAesCtrCipher()
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(mat.encKey, "AES"), IvParameterSpec(mat.streamIv))
+
+        val ctSlice = direct1MiB.duplicate()
+        val ptSlice = direct1MiB.duplicate()
+        var pos = 0
+        while (pos < slotLen) {
+            val chunkLen = minOf(SlabDataSource.IO_BUFFER_256_KIB, slotLen - pos)
+            val end = pos + chunkLen
+            ctSlice.clear(); ctSlice.position(pos); ctSlice.limit(end)
+            ptSlice.clear(); ptSlice.position(pos); ptSlice.limit(end)
+            val outLen = if (end >= slotLen) cipher.doFinal(ctSlice, ptSlice) else cipher.update(ctSlice, ptSlice)
+            assertEquals(chunkLen, outLen)
+            pos = end
+        }
+        val actualDirect = ByteArray(slotLen)
+        direct1MiB.clear()
+        direct1MiB.get(actualDirect)
+        assertArrayEquals(plainSlot, actualDirect)
+
+        // 2. Verify SlabVerifyDecryptReader uses direct-slice decryption & caches SecretKeySpec per extent (2 extents -> 2 allocs across 4 slots)
+        val transportDirect = FakeLocalSlabTransport(mapOf(slab1IdHex to slab1File, slab2IdHex to slab2File))
+        buildValidManifest().use { manifest ->
+            SlabDataSource.SlabVerifyDecryptReader(manifest, transportDirect).use { reader ->
+                assertEquals(REAL_TOTAL_SIZE.toLong(), reader.openRange(0L, C.LENGTH_UNSET.toLong()))
+                val out = ByteArrayOutputStream(REAL_TOTAL_SIZE)
+                val buf = ByteArray(32_768)
+                while (true) {
+                    val n = reader.readBytes(buf, 0, buf.size)
+                    if (n == C.RESULT_END_OF_INPUT) break
+                    out.write(buf, 0, n)
+                }
+                assertArrayEquals(expectedPlaintext, out.toByteArray())
+                assertTrue("Direct in-place slice path should stay active on Conscrypt", reader.directInPlaceSupported)
+                assertEquals(
+                    "SecretKeySpec must be allocated once per extent (2 extents across 4 sequential slots)",
+                    2,
+                    reader.keySpecAllocationCountForTest
+                )
+            }
+        }
+
+        // 3. Verify 64-KiB scratch-buffer fallback path produces bit-identical plaintext when direct-slice overlap is disabled
+        val transportFallback = FakeLocalSlabTransport(mapOf(slab1IdHex to slab1File, slab2IdHex to slab2File))
+        buildValidManifest().use { manifest ->
+            SlabDataSource.SlabVerifyDecryptReader(manifest, transportFallback).use { reader ->
+                reader.directInPlaceSupported = false
+                assertEquals(REAL_TOTAL_SIZE.toLong(), reader.openRange(0L, C.LENGTH_UNSET.toLong()))
+                val out = ByteArrayOutputStream(REAL_TOTAL_SIZE)
+                val buf = ByteArray(49_152)
+                while (true) {
+                    val n = reader.readBytes(buf, 0, buf.size)
+                    if (n == C.RESULT_END_OF_INPUT) break
+                    out.write(buf, 0, n)
+                }
+                assertArrayEquals(expectedPlaintext, out.toByteArray())
+                assertEquals(2, reader.keySpecAllocationCountForTest)
+            }
+        }
     }
 }

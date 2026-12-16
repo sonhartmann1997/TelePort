@@ -7,8 +7,11 @@ import android.net.Uri
 import android.os.StatFs
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,6 +23,7 @@ import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Teleport V1.4 – SQLCipher-Encrypted Local Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Delta-Sync.
@@ -45,6 +49,7 @@ class TeleportLocalCatalogDb(
         private const val MAX_RETRY_ATTEMPTS = 4
         private const val BASE_BACKOFF_MS = 1200L
         private const val MAX_BACKOFF_MS = 30_000L
+        private const val META_KEY_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
         private val jitterRandom = SecureRandom()
 
         @Volatile
@@ -94,6 +99,8 @@ class TeleportLocalCatalogDb(
     private val appContext = context.applicationContext
     private val dbLock = Any()
     private val deltaSyncMutex = Mutex()
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val startupMaintenanceScheduled = AtomicBoolean(false)
     @Volatile
     private var supportOpenHelper: SupportSQLiteOpenHelper? = null
 
@@ -164,6 +171,7 @@ class TeleportLocalCatalogDb(
                 supportOpenHelper?.close()
             } catch (_e: Exception) {}
             supportOpenHelper = null
+            startupMaintenanceScheduled.set(false)
         }
     }
 
@@ -179,19 +187,81 @@ class TeleportLocalCatalogDb(
         } catch (_e: Exception) {}
     }
 
-    private fun onOpenDb(db: SupportSQLiteDatabase) {
-        try {
-            db.query("PRAGMA quick_check").use { it.moveToFirst() }
-        } catch (_e: Exception) {}
-        if (!db.isReadOnly) {
-            try {
-                // Strictly forbid any plaintext media_sources / stream keys in SQLite
-                db.execSQL("UPDATE media_sources SET decrypted_sources_json = '' WHERE decrypted_sources_json != '';")
-            } catch (_e: Exception) {}
+    private fun onOpenDb(@Suppress("UNUSED_PARAMETER") db: SupportSQLiteDatabase) {
+        // Never block the Main-Thread (or initial resume read) with PRAGMA quick_check / legacy cleanup:
+        // defer both to Dispatchers.IO once per DB open lifecycle.
+        if (startupMaintenanceScheduled.compareAndSet(false, true)) {
+            maintenanceScope.launch {
+                runDeferredMaintenanceOnIo()
+            }
         }
     }
 
+    private fun runDeferredMaintenanceOnIo() {
+        synchronized(dbLock) {
+            val helper = supportOpenHelper ?: return
+            val db = try {
+                helper.writableDatabase
+            } catch (_e: Exception) {
+                return
+            }
+            try {
+                db.query("PRAGMA quick_check").use { it.moveToFirst() }
+            } catch (_e: Exception) {}
+
+            if (!db.isReadOnly) {
+                runLegacyPlaintextSourcesCleanupOnce(db)
+            }
+        }
+    }
+
+    private fun runLegacyPlaintextSourcesCleanupOnce(db: SupportSQLiteDatabase) {
+        try {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS local_db_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL
+                );
+                """.trimIndent()
+            )
+            val alreadyCleaned = db.query(
+                "SELECT meta_value FROM local_db_meta WHERE meta_key = ? LIMIT 1",
+                arrayOf(META_KEY_LEGACY_SOURCES_CLEANED)
+            ).use { cursor ->
+                cursor.moveToFirst() && cursor.getString(0) == "1"
+            }
+            if (alreadyCleaned) {
+                return
+            }
+
+            val hasLegacyPlaintext = db.query(
+                "SELECT 1 FROM media_sources WHERE decrypted_sources_json != '' LIMIT 1"
+            ).use { cursor ->
+                cursor.moveToFirst()
+            }
+            if (hasLegacyPlaintext) {
+                // Strictly forbid any plaintext media_sources / stream keys in SQLite
+                db.execSQL("UPDATE media_sources SET decrypted_sources_json = '' WHERE decrypted_sources_json != '';")
+            }
+
+            val cv = ContentValues().apply {
+                put("meta_key", META_KEY_LEGACY_SOURCES_CLEANED)
+                put("meta_value", "1")
+            }
+            db.insert("local_db_meta", SQLiteDatabase.CONFLICT_REPLACE, cv)
+        } catch (_e: Exception) {}
+    }
+
     private fun onCreateDb(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_db_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            );
+            """.trimIndent()
+        )
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS local_sync_meta (

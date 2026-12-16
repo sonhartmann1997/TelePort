@@ -66,15 +66,18 @@ class TelePortApplication : Application() {
             return
         }
 
-        // 1. Run filesystem startup janitor on cacheDir/tdlib_files (sparing active upload-staging files)
-        tdLibManager.runStartupFileJanitor()
-
-        // 2. Register ConnectivityManager.NetworkCallback for TDLib SetNetworkType & OkHttp pool eviction
+        // 1. Register ConnectivityManager.NetworkCallback for TDLib SetNetworkType & OkHttp pool eviction
         tdLibManager.registerNetworkCallback()
 
-        // 3. Offload Keystore vault reads, clock-offset sync, and TDLib cold-start check to Dispatchers.IO
-        //    so Application.onCreate() never blocks the UI thread on 1-GB Fire TV sticks.
+        // 2. Offload filesystem startup janitor, Keystore vault reads, clock-offset sync, and TDLib cold-start
+        //    check to Dispatchers.IO so Application.onCreate() never blocks the UI thread on 1-GB Fire TV sticks.
+        //    Running the janitor before ensureStartedAsync() prevents racing with new TDLib cache writes.
         appScope.launch {
+            try {
+                tdLibManager.runStartupFileJanitor()
+            } catch (_e: Exception) {
+                // Best-effort cache janitor; never block cold start.
+            }
             val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
             val hasOnlineServer = !activeServer.isNullOrBlank() &&
                 !ServerConfigStore.isOfflineOrigin(activeServer)

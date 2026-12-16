@@ -62,6 +62,9 @@ import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Teleport V1 – Step 3.5: Native Fullscreen `PlayerActivity` (Media3 1.9.0 + Jellyfin FFmpeg + Fire TV 1-GB RAM Protection).
@@ -111,6 +114,7 @@ class PlayerActivity : Activity() {
         const val SEEK_STEP_MS: Long = 10_000L
         const val SEEK_ACCELERATED_STEP_MS: Long = 30_000L
         const val PROGRESS_LOCAL_SAVE_INTERVAL_MS: Long = 5_000L
+        const val PROGRESS_FLUSH_TIMEOUT_MS: Long = 1_500L
         const val HUD_AUTO_HIDE_MS: Long = 4_500L
 
         private val PREFERRED_GERMAN_LANGUAGES = arrayOf("de", "deu", "ger")
@@ -156,6 +160,24 @@ class PlayerActivity : Activity() {
             override val securityRank: Int = if (manifest.isAes256Ctr) 2 else 1
         }
     }
+
+    private data class ParsedResumeSpec(
+        val mediaId: String,
+        val profileId: String,
+        val season: Int,
+        val episode: Int,
+        val forceStartFromBeginning: Boolean,
+        val explicitResumeSec: Int
+    )
+
+    private data class ProgressSnapshot(
+        val mediaId: String,
+        val profileId: String,
+        val season: Int,
+        val episode: Int,
+        val positionSec: Int,
+        val durationSec: Int
+    )
 
     // Application singletons
     private lateinit var tdLibManager: TdLibManager
@@ -221,6 +243,11 @@ class PlayerActivity : Activity() {
     private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val progressIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "tp-player-progress-io").apply { isDaemon = true }
+    }
+    @Volatile
+    private var cachedUserHash: String? = null
 
     // Commit debounced D-Pad seek after 350 ms of D-Pad quiet time (prevents TDLib seek storms!)
     private val commitDebouncedSeekRunnable = Runnable {
@@ -248,9 +275,9 @@ class PlayerActivity : Activity() {
                 }
                 updateHudTimeAndProgress()
 
-                // Persist locally every 5 seconds while playing
+                // Capture position on mainHandler, execute SQLCipher write on dedicated single-thread IO executor
                 if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
-                    saveProgressLocallySynchronously()
+                    saveProgressLocallyAsync()
                 }
             }
             mainHandler.postDelayed(this, PROGRESS_LOCAL_SAVE_INTERVAL_MS)
@@ -328,7 +355,12 @@ class PlayerActivity : Activity() {
                     mainHandler.post {
                         unbindPayloadBridgeSafely()
                         if (isFinishing || isDestroyed) return@post
-                        if (rawPayload.isEmpty() || !tdlibReady || !parsePlayPayloadJson(rawPayload)) {
+                        val parsedResume = if (rawPayload.isNotEmpty() && tdlibReady) {
+                            parsePlayPayloadJson(rawPayload)
+                        } else {
+                            null
+                        }
+                        if (parsedResume == null) {
                             Toast.makeText(
                                 this@PlayerActivity,
                                 if (!tdlibReady && rawPayload.isNotEmpty()) {
@@ -341,11 +373,53 @@ class PlayerActivity : Activity() {
                             finish()
                             return@post
                         }
-                        savedInstancePositionOverrideMs?.let { currentPositionMs = it }
-                        savedInstancePlayWhenReadyOverride?.let { shouldPlayWhenReady = it }
-                        payloadLoadedFromBridge = true
-                        if (activityStarted && exoPlayer == null) {
-                            startPlaybackSessionIfReady()
+
+                        val finishResumeAndStart: (Int) -> Unit = { localSavedSec ->
+                            if (!isFinishing && !isDestroyed) {
+                                val startSec = if (parsedResume.forceStartFromBeginning) {
+                                    0
+                                } else {
+                                    maxOf(parsedResume.explicitResumeSec, localSavedSec)
+                                }
+                                currentPositionMs = savedInstancePositionOverrideMs ?: (startSec.toLong() * 1_000L)
+                                savedInstancePlayWhenReadyOverride?.let { shouldPlayWhenReady = it }
+                                payloadLoadedFromBridge = true
+                                if (activityStarted && exoPlayer == null) {
+                                    startPlaybackSessionIfReady()
+                                }
+                            }
+                        }
+
+                        // Resolve local SQLCipher watch_progress asynchronously on progressIoExecutor before starting playback
+                        val needLocalDbLookup = savedInstancePositionOverrideMs == null &&
+                            !parsedResume.forceStartFromBeginning &&
+                            parsedResume.mediaId.isNotEmpty() &&
+                            !progressIoExecutor.isShutdown
+                        if (needLocalDbLookup) {
+                            try {
+                                progressIoExecutor.execute {
+                                    val localSavedSec = try {
+                                        val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
+                                        cachedUserHash = userHash
+                                        catalogDb.getWatchProgressPositionSec(
+                                            userHash = userHash,
+                                            profileId = parsedResume.profileId,
+                                            mediaId = parsedResume.mediaId,
+                                            season = parsedResume.season,
+                                            episode = parsedResume.episode
+                                        )
+                                    } catch (_e: Exception) {
+                                        0
+                                    }
+                                    mainHandler.post {
+                                        finishResumeAndStart(localSavedSec)
+                                    }
+                                }
+                            } catch (_e: Exception) {
+                                finishResumeAndStart(0)
+                            }
+                        } else {
+                            finishResumeAndStart(0)
                         }
                     }
                 } catch (_e: Exception) {
@@ -487,8 +561,8 @@ class PlayerActivity : Activity() {
         }
         isScrubbingDebounceActive = false
 
-        // 1. Synchronous (<2 ms) local SQLite write + 2. WorkManager OneTimeWorkRequest E2E upload
-        persistProgressSyncAndDispatchWorkManager()
+        // 1. Flush final watch progress on dedicated single-thread IO executor + 2. WorkManager E2E upload
+        persistProgressAndDispatchWorkManager(awaitFlush = true)
 
         // 3. Clear screen-saver lock immediately
         applyKeepScreenOnFlag(false)
@@ -510,6 +584,14 @@ class PlayerActivity : Activity() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         unbindPayloadBridgeSafely()
         releaseMediaSessionAndPlayerInOnStop()
+        if (!progressIoExecutor.isShutdown) {
+            progressIoExecutor.shutdown()
+            try {
+                progressIoExecutor.awaitTermination(PROGRESS_FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         for (src in sourcesList) {
             when (src) {
                 is PlayableSourceCandidate.SlabV2 -> {
@@ -552,8 +634,8 @@ class PlayerActivity : Activity() {
         return PlayableSourceCandidate.LegacyV1(AesCtrMultiChunkDataSource.parseSingleSourceObject(srcObj))
     }
 
-    private fun parsePlayPayloadJson(rawJson: String): Boolean {
-        if (rawJson.isEmpty() || !rawJson.startsWith("{")) return false
+    private fun parsePlayPayloadJson(rawJson: String): ParsedResumeSpec? {
+        if (rawJson.isEmpty() || !rawJson.startsWith("{")) return null
         return try {
             val root = JSONObject(rawJson)
             val rootSchemaVersion = root.optInt("schema_version", 1)
@@ -587,38 +669,30 @@ class PlayerActivity : Activity() {
                     parseSingleCandidate(singleObj, rootSchemaVersion)?.let { parsedSources.add(it) }
                 }
             }
-            if (parsedSources.isEmpty()) return false
+            if (parsedSources.isEmpty()) return null
 
             sourcesList = filterOrOrderSourcesForDisplayHdr(parsedSources)
             selectedSource = selectPreferredCandidate(sourcesList, preferredSourceId)
 
-            // Resolve initial resume position: honor explicit start_from_beginning (completed / restart),
-            // otherwise merge payload resume_position_sec with local SQLite watch_progress (for 0-Worker offline mode)
             val forceStartFromBeginning = root.optBoolean("start_from_beginning", false)
             val explicitResumeSec = if (forceStartFromBeginning) {
                 0
             } else {
                 root.optInt("resume_position_sec", 0).coerceAtLeast(0)
             }
-            val localSavedSec = if (!forceStartFromBeginning && mediaId.isNotEmpty()) {
-                val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
-                catalogDb.getWatchProgressPositionSec(
-                    userHash = userHash,
-                    profileId = profileId,
-                    mediaId = mediaId,
-                    season = seasonNumber,
-                    episode = episodeNumber
-                )
-            } else {
-                0
-            }
-            val startSec = if (forceStartFromBeginning) 0 else maxOf(explicitResumeSec, localSavedSec)
-            currentPositionMs = startSec.toLong() * 1_000L
+            currentPositionMs = explicitResumeSec.toLong() * 1_000L
 
             updateTitleAndBadgesUi()
-            true
+            ParsedResumeSpec(
+                mediaId = mediaId,
+                profileId = profileId,
+                season = seasonNumber,
+                episode = episodeNumber,
+                forceStartFromBeginning = forceStartFromBeginning,
+                explicitResumeSec = explicitResumeSec
+            )
         } catch (_e: Exception) {
-            false
+            null
         }
     }
 
@@ -858,7 +932,7 @@ class PlayerActivity : Activity() {
             updateScreenSaverProtectionFlag()
 
             if (playbackState == Player.STATE_ENDED) {
-                persistProgressSyncAndDispatchWorkManager()
+                persistProgressAndDispatchWorkManager(awaitFlush = false)
                 showHudOverlay(autoHide = false)
             } else if (playbackState == Player.STATE_READY) {
                 val dur = exoPlayer?.duration ?: C.TIME_UNSET
@@ -875,8 +949,8 @@ class PlayerActivity : Activity() {
             updateScreenSaverProtectionFlag()
 
             if (!playWhenReady) {
-                // On Pause: synchronous (<2 ms) local SQLite write + WorkManager E2E upload (Rule 2)
-                persistProgressSyncAndDispatchWorkManager()
+                // On Pause: offloaded SQLCipher write + WorkManager E2E upload on dedicated IO executor
+                persistProgressAndDispatchWorkManager(awaitFlush = false)
                 showHudOverlay(autoHide = false)
             } else {
                 scheduleHudAutoHide()
@@ -909,7 +983,7 @@ class PlayerActivity : Activity() {
         override fun onPlayerError(error: PlaybackException) {
             bufferingSpinner.visibility = View.GONE
             applyKeepScreenOnFlag(false)
-            persistProgressSyncAndDispatchWorkManager()
+            persistProgressAndDispatchWorkManager(awaitFlush = false)
 
             // 403 Forbidden: Bot-Chat wurde noch nicht mit /start geöffnet -> kein Quellen-Failover, sondern 1-Klick-Dialog!
             val botNotStarted = generateSequence<Throwable>(error) { it.cause }
@@ -1054,10 +1128,10 @@ class PlayerActivity : Activity() {
     }
 
     // =========================================================================
-    // 5. Synchronous (<2 ms) Local SQLite Write & WorkManager E2E Upload
+    // 5. Dedicated Single-Thread IO Local SQLCipher Write & WorkManager E2E Upload
     // =========================================================================
 
-    private fun saveProgressLocallySynchronously(): TeleportLocalCatalogDb.WatchProgressRow? {
+    private fun captureCurrentProgressSnapshotOnMain(): ProgressSnapshot? {
         if (mediaId.isEmpty()) return null
         val player = exoPlayer
         val posMs = if (isScrubbingDebounceActive) {
@@ -1071,39 +1145,93 @@ class PlayerActivity : Activity() {
         val durSec = (durMs.coerceAtLeast(0L) / 1_000L).toInt()
         if (posSec <= 0 && lastSyncedPositionSec <= 0) return null
 
-        val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
         lastSyncedPositionSec = posSec
+        return ProgressSnapshot(
+            mediaId = mediaId,
+            profileId = profileId,
+            season = seasonNumber,
+            episode = episodeNumber,
+            positionSec = posSec,
+            durationSec = durSec
+        )
+    }
 
+    private fun writeProgressSnapshotOnIo(
+        snapshot: ProgressSnapshot,
+        dispatchWorkManager: Boolean
+    ): TeleportLocalCatalogDb.WatchProgressRow? {
         return try {
-            catalogDb.saveWatchProgressFast(
+            val userHash = cachedUserHash?.takeIf { it.isNotBlank() }
+                ?: keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }.also {
+                    cachedUserHash = it
+                }
+            val savedRow = catalogDb.saveWatchProgressFast(
                 userHash = userHash,
-                profileId = profileId,
-                mediaId = mediaId,
-                season = seasonNumber,
-                episode = episodeNumber,
-                positionSec = posSec,
-                durationSec = durSec,
+                profileId = snapshot.profileId,
+                mediaId = snapshot.mediaId,
+                season = snapshot.season,
+                episode = snapshot.episode,
+                positionSec = snapshot.positionSec,
+                durationSec = snapshot.durationSec,
                 updatedAt = authClient.adjustedCurrentTimeMillis()
             )
+            if (dispatchWorkManager) {
+                WatchProgressSyncWorker.enqueue(
+                    context = applicationContext,
+                    profileId = savedRow.profileId,
+                    mediaId = savedRow.mediaId,
+                    season = savedRow.season,
+                    episode = savedRow.episode
+                )
+            }
+            savedRow
         } catch (_e: Exception) {
             null
         }
     }
 
+    private fun saveProgressLocallyAsync() {
+        val snapshot = captureCurrentProgressSnapshotOnMain() ?: return
+        if (progressIoExecutor.isShutdown) return
+        try {
+            progressIoExecutor.execute {
+                writeProgressSnapshotOnIo(snapshot, dispatchWorkManager = false)
+            }
+        } catch (_e: Exception) {}
+    }
+
     /**
-     * Writes the current watch progress synchronously (<2 ms) into local SQLite first
-     * and immediately fires a `OneTimeWorkRequest` in `WorkManager` (`WatchProgressSyncWorker.enqueue`)
-     * for E2E-encrypted `POST /api/user/progress` upload with OCC + LWW-Merge on `409`.
+     * Captures the latest position on `mainHandler` and offloads the local SQLCipher write +
+     * `WorkManager` `OneTimeWorkRequest` (`WatchProgressSyncWorker.enqueue`) onto `progressIoExecutor`.
+     * When `awaitFlush == true` (in `onStop()`), waits briefly for the FIFO queue to drain so pressing
+     * the Home button never loses the final timestamp.
      */
-    private fun persistProgressSyncAndDispatchWorkManager() {
-        val savedRow = saveProgressLocallySynchronously() ?: return
-        WatchProgressSyncWorker.enqueue(
-            context = applicationContext,
-            profileId = savedRow.profileId,
-            mediaId = savedRow.mediaId,
-            season = savedRow.season,
-            episode = savedRow.episode
-        )
+    private fun persistProgressAndDispatchWorkManager(awaitFlush: Boolean) {
+        val snapshot = captureCurrentProgressSnapshotOnMain()
+        if (progressIoExecutor.isShutdown) {
+            if (awaitFlush && snapshot != null) {
+                writeProgressSnapshotOnIo(snapshot, dispatchWorkManager = true)
+            }
+            return
+        }
+        try {
+            val future = progressIoExecutor.submit {
+                if (snapshot != null) {
+                    writeProgressSnapshotOnIo(snapshot, dispatchWorkManager = true)
+                }
+            }
+            if (awaitFlush) {
+                try {
+                    future.get(PROGRESS_FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (_e: Exception) {
+                    // Best-effort bounded flush; never block lifecycle into ANR
+                }
+            }
+        } catch (_e: Exception) {
+            if (awaitFlush && snapshot != null) {
+                writeProgressSnapshotOnIo(snapshot, dispatchWorkManager = true)
+            }
+        }
     }
 
     // =========================================================================

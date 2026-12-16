@@ -100,6 +100,7 @@ class SlabDataSource(
         const val SLAB_SLOT_SIZE_LONG: Long = TeleportCryptoV2.SLAB_SLOT_SIZE.toLong() // 1,048,576 B (1 MiB)
         const val SLAB_TOTAL_SIZE_LONG: Long = TeleportCryptoV2.SLAB_TOTAL_SIZE.toLong() // 201,334,784 B
         const val IO_BUFFER_256_KIB: Int = 256 * 1024 // 262,144 B reused in-place ByteBuffer (zero mmap)
+        const val DECRYPT_SCRATCH_64_KIB: Int = 64 * 1024 // 65,536 B fallback scratch buffer if provider rejects direct-buffer overlap
         const val TDLIB_RANGE_GRID_SLOTS: Int = 4 // 4-MiB TDLib download grid (s & ~3)
         const val TDLIB_DOWNLOAD_PRIORITY: Int = 32
         const val DEFAULT_MAX_RETAINED_SLABS: Int = 3 // <= 576 MiB local Fire TV window
@@ -110,6 +111,9 @@ class SlabDataSource(
         const val MAX_STALL_RETRIES_PER_WAIT: Int = 5
 
         private val SLOT_HASH_PREFIX_BYTES = "teleport:v1:slot:".toByteArray(Charsets.UTF_8)
+        private val ZERO_BLOCK = ByteArray(16384) // Immutable 16-KiB zero block for fast bulk zeroing
+        private val ZERO_KEY_32 = ByteArray(32)
+        private val ZERO_IV_16 = ByteArray(16)
 
         /**
          * Computes the `4-MiB` TDLib range-grid window (`docs/CONTRACT.md` §3.1.2):
@@ -280,8 +284,23 @@ class SlabDataSource(
         internal fun zeroizeDirectBuffer(buf: ByteBuffer) {
             val dup = buf.duplicate()
             dup.clear()
-            while (dup.hasRemaining()) {
-                dup.put(0.toByte())
+            zeroizeRemaining(dup)
+        }
+
+        internal fun zeroizeDirectBufferRange(buf: ByteBuffer, startOffset: Int, endExclusive: Int) {
+            if (startOffset >= endExclusive) return
+            val dup = buf.duplicate()
+            dup.position(startOffset)
+            dup.limit(endExclusive)
+            zeroizeRemaining(dup)
+        }
+
+        private fun zeroizeRemaining(dup: ByteBuffer) {
+            var remaining = dup.remaining()
+            while (remaining > 0) {
+                val n = minOf(remaining, ZERO_BLOCK.size)
+                dup.put(ZERO_BLOCK, 0, n)
+                remaining -= n
             }
         }
     }
@@ -1008,11 +1027,22 @@ class SlabDataSource(
         private val aesCtrCipher: Cipher = newConscryptAesCtrCipher()
         private val slotSha256: MessageDigest = newConscryptSha256()
 
-        // Reused 256-KiB direct ByteBuffer for FileChannel.read() AND in-place Cipher.update (ZERO mmap!)
+        // Reused 256-KiB direct ByteBuffer for FileChannel.read() & Pass 1 hashing (ZERO mmap!)
         private val ioBuffer256KiB: ByteBuffer = ByteBuffer.allocateDirect(IO_BUFFER_256_KIB)
 
-        // Off-heap 1-MiB buffer for TOCTOU-free Verify-before-Decrypt of the active slot
+        // Off-heap 1-MiB buffer for TOCTOU-free Verify-before-Decrypt & direct in-place slice decryption
         private val verifiedSlotBuffer1MiB: ByteBuffer = ByteBuffer.allocateDirect(TeleportCryptoV2.SLAB_SLOT_SIZE)
+
+        // Lazily allocated 64-KiB direct scratch buffer used ONLY if a JCA provider rejects identical direct-buffer slices
+        private var decryptScratchBuffer64KiB: ByteBuffer? = null
+        internal var directInPlaceSupported: Boolean = true
+
+        // Extent-scoped cached SecretKeySpec & stream IV (avoids per-slot reallocations on sequential slots;
+        // deterministically cleared & zeroized on extent switch and in release()/close()).
+        private var activeExtentIndexForKey: Int = -1
+        private var activeExtentKeySpec: SecretKeySpec? = null
+        private var activeExtentStreamIv: ByteArray? = null
+        internal var keySpecAllocationCountForTest: Int = 0
 
         // Currently cached verified & decrypted slot coordinates
         private var cachedSlotSlabId: String? = null
@@ -1161,6 +1191,16 @@ class SlabDataSource(
 
                 zeroizeDirectBuffer(ioBuffer256KiB)
                 zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
+                decryptScratchBuffer64KiB?.let { zeroizeDirectBuffer(it) }
+                decryptScratchBuffer64KiB = null
+                clearCachedExtentKeyMaterial()
+                try {
+                    aesCtrCipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(ZERO_KEY_32, "AES"),
+                        IvParameterSpec(ZERO_IV_16)
+                    )
+                } catch (_e: Exception) {}
                 encKeySecret.close()
                 streamIvSecret.close()
                 transport.release()
@@ -1305,7 +1345,7 @@ class SlabDataSource(
                 )
             }
 
-            // 3. Pass 2 (In-Place Decrypt via reused 256-KiB direct ByteBuffer, capped at real_total_size)
+            // 3. Pass 2 (Direct In-Place Slice Decrypt on verifiedSlotBuffer1MiB, capped at real_total_size)
             val slotLogicalStart = extent.logicalStartOffset +
                 (physicalSlotIndex - extent.slotStart).toLong() * SLAB_SLOT_SIZE_LONG
             val validBytesInSlot = minOf(
@@ -1313,67 +1353,14 @@ class SlabDataSource(
                 maxOf(0L, source.realTotalSize - slotLogicalStart)
             ).toInt()
 
-            val encKeyBytes = encKeySecret.copyOut()
-            val streamIvBytes = streamIvSecret.copyOut()
-            try {
-                // slotLogicalStart is always an exact multiple of 1 MiB (divisible by 16 -> intraBlockSkip == 0)
-                val seekParams = TeleportCryptoV2.computeCtrSeekParams(streamIvBytes, slotLogicalStart)
-                check(seekParams.intraBlockSkip == 0) {
-                    "Slot logical start must be 16-byte aligned: $slotLogicalStart"
-                }
-                aesCtrCipher.init(
-                    Cipher.DECRYPT_MODE,
-                    SecretKeySpec(encKeyBytes, "AES"),
-                    IvParameterSpec(seekParams.counterBlock)
-                )
-            } finally {
-                Arrays.fill(encKeyBytes, 0.toByte())
-                Arrays.fill(streamIvBytes, 0.toByte())
+            if (validBytesInSlot > 0) {
+                initAesCtrCipherForSlot(extent.extentIndex, slotLogicalStart)
+                decryptVerifiedSlot(extent.extentIndex, slotLogicalStart, validBytesInSlot)
             }
 
-            var decPos = 0
-            while (decPos < validBytesInSlot) {
-                checkNotInterrupted()
-                val chunkLen = minOf(IO_BUFFER_256_KIB, validBytesInSlot - decPos)
-
-                val ctSlice = verifiedSlotBuffer1MiB.duplicate()
-                ctSlice.position(decPos)
-                ctSlice.limit(decPos + chunkLen)
-
-                ioBuffer256KiB.clear()
-                ioBuffer256KiB.limit(chunkLen)
-                ioBuffer256KiB.put(ctSlice)
-                ioBuffer256KiB.flip()
-
-                // True in-place decryption in the reused 256-KiB direct ByteBuffer using duplicate() view
-                val inPlaceOutView = ioBuffer256KiB.duplicate()
-                val isLastSlice = (decPos + chunkLen) >= validBytesInSlot
-                val produced = if (isLastSlice) {
-                    aesCtrCipher.doFinal(ioBuffer256KiB, inPlaceOutView)
-                } else {
-                    aesCtrCipher.update(ioBuffer256KiB, inPlaceOutView)
-                }
-                if (produced != chunkLen) {
-                    throw IOException("Unexpected AES-CTR in-place output length: $produced != $chunkLen")
-                }
-
-                inPlaceOutView.flip()
-                val ptDest = verifiedSlotBuffer1MiB.duplicate()
-                ptDest.position(decPos)
-                ptDest.limit(decPos + chunkLen)
-                ptDest.put(inPlaceOutView)
-
-                decPos += chunkLen
-            }
-
-            // Zeroize any trailing CTR-padding bytes past real_total_size in the final slot + scratch buffer
+            // Zeroize any trailing CTR-padding bytes past real_total_size in the final slot + Pass-1 IO buffer
             if (validBytesInSlot < TeleportCryptoV2.SLAB_SLOT_SIZE) {
-                val padTail = verifiedSlotBuffer1MiB.duplicate()
-                padTail.position(validBytesInSlot)
-                padTail.limit(TeleportCryptoV2.SLAB_SLOT_SIZE)
-                while (padTail.hasRemaining()) {
-                    padTail.put(0.toByte())
-                }
+                zeroizeDirectBufferRange(verifiedSlotBuffer1MiB, validBytesInSlot, TeleportCryptoV2.SLAB_SLOT_SIZE)
             }
             zeroizeDirectBuffer(ioBuffer256KiB)
 
@@ -1381,6 +1368,148 @@ class SlabDataSource(
             cachedSlotPhysicalIndex = physicalSlotIndex
             cachedSlotLogicalStart = slotLogicalStart
             cachedSlotValidLength = validBytesInSlot
+        }
+
+        private fun ensureExtentKeyMaterial(extentIndex: Int) {
+            if (activeExtentIndexForKey == extentIndex &&
+                activeExtentKeySpec != null &&
+                activeExtentStreamIv != null
+            ) {
+                return
+            }
+            clearCachedExtentKeyMaterial()
+            val encKeyBytes = encKeySecret.copyOut()
+            val keySpec = try {
+                SecretKeySpec(encKeyBytes, "AES")
+            } finally {
+                Arrays.fill(encKeyBytes, 0.toByte())
+            }
+            val ivBytes = streamIvSecret.copyOut()
+            activeExtentIndexForKey = extentIndex
+            activeExtentKeySpec = keySpec
+            activeExtentStreamIv = ivBytes
+            keySpecAllocationCountForTest++
+        }
+
+        private fun clearCachedExtentKeyMaterial() {
+            activeExtentIndexForKey = -1
+            activeExtentKeySpec = null
+            activeExtentStreamIv?.let { Arrays.fill(it, 0.toByte()) }
+            activeExtentStreamIv = null
+        }
+
+        private fun initAesCtrCipherForSlot(extentIndex: Int, slotLogicalStart: Long) {
+            ensureExtentKeyMaterial(extentIndex)
+            val keySpec = activeExtentKeySpec!!
+            val streamIvBytes = activeExtentStreamIv!!
+            // slotLogicalStart is always an exact multiple of 1 MiB (divisible by 16 -> intraBlockSkip == 0)
+            val seekParams = TeleportCryptoV2.computeCtrSeekParams(streamIvBytes, slotLogicalStart)
+            try {
+                check(seekParams.intraBlockSkip == 0) {
+                    "Slot logical start must be 16-byte aligned: $slotLogicalStart"
+                }
+                aesCtrCipher.init(
+                    Cipher.DECRYPT_MODE,
+                    keySpec,
+                    IvParameterSpec(seekParams.counterBlock)
+                )
+            } finally {
+                Arrays.fill(seekParams.counterBlock, 0.toByte())
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun decryptVerifiedSlot(
+            extentIndex: Int,
+            slotLogicalStart: Long,
+            validBytesInSlot: Int
+        ) {
+            if (directInPlaceSupported) {
+                var decPos = 0
+                val ctSlice = verifiedSlotBuffer1MiB.duplicate()
+                val ptSlice = verifiedSlotBuffer1MiB.duplicate()
+                while (decPos < validBytesInSlot) {
+                    checkNotInterrupted()
+                    val chunkLen = minOf(IO_BUFFER_256_KIB, validBytesInSlot - decPos)
+                    val endPos = decPos + chunkLen
+
+                    ctSlice.clear()
+                    ctSlice.position(decPos)
+                    ctSlice.limit(endPos)
+
+                    ptSlice.clear()
+                    ptSlice.position(decPos)
+                    ptSlice.limit(endPos)
+
+                    val isLastSlice = endPos >= validBytesInSlot
+                    val produced = try {
+                        if (isLastSlice) {
+                            aesCtrCipher.doFinal(ctSlice, ptSlice)
+                        } else {
+                            aesCtrCipher.update(ctSlice, ptSlice)
+                        }
+                    } catch (overlapErr: IllegalArgumentException) {
+                        if (decPos == 0) {
+                            // Provider rejected overlapping DirectBuffer slices before mutating ciphertext:
+                            // fall back cleanly to a 64-KiB direct scratch buffer instead of 256 KiB.
+                            directInPlaceSupported = false
+                            initAesCtrCipherForSlot(extentIndex, slotLogicalStart)
+                            decryptVerifiedSlotViaScratch64KiB(validBytesInSlot)
+                            return
+                        }
+                        throw overlapErr
+                    }
+                    if (produced != chunkLen) {
+                        throw IOException("Unexpected AES-CTR in-place output length: $produced != $chunkLen")
+                    }
+                    decPos = endPos
+                }
+            } else {
+                decryptVerifiedSlotViaScratch64KiB(validBytesInSlot)
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun decryptVerifiedSlotViaScratch64KiB(validBytesInSlot: Int) {
+            val scratch = decryptScratchBuffer64KiB
+                ?: ByteBuffer.allocateDirect(DECRYPT_SCRATCH_64_KIB).also { decryptScratchBuffer64KiB = it }
+            try {
+                var decPos = 0
+                val ctSlice = verifiedSlotBuffer1MiB.duplicate()
+                val ptDest = verifiedSlotBuffer1MiB.duplicate()
+                while (decPos < validBytesInSlot) {
+                    checkNotInterrupted()
+                    val chunkLen = minOf(DECRYPT_SCRATCH_64_KIB, validBytesInSlot - decPos)
+                    val endPos = decPos + chunkLen
+
+                    ctSlice.clear()
+                    ctSlice.position(decPos)
+                    ctSlice.limit(endPos)
+
+                    scratch.clear()
+                    scratch.limit(chunkLen)
+
+                    val isLastSlice = endPos >= validBytesInSlot
+                    val produced = if (isLastSlice) {
+                        aesCtrCipher.doFinal(ctSlice, scratch)
+                    } else {
+                        aesCtrCipher.update(ctSlice, scratch)
+                    }
+                    if (produced != chunkLen) {
+                        throw IOException("Unexpected AES-CTR 64-KiB scratch output length: $produced != $chunkLen")
+                    }
+
+                    scratch.flip()
+                    ptDest.clear()
+                    ptDest.position(decPos)
+                    ptDest.limit(endPos)
+                    ptDest.put(scratch)
+
+                    decPos = endPos
+                }
+            } finally {
+                zeroizeDirectBuffer(scratch)
+            }
         }
 
         @Throws(IOException::class)
