@@ -2110,7 +2110,13 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
   const quarTok = await signSession(quarUh, 'dev_p3_q');
 
   const validGcmKey = cryptoMod.randomBytes(32);
-  const validUserStateEnv = await cryptoMod.encryptGcmJson(
+  const validUserStateEnv = await cryptoMod.encryptGcmJsonV2(
+    validGcmKey,
+    { pos: 120 },
+    cryptoMod.buildProgressAadV2(activeUh, 'default', 'm_550', 0, 0, 1, 2),
+    cryptoMod.BUCKET_SIZE_USER_STATE
+  );
+  const legacyV1UserStateEnv = await cryptoMod.encryptGcmJson(
     validGcmKey,
     { pos: 120 },
     cryptoMod.buildProgressAad(activeUh, 'default', 'm_550', 0, 0, 1)
@@ -2207,10 +2213,11 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     }
 
     // User-Private-Key version is independent of app_key_version / min_write_key_version (CONTRACT.md §4.1)
-    const indepKvEnv = await cryptoMod.encryptGcmJson(
+    const indepKvEnv = await cryptoMod.encryptGcmJsonV2(
       validGcmKey,
       { pos: 42 },
-      cryptoMod.buildProgressAad(activeUh, 'default', 'm_551', 0, 0, 2)
+      cryptoMod.buildProgressAadV2(activeUh, 'default', 'm_551', 0, 0, 2, 1),
+      cryptoMod.BUCKET_SIZE_USER_STATE
     );
     const indepKvRes = await callW('POST', '/api/user/progress', {
       ip: '198.51.100.43',
@@ -2219,6 +2226,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     });
     assert.equal(indepKvRes.status, 200, 'user/progress must accept user_key_version independent of app_key_version');
     assert.equal(indepKvRes.json.ok, true);
+    assert.equal(indepKvRes.json.revision_id, 1);
 
     const hugeEnvRes = await callW('POST', '/api/user/watchlist', {
       ip: '198.51.100.44',
@@ -2228,6 +2236,28 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(hugeEnvRes.status, 413);
     assert.equal(hugeEnvRes.json.error, 'PAYLOAD_TOO_LARGE');
 
+    // Legacy 0x01 envelopes must be rejected on new user/progress and user/watchlist writes (CONTRACT.md §4.1-4.2)
+    const legacyProgRes = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.44',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_550', season: 0, episode: 0, key_version: 1, base_revision_id: 0, encrypted_state_b64u: legacyV1UserStateEnv },
+    });
+    assert.equal(legacyProgRes.status, 400, 'Legacy 0x01 envelope must be rejected on POST /api/user/progress');
+    assert.equal(legacyProgRes.json.error, 'INVALID_ENCRYPTED_ENVELOPE');
+
+    const legacyV1WatchlistEnv = await cryptoMod.encryptGcmJson(
+      validGcmKey,
+      { added_at: nowMs },
+      cryptoMod.buildWatchlistAad(activeUh, 'default', 'm_550', 1)
+    );
+    const legacyWatchlistRes = await callW('POST', '/api/user/watchlist', {
+      ip: '198.51.100.44',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_550', key_version: 1, base_revision_id: 0, encrypted_item_b64u: legacyV1WatchlistEnv },
+    });
+    assert.equal(legacyWatchlistRes.status, 400, 'Legacy 0x01 envelope must be rejected on POST /api/user/watchlist');
+    assert.equal(legacyWatchlistRes.json.error, 'INVALID_ENCRYPTED_ENVELOPE');
+
     const okProg = await callW('POST', '/api/user/progress', {
       ip: '198.51.100.45',
       headers: { Authorization: `Bearer ${activeTok}` },
@@ -2235,6 +2265,22 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     });
     assert.equal(okProg.status, 200);
     assert.equal(okProg.json.ok, true);
+    assert.equal(okProg.json.revision_id, 2);
+
+    const validWatchlistEnv = await cryptoMod.encryptGcmJsonV2(
+      validGcmKey,
+      { added_at: nowMs },
+      cryptoMod.buildWatchlistAadV2(activeUh, 'default', 'm_550', 1, 3),
+      cryptoMod.BUCKET_SIZE_USER_STATE
+    );
+    const okWatchlist = await callW('POST', '/api/user/watchlist', {
+      ip: '198.51.100.45',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_550', key_version: 1, base_revision_id: 0, encrypted_item_b64u: validWatchlistEnv },
+    });
+    assert.equal(okWatchlist.status, 200);
+    assert.equal(okWatchlist.json.ok, true);
+    assert.equal(okWatchlist.json.revision_id, 3);
   }
 
   // 4. catalog/sync & media/:id/sources integer validation
@@ -2537,7 +2583,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
             media_id: 'm_999',
             tmdb_id: 999,
             media_type: 'movie',
-            encrypted_meta_b64u: validUserStateEnv,
+            encrypted_meta_b64u: legacyV1UserStateEnv,
           },
         ],
       },
