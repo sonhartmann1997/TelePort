@@ -32,7 +32,10 @@ object TeleportCrypto {
     const val GCM_TAG_BITS = 128
     const val GCM_TAG_BYTES = 16
     const val GCM_PADDING_BLOCK_BYTES = 256
-    const val MAX_INFLATE_BYTES = 16 * 1024 * 1024 // 16 MB safety guard
+    const val INFLATE_MAX_CATALOG_BYTES = 4 * 1024 * 1024 // 4 MiB (Catalog / Pages)
+    const val INFLATE_MAX_USER_STATE_BYTES = 512 * 1024 // 512 KiB (Watch-Progress / Watchlist)
+    const val INFLATE_MAX_AIRLOCK_BYTES = 64 * 1024 // 64 KiB (Airlock / WatchParty)
+    const val INFLATE_MAX_SRT_BYTES = 2 * 1024 * 1024 // 2 MiB (.srt Subtitles)
     const val KEY_BYTES_256 = 32
     const val ED25519_SIG_BYTES = 64
     const val CTR_BLOCK_BYTES = 16
@@ -122,10 +125,11 @@ object TeleportCrypto {
     // 1. Canonical AAD Builders & Canonical Ed25519 Signing Strings (§4.1, §5.1)
     // =========================================================================
 
-    private val SAFE_AAD_TOKEN_REGEX = Regex("^[A-Za-z0-9_-]+$")
+    private val SAFE_AAD_TOKEN_REGEX = Regex("\\A[A-Za-z0-9_-]{1,64}\\z")
 
     private fun requireSafeAadToken(value: String, label: String, maxLen: Int = 64) {
-        require(value.isNotEmpty() && value.length <= maxLen && SAFE_AAD_TOKEN_REGEX.matches(value)) {
+        val effectiveMax = minOf(maxLen, 64)
+        require(value.isNotEmpty() && value.length <= effectiveMax && SAFE_AAD_TOKEN_REGEX.matches(value)) {
             "$label contains disallowed characters or invalid length for canonical AAD/binding"
         }
     }
@@ -156,7 +160,7 @@ object TeleportCrypto {
         episode: Int = 0,
         keyVersion: Int
     ): String {
-        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(userHash, "userHash", 64)
         requireSafeAadToken(profileId, "profileId", 64)
         requireSafeAadToken(mediaId, "mediaId", 64)
         require(season >= 0 && episode >= 0) { "season and episode must be >= 0" }
@@ -170,16 +174,70 @@ object TeleportCrypto {
         mediaId: String,
         keyVersion: Int
     ): String {
-        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(userHash, "userHash", 64)
         requireSafeAadToken(profileId, "profileId", 64)
         requireSafeAadToken(mediaId, "mediaId", 64)
         require(keyVersion >= 1) { "keyVersion must be >= 1" }
         return "v1|watchlist|$userHash:$profileId:$mediaId|$keyVersion"
     }
 
+    fun buildMediaCatalogAadV2(mediaId: String, keyVersion: Int, revisionId: Long): String {
+        requireSafeAadToken(mediaId, "mediaId", 64)
+        require(keyVersion >= 1) { "keyVersion must be >= 1" }
+        require(revisionId >= 0L) { "revisionId must be >= 0" }
+        return "v2|media_catalog|$mediaId|$keyVersion|$revisionId"
+    }
+
+    fun buildMediaSourcesAadV2(
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        keyVersion: Int,
+        revisionId: Long
+    ): String {
+        requireSafeAadToken(mediaId, "mediaId", 64)
+        require(season >= 0 && episode >= 0) { "season and episode must be >= 0" }
+        require(keyVersion >= 1) { "keyVersion must be >= 1" }
+        require(revisionId >= 0L) { "revisionId must be >= 0" }
+        return "v2|media_sources|$mediaId:$season:$episode|$keyVersion|$revisionId"
+    }
+
+    fun buildWatchProgressAadV2(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        keyVersion: Int,
+        revisionId: Long
+    ): String {
+        requireSafeAadToken(userHash, "userHash", 64)
+        requireSafeAadToken(profileId, "profileId", 64)
+        requireSafeAadToken(mediaId, "mediaId", 64)
+        require(season >= 0 && episode >= 0) { "season and episode must be >= 0" }
+        require(keyVersion >= 1) { "keyVersion must be >= 1" }
+        require(revisionId >= 0L) { "revisionId must be >= 0" }
+        return "v2|watch_progress|$userHash:$profileId:$mediaId:$season:$episode|$keyVersion|$revisionId"
+    }
+
+    fun buildWatchlistAadV2(
+        userHash: String,
+        profileId: String = "default",
+        mediaId: String,
+        keyVersion: Int,
+        revisionId: Long
+    ): String {
+        requireSafeAadToken(userHash, "userHash", 64)
+        requireSafeAadToken(profileId, "profileId", 64)
+        requireSafeAadToken(mediaId, "mediaId", 64)
+        require(keyVersion >= 1) { "keyVersion must be >= 1" }
+        require(revisionId >= 0L) { "revisionId must be >= 0" }
+        return "v2|watchlist|$userHash:$profileId:$mediaId|$keyVersion|$revisionId"
+    }
+
     fun buildEncKeyBindPayload(deviceId: String, encPubKeyB64u: String): ByteArray {
         requireSafeAadToken(deviceId, "deviceId", 64)
-        requireSafeAadToken(encPubKeyB64u, "encPubKeyB64u", 128)
+        requireSafeAadToken(encPubKeyB64u, "encPubKeyB64u", 64)
         return "TP_ENC_BIND:$deviceId:$encPubKeyB64u".toByteArray(Charsets.UTF_8)
     }
 
@@ -207,16 +265,22 @@ object TeleportCrypto {
     }
 
     fun buildKeyWrapInfo(userHash: String, deviceId: String, keySlot: String): ByteArray {
-        requireSafeAadToken(userHash, "userHash", 128)
+        requireSafeAadToken(userHash, "userHash", 64)
         requireSafeAadToken(deviceId, "deviceId", 64)
         requireSafeAadToken(keySlot, "keySlot", 64)
         return "tp-v1-wrap|$userHash|$deviceId|$keySlot".toByteArray(Charsets.UTF_8)
     }
 
     fun buildSasInfo(deviceEncPubB64u: String, phoneEncPubB64u: String): ByteArray {
-        requireSafeAadToken(deviceEncPubB64u, "deviceEncPubB64u", 128)
-        requireSafeAadToken(phoneEncPubB64u, "phoneEncPubB64u", 128)
+        requireSafeAadToken(deviceEncPubB64u, "deviceEncPubB64u", 64)
+        requireSafeAadToken(phoneEncPubB64u, "phoneEncPubB64u", 64)
         return "tp-v1-sas-v1|$deviceEncPubB64u|$phoneEncPubB64u".toByteArray(Charsets.UTF_8)
+    }
+
+    fun buildSasInfoV2(deviceEncPubB64u: String, phoneEncPubB64u: String): ByteArray {
+        requireSafeAadToken(deviceEncPubB64u, "deviceEncPubB64u", 64)
+        requireSafeAadToken(phoneEncPubB64u, "phoneEncPubB64u", 64)
+        return "tp-v2-sas|$deviceEncPubB64u|$phoneEncPubB64u".toByteArray(Charsets.UTF_8)
     }
 
     // =========================================================================
@@ -301,7 +365,15 @@ object TeleportCrypto {
         }
     }
 
-    fun inflateRaw(deflated: ByteArray, offset: Int = 0, length: Int = deflated.size - offset): ByteArray {
+    fun inflateRaw(
+        deflated: ByteArray,
+        offset: Int = 0,
+        length: Int = deflated.size - offset,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
+    ): ByteArray {
+        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        }
         require(offset >= 0 && length >= 0 && offset + length <= deflated.size) {
             "Invalid deflate slice bounds"
         }
@@ -322,8 +394,8 @@ object TeleportCrypto {
                     throw IllegalArgumentException("Corrupt raw-deflate stream", e)
                 }
                 if (count > 0) {
-                    if (count > MAX_INFLATE_BYTES - totalBytes) {
-                        throw SecurityException("Inflated payload exceeds maximum allowed size ($MAX_INFLATE_BYTES bytes)")
+                    if (count > maxBytes - totalBytes) {
+                        throw SecurityException("Inflated payload exceeds maximum allowed size ($maxBytes bytes)")
                     }
                     totalBytes += count
                     out.write(buffer, 0, count)
@@ -383,7 +455,10 @@ object TeleportCrypto {
     /**
      * Unpacks the 256-byte-aligned plaintext frame and raw-inflates the payload.
      */
-    fun unpackDeflated256Block(paddedFrame: ByteArray): ByteArray {
+    fun unpackDeflated256Block(
+        paddedFrame: ByteArray,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
+    ): ByteArray {
         require(paddedFrame.size >= GCM_PADDING_BLOCK_BYTES && paddedFrame.size % GCM_PADDING_BLOCK_BYTES == 0) {
             "Invalid padded frame size: ${paddedFrame.size} (must be multiple of 256)"
         }
@@ -401,7 +476,7 @@ object TeleportCrypto {
                 throw SecurityException("Non-zero byte in 256B padding region at index $i")
             }
         }
-        return inflateRaw(paddedFrame, 4, deflateLen)
+        return inflateRaw(paddedFrame, 4, deflateLen, maxBytes)
     }
 
     /**
@@ -466,9 +541,10 @@ object TeleportCrypto {
     fun decryptGcmEnvelope(
         envelopeB64u: String,
         masterKey: ByteArray,
-        aad: String
+        aad: String,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
     ): String {
-        val bytes = decryptGcmEnvelopeBytes(envelopeB64u, masterKey, aad)
+        val bytes = decryptGcmEnvelopeBytes(envelopeB64u, masterKey, aad, maxBytes)
         return try {
             String(bytes, Charsets.UTF_8)
         } finally {
@@ -479,9 +555,13 @@ object TeleportCrypto {
     fun decryptGcmEnvelopeBytes(
         envelopeB64u: String,
         masterKey: ByteArray,
-        aad: String
+        aad: String,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
     ): ByteArray {
         require(masterKey.size == KEY_BYTES_256) { "masterKey must be 32 bytes" }
+        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        }
         val envelope = decodeBase64Url(envelopeB64u)
         val headerLen = 1 + GCM_SALT_BYTES + GCM_IV_BYTES
         require(envelope.size >= headerLen + GCM_PADDING_BLOCK_BYTES + GCM_TAG_BYTES) {
@@ -503,12 +583,43 @@ object TeleportCrypto {
             cipher.updateAAD(aadBytes)
             val paddedFrame = cipher.doFinal(cipherWithTag)
             try {
-                return unpackDeflated256Block(paddedFrame)
+                return unpackDeflated256Block(paddedFrame, maxBytes)
             } finally {
                 Arrays.fill(paddedFrame, 0.toByte())
             }
         } finally {
             Arrays.fill(subkey, 0.toByte())
+        }
+    }
+
+    /**
+     * Dual-version GCM Read (0x02 + legacy 0x01) with explicit decompression cap.
+     */
+    fun decryptGcmEnvelopeAuto(
+        envelopeB64u: String,
+        masterKey: ByteArray,
+        aadV2: String,
+        aadV1: String,
+        bucketSize: Int,
+        maxBytes: Int
+    ): String {
+        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        }
+        val raw = decodeBase64Url(envelopeB64u)
+        require(raw.size >= 2) { "GCM envelope too short (${raw.size} bytes)" }
+        return when (raw[0]) {
+            TeleportCryptoV2.ENVELOPE_VERSION_V2 -> TeleportCryptoV2.decryptGcmV2Envelope(
+                envelopeB64u = envelopeB64u,
+                masterKey32 = masterKey,
+                aadUtf8 = aadV2,
+                bucketSize = bucketSize,
+                maxInflateBytes = maxBytes
+            )
+            ENVELOPE_VERSION_V1 -> decryptGcmEnvelope(envelopeB64u, masterKey, aadV1, maxBytes)
+            else -> throw IllegalArgumentException(
+                "Unsupported GCM envelope version: 0x${String.format("%02x", raw[0])}"
+            )
         }
     }
 
@@ -712,7 +823,66 @@ object TeleportCrypto {
     }
 
     /**
-     * Canonical 5-Character SAS Calculation (§5.3):
+     * Section 5.3 #2: 16-Byte QR Fingerprint Hex
+     * `SHA-256(UTF8("tp-v2-qr-fp:") || raw_ed25519_pub(32B) || raw_x25519_pub(32B))[0..15]`
+     */
+    fun computePairingQrFingerprintHex(
+        deviceEd25519Pub32: ByteArray,
+        deviceX25519Pub32: ByteArray
+    ): String {
+        require(deviceEd25519Pub32.size == KEY_BYTES_256) { "deviceEd25519Pub32 must be 32 bytes" }
+        require(deviceX25519Pub32.size == KEY_BYTES_256) { "deviceX25519Pub32 must be 32 bytes" }
+        val prefix = "tp-v2-qr-fp:".toByteArray(Charsets.UTF_8)
+        val input = ByteArray(prefix.size + 64)
+        System.arraycopy(prefix, 0, input, 0, prefix.size)
+        System.arraycopy(deviceEd25519Pub32, 0, input, prefix.size, 32)
+        System.arraycopy(deviceX25519Pub32, 0, input, prefix.size + 32, 32)
+        val digest = sha256(input)
+        return bytesToHex(digest.copyOfRange(0, 16))
+    }
+
+    /**
+     * Section 5.3 #3: V1.4-Final 5-Character SAS bound to `pair_psk`
+     * `ikm = X25519(my_enc_priv, peer_enc_pub) || pair_psk(32B)`
+     * `salt = UTF8(pairing_code)`
+     * `info = UTF8("tp-v2-sas|" + device_enc_pub_b64u + "|" + phone_enc_pub_b64u)`
+     */
+    fun computeSasCodeV2(
+        myEncPrivateKey32: ByteArray,
+        peerEncPublicKey32: ByteArray,
+        pairPsk32: ByteArray,
+        pairingCode: String,
+        deviceEncPubB64u: String,
+        phoneEncPubB64u: String
+    ): String {
+        require(pairPsk32.size == KEY_BYTES_256) { "pairPsk32 must be 32 bytes" }
+        val normalizedPairingCode = pairingCode.trim().uppercase()
+        require(normalizedPairingCode.isNotEmpty()) { "pairingCode must not be empty" }
+        val shared = calculateX25519SharedSecret(myEncPrivateKey32, peerEncPublicKey32)
+        val ikm = ByteArray(64)
+        var hkdfBytes: ByteArray? = null
+        try {
+            System.arraycopy(shared, 0, ikm, 0, 32)
+            System.arraycopy(pairPsk32, 0, ikm, 32, 32)
+            val salt = normalizedPairingCode.toByteArray(Charsets.UTF_8)
+            val info = buildSasInfoV2(deviceEncPubB64u, phoneEncPubB64u)
+            val derived = hkdfSha256(ikm = ikm, salt = salt, info = info, length = SAS_LENGTH)
+            hkdfBytes = derived
+            val sb = StringBuilder(SAS_LENGTH)
+            for (i in 0 until SAS_LENGTH) {
+                val idx = derived[i].toInt() and 31
+                sb.append(SAS_ALPHABET[idx])
+            }
+            return sb.toString()
+        } finally {
+            Arrays.fill(shared, 0.toByte())
+            Arrays.fill(ikm, 0.toByte())
+            hkdfBytes?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    /**
+     * Canonical 5-Character SAS Calculation (Legacy V1):
      * - `ikm = X25519(my_enc_priv, peer_enc_pub)`
      * - `salt = UTF8(pairing_code)` (uppercase)
      * - `info = UTF8("tp-v1-sas-v1|" + device_enc_pub_b64u + "|" + phone_enc_pub_b64u)`

@@ -388,8 +388,20 @@ function normalizeStreamMeta(rawMeta) {
     throw new Error("Ungültige Gesamtgröße in Stream-Metadaten");
   }
   const origMimeType = sanitizeStreamMimeType(src.orig_mime_type);
+  const rawStreamEnc = src.stream_enc === undefined || src.stream_enc === null ? null : String(src.stream_enc).trim();
+  if (
+    rawStreamEnc === "aes-256-ctr-v2" ||
+    (Array.isArray(src.extents) && src.extents.length > 0 && !src.slab_verified)
+  ) {
+    throw new Error(
+      "UNVERIFIED_SLAB_CTR_V2_FORBIDDEN: aes-256-ctr-v2 darf im Service Worker niemals ohne vollständige Slab-Header- & Slot-Hash-Verifikation entschlüsselt werden."
+    );
+  }
+  if (rawStreamEnc !== null && rawStreamEnc !== "" && rawStreamEnc !== "aes-256-ctr") {
+    throw new Error(`Ungültiger stream_enc-Algorithmus im Service Worker: ${rawStreamEnc}`);
+  }
   const streamEnc =
-    src.stream_enc === "aes-256-ctr" || (src.stream_enc !== null && Boolean(src.stream_key && src.stream_iv))
+    rawStreamEnc === "aes-256-ctr" || (rawStreamEnc === null && Boolean(src.stream_key && src.stream_iv))
       ? "aes-256-ctr"
       : null;
   let ivBytes = null;
@@ -948,6 +960,11 @@ function parseStreamByteRange(rangeHeader, totalSize) {
 }
 
 async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, sliceStart, sliceLen, signal) {
+  if (meta && meta.stream_enc === "aes-256-ctr-v2") {
+    throw new Error(
+      "UNVERIFIED_SLAB_CTR_V2_FORBIDDEN: aes-256-ctr-v2 erfordert Verify-before-Decrypt über Slab-Header & Slot-Hashes."
+    );
+  }
   let sliceBytes;
   if (meta.stream_enc === "aes-256-ctr") {
     const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, sliceStart);
@@ -967,9 +984,11 @@ async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, slic
       sliceStart,
       sliceLen
     );
-  } else {
+  } else if (meta.stream_enc === null) {
     // stream_enc === null -> direkter 1:1-Passthrough ohne WebCrypto-Overhead
     sliceBytes = await assembleRangeAcrossChunks(event, streamId, meta, sliceStart, sliceLen, signal);
+  } else {
+    throw new Error(`Unbekannter oder unverifizierter stream_enc-Modus: ${String(meta.stream_enc)}`);
   }
   return sliceBytes.byteLength > sliceLen ? sliceBytes.subarray(0, sliceLen) : sliceBytes;
 }
@@ -985,7 +1004,8 @@ function isRetryableStreamPullError(err) {
     msg.includes("MESSAGE_NOT_FOUND") ||
     msg.includes("CHANNEL_PRIVATE") ||
     msg.includes("FEHLENDER STREAM") ||
-    msg.includes("UNGÜLTIG")
+    msg.includes("UNGÜLTIG") ||
+    msg.includes("UNVERIFIED_SLAB_CTR_V2_FORBIDDEN")
   ) {
     return false;
   }
@@ -1474,9 +1494,17 @@ function isValidStaticAssetContentType(res) {
 // ============================================================================
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  if (req.method !== "GET" && req.method !== "HEAD") return;
-
   const url = new URL(req.url);
+
+  // Alle /api/*-Requests (inkl. /api/tma/*) sofort unberührt durchreichen (CONTRACT.md §6.6)
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname === "/api" || url.pathname.startsWith("/api/"))
+  ) {
+    return;
+  }
+
+  if (req.method !== "GET" && req.method !== "HEAD") return;
 
   if (url.origin === self.location.origin) {
     // 0. Virtueller 206-Partial-Content-Streaming-Endpunkt (/__tp_stream/<streamId>, GET & HEAD)
@@ -1487,10 +1515,14 @@ self.addEventListener("fetch", (event) => {
     }
   }
 
+  // Alle sonstigen Range-Requests sofort unberührt durchreichen (niemals cachen/umschreiben)
+  if (req.headers.has("range")) {
+    return;
+  }
+
   if (req.method !== "GET") return;
 
   if (url.origin === self.location.origin) {
-
     // 1. Navigations-Requests (request.mode === "navigate") & HTML-Shell (/, /index.html, /app, /miniapp):
     //    strikt Network-First (kein veralteter Cache-Race / keine Geister-UI), Cache-Fallback nur bei Offline/Netzwerkfehler.
     const isNavigateReq = req.mode === "navigate";
@@ -1559,75 +1591,6 @@ self.addEventListener("fetch", (event) => {
               }
               return networkRes;
             }).catch(() => Response.error());
-          })
-        ).catch(() => fetch(req))
-      );
-      return;
-    }
-
-    // Statische Film-/Serien-Logos (/api/tma/logo & /api/tma/logos): Cache-First mit Cache-Control-Respekt
-    if (url.pathname === "/api/tma/logo" || url.pathname === "/api/tma/logos") {
-      event.respondWith(
-        getSwCache(LOGO_CACHE).then((cache) =>
-          cache.match(req).then((cached) => {
-            if (cached && isSwCachedApiFresh(cached, 24 * 60 * 60 * 1000)) return cached;
-            return fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
-                event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
-              }
-              return networkRes;
-            }).catch(() => cached || Response.error());
-          })
-        ).catch(() => fetch(req))
-      );
-      return;
-    }
-
-    // Episoden-Handlungen, Übersetzungen & öffentliche Filmreihen-Suchen: Cache-First mit Cache-Control-TTL
-    if (
-      url.pathname === "/api/tma/episode-story" ||
-      url.pathname === "/api/tma/translate" ||
-      (url.pathname === "/api/tma/collections" && url.searchParams.has("q") && !url.searchParams.has("id"))
-    ) {
-      const fallbackTtlMs = url.pathname === "/api/tma/collections" ? (15 * 60 * 1000) : (6 * 60 * 60 * 1000);
-      event.respondWith(
-        getSwCache(STORY_CACHE).then((cache) =>
-          cache.match(req).then((cached) => {
-            if (cached && isSwCachedApiFresh(cached, fallbackTtlMs)) return cached;
-            return fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
-                event.waitUntil(putCapped(STORY_CACHE, req, networkRes.clone(), MAX_STORIES));
-              }
-              return networkRes;
-            }).catch(() => cached || Response.error());
-          })
-        ).catch(() => fetch(req))
-      );
-      return;
-    }
-
-    // Statische Sammlungen-/Universen-Listen (ohne ?id/?q): Stale-While-Revalidate mit 5-Minuten-Frische-Schutz
-    if (
-      (url.pathname === "/api/tma/collections" && !url.searchParams.has("id") && !url.searchParams.has("q")) ||
-      (url.pathname === "/api/tma/universes" && !url.searchParams.has("id"))
-    ) {
-      event.respondWith(
-        getSwCache(LOGO_CACHE).then((cache) =>
-          cache.match(req).then((cached) => {
-            if (cached && isSwResponseFresh(cached, COLLECTION_SWR_FRESH_MS)) {
-              return cached;
-            }
-            const fetchPromise = fetch(req).then((networkRes) => {
-              if (networkRes && networkRes.status === 200 && !parseSwCacheControl(networkRes).noStore) {
-                event.waitUntil(putCapped(LOGO_CACHE, req, networkRes.clone(), MAX_LOGOS));
-              }
-              return networkRes;
-            }).catch(() => cached || Response.error());
-            if (cached) {
-              event.waitUntil(fetchPromise.catch(() => {}));
-              return cached;
-            }
-            return fetchPromise;
           })
         ).catch(() => fetch(req))
       );

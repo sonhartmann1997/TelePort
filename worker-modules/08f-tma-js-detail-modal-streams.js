@@ -584,7 +584,7 @@
             applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
           }
           const kickerEl = document.getElementById("detailKickerEl");
-          if (kickerEl) kickerEl.innerHTML = kickerRowHtml;
+          if (kickerEl) tpMountSafeTemplateClient(kickerEl, kickerRowHtml);
 
           const titleBoxEl = document.getElementById("detailTitleBoxEl");
           if (titleBoxEl && activeLogoPath && !titleBoxEl.querySelector("img")) {
@@ -599,17 +599,17 @@
                 if (!ready) return;
                 const liveTitleBox = document.getElementById("detailTitleBoxEl");
                 if (liveTitleBox && state.activeDetails && String(state.activeDetails.id) === String(d.id)) {
-                  liveTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(d.title, activeLogoPath);
+                  tpMountSafeTemplateClient(liveTitleBox, buildHeroTitleOrLogoInnerHtmlClient(d.title, activeLogoPath));
                 }
               });
             } else {
-              titleBoxEl.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(d.title, activeLogoPath);
+              tpMountSafeTemplateClient(titleBoxEl, buildHeroTitleOrLogoInnerHtmlClient(d.title, activeLogoPath));
             }
           }
 
           const metaEl = document.getElementById("detailMetaCleanEl");
           if (metaEl && unboxedMetaHtml) {
-            metaEl.innerHTML = unboxedMetaHtml;
+            tpMountSafeTemplateClient(metaEl, unboxedMetaHtml);
           }
 
           const ovTextEl = document.getElementById("modalHeaderOverviewTextEl");
@@ -634,11 +634,11 @@
           const prevPrimaryFocusId = hadFocusInPrimaryGroup ? String(currentSpatialEl.id || "") : "";
           const actionGroupEl = document.getElementById("detailActionPrimaryGroupEl");
           if (actionGroupEl) {
-            actionGroupEl.innerHTML = primaryActionButtonsHtml;
+            tpMountSafeTemplateClient(actionGroupEl, primaryActionButtonsHtml);
           }
           const stickyPlayBtn = document.getElementById("detailStickyPrimaryPlayBtn");
           if (stickyPlayBtn) {
-            stickyPlayBtn.innerHTML = primaryPlayBtnHtml;
+            tpMountSafeTemplateClient(stickyPlayBtn, primaryPlayBtnHtml);
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
             const stickyTrailerMissing = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
             stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
@@ -649,21 +649,21 @@
             stickyWishBtn.classList.toggle("saved", Boolean(d.isSaved));
             stickyWishBtn.setAttribute("aria-pressed", d.isSaved ? "true" : "false");
             stickyWishBtn.setAttribute("aria-label", d.isSaved ? "Gespeichert" : "Speichern");
-            stickyWishBtn.innerHTML = d.isSaved
+            tpMountSafeTemplateClient(stickyWishBtn, d.isSaved
               ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
-              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>';
+              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>');
           }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
           if (moreBoxEl) {
-            moreBoxEl.innerHTML = moreActionsInnerHtml;
+            tpMountSafeTemplateClient(moreBoxEl, moreActionsInnerHtml);
           }
           const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
           if (deliveryPopMount) {
-            deliveryPopMount.innerHTML = showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "";
+            tpMountSafeTemplateClient(deliveryPopMount, showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "");
           }
           const bodyEl = document.getElementById("detailContentBodyEl");
           if (bodyEl) {
-            bodyEl.innerHTML = contentBodyInnerHtml;
+            tpMountSafeTemplateClient(bodyEl, contentBodyInnerHtml);
           }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
@@ -683,8 +683,8 @@
           const endPrimaryBtn = document.getElementById("detailCinemaEndPrimaryBtn");
           const cinemaPrimaryHtml = (hasVipStreams ? CINEMA_ICONS_CLIENT.stream : CINEMA_ICONS_CLIENT.info) +
             '<span>' + (hasVipStreams ? 'Stream starten' : 'Filminfos ansehen') + '</span>';
-          if (pauseStreamBtn) pauseStreamBtn.innerHTML = cinemaPrimaryHtml;
-          if (endPrimaryBtn) endPrimaryBtn.innerHTML = cinemaPrimaryHtml;
+          if (pauseStreamBtn) tpMountSafeTemplateClient(pauseStreamBtn, cinemaPrimaryHtml);
+          if (endPrimaryBtn) tpMountSafeTemplateClient(endPrimaryBtn, cinemaPrimaryHtml);
 
           const shouldStayForeground = Boolean(
             (autoOpenTrailer && !detailAutoOpenTrailerCancelled) ||
@@ -846,7 +846,7 @@
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
-        m.innerHTML = detailStageHtml;
+        tpMountSafeTemplateClient(m, detailStageHtml);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -1161,9 +1161,9 @@
         if (typeof activeEpisodeStoryState !== "undefined") activeEpisodeStoryState = null;
         if (typeof lastSubModalTriggerEl !== "undefined") lastSubModalTriggerEl = null;
         const prevSpotRoot = document.getElementById("personSpotlightOverlayRoot");
-        if (prevSpotRoot && prevSpotRoot.firstElementChild) prevSpotRoot.innerHTML = "";
+        if (prevSpotRoot && prevSpotRoot.firstElementChild) tpClearElClient(prevSpotRoot);
         const prevSubRoot = document.getElementById("subModalOverlayRoot");
-        if (prevSubRoot && prevSubRoot.firstElementChild) prevSubRoot.innerHTML = "";
+        if (prevSubRoot && prevSubRoot.firstElementChild) tpClearElClient(prevSubRoot);
         window._activeModalArchiveDownloads = [];
         versionsTabSeasonFilter = -1;
         versionsTabPreferredProfile = "auto";
@@ -1539,7 +1539,7 @@
         );
         const isAdminUser = Boolean(state.authUser?.isAdmin);
         const canReportMedia = Boolean(!isZeroWorkerVer && (isCurrentUserVip() || isAdminUser));
-        panel.innerHTML = buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia);
+        tpMountSafeTemplateClient(panel, buildDetailModalVersionsTabHtml(d, type, vipAllowed, isAdminUser, canReportMedia));
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -1849,14 +1849,14 @@
           moreBox.style.display = "none";
           const moreBtn = document.getElementById("modalMoreActionsBtn");
           if (moreBtn) {
-            moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            tpMountSafeTemplateClient(moreBtn, '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr');
             moreBtn.setAttribute("aria-expanded", "false");
           }
         }
         box.style.display = "block";
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         setTimeout(() => { if (!box.isConnected) return; try { box.scrollIntoView({ behavior: typeof getSpatialScrollBehaviorClient === "function" ? getSpatialScrollBehaviorClient() : "smooth", block: "nearest" }); } catch (_e) {} }, 40);
-        box.innerHTML = '<div class="ui-inline" style="font-size:12px;color:var(--muted)">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE &amp; OMDb...</div>';
+        tpMountSafeTemplateClient(box, '<div class="ui-inline" style="font-size:12px;color:var(--muted)">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade verfügbare Cover von TMDb (Original EN / DE / Textless), Apple iTunes DE &amp; OMDb...</div>');
         try {
           const title = state.activeDetails?.title || "";
           const year = state.activeDetails?.year || "";
@@ -1869,16 +1869,15 @@
           const liveBox = document.getElementById("modalPosterPickerBox");
           if (!liveBox || liveBox.style.display !== "block") return;
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
-            liveBox.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#e11d48">' + uiIcoClient("lock", "ui-ico-xs") + 'HTTP ' + Number(r._httpStatus || 403) + ': Keine Admin-Berechtigung oder Sitzung abgelaufen.</div>';
+            tpMountSafeTemplateClient(liveBox, '<div class="ui-inline" style="font-size:12px;color:#e11d48">' + uiIcoClient("lock", "ui-ico-xs") + 'HTTP ' + Number(r._httpStatus || 403) + ': Keine Admin-Berechtigung oder Sitzung abgelaufen.</div>');
             return;
           }
           if (!r || r.ok === false) {
-            liveBox.innerHTML = '<div class="ui-inline" style="font-size:12px;color:#e11d48">' + uiIcoClient("alert", "ui-ico-xs") + esc(r?.error || "Cover-Galerie konnte gerade nicht geladen werden.") + '</div>';
+            tpMountSafeTemplateClient(liveBox, '<div class="ui-inline" style="font-size:12px;color:#e11d48">' + uiIcoClient("alert", "ui-ico-xs") + esc(r?.error || "Cover-Galerie konnte gerade nicht geladen werden.") + '</div>');
             return;
           }
           const posters = Array.isArray(r?.posters) ? r.posters : [];
-          liveBox.innerHTML =
-            '<div class="tp-subbox-header">' +
+          tpMountSafeTemplateClient(liveBox, '<div class="tp-subbox-header">' +
               '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text)">' + uiIcoClient("image", "ui-ico-sm") + 'Cover / Poster auswählen (' + posters.length + ' gefunden)</div>' +
               '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="if(typeof closeOpenDetailSubPanelClient===\\'function\\'){closeOpenDetailSubPanelClient();}else{document.getElementById(\\'modalPosterPickerBox\\').style.display=\\'none\\';}" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
@@ -1896,7 +1895,7 @@
                   '</div>'
                 ).join("") +
               '</div>'
-            ) : '<div style="font-size:12px;color:var(--muted)">Keine alternativen Galerie-Poster gefunden – du kannst oben direkt eine eigene Bild-URL einfügen.</div>');
+            ) : '<div style="font-size:12px;color:var(--muted)">Keine alternativen Galerie-Poster gefunden – du kannst oben direkt eine eigene Bild-URL einfügen.</div>'));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             const firstPosterCtrl = liveBox.querySelector("#customPosterUrlInp, .btn.green, .tp-close-btn");
@@ -1905,7 +1904,7 @@
         } catch (e) {
           if (reqSeq !== modalPosterPickerReqSeq) return;
           const liveBox = document.getElementById("modalPosterPickerBox");
-          if (liveBox) liveBox.innerHTML = '<div style="font-size:12px;color:#e11d48">⚠️ Fehler beim Laden der Cover-Galerie.</div>';
+          if (liveBox) tpMountSafeTemplateClient(liveBox, '<div style="font-size:12px;color:#e11d48">⚠️ Fehler beim Laden der Cover-Galerie.</div>');
         }
       }
 
@@ -2010,7 +2009,7 @@
         const prevRemapQuery = keepFileSelection ? (document.getElementById("modalRemapSearchInp")?.value ?? null) : null;
         const prevRemapType = keepFileSelection ? (document.getElementById("modalRemapTypeSel")?.value ?? null) : null;
         const prevResultsEl = keepFileSelection ? document.getElementById("modalRemapResultsBox") : null;
-        const prevResultsHtml = (prevResultsEl && prevResultsEl.querySelector("button.btn.green")) ? prevResultsEl.innerHTML : "";
+        const prevResultsNodes = (prevResultsEl && prevResultsEl.querySelector("button.btn.green")) ? Array.from(prevResultsEl.childNodes, (n) => n.cloneNode(true)) : null;
         const posterBox = document.getElementById("modalPosterPickerBox");
         if (posterBox && posterBox.style.display !== "none") {
           posterBox.style.display = "none";
@@ -2021,7 +2020,7 @@
           moreBox.style.display = "none";
           const moreBtn = document.getElementById("modalMoreActionsBtn");
           if (moreBtn) {
-            moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            tpMountSafeTemplateClient(moreBtn, '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr');
             moreBtn.setAttribute("aria-expanded", "false");
           }
         }
@@ -2109,8 +2108,7 @@
           '</div>'
         ) : '';
 
-        box.innerHTML =
-          '<div class="tp-subbox-header">' +
+        tpMountSafeTemplateClient(box, '<div class="tp-subbox-header">' +
             '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text)">' + uiIcoClient("sync", "ui-ico-sm") + '<span>Folge oder Titel neu zuordnen</span></div>' +
             '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="if(typeof closeOpenDetailSubPanelClient===\\'function\\'){closeOpenDetailSubPanelClient();}else{document.getElementById(\\'modalRemapMediaBox\\').style.display=\\'none\\';}" title="Schließen" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
           '</div>' +
@@ -2128,7 +2126,7 @@
             '<input id="modalRemapEpisodeInp" class="tma-input" type="number" min="1" max="999" value="' + activeE + '" title="Ziel-Folge" aria-label="Ziel-Folge" style="width:58px;padding:5px;font-size:12px;font-weight:800;text-align:center" />' +
             '<button type="button" class="btn blue ui-inline" onclick="searchModalRemapCandidates(\\'' + escJs(typeCode) + '\\',' + Number(mediaId) + ')">' + uiIcoClient("search", "ui-ico-xs") + '<span>Suchen (8 APIs)</span></button>' +
           '</div>' +
-          '<div id="modalRemapResultsBox" style="display:flex;flex-direction:column;gap:6px"></div>';
+          '<div id="modalRemapResultsBox" style="display:flex;flex-direction:column;gap:6px"></div>');
 
         if (keepFileSelection && prevRemapQuery !== null) {
           const restoredSearchInp = document.getElementById("modalRemapSearchInp");
@@ -2138,10 +2136,11 @@
           const restoredTypeSel = document.getElementById("modalRemapTypeSel");
           if (restoredTypeSel) restoredTypeSel.value = prevRemapType;
         }
-        if (prevResultsHtml) {
+        if (prevResultsNodes && prevResultsNodes.length > 0) {
           const nextResBox = document.getElementById("modalRemapResultsBox");
           if (nextResBox) {
-            nextResBox.innerHTML = prevResultsHtml;
+            tpClearElClient(nextResBox);
+            prevResultsNodes.forEach((n) => nextResBox.appendChild(n));
             const nextSelFile = (modalRemapSelectedFileIndex >= 0 && allFiles[modalRemapSelectedFileIndex]) ? allFiles[modalRemapSelectedFileIndex] : null;
             const nextBtnLabel = "✓ " + (nextSelFile
               ? ("S" + String(nextSelFile.season_number ?? 1).padStart(2, "0") + "E" + String(nextSelFile.episode_number ?? 1).padStart(2, "0") + " zuordnen")
@@ -2163,7 +2162,7 @@
             }
           }, 40);
         }
-        if (!prevResultsHtml) {
+        if (!prevResultsNodes || prevResultsNodes.length === 0) {
           searchModalRemapCandidates(typeCode, mediaId);
         }
       }
@@ -2181,23 +2180,23 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         ) {
-          resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("info", "ui-ico-xs") + '<span>Kandidaten-Suche erfordert eine aktive Server-Verbindung (offline / im lokalen 0-Worker-Modus nicht verfügbar).</span></div>';
+          tpMountSafeTemplateClient(resBox, '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("info", "ui-ico-xs") + '<span>Kandidaten-Suche erfordert eine aktive Server-Verbindung (offline / im lokalen 0-Worker-Modus nicht verfügbar).</span></div>');
           return;
         }
         const reqSeq = ++modalRemapSearchReqSeq;
-        resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Durchsuche TMDb, Apple iTunes DE, TVMaze, AniList, MyAnimeList, OMDb & Wikidata...</span></div>';
+        tpMountSafeTemplateClient(resBox, '<div class="ui-inline" style="font-size:11.5px;color:var(--muted)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Durchsuche TMDb, Apple iTunes DE, TVMaze, AniList, MyAnimeList, OMDb & Wikidata...</span></div>');
         try {
           const r = await apiFetchJson(API_BASE + "/admin/tmdb-candidates?q=" + encodeURIComponent(q) + (forceTc ? ("&type=" + encodeURIComponent(forceTc)) : ""));
           if (reqSeq !== modalRemapSearchReqSeq) return;
           const liveResBox = document.getElementById("modalRemapResultsBox");
           if (!liveResBox) return;
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            liveResBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#f87171">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Kandidaten-Suche fehlgeschlagen (fehlende Berechtigung oder Sitzung abgelaufen).") + '</span></div>';
+            tpMountSafeTemplateClient(liveResBox, '<div class="ui-inline" style="font-size:11.5px;color:#f87171">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Kandidaten-Suche fehlgeschlagen (fehlende Berechtigung oder Sitzung abgelaufen).") + '</span></div>');
             return;
           }
           const cands = Array.isArray(r?.candidates) ? r.candidates : [];
           if (cands.length === 0) {
-            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171">Keine Treffer gefunden. Versuche den reinen Serientitel oder <code>tmdb:ID</code>.</div>';
+            tpMountSafeTemplateClient(liveResBox, '<div style="font-size:11.5px;color:#f87171">Keine Treffer gefunden. Versuche den reinen Serientitel oder <code>tmdb:ID</code>.</div>');
             return;
           }
           const firstInferredEp = cands.find(c => c.inferredEpisode);
@@ -2221,7 +2220,7 @@
             ? ('S' + String(selFile.season_number ?? 1).padStart(2, '0') + 'E' + String(selFile.episode_number ?? 1).padStart(2, '0') + ' zuordnen')
             : 'Alle zuordnen';
 
-          liveResBox.innerHTML = cands.map(c => {
+          tpMountSafeTemplateClient(liveResBox, cands.map(c => {
             const hasInfSeason = c.inferredSeason !== undefined && c.inferredSeason !== null && c.inferredSeason !== "";
             const infSeasonNum = hasInfSeason ? Number(c.inferredSeason) : null;
             const epHint = c.inferredEpisode
@@ -2240,14 +2239,14 @@
               '</div>' +
               '<button type="button" class="btn green" style="padding:5px 10px;font-size:11px;flex-shrink:0" onclick="executeModalRemapMedia(\\'' + escJs(oldTypeCode) + '\\',' + Number(oldMediaId) + ',\\'' + escJs(c.typeCode) + '\\',' + Number(c.tmdbId) + ',' + infSeasonArg + ',' + Number(c.inferredEpisode || 0) + ')">✓ ' + esc(btnTargetBadge) + '</button>' +
             '</div>';
-          }).join("");
+          }).join(""));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
         } catch (e) {
           if (reqSeq !== modalRemapSearchReqSeq) return;
           const liveResBox = document.getElementById("modalRemapResultsBox");
-          if (liveResBox) liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171">⚠️ Suche fehlgeschlagen.</div>';
+          if (liveResBox) tpMountSafeTemplateClient(liveResBox, '<div style="font-size:11.5px;color:#f87171">⚠️ Suche fehlgeschlagen.</div>');
         }
       }
 
@@ -2519,13 +2518,13 @@
         const prevWasChip = Boolean(prevSpatial && prevSpatial.id === "detailDeliveryChipBtn");
         const chipBtn = document.getElementById("detailDeliveryChipBtn");
         if (chipBtn) {
-          chipBtn.outerHTML = actIsV1 ? "" : buildModalDeliveryTargetChipHtml();
+          tpReplaceOuterSafeTemplateClient(chipBtn, actIsV1 ? "" : buildModalDeliveryTargetChipHtml());
         }
         const popMount = document.getElementById("detailDeliveryPopoverMount");
         if (popMount) {
-          popMount.innerHTML = (!actIsV1 || (actHasArch && modalDeliveryConfigExpanded))
+          tpMountSafeTemplateClient(popMount, (!actIsV1 || (actHasArch && modalDeliveryConfigExpanded))
             ? buildModalDeliveryPopoverPanelHtml()
-            : "";
+            : "");
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -2587,7 +2586,7 @@
           if (moreBox && moreBox.style.display !== "none") {
             moreBox.style.display = "none";
             if (moreBtn) {
-              moreBtn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+              tpMountSafeTemplateClient(moreBtn, '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr');
               moreBtn.setAttribute("aria-expanded", "false");
             }
           }
@@ -2876,7 +2875,7 @@
               customBotUsername: r.botUsername || ""
             }, true);
             if (statusEl) {
-              statusEl.innerHTML = "✅ Verbunden mit <b>@" + esc(r.botUsername || r.firstName) + "</b>! Webhook aktiv: <code>" + esc(r.webhookUrl || "") + "</code>";
+              tpMountSafeTemplateClient(statusEl, "✅ Verbunden mit <b>@" + esc(r.botUsername || r.firstName) + "</b>! Webhook aktiv: <code>" + esc(r.webhookUrl || "") + "</code>");
             }
             showHudToast("🤖 Eigener Bot @" + (r.botUsername || "Bot") + " verbunden!");
             if (typeof loadTmaActivityLogPreviewClient === "function") loadTmaActivityLogPreviewClient();
@@ -2971,22 +2970,22 @@
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
         );
         if (isZeroWorkerActivityLog) {
-          mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Server-Aktivitätsprotokoll im lokalen 0-Worker-Modus deaktiviert.</div>';
+          tpMountSafeTemplateClient(mount, '<div style="font-size:11px;color:var(--muted)">Server-Aktivitätsprotokoll im lokalen 0-Worker-Modus deaktiviert.</div>');
           return;
         }
         try {
           const r = await apiFetchJson(API_BASE + "/activity-log");
           if (!mount.isConnected) return;
           if (!r || !r.ok) {
-            mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Keine KV-Aktivitätsdaten verfügbar.</div>';
+            tpMountSafeTemplateClient(mount, '<div style="font-size:11px;color:var(--muted)">Keine KV-Aktivitätsdaten verfügbar.</div>');
             return;
           }
           const entries = Array.isArray(r.entries) ? r.entries : [];
           if (!entries.length) {
-            mount.innerHTML = '<div style="font-size:11px;color:var(--muted);padding:6px 0">Noch keine Telegram-Zustellungen im aktuellen Aufbewahrungszeitraum (' + (r.retentionDays || 30) + ' Tage).</div>';
+            tpMountSafeTemplateClient(mount, '<div style="font-size:11px;color:var(--muted);padding:6px 0">Noch keine Telegram-Zustellungen im aktuellen Aufbewahrungszeitraum (' + (r.retentionDays || 30) + ' Tage).</div>');
             return;
           }
-          mount.innerHTML = '<div style="display:flex;flex-direction:column;gap:5px;max-height:170px;overflow-y:auto;padding-right:2px">' +
+          tpMountSafeTemplateClient(mount, '<div style="display:flex;flex-direction:column;gap:5px;max-height:170px;overflow-y:auto;padding-right:2px">' +
             entries.slice(0, 8).map(function(item) {
               const okBadge = item.status === "success"
                 ? '<span style="color:#059669;font-weight:800">OK</span>'
@@ -3001,9 +3000,9 @@
                 '<span style="color:var(--muted);font-size:10px;white-space:nowrap">' + esc(tStr) + '</span>' +
               '</div>';
             }).join("") +
-          '</div>';
+          '</div>');
         } catch (e) {
-          if (mount.isConnected) mount.innerHTML = '<div style="font-size:11px;color:var(--muted)">Aktivitätsprotokoll bereit.</div>';
+          if (mount.isConnected) tpMountSafeTemplateClient(mount, '<div style="font-size:11px;color:var(--muted)">Aktivitätsprotokoll bereit.</div>');
         }
       }
 
@@ -3158,7 +3157,7 @@
         const chatPacingMs = Number(snap.gauges?.singleChatPacing?.cooldownMs || 0);
         if (qCount === 0 && !flood429.active && chatPacingMs <= 0) {
           hud.style.display = "none";
-          hud.innerHTML = "";
+          tpClearElClient(hud);
           return;
         }
 
@@ -3185,8 +3184,7 @@
             : Math.min(100, Math.max(15, Number(snap.gauges?.singleChatPacing?.pct || 35)));
 
         hud.style.display = "block";
-        hud.innerHTML =
-          '<div class="tp-antispam-hud-card" style="border-color:' + borderColor + '">' +
+        tpMountSafeTemplateClient(hud, '<div class="tp-antispam-hud-card" style="border-color:' + borderColor + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">' +
               '<div style="font-size:12px;font-weight:800;color:' + accentColor + ';display:flex;align-items:center;gap:6px">' +
                 '<span>' + statusTitle + '</span>' +
@@ -3207,7 +3205,7 @@
             ) : (
               '<div style="font-size:10.5px;color:var(--muted)">Global: ' + (snap.gauges?.globalPerSec?.used || 0) + '/25 Sek. • Gruppe: ' + (snap.gauges?.groupPerMin?.used || 0) + '/18 Min. • Abgearbeitet: ' + (snap.stats?.totalDrained || 0) + '</div>'
             )) +
-          '</div>';
+          '</div>');
       }
 
       function buildAntiSpamCockpitBoxHtmlClient() {
@@ -3239,8 +3237,7 @@
 
         const gaugeColor = (pct) => pct >= 85 ? "#e11d48" : pct >= 50 ? "#d97706" : "#059669";
 
-        mount.innerHTML =
-          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px;font-variant-numeric:tabular-nums">' +
+        tpMountSafeTemplateClient(mount, '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px;font-variant-numeric:tabular-nums">' +
             // Gauge 1: Global / Sek
             '<div class="admin-sub-box" style="padding:10px;border-radius:10px">' +
               '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:800;margin-bottom:5px">' +
@@ -3314,7 +3311,7 @@
                 '</div>' +
               '</div>'
             ) : '') +
-          '</div>';
+          '</div>');
       }
 
       let antiSpamManualActionInFlight = false;
@@ -3662,7 +3659,7 @@
         headerCloseBtn.id = "tpWebCodecHintCloseBtn";
         headerCloseBtn.type = "button";
         headerCloseBtn.className = "btn close-slate tp-close-btn";
-        headerCloseBtn.innerHTML = uiIcoClient("x", "ui-ico tp-close-ico");
+        tpMountSafeTemplateClient(headerCloseBtn, uiIcoClient("x", "ui-ico tp-close-ico"));
         headerCloseBtn.title = "Schließen (Esc)";
         headerCloseBtn.setAttribute("aria-label", "Hinweis schließen");
         const onEsc = (ev) => {
@@ -3821,9 +3818,22 @@
         };
 
         // 3. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
+        // Nur opake Referenzen (media_id/source_id) an die native Bridge übergeben — niemals Klartext-Stream-Keys!
         if (Boolean(window.TelePortNative)) {
           if (typeof window.TelePortNative.playSource === "function") {
-            window.TelePortNative.playSource(JSON.stringify(playPayload));
+            const opaqueNativeRef = {
+              media_id: mediaId,
+              tmdb_id: tid,
+              media_type: tc === "s" ? "tv" : "movie",
+              season: seasonNum,
+              episode: episodeNum,
+              title: titleStr,
+              episode_title: epTitleStr,
+              resume_position_sec: resumePositionSec,
+              start_from_beginning: forceStartFromBeginning,
+              preferred_source_id: String(metaObj.preferredSourceId || (selectedSource && selectedSource.source_id) || "")
+            };
+            window.TelePortNative.playSource(JSON.stringify(opaqueNativeRef));
             return true;
           }
         }
@@ -4691,7 +4701,7 @@
           mount.contains(currentSpatialEl)
         );
         if (mount) {
-          mount.innerHTML = "";
+          tpClearElClient(mount);
           mount.dataset.loadedTmdbId = "";
         }
         const loadBtn = document.getElementById("tpV1MovieLoadQualitiesBtn");
@@ -4750,14 +4760,13 @@
             '</div>';
           }).join("");
           mount.dataset.loadedTmdbId = String(numId);
-          mount.innerHTML =
-            '<div class="tp-v1-inline-card is-accent">' +
+          tpMountSafeTemplateClient(mount, '<div class="tp-v1-inline-card is-accent">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px">' +
                 '<span class="ui-inline" style="font-size:12px;font-weight:800;color:var(--accent-primary,#38bdf8)">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Verfügbare TelePort V1-Qualitäten (' + sourcesList.length + ')</span></span>' +
                 '<button type="button" class="ep-ghost-btn" onclick="closeTelePortV1MovieQualitiesClient(true)" title="Qualitätsliste ausblenden" aria-label="Qualitätsliste ausblenden">✕ Ausblenden</button>' +
               '</div>' +
               '<div class="stream-flat-list">' + rowsHtml + '</div>' +
-            '</div>';
+            '</div>');
           const loadBtn = document.getElementById("tpV1MovieLoadQualitiesBtn");
           if (loadBtn) loadBtn.setAttribute("aria-expanded", "true");
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -4775,13 +4784,13 @@
           return;
         }
 
-        const origHtml = btnEl ? btnEl.innerHTML : "";
+        const origBtnNodes = btnEl ? Array.from(btnEl.childNodes, (n) => n.cloneNode(true)) : null;
         if (btnEl) {
           btnEl.disabled = true;
-          btnEl.innerHTML = '<span>⏳ Lade Qualitäten...</span>';
+          tpMountSafeTemplateClient(btnEl, '<span>⏳ Lade Qualitäten...</span>');
         }
         mount.dataset.loadedTmdbId = "";
-        mount.innerHTML = '<div class="tp-v1-inline-card is-accent" style="font-size:12px;color:var(--muted);padding:8px 10px">⏳ Entschlüssele verfügbare TelePort V1-Quellen...</div>';
+        tpMountSafeTemplateClient(mount, '<div class="tp-v1-inline-card is-accent" style="font-size:12px;color:var(--muted);padding:8px 10px">⏳ Entschlüssele verfügbare TelePort V1-Quellen...</div>');
         try {
           const v1Res = await resolveTelePortV1PlaySourcesClient("m", numId, 0, 0, {});
           if (reqSeq !== tpV1MovieQualitiesReqSeq) return;
@@ -4800,7 +4809,7 @@
                   ? v1Res.sources.slice()
                   : [];
           if (sourcesList.length === 0) {
-            mount.innerHTML = '<div style="font-size:12px;color:var(--text);padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.4)">⚠️ Keine einzelnen V1-Quellen für diesen Film hinterlegt.</div>';
+            tpMountSafeTemplateClient(mount, '<div style="font-size:12px;color:var(--text);padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.4)">⚠️ Keine einzelnen V1-Quellen für diesen Film hinterlegt.</div>');
             return;
           }
           window._tpV1MovieSourcesCache = { tmdbId: numId, ts: Date.now(), v1Res, sources: sourcesList };
@@ -4808,11 +4817,16 @@
         } catch (err) {
           if (reqSeq !== tpV1MovieQualitiesReqSeq) return;
           if (!state.activeDetails || Number(state.activeDetails.id) !== numId || state.activeDetails.typeCode === "s") return;
-          mount.innerHTML = '<div style="font-size:12px;color:var(--text);padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4)">⚠️ ' + esc(String(err?.message || err || "Qualitäten konnten nicht geladen werden.")) + '</div>';
+          tpMountSafeTemplateClient(mount, '<div style="font-size:12px;color:var(--text);padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4)">⚠️ ' + esc(String(err?.message || err || "Qualitäten konnten nicht geladen werden.")) + '</div>');
         } finally {
           if (btnEl && btnEl.isConnected) {
             btnEl.disabled = false;
-            btnEl.innerHTML = origHtml || (uiIcoClient("sliders", "ui-ico-xs") + '<span>Qualitäten laden / wechseln</span>');
+            if (origBtnNodes && origBtnNodes.length > 0) {
+              tpClearElClient(btnEl);
+              origBtnNodes.forEach((n) => btnEl.appendChild(n));
+            } else {
+              tpMountSafeTemplateClient(btnEl, uiIcoClient("sliders", "ui-ico-xs") + '<span>Qualitäten laden / wechseln</span>');
+            }
           }
         }
       }
@@ -5487,7 +5501,7 @@
             if (offBox) {
               offBox.dataset.renderedSeasonKey = "";
               offBox.dataset.renderedSeasonSource = "";
-              offBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">📴 Offline-Modus aktiv</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">Für diese Staffel sind im lokalen 0-Worker-Katalog noch keine Episodendaten hinterlegt.</p><button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button></div>';
+              tpMountSafeTemplateClient(offBox, '<div class="panel-box" style="margin-top:8px"><div class="section-title">📴 Offline-Modus aktiv</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">Für diese Staffel sind im lokalen 0-Worker-Katalog noch keine Episodendaten hinterlegt.</p><button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button></div>');
             }
             return;
           }
@@ -5535,7 +5549,7 @@
               if (errBox) {
                 errBox.dataset.renderedSeasonKey = "";
                 errBox.dataset.renderedSeasonSource = "";
-                errBox.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>';
+                tpMountSafeTemplateClient(errBox, '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(err?.message || "Netzwerk- oder Serverfehler") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>');
               }
               return;
             }
@@ -5553,7 +5567,7 @@
           } else {
             box.dataset.renderedSeasonKey = "";
             box.dataset.renderedSeasonSource = "";
-            box.innerHTML = '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(s?.error || "Keine Episoden-Daten empfangen.") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>';
+            tpMountSafeTemplateClient(box, '<div class="panel-box" style="margin-top:8px"><div class="section-title">⚠️ Staffel konnte nicht geladen werden</div><p style="font-size:12px;color:var(--muted);margin:4px 0 8px">' + esc(s?.error || "Keine Episoden-Daten empfangen.") + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true)">🔄 Erneut laden</button>' + (!hasLocalTmdbSeason ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'offline\\',onSaved:function(){loadSeason(' + Number(seriesId) + ',' + Number(parsedSeasonNum) + ',false,true);}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div>');
             return;
           }
         }
@@ -6001,8 +6015,7 @@
 
         box.dataset.renderedSeasonKey = String(seriesId) + "_" + String(parsedSeasonNum);
         box.dataset.renderedSeasonSource = shouldFastPathPureV1Season ? "v1_stub" : "full";
-        box.innerHTML =
-          '<div class="season-toolbar-row">' +
+        tpMountSafeTemplateClient(box, '<div class="season-toolbar-row">' +
             '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + sBtns + '</div>' +
             (hasSeasonTools ? (
               '<button type="button" id="seasonOptionsToggleBtn" class="season-options-toggle-btn' + (isSeasonOptsOpen ? ' is-open' : '') + (hasCustomProfileActive ? ' has-active-state' : '') + '" onclick="toggleSeasonOptionsDrawerClient(' + seriesId + ',' + seasonNum + ')" aria-expanded="' + (isSeasonOptsOpen ? 'true' : 'false') + '" title="Qualitäts-Profil &amp; Episoden-Suche">' +
@@ -6028,7 +6041,7 @@
               seasonVersionFilterRowHtml +
             '</div>'
           ) : '') +
-          '<div id="seasonEpisodesListWrap" class="stream-flat-list">' + episodeCardsHtml + '<div id="seasonEpQuickSearchEmptyEl" style="display:none;padding:12px;text-align:center;font-size:12px;color:var(--muted)">Keine passenden Folgen in dieser Staffel gefunden.</div></div>';
+          '<div id="seasonEpisodesListWrap" class="stream-flat-list">' + episodeCardsHtml + '<div id="seasonEpQuickSearchEmptyEl" style="display:none;padding:12px;text-align:center;font-size:12px;color:var(--muted)">Keine passenden Folgen in dieser Staffel gefunden.</div></div>');
 
         const seriesArchMount = document.getElementById("seriesArchiveDownloadsMount");
         if (seriesArchMount) {
@@ -6045,14 +6058,14 @@
               seenArchIds.add(dk);
               return true;
             });
-            seriesArchMount.innerHTML = mergedSeriesDownloads.length > 0
+            tpMountSafeTemplateClient(seriesArchMount, mergedSeriesDownloads.length > 0
               ? buildArchiveDownloadsSectionHtml(
                   { ...(state.activeDetails || {}), downloads: mergedSeriesDownloads },
                   Boolean(state.authUser?.isAdmin)
                 )
-              : "";
+              : "");
           } else {
-            seriesArchMount.innerHTML = "";
+            tpClearElClient(seriesArchMount);
           }
         }
         if (typeof refreshDetailModalVersionsTabDomClient === "function") {

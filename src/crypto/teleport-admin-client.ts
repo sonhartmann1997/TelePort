@@ -9,14 +9,21 @@ import {
   randomBytes,
   signCanonicalAdminRequest,
   verifyDeviceEncKeyBind,
-  wrapKeyForDeviceX25519,
 } from './teleport-crypto';
+import {
+  assertRawKeyBytes32,
+  assertValidContractId,
+  deriveDevicePsk,
+  wrapKeyEnvelopeV2,
+} from './teleport-crypto-v2';
 import type { TelePortClientKeyring } from './teleport-keyring';
 
 export const ADMIN_IDB_NAME = 'teleport_v1_admin_db';
 export const ADMIN_IDB_STORE = 'admin_kv';
 export const ADMIN_ENCRYPTED_KEY_SLOT = 'admin_ed25519_encrypted_priv_v1';
 export const ADMIN_TOFU_DIRECTORY_SLOT = 'admin_tofu_device_pins_v1';
+export const ADMIN_ENVELOPE_BATCH_SIZE = 32; // CONTRACT.md §1.1 #5 / §5.3 #7: strictly 25–40 items per call
+export const ADMIN_WORKER_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // CONTRACT.md §6.2 #3: terminate() after 10 min idle
 
 export interface AdminDeviceDirectoryEntry {
   user_hash: string;
@@ -106,18 +113,10 @@ function openAdminIdb(): Promise<IDBDatabase | null> {
   return adminIdbPromise;
 }
 
-function readAdminFallbackLocalStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(`admin_idb_${key}`);
-  } catch (_e) {
-    return null;
-  }
-}
-
 async function adminIdbGet(key: string): Promise<string | null> {
   const db = await openAdminIdb();
   if (!db) {
-    return readAdminFallbackLocalStorage(key);
+    return null;
   }
   return new Promise((resolve) => {
     try {
@@ -126,11 +125,11 @@ async function adminIdbGet(key: string): Promise<string | null> {
       const req = store.get(key);
       req.onsuccess = () => {
         const val = typeof req.result === 'string' ? req.result : null;
-        resolve(val ?? readAdminFallbackLocalStorage(key));
+        resolve(val);
       };
-      req.onerror = () => resolve(readAdminFallbackLocalStorage(key));
+      req.onerror = () => resolve(null);
     } catch (_e) {
-      resolve(readAdminFallbackLocalStorage(key));
+      resolve(null);
     }
   });
 }
@@ -138,42 +137,23 @@ async function adminIdbGet(key: string): Promise<string | null> {
 async function adminIdbSet(key: string, value: string): Promise<void> {
   const db = await openAdminIdb();
   if (!db) {
-    try {
-      localStorage.setItem(`admin_idb_${key}`, value);
-    } catch (_e) {}
-    return;
+    throw new Error('IndexedDB ist für die sichere Admin-Schlüsselspeicherung nicht verfügbar (kein localStorage-Fallback erlaubt).');
   }
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     try {
       const tx = db.transaction(ADMIN_IDB_STORE, 'readwrite');
       const store = tx.objectStore(ADMIN_IDB_STORE);
       store.put(value, key);
-      tx.oncomplete = () => {
-        try {
-          localStorage.removeItem(`admin_idb_${key}`);
-        } catch (_e) {}
-        resolve();
-      };
-      tx.onerror = () => {
-        try {
-          localStorage.setItem(`admin_idb_${key}`, value);
-        } catch (_e) {}
-        resolve();
-      };
-    } catch (_e) {
-      try {
-        localStorage.setItem(`admin_idb_${key}`, value);
-      } catch (_lsErr) {}
-      resolve();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(new Error('Schreiben in Admin-IndexedDB fehlgeschlagen.'));
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('Schreiben in Admin-IndexedDB fehlgeschlagen.'));
     }
   });
 }
 
 async function adminIdbRemove(key: string): Promise<void> {
   const db = await openAdminIdb();
-  try {
-    localStorage.removeItem(`admin_idb_${key}`);
-  } catch (_e) {}
   if (!db) return;
   return new Promise((resolve) => {
     try {
@@ -189,15 +169,324 @@ async function adminIdbRemove(key: string): Promise<void> {
 }
 
 // ============================================================================
-// 2. TelePortAdminClient Class (Strictly Lazy-Loaded for Admin Role Only)
+// 1b. Local 127.0.0.1 Origin Guard & Dedicated Admin WebWorker Signer
+//     (CONTRACT.md §6.2 #3: never Worker-Origin / file://, non-extractable CryptoKey,
+//      auto-terminate() after 10 min idle, paginated 25–40 items/call)
+// ============================================================================
+
+function chunkArray<T>(items: T[], chunkSize: number): T[][] {
+  const size = Math.max(1, Math.min(40, Math.floor(chunkSize)));
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+function assertLocalAdminOrigin(): void {
+  if (typeof window === 'undefined' || !window.location) return;
+  const proto = String(window.location.protocol || '').toLowerCase();
+  const host = String(window.location.hostname || '').toLowerCase();
+  const origin = String(window.location.origin || '').toLowerCase();
+  if (proto === 'file:' || origin === 'null' || (proto !== 'http:' && proto !== 'https:')) {
+    throw new Error(
+      'Sicherheitsfehler: Admin-UI darf niemals über file:// oder Origin: null betrieben werden (nur lokales http://127.0.0.1).'
+    );
+  }
+  if (host !== '127.0.0.1') {
+    throw new Error(
+      `Sicherheitsfehler: Admin-UI darf ausschließlich lokal unter http://127.0.0.1 laufen (nicht auf Worker-Origin ${window.location.origin}).`
+    );
+  }
+}
+
+const ADMIN_SIGNER_WORKER_SOURCE = `
+'use strict';
+const PKCS8_ED25519_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
+]);
+let signingKey = null;
+const te = new TextEncoder();
+
+function toB64u(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
+}
+
+function toHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+self.onmessage = async (ev) => {
+  const msg = ev && ev.data ? ev.data : {};
+  const id = msg.id;
+  try {
+    if (msg.type === 'load') {
+      const seed = new Uint8Array(msg.seedBuffer);
+      if (seed.byteLength !== 32) {
+        seed.fill(0);
+        throw new Error('INVALID_SEED_LENGTH');
+      }
+      const pkcs8 = new Uint8Array(48);
+      pkcs8.set(PKCS8_ED25519_PREFIX, 0);
+      pkcs8.set(seed, 16);
+      seed.fill(0);
+      try {
+        signingKey = await crypto.subtle.importKey(
+          'pkcs8',
+          pkcs8,
+          { name: 'Ed25519' },
+          false,
+          ['sign']
+        );
+      } finally {
+        pkcs8.fill(0);
+      }
+      self.postMessage({ id, ok: true });
+      return;
+    }
+    if (msg.type === 'sign') {
+      if (!signingKey) throw new Error('ADMIN_KEY_LOCKED');
+      const bodyBytes = te.encode(String(msg.rawBody || ''));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bodyBytes));
+      const bodySha256Hex = toHex(digest);
+      const canonical = [
+        String(msg.method || 'GET').toUpperCase(),
+        String(msg.pathnameWithSearch || '/'),
+        bodySha256Hex,
+        String(msg.timestamp),
+        String(msg.nonce)
+      ].join('\\n');
+      const sigBuf = await crypto.subtle.sign('Ed25519', signingKey, te.encode(canonical));
+      self.postMessage({
+        id,
+        ok: true,
+        signatureB64u: toB64u(new Uint8Array(sigBuf)),
+        bodySha256Hex,
+      });
+      return;
+    }
+    if (msg.type === 'lock') {
+      signingKey = null;
+      self.postMessage({ id, ok: true });
+      self.close();
+      return;
+    }
+    throw new Error('UNKNOWN_ADMIN_WORKER_CMD');
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
+  }
+};
+`;
+
+interface PendingWorkerRpc {
+  resolve: (val: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+}
+
+class AdminSignerWorkerHost {
+  private worker: Worker | null = null;
+  private workerBlobUrl = '';
+  private nextMsgId = 1;
+  private pending = new Map<number, PendingWorkerRpc>();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private unlocked = false;
+  private onAutoLock: () => void;
+
+  constructor(onAutoLock: () => void) {
+    this.onAutoLock = onAutoLock;
+  }
+
+  public static isSupported(): boolean {
+    return (
+      typeof Worker !== 'undefined' &&
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    );
+  }
+
+  public isUnlocked(): boolean {
+    return this.unlocked && this.worker !== null;
+  }
+
+  private resetIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+    }
+    this.idleTimer = setTimeout(() => {
+      this.terminate();
+      this.onAutoLock();
+    }, ADMIN_WORKER_IDLE_TIMEOUT_MS);
+  }
+
+  private sendRpc(
+    payload: Record<string, unknown>,
+    transfer: Transferable[] = []
+  ): Promise<Record<string, unknown>> {
+    if (!this.worker) {
+      return Promise.reject(new Error('Admin-WebWorker ist nicht aktiv.'));
+    }
+    const id = this.nextMsgId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.worker!.postMessage({ ...payload, id }, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public async loadSeed(seedBytes: Uint8Array): Promise<void> {
+    this.terminate();
+    const seedCopy = new Uint8Array(seedBytes.byteLength);
+    seedCopy.set(seedBytes);
+    try {
+      const blob = new Blob([ADMIN_SIGNER_WORKER_SOURCE], { type: 'application/javascript' });
+      this.workerBlobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(this.workerBlobUrl);
+      this.worker = worker;
+      worker.onmessage = (ev: MessageEvent) => {
+        const data = (ev.data || {}) as Record<string, unknown>;
+        const id = Number(data.id || 0);
+        const slot = this.pending.get(id);
+        if (!slot) return;
+        this.pending.delete(id);
+        if (data.ok) {
+          slot.resolve(data);
+        } else {
+          slot.reject(new Error(String(data.error || 'Admin-WebWorker-Fehler')));
+        }
+      };
+      worker.onerror = (ev: ErrorEvent) => {
+        this.terminate();
+        this.onAutoLock();
+        void ev;
+      };
+      await this.sendRpc({ type: 'load', seedBuffer: seedCopy.buffer }, [seedCopy.buffer]);
+      this.unlocked = true;
+      this.resetIdleTimer();
+    } catch (err) {
+      seedCopy.fill(0);
+      this.terminate();
+      throw err;
+    }
+  }
+
+  public async signCanonical(params: {
+    method: string;
+    pathnameWithSearch: string;
+    rawBody: string;
+    timestamp: number;
+    nonce: string;
+  }): Promise<{ signatureB64u: string; bodySha256Hex: string }> {
+    if (!this.isUnlocked()) {
+      throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
+    }
+    this.resetIdleTimer();
+    const res = await this.sendRpc({
+      type: 'sign',
+      method: params.method,
+      pathnameWithSearch: params.pathnameWithSearch,
+      rawBody: params.rawBody,
+      timestamp: params.timestamp,
+      nonce: params.nonce,
+    });
+    return {
+      signatureB64u: String(res.signatureB64u || ''),
+      bodySha256Hex: String(res.bodySha256Hex || ''),
+    };
+  }
+
+  public terminate(): void {
+    this.unlocked = false;
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.worker) {
+      try {
+        this.worker.postMessage({ type: 'lock', id: 0 });
+      } catch (_e) {}
+      try {
+        this.worker.terminate();
+      } catch (_e) {}
+      this.worker = null;
+    }
+    if (this.workerBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.workerBlobUrl);
+      } catch (_e) {}
+      this.workerBlobUrl = '';
+    }
+    for (const [, slot] of this.pending) {
+      slot.reject(new Error('Admin-WebWorker wurde beendet (Key gesperrt).'));
+    }
+    this.pending.clear();
+  }
+}
+
+// ============================================================================
+// 2. TelePortAdminClient Class (Strictly Local 127.0.0.1 + Isolated WebWorker)
 // ============================================================================
 
 export class TelePortAdminClient {
   /**
-   * Held ONLY in RAM after passphrase unlock; NEVER persisted in plaintext!
+   * Non-browser/Node fallback ONLY when global WebWorker is unavailable;
+   * in browsers, the Ed25519 key is strictly isolated inside AdminSignerWorkerHost
+   * as a non-extractable CryptoKey and terminated after 10 min idle.
    */
   private unlockedAdminPrivKeyRam: Uint8Array | null = null;
   private unlockedAdminPubKeyB64u = '';
+  private workerApiOrigin = '';
+  private readonly signerWorker: AdminSignerWorkerHost;
+  private readonly userPskVault = new Map<string, Uint8Array>();
+
+  constructor(options?: { workerApiOrigin?: string }) {
+    this.signerWorker = new AdminSignerWorkerHost(() => {
+      this.unlockedAdminPubKeyB64u = '';
+      this.clearUserPskVault();
+    });
+    if (options?.workerApiOrigin) {
+      this.setWorkerApiOrigin(options.workerApiOrigin);
+    }
+  }
+
+  public setWorkerApiOrigin(origin: string): void {
+    const clean = String(origin || '').trim();
+    if (!clean) {
+      this.workerApiOrigin = '';
+      return;
+    }
+    const parsed = new URL(clean);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp = parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1';
+    if (!isHttps && !isLocalHttp) {
+      throw new Error(
+        `Ungültiger Worker-API-Origin (${parsed.origin}): nur https:// oder lokales http://127.0.0.1 erlaubt.`
+      );
+    }
+    this.workerApiOrigin = parsed.origin;
+  }
+
+  public getWorkerApiOrigin(): string {
+    if (this.workerApiOrigin) return this.workerApiOrigin;
+    if (typeof window !== 'undefined') {
+      const configured = String(window.__TP_WORKER_API_ORIGIN__ || '').trim();
+      if (configured) {
+        try {
+          return new URL(configured).origin;
+        } catch (_e) {}
+      }
+    }
+    return '';
+  }
 
   private getKeyring(): TelePortClientKeyring {
     if (typeof window !== 'undefined' && window.TelePortKeyring) {
@@ -207,7 +496,10 @@ export class TelePortAdminClient {
   }
 
   public isAdminKeyUnlockedInRam(): boolean {
-    return Boolean(this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32);
+    return (
+      this.signerWorker.isUnlocked() ||
+      Boolean(this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32)
+    );
   }
 
   public getUnlockedAdminPublicKeyB64u(): string {
@@ -215,11 +507,159 @@ export class TelePortAdminClient {
   }
 
   public lockAdminKeyRam(): void {
+    this.signerWorker.terminate();
     if (this.unlockedAdminPrivKeyRam) {
       this.unlockedAdminPrivKeyRam.fill(0);
       this.unlockedAdminPrivKeyRam = null;
     }
     this.unlockedAdminPubKeyB64u = '';
+    this.clearUserPskVault();
+  }
+
+  public setUserPsk(userHash: string, userPsk: Uint8Array | string): void {
+    const uh = String(userHash || '').trim();
+    assertValidContractId(uh, 'user_hash');
+    const raw = this.normalizeUserPskBytes(userPsk, uh);
+    const prev = this.userPskVault.get(uh);
+    if (prev) prev.fill(0);
+    this.userPskVault.set(uh, raw);
+  }
+
+  public hasUserPsk(userHash: string): boolean {
+    const uh = String(userHash || '').trim();
+    const entry = uh ? this.userPskVault.get(uh) : undefined;
+    return Boolean(entry && entry.byteLength === 32);
+  }
+
+  public removeUserPsk(userHash: string): void {
+    const uh = String(userHash || '').trim();
+    if (!uh) return;
+    const prev = this.userPskVault.get(uh);
+    if (prev) {
+      prev.fill(0);
+      this.userPskVault.delete(uh);
+    }
+  }
+
+  public clearUserPskVault(): void {
+    for (const psk of this.userPskVault.values()) {
+      psk.fill(0);
+    }
+    this.userPskVault.clear();
+  }
+
+  private normalizeUserPskBytes(rawInput: Uint8Array | string, userHash: string): Uint8Array {
+    let bytes: Uint8Array;
+    if (rawInput instanceof Uint8Array) {
+      bytes = rawInput.slice();
+    } else {
+      const clean = String(rawInput || '').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(clean)) {
+        bytes = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) {
+          bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+        }
+      } else {
+        bytes = base64UrlToBytes(clean);
+      }
+    }
+    if (bytes.byteLength !== 32) {
+      bytes.fill(0);
+      throw new Error(
+        `Ungültiger user_psk für Benutzer ${userHash}: erwartet 32 Rohbytes (erhalten: ${bytes.byteLength}).`
+      );
+    }
+    return bytes;
+  }
+
+  private resolveUserPskForUser(
+    userHash: string,
+    keyring: TelePortClientKeyring,
+    overrides?: Map<string, Uint8Array | string> | Record<string, Uint8Array | string>
+  ): Uint8Array {
+    if (overrides instanceof Map) {
+      const candidate = overrides.get(userHash);
+      if (candidate !== undefined) {
+        return this.normalizeUserPskBytes(candidate, userHash);
+      }
+    } else if (
+      overrides &&
+      typeof overrides === 'object' &&
+      Object.prototype.hasOwnProperty.call(overrides, userHash) &&
+      overrides[userHash] !== undefined
+    ) {
+      return this.normalizeUserPskBytes(overrides[userHash], userHash);
+    }
+    const vaultEntry = this.userPskVault.get(userHash);
+    if (vaultEntry && vaultEntry.byteLength === 32) {
+      return vaultEntry.slice();
+    }
+    const ownUserHash = String(keyring.getMeta().user_hash || '').trim();
+    if (ownUserHash && ownUserHash === userHash && typeof keyring.getUserPsk === 'function') {
+      const ownPsk = keyring.getUserPsk();
+      if (ownPsk && ownPsk.byteLength === 32) {
+        return ownPsk;
+      }
+    }
+    throw new Error(
+      `USER_PSK_MISSING: Kein 32-Byte user_psk für Benutzer ${userHash} im lokalen Admin-Tresor vorhanden (Envelope 0x02 erfordert user_psk -> device_psk nach CONTRACT.md §5.2).`
+    );
+  }
+
+  private async wrapLiveAppKeyV2ForDevice(params: {
+    rawKeyToWrap: Uint8Array;
+    dev: AdminDeviceDirectoryEntry;
+    keyVersion: number;
+    keyring: TelePortClientKeyring;
+    userPsks?: Map<string, Uint8Array | string> | Record<string, Uint8Array | string>;
+  }): Promise<string> {
+    assertRawKeyBytes32(params.rawKeyToWrap, 'live_app_key');
+    if (!Number.isSafeInteger(params.keyVersion) || params.keyVersion < 1) {
+      throw new Error(`Ungültige key_version für 0x02 Envelope: ${params.keyVersion}`);
+    }
+    if (params.dev.device_id === '*') {
+      throw new Error('WILDCARD_DEVICE_ID_FORBIDDEN: Envelope 0x02 muss strikt gerätespezifisch sein.');
+    }
+    const userPsk32 = this.resolveUserPskForUser(params.dev.user_hash, params.keyring, params.userPsks);
+    let devicePsk32: Uint8Array | null = null;
+    try {
+      devicePsk32 = await deriveDevicePsk(userPsk32, params.dev.user_hash, params.dev.device_id);
+      return await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: params.rawKeyToWrap,
+        recipientEncPubB64u: params.dev.enc_pub_key,
+        activePsk32: devicePsk32,
+        userHash: params.dev.user_hash,
+        deviceId: params.dev.device_id,
+        keySlot: String(params.keyVersion),
+      });
+    } finally {
+      userPsk32.fill(0);
+      if (devicePsk32) devicePsk32.fill(0);
+    }
+  }
+
+  private async activateAdminKeyInIsolatedRuntime(privBytes: Uint8Array, pubB64u: string): Promise<void> {
+    if (AdminSignerWorkerHost.isSupported()) {
+      assertLocalAdminOrigin();
+      try {
+        await this.signerWorker.loadSeed(privBytes);
+        privBytes.fill(0);
+        if (this.unlockedAdminPrivKeyRam) {
+          this.unlockedAdminPrivKeyRam.fill(0);
+          this.unlockedAdminPrivKeyRam = null;
+        }
+        this.unlockedAdminPubKeyB64u = pubB64u;
+        return;
+      } catch (err) {
+        privBytes.fill(0);
+        throw err;
+      }
+    }
+    if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam !== privBytes) {
+      this.unlockedAdminPrivKeyRam.fill(0);
+    }
+    this.unlockedAdminPrivKeyRam = privBytes;
+    this.unlockedAdminPubKeyB64u = pubB64u;
   }
 
   public async hasEncryptedAdminKeyInIdb(): Promise<boolean> {
@@ -271,11 +711,7 @@ export class TelePortAdminClient {
       );
 
       await adminIdbSet(ADMIN_ENCRYPTED_KEY_SLOT, encryptedEnvelopeB64u);
-      if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam !== privBytes) {
-        this.unlockedAdminPrivKeyRam.fill(0);
-      }
-      this.unlockedAdminPrivKeyRam = privBytes;
-      this.unlockedAdminPubKeyB64u = pubB64u;
+      await this.activateAdminKeyInIsolatedRuntime(privBytes, pubB64u);
 
       return {
         publicKeyB64u: pubB64u,
@@ -311,11 +747,7 @@ export class TelePortAdminClient {
         );
       }
 
-      if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam !== privBytes) {
-        this.unlockedAdminPrivKeyRam.fill(0);
-      }
-      this.unlockedAdminPrivKeyRam = privBytes;
-      this.unlockedAdminPubKeyB64u = pubB64u;
+      await this.activateAdminKeyInIsolatedRuntime(privBytes, pubB64u);
       return pubB64u;
     } catch (err) {
       privBytes.fill(0);
@@ -329,7 +761,8 @@ export class TelePortAdminClient {
   }
 
   // --------------------------------------------------------------------------
-  // 3. Zero-RTT Signed Admin Request (X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Signature)
+  // 3. Zero-RTT Signed Admin Request (X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig)
+  //    Strictly local 127.0.0.1 Admin-UI + isolated WebWorker, NO Cookie-Auth
   //    with 1x Clock-Offset Auto-Retry on 401
   // --------------------------------------------------------------------------
 
@@ -339,12 +772,14 @@ export class TelePortAdminClient {
       method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
       bodyObj?: unknown;
       rawBody?: string;
+      workerApiOrigin?: string;
     } = {},
     _retryCount = 0
   ): Promise<Response> {
-    if (!this.unlockedAdminPrivKeyRam || this.unlockedAdminPrivKeyRam.byteLength !== 32) {
+    if (!this.isAdminKeyUnlockedInRam()) {
       throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
     }
+    assertLocalAdminOrigin();
 
     const keyring = this.getKeyring();
     await keyring.syncClockOffsetOnce();
@@ -357,12 +792,16 @@ export class TelePortAdminClient {
         ? JSON.stringify(options.bodyObj)
         : '';
 
-    const baseOrigin =
-      typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : 'https://teleport.local';
-    const urlObj = new URL(pathWithQuery, baseOrigin);
-    if (urlObj.origin !== baseOrigin) {
+    const configuredOrigin =
+      (options.workerApiOrigin ? new URL(options.workerApiOrigin).origin : '') ||
+      this.getWorkerApiOrigin() ||
+      (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+    if (!configuredOrigin) {
+      throw new Error('Worker-API-Origin nicht konfiguriert (setWorkerApiOrigin erforderlich).');
+    }
+
+    const urlObj = new URL(pathWithQuery, configuredOrigin);
+    if (urlObj.origin !== configuredOrigin) {
       throw new Error(
         `Sicherheitsfehler: Signierte Admin-Anfrage an fremden Origin blockiert (${urlObj.origin}).`
       );
@@ -372,27 +811,45 @@ export class TelePortAdminClient {
     const timestamp = keyring.getServerNowMs();
     const nonce = bytesToBase64Url(randomBytes(16));
 
-    const signed = await signCanonicalAdminRequest(this.unlockedAdminPrivKeyRam, {
-      method,
-      pathnameWithSearch,
-      rawBody,
-      timestamp,
-      nonce,
-    });
+    let signatureB64u: string;
+    if (this.signerWorker.isUnlocked()) {
+      const workerSigned = await this.signerWorker.signCanonical({
+        method,
+        pathnameWithSearch,
+        rawBody,
+        timestamp,
+        nonce,
+      });
+      signatureB64u = workerSigned.signatureB64u;
+    } else if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32) {
+      const signed = await signCanonicalAdminRequest(this.unlockedAdminPrivKeyRam, {
+        method,
+        pathnameWithSearch,
+        rawBody,
+        timestamp,
+        nonce,
+      });
+      signatureB64u = signed.signatureB64u;
+    } else {
+      throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
+    }
 
     const headers: Record<string, string> = {
-      'X-Admin-Timestamp': String(signed.timestamp),
-      'X-Admin-Nonce': signed.nonce,
-      'X-Admin-Signature': signed.signatureB64u,
+      'X-Admin-Timestamp': String(timestamp),
+      'X-Admin-Nonce': nonce,
+      'X-Admin-Sig': signatureB64u,
     };
     if (rawBody) {
       headers['Content-Type'] = 'application/json';
     }
 
-    const res = await keyring.fetchWithKeyringAuth(pathnameWithSearch, {
+    // CONTRACT.md §5.1 #3 & §6.2 #3: No Cookie-Auth; direct CORS fetch with X-Admin-Sig
+    const res = await fetch(urlObj.toString(), {
       method,
       headers,
       body: method === 'GET' || method === 'HEAD' ? undefined : rawBody,
+      credentials: 'omit',
+      cache: 'no-store',
     });
 
     if (res.status === 401 && _retryCount < 1) {
@@ -562,17 +1019,19 @@ export class TelePortAdminClient {
    * and no verified device has an active envelope yet, generates a
    * cryptographically secure 32-byte `Live-App-Key` for `key_version = 1`,
    * stores it in the hardware keyring (`setMonotonicLiveAppKey(1, keyBytes)` +
-   * `persistToHardwareStorage()`), and immediately grants it via X25519
-   * envelope (`POST /api/v1/admin/envelopes/grant`) to all verified devices
-   * of the admin.
+   * `persistToHardwareStorage()`), and immediately grants it via 0x02 X25519+device_psk
+   * envelope (`POST /api/v1/admin/envelopes/grant`, `keySlot = "1"`) to all verified
+   * devices of the admin.
    */
-  public async ensureGenesisLiveAppKeyV1(): Promise<{
+  public async ensureGenesisLiveAppKeyV1(
+    userPsks?: Map<string, Uint8Array | string> | Record<string, Uint8Array | string>
+  ): Promise<{
     bootstrapped: boolean;
     key_version: number;
     grantedEnvelopesCount: number;
     grantedDevicesCount: number;
   }> {
-    if (!this.unlockedAdminPrivKeyRam || this.unlockedAdminPrivKeyRam.byteLength !== 32) {
+    if (!this.isAdminKeyUnlockedInRam()) {
       throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
     }
     const keyring = this.getKeyring();
@@ -606,14 +1065,23 @@ export class TelePortAdminClient {
       };
     }
 
+    const adminUserHash = String(keyring.getMeta().user_hash || '').trim();
+    const adminDevices =
+      adminUserHash && report.verifiedDevices.some((d) => d.user_hash === adminUserHash)
+        ? report.verifiedDevices.filter((d) => d.user_hash === adminUserHash)
+        : report.verifiedDevices;
+
+    if (adminDevices.length === 0) {
+      return {
+        bootstrapped: false,
+        key_version: 1,
+        grantedEnvelopesCount: 0,
+        grantedDevicesCount: 0,
+      };
+    }
+
     const genesisKeyBytes = randomBytes(32);
     try {
-      const adminUserHash = String(keyring.getMeta().user_hash || '').trim();
-      const adminDevices =
-        adminUserHash && report.verifiedDevices.some((d) => d.user_hash === adminUserHash)
-          ? report.verifiedDevices.filter((d) => d.user_hash === adminUserHash)
-          : report.verifiedDevices;
-
       const envelopes: Array<{
         user_hash: string;
         device_id: string;
@@ -622,12 +1090,12 @@ export class TelePortAdminClient {
       }> = [];
 
       for (const dev of adminDevices) {
-        const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+        const wrapped_app_key_b64u = await this.wrapLiveAppKeyV2ForDevice({
           rawKeyToWrap: genesisKeyBytes,
-          recipientEncPubKey: dev.enc_pub_key,
-          userHash: dev.user_hash,
-          deviceId: dev.device_id,
-          keySlot: '1',
+          dev,
+          keyVersion: 1,
+          keyring,
+          userPsks,
         });
         envelopes.push({
           user_hash: dev.user_hash,
@@ -637,10 +1105,10 @@ export class TelePortAdminClient {
         });
       }
 
-      if (envelopes.length > 0) {
+      for (const batch of chunkArray(envelopes, ADMIN_ENVELOPE_BATCH_SIZE)) {
         const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
           method: 'POST',
-          bodyObj: { envelopes },
+          bodyObj: { envelopes: batch },
         });
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
@@ -668,10 +1136,11 @@ export class TelePortAdminClient {
   /**
    * 1-Click Key Grant for a specific member or all pending verified devices:
    * Verifies TP_ENC_BIND + TOFU pins, wraps all historical & current Live-App-Key versions
-   * for each verified device's X25519 enc_pub_key, and posts to POST /api/v1/admin/envelopes/grant.
+   * as 0x02 X25519+device_psk envelopes (`keySlot = String(kv)`), and posts to POST /api/v1/admin/envelopes/grant.
    */
   public async grantLiveAppKeysToVerifiedDevices(
-    filterUserHash?: string
+    filterUserHash?: string,
+    userPsks?: Map<string, Uint8Array | string> | Record<string, Uint8Array | string>
   ): Promise<{
     ok: boolean;
     grantedEnvelopesCount: number;
@@ -679,7 +1148,7 @@ export class TelePortAdminClient {
   }> {
     const keyring = this.getKeyring();
     if (keyring.getAllLiveAppKeysMap().size === 0) {
-      await this.ensureGenesisLiveAppKeyV1();
+      await this.ensureGenesisLiveAppKeyV1(userPsks);
     }
     const allLiveKeys = keyring.getAllLiveAppKeysMap();
     if (allLiveKeys.size === 0) {
@@ -710,12 +1179,12 @@ export class TelePortAdminClient {
 
     for (const dev of targetDevices) {
       for (const [kv, keyBytes] of allLiveKeys.entries()) {
-        const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+        const wrapped_app_key_b64u = await this.wrapLiveAppKeyV2ForDevice({
           rawKeyToWrap: keyBytes,
-          recipientEncPubKey: dev.enc_pub_key,
-          userHash: dev.user_hash,
-          deviceId: dev.device_id,
-          keySlot: String(kv),
+          dev,
+          keyVersion: kv,
+          keyring,
+          userPsks,
         });
         envelopes.push({
           user_hash: dev.user_hash,
@@ -726,17 +1195,19 @@ export class TelePortAdminClient {
       }
     }
 
-    const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
-      method: 'POST',
-      bodyObj: { envelopes },
-    });
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-    } | null;
+    for (const batch of chunkArray(envelopes, ADMIN_ENVELOPE_BATCH_SIZE)) {
+      const res = await this.fetchSignedAdminRequest('/api/v1/admin/envelopes/grant', {
+        method: 'POST',
+        bodyObj: { envelopes: batch },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+      } | null;
 
-    if (!res.ok || !data || !data.ok) {
-      throw new Error(data?.error || 'Schlüsselfreigabe fehlgeschlagen.');
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || 'Schlüsselfreigabe fehlgeschlagen.');
+      }
     }
 
     return {
@@ -747,10 +1218,12 @@ export class TelePortAdminClient {
   }
 
   // --------------------------------------------------------------------------
-  // 6. Two-Phase Key Rotation (staged -> X25519 envelopes per active device -> commit)
+  // 6. Two-Phase Key Rotation (staged -> 0x02 X25519+device_psk envelopes per active device -> commit)
   // --------------------------------------------------------------------------
 
-  public async executeTwoPhaseKeyRotation(): Promise<{
+  public async executeTwoPhaseKeyRotation(
+    userPsks?: Map<string, Uint8Array | string> | Record<string, Uint8Array | string>
+  ): Promise<{
     ok: boolean;
     new_key_version: number;
     devices_wrapped: number;
@@ -777,12 +1250,12 @@ export class TelePortAdminClient {
       }> = [];
 
       for (const dev of report.verifiedDevices) {
-        const wrapped_app_key_b64u = await wrapKeyForDeviceX25519({
+        const wrapped_app_key_b64u = await this.wrapLiveAppKeyV2ForDevice({
           rawKeyToWrap: newLiveAppKeyBytes,
-          recipientEncPubKey: dev.enc_pub_key,
-          userHash: dev.user_hash,
-          deviceId: dev.device_id,
-          keySlot: String(nextKeyVersion),
+          dev,
+          keyVersion: nextKeyVersion,
+          keyring,
+          userPsks,
         });
         stagedEnvelopes.push({
           user_hash: dev.user_hash,
@@ -793,24 +1266,37 @@ export class TelePortAdminClient {
         });
       }
 
-      // Phase 1: Stage envelopes for new_key_version across all active (user_hash, device_id)
-      const stageRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
-        method: 'POST',
-        bodyObj: {
-          phase: 'stage',
-          action: 'stage',
-          target_key_version: nextKeyVersion,
-          key_version: nextKeyVersion,
-          envelopes: stagedEnvelopes,
-        },
-      });
-      const stageData = (await stageRes.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-      } | null;
+      if (stagedEnvelopes.length === 0) {
+        throw new Error('Key-Rotation abgebrochen: Keine verifizierten aktiven Geräte für Phase 1 (Staging) vorhanden.');
+      }
 
-      if (!stageRes.ok || !stageData || !stageData.ok) {
-        throw new Error(stageData?.error || 'Phase 1 (Staging) der Key-Rotation fehlgeschlagen.');
+      // Phase 1: Stage envelopes in paginated batches (max 25–40 items/call per CONTRACT.md §1.1 #5 & §5.3 #7)
+      const stageBatches = chunkArray(stagedEnvelopes, ADMIN_ENVELOPE_BATCH_SIZE);
+      for (let batchIdx = 0; batchIdx < stageBatches.length; batchIdx++) {
+        const batch = stageBatches[batchIdx];
+        const stageRes = await this.fetchSignedAdminRequest('/api/v1/admin/key-rotation', {
+          method: 'POST',
+          bodyObj: {
+            phase: 'stage',
+            action: 'stage',
+            target_key_version: nextKeyVersion,
+            key_version: nextKeyVersion,
+            batch_index: batchIdx,
+            batch_total: stageBatches.length,
+            envelopes: batch,
+          },
+        });
+        const stageData = (await stageRes.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+
+        if (!stageRes.ok || !stageData || !stageData.ok) {
+          throw new Error(
+            stageData?.error ||
+              `Phase 1 (Staging Batch ${batchIdx + 1}/${stageBatches.length}) der Key-Rotation fehlgeschlagen.`
+          );
+        }
       }
 
       // Phase 2: Commit rotation atomically (promotes staged -> active and bumps current_key_version)
@@ -855,6 +1341,7 @@ declare global {
   interface Window {
     TelePortAdmin: TelePortAdminClient;
     __TMA_ADMIN_V1_LOADED__?: boolean;
+    __TP_WORKER_API_ORIGIN__?: string;
   }
 }
 

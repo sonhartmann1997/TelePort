@@ -185,7 +185,8 @@ class WatchProgressSyncWorker(
                 updatedAt = latestLocal.updatedAt
             }
 
-            val keyVersion = keystoreVault.getCurrentKeyVersion().coerceAtLeast(initialRow.keyVersion.coerceAtLeast(1))
+            // Contract V1.4-Final §1.2 / §4.1: watch_progress.key_version is user_key_version (independent of app_key_version)
+            val keyVersion = initialRow.keyVersion.coerceAtLeast(1)
             val stateJson = JSONObject().apply {
                 put("media_id", initialRow.mediaId)
                 put("season", initialRow.season)
@@ -195,15 +196,22 @@ class WatchProgressSyncWorker(
                 put("updated_at", updatedAt)
             }.toString()
 
-            val aad = TeleportCrypto.buildWatchProgressAad(
+            val nextRevisionId = baseRevisionId + 1L
+            val aadV2 = TeleportCrypto.buildWatchProgressAadV2(
                 userHash = userHash,
                 profileId = initialRow.profileId,
                 mediaId = initialRow.mediaId,
                 season = initialRow.season,
                 episode = initialRow.episode,
-                keyVersion = keyVersion
+                keyVersion = keyVersion,
+                revisionId = nextRevisionId
             )
-            var encryptedB64u = TeleportCrypto.encryptGcmEnvelope(stateJson, userPrivateKey, aad)
+            var encryptedB64u = TeleportCryptoV2.encryptGcmV2Envelope(
+                plaintextUtf8 = stateJson,
+                masterKey32 = userPrivateKey,
+                aadUtf8 = aadV2,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE
+            )
             var activeKv = keyVersion
 
             val buildRequestBody: (Int, String) -> JSONObject = { kv, enc ->
@@ -213,6 +221,7 @@ class WatchProgressSyncWorker(
                     put("season", initialRow.season)
                     put("episode", initialRow.episode)
                     put("base_revision_id", baseRevisionId)
+                    put("expected_revision_id", baseRevisionId)
                     put("key_version", kv)
                     put("encrypted_state_b64u", enc)
                     put("updated_at", updatedAt)
@@ -227,15 +236,21 @@ class WatchProgressSyncWorker(
                 extraHeaders = mapOf("X-Idempotency-Key" to idempotencyKey),
                 onKeyVersionStaleReencrypt = { newKv ->
                     activeKv = newKv.coerceAtLeast(1)
-                    val staleAad = TeleportCrypto.buildWatchProgressAad(
+                    val staleAadV2 = TeleportCrypto.buildWatchProgressAadV2(
                         userHash = userHash,
                         profileId = initialRow.profileId,
                         mediaId = initialRow.mediaId,
                         season = initialRow.season,
                         episode = initialRow.episode,
-                        keyVersion = activeKv
+                        keyVersion = activeKv,
+                        revisionId = nextRevisionId
                     )
-                    encryptedB64u = TeleportCrypto.encryptGcmEnvelope(stateJson, userPrivateKey, staleAad)
+                    encryptedB64u = TeleportCryptoV2.encryptGcmV2Envelope(
+                        plaintextUtf8 = stateJson,
+                        masterKey32 = userPrivateKey,
+                        aadUtf8 = staleAadV2,
+                        bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE
+                    )
                     buildRequestBody(activeKv, encryptedB64u)
                 }
             )
@@ -279,7 +294,16 @@ class WatchProgressSyncWorker(
 
                     if (serverEncB64u.isNotEmpty()) {
                         try {
-                            val serverAad = TeleportCrypto.buildWatchProgressAad(
+                            val serverAadV2 = TeleportCrypto.buildWatchProgressAadV2(
+                                userHash = userHash,
+                                profileId = initialRow.profileId,
+                                mediaId = initialRow.mediaId,
+                                season = initialRow.season,
+                                episode = initialRow.episode,
+                                keyVersion = serverKv,
+                                revisionId = serverRevId
+                            )
+                            val serverAadV1 = TeleportCrypto.buildWatchProgressAad(
                                 userHash = userHash,
                                 profileId = initialRow.profileId,
                                 mediaId = initialRow.mediaId,
@@ -287,10 +311,13 @@ class WatchProgressSyncWorker(
                                 episode = initialRow.episode,
                                 keyVersion = serverKv
                             )
-                            val decryptedServerJson = TeleportCrypto.decryptGcmEnvelope(
+                            val decryptedServerJson = TeleportCrypto.decryptGcmEnvelopeAuto(
                                 envelopeB64u = serverEncB64u,
                                 masterKey = userPrivateKey,
-                                aad = serverAad
+                                aadV2 = serverAadV2,
+                                aadV1 = serverAadV1,
+                                bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE,
+                                maxBytes = TeleportCrypto.INFLATE_MAX_USER_STATE_BYTES
                             )
                             val parsedServerState = JSONObject(decryptedServerJson)
                             val stateTs = parsedServerState.optLong("updated_at", 0L)

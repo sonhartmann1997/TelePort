@@ -2958,8 +2958,7 @@ function showBotChatNotStartedDialog(
   headerCloseBtn.type = "button";
   headerCloseBtn.className = "btn close-slate tp-close-btn";
   headerCloseBtn.title = "Schließen (Esc)";
-  headerCloseBtn.innerHTML =
-    '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  headerCloseBtn.appendChild(createCloseIconSvg());
   headerCloseBtn.setAttribute("aria-label", "Dialog schließen");
 
   header.appendChild(title);
@@ -4654,8 +4653,7 @@ function showOpenInBrowserRequiredDialog(): void {
     closeBtn.className = "btn close-slate tp-close-btn";
     closeBtn.title = "Schließen (Esc)";
     closeBtn.setAttribute("aria-label", "Schließen");
-    closeBtn.innerHTML =
-      '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+    closeBtn.appendChild(createCloseIconSvg());
     const onEsc = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -4940,6 +4938,66 @@ export async function unregisterStreamAndCleanupBotMessages(sourceId: string): P
 // ============================================================================
 // 11. UI: BANNER, SCHLANKER MTPROTO-LOGIN-DIALOG & WEB-VIDEO-PLAYER
 // ============================================================================
+function createCloseIconSvg(): SVGSVGElement {
+  const svgNs = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("class", "ui-ico tp-close-ico");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svgNs, "path");
+  path.setAttribute("d", "M18 6 6 18M6 6l12 12");
+  svg.appendChild(path);
+  return svg;
+}
+
+function clearElementChildren(el: Element): void {
+  const win = typeof window !== "undefined" ? (window as any) : null;
+  if (typeof win?.tpClearElClient === "function") {
+    win.tpClearElClient(el);
+    return;
+  }
+  if (typeof el.replaceChildren === "function") {
+    el.replaceChildren();
+  } else {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+}
+
+function createVaultDomEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: Record<string, string | boolean | null | undefined>,
+  children?: Array<Node | string | null | undefined | false>
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "className" || k === "class") {
+        el.className = String(v);
+      } else if (k === "style") {
+        el.style.cssText = String(v);
+      } else if (k === "text") {
+        el.textContent = String(v);
+      } else if (v === true) {
+        el.setAttribute(k, "");
+      } else {
+        el.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (children) {
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (typeof child === "string") {
+        el.appendChild(document.createTextNode(child));
+      } else {
+        el.appendChild(child);
+      }
+    }
+  }
+  return el;
+}
+
 export function showTelePortBanner(message: string, level: "warn" | "error" | "info" = "warn"): void {
   const win = window as any;
   const icon = level === "error" ? "❌" : level === "info" ? "ℹ️" : "⚠️";
@@ -4966,12 +5024,26 @@ export function showTelePortBanner(message: string, level: "warn" | "error" | "i
   } else {
     banner.style.borderColor = borderColor;
   }
-  banner.innerHTML =
-    `<span style="min-width:0;line-height:1.4">${icon} ${escapeHtml(message)}</span>` +
-    `<button type="button" id="tpVaultBannerDismissBtn" class="btn close-slate tp-close-btn is-compact" title="Hinweis schließen" aria-label="Hinweis schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>`;
-  banner.querySelector("#tpVaultBannerDismissBtn")?.addEventListener("click", () => {
+  clearElementChildren(banner);
+  const msgSpan = createVaultDomEl("span", {
+    style: "min-width:0;line-height:1.4",
+    text: `${icon} ${message}`,
+  });
+  const dismissBtn = createVaultDomEl(
+    "button",
+    {
+      type: "button",
+      id: "tpVaultBannerDismissBtn",
+      className: "btn close-slate tp-close-btn is-compact",
+      title: "Hinweis schließen",
+      "aria-label": "Hinweis schließen",
+    },
+    [createCloseIconSvg()]
+  );
+  dismissBtn.addEventListener("click", () => {
     banner?.remove();
   });
+  banner.append(msgSpan, dismissBtn);
 }
 
 function setWebStreamLoadingStatus(message: string | null): void {
@@ -4985,15 +5057,6 @@ function setWebStreamLoadingStatus(message: string | null): void {
       win.setBusyState(false);
     }
   } catch (_e) {}
-}
-
-function escapeHtml(str: string): string {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
@@ -5027,36 +5090,135 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     const savedHashMasked = existingCustom?.custom_tg_api_hash
       ? `${existingCustom.custom_tg_api_hash.slice(0, 4)}…${existingCustom.custom_tg_api_hash.slice(-4)}`
       : "";
-    overlay.innerHTML = `
-      <div class="tp-overlay-card">
-        <div class="tp-overlay-header">
-          <div class="tp-overlay-title">🔑 Eigene Telegram API-ID &amp; API-Hash</div>
-          <button type="button" id="tpEmergCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Dialog schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-        </div>
-        <p class="tp-overlay-desc">${escapeHtml(introText)}</p>
-        <div class="tp-overlay-guide">
-          <div style="font-weight:700;color:var(--text);margin-bottom:4px">So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:</div>
-          <div>1. Öffne <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">https://my.telegram.org</a> und melde dich an.</div>
-          <div>2. Tippe auf <b>API development tools</b> und erstelle eine neue App (Name beliebig).</div>
-          <div>3. Kopiere <b>App api_id</b> (nur Ziffern) und <b>App api_hash</b> (32 Hex-Zeichen) unten hinein.</div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px">
-          <label class="tp-overlay-label" for="tpEmergApiIdInp">Telegram API-ID (4–12 Ziffern):</label>
-          <input id="tpEmergApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${existingCustom ? escapeHtml(String(existingCustom.custom_tg_api_id)) : ""}" placeholder="z. B. 12345678" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px" />
-          <label class="tp-overlay-label" for="tpEmergApiHashInp">Telegram API-Hash (32 Hex-Zeichen):</label>
-          <div style="display:flex;gap:6px;align-items:center">
-            <input id="tpEmergApiHashInp" class="tma-input" type="password" autocomplete="off" value="" placeholder="${savedHashMasked ? escapeHtml("Gespeichert: " + savedHashMasked + " (leer lassen oder neu eingeben)") : "32-stelliger Hex-Hash (a–f, 0–9)"}" style="flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace" />
-            <button type="button" id="tpEmergHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:8px 10px;font-size:12px" title="API-Hash ein-/ausblenden">👁️</button>
-          </div>
-          ${opts?.workerReachable === false ? `<input id="tpEmergBotUserInp" class="tma-input" type="text" value="${escapeHtml(opts?.botUsernameHint || "")}" placeholder="Delivery-Bot @username (optional)" style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:12.5px" />` : ""}
-        </div>
-        <div id="tpEmergValidationMsg" style="font-size:11.5px;color:var(--muted);min-height:18px;margin-bottom:10px"></div>
-        <div class="tp-overlay-actions">
-          <button type="button" id="tpEmergCancelBtn" class="btn">Abbrechen</button>
-          <button type="button" id="tpEmergSaveBtn" class="btn blue">Lokal speichern &amp; weiter</button>
-        </div>
-      </div>
-    `;
+
+    const emergApiIdInp = createVaultDomEl("input", {
+      id: "tpEmergApiIdInp",
+      className: "tma-input",
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "off",
+      placeholder: "z. B. 12345678",
+      style: "width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px",
+    });
+    emergApiIdInp.value = existingCustom ? String(existingCustom.custom_tg_api_id) : "";
+
+    const emergApiHashInp = createVaultDomEl("input", {
+      id: "tpEmergApiHashInp",
+      className: "tma-input",
+      type: "password",
+      autocomplete: "off",
+      placeholder: savedHashMasked
+        ? `Gespeichert: ${savedHashMasked} (leer lassen oder neu eingeben)`
+        : "32-stelliger Hex-Hash (a–f, 0–9)",
+      style: "flex:1;padding:9px 11px;font-size:13.5px;font-family:monospace",
+    });
+    emergApiHashInp.value = "";
+
+    const fieldsChildren: Array<Node | null> = [
+      createVaultDomEl("label", {
+        className: "tp-overlay-label",
+        for: "tpEmergApiIdInp",
+        text: "Telegram API-ID (4–12 Ziffern):",
+      }),
+      emergApiIdInp,
+      createVaultDomEl("label", {
+        className: "tp-overlay-label",
+        for: "tpEmergApiHashInp",
+        text: "Telegram API-Hash (32 Hex-Zeichen):",
+      }),
+      createVaultDomEl("div", { style: "display:flex;gap:6px;align-items:center" }, [
+        emergApiHashInp,
+        createVaultDomEl("button", {
+          type: "button",
+          id: "tpEmergHashToggleBtn",
+          className: "btn",
+          "aria-pressed": "false",
+          "aria-label": "API-Hash ein- oder ausblenden",
+          style: "padding:8px 10px;font-size:12px",
+          title: "API-Hash ein-/ausblenden",
+          text: "👁️",
+        }),
+      ]),
+    ];
+    if (opts?.workerReachable === false) {
+      const botUserInp = createVaultDomEl("input", {
+        id: "tpEmergBotUserInp",
+        className: "tma-input",
+        type: "text",
+        placeholder: "Delivery-Bot @username (optional)",
+        style: "width:100%;box-sizing:border-box;padding:8px 10px;font-size:12.5px",
+      });
+      botUserInp.value = opts?.botUsernameHint || "";
+      fieldsChildren.push(botUserInp);
+    }
+
+    const emergCard = createVaultDomEl("div", { className: "tp-overlay-card" }, [
+      createVaultDomEl("div", { className: "tp-overlay-header" }, [
+        createVaultDomEl("div", {
+          className: "tp-overlay-title",
+          text: "🔑 Eigene Telegram API-ID & API-Hash",
+        }),
+        createVaultDomEl(
+          "button",
+          {
+            type: "button",
+            id: "tpEmergCloseBtn",
+            className: "btn close-slate tp-close-btn",
+            title: "Schließen (Esc)",
+            "aria-label": "Dialog schließen",
+          },
+          [createCloseIconSvg()]
+        ),
+      ]),
+      createVaultDomEl("p", { className: "tp-overlay-desc", text: introText }),
+      createVaultDomEl("div", { className: "tp-overlay-guide" }, [
+        createVaultDomEl("div", {
+          style: "font-weight:700;color:var(--text);margin-bottom:4px",
+          text: "So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:",
+        }),
+        createVaultDomEl("div", undefined, [
+          "1. Öffne ",
+          createVaultDomEl("a", {
+            href: "https://my.telegram.org",
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: "https://my.telegram.org",
+          }),
+          " und melde dich an.",
+        ]),
+        createVaultDomEl("div", undefined, [
+          "2. Tippe auf ",
+          createVaultDomEl("b", { text: "API development tools" }),
+          " und erstelle eine neue App (Name beliebig).",
+        ]),
+        createVaultDomEl("div", undefined, [
+          "3. Kopiere ",
+          createVaultDomEl("b", { text: "App api_id" }),
+          " (nur Ziffern) und ",
+          createVaultDomEl("b", { text: "App api_hash" }),
+          " (32 Hex-Zeichen) unten hinein.",
+        ]),
+      ]),
+      createVaultDomEl(
+        "div",
+        { style: "display:flex;flex-direction:column;gap:8px;margin-bottom:8px" },
+        fieldsChildren
+      ),
+      createVaultDomEl("div", {
+        id: "tpEmergValidationMsg",
+        style: "font-size:11.5px;color:var(--muted);min-height:18px;margin-bottom:10px",
+      }),
+      createVaultDomEl("div", { className: "tp-overlay-actions" }, [
+        createVaultDomEl("button", { type: "button", id: "tpEmergCancelBtn", className: "btn", text: "Abbrechen" }),
+        createVaultDomEl("button", {
+          type: "button",
+          id: "tpEmergSaveBtn",
+          className: "btn blue",
+          text: "Lokal speichern & weiter",
+        }),
+      ]),
+    ]);
+    overlay.appendChild(emergCard);
     document.body.appendChild(overlay);
     if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
     if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
@@ -5245,9 +5407,15 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     const loginSavedHashMasked = customCreds?.custom_tg_api_hash
       ? `${customCreds.custom_tg_api_hash.slice(0, 4)}…${customCreds.custom_tg_api_hash.slice(-4)}`
       : "";
-    const activeSourceBadge = isCustomActive
-      ? `<span class="tp-overlay-badge">Eigene API-ID: ${escapeHtml(String(customCreds!.custom_tg_api_id))}</span>`
-      : `<span class="tp-overlay-badge is-ok">Server-API aktiv</span>`;
+    const activeSourceBadgeEl = isCustomActive
+      ? createVaultDomEl("span", {
+          className: "tp-overlay-badge",
+          text: `Eigene API-ID: ${String(customCreds!.custom_tg_api_id)}`,
+        })
+      : createVaultDomEl("span", {
+          className: "tp-overlay-badge is-ok",
+          text: "Server-API aktiv",
+        });
 
     const overlay = document.createElement("div");
     overlay.id = "tpMtprotoLoginModalOverlay";
@@ -5256,75 +5424,256 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
     overlay.setAttribute("aria-modal", "true");
     overlay.setAttribute("aria-label", "Telegram Direct-Stream Login");
 
-    overlay.innerHTML = `
-      <div class="tp-overlay-card">
-        <div class="tp-overlay-header">
-          <div class="tp-overlay-title">🔐 Telegram Direct-Stream Login</div>
-          <button type="button" id="tpLoginCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Anmeldung schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-        </div>
-        <p class="tp-overlay-desc">
-          Für 200-MB-Direktstreams im Browser verbindet sich dein Tab direkt per WebSocket + WebCrypto mit Telegram. Die Session bleibt lokal in IndexedDB gespeichert.
-        </p>
-        <div style="margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          ${activeSourceBadge}
-          ${isCustomActive ? `<button type="button" id="tpLoginClearByoBtn" class="btn danger" style="padding:4px 9px;font-size:11px">Eigene API-Daten entfernen</button>` : ""}
-        </div>
+    const loginByoApiIdInp = createVaultDomEl("input", {
+      id: "tpLoginByoApiIdInp",
+      className: "tma-input",
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "off",
+      placeholder: "API-ID (4–12 Ziffern)",
+      style: "width:100%;box-sizing:border-box;padding:7px 10px;font-size:12.5px",
+    });
+    loginByoApiIdInp.value = customCreds ? String(customCreds.custom_tg_api_id) : "";
 
-        <div class="tp-overlay-tab-row" role="tablist" aria-label="Anmelde-Methode">
-          <button type="button" id="tpTabPhoneBtn" class="btn blue" role="tab" aria-selected="true">📱 Telefonnummer</button>
-          <button type="button" id="tpTabQrBtn" class="btn" role="tab" aria-selected="false">📷 QR-Login</button>
-        </div>
+    const loginByoApiHashInp = createVaultDomEl("input", {
+      id: "tpLoginByoApiHashInp",
+      className: "tma-input",
+      type: "password",
+      autocomplete: "off",
+      placeholder: loginSavedHashMasked
+        ? `Gespeichert: ${loginSavedHashMasked} (leer lassen oder neu eingeben)`
+        : "API-Hash (32 Hex-Zeichen)",
+      style: "flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace",
+    });
+    loginByoApiHashInp.value = "";
 
-        <div id="tpLoginStepPhoneBox">
-          <label class="tp-overlay-label" for="tpLoginPhoneInp">Telefonnummer (internationales Format):</label>
-          <input id="tpLoginPhoneInp" class="tma-input" type="tel" placeholder="+49 170 1234567" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px" />
-          <button type="button" id="tpSendCodeBtn" class="btn blue" style="width:100%;justify-content:center;padding:9px 12px;font-size:13px">Telegram-Code anfordern</button>
-        </div>
-
-        <div id="tpLoginStepQrBox" style="display:none;text-align:center;padding:6px 0">
-          <div id="tpQrTokenLinkBox" class="tp-overlay-qr-box">
-            Erzeuge Telegram-Login-Token...
-          </div>
-          <div style="font-size:11.5px;color:var(--muted)">In Telegram unter <b>Einstellungen → Geräte → Desktop-Gerät koppeln</b> bestätigen.</div>
-        </div>
-
-        <div id="tpLoginStepCodeBox" style="display:none">
-          <label class="tp-overlay-label" for="tpLoginCodeInp">5-stelliger Telegram-Code:</label>
-          <input id="tpLoginCodeInp" class="tma-input" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="12345" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:14px;letter-spacing:2px;margin-bottom:10px" />
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" id="tpBackFromCodeBtn" class="btn" style="flex:0 0 auto">← Zurück</button>
-            <button type="button" id="tpVerifyCodeBtn" class="btn green" style="flex:1;justify-content:center;padding:9px 12px;font-size:13px">Code bestätigen</button>
-          </div>
-        </div>
-
-        <div id="tpLoginStep2faBox" style="display:none">
-          <label id="tp2faHintLabel" class="tp-overlay-label" for="tpLogin2faInp">2FA Cloud-Passwort (optional):</label>
-          <input id="tpLogin2faInp" class="tma-input" type="password" placeholder="Telegram 2FA-Passwort" style="width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px" />
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" id="tpBackFrom2faBtn" class="btn" style="flex:0 0 auto">← Zurück</button>
-            <button type="button" id="tpVerify2faBtn" class="btn green" style="flex:1;justify-content:center;padding:9px 12px;font-size:13px">2FA-Passwort bestätigen</button>
-          </div>
-        </div>
-
-        <details id="tpLoginByoDetails" style="margin-top:12px;border-top:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-top:10px">
-          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);user-select:none">⚙️ Eigene Telegram API-Daten verwenden (Erweitert)</summary>
-          <div style="margin-top:8px;display:flex;flex-direction:column;gap:7px">
-            <div class="tp-overlay-guide" style="margin-bottom:2px">
-              1. <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">https://my.telegram.org</a> öffnen &amp; anmelden → 2. <b>API development tools</b> → 3. <b>api_id</b> &amp; <b>api_hash</b> kopieren. Bleibt strikt lokal im Browser. Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login.
-            </div>
-            <input id="tpLoginByoApiIdInp" class="tma-input" type="text" inputmode="numeric" autocomplete="off" value="${customCreds ? escapeHtml(String(customCreds.custom_tg_api_id)) : ""}" placeholder="API-ID (4–12 Ziffern)" style="width:100%;box-sizing:border-box;padding:7px 10px;font-size:12.5px" />
-            <div style="display:flex;gap:6px;align-items:center">
-              <input id="tpLoginByoApiHashInp" class="tma-input" type="password" autocomplete="off" value="" placeholder="${loginSavedHashMasked ? escapeHtml("Gespeichert: " + loginSavedHashMasked + " (leer lassen oder neu eingeben)") : "API-Hash (32 Hex-Zeichen)"}" style="flex:1;padding:7px 10px;font-size:12.5px;font-family:monospace" />
-              <button type="button" id="tpLoginByoHashToggleBtn" class="btn" aria-pressed="false" aria-label="API-Hash ein- oder ausblenden" style="padding:6px 9px;font-size:11.5px" title="API-Hash ein-/ausblenden">👁️</button>
-            </div>
-            <div id="tpLoginByoValMsg" style="font-size:11px;color:var(--muted);min-height:15px"></div>
-            <button type="button" id="tpLoginByoSaveBtn" class="btn blue" style="justify-content:center;font-size:12px">Eigene API-Daten lokal speichern &amp; neu verbinden</button>
-          </div>
-        </details>
-
-        <div id="tpLoginStatusMsg" class="tp-overlay-status"></div>
-      </div>
-    `;
+    const loginCard = createVaultDomEl("div", { className: "tp-overlay-card" }, [
+      createVaultDomEl("div", { className: "tp-overlay-header" }, [
+        createVaultDomEl("div", {
+          className: "tp-overlay-title",
+          text: "🔐 Telegram Direct-Stream Login",
+        }),
+        createVaultDomEl(
+          "button",
+          {
+            type: "button",
+            id: "tpLoginCloseBtn",
+            className: "btn close-slate tp-close-btn",
+            title: "Schließen (Esc)",
+            "aria-label": "Anmeldung schließen",
+          },
+          [createCloseIconSvg()]
+        ),
+      ]),
+      createVaultDomEl("p", {
+        className: "tp-overlay-desc",
+        text: "Für 200-MB-Direktstreams im Browser verbindet sich dein Tab direkt per WebSocket + WebCrypto mit Telegram. Die Session bleibt lokal in IndexedDB gespeichert.",
+      }),
+      createVaultDomEl(
+        "div",
+        {
+          style:
+            "margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap",
+        },
+        [
+          activeSourceBadgeEl,
+          isCustomActive
+            ? createVaultDomEl("button", {
+                type: "button",
+                id: "tpLoginClearByoBtn",
+                className: "btn danger",
+                style: "padding:4px 9px;font-size:11px",
+                text: "Eigene API-Daten entfernen",
+              })
+            : null,
+        ]
+      ),
+      createVaultDomEl(
+        "div",
+        { className: "tp-overlay-tab-row", role: "tablist", "aria-label": "Anmelde-Methode" },
+        [
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpTabPhoneBtn",
+            className: "btn blue",
+            role: "tab",
+            "aria-selected": "true",
+            text: "📱 Telefonnummer",
+          }),
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpTabQrBtn",
+            className: "btn",
+            role: "tab",
+            "aria-selected": "false",
+            text: "📷 QR-Login",
+          }),
+        ]
+      ),
+      createVaultDomEl("div", { id: "tpLoginStepPhoneBox" }, [
+        createVaultDomEl("label", {
+          className: "tp-overlay-label",
+          for: "tpLoginPhoneInp",
+          text: "Telefonnummer (internationales Format):",
+        }),
+        createVaultDomEl("input", {
+          id: "tpLoginPhoneInp",
+          className: "tma-input",
+          type: "tel",
+          placeholder: "+49 170 1234567",
+          style: "width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px",
+        }),
+        createVaultDomEl("button", {
+          type: "button",
+          id: "tpSendCodeBtn",
+          className: "btn blue",
+          style: "width:100%;justify-content:center;padding:9px 12px;font-size:13px",
+          text: "Telegram-Code anfordern",
+        }),
+      ]),
+      createVaultDomEl(
+        "div",
+        { id: "tpLoginStepQrBox", style: "display:none;text-align:center;padding:6px 0" },
+        [
+          createVaultDomEl("div", {
+            id: "tpQrTokenLinkBox",
+            className: "tp-overlay-qr-box",
+            text: "Erzeuge Telegram-Login-Token...",
+          }),
+          createVaultDomEl("div", { style: "font-size:11.5px;color:var(--muted)" }, [
+            "In Telegram unter ",
+            createVaultDomEl("b", { text: "Einstellungen → Geräte → Desktop-Gerät koppeln" }),
+            " bestätigen.",
+          ]),
+        ]
+      ),
+      createVaultDomEl("div", { id: "tpLoginStepCodeBox", style: "display:none" }, [
+        createVaultDomEl("label", {
+          className: "tp-overlay-label",
+          for: "tpLoginCodeInp",
+          text: "5-stelliger Telegram-Code:",
+        }),
+        createVaultDomEl("input", {
+          id: "tpLoginCodeInp",
+          className: "tma-input",
+          type: "text",
+          inputmode: "numeric",
+          autocomplete: "one-time-code",
+          placeholder: "12345",
+          style:
+            "width:100%;box-sizing:border-box;padding:9px 11px;font-size:14px;letter-spacing:2px;margin-bottom:10px",
+        }),
+        createVaultDomEl("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, [
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpBackFromCodeBtn",
+            className: "btn",
+            style: "flex:0 0 auto",
+            text: "← Zurück",
+          }),
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpVerifyCodeBtn",
+            className: "btn green",
+            style: "flex:1;justify-content:center;padding:9px 12px;font-size:13px",
+            text: "Code bestätigen",
+          }),
+        ]),
+      ]),
+      createVaultDomEl("div", { id: "tpLoginStep2faBox", style: "display:none" }, [
+        createVaultDomEl("label", {
+          id: "tp2faHintLabel",
+          className: "tp-overlay-label",
+          for: "tpLogin2faInp",
+          text: "2FA Cloud-Passwort (optional):",
+        }),
+        createVaultDomEl("input", {
+          id: "tpLogin2faInp",
+          className: "tma-input",
+          type: "password",
+          placeholder: "Telegram 2FA-Passwort",
+          style: "width:100%;box-sizing:border-box;padding:9px 11px;font-size:13.5px;margin-bottom:10px",
+        }),
+        createVaultDomEl("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, [
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpBackFrom2faBtn",
+            className: "btn",
+            style: "flex:0 0 auto",
+            text: "← Zurück",
+          }),
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpVerify2faBtn",
+            className: "btn green",
+            style: "flex:1;justify-content:center;padding:9px 12px;font-size:13px",
+            text: "2FA-Passwort bestätigen",
+          }),
+        ]),
+      ]),
+      createVaultDomEl(
+        "details",
+        {
+          id: "tpLoginByoDetails",
+          style: "margin-top:12px;border-top:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-top:10px",
+        },
+        [
+          createVaultDomEl("summary", {
+            style: "cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);user-select:none",
+            text: "⚙️ Eigene Telegram API-Daten verwenden (Erweitert)",
+          }),
+          createVaultDomEl(
+            "div",
+            { style: "margin-top:8px;display:flex;flex-direction:column;gap:7px" },
+            [
+              createVaultDomEl("div", { className: "tp-overlay-guide", style: "margin-bottom:2px" }, [
+                "1. ",
+                createVaultDomEl("a", {
+                  href: "https://my.telegram.org",
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  text: "https://my.telegram.org",
+                }),
+                " öffnen & anmelden → 2. ",
+                createVaultDomEl("b", { text: "API development tools" }),
+                " → 3. ",
+                createVaultDomEl("b", { text: "api_id" }),
+                " & ",
+                createVaultDomEl("b", { text: "api_hash" }),
+                " kopieren. Bleibt strikt lokal im Browser. Ein Wechsel der API-ID erfordert einen erneuten Telegram-Login.",
+              ]),
+              loginByoApiIdInp,
+              createVaultDomEl("div", { style: "display:flex;gap:6px;align-items:center" }, [
+                loginByoApiHashInp,
+                createVaultDomEl("button", {
+                  type: "button",
+                  id: "tpLoginByoHashToggleBtn",
+                  className: "btn",
+                  "aria-pressed": "false",
+                  "aria-label": "API-Hash ein- oder ausblenden",
+                  style: "padding:6px 9px;font-size:11.5px",
+                  title: "API-Hash ein-/ausblenden",
+                  text: "👁️",
+                }),
+              ]),
+              createVaultDomEl("div", {
+                id: "tpLoginByoValMsg",
+                style: "font-size:11px;color:var(--muted);min-height:15px",
+              }),
+              createVaultDomEl("button", {
+                type: "button",
+                id: "tpLoginByoSaveBtn",
+                className: "btn blue",
+                style: "justify-content:center;font-size:12px",
+                text: "Eigene API-Daten lokal speichern & neu verbinden",
+              }),
+            ]
+          ),
+        ]
+      ),
+      createVaultDomEl("div", { id: "tpLoginStatusMsg", className: "tp-overlay-status" }),
+    ]);
+    overlay.appendChild(loginCard);
     document.body.appendChild(overlay);
     if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
     if (typeof w.syncTelegramBackButtonClient === "function") w.syncTelegramBackButtonClient();
@@ -5563,10 +5912,23 @@ async function runInteractiveMtprotoLoginDialog(client: any, cfg: TelePortVaultC
             const tgLoginUri = "tg://login?token=" + base64UrlEncodeBytes(tokenBytes);
             const qrContainer = overlay.querySelector("#tpQrTokenLinkBox");
             if (qrContainer) {
-              qrContainer.innerHTML =
-                `<div style="margin-bottom:8px;font-weight:700;color:#38bdf8">QR-Token aktiv</div>` +
-                `<a href="${escapeHtml(tgLoginUri)}" style="display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700;margin-bottom:6px">🔗 Direkt in Telegram-App bestätigen</a>` +
-                `<div style="font-family:monospace;font-size:10.5px;word-break:break-all;color:#94a3b8">${escapeHtml(tgLoginUri)}</div>`;
+              clearElementChildren(qrContainer);
+              qrContainer.append(
+                createVaultDomEl("div", {
+                  style: "margin-bottom:8px;font-weight:700;color:#38bdf8",
+                  text: "QR-Token aktiv",
+                }),
+                createVaultDomEl("a", {
+                  href: tgLoginUri,
+                  style:
+                    "display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700;margin-bottom:6px",
+                  text: "🔗 Direkt in Telegram-App bestätigen",
+                }),
+                createVaultDomEl("div", {
+                  style: "font-family:monospace;font-size:10.5px;word-break:break-all;color:#94a3b8",
+                  text: tgLoginUri,
+                })
+              );
             }
           }
         } catch (err: any) {
@@ -6042,28 +6404,96 @@ function openInAppWebStreamPlayerOverlay(payload: {
   overlay.setAttribute("aria-label", headerTitle);
 
   const isE2eEncrypted = source.stream_enc === "aes-256-ctr" || source.stream_enc === "aes-256-ctr-v2";
-  const encBadgeHtml = isE2eEncrypted
-    ? `<span style="flex-shrink:0;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)">🔐 E2E</span>`
-    : `<span style="flex-shrink:0;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.18);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35)">🔓 Passthrough</span>`;
+  const encBadgeEl = isE2eEncrypted
+    ? createVaultDomEl("span", {
+        style:
+          "flex-shrink:0;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:6px;background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4)",
+        text: "🔐 E2E",
+      })
+    : createVaultDomEl("span", {
+        style:
+          "flex-shrink:0;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.18);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35)",
+        text: "🔓 Passthrough",
+      });
 
-  overlay.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2">
-      <div style="min-width:0;flex:1;display:flex;align-items:center;gap:8px">
-        <span style="font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🎬 ${escapeHtml(headerTitle)}</span>
-        <span style="flex-shrink:0;font-size:11.5px;font-weight:700;color:#38bdf8">${escapeHtml(source.resolution || "1080p")}</span>
-        ${encBadgeHtml}
-      </div>
-      <button type="button" id="tpWebStreamCloseBtn" class="btn close-slate tp-close-btn is-glass" title="Schließen (Esc)" aria-label="Player schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-    </div>
-    <div style="position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000">
-      <video id="tpWebStreamVideoEl" controls autoplay playsinline preload="auto" style="width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none" src="${escapeHtml(streamUrl)}"></video>
-      <button type="button" id="tpWebStreamUnmuteBtn" style="display:none;position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:4;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.65);color:#f8fafc;padding:9px 16px;border-radius:10px;cursor:pointer;font-weight:800;font-size:13px;box-shadow:0 12px 28px rgba(0,0,0,0.65)">🔇 Stumm gestartet · Tippen für Ton</button>
-      <div id="tpWebStreamManualPlayOverlay" style="display:none;position:absolute;inset:0;z-index:5;background:rgba(2,6,23,0.55);align-items:center;justify-content:center;padding:20px">
-        <button type="button" id="tpWebStreamManualPlayBtn" style="background:#0ea5e9;color:#082f49;border:none;border-radius:14px;padding:14px 24px;font-weight:800;font-size:15px;cursor:pointer;box-shadow:0 18px 42px rgba(0,0,0,0.7)">▶ Stream bereit · Jetzt abspielen</button>
-      </div>
-    </div>
-  `;
+  const topBar = createVaultDomEl(
+    "div",
+    {
+      style:
+        "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2",
+    },
+    [
+      createVaultDomEl("div", { style: "min-width:0;flex:1;display:flex;align-items:center;gap:8px" }, [
+        createVaultDomEl("span", {
+          style: "font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
+          text: `🎬 ${headerTitle}`,
+        }),
+        createVaultDomEl("span", {
+          style: "flex-shrink:0;font-size:11.5px;font-weight:700;color:#38bdf8",
+          text: source.resolution || "1080p",
+        }),
+        encBadgeEl,
+      ]),
+      createVaultDomEl(
+        "button",
+        {
+          type: "button",
+          id: "tpWebStreamCloseBtn",
+          className: "btn close-slate tp-close-btn is-glass",
+          title: "Schließen (Esc)",
+          "aria-label": "Player schließen",
+        },
+        [createCloseIconSvg()]
+      ),
+    ]
+  );
 
+  const playerVideo = createVaultDomEl("video", {
+    id: "tpWebStreamVideoEl",
+    controls: true,
+    autoplay: true,
+    playsinline: true,
+    preload: "auto",
+    style: "width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none",
+    src: streamUrl,
+  });
+
+  const stage = createVaultDomEl(
+    "div",
+    {
+      style:
+        "position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000",
+    },
+    [
+      playerVideo,
+      createVaultDomEl("button", {
+        type: "button",
+        id: "tpWebStreamUnmuteBtn",
+        style:
+          "display:none;position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:4;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.65);color:#f8fafc;padding:9px 16px;border-radius:10px;cursor:pointer;font-weight:800;font-size:13px;box-shadow:0 12px 28px rgba(0,0,0,0.65)",
+        text: "🔇 Stumm gestartet · Tippen für Ton",
+      }),
+      createVaultDomEl(
+        "div",
+        {
+          id: "tpWebStreamManualPlayOverlay",
+          style:
+            "display:none;position:absolute;inset:0;z-index:5;background:rgba(2,6,23,0.55);align-items:center;justify-content:center;padding:20px",
+        },
+        [
+          createVaultDomEl("button", {
+            type: "button",
+            id: "tpWebStreamManualPlayBtn",
+            style:
+              "background:#0ea5e9;color:#082f49;border:none;border-radius:14px;padding:14px 24px;font-weight:800;font-size:15px;cursor:pointer;box-shadow:0 18px 42px rgba(0,0,0,0.7)",
+            text: "▶ Stream bereit · Jetzt abspielen",
+          }),
+        ]
+      ),
+    ]
+  );
+
+  overlay.append(topBar, stage);
   document.body.appendChild(overlay);
   const videoEl = overlay.querySelector("#tpWebStreamVideoEl") as HTMLVideoElement;
   const closeBtn = overlay.querySelector("#tpWebStreamCloseBtn") as HTMLButtonElement;

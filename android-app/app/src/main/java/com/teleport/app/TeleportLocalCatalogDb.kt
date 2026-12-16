@@ -3,14 +3,16 @@ package com.teleport.app
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.os.StatFs
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,36 +22,22 @@ import java.security.SecureRandom
 import java.util.Arrays
 
 /**
- * Teleport V1 – Local SQLite Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Cursor-Paginated Delta-Sync.
+ * Teleport V1.4 – SQLCipher-Encrypted Local Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Delta-Sync.
  *
- * Stored in `context.noBackupFilesDir/teleport_v1_catalog.db`.
- *
- * Key Invariants (`docs/CONTRACT.md`):
- * 1. `FTS5` virtual table `media_catalog_fts` with `tokenize = 'unicode61 remove_diacritics 2'` for
- *    diacritic-insensitive (Umlaut-tolerant) prefix/token search offline and on Fire TV.
- * 2. Cursor-paginated Delta-Sync against `GET /api/catalog/sync` using composite cursor `(revision_id, media_id)`,
- *    `ETag` (`If-None-Match` -> `304 Not Modified`), decryption via `TeleportCrypto`, and tombstone cleanup
- *    (`is_deleted == 1` deletes from `media_catalog` and `media_catalog_fts`).
- * 3. `db_epoch_id` Epoch Reset: When a new `db_epoch_id` is detected, **exclusively** `media_catalog`,
- *    `media_catalog_fts`, and `media_sources` are cleared — `watch_progress` and `watchlist` remain 100% untouched!
- * 4. `StatFs` Emergency Brake: Checks before catalog batches that at least `300 MB` of internal storage are free
- *    in `context.noBackupFilesDir`.
- * 5. Exponential Backoff with Jitter (`Retry-After` HTTP header / `retry_after_ms` JSON field).
+ * Stored in `context.noBackupFilesDir/teleport_v2_catalog.db` encrypted with SQLCipher AES-256 using
+ * a 32-byte KEK protected by `TeleportKeystoreVault` (AndroidKeyStore hardware-backed AES-GCM).
+ * Plaintext `media_sources` / stream keys are NEVER persisted on disk.
  */
 class TeleportLocalCatalogDb(
     context: Context,
     private val authClient: TeleportAuthClient = TeleportAuthClient(context),
     private val keystoreVault: TeleportKeystoreVault = authClient.keystoreVault
-) : SQLiteOpenHelper(
-    context.applicationContext,
-    File(context.applicationContext.noBackupFilesDir, DB_FILE_NAME).absolutePath,
-    null,
-    DB_SCHEMA_VERSION
 ) {
 
     companion object {
-        const val DB_FILE_NAME = "teleport_v1_catalog.db"
-        const val DB_SCHEMA_VERSION = 1
+        const val LEGACY_PLAINTEXT_DB_FILE_NAME = "teleport_v1_catalog.db"
+        const val DB_FILE_NAME = "teleport_v2_catalog.db"
+        const val DB_SCHEMA_VERSION = 2
         const val MIN_FREE_STORAGE_BYTES = 300L * 1024L * 1024L // 300 MB StatFs emergency brake
         const val DEFAULT_SYNC_BATCH_LIMIT = 100
         const val LARGE_BATCH_THRESHOLD = 10
@@ -58,6 +46,20 @@ class TeleportLocalCatalogDb(
         private const val BASE_BACKOFF_MS = 1200L
         private const val MAX_BACKOFF_MS = 30_000L
         private val jitterRandom = SecureRandom()
+
+        @Volatile
+        private var sqlCipherNativeLoaded = false
+
+        private fun ensureSqlCipherLoaded() {
+            if (!sqlCipherNativeLoaded) {
+                synchronized(this) {
+                    if (!sqlCipherNativeLoaded) {
+                        System.loadLibrary("sqlcipher")
+                        sqlCipherNativeLoaded = true
+                    }
+                }
+            }
+        }
     }
 
     data class CompositeCursor(
@@ -92,36 +94,104 @@ class TeleportLocalCatalogDb(
     private val appContext = context.applicationContext
     private val dbLock = Any()
     private val deltaSyncMutex = Mutex()
+    @Volatile
+    private var supportOpenHelper: SupportSQLiteOpenHelper? = null
 
-    override fun onConfigure(db: SQLiteDatabase) {
-        super.onConfigure(db)
-        try {
-            db.enableWriteAheadLogging()
-        } catch (_e: Exception) {}
-        try {
-            db.rawQuery("PRAGMA auto_vacuum = INCREMENTAL", null).use { it.moveToFirst() }
-        } catch (_e: Exception) {}
-        try {
-            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-        } catch (_e: Exception) {}
-    }
-
-    override fun onOpen(db: SQLiteDatabase) {
-        super.onOpen(db)
-        try {
-            db.rawQuery("PRAGMA quick_check", null).use { it.moveToFirst() }
-        } catch (_e: Exception) {}
-        if (!db.isReadOnly) {
+    private fun purgeLegacyPlaintextDbFiles() {
+        val dir = appContext.noBackupFilesDir
+        val suffixes = arrayOf("", "-wal", "-shm", "-journal")
+        for (suffix in suffixes) {
             try {
-                // Scrub any legacy plaintext stream_key/stream_iv JSON once encrypted ciphertext is stored
-                db.execSQL(
-                    "UPDATE media_sources SET decrypted_sources_json = '' WHERE encrypted_sources_b64u != '' AND decrypted_sources_json != '';"
-                )
+                val f = File(dir, "$LEGACY_PLAINTEXT_DB_FILE_NAME$suffix")
+                if (f.exists()) f.delete()
             } catch (_e: Exception) {}
         }
     }
 
-    override fun onCreate(db: SQLiteDatabase) {
+    private fun getOrCreateOpenHelper(): SupportSQLiteOpenHelper {
+        supportOpenHelper?.let { return it }
+        synchronized(dbLock) {
+            supportOpenHelper?.let { return it }
+            ensureSqlCipherLoaded()
+            purgeLegacyPlaintextDbFiles()
+            val dir = appContext.noBackupFilesDir
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            val dbFile = File(dir, DB_FILE_NAME)
+            val dbKeyBytes = keystoreVault.getOrCreateLocalDbKey()
+            val helper = try {
+                val factory = SupportOpenHelperFactory(dbKeyBytes)
+                val callback = object : SupportSQLiteOpenHelper.Callback(DB_SCHEMA_VERSION) {
+                    override fun onConfigure(db: SupportSQLiteDatabase) {
+                        onConfigureDb(db)
+                    }
+
+                    override fun onOpen(db: SupportSQLiteDatabase) {
+                        onOpenDb(db)
+                    }
+
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        onCreateDb(db)
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                        onUpgradeDb(db, oldVersion, newVersion)
+                    }
+                }
+                val config = SupportSQLiteOpenHelper.Configuration.builder(appContext)
+                    .name(dbFile.absolutePath)
+                    .callback(callback)
+                    .build()
+                factory.create(config)
+            } finally {
+                Arrays.fill(dbKeyBytes, 0.toByte())
+            }
+            supportOpenHelper = helper
+            return helper
+        }
+    }
+
+    private val readableDatabase: SupportSQLiteDatabase
+        get() = getOrCreateOpenHelper().readableDatabase
+
+    private val writableDatabase: SupportSQLiteDatabase
+        get() = getOrCreateOpenHelper().writableDatabase
+
+    fun close() {
+        synchronized(dbLock) {
+            try {
+                supportOpenHelper?.close()
+            } catch (_e: Exception) {}
+            supportOpenHelper = null
+        }
+    }
+
+    private fun onConfigureDb(db: SupportSQLiteDatabase) {
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_e: Exception) {}
+        try {
+            db.query("PRAGMA auto_vacuum = INCREMENTAL").use { it.moveToFirst() }
+        } catch (_e: Exception) {}
+        try {
+            db.query("PRAGMA busy_timeout = 5000").use { it.moveToFirst() }
+        } catch (_e: Exception) {}
+    }
+
+    private fun onOpenDb(db: SupportSQLiteDatabase) {
+        try {
+            db.query("PRAGMA quick_check").use { it.moveToFirst() }
+        } catch (_e: Exception) {}
+        if (!db.isReadOnly) {
+            try {
+                // Strictly forbid any plaintext media_sources / stream keys in SQLite
+                db.execSQL("UPDATE media_sources SET decrypted_sources_json = '' WHERE decrypted_sources_json != '';")
+            } catch (_e: Exception) {}
+        }
+    }
+
+    private fun onCreateDb(db: SupportSQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS local_sync_meta (
@@ -279,8 +349,11 @@ class TeleportLocalCatalogDb(
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+    private fun onUpgradeDb(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreateDb(db)
+        try {
+            db.execSQL("UPDATE media_sources SET decrypted_sources_json = '' WHERE decrypted_sources_json != '';")
+        } catch (_e: Exception) {}
     }
 
     // =========================================================================
@@ -319,9 +392,8 @@ class TeleportLocalCatalogDb(
     fun getSyncMeta(): LocalSyncMeta {
         return synchronized(dbLock) {
             val db = readableDatabase
-            db.rawQuery(
-                "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1",
-                null
+            db.query(
+                "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1"
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
                     return LocalSyncMeta(
@@ -367,20 +439,20 @@ class TeleportLocalCatalogDb(
                     put("last_etag", "")
                     put("updated_at", System.currentTimeMillis())
                 }
-                db.update("local_sync_meta", cv, "id = 1", null)
+                db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
             }
             try {
-                db.rawQuery("PRAGMA incremental_vacuum(200)", null).use { it.moveToFirst() }
+                db.query("PRAGMA incremental_vacuum(200)").use { it.moveToFirst() }
             } catch (_e: Exception) {}
             true
         }
     }
 
     private fun updateSyncCursorAndEtag(
-        db: SQLiteDatabase,
+        db: SupportSQLiteDatabase,
         dbEpochId: String?,
         lastRevisionId: Long,
         lastMediaId: String,
@@ -401,7 +473,7 @@ class TeleportLocalCatalogDb(
             }
             put("updated_at", System.currentTimeMillis())
         }
-        db.update("local_sync_meta", cv, "id = 1", null)
+        db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
     }
 
     // =========================================================================
@@ -982,8 +1054,16 @@ class TeleportLocalCatalogDb(
                 var rating = 0.0
 
                 try {
-                    val aad = TeleportCrypto.buildMediaCatalogAad(mediaId, keyVersion)
-                    decryptedJsonStr = TeleportCrypto.decryptGcmEnvelope(encryptedMetaB64u, appKey, aad)
+                    val aadV2 = TeleportCrypto.buildMediaCatalogAadV2(mediaId, keyVersion, revisionId.coerceAtLeast(0L))
+                    val aadV1 = TeleportCrypto.buildMediaCatalogAad(mediaId, keyVersion)
+                    decryptedJsonStr = TeleportCrypto.decryptGcmEnvelopeAuto(
+                        envelopeB64u = encryptedMetaB64u,
+                        masterKey = appKey,
+                        aadV2 = aadV2,
+                        aadV1 = aadV1,
+                        bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                        maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                    )
                     val metaJson = JSONObject(decryptedJsonStr)
                     title = metaJson.optString("title", metaJson.optString("name", "")).trim()
                     originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
@@ -1156,7 +1236,7 @@ class TeleportLocalCatalogDb(
     }
 
     private fun upsertCatalogItemInTransaction(
-        db: SQLiteDatabase,
+        db: SupportSQLiteDatabase,
         mediaId: String,
         tmdbId: Int,
         mediaType: String,
@@ -1202,7 +1282,7 @@ class TeleportLocalCatalogDb(
             put("rating", rating)
             put("updated_at", updatedAt)
         }
-        db.insertWithOnConflict("media_catalog", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insert("media_catalog", SQLiteDatabase.CONFLICT_REPLACE, cv)
 
         // Update FTS5 index
         db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
@@ -1215,12 +1295,12 @@ class TeleportLocalCatalogDb(
                 put("genres_text", genresText)
                 put("cast_text", castText)
             }
-            db.insert("media_catalog_fts", null, ftsCv)
+            db.insert("media_catalog_fts", SQLiteDatabase.CONFLICT_NONE, ftsCv)
         }
     }
 
     private fun upsertMediaSourcesInTransaction(
-        db: SQLiteDatabase,
+        db: SupportSQLiteDatabase,
         mediaId: String,
         tmdbId: Int,
         season: Int,
@@ -1241,7 +1321,7 @@ class TeleportLocalCatalogDb(
             return
         }
 
-        // Never persist plaintext stream_key/stream_iv JSON in SQLite; decrypt on demand from encrypted_sources_b64u!
+        // Never persist plaintext media_sources / stream keys in SQLite; decrypt strictly on demand from encrypted_sources_b64u!
         val cv = ContentValues().apply {
             put("media_id", mediaId)
             put("tmdb_id", tmdbId)
@@ -1254,7 +1334,7 @@ class TeleportLocalCatalogDb(
             put("decrypted_sources_json", "")
             put("updated_at", updatedAt)
         }
-        db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insert("media_sources", SQLiteDatabase.CONFLICT_REPLACE, cv)
     }
 
     private fun jsonArrayOrStringToSearchText(raw: Any?): String {
@@ -1327,7 +1407,7 @@ class TeleportLocalCatalogDb(
                     ORDER BY (CASE WHEN c.release_year = ? THEN 1 ELSE 0 END) DESC, c.updated_at DESC
                     LIMIT ?
                 """.trimIndent()
-                db.rawQuery(
+                db.query(
                     yearSql,
                     arrayOf(extractedYear.toString(), ftsMatchExpr, extractedYear.toString(), safeLimit.toString())
                 ).use { cursor ->
@@ -1350,7 +1430,7 @@ class TeleportLocalCatalogDb(
                     WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0 AND c.release_year = ?
                     LIMIT ?
                 """.trimIndent()
-                db.rawQuery(
+                db.query(
                     combinedSql,
                     arrayOf(textFtsExpr, extractedYear.toString(), safeLimit.toString())
                 ).use { cursor ->
@@ -1374,7 +1454,7 @@ class TeleportLocalCatalogDb(
                     WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0
                     LIMIT ?
                 """.trimIndent()
-                db.rawQuery(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
+                db.query(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
                     while (cursor.moveToNext() && results.length() < safeLimit) {
                         val rowJson = cursorRowToCatalogJson(cursor)
                         if (seenMediaIds.add(rowJson.optString("media_id"))) {
@@ -1402,7 +1482,7 @@ class TeleportLocalCatalogDb(
                 ORDER BY updated_at DESC
                 LIMIT ?
             """.trimIndent()
-            db.rawQuery(
+            db.query(
                 fallbackSql,
                 arrayOf(likeParam, likeParam, likeParam, likeParam, likeParam, safeLimit.toString())
             ).use { cursor ->
@@ -1442,7 +1522,7 @@ class TeleportLocalCatalogDb(
                 ORDER BY updated_at DESC, revision_id DESC
                 LIMIT ? OFFSET ?
                 """.trimIndent(),
-                arrayOf(cleanType, safeLimit.toString(), safeOffset.toString())
+                arrayOf<Any>(cleanType, safeLimit.toString(), safeOffset.toString())
             )
         } else {
             Pair(
@@ -1456,11 +1536,11 @@ class TeleportLocalCatalogDb(
                 ORDER BY updated_at DESC, revision_id DESC
                 LIMIT ? OFFSET ?
                 """.trimIndent(),
-                arrayOf(safeLimit.toString(), safeOffset.toString())
+                arrayOf<Any>(safeLimit.toString(), safeOffset.toString())
             )
         }
 
-        db.rawQuery(sql, args).use { cursor ->
+        db.query(sql, args).use { cursor ->
             while (cursor.moveToNext()) {
                 results.put(cursorRowToCatalogJson(cursor))
             }
@@ -1469,6 +1549,33 @@ class TeleportLocalCatalogDb(
         }
     }
 
+    /**
+     * Strips all cryptographic key material (`media_master_key`, `source_salt`, `key_check_value`,
+     * `stream_key`, `stream_iv`, `extents`, `chunks`) before returning source descriptors to WebView JS.
+     */
+    private fun sanitizeSourcesForWebView(rawSources: JSONArray): JSONArray {
+        val sanitized = JSONArray()
+        for (i in 0 until rawSources.length()) {
+            val src = rawSources.optJSONObject(i) ?: continue
+            val clean = JSONObject().apply {
+                put("source_id", src.optString("source_id", ""))
+                put("resolution", src.optString("resolution", ""))
+                put("hdr", src.optString("hdr", ""))
+                put("codec", src.optString("codec", ""))
+                put("orig_mime_type", src.optString("orig_mime_type", ""))
+                put("stream_enc", src.optString("stream_enc", ""))
+                put("zone", src.optString("zone", ""))
+                src.optJSONArray("languages")?.let { put("languages", it) }
+            }
+            sanitized.put(clean)
+        }
+        return sanitized
+    }
+
+    /**
+     * Returns catalog detail + sanitized UI-only source metadata (ZERO stream keys / master keys)
+     * safe for exposure to the WebView via `@JavascriptInterface`.
+     */
     fun getMediaDetailWithSourcesJson(mediaId: String?): String {
         return synchronized(dbLock) {
         val cleanId = (mediaId ?: "").trim()
@@ -1485,7 +1592,7 @@ class TeleportLocalCatalogDb(
             WHERE media_id = ? AND is_deleted = 0
             LIMIT 1
         """.trimIndent()
-        db.rawQuery(sql, arrayOf(cleanId)).use { cursor ->
+        db.query(sql, arrayOf(cleanId)).use { cursor ->
             if (cursor.moveToFirst()) {
                 itemObj = cursorRowToCatalogJson(cursor)
             }
@@ -1495,9 +1602,9 @@ class TeleportLocalCatalogDb(
         val episodesSourcesArr = JSONArray()
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         try {
-            db.rawQuery(
+            db.query(
                 """
-                SELECT season, episode, revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json, updated_at
+                SELECT season, episode, revision_id, key_version, encrypted_sources_b64u, updated_at
                 FROM media_sources
                 WHERE media_id = ? AND is_deleted = 0
                 ORDER BY season ASC, episode ASC
@@ -1510,15 +1617,23 @@ class TeleportLocalCatalogDb(
                     val revId = cursor.getLong(2)
                     val kv = cursor.getInt(3)
                     val encB64u = cursor.getString(4).orEmpty()
-                    var decJson = cursor.getString(5).orEmpty()
-                    val updatedAt = cursor.getLong(6)
+                    val updatedAt = cursor.getLong(5)
+                    var decJson = ""
 
-                    if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                    if (encB64u.isNotEmpty()) {
                         val appKey = liveAppKeys[kv]
                         if (appKey != null) {
                             try {
-                                val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season, episode, kv)
-                                decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                                val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(cleanId, season, episode, kv, revId.coerceAtLeast(0L))
+                                val aadV1 = TeleportCrypto.buildMediaSourcesAad(cleanId, season, episode, kv)
+                                decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                                    envelopeB64u = encB64u,
+                                    masterKey = appKey,
+                                    aadV2 = aadV2,
+                                    aadV1 = aadV1,
+                                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                                    maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                                )
                             } catch (_e: Exception) {}
                         }
                     }
@@ -1532,7 +1647,8 @@ class TeleportLocalCatalogDb(
                         if (decJson.isNotEmpty()) {
                             try {
                                 val parsed = JSONObject(decJson)
-                                put("sources", parsed.optJSONArray("sources") ?: JSONArray())
+                                val rawSources = parsed.optJSONArray("sources") ?: JSONArray()
+                                put("sources", sanitizeSourcesForWebView(rawSources))
                             } catch (_e: Exception) {
                                 put("sources", JSONArray())
                             }
@@ -1554,10 +1670,11 @@ class TeleportLocalCatalogDb(
     }
 
     /**
-     * Direct decrypted `media_sources` lookup for a specific `(media_id, season, episode)` so WebView
-     * can play streams via the native Keystore/SQLite bridge without duplicate pairing.
+     * Native-only decrypted `media_sources` lookup for `(media_id, season, episode)`.
+     * NEVER expose this method to WebView JS; used exclusively inside native Kotlin (`MainActivity`
+     * opaque playback resolution & `TdLibSinglePassUploader`).
      */
-    fun getMediaSourcesJson(mediaId: String?, season: Int = 0, episode: Int = 0): String {
+    internal fun getMediaSourcesJson(mediaId: String?, season: Int = 0, episode: Int = 0): String {
         return synchronized(dbLock) {
         val cleanId = (mediaId ?: "").trim()
         if (cleanId.isEmpty()) {
@@ -1566,14 +1683,15 @@ class TeleportLocalCatalogDb(
         val db = readableDatabase
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         var sourcesArr = JSONArray()
+        var schemaVersion = 1
         var found = false
         var revId = 0L
         var keyVersion = 1
 
         try {
-            db.rawQuery(
+            db.query(
                 """
-                SELECT revision_id, key_version, encrypted_sources_b64u, decrypted_sources_json
+                SELECT revision_id, key_version, encrypted_sources_b64u
                 FROM media_sources
                 WHERE media_id = ? AND season = ? AND episode = ? AND is_deleted = 0
                 LIMIT 1
@@ -1585,21 +1703,29 @@ class TeleportLocalCatalogDb(
                     revId = cursor.getLong(0)
                     keyVersion = cursor.getInt(1)
                     val encB64u = cursor.getString(2).orEmpty()
-                    var decJson = cursor.getString(3).orEmpty()
-                    if (decJson.isEmpty() && encB64u.isNotEmpty()) {
+                    if (encB64u.isNotEmpty()) {
                         val appKey = liveAppKeys[keyVersion]
                         if (appKey != null) {
                             try {
-                                val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, season.coerceAtLeast(0), episode.coerceAtLeast(0), keyVersion)
-                                decJson = TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aad)
+                                val safeSeason = season.coerceAtLeast(0)
+                                val safeEpisode = episode.coerceAtLeast(0)
+                                val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(cleanId, safeSeason, safeEpisode, keyVersion, revId.coerceAtLeast(0L))
+                                val aadV1 = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, keyVersion)
+                                val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                                    envelopeB64u = encB64u,
+                                    masterKey = appKey,
+                                    aadV2 = aadV2,
+                                    aadV1 = aadV1,
+                                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                                    maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                                )
+                                if (decJson.isNotEmpty()) {
+                                    val parsed = JSONObject(decJson)
+                                    schemaVersion = parsed.optInt("schema_version", 1)
+                                    sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
+                                }
                             } catch (_e: Exception) {}
                         }
-                    }
-                    if (decJson.isNotEmpty()) {
-                        try {
-                            val parsed = JSONObject(decJson)
-                            sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
-                        } catch (_e: Exception) {}
                     }
                 }
             }
@@ -1608,7 +1734,8 @@ class TeleportLocalCatalogDb(
         }
 
         return JSONObject().apply {
-            put("ok", found)
+            put("ok", found && sourcesArr.length() > 0)
+            put("schema_version", schemaVersion)
             put("media_id", cleanId)
             put("season", season.coerceAtLeast(0))
             put("episode", episode.coerceAtLeast(0))
@@ -1620,101 +1747,39 @@ class TeleportLocalCatalogDb(
     }
 
     /**
-     * Persists decrypted playback sources locally in `media_sources` whenever `TelePortNative.playSource(...)`
-     * is called, enabling subsequent 0-Worker offline playback without any Worker roundtrip.
+     * Persists an already-encrypted `media_sources` ciphertext blob (`encrypted_sources_b64u`)
+     * fetched natively from the Worker into SQLCipher. Plaintext `decrypted_sources_json` is
+     * strictly forbidden on disk and always stored as `""`.
      */
-    fun cacheDecryptedSourcesLocally(
+    internal fun upsertEncryptedMediaSourcesLocally(
         mediaId: String,
         tmdbId: Int,
         season: Int,
         episode: Int,
-        sourcesArray: JSONArray
+        revisionId: Long,
+        keyVersion: Int,
+        encryptedSourcesB64u: String
     ) {
         synchronized(dbLock) {
             val cleanId = mediaId.trim()
-            if (cleanId.isEmpty() || sourcesArray.length() == 0) return
+            val cleanEnc = encryptedSourcesB64u.trim()
+            if (cleanId.isEmpty() || cleanEnc.isEmpty()) return
             val safeSeason = season.coerceAtLeast(0)
             val safeEpisode = episode.coerceAtLeast(0)
-            val db = writableDatabase
-
-            var resolvedTmdbId = tmdbId
-            var existingRev = 0L
-            var existingKv = keystoreVault.getCurrentKeyVersion().coerceAtLeast(1)
-            var existingEncryptedB64u = ""
-
-            db.rawQuery(
-                """
-                SELECT tmdb_id, revision_id, key_version, encrypted_sources_b64u
-                FROM media_sources
-                WHERE media_id = ? AND season = ? AND episode = ?
-                LIMIT 1
-                """.trimIndent(),
-                arrayOf(cleanId, safeSeason.toString(), safeEpisode.toString())
-            ).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    if (resolvedTmdbId <= 0) resolvedTmdbId = cursor.getInt(0)
-                    existingRev = cursor.getLong(1)
-                    existingKv = cursor.getInt(2).coerceAtLeast(1)
-                    existingEncryptedB64u = cursor.getString(3).orEmpty()
-                }
-            }
-
-            if (resolvedTmdbId <= 0) {
-                resolvedTmdbId = cleanId.filter { it.isDigit() }.toIntOrNull() ?: 0
-            }
-
-            val manifestJson = JSONObject().apply {
-                put("schema_version", 1)
-                put("tmdb_id", resolvedTmdbId)
-                put("season", safeSeason)
-                put("episode", safeEpisode)
-                put("sources", sourcesArray)
-            }.toString()
-
-            var encryptedB64u = existingEncryptedB64u
-            if (encryptedB64u.isEmpty()) {
-                val liveAppKeys = keystoreVault.getAllLiveAppKeys()
-                val liveAppKey = liveAppKeys[existingKv]
-                try {
-                    if (liveAppKey != null) {
-                        val aad = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, existingKv)
-                        encryptedB64u = TeleportCrypto.encryptGcmEnvelope(manifestJson, liveAppKey, aad)
-                    }
-                } catch (_e: Exception) {
-                    // Keep decrypted cache even if Live-App-Key is not yet provisioned
-                } finally {
-                    liveAppKeys.values.forEach { it.fill(0) }
-                }
-            }
-
-            var containsSensitiveStreamKeys = false
-            for (i in 0 until sourcesArray.length()) {
-                val srcObj = sourcesArray.optJSONObject(i) ?: continue
-                if (srcObj.optString("stream_key", "").isNotBlank() || srcObj.optString("stream_iv", "").isNotBlank()) {
-                    containsSensitiveStreamKeys = true
-                    break
-                }
-            }
-
-            // Never persist plaintext stream_key/stream_iv JSON on disk.
-            // Plaintext cache is strictly limited to unencrypted passthrough sources when no Live-App-Key exists yet.
-            if (encryptedB64u.isEmpty() && containsSensitiveStreamKeys) {
-                return
-            }
-
+            val resolvedTmdbId = if (tmdbId > 0) tmdbId else (cleanId.filter { it.isDigit() }.toIntOrNull() ?: 0)
             val cv = ContentValues().apply {
                 put("media_id", cleanId)
                 put("tmdb_id", resolvedTmdbId)
                 put("season", safeSeason)
                 put("episode", safeEpisode)
-                put("revision_id", existingRev)
-                put("key_version", existingKv)
+                put("revision_id", revisionId.coerceAtLeast(0L))
+                put("key_version", keyVersion.coerceAtLeast(1))
                 put("is_deleted", 0)
-                put("encrypted_sources_b64u", encryptedB64u)
-                put("decrypted_sources_json", if (encryptedB64u.isNotEmpty()) "" else manifestJson)
+                put("encrypted_sources_b64u", cleanEnc)
+                put("decrypted_sources_json", "")
                 put("updated_at", System.currentTimeMillis())
             }
-            db.insertWithOnConflict("media_sources", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            writableDatabase.insert("media_sources", SQLiteDatabase.CONFLICT_REPLACE, cv)
         }
     }
 
@@ -1726,7 +1791,7 @@ class TeleportLocalCatalogDb(
             val cleanId = (mediaId ?: "").trim()
             if (cleanId.isEmpty()) return null
             val db = readableDatabase
-            db.rawQuery(
+            db.query(
                 "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
                 arrayOf(cleanId)
             ).use { cursor ->
@@ -1748,7 +1813,7 @@ class TeleportLocalCatalogDb(
     fun getTotalActiveCatalogCount(): Int {
         return synchronized(dbLock) {
             val db = readableDatabase
-            db.rawQuery("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0", null).use { cursor ->
+            db.query("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0").use { cursor ->
                 if (cursor.moveToFirst()) {
                     return cursor.getInt(0)
                 }
@@ -1799,7 +1864,8 @@ class TeleportLocalCatalogDb(
             episode = episode
         )
         val baseRevisionId = existing?.revisionId ?: 0L
-        val currentKv = keystoreVault.getCurrentKeyVersion().coerceAtLeast(existing?.keyVersion ?: 1)
+        // Contract V1.4-Final §1.2 / §4.1: watch_progress.key_version is user_key_version (independent of app_key_version)
+        val userKeyVersion = (existing?.keyVersion ?: 1).coerceAtLeast(1)
 
         val stateJson = JSONObject().apply {
             put("media_id", mediaId)
@@ -1817,14 +1883,14 @@ class TeleportLocalCatalogDb(
             put("season", season)
             put("episode", episode)
             put("revision_id", baseRevisionId)
-            put("key_version", currentKv)
+            put("key_version", userKeyVersion)
             put("encrypted_state_b64u", existing?.encryptedStateB64u ?: "")
             put("decrypted_state_json", stateJson)
             put("position_sec", positionSec)
             put("duration_sec", durationSec)
             put("updated_at", updatedAt)
         }
-        writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insert("watch_progress", SQLiteDatabase.CONFLICT_REPLACE, cv)
 
         WatchProgressRow(
             userHash = cleanUserHash,
@@ -1833,7 +1899,7 @@ class TeleportLocalCatalogDb(
             season = season,
             episode = episode,
             revisionId = baseRevisionId,
-            keyVersion = currentKv,
+            keyVersion = userKeyVersion,
             encryptedStateB64u = existing?.encryptedStateB64u ?: "",
             decryptedStateJson = stateJson,
             positionSec = positionSec,
@@ -1861,7 +1927,7 @@ class TeleportLocalCatalogDb(
         season: Int,
         episode: Int
     ): WatchProgressRow? {
-        readableDatabase.rawQuery(
+        readableDatabase.query(
             """
             SELECT user_hash, profile_id, media_id, season, episode,
                    revision_id, key_version, encrypted_state_b64u,
@@ -1923,8 +1989,21 @@ class TeleportLocalCatalogDb(
         val userKey = if (explicitEncryptedB64u == null) keystoreVault.getUserPrivateKey() else null
         val encryptedB64u = try {
             explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
-                val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
-                TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+                val aadV2 = TeleportCrypto.buildWatchProgressAadV2(
+                    userHash = cleanUserHash,
+                    profileId = cleanProfileId,
+                    mediaId = mediaId,
+                    season = season,
+                    episode = episode,
+                    keyVersion = keyVersion.coerceAtLeast(1),
+                    revisionId = revisionId.coerceAtLeast(0L)
+                )
+                TeleportCryptoV2.encryptGcmV2Envelope(
+                    plaintextUtf8 = stateJson,
+                    masterKey32 = userKey,
+                    aadUtf8 = aadV2,
+                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE
+                )
             } else {
                 ""
             }
@@ -1946,7 +2025,7 @@ class TeleportLocalCatalogDb(
             put("duration_sec", durationSec)
             put("updated_at", updatedAt)
         }
-        writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insert("watch_progress", SQLiteDatabase.CONFLICT_REPLACE, cv)
     }
 
     /**
@@ -1987,6 +2066,7 @@ class TeleportLocalCatalogDb(
                 }
                 writableDatabase.update(
                     "watch_progress",
+                    SQLiteDatabase.CONFLICT_NONE,
                     cv,
                     "user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?",
                     arrayOf(cleanUserHash, cleanProfileId, mediaId, season.toString(), episode.toString())
@@ -2004,8 +2084,21 @@ class TeleportLocalCatalogDb(
                 val userKey = if (explicitEncryptedB64u == null) keystoreVault.getUserPrivateKey() else null
                 val encryptedB64u = try {
                     explicitEncryptedB64u ?: if (userKey != null && cleanUserHash != "local_unpaired") {
-                        val aad = TeleportCrypto.buildWatchProgressAad(cleanUserHash, cleanProfileId, mediaId, season, episode, keyVersion)
-                        TeleportCrypto.encryptGcmEnvelope(stateJson, userKey, aad)
+                        val aadV2 = TeleportCrypto.buildWatchProgressAadV2(
+                            userHash = cleanUserHash,
+                            profileId = cleanProfileId,
+                            mediaId = mediaId,
+                            season = season,
+                            episode = episode,
+                            keyVersion = keyVersion.coerceAtLeast(1),
+                            revisionId = syncedRevisionId.coerceAtLeast(0L)
+                        )
+                        TeleportCryptoV2.encryptGcmV2Envelope(
+                            plaintextUtf8 = stateJson,
+                            masterKey32 = userKey,
+                            aadUtf8 = aadV2,
+                            bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE
+                        )
                     } else {
                         ""
                     }
@@ -2026,7 +2119,7 @@ class TeleportLocalCatalogDb(
                     put("duration_sec", syncedDurationSec)
                     put("updated_at", syncedUpdatedAt)
                 }
-                writableDatabase.insertWithOnConflict("watch_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                writableDatabase.insert("watch_progress", SQLiteDatabase.CONFLICT_REPLACE, cv)
                 true
             }
         }
@@ -2042,7 +2135,7 @@ class TeleportLocalCatalogDb(
         return synchronized(dbLock) {
             val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
             val cleanProfileId = profileId.trim().ifEmpty { "default" }
-            readableDatabase.rawQuery(
+            readableDatabase.query(
                 """
                 SELECT position_sec, duration_sec FROM watch_progress
                 WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?

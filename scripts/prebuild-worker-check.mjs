@@ -369,7 +369,7 @@ async function verifyAndAssembleWorker() {
     `[Pre-Build Check] Statische Analyse für ${staticReport.moduleMap.length} Module in worker-modules/ bestanden (0 Fehler, ${staticReport.warnings.length + buildWarnings.length} Warnungen, ${tmaScriptCheck.scriptCount} eingebettete TMA-Skripte verifiziert).`
   );
   console.log(
-    `[Pre-Build Check] Static Asset Offload verifiziert: worker.js ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB -> ${(stats.slimWorkerBytes / 1024).toFixed(1)} KB (-${stats.savedPercent}%) | ${stats.cssFileName} (${(stats.cssBytes / 1024).toFixed(1)} KB, roh ${(stats.cssRawBytes / 1024).toFixed(1)} KB) | ${stats.jsFileName} (${(stats.jsBytes / 1024).toFixed(1)} KB, roh ${(stats.jsRawBytes / 1024).toFixed(1)} KB) | ${stats.adminJsFileName} (${(stats.adminJsBytes / 1024).toFixed(1)} KB, roh ${(stats.adminJsRawBytes / 1024).toFixed(1)} KB).`
+    `[Pre-Build Check] Static Asset Offload verifiziert: worker.js ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB -> ${(stats.slimWorkerBytes / 1024).toFixed(1)} KB (-${stats.savedPercent}%) | ${stats.cssFileName} (${(stats.cssBytes / 1024).toFixed(1)} KB, roh ${(stats.cssRawBytes / 1024).toFixed(1)} KB) | ${stats.jsFileName} (${(stats.jsBytes / 1024).toFixed(1)} KB, roh ${(stats.jsRawBytes / 1024).toFixed(1)} KB) | ${stats.vaultFileName} (${(stats.vaultBytes / 1024).toFixed(1)} KB, roh ${(stats.vaultRawBytes / 1024).toFixed(1)} KB).`
   );
 }
 

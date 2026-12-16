@@ -31,6 +31,9 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
+        val buildTimestampMs = (System.getenv("BUILD_TIMESTAMP_MS")?.trim()?.toLongOrNull()
+            ?: System.currentTimeMillis())
+        buildConfigField("long", "BUILD_TIMESTAMP_MS", "${buildTimestampMs}L")
     }
 
     buildFeatures {
@@ -91,6 +94,9 @@ val media3Version = "1.9.4"
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.sqlite:sqlite-ktx:2.4.0")
+    implementation("net.zetetic:sqlcipher-android:4.6.1")
     implementation("androidx.media3:media3-datasource:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
     implementation("androidx.media3:media3-exoplayer:$media3Version")

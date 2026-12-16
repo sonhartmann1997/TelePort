@@ -1,0 +1,1585 @@
+package com.teleport.app
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.StatFs
+import android.os.storage.StorageManager
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.drinkless.tdlib.TdApi
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.EOFException
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.FileChannel
+import java.security.MessageDigest
+import java.util.Arrays
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Thrown immediately when an 8-KiB Slab Header (`slab_root_hex` / `TPS1` / `slab_id` / fields)
+ * or a 1-MiB Slot Ciphertext Hash fails Verify-before-Decrypt (`docs/CONTRACT.md` §3.1.2).
+ * Callers treat this as a hard integrity fault (0 unverified bytes released; triggers 410 / 4+1-XOR repair).
+ */
+class SlabIntegrityException(
+    val slabId: String,
+    val reasonCode: String,
+    message: String,
+    cause: Throwable? = null
+) : IOException("$reasonCode (slab_id=$slabId): $message", cause)
+
+/**
+ * TelePort V1.4-Final (Phase 0) — Media3 `SlabDataSource` (`docs/CONTRACT.md` §2.1, §2.2, §3.1, §6.1, §6.3).
+ *
+ * Non-negotiable Fire TV (1 GB RAM / 32-Bit) & Cryptographic Invariants:
+ * 1. **Header-First Verification:** Downloads strictly `8.192` B (`offset = 0, limit = 8192`) on first slab
+ *    access and validates `slab_root_hex` + header fields (`magic="TPS1"`, `format_version=0x01`,
+ *    `hash_alg=0x01`, `slot_count=192`, `slot_size=1048576`, `flags=0`, `reserved=0`, `slab_id`) via
+ *    `TeleportCryptoV2.verifySlabHeader8KiB` before decrypting any payload byte.
+ * 2. **Verify-before-Decrypt per 1-MiB Slot (TOCTOU-free):** Streams each `1-MiB` slot via `FileChannel.read()`
+ *    using a reused `256-KiB` direct `ByteBuffer` (zero `mmap` on 32-bit!), hashes the exact ciphertext bytes
+ *    against `header.slot_hashes[s]` in constant time (`MessageDigest.isEqual`), and ONLY then decrypts in-place
+ *    in `256-KiB` slices via Conscrypt `AES/CTR/NoPadding` (never `"BC"`).
+ * 3. **TDLib 4-MiB Range Grid:** Rounds `DownloadFile(fileId, priority = 32, offset, limit)` to `4-MiB` slot
+ *    boundaries (`8192 + (s & ~3) * 1_048_576`) to suppress fine-grained intro/seek fingerprinting.
+ * 4. **Exact `real_total_size` Cap & Off-Heap Key Hygiene:** Rejects truncated/overallocated extents via
+ *    `TeleportCryptoV2.validateSlabExtents`, verifies `key_check_value` before decrypting, stores keys in
+ *    `TeleportCryptoV2.SecretBytes` (zeroized on `release()`), and caps output strictly at `real_total_size`.
+ * 5. **3-Slab Local Storage Window (`<= 576 MiB`):** Checks free space via `StorageManager.getAllocatableBytes()`
+ *    (API 26+, `StatFs` fallback API 24–25; never `File.length()`) and evicts older slabs cleanly.
+ */
+@UnstableApi
+class SlabDataSource(
+    val selectedSource: SlabSourceManifest,
+    private val transport: SlabTransport,
+    maxRetainedSlabs: Int = DEFAULT_MAX_RETAINED_SLABS
+) : BaseDataSource(/* isNetwork = */ true) {
+
+    constructor(
+        context: Context,
+        tdLibManager: TdLibManager,
+        authClient: TeleportAuthClient,
+        source: SlabSourceManifest
+    ) : this(
+        selectedSource = source,
+        transport = TdLibSlabTransport(tdLibManager = tdLibManager, authClient = authClient),
+        maxRetainedSlabs = computeSafeMaxRetainedSlabs(queryAllocatableCacheBytes(context))
+    )
+
+    companion object {
+        const val STREAM_ENC_AES_256_CTR_V2 = "aes-256-ctr-v2"
+        const val DELIVERY_MODE_BOT_BRIDGE = "bot_bridge"
+
+        const val SLAB_HEADER_SIZE_LONG: Long = TeleportCryptoV2.SLAB_HEADER_SIZE.toLong() // 8,192 B
+        const val SLAB_SLOT_SIZE_LONG: Long = TeleportCryptoV2.SLAB_SLOT_SIZE.toLong() // 1,048,576 B (1 MiB)
+        const val SLAB_TOTAL_SIZE_LONG: Long = TeleportCryptoV2.SLAB_TOTAL_SIZE.toLong() // 201,334,784 B
+        const val IO_BUFFER_256_KIB: Int = 256 * 1024 // 262,144 B reused in-place ByteBuffer (zero mmap)
+        const val TDLIB_RANGE_GRID_SLOTS: Int = 4 // 4-MiB TDLib download grid (s & ~3)
+        const val TDLIB_DOWNLOAD_PRIORITY: Int = 32
+        const val DEFAULT_MAX_RETAINED_SLABS: Int = 3 // <= 576 MiB local Fire TV window
+        const val LOW_STORAGE_TWO_SLABS_THRESHOLD_BYTES: Long = 768L * 1024L * 1024L
+        const val CRITICAL_STORAGE_ONE_SLAB_THRESHOLD_BYTES: Long = 384L * 1024L * 1024L
+        const val STALL_WATCHDOG_TIMEOUT_MS: Long = 6_000L
+        const val UPDATE_WAIT_POLL_SLICE_MS: Long = 250L
+        const val MAX_STALL_RETRIES_PER_WAIT: Int = 5
+
+        private val SLOT_HASH_PREFIX_BYTES = "teleport:v1:slot:".toByteArray(Charsets.UTF_8)
+
+        /**
+         * Computes the `4-MiB` TDLib range-grid window (`docs/CONTRACT.md` §3.1.2):
+         * `alignedSlot = slotIndex and 3.inv()` (`s & ~3`)
+         * `alignedOffset = 8192 + alignedSlot * 1_048_576`
+         * `alignedLimit = min(4, 192 - alignedSlot) * 1_048_576`
+         */
+        fun computeAligned4MiBDownloadRange(slotIndex: Int): SlabDownloadRange {
+            require(slotIndex in 0 until TeleportCryptoV2.SLAB_SLOTS_PER_SLAB) {
+                "Invalid slab slotIndex: $slotIndex"
+            }
+            val alignedSlot = slotIndex and (TDLIB_RANGE_GRID_SLOTS - 1).inv()
+            val windowSlots = minOf(
+                TDLIB_RANGE_GRID_SLOTS,
+                TeleportCryptoV2.SLAB_SLOTS_PER_SLAB - alignedSlot
+            )
+            val physicalOffset = SLAB_HEADER_SIZE_LONG + alignedSlot.toLong() * SLAB_SLOT_SIZE_LONG
+            val limitBytes = windowSlots.toLong() * SLAB_SLOT_SIZE_LONG
+            return SlabDownloadRange(
+                alignedSlotStart = alignedSlot,
+                slotCount = windowSlots,
+                physicalOffset = physicalOffset,
+                limitBytes = limitBytes
+            )
+        }
+
+        /**
+         * Queries allocatable bytes in `context.cacheDir` via `StorageManager.getAllocatableBytes()`
+         * (API 26+, `StatFs.availableBytes` fallback on Fire OS 6 API 25) — NEVER `File.length()`.
+         */
+        fun queryAllocatableCacheBytes(context: Context): Long {
+            val cacheDir = context.applicationContext.cacheDir
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val sm = context.applicationContext.getSystemService(StorageManager::class.java)
+                    if (sm != null) {
+                        val uuid = sm.getUuidForPath(cacheDir)
+                        return sm.getAllocatableBytes(uuid)
+                    }
+                } catch (_e: Exception) {
+                    // Fall through to StatFs
+                }
+            }
+            return try {
+                StatFs(cacheDir.absolutePath).availableBytes
+            } catch (_e: Exception) {
+                Long.MAX_VALUE
+            }
+        }
+
+        fun computeSafeMaxRetainedSlabs(allocatableBytes: Long): Int {
+            return when {
+                allocatableBytes < CRITICAL_STORAGE_ONE_SLAB_THRESHOLD_BYTES -> 1
+                allocatableBytes < LOW_STORAGE_TWO_SLABS_THRESHOLD_BYTES -> 2
+                else -> DEFAULT_MAX_RETAINED_SLABS
+            }
+        }
+
+        /**
+         * Parses a decrypted `schema_version: 2` `media_sources` JSON payload (`docs/CONTRACT.md` §2.2).
+         * Strictly rejects missing/invalid `key_check_value`, invalid `extents[]` bounds, or truncation.
+         */
+        fun parseSourcesManifestJson(jsonString: String): List<SlabSourceManifest> {
+            val root = JSONObject(jsonString)
+            val schemaVersion = root.optInt("schema_version", 1)
+            require(schemaVersion == 2) {
+                "SlabDataSource erfordert schema_version == 2 (erhalten: $schemaVersion)."
+            }
+            val arr = root.optJSONArray("sources") ?: JSONArray()
+            val result = ArrayList<SlabSourceManifest>(arr.length())
+            for (i in 0 until arr.length()) {
+                val srcObj = arr.optJSONObject(i) ?: continue
+                if (srcObj.optString("stream_enc", "").trim() == STREAM_ENC_AES_256_CTR_V2) {
+                    result.add(parseSingleSourceObject(srcObj))
+                }
+            }
+            require(result.isNotEmpty()) { "Keine gültigen aes-256-ctr-v2 Quellen in sources[] gefunden." }
+            return result
+        }
+
+        fun parseSingleSourceObject(srcObj: JSONObject): SlabSourceManifest {
+            val sourceId = srcObj.optString("source_id", "").trim()
+            TeleportCryptoV2.requireValidContractId(sourceId, "source_id")
+
+            val streamEnc = srcObj.optString("stream_enc", "").trim()
+            require(streamEnc == STREAM_ENC_AES_256_CTR_V2) {
+                "SlabDataSource unterstützt ausschließlich stream_enc='$STREAM_ENC_AES_256_CTR_V2' (erhalten: '$streamEnc')."
+            }
+
+            val masterKeyB64u = srcObj.optString("media_master_key", "").trim()
+            val saltB64u = srcObj.optString("source_salt", "").trim()
+            val kcvB64u = srcObj.optString("key_check_value", "").trim()
+            val realTotalSize = srcObj.getLong("real_total_size")
+
+            val extentsArr = srcObj.optJSONArray("extents")
+                ?: throw IllegalArgumentException("extents[] fehlt in source_id=$sourceId")
+            val rawExtents = ArrayList<TeleportCryptoV2.SlabExtentDescriptor>(extentsArr.length())
+            for (i in 0 until extentsArr.length()) {
+                val eObj = extentsArr.getJSONObject(i)
+                require(!eObj.has("uri")) {
+                    "Vertragsverletzung (§2.2): extents[$i] darf keine harte 'uri' enthalten."
+                }
+                rawExtents.add(
+                    TeleportCryptoV2.SlabExtentDescriptor(
+                        slabId = eObj.getString("slab_id").trim(),
+                        slabRootHex = eObj.getString("slab_root_hex").trim(),
+                        slotStart = eObj.getInt("slot_start"),
+                        slotCount = eObj.getInt("slot_count")
+                    )
+                )
+            }
+
+            val langsArr = srcObj.optJSONArray("languages")
+            val languages = ArrayList<String>()
+            if (langsArr != null) {
+                for (i in 0 until langsArr.length()) {
+                    val lang = langsArr.optString(i, "").trim()
+                    if (lang.isNotEmpty()) languages.add(lang)
+                }
+            }
+
+            val masterKeyBytes = TeleportCryptoV2.decodeBase64Url(masterKeyB64u)
+            val saltBytes = TeleportCryptoV2.decodeBase64Url(saltB64u)
+            val kcvBytes = TeleportCryptoV2.decodeBase64Url(kcvB64u)
+
+            return SlabSourceManifest.createAndValidate(
+                sourceId = sourceId,
+                zone = srcObj.optString("zone", "eu-central"),
+                accountSlot = srcObj.optInt("account_slot", 1),
+                deliveryMode = srcObj.optString("delivery_mode", DELIVERY_MODE_BOT_BRIDGE),
+                resolution = srcObj.optString("resolution", ""),
+                hdr = srcObj.optString("hdr", ""),
+                codec = srcObj.optString("codec", ""),
+                languages = languages,
+                dcId = srcObj.optInt("dc_id", 2),
+                targetReplicas = srcObj.optInt("target_replicas", 3).coerceIn(1, 5),
+                origMimeType = srcObj.optString("orig_mime_type", "video/x-matroska"),
+                realTotalSize = realTotalSize,
+                mediaMasterKey32 = masterKeyBytes,
+                sourceSalt16 = saltBytes,
+                keyCheckValue16 = kcvBytes,
+                rawExtents = rawExtents
+            )
+        }
+
+        internal fun newConscryptAesCtrCipher(): Cipher {
+            val prov = TeleportCryptoV2.resolveSymmetricProvider()
+            val cipher = if (prov != null) {
+                Cipher.getInstance("AES/CTR/NoPadding", prov)
+            } else {
+                Cipher.getInstance("AES/CTR/NoPadding")
+            }
+            check(cipher.provider.name != "BC") { "Forbidden BouncyCastle provider for AES/CTR/NoPadding" }
+            return cipher
+        }
+
+        internal fun newConscryptSha256(): MessageDigest {
+            val prov = TeleportCryptoV2.resolveSymmetricProvider()
+            val md = if (prov != null) {
+                MessageDigest.getInstance("SHA-256", prov)
+            } else {
+                MessageDigest.getInstance("SHA-256")
+            }
+            check(md.provider.name != "BC") { "Forbidden BouncyCastle provider for SHA-256" }
+            return md
+        }
+
+        internal fun zeroizeDirectBuffer(buf: ByteBuffer) {
+            val dup = buf.duplicate()
+            dup.clear()
+            while (dup.hasRemaining()) {
+                dup.put(0.toByte())
+            }
+        }
+    }
+
+    /**
+     * 4-MiB aligned TDLib download window descriptor.
+     */
+    data class SlabDownloadRange(
+        val alignedSlotStart: Int,
+        val slotCount: Int,
+        val physicalOffset: Long,
+        val limitBytes: Long
+    ) {
+        val physicalEndExclusive: Long get() = physicalOffset + limitBytes
+    }
+
+    /**
+     * Single validated extent inside a `schema_version: 2` `sources[]` entry (no `uri`!).
+     */
+    data class SlabExtentSpec(
+        val extentIndex: Int,
+        val slabId: String,
+        val slabRootHex: String,
+        val slotStart: Int,
+        val slotCount: Int,
+        val logicalStartOffset: Long,
+        val logicalEndExclusive: Long
+    ) {
+        val byteSpan: Long get() = slotCount.toLong() * SLAB_SLOT_SIZE_LONG
+    }
+
+    /**
+     * Memory-safe manifest for an `aes-256-ctr-v2` source (NOT a `data class` — keys never leak in `toString()`).
+     * Holds `media_master_key` strictly off-heap in `TeleportCryptoV2.SecretBytes`.
+     */
+    class SlabSourceManifest private constructor(
+        val sourceId: String,
+        val zone: String,
+        val accountSlot: Int,
+        val deliveryMode: String,
+        val resolution: String,
+        val hdr: String,
+        val codec: String,
+        val languages: List<String>,
+        val dcId: Int,
+        val targetReplicas: Int,
+        val origMimeType: String,
+        val realTotalSize: Long,
+        val mediaMasterKey: TeleportCryptoV2.SecretBytes,
+        val sourceSalt: ByteArray,
+        val keyCheckValue: ByteArray,
+        val extents: List<SlabExtentSpec>
+    ) : AutoCloseable {
+
+        override fun close() {
+            mediaMasterKey.close()
+            Arrays.fill(sourceSalt, 0.toByte())
+            Arrays.fill(keyCheckValue, 0.toByte())
+        }
+
+        override fun toString(): String =
+            "SlabSourceManifest[sourceId=$sourceId, extents=${extents.size}, realTotalSize=$realTotalSize, key=REDACTED]"
+
+        companion object {
+            /**
+             * Validates IDs, `key_check_value` (constant-time), `extents[]` bounds/anti-truncation,
+             * takes ownership of `mediaMasterKey32` into off-heap `SecretBytes` and zeroizes the input array.
+             */
+            fun createAndValidate(
+                sourceId: String,
+                origMimeType: String,
+                realTotalSize: Long,
+                mediaMasterKey32: ByteArray,
+                sourceSalt16: ByteArray,
+                keyCheckValue16: ByteArray,
+                rawExtents: List<TeleportCryptoV2.SlabExtentDescriptor>,
+                zone: String = "eu-central",
+                accountSlot: Int = 1,
+                deliveryMode: String = DELIVERY_MODE_BOT_BRIDGE,
+                resolution: String = "",
+                hdr: String = "",
+                codec: String = "",
+                languages: List<String> = emptyList(),
+                dcId: Int = 2,
+                targetReplicas: Int = 3
+            ): SlabSourceManifest {
+                try {
+                    TeleportCryptoV2.requireValidContractId(sourceId, "source_id")
+                    require(mediaMasterKey32.size == TeleportCryptoV2.RAW_KEY_BYTES) {
+                        "media_master_key muss exakt 32 Bytes lang sein."
+                    }
+                    require(sourceSalt16.size == 16) {
+                        "source_salt muss exakt 16 Bytes lang sein."
+                    }
+                    require(keyCheckValue16.size == 16) {
+                        "key_check_value muss exakt 16 Bytes lang sein."
+                    }
+
+                    // Contract §3.1.1: Verify key_check_value in constant time BEFORE any decryption!
+                    if (!TeleportCryptoV2.verifyKeyCheckValue(mediaMasterKey32, sourceSalt16, keyCheckValue16)) {
+                        throw SecurityException("SLAB_KCV_MISMATCH")
+                    }
+
+                    // Contract §2.2: Anti-Truncation, Bounds, Overlap & Root-Conflict check
+                    TeleportCryptoV2.validateSlabExtents(rawExtents, realTotalSize)
+
+                    val extentSpecs = ArrayList<SlabExtentSpec>(rawExtents.size)
+                    var logicalCursor = 0L
+                    for (idx in rawExtents.indices) {
+                        val ext = rawExtents[idx]
+                        val span = ext.slotCount.toLong() * SLAB_SLOT_SIZE_LONG
+                        val endExcl = logicalCursor + span
+                        extentSpecs.add(
+                            SlabExtentSpec(
+                                extentIndex = idx,
+                                slabId = ext.slabId,
+                                slabRootHex = ext.slabRootHex,
+                                slotStart = ext.slotStart,
+                                slotCount = ext.slotCount,
+                                logicalStartOffset = logicalCursor,
+                                logicalEndExclusive = endExcl
+                            )
+                        )
+                        logicalCursor = endExcl
+                    }
+
+                    val secretKey = TeleportCryptoV2.SecretBytes.takeAndZeroize(mediaMasterKey32)
+                    return SlabSourceManifest(
+                        sourceId = sourceId,
+                        zone = zone,
+                        accountSlot = accountSlot,
+                        deliveryMode = deliveryMode,
+                        resolution = resolution,
+                        hdr = hdr,
+                        codec = codec,
+                        languages = languages.toList(),
+                        dcId = dcId,
+                        targetReplicas = targetReplicas,
+                        origMimeType = origMimeType,
+                        realTotalSize = realTotalSize,
+                        mediaMasterKey = secretKey,
+                        sourceSalt = sourceSalt16.copyOf(),
+                        keyCheckValue = keyCheckValue16.copyOf(),
+                        extents = extentSpecs
+                    )
+                } catch (err: Throwable) {
+                    Arrays.fill(mediaMasterKey32, 0.toByte())
+                    throw err
+                }
+            }
+        }
+    }
+
+    /**
+     * Handle for a resolved slab file managed by a `SlabTransport`.
+     */
+    class ResolvedSlabHandle(
+        val slabId: String,
+        val fileId: Int,
+        val chatId: Long,
+        val localMsgId: Long,
+        @Volatile var localPath: String,
+        @Volatile var expectedSize: Long = SLAB_TOTAL_SIZE_LONG
+    )
+
+    /**
+     * Pluggable transport layer decoupling Media3 `SlabDataSource` verification/decryption
+     * from TDLib/Worker I/O (enables pure-JVM unit tests + production TDLib streaming).
+     */
+    interface SlabTransport {
+        @Throws(IOException::class)
+        fun resolveSlab(slabId: String, forceRefresh: Boolean = false): ResolvedSlabHandle
+
+        /**
+         * Ensures the physical byte range `[physicalOffset, physicalOffset + length)` of `handle`
+         * is downloaded and locally readable on disk (honoring TDLib sparse-file safety).
+         * For payload reads, implementations receive already 4-MiB-aligned ranges.
+         */
+        @Throws(IOException::class)
+        fun ensureRangeDownloaded(
+            handle: ResolvedSlabHandle,
+            physicalOffset: Long,
+            length: Long,
+            priority: Int = TDLIB_DOWNLOAD_PRIORITY
+        ): File
+
+        fun cancelDownload(fileId: Int)
+
+        fun deleteLocalFile(fileId: Int)
+
+        fun isOfflineOrReconnecting(): Boolean = false
+
+        fun release() {}
+    }
+
+    /**
+     * Production TDLib + Cloudflare Worker Bot-Bridge transport (`docs/CONTRACT.md` §3.1.2 & §6.1).
+     *
+     * - Requests delivery strictly via `slab_id` (NEVER raw `(channel_id, msg_id)`!).
+     * - Enforces Hard Sparse-File Rule (`isDownloadingCompleted || [downloadOffset, downloadOffset + downloadedPrefixSize)`).
+     * - Implements `FILE_REFERENCE_EXPIRED` self-heal (`refreshExpiredFileReference`, on 404 drops local
+     *   cache & re-requests with `force_refresh: true`).
+     */
+    class TdLibSlabTransport(
+        private val tdLibManager: TdLibManager,
+        private val authClient: TeleportAuthClient,
+        private val deliveryEndpointPath: String = "/api/v1/stream/request-slab"
+    ) : SlabTransport {
+
+        private class ActiveTdState(
+            val handle: ResolvedSlabHandle,
+            @Volatile var tdFile: TdApi.File,
+            @Volatile var unregisterListener: (() -> Unit)? = null
+        ) {
+            val monitor = Object()
+
+            @Volatile
+            var activeOffset: Long = -1L
+
+            @Volatile
+            var activeLimit: Long = 0L
+
+            @Volatile
+            var isDownloading: Boolean = false
+
+            @Volatile
+            var lastProgressAtMs: Long = System.currentTimeMillis()
+
+            @Volatile
+            var lastObservedPrefix: Long = tdFile.local?.downloadedPrefixSize ?: 0L
+
+            fun onFileUpdate(updated: TdApi.File) {
+                synchronized(monitor) {
+                    val prevPrefix = lastObservedPrefix
+                    val prevOffset = tdFile.local?.downloadOffset ?: 0L
+                    val newPrefix = updated.local?.downloadedPrefixSize ?: 0L
+                    val newOffset = updated.local?.downloadOffset ?: 0L
+                    if (newOffset != prevOffset || updated.local?.isDownloadingCompleted == true || newPrefix > prevPrefix) {
+                        lastProgressAtMs = System.currentTimeMillis()
+                    }
+                    lastObservedPrefix = newPrefix
+                    tdFile = updated
+                    val path = updated.local?.path?.trim().orEmpty()
+                    if (path.isNotEmpty()) {
+                        handle.localPath = path
+                    }
+                    monitor.notifyAll()
+                }
+            }
+        }
+
+        private val statesBySlabId = ConcurrentHashMap<String, ActiveTdState>()
+        private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val released = AtomicBoolean(false)
+
+        override fun isOfflineOrReconnecting(): Boolean = tdLibManager.isOfflineOrReconnecting()
+
+        @Throws(IOException::class)
+        override fun resolveSlab(slabId: String, forceRefresh: Boolean): ResolvedSlabHandle {
+            TeleportCryptoV2.requireValidContractId(slabId, "slab_id")
+            checkNotInterrupted()
+
+            if (!forceRefresh) {
+                statesBySlabId[slabId]?.let { return it.handle }
+            } else {
+                statesBySlabId.remove(slabId)?.let { old ->
+                    old.unregisterListener?.invoke()
+                    old.unregisterListener = null
+                }
+            }
+
+            val ticket = requestSlabFromWorker(slabId, forceRefresh = forceRefresh)
+            val resolved = try {
+                runBlockingInterruptibly {
+                    tdLibManager.resolveChunkByTag(
+                        correlationTag = ticket.correlationTag,
+                        activeBotUsername = ticket.botUsername,
+                        isFreshCopy = forceRefresh || !ticket.reused
+                    )
+                }
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (err: Throwable) {
+                if (!forceRefresh && ticket.reused) {
+                    // Self-heal if Worker returned cached reused=true but local message was evicted -> 1x force_refresh=true
+                    val freshTicket = requestSlabFromWorker(slabId, forceRefresh = true)
+                    runBlockingInterruptibly {
+                        tdLibManager.resolveChunkByTag(
+                            correlationTag = freshTicket.correlationTag,
+                            activeBotUsername = freshTicket.botUsername,
+                            isFreshCopy = true
+                        )
+                    }
+                } else {
+                    throw IOException("Slab '$slabId' konnte nicht über TDLib aufgelöst werden: ${err.message}", err)
+                }
+            }
+
+            val handle = ResolvedSlabHandle(
+                slabId = slabId,
+                fileId = resolved.file.id,
+                chatId = resolved.chatId,
+                localMsgId = resolved.localMsgId,
+                localPath = resolved.file.local?.path?.trim().orEmpty(),
+                expectedSize = SLAB_TOTAL_SIZE_LONG
+            )
+            val state = ActiveTdState(handle = handle, tdFile = resolved.file)
+            state.unregisterListener = tdLibManager.registerFileProgressListener(resolved.file.id) { updated ->
+                state.onFileUpdate(updated)
+            }
+            statesBySlabId[slabId] = state
+            return handle
+        }
+
+        @Throws(IOException::class)
+        override fun ensureRangeDownloaded(
+            handle: ResolvedSlabHandle,
+            physicalOffset: Long,
+            length: Long,
+            priority: Int
+        ): File {
+            require(physicalOffset >= 0L && length > 0L && physicalOffset + length <= SLAB_TOTAL_SIZE_LONG) {
+                "Slab download range out of bounds: offset=$physicalOffset, length=$length"
+            }
+            checkNotInterrupted()
+
+            var state = statesBySlabId[handle.slabId]
+                ?: throw IOException("Unbekannter Slab-Status für slab_id=${handle.slabId}")
+
+            // Fast path: range already downloaded and file exists on disk
+            if (isRangeLocallyAvailable(state.tdFile, physicalOffset, length)) {
+                val f = File(state.tdFile.local?.path.orEmpty())
+                if (f.exists()) return f
+            }
+
+            startOrSlideTdDownload(state, physicalOffset, length, priority)
+
+            var stallRetries = 0
+            while (true) {
+                checkNotInterrupted()
+
+                tdLibManager.getLatestFileState(state.tdFile.id)?.let { latest ->
+                    state.onFileUpdate(latest)
+                }
+
+                if (isRangeLocallyAvailable(state.tdFile, physicalOffset, length)) {
+                    val localPath = state.tdFile.local?.path?.trim().orEmpty()
+                    val file = File(localPath)
+                    if (localPath.isNotEmpty() && file.exists()) {
+                        return file
+                    }
+                    // CacheDir eviction recovery: cancel, delete stale file, renew ref or redeliver
+                    state = recoverAfterCacheEviction(state, physicalOffset, length, priority)
+                    continue
+                }
+
+                val now = System.currentTimeMillis()
+                val stalledMs = now - state.lastProgressAtMs
+                if (stalledMs >= STALL_WATCHDOG_TIMEOUT_MS) {
+                    if (tdLibManager.isOfflineOrReconnecting()) {
+                        throw NetworkOfflineException("Netzwerkverbindung unterbrochen beim Laden von Slab ${handle.slabId}.")
+                    }
+                    stallRetries++
+                    if (stallRetries > MAX_STALL_RETRIES_PER_WAIT) {
+                        throw IOException(
+                            "TDLib Download-Stall für Slab ${handle.slabId} bei Offset=$physicalOffset (len=$length)."
+                        )
+                    }
+                    state = retryAfterStallOrExpiredRef(state, physicalOffset, length, priority)
+                    continue
+                }
+
+                synchronized(state.monitor) {
+                    if (!isRangeLocallyAvailable(state.tdFile, physicalOffset, length)) {
+                        try {
+                            state.monitor.wait(UPDATE_WAIT_POLL_SLICE_MS)
+                        } catch (ie: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw InterruptedIOException("Slab-Download durch Seek/Release unterbrochen").apply {
+                                initCause(ie)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun isRangeLocallyAvailable(tdFile: TdApi.File?, offset: Long, length: Long): Boolean {
+            if (tdFile == null) return false
+            val local = tdFile.local ?: return false
+            if (local.path.isNullOrBlank()) return false
+            if (local.isDownloadingCompleted) return true
+            val dlStart = local.downloadOffset
+            val dlEnd = dlStart + local.downloadedPrefixSize
+            return offset >= dlStart && (offset + length) <= dlEnd
+        }
+
+        private fun startOrSlideTdDownload(
+            state: ActiveTdState,
+            offset: Long,
+            limit: Long,
+            priority: Int
+        ) {
+            val needCancel = state.isDownloading &&
+                (state.activeOffset != offset || state.activeLimit < limit)
+            if (needCancel) {
+                cancelDownload(state.tdFile.id)
+                state.isDownloading = false
+            }
+
+            try {
+                state.activeOffset = offset
+                state.activeLimit = limit
+                state.isDownloading = true
+                state.lastProgressAtMs = System.currentTimeMillis()
+                val started = runBlockingInterruptibly {
+                    tdLibManager.downloadFileRange(
+                        fileId = state.tdFile.id,
+                        priority = priority,
+                        offset = offset,
+                        limit = limit,
+                        synchronous = false
+                    )
+                }
+                state.onFileUpdate(started)
+            } catch (interrupted: InterruptedIOException) {
+                state.isDownloading = false
+                throw interrupted
+            } catch (err: Throwable) {
+                state.isDownloading = false
+                if (isFileReferenceExpiredError(err)) {
+                    val refreshedState = healExpiredFileReference(state)
+                    refreshedState.activeOffset = offset
+                    refreshedState.activeLimit = limit
+                    refreshedState.isDownloading = true
+                    refreshedState.lastProgressAtMs = System.currentTimeMillis()
+                    val started = runBlockingInterruptibly {
+                        tdLibManager.downloadFileRange(
+                            fileId = refreshedState.tdFile.id,
+                            priority = priority,
+                            offset = offset,
+                            limit = limit,
+                            synchronous = false
+                        )
+                    }
+                    refreshedState.onFileUpdate(started)
+                    return
+                }
+                throw IOException("TDLib DownloadFile fehlgeschlagen für Slab ${state.handle.slabId}: ${err.message}", err)
+            }
+        }
+
+        /**
+         * Contract §6.1.3 `FILE_REFERENCE_EXPIRED` Self-Heal:
+         * 1. Call `GetMessage(chatId, localMsgId)` via `refreshExpiredFileReference`.
+         * 2. On `404` / message not found -> discard local cache & call delivery endpoint with `force_refresh: true`.
+         */
+        private fun healExpiredFileReference(state: ActiveTdState): ActiveTdState {
+            return try {
+                val freshFile = runBlockingInterruptibly {
+                    tdLibManager.refreshExpiredFileReference(state.handle.chatId, state.handle.localMsgId)
+                }
+                state.unregisterListener?.invoke()
+                state.tdFile = freshFile
+                state.handle.localPath = freshFile.local?.path?.trim().orEmpty()
+                state.unregisterListener = tdLibManager.registerFileProgressListener(freshFile.id) { updated ->
+                    state.onFileUpdate(updated)
+                }
+                state
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (_err: Throwable) {
+                // Local message missing (404) or unrecoverable -> force_refresh: true via Worker!
+                resolveSlab(state.handle.slabId, forceRefresh = true)
+                statesBySlabId[state.handle.slabId]
+                    ?: throw IOException("Re-Delivery mit force_refresh=true fehlgeschlagen für Slab ${state.handle.slabId}")
+            }
+        }
+
+        private fun recoverAfterCacheEviction(
+            state: ActiveTdState,
+            offset: Long,
+            limit: Long,
+            priority: Int
+        ): ActiveTdState {
+            cancelDownload(state.tdFile.id)
+            deleteLocalFile(state.tdFile.id)
+            val refreshed = healExpiredFileReference(state)
+            startOrSlideTdDownload(refreshed, offset, limit, priority)
+            return refreshed
+        }
+
+        private fun retryAfterStallOrExpiredRef(
+            state: ActiveTdState,
+            offset: Long,
+            limit: Long,
+            priority: Int
+        ): ActiveTdState {
+            cancelDownload(state.tdFile.id)
+            state.isDownloading = false
+            val refreshed = try {
+                val freshFile = runBlockingInterruptibly {
+                    tdLibManager.refreshExpiredFileReference(state.handle.chatId, state.handle.localMsgId)
+                }
+                state.onFileUpdate(freshFile)
+                state
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (err: Throwable) {
+                if (TdLibManager.isMessageNotFoundError(err)) {
+                    resolveSlab(state.handle.slabId, forceRefresh = true)
+                    statesBySlabId[state.handle.slabId] ?: state
+                } else {
+                    state
+                }
+            }
+            startOrSlideTdDownload(refreshed, offset, limit, priority)
+            return refreshed
+        }
+
+        private fun isFileReferenceExpiredError(err: Throwable?): Boolean {
+            val upper = (err?.message ?: "").uppercase(Locale.ROOT)
+            return upper.contains("FILE_REFERENCE") ||
+                upper.contains("FILE REFERENCE") ||
+                upper.contains("EXPIRED")
+        }
+
+        @Throws(IOException::class)
+        private fun requestSlabFromWorker(
+            slabId: String,
+            forceRefresh: Boolean
+        ): AesCtrMultiChunkDataSource.ChunkDeliveryTicket {
+            val targetTgUserId = runBlockingInterruptibly {
+                tdLibManager.ensureLoggedInTgUserId()
+            }
+            val payload = JSONObject().apply {
+                put("slab_id", slabId)
+                put("target_chat_id", targetTgUserId.toString())
+                if (forceRefresh) {
+                    put("force_refresh", true)
+                }
+            }
+
+            var deliveryTargetSynced = false
+            var rateLimitRetries = 0
+            val maxRateLimitRetries = 3
+
+            while (true) {
+                checkNotInterrupted()
+                val response = runBlockingInterruptibly {
+                    authClient.executeAuthenticatedRequestWithAutoRetry(
+                        method = "POST",
+                        path = deliveryEndpointPath,
+                        bodyJson = payload.toString()
+                    )
+                }
+                val parsed = response.json ?: try {
+                    val t = response.bodyText.trim()
+                    if (t.startsWith("{")) JSONObject(t) else null
+                } catch (_e: Exception) {
+                    null
+                }
+                val errorCode = parsed?.optString("error", "")?.trim().orEmpty()
+
+                if (response.statusCode == 403 && errorCode == "TARGET_CHAT_MISMATCH" && !deliveryTargetSynced && targetTgUserId > 0L) {
+                    deliveryTargetSynced = true
+                    val reg = runBlockingInterruptibly {
+                        authClient.registerSelfDeliveryTarget(tgUserId = targetTgUserId)
+                    }
+                    if (reg.isSuccessful) continue
+                }
+
+                if ((response.statusCode == 429 || errorCode == "RATE_LIMITED") && rateLimitRetries < maxRateLimitRetries) {
+                    rateLimitRetries++
+                    val retryMs = (parsed?.optLong("retry_after_ms", 1250L) ?: 1250L).coerceIn(300L, 10_000L) + 50L
+                    runBlockingInterruptibly { delay(retryMs) }
+                    continue
+                }
+
+                if (response.statusCode == 410 || errorCode == "CHUNK_SOURCE_MISSING") {
+                    throw ChunkSourceMissingException(
+                        "CHUNK_SOURCE_MISSING (HTTP ${response.statusCode}) für slab_id=$slabId: ${response.bodyText}"
+                    )
+                }
+
+                if (errorCode == "BOT_CHAT_NOT_STARTED") {
+                    val botUser = parsed?.optString("bot_username", "")?.trim().orEmpty()
+                        .ifEmpty { tdLibManager.getCachedBotUsername() }
+                    val cleanUser = botUser.removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
+                    val startUrl = if (cleanUser.isNotEmpty()) "https://t.me/$cleanUser?start=play" else ""
+                    throw BotChatNotStartedException(
+                        botStartUrl = startUrl,
+                        botUsername = cleanUser,
+                        message = "Bot-Chat noch nicht gestartet (403 Forbidden)."
+                    )
+                }
+
+                if (!response.isSuccessful || parsed == null) {
+                    throw IOException("POST $deliveryEndpointPath HTTP ${response.statusCode}: ${response.bodyText}")
+                }
+
+                val tag = parsed.optString("correlation_tag", "").trim()
+                if (!tag.startsWith("tp:")) {
+                    throw IOException("Ungültiger correlation_tag für slab_id=$slabId: ${response.bodyText}")
+                }
+                val botUsername = if (parsed.isNull("bot_username")) {
+                    null
+                } else {
+                    parsed.optString("bot_username", "").trim().ifEmpty { null }
+                }
+                if (!botUsername.isNullOrBlank()) {
+                    tdLibManager.notifyActiveBotUsername(botUsername)
+                }
+                return AesCtrMultiChunkDataSource.ChunkDeliveryTicket(
+                    correlationTag = tag,
+                    botUsername = botUsername,
+                    reused = parsed.optBoolean("reused", false)
+                )
+            }
+        }
+
+        override fun cancelDownload(fileId: Int) {
+            if (fileId == 0) return
+            val wasInterrupted = Thread.interrupted()
+            try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(2_000L) {
+                        tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                    }
+                }
+            } catch (_e: Exception) {
+            } finally {
+                if (wasInterrupted) Thread.currentThread().interrupt()
+            }
+        }
+
+        override fun deleteLocalFile(fileId: Int) {
+            if (fileId == 0) return
+            cleanupScope.launch {
+                tdLibManager.cancelDownloadFile(fileId, onlyIfPending = false)
+                tdLibManager.deleteTdFile(fileId)
+            }
+        }
+
+        override fun release() {
+            if (!released.compareAndSet(false, true)) return
+            val snapshot = statesBySlabId.values.toList()
+            statesBySlabId.clear()
+            for (st in snapshot) {
+                st.unregisterListener?.invoke()
+                st.unregisterListener = null
+                synchronized(st.monitor) { st.monitor.notifyAll() }
+                if (st.isDownloading) {
+                    cancelDownload(st.tdFile.id)
+                }
+            }
+            cleanupScope.cancel()
+        }
+
+        @Throws(InterruptedIOException::class)
+        private fun checkNotInterrupted() {
+            if (released.get() || Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("SlabTransport operation interrupted")
+            }
+        }
+
+        @Throws(InterruptedIOException::class)
+        private fun <T> runBlockingInterruptibly(block: suspend CoroutineScope.() -> T): T {
+            checkNotInterrupted()
+            return try {
+                runBlocking(Dispatchers.IO, block)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("TDLib call interrupted during seek").apply { initCause(ie) }
+            } catch (iio: InterruptedIOException) {
+                Thread.currentThread().interrupt()
+                throw iio
+            }
+        }
+    }
+
+    /**
+     * Pure-JVM Verify-before-Decrypt streaming engine shared by `SlabDataSource` and JVM JUnit tests.
+     * Contains ZERO Android framework calls (`Uri`, `Context`, `org.json`).
+     */
+    class SlabVerifyDecryptReader(
+        val source: SlabSourceManifest,
+        private val transport: SlabTransport,
+        private val maxRetainedSlabs: Int = DEFAULT_MAX_RETAINED_SLABS
+    ) : AutoCloseable {
+
+        private class VerifiedSlabSession(
+            val slabId: String,
+            val slabIdBytes: ByteArray,
+            val slabRootHex: String,
+            val handle: ResolvedSlabHandle,
+            var verifiedSlotHashes: List<ByteArray>? = null,
+            var randomAccessFile: RandomAccessFile? = null,
+            var fileChannel: FileChannel? = null,
+            var openedPath: String? = null
+        ) {
+            fun closeChannelQuietly() {
+                try {
+                    fileChannel?.close()
+                } catch (_e: Exception) {
+                } finally {
+                    fileChannel = null
+                }
+                try {
+                    randomAccessFile?.close()
+                } catch (_e: Exception) {
+                } finally {
+                    randomAccessFile = null
+                    openedPath = null
+                }
+            }
+        }
+
+        // Derived AES-256-CTR v2 key material held strictly off-heap in SecretBytes (zeroized on release())
+        private val encKeySecret: TeleportCryptoV2.SecretBytes
+        private val streamIvSecret: TeleportCryptoV2.SecretBytes
+
+        // Reused Conscrypt crypto instances (never "BC")
+        private val aesCtrCipher: Cipher = newConscryptAesCtrCipher()
+        private val slotSha256: MessageDigest = newConscryptSha256()
+
+        // Reused 256-KiB direct ByteBuffer for FileChannel.read() AND in-place Cipher.update (ZERO mmap!)
+        private val ioBuffer256KiB: ByteBuffer = ByteBuffer.allocateDirect(IO_BUFFER_256_KIB)
+
+        // Off-heap 1-MiB buffer for TOCTOU-free Verify-before-Decrypt of the active slot
+        private val verifiedSlotBuffer1MiB: ByteBuffer = ByteBuffer.allocateDirect(TeleportCryptoV2.SLAB_SLOT_SIZE)
+
+        // Currently cached verified & decrypted slot coordinates
+        private var cachedSlotSlabId: String? = null
+        private var cachedSlotPhysicalIndex: Int = -1
+        private var cachedSlotLogicalStart: Long = -1L
+        private var cachedSlotValidLength: Int = 0
+
+        // Open verified slab sessions with bounded LRU eviction (<= 3 slabs / <= 576 MiB)
+        private val slabSessions = LinkedHashMap<String, VerifiedSlabSession>(8, 0.75f, true)
+        private val ioLock = Any()
+        private val isReleased = AtomicBoolean(false)
+
+        // Active Media3 DataSpec cursor state
+        var currentLogicalPosition: Long = 0L
+            private set
+        var bytesRemaining: Long = 0L
+            private set
+
+        init {
+            require(maxRetainedSlabs >= 1) { "maxRetainedSlabs must be >= 1" }
+            val masterKeyCopy = source.mediaMasterKey.copyOut()
+            var mat: TeleportCryptoV2.MediaCtrV2Material? = null
+            try {
+                if (!TeleportCryptoV2.verifyKeyCheckValue(masterKeyCopy, source.sourceSalt, source.keyCheckValue)) {
+                    throw SecurityException("SLAB_KCV_MISMATCH")
+                }
+                mat = TeleportCryptoV2.deriveMediaCtrV2Material(masterKeyCopy, source.sourceSalt)
+                encKeySecret = TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.encKey)
+                streamIvSecret = TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.streamIv)
+            } finally {
+                Arrays.fill(masterKeyCopy, 0.toByte())
+                mat?.let {
+                    Arrays.fill(it.nonce8, 0.toByte())
+                    Arrays.fill(it.keyCheckValue, 0.toByte())
+                }
+            }
+        }
+
+        /**
+         * Opens a logical byte range `[position, position + length)` capped strictly at `source.realTotalSize`.
+         * Immediately verifies the 8-KiB header of the starting slab when `bytesRemaining > 0`.
+         */
+        @Throws(IOException::class)
+        fun openRange(position: Long, length: Long): Long = synchronized(ioLock) {
+            checkNotInterrupted()
+            val realTotal = source.realTotalSize
+            if (position < 0L || position > realTotal) {
+                throw IndexOutOfBoundsException("Read position $position out of range [0, $realTotal]")
+            }
+            if (length != C.LENGTH_UNSET.toLong() && length < 0L) {
+                throw IllegalArgumentException("Negative requested length: $length")
+            }
+
+            currentLogicalPosition = position
+            val available = realTotal - position
+            bytesRemaining = if (length != C.LENGTH_UNSET.toLong()) {
+                minOf(length, available)
+            } else {
+                available
+            }
+
+            if (bytesRemaining > 0L) {
+                val startExtent = findExtentByLogicalOffset(position)
+                ensureSlabHeaderVerified(startExtent)
+            }
+            bytesRemaining
+        }
+
+        /**
+         * Reads up to `length` verified & decrypted plaintext bytes into `buffer[offset .. offset + length)`.
+         * Strictly terminates with `C.RESULT_END_OF_INPUT` at `bytesRemaining == 0` / `real_total_size`.
+         */
+        @Throws(IOException::class)
+        fun readBytes(buffer: ByteArray, offset: Int, length: Int): Int = synchronized(ioLock) {
+            if (length == 0) return 0
+            if (bytesRemaining <= 0L || currentLogicalPosition >= source.realTotalSize) {
+                return C.RESULT_END_OF_INPUT
+            }
+            checkNotInterrupted()
+
+            val extent = findExtentByLogicalOffset(currentLogicalPosition)
+            val offsetInExtent = currentLogicalPosition - extent.logicalStartOffset
+            val relativeSlot = (offsetInExtent / SLAB_SLOT_SIZE_LONG).toInt()
+            val physicalSlotIndex = extent.slotStart + relativeSlot
+            val offsetInSlot = (offsetInExtent % SLAB_SLOT_SIZE_LONG).toInt()
+
+            ensureSlotVerifiedAndDecrypted(extent, physicalSlotIndex)
+
+            val availableInSlot = cachedSlotValidLength - offsetInSlot
+            if (availableInSlot <= 0) {
+                bytesRemaining = 0L
+                return C.RESULT_END_OF_INPUT
+            }
+
+            val toCopy = minOf(
+                length.toLong(),
+                bytesRemaining,
+                availableInSlot.toLong()
+            ).toInt()
+            if (toCopy <= 0) {
+                return C.RESULT_END_OF_INPUT
+            }
+
+            val view = verifiedSlotBuffer1MiB.duplicate()
+            view.position(offsetInSlot)
+            view.limit(offsetInSlot + toCopy)
+            view.get(buffer, offset, toCopy)
+
+            currentLogicalPosition += toCopy.toLong()
+            bytesRemaining -= toCopy.toLong()
+            toCopy
+        }
+
+        /**
+         * Cancels in-flight downloads for open slab sessions on Media3 `close()` without losing
+         * already-verified slab headers for rapid D-Pad seeks inside the same playback session.
+         */
+        fun closeRange() = synchronized(ioLock) {
+            bytesRemaining = 0L
+            for (session in slabSessions.values) {
+                transport.cancelDownload(session.handle.fileId)
+            }
+        }
+
+        /**
+         * Full teardown: closes all FileChannels, cancels active downloads, zeroizes off-heap
+         * buffers and derived key material (`SecretBytes`), and releases transport resources.
+         */
+        override fun close() = release()
+
+        fun release() {
+            if (!isReleased.compareAndSet(false, true)) return
+            synchronized(ioLock) {
+                bytesRemaining = 0L
+                cachedSlotSlabId = null
+                cachedSlotPhysicalIndex = -1
+                cachedSlotLogicalStart = -1L
+                cachedSlotValidLength = 0
+
+                val sessions = slabSessions.values.toList()
+                slabSessions.clear()
+                for (session in sessions) {
+                    session.closeChannelQuietly()
+                    transport.cancelDownload(session.handle.fileId)
+                }
+
+                zeroizeDirectBuffer(ioBuffer256KiB)
+                zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
+                encKeySecret.close()
+                streamIvSecret.close()
+                transport.release()
+            }
+        }
+
+        fun findExtentByLogicalOffset(logicalOffset: Long): SlabExtentSpec {
+            var low = 0
+            var high = source.extents.size - 1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                val ext = source.extents[mid]
+                when {
+                    logicalOffset < ext.logicalStartOffset -> high = mid - 1
+                    logicalOffset >= ext.logicalEndExclusive -> low = mid + 1
+                    else -> return ext
+                }
+            }
+            throw IndexOutOfBoundsException("Kein Extent für logicalOffset=$logicalOffset gefunden.")
+        }
+
+        /**
+         * Header-First Verification (`docs/CONTRACT.md` §3.1.2):
+         * Downloads `[0, 8192)`, reads via `FileChannel.read()` + reused `256-KiB` `ByteBuffer`,
+         * and validates `slab_root_hex` + header fields (`magic="TPS1"`, `slot_count=192`, `slab_id`, etc.).
+         */
+        @Throws(IOException::class)
+        private fun ensureSlabHeaderVerified(extent: SlabExtentSpec): VerifiedSlabSession {
+            val existing = slabSessions[extent.slabId]
+            if (existing != null && existing.verifiedSlotHashes != null) {
+                return existing
+            }
+
+            val handle = existing?.handle ?: transport.resolveSlab(extent.slabId, forceRefresh = false)
+            val session = existing ?: VerifiedSlabSession(
+                slabId = extent.slabId,
+                slabIdBytes = TeleportCryptoV2.hexToBytes(extent.slabId),
+                slabRootHex = extent.slabRootHex,
+                handle = handle
+            ).also {
+                slabSessions[extent.slabId] = it
+                evictExcessSlabsIfNeeded(protectedSlabId = extent.slabId)
+            }
+
+            val localFile = transport.ensureRangeDownloaded(
+                handle = session.handle,
+                physicalOffset = 0L,
+                length = SLAB_HEADER_SIZE_LONG,
+                priority = TDLIB_DOWNLOAD_PRIORITY
+            )
+            val channel = ensureOpenFileChannel(session, localFile)
+
+            val headerBytes = ByteArray(TeleportCryptoV2.SLAB_HEADER_SIZE)
+            readExactIntoIoBuffer(channel, 0L, TeleportCryptoV2.SLAB_HEADER_SIZE)
+            ioBuffer256KiB.flip()
+            ioBuffer256KiB.get(headerBytes)
+
+            val verifiedHashes = try {
+                TeleportCryptoV2.verifySlabHeader8KiB(
+                    header8KiB = headerBytes,
+                    expectedSlabIdHex = extent.slabId,
+                    expectedSlabRootHex = extent.slabRootHex
+                )
+            } catch (secErr: SecurityException) {
+                evictCorruptSlab(extent.slabId)
+                throw SlabIntegrityException(
+                    slabId = extent.slabId,
+                    reasonCode = secErr.message ?: "SLAB_HEADER_INVALID",
+                    message = "8-KiB Slab-Header-Verifikation fehlgeschlagen.",
+                    cause = secErr
+                )
+            }
+
+            session.verifiedSlotHashes = verifiedHashes
+            return session
+        }
+
+        /**
+         * Strict Verify-before-Decrypt per `1-MiB` slot (`docs/CONTRACT.md` §3.1.2 & §3.1.3):
+         * 1. Rounds TDLib download to `4-MiB` range grid (`8192 + (s & ~3) * 1 MiB`).
+         * 2. Pass 1: Reads `4 × 256 KiB` via `FileChannel.read(ioBuffer256KiB)` (zero `mmap`),
+         *    updates SHA-256 and copies verified ciphertext into off-heap `verifiedSlotBuffer1MiB`.
+         *    Checks `slot_hashes[s]` in constant time (`MessageDigest.isEqual`).
+         * 3. Pass 2 (ONLY if hash matched!): Decrypts `validBytesInSlot` in `<= 256-KiB` blocks
+         *    in-place inside `ioBuffer256KiB` (`cipher.update(ioBuffer256KiB, ioBuffer256KiB.duplicate())`)
+         *    using Conscrypt `AES/CTR/NoPadding` and zeroizes trailing CTR-padding bytes.
+         */
+        @Throws(IOException::class)
+        private fun ensureSlotVerifiedAndDecrypted(
+            extent: SlabExtentSpec,
+            physicalSlotIndex: Int
+        ) {
+            if (cachedSlotSlabId == extent.slabId && cachedSlotPhysicalIndex == physicalSlotIndex) {
+                return
+            }
+
+            val session = ensureSlabHeaderVerified(extent)
+            val expectedSlotHash = session.verifiedSlotHashes!![physicalSlotIndex]
+
+            // 1. Round TDLib download to 4-MiB range grid (s & ~3)
+            val gridRange = computeAligned4MiBDownloadRange(physicalSlotIndex)
+            val localFile = transport.ensureRangeDownloaded(
+                handle = session.handle,
+                physicalOffset = gridRange.physicalOffset,
+                length = gridRange.limitBytes,
+                priority = TDLIB_DOWNLOAD_PRIORITY
+            )
+            val channel = ensureOpenFileChannel(session, localFile)
+
+            // 2. Pass 1 (Verify — 4 × 256 KiB via reused direct ByteBuffer, ZERO mmap, TOCTOU-free)
+            val slotPhysicalStart = SLAB_HEADER_SIZE_LONG + physicalSlotIndex.toLong() * SLAB_SLOT_SIZE_LONG
+            slotSha256.reset()
+            slotSha256.update(SLOT_HASH_PREFIX_BYTES)
+            slotSha256.update(session.slabIdBytes)
+            slotSha256.update(((physicalSlotIndex ushr 8) and 0xFF).toByte())
+            slotSha256.update((physicalSlotIndex and 0xFF).toByte())
+
+            verifiedSlotBuffer1MiB.clear()
+            var subOffset = 0
+            while (subOffset < TeleportCryptoV2.SLAB_SLOT_SIZE) {
+                checkNotInterrupted()
+                val sliceLen = minOf(IO_BUFFER_256_KIB, TeleportCryptoV2.SLAB_SLOT_SIZE - subOffset)
+                readExactIntoIoBuffer(channel, slotPhysicalStart + subOffset.toLong(), sliceLen)
+                ioBuffer256KiB.flip()
+                // Hash directly from off-heap 256-KiB ByteBuffer (0 heap copies)
+                slotSha256.update(ioBuffer256KiB.duplicate())
+                // Store exact hashed ciphertext bytes in off-heap 1-MiB buffer
+                verifiedSlotBuffer1MiB.put(ioBuffer256KiB)
+                subOffset += sliceLen
+            }
+
+            val computedSlotHash = slotSha256.digest()
+            if (!TeleportCryptoV2.constantTimeEquals(computedSlotHash, expectedSlotHash)) {
+                zeroizeDirectBuffer(ioBuffer256KiB)
+                zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
+                invalidateCachedSlot()
+                evictCorruptSlab(extent.slabId)
+                throw SlabIntegrityException(
+                    slabId = extent.slabId,
+                    reasonCode = "SLAB_SLOT_HASH_MISMATCH",
+                    message = "1-MiB Slot-Hash-Mismatch bei physicalSlot=$physicalSlotIndex (Verify-before-Decrypt abgebrochen)."
+                )
+            }
+
+            // 3. Pass 2 (In-Place Decrypt via reused 256-KiB direct ByteBuffer, capped at real_total_size)
+            val slotLogicalStart = extent.logicalStartOffset +
+                (physicalSlotIndex - extent.slotStart).toLong() * SLAB_SLOT_SIZE_LONG
+            val validBytesInSlot = minOf(
+                SLAB_SLOT_SIZE_LONG,
+                maxOf(0L, source.realTotalSize - slotLogicalStart)
+            ).toInt()
+
+            val encKeyBytes = encKeySecret.copyOut()
+            val streamIvBytes = streamIvSecret.copyOut()
+            try {
+                // slotLogicalStart is always an exact multiple of 1 MiB (divisible by 16 -> intraBlockSkip == 0)
+                val seekParams = TeleportCryptoV2.computeCtrSeekParams(streamIvBytes, slotLogicalStart)
+                check(seekParams.intraBlockSkip == 0) {
+                    "Slot logical start must be 16-byte aligned: $slotLogicalStart"
+                }
+                aesCtrCipher.init(
+                    Cipher.DECRYPT_MODE,
+                    SecretKeySpec(encKeyBytes, "AES"),
+                    IvParameterSpec(seekParams.counterBlock)
+                )
+            } finally {
+                Arrays.fill(encKeyBytes, 0.toByte())
+                Arrays.fill(streamIvBytes, 0.toByte())
+            }
+
+            var decPos = 0
+            while (decPos < validBytesInSlot) {
+                checkNotInterrupted()
+                val chunkLen = minOf(IO_BUFFER_256_KIB, validBytesInSlot - decPos)
+
+                val ctSlice = verifiedSlotBuffer1MiB.duplicate()
+                ctSlice.position(decPos)
+                ctSlice.limit(decPos + chunkLen)
+
+                ioBuffer256KiB.clear()
+                ioBuffer256KiB.limit(chunkLen)
+                ioBuffer256KiB.put(ctSlice)
+                ioBuffer256KiB.flip()
+
+                // True in-place decryption in the reused 256-KiB direct ByteBuffer using duplicate() view
+                val inPlaceOutView = ioBuffer256KiB.duplicate()
+                val isLastSlice = (decPos + chunkLen) >= validBytesInSlot
+                val produced = if (isLastSlice) {
+                    aesCtrCipher.doFinal(ioBuffer256KiB, inPlaceOutView)
+                } else {
+                    aesCtrCipher.update(ioBuffer256KiB, inPlaceOutView)
+                }
+                if (produced != chunkLen) {
+                    throw IOException("Unexpected AES-CTR in-place output length: $produced != $chunkLen")
+                }
+
+                inPlaceOutView.flip()
+                val ptDest = verifiedSlotBuffer1MiB.duplicate()
+                ptDest.position(decPos)
+                ptDest.limit(decPos + chunkLen)
+                ptDest.put(inPlaceOutView)
+
+                decPos += chunkLen
+            }
+
+            // Zeroize any trailing CTR-padding bytes past real_total_size in the final slot + scratch buffer
+            if (validBytesInSlot < TeleportCryptoV2.SLAB_SLOT_SIZE) {
+                val padTail = verifiedSlotBuffer1MiB.duplicate()
+                padTail.position(validBytesInSlot)
+                padTail.limit(TeleportCryptoV2.SLAB_SLOT_SIZE)
+                while (padTail.hasRemaining()) {
+                    padTail.put(0.toByte())
+                }
+            }
+            zeroizeDirectBuffer(ioBuffer256KiB)
+
+            cachedSlotSlabId = extent.slabId
+            cachedSlotPhysicalIndex = physicalSlotIndex
+            cachedSlotLogicalStart = slotLogicalStart
+            cachedSlotValidLength = validBytesInSlot
+        }
+
+        @Throws(IOException::class)
+        private fun readExactIntoIoBuffer(
+            channel: FileChannel,
+            fileOffset: Long,
+            byteCount: Int
+        ) {
+            require(byteCount in 1..IO_BUFFER_256_KIB) {
+                "Invalid readExactIntoIoBuffer size: $byteCount"
+            }
+            ioBuffer256KiB.clear()
+            ioBuffer256KiB.limit(byteCount)
+            var totalRead = 0
+            while (totalRead < byteCount) {
+                val n = try {
+                    channel.read(ioBuffer256KiB, fileOffset + totalRead.toLong())
+                } catch (cbi: ClosedByInterruptException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("FileChannel.read interrupted during seek").apply { initCause(cbi) }
+                } catch (cc: ClosedChannelException) {
+                    throw IOException("Slab FileChannel wurde unerwartet geschlossen", cc)
+                }
+                if (n < 0) {
+                    throw EOFException(
+                        "Unerwartetes Dateiende beim Lesen von Slab bei Offset=${fileOffset + totalRead} (erwartet $byteCount B)."
+                    )
+                }
+                if (n == 0) {
+                    throw EOFException("0 Bytes von FileChannel gelesen bei Offset=${fileOffset + totalRead}.")
+                }
+                totalRead += n
+            }
+        }
+
+        @Throws(FileNotFoundException::class)
+        private fun ensureOpenFileChannel(session: VerifiedSlabSession, file: File): FileChannel {
+            if (!file.exists()) {
+                throw FileNotFoundException("Lokale Slab-Datei fehlt: ${file.absolutePath}")
+            }
+            val path = file.absolutePath
+            val existing = session.fileChannel
+            if (existing != null && existing.isOpen && session.openedPath == path) {
+                return existing
+            }
+            session.closeChannelQuietly()
+            val raf = RandomAccessFile(file, "r")
+            val channel = raf.channel
+            session.randomAccessFile = raf
+            session.fileChannel = channel
+            session.openedPath = path
+            return channel
+        }
+
+        private fun evictExcessSlabsIfNeeded(protectedSlabId: String) {
+            while (slabSessions.size > maxRetainedSlabs) {
+                val eldestKey = slabSessions.keys.firstOrNull { it != protectedSlabId } ?: break
+                val removed = slabSessions.remove(eldestKey) ?: continue
+                if (cachedSlotSlabId == eldestKey) {
+                    invalidateCachedSlot()
+                }
+                removed.closeChannelQuietly()
+                transport.cancelDownload(removed.handle.fileId)
+                transport.deleteLocalFile(removed.handle.fileId)
+            }
+        }
+
+        private fun evictCorruptSlab(slabId: String) {
+            if (cachedSlotSlabId == slabId) {
+                invalidateCachedSlot()
+            }
+            val removed = slabSessions.remove(slabId) ?: return
+            removed.closeChannelQuietly()
+            transport.cancelDownload(removed.handle.fileId)
+            transport.deleteLocalFile(removed.handle.fileId)
+        }
+
+        private fun invalidateCachedSlot() {
+            cachedSlotSlabId = null
+            cachedSlotPhysicalIndex = -1
+            cachedSlotLogicalStart = -1L
+            cachedSlotValidLength = 0
+        }
+
+        @Throws(InterruptedIOException::class)
+        private fun checkNotInterrupted() {
+            if (isReleased.get() || Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("SlabDataSource operation interrupted by seek/release")
+            }
+        }
+    }
+
+    /**
+     * Media3 `DataSource.Factory` tracking created `SlabDataSource` instances for clean `releaseAll()`.
+     */
+    class Factory(
+        private val source: SlabSourceManifest,
+        private val transportProvider: () -> SlabTransport,
+        private val maxRetainedSlabs: Int = DEFAULT_MAX_RETAINED_SLABS
+    ) : DataSource.Factory {
+
+        constructor(
+            context: Context,
+            tdLibManager: TdLibManager,
+            authClient: TeleportAuthClient,
+            source: SlabSourceManifest
+        ) : this(
+            source = source,
+            transportProvider = { TdLibSlabTransport(tdLibManager, authClient) },
+            maxRetainedSlabs = computeSafeMaxRetainedSlabs(queryAllocatableCacheBytes(context))
+        )
+
+        private val created = ConcurrentHashMap.newKeySet<SlabDataSource>()
+
+        override fun createDataSource(): DataSource {
+            return SlabDataSource(
+                selectedSource = source,
+                transport = transportProvider(),
+                maxRetainedSlabs = maxRetainedSlabs
+            ).also { created.add(it) }
+        }
+
+        fun releaseAll() {
+            val snapshot = created.toList()
+            created.clear()
+            for (ds in snapshot) {
+                try {
+                    ds.release()
+                } catch (_e: Exception) {
+                }
+            }
+        }
+    }
+
+    private val reader = SlabVerifyDecryptReader(
+        source = selectedSource,
+        transport = transport,
+        maxRetainedSlabs = maxRetainedSlabs
+    )
+
+    @Volatile
+    private var currentUri: Uri? = null
+
+    private val isOpened = AtomicBoolean(false)
+
+    @Throws(DataSourceException::class)
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        currentUri = dataSpec.uri
+        return try {
+            val remaining = reader.openRange(dataSpec.position, dataSpec.length)
+            isOpened.set(true)
+            transferStarted(dataSpec)
+            remaining
+        } catch (oob: IndexOutOfBoundsException) {
+            throw DataSourceException(oob, PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        } catch (interrupted: InterruptedIOException) {
+            throw DataSourceException(interrupted, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        } catch (integrity: SlabIntegrityException) {
+            throw DataSourceException(integrity, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+        } catch (e: IOException) {
+            throw DataSourceException(e, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        } catch (e: Exception) {
+            throw DataSourceException(e, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        }
+    }
+
+    @Throws(DataSourceException::class)
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        return try {
+            val n = reader.readBytes(buffer, offset, length)
+            if (n > 0) {
+                bytesTransferred(n)
+            }
+            n
+        } catch (interrupted: InterruptedIOException) {
+            throw DataSourceException(interrupted, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        } catch (integrity: SlabIntegrityException) {
+            throw DataSourceException(integrity, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+        } catch (e: IOException) {
+            throw DataSourceException(e, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        } catch (e: Exception) {
+            throw DataSourceException(e, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        }
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        reader.closeRange()
+        currentUri = null
+        if (isOpened.compareAndSet(true, false)) {
+            transferEnded()
+        }
+    }
+
+    fun release() {
+        close()
+        reader.release()
+    }
+}

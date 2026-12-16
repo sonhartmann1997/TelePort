@@ -1,31 +1,51 @@
 import {
   ADMIN_PBKDF2_ITERATIONS,
+  BUCKET_SIZE_CATALOG,
+  BUCKET_SIZE_USER_STATE,
+  ENVELOPE_VERSION_V2,
+  INFLATE_MAX_CATALOG_BYTES,
+  INFLATE_MAX_USER_STATE_BYTES,
   TELEPORT_ENVELOPE_VERSION,
   base64UrlToBytes,
   buildCatalogAad,
+  buildCatalogAadV2,
   buildDeviceChallengeString,
   buildDeviceEncBindString,
   buildProgressAad,
+  buildProgressAadV2,
   buildSourcesAad,
+  buildSourcesAadV2,
   buildWatchlistAad,
+  buildWatchlistAadV2,
   bytesToBase64Url,
   bytesToUtf8,
+  computePairingQrFingerprintHex,
+  decodeWrappedUserKeyPayload,
   decryptGcmEnvelope,
   decryptGcmJson,
+  decryptGcmJsonAuto,
+  deriveDevicePsk,
   derivePairingSasCode,
+  derivePairingSasCodeV2,
   ed25519Sign,
   ed25519Verify,
+  encodeWrappedUserKeyPayload,
   encryptGcmEnvelope,
   encryptGcmJson,
+  encryptGcmJsonV2,
   generateEd25519Keypair,
   generateX25519Keypair,
   randomBytes,
+  sha256Bytes,
   signDeviceChallenge,
   signDeviceEncKeyBind,
+  timingSafeEqualBytes,
   toExactArrayBuffer,
   unwrapKeyForDeviceX25519,
+  unwrapKeyForDeviceX25519Auto,
   utf8ToBytes,
   verifyDeviceEncKeyBind,
+  wrapKeyEnvelopeV2,
   wrapKeyForDeviceX25519,
 } from './teleport-crypto';
 
@@ -33,6 +53,9 @@ export const KEYRING_SECURE_KEYS = {
   KEYRING: 'tp_keyring',
   USER_KEY: 'tp_user_key',
   DEVICE_KEYS: 'tp_device_keys',
+  DEVICE_PSK: 'tp_device_psk',
+  USER_PSK: 'tp_user_psk',
+  PENDING_PAIR_PSK: 'tp_pending_pair_psk',
 } as const;
 
 export const KEYRING_META_KEY = 'tp_v1_meta';
@@ -99,6 +122,15 @@ export interface PairingLookupResult {
   sas_code: string;
   phone_enc_priv_b64u: string;
   phone_enc_pub_b64u: string;
+  qr_fp_verified?: boolean;
+  has_pair_psk?: boolean;
+}
+
+export interface PairingQrFragmentPayload {
+  pairing_code: string;
+  pair_psk_b64u?: string;
+  device_id?: string;
+  qr_fp_hex?: string;
 }
 
 export interface PairingStartState {
@@ -270,18 +302,10 @@ function openKeyringIdb(): Promise<IDBDatabase | null> {
   return idbPromise;
 }
 
-function readKeyringFallbackLocalStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(`idb_fallback_${key}`);
-  } catch (_e) {
-    return null;
-  }
-}
-
 async function idbGet(key: string): Promise<string | null> {
   const db = await openKeyringIdb();
   if (!db) {
-    return readKeyringFallbackLocalStorage(key);
+    return null;
   }
   return new Promise((resolve) => {
     try {
@@ -290,11 +314,11 @@ async function idbGet(key: string): Promise<string | null> {
       const req = store.get(key);
       req.onsuccess = () => {
         const val = typeof req.result === 'string' ? req.result : null;
-        resolve(val ?? readKeyringFallbackLocalStorage(key));
+        resolve(val);
       };
-      req.onerror = () => resolve(readKeyringFallbackLocalStorage(key));
+      req.onerror = () => resolve(null);
     } catch (_err) {
-      resolve(readKeyringFallbackLocalStorage(key));
+      resolve(null);
     }
   });
 }
@@ -302,40 +326,24 @@ async function idbGet(key: string): Promise<string | null> {
 async function idbSet(key: string, value: string): Promise<void> {
   const db = await openKeyringIdb();
   if (!db) {
-    // Only fall back to localStorage when IndexedDB is completely unavailable
-    try {
-      localStorage.setItem(`idb_fallback_${key}`, value);
-    } catch (_e) {}
+    // Plaintext localStorage key fallbacks are strictly forbidden (CONTRACT.md §6.2)
     return;
   }
-  const persistedInIdb = await new Promise<boolean>((resolve) => {
+  await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
       const store = tx.objectStore(KEYRING_IDB_STORE);
       store.put(value, key);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     } catch (_err) {
-      resolve(false);
+      resolve();
     }
   });
-  if (persistedInIdb) {
-    // Remove any legacy plaintext localStorage mirror once IndexedDB succeeded
-    try {
-      localStorage.removeItem(`idb_fallback_${key}`);
-    } catch (_e) {}
-  } else {
-    try {
-      localStorage.setItem(`idb_fallback_${key}`, value);
-    } catch (_e) {}
-  }
 }
 
 async function idbRemove(key: string): Promise<void> {
   const db = await openKeyringIdb();
-  try {
-    localStorage.removeItem(`idb_fallback_${key}`);
-  } catch (_e) {}
   if (!db) return;
   return new Promise((resolve) => {
     try {
@@ -628,6 +636,10 @@ function generateDeviceUuid(): string {
 export class TelePortClientKeyring {
   private liveAppKeys: Map<number, Uint8Array> = new Map();
   private userPrivateKey: Uint8Array | null = null;
+  private devicePsk: Uint8Array | null = null;
+  private userPsk: Uint8Array | null = null;
+  private pendingPairPsk: Uint8Array | null = null;
+  private activePairingPairPsk: Uint8Array | null = null;
   private deviceKeys: TeleportDeviceKeys | null = null;
   private meta: TeleportKeyringMeta = {
     db_epoch_id: '',
@@ -706,10 +718,49 @@ export class TelePortClientKeyring {
       this.userPrivateKey.fill(0);
       this.userPrivateKey = null;
     }
+    if (this.devicePsk) {
+      this.devicePsk.fill(0);
+      this.devicePsk = null;
+    }
+    if (this.userPsk) {
+      this.userPsk.fill(0);
+      this.userPsk = null;
+    }
+    if (this.pendingPairPsk) {
+      this.pendingPairPsk.fill(0);
+      this.pendingPairPsk = null;
+    }
+    if (this.activePairingPairPsk) {
+      this.activePairingPairPsk.fill(0);
+      this.activePairingPairPsk = null;
+    }
     for (const bytes of this.liveAppKeys.values()) {
       bytes.fill(0);
     }
     this.liveAppKeys.clear();
+  }
+
+  private async clearPendingPairPsk(): Promise<void> {
+    if (this.pendingPairPsk) {
+      this.pendingPairPsk.fill(0);
+      this.pendingPairPsk = null;
+    }
+    await secureStorageRemove(KEYRING_SECURE_KEYS.PENDING_PAIR_PSK).catch(() => {});
+  }
+
+  private async ensurePrimaryUserAndDevicePsk(
+    userHash: string,
+    deviceId: string
+  ): Promise<{ userPsk: Uint8Array; devicePsk: Uint8Array }> {
+    if (!this.userPsk || this.userPsk.byteLength !== 32) {
+      this.userPsk = randomBytes(32);
+    }
+    const derived = await deriveDevicePsk(this.userPsk, userHash, deviceId);
+    if (this.devicePsk && this.devicePsk !== derived) {
+      this.devicePsk.fill(0);
+    }
+    this.devicePsk = derived;
+    return { userPsk: this.userPsk, devicePsk: this.devicePsk };
   }
 
   private serializeSafeMetaForDeviceStorage(): string {
@@ -754,6 +805,9 @@ export class TelePortClientKeyring {
     await Promise.all([
       secureStorageRemove(KEYRING_SECURE_KEYS.KEYRING),
       secureStorageRemove(KEYRING_SECURE_KEYS.USER_KEY),
+      secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+      secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+      secureStorageRemove(KEYRING_SECURE_KEYS.PENDING_PAIR_PSK),
       opts.clearDeviceKeys ? secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_KEYS) : Promise.resolve(),
       deviceStorageSet(KEYRING_META_KEY, this.serializeSafeMetaForDeviceStorage()),
     ]);
@@ -790,6 +844,10 @@ export class TelePortClientKeyring {
     return this.userPrivateKey;
   }
 
+  public getUserPsk(): Uint8Array | null {
+    return this.userPsk && this.userPsk.byteLength === 32 ? this.userPsk.slice() : null;
+  }
+
   public getLiveAppKey(keyVersion?: number): { keyVersion: number; keyBytes: Uint8Array } {
     const targetKv = keyVersion ?? this.meta.highest_seen_key_version;
     const keyBytes = this.liveAppKeys.get(targetKv);
@@ -813,11 +871,22 @@ export class TelePortClientKeyring {
       if (savedSession) this.sessionToken = savedSession;
     } catch (_e) {}
 
-    const [rawKeyringJson, rawUserKeyB64u, rawDeviceKeysJson, rawMetaJson] = await Promise.all([
+    const [
+      rawKeyringJson,
+      rawUserKeyB64u,
+      rawDeviceKeysJson,
+      rawMetaJson,
+      rawDevicePskB64u,
+      rawUserPskB64u,
+      rawPendingPairPskB64u,
+    ] = await Promise.all([
       secureStorageGet(KEYRING_SECURE_KEYS.KEYRING),
       secureStorageGet(KEYRING_SECURE_KEYS.USER_KEY),
       secureStorageGet(KEYRING_SECURE_KEYS.DEVICE_KEYS),
       deviceStorageGet(KEYRING_META_KEY),
+      secureStorageGet(KEYRING_SECURE_KEYS.DEVICE_PSK),
+      secureStorageGet(KEYRING_SECURE_KEYS.USER_PSK),
+      secureStorageGet(KEYRING_SECURE_KEYS.PENDING_PAIR_PSK),
     ]);
 
     if (rawMetaJson) {
@@ -871,6 +940,42 @@ export class TelePortClientKeyring {
       } catch (_e) {}
     }
 
+    if (rawDevicePskB64u) {
+      try {
+        const pskBytes = base64UrlToBytes(rawDevicePskB64u);
+        if (pskBytes.byteLength === 32) {
+          if (this.devicePsk && this.devicePsk !== pskBytes) this.devicePsk.fill(0);
+          this.devicePsk = pskBytes;
+        } else {
+          pskBytes.fill(0);
+        }
+      } catch (_e) {}
+    }
+
+    if (rawUserPskB64u) {
+      try {
+        const uPskBytes = base64UrlToBytes(rawUserPskB64u);
+        if (uPskBytes.byteLength === 32) {
+          if (this.userPsk && this.userPsk !== uPskBytes) this.userPsk.fill(0);
+          this.userPsk = uPskBytes;
+        } else {
+          uPskBytes.fill(0);
+        }
+      } catch (_e) {}
+    }
+
+    if (rawPendingPairPskB64u) {
+      try {
+        const pairBytes = base64UrlToBytes(rawPendingPairPskB64u);
+        if (pairBytes.byteLength === 32) {
+          if (this.pendingPairPsk && this.pendingPairPsk !== pairBytes) this.pendingPairPsk.fill(0);
+          this.pendingPairPsk = pairBytes;
+        } else {
+          pairBytes.fill(0);
+        }
+      } catch (_e) {}
+    }
+
     if (rawDeviceKeysJson) {
       try {
         const parsedDev = JSON.parse(rawDeviceKeysJson) as TeleportDeviceKeys;
@@ -910,6 +1015,16 @@ export class TelePortClientKeyring {
     if (this.userPrivateKey && this.userPrivateKey.byteLength === 32) {
       tasks.push(
         secureStorageSet(KEYRING_SECURE_KEYS.USER_KEY, bytesToBase64Url(this.userPrivateKey))
+      );
+    }
+    if (this.devicePsk && this.devicePsk.byteLength === 32) {
+      tasks.push(
+        secureStorageSet(KEYRING_SECURE_KEYS.DEVICE_PSK, bytesToBase64Url(this.devicePsk))
+      );
+    }
+    if (this.userPsk && this.userPsk.byteLength === 32) {
+      tasks.push(
+        secureStorageSet(KEYRING_SECURE_KEYS.USER_PSK, bytesToBase64Url(this.userPsk))
       );
     }
     if (this.deviceKeys) {
@@ -1536,13 +1651,26 @@ export class TelePortClientKeyring {
       this.userPrivateKey = randomBytes(32);
     }
 
-    const wrapped_user_key_b64u = await wrapKeyForDeviceX25519({
-      rawKeyToWrap: this.userPrivateKey,
-      recipientEncPubKey: dev.x25519_pub_b64u,
-      userHash,
-      deviceId: dev.device_id,
-      keySlot: 'user',
+    const { userPsk, devicePsk } = await this.ensurePrimaryUserAndDevicePsk(userHash, dev.device_id);
+    const primaryUserPayload = encodeWrappedUserKeyPayload({
+      kind: 'primary',
+      userPrivateKey32: this.userPrivateKey,
+      devicePsk32: devicePsk,
+      userPsk32: userPsk,
     });
+    let wrapped_user_key_b64u: string;
+    try {
+      wrapped_user_key_b64u = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: primaryUserPayload,
+        recipientEncPubB64u: dev.x25519_pub_b64u,
+        activePsk32: devicePsk,
+        userHash,
+        deviceId: dev.device_id,
+        keySlot: 'user',
+      });
+    } finally {
+      primaryUserPayload.fill(0);
+    }
 
     let wrapped_app_key_v1_b64u: string | undefined;
     const wrapped_app_keys: Record<string, string> = {};
@@ -1550,9 +1678,10 @@ export class TelePortClientKeyring {
 
     if (params.role === 'admin' && !params.hasExistingKeyVersion1 && !this.liveAppKeys.has(1)) {
       pendingInitialLiveAppKeyV1 = randomBytes(32);
-      const wrappedPendingV1 = await wrapKeyForDeviceX25519({
-        rawKeyToWrap: pendingInitialLiveAppKeyV1,
-        recipientEncPubKey: dev.x25519_pub_b64u,
+      const wrappedPendingV1 = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: pendingInitialLiveAppKeyV1,
+        recipientEncPubB64u: dev.x25519_pub_b64u,
+        activePsk32: devicePsk,
         userHash,
         deviceId: dev.device_id,
         keySlot: '1',
@@ -1562,9 +1691,10 @@ export class TelePortClientKeyring {
     }
 
     for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
-      const wrapped = await wrapKeyForDeviceX25519({
-        rawKeyToWrap: keyBytes,
-        recipientEncPubKey: dev.x25519_pub_b64u,
+      const wrapped = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: keyBytes,
+        recipientEncPubB64u: dev.x25519_pub_b64u,
+        activePsk32: devicePsk,
         userHash,
         deviceId: dev.device_id,
         keySlot: String(kv),
@@ -1821,7 +1951,8 @@ export class TelePortClientKeyring {
 
   private async unwrapReceivedEnvelopes(
     wrappedUserKeyB64u?: string,
-    envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }> | Record<string, string>
+    envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }> | Record<string, string>,
+    opts?: { pairPsk?: Uint8Array | null; userKeySlot?: 'user' | 'pair-user' }
   ): Promise<{ userKeyUnwrapped: boolean; appKeysUnwrapped: number; errors: number }> {
     const result = { userKeyUnwrapped: false, appKeysUnwrapped: 0, errors: 0 };
     const dev = await this.ensureDeviceKeypair();
@@ -1829,22 +1960,49 @@ export class TelePortClientKeyring {
     if (!userHash) return result;
 
     if (wrappedUserKeyB64u && typeof wrappedUserKeyB64u === 'string') {
+      const userSlot = opts?.userKeySlot || 'user';
+      const activePskForUser =
+        userSlot === 'pair-user'
+          ? opts?.pairPsk ?? this.pendingPairPsk
+          : this.devicePsk;
       try {
-        const rawUserKey = await unwrapKeyForDeviceX25519({
+        const unwrapped = await unwrapKeyForDeviceX25519Auto({
           wrappedKeyB64u: wrappedUserKeyB64u,
           recipientEncPrivKey: dev.x25519_priv_b64u,
+          activePsk: activePskForUser,
           userHash,
           deviceId: dev.device_id,
-          keySlot: 'user',
+          keySlot: userSlot,
         });
-        if (rawUserKey.byteLength === 32) {
-          if (this.userPrivateKey && this.userPrivateKey !== rawUserKey) {
+        if (unwrapped.version === 2) {
+          try {
+            const decoded = decodeWrappedUserKeyPayload(unwrapped.plaintext);
+            if (this.userPrivateKey && this.userPrivateKey !== decoded.userPrivateKey32) {
+              this.userPrivateKey.fill(0);
+            }
+            this.userPrivateKey = decoded.userPrivateKey32;
+            if (this.devicePsk && this.devicePsk !== decoded.devicePsk32) {
+              this.devicePsk.fill(0);
+            }
+            this.devicePsk = decoded.devicePsk32;
+            if (decoded.kind === 'primary' && decoded.userPsk32) {
+              if (this.userPsk && this.userPsk !== decoded.userPsk32) {
+                this.userPsk.fill(0);
+              }
+              this.userPsk = decoded.userPsk32;
+            }
+            result.userKeyUnwrapped = true;
+          } finally {
+            unwrapped.plaintext.fill(0);
+          }
+        } else if (unwrapped.plaintext.byteLength === 32) {
+          if (this.userPrivateKey && this.userPrivateKey !== unwrapped.plaintext) {
             this.userPrivateKey.fill(0);
           }
-          this.userPrivateKey = rawUserKey;
+          this.userPrivateKey = unwrapped.plaintext;
           result.userKeyUnwrapped = true;
         } else {
-          rawUserKey.fill(0);
+          unwrapped.plaintext.fill(0);
           result.errors++;
         }
       } catch (_err) {
@@ -1852,55 +2010,82 @@ export class TelePortClientKeyring {
       }
     }
 
+    const unwrapAppEntry = async (kv: number, wrapped: string): Promise<void> => {
+      try {
+        const unwrapped = await unwrapKeyForDeviceX25519Auto({
+          wrappedKeyB64u: wrapped,
+          recipientEncPrivKey: dev.x25519_priv_b64u,
+          activePsk: this.devicePsk,
+          userHash,
+          deviceId: dev.device_id,
+          keySlot: String(kv),
+          expectedPlaintextLength: 32,
+        });
+        if (unwrapped.plaintext.byteLength === 32) {
+          this.setMonotonicLiveAppKey(kv, unwrapped.plaintext);
+          result.appKeysUnwrapped++;
+        } else {
+          unwrapped.plaintext.fill(0);
+          result.errors++;
+        }
+      } catch (_err) {
+        result.errors++;
+      }
+    };
+
     if (Array.isArray(envelopes)) {
       for (const envItem of envelopes) {
         const kv = Number(envItem?.key_version);
         const wrapped = envItem?.wrapped_app_key_b64u;
         if (!Number.isSafeInteger(kv) || kv < 1 || !wrapped) continue;
-        try {
-          const rawAppKey = await unwrapKeyForDeviceX25519({
-            wrappedKeyB64u: wrapped,
-            recipientEncPrivKey: dev.x25519_priv_b64u,
-            userHash,
-            deviceId: dev.device_id,
-            keySlot: String(kv),
-          });
-          this.setMonotonicLiveAppKey(kv, rawAppKey);
-          result.appKeysUnwrapped++;
-        } catch (_err) {
-          result.errors++;
-        }
+        await unwrapAppEntry(kv, wrapped);
       }
     } else if (envelopes && typeof envelopes === 'object') {
       for (const [kvStr, wrapped] of Object.entries(envelopes)) {
         const kv = Number(kvStr);
         if (!Number.isSafeInteger(kv) || kv < 1 || typeof wrapped !== 'string') continue;
-        try {
-          const rawAppKey = await unwrapKeyForDeviceX25519({
-            wrappedKeyB64u: wrapped,
-            recipientEncPrivKey: dev.x25519_priv_b64u,
-            userHash,
-            deviceId: dev.device_id,
-            keySlot: String(kv),
-          });
-          this.setMonotonicLiveAppKey(kv, rawAppKey);
-          result.appKeysUnwrapped++;
-        } catch (_err) {
-          result.errors++;
-        }
+        await unwrapAppEntry(kv, wrapped);
       }
     }
     return result;
   }
 
+  private async solvePairingPow(powChallenge: string, difficulty: number): Promise<string> {
+    const bits = Math.max(0, Math.min(28, Number(difficulty) || 0));
+    const fullBytes = Math.floor(bits / 8);
+    const remBits = bits % 8;
+    const remMask = remBits > 0 ? (0xff << (8 - remBits)) & 0xff : 0;
+    const prefix = `tp-v2-pow:${powChallenge}:`;
+
+    for (let counter = 0; counter < 5_000_000; counter++) {
+      const nonce = counter.toString(36);
+      const digest = await sha256Bytes(prefix + nonce);
+      let ok = true;
+      for (let i = 0; i < fullBytes; i++) {
+        if (digest[i] !== 0) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && remBits > 0 && (digest[fullBytes] & remMask) !== 0) {
+        ok = false;
+      }
+      if (ok) {
+        return nonce;
+      }
+    }
+    throw new Error('Pairing-PoW konnte nicht gelöst werden.');
+  }
+
   // --------------------------------------------------------------------------
-  // 4. Strict 2-Step SAS Pairing (TV/PWA Start+Poll & Phone Lookup+Commit)
+  // 4. Strict V1.4 2-Step SAS Pairing (PoW, pair_psk #fragment, 0x02 Envelopes)
   // --------------------------------------------------------------------------
 
   /**
    * Step 1 on New Device (TV / Standalone PWA):
-   * Calls POST /api/v1/pairing/start, returns 8-char Base32 pairing_code + combined QR URL
-   * (<origin>/app?pair=<8-char-code>), and starts polling /api/v1/pairing/poll.
+   * Fetches GET /api/v1/pairing/pow, solves PoW, persists fresh 32-B pair_psk locally,
+   * calls POST /api/v1/pairing/start, builds QR URL with pair_psk strictly in #fragment
+   * (never in query params or D1), and starts signed polling on /api/v1/pairing/poll.
    */
   public async startNewDevicePairing(
     onStatusChange?: (state: PairingStartState) => void
@@ -1908,6 +2093,32 @@ export class TelePortClientKeyring {
     this.stopNewDevicePairingPoll();
     await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
+
+    // 1. Fetch & solve short-lived HMAC PoW challenge (GET /api/v1/pairing/pow)
+    const powRes = await fetch('/api/v1/pairing/pow', { method: 'GET' });
+    const powData = (await powRes.json().catch(() => null)) as {
+      ok?: boolean;
+      pow_challenge?: string;
+      difficulty?: number;
+      error?: string;
+    } | null;
+    if (!powRes.ok || !powData?.ok || !powData.pow_challenge) {
+      throw new Error(translateDeviceErrorToGerman(powData?.error || 'Pairing-PoW konnte nicht geladen werden.'));
+    }
+    const powNonce = await this.solvePairingPow(
+      String(powData.pow_challenge),
+      Number(powData.difficulty ?? 12)
+    );
+
+    // 2. Generate & atomically persist fresh 32-B pair_psk BEFORE POST /api/v1/pairing/start
+    const pairPsk = randomBytes(32);
+    if (this.pendingPairPsk) {
+      this.pendingPairPsk.fill(0);
+    }
+    this.pendingPairPsk = pairPsk;
+    const pairPskB64u = bytesToBase64Url(pairPsk);
+    await secureStorageSet(KEYRING_SECURE_KEYS.PENDING_PAIR_PSK, pairPskB64u);
+
     const res = await fetch('/api/v1/pairing/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1918,6 +2129,8 @@ export class TelePortClientKeyring {
         device_pubkey_b64u: dev.ed25519_pub_b64u,
         device_enc_pub_key: dev.x25519_pub_b64u,
         enc_key_sig_b64u: dev.enc_key_sig_b64u,
+        pow_challenge: powData.pow_challenge,
+        pow_nonce: powNonce,
       }),
     });
     const data = (await res.json().catch(() => null)) as {
@@ -1929,6 +2142,7 @@ export class TelePortClientKeyring {
     } | null;
 
     if (!res.ok || !data || !data.ok || !data.pairing_code) {
+      await this.clearPendingPairPsk();
       throw new Error(translateDeviceErrorToGerman(data?.error || 'Kopplung konnte nicht gestartet werden.'));
     }
 
@@ -1937,9 +2151,16 @@ export class TelePortClientKeyring {
         ? window.location.origin
         : '';
     const code = String(data.pairing_code).trim().toUpperCase();
+    const fpHex = await computePairingQrFingerprintHex(
+      dev.ed25519_pub_b64u,
+      dev.x25519_pub_b64u
+    );
+    const fragment = `c=${encodeURIComponent(code)}&p=${encodeURIComponent(pairPskB64u)}&d=${encodeURIComponent(dev.device_id)}&h=${encodeURIComponent(fpHex)}`;
+    const qrUrl = origin ? `${origin}/app#${fragment}` : `tp-pair:#${fragment}`;
+
     const stateObj: PairingStartState = {
       pairing_code: code,
-      qr_url: `${origin}/app?pair=${encodeURIComponent(code)}`,
+      qr_url: qrUrl,
       expires_at: Number(data.expires_at || Date.now() + 120_000),
       ttl_seconds: Number(data.ttl_seconds || 120),
       device_id: dev.device_id,
@@ -1994,10 +2215,10 @@ export class TelePortClientKeyring {
     }
 
     const sendPoll = async (): Promise<Response> => {
-      const pollTs = Math.round(this.getServerNowMs());
-      const pollSigB64u = ed25519Sign(
+      const timestamp = Math.round(this.getServerNowMs());
+      const devicePollSigB64u = ed25519Sign(
         dev.ed25519_priv_b64u,
-        `TP_PAIR_POLL:${code}:${dev.device_id}:${pollTs}`
+        `TP_PAIR_POLL:${code}:${dev.device_id}:${timestamp}`
       );
       return fetch('/api/v1/pairing/poll', {
         method: 'POST',
@@ -2005,8 +2226,8 @@ export class TelePortClientKeyring {
         body: JSON.stringify({
           pairing_code: code,
           device_id: dev.device_id,
-          poll_ts: pollTs,
-          poll_sig_b64u: pollSigB64u,
+          timestamp,
+          device_poll_sig_b64u: devicePollSigB64u,
         }),
       });
     };
@@ -2035,13 +2256,13 @@ export class TelePortClientKeyring {
       current_key_version?: number;
       wrapped_app_keys?: Record<string, string>;
       wrapped_app_keys_b64u?: string | Record<string, string>;
+      pairing_wrapped_user_key_b64u?: string;
       wrapped_user_key_b64u?: string;
-      session_token?: string;
     } | null;
 
     const current = this.activeTvPairingState || {
       pairing_code: code,
-      qr_url: `/app?pair=${encodeURIComponent(code)}`,
+      qr_url: `tp-pair:#c=${encodeURIComponent(code)}`,
       expires_at: Date.now() + 120_000,
       ttl_seconds: 120,
       device_id: dev.device_id,
@@ -2059,6 +2280,7 @@ export class TelePortClientKeyring {
       if (isPermanentlyExpired) {
         current.status = 'expired';
         this.activeTvPairingState = current;
+        await this.clearPendingPairPsk();
       }
       return current;
     }
@@ -2067,13 +2289,24 @@ export class TelePortClientKeyring {
     if (data.expires_at) current.expires_at = data.expires_at;
 
     if (data.status === 'sas_ready' && data.phone_enc_pub_key) {
-      current.sas_code = await derivePairingSasCode({
-        myEncPrivKey: dev.x25519_priv_b64u,
-        peerEncPubKey: data.phone_enc_pub_key,
-        pairingCode: code,
-        deviceEncPubB64u: dev.x25519_pub_b64u,
-        phoneEncPubB64u: data.phone_enc_pub_key,
-      });
+      if (this.pendingPairPsk && this.pendingPairPsk.byteLength === 32) {
+        current.sas_code = await derivePairingSasCodeV2({
+          myEncPrivKey: dev.x25519_priv_b64u,
+          peerEncPubKey: data.phone_enc_pub_key,
+          pairPsk: this.pendingPairPsk,
+          pairingCode: code,
+          deviceEncPubB64u: dev.x25519_pub_b64u,
+          phoneEncPubB64u: data.phone_enc_pub_key,
+        });
+      } else {
+        current.sas_code = await derivePairingSasCode({
+          myEncPrivKey: dev.x25519_priv_b64u,
+          peerEncPubKey: data.phone_enc_pub_key,
+          pairingCode: code,
+          deviceEncPubB64u: dev.x25519_pub_b64u,
+          phoneEncPubB64u: data.phone_enc_pub_key,
+        });
+      }
     } else if (data.status === 'approved') {
       if (data.device_id && data.device_id !== dev.device_id) {
         throw new TeleportSecurityError(
@@ -2083,7 +2316,9 @@ export class TelePortClientKeyring {
       }
       if (data.user_hash) {
         if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+          const savedPairPsk = this.pendingPairPsk ? new Uint8Array(this.pendingPairPsk) : null;
           this.zeroizeUserAndAppKeys();
+          this.pendingPairPsk = savedPairPsk;
           this.meta.highest_seen_key_version = 0;
         }
         this.meta.user_hash = data.user_hash;
@@ -2091,31 +2326,48 @@ export class TelePortClientKeyring {
       if (typeof data.current_key_version === 'number') {
         this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
       }
-      if (data.session_token) this.setSessionToken(data.session_token);
+      // V1.4 Contract §5.3 #5: /pairing/poll NEVER issues session_token; ignore any unexpected field.
 
       let appKeysMap: Record<string, string> = {};
-      if (data.wrapped_app_keys && typeof data.wrapped_app_keys === 'object') {
-        appKeysMap = data.wrapped_app_keys;
+      if (data.wrapped_app_keys_b64u && typeof data.wrapped_app_keys_b64u === 'object') {
+        appKeysMap = data.wrapped_app_keys_b64u;
       } else if (typeof data.wrapped_app_keys_b64u === 'string' && data.wrapped_app_keys_b64u) {
         try {
           appKeysMap = JSON.parse(data.wrapped_app_keys_b64u);
         } catch (_e) {}
-      } else if (data.wrapped_app_keys_b64u && typeof data.wrapped_app_keys_b64u === 'object') {
-        appKeysMap = data.wrapped_app_keys_b64u;
+      } else if (data.wrapped_app_keys && typeof data.wrapped_app_keys === 'object') {
+        appKeysMap = data.wrapped_app_keys;
       }
 
-      const unwrapRes = await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, appKeysMap);
-      if (!unwrapRes.userKeyUnwrapped || unwrapRes.appKeysUnwrapped === 0 || !this.hasUserPrivateKey() || this.liveAppKeys.size === 0) {
+      const pairingUserEnv = data.pairing_wrapped_user_key_b64u || data.wrapped_user_key_b64u;
+      const userSlot: 'pair-user' | 'user' = data.pairing_wrapped_user_key_b64u ? 'pair-user' : 'user';
+      const unwrapRes = await this.unwrapReceivedEnvelopes(pairingUserEnv, appKeysMap, {
+        pairPsk: this.pendingPairPsk,
+        userKeySlot: userSlot,
+      });
+      if (
+        !unwrapRes.userKeyUnwrapped ||
+        unwrapRes.appKeysUnwrapped === 0 ||
+        !this.hasUserPrivateKey() ||
+        this.liveAppKeys.size === 0
+      ) {
         throw new TeleportSecurityError(
           'PAIRING_ENVELOPE_UNWRAP_FAILED',
           'Kopplung fehlgeschlagen: Schlüssel-Umschläge konnten nicht vollständig entschlüsselt werden.'
         );
       }
       await this.persistToHardwareStorage();
-      await this.authenticateStandaloneChallengeResponse().catch((err) => {
-        if (isTeleportSecurityError(err)) throw err;
-        return false;
-      });
+      await this.clearPendingPairPsk();
+
+      // V1.4 Contract §5.3 #5: Session-Token exclusively via /api/v1/auth/apk/verify
+      // (which also atomically clears pairing_sessions on the server).
+      const verified = await this.authenticateStandaloneChallengeResponse();
+      if (!verified) {
+        throw new TeleportSecurityError(
+          'PAIRING_AUTH_VERIFY_FAILED',
+          'Kopplung konnte nicht über /api/v1/auth/apk/verify bestätigt werden.'
+        );
+      }
     }
 
     this.activeTvPairingState = current;
@@ -2124,24 +2376,40 @@ export class TelePortClientKeyring {
 
   /**
    * Step 2a on Authenticated Phone (1-Scan-Approval without typing):
-   * Calls ONLY /api/v1/pairing/lookup, strictly verifies enc_key_sig_b64u over
-   * "TP_ENC_BIND:" + device_id + ":" + device_enc_pub_key, and derives the 5-char SAS code.
-   * Does NOT upload any keys before user confirms the SAS match!
+   * Parses #fragment (c, p=pair_psk, d=device_id, h=qr_fp), calls POST /api/v1/pairing/lookup
+   * with phone_device_id + phone_enc_pub_key, verifies QR fingerprint + TP_ENC_BIND,
+   * and derives the V2 5-char SAS code bound to pair_psk.
    */
   public async lookupPairingSessionFromPhone(rawCodeOrUrl: string): Promise<PairingLookupResult> {
     await this.init();
-    const cleanCode = this.extractPairingCodeFromInput(rawCodeOrUrl);
+    const parsed = this.extractPairingPayloadFromInput(rawCodeOrUrl);
+    const cleanCode = parsed.pairing_code;
     if (!cleanCode || cleanCode.length !== 8) {
-      throw new Error('Bitte gib einen gültigen 8-stelligen Kopplungscode ein.');
+      throw new Error('Bitte gib einen gültigen 8-stelligen Kopplungscode oder QR-Link ein.');
     }
 
+    const dev = await this.ensureDeviceKeypair();
     const phoneEphX25519 = generateX25519Keypair();
+    let parsedPairPsk: Uint8Array | null = null;
+    if (parsed.pair_psk_b64u) {
+      const candidate = base64UrlToBytes(parsed.pair_psk_b64u);
+      if (candidate.byteLength !== 32) {
+        candidate.fill(0);
+        throw new TeleportSecurityError(
+          'INVALID_PAIR_PSK',
+          'Ungültiger pair_psk im QR-Fragment (erwartet 32 Bytes).'
+        );
+      }
+      parsedPairPsk = candidate;
+    }
+
     try {
       const res = await this.fetchWithKeyringAuth('/api/v1/pairing/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pairing_code: cleanCode,
+          phone_device_id: dev.device_id,
           phone_enc_pub_key: phoneEphX25519.publicKeyB64u,
         }),
       });
@@ -2162,6 +2430,7 @@ export class TelePortClientKeyring {
       } | null;
 
       if (!res.ok || !data || !data.ok) {
+        if (parsedPairPsk) parsedPairPsk.fill(0);
         throw new Error(translateDeviceErrorToGerman(data?.error || 'Kopplungscode nicht gefunden oder abgelaufen.'));
       }
 
@@ -2170,7 +2439,16 @@ export class TelePortClientKeyring {
       const deviceEncPubKey = String(data.device_enc_pub_key || '');
       const encKeySig = String(data.enc_key_sig_b64u || '');
 
+      if (parsed.device_id && parsed.device_id !== deviceId) {
+        if (parsedPairPsk) parsedPairPsk.fill(0);
+        throw new TeleportSecurityError(
+          'PAIRING_DEVICE_MISMATCH',
+          'Sicherheitsalarm: device_id im QR-Code stimmt nicht mit der Server-Antwort überein!'
+        );
+      }
+
       if (this.meta.user_hash && data.user_hash && data.user_hash !== this.meta.user_hash) {
+        if (parsedPairPsk) parsedPairPsk.fill(0);
         throw new TeleportSecurityError(
           'PAIRING_USER_MISMATCH',
           'Sicherheitsalarm: Der Kopplungs-Account (user_hash) stimmt nicht mit dem lokalen Konto überein!'
@@ -2185,18 +2463,51 @@ export class TelePortClientKeyring {
         encKeySig
       );
       if (!sigValid) {
+        if (parsedPairPsk) parsedPairPsk.fill(0);
         throw new Error(
           'Sicherheitsalarm: Die Ed25519-Gerätesignatur (TP_ENC_BIND) des neuen Geräts ist ungültig! Kopplung abgebrochen.'
         );
       }
 
-      const sasCode = await derivePairingSasCode({
-        myEncPrivKey: phoneEphX25519.privateKeyBytes,
-        peerEncPubKey: deviceEncPubKey,
-        pairingCode: cleanCode,
-        deviceEncPubB64u: deviceEncPubKey,
-        phoneEncPubB64u: phoneEphX25519.publicKeyB64u,
-      });
+      // Verify 16-byte QR fingerprint h if provided in #fragment
+      let qrFpVerified = false;
+      if (parsed.qr_fp_hex) {
+        const expectedFp = parsed.qr_fp_hex.trim().toLowerCase();
+        const actualFp = await computePairingQrFingerprintHex(devicePubKey, deviceEncPubKey);
+        if (
+          expectedFp.length !== 32 ||
+          !timingSafeEqualBytes(utf8ToBytes(actualFp), utf8ToBytes(expectedFp))
+        ) {
+          if (parsedPairPsk) parsedPairPsk.fill(0);
+          throw new TeleportSecurityError(
+            'PAIRING_QR_FINGERPRINT_MISMATCH',
+            'Sicherheitsalarm: Der QR-Schlüssel-Fingerprint (h) stimmt nicht mit den Geräteschlüsseln überein!'
+          );
+        }
+        qrFpVerified = true;
+      }
+
+      const sasCode = parsedPairPsk
+        ? await derivePairingSasCodeV2({
+            myEncPrivKey: phoneEphX25519.privateKeyBytes,
+            peerEncPubKey: deviceEncPubKey,
+            pairPsk: parsedPairPsk,
+            pairingCode: cleanCode,
+            deviceEncPubB64u: deviceEncPubKey,
+            phoneEncPubB64u: phoneEphX25519.publicKeyB64u,
+          })
+        : await derivePairingSasCode({
+            myEncPrivKey: phoneEphX25519.privateKeyBytes,
+            peerEncPubKey: deviceEncPubKey,
+            pairingCode: cleanCode,
+            deviceEncPubB64u: deviceEncPubKey,
+            phoneEncPubB64u: phoneEphX25519.publicKeyB64u,
+          });
+
+      if (this.activePairingPairPsk) {
+        this.activePairingPairPsk.fill(0);
+      }
+      this.activePairingPairPsk = parsedPairPsk;
 
       const lookupResult: PairingLookupResult = {
         ok: true,
@@ -2213,6 +2524,8 @@ export class TelePortClientKeyring {
         sas_code: sasCode,
         phone_enc_priv_b64u: '',
         phone_enc_pub_b64u: phoneEphX25519.publicKeyB64u,
+        qr_fp_verified: qrFpVerified,
+        has_pair_psk: Boolean(parsedPairPsk),
       };
       this.activePairingLookup = lookupResult;
       return lookupResult;
@@ -2223,8 +2536,10 @@ export class TelePortClientKeyring {
 
   /**
    * Step 2b on Authenticated Phone (ONLY after user clicked "Ja, stimmt überein"):
-   * Wraps all Live-App-Key versions (key_slot = String(kv)) + User-Private-Key (key_slot = "user")
-   * via wrapKeyForDeviceX25519 for device_enc_pub_key and sends POST /api/v1/pairing/commit.
+   * Derives tv_device_psk = HKDF(user_psk, "tp-v2-device-psk", user_hash || "|" || device_id),
+   * builds 65-byte Leaf payload [0x01 || user_private_key || tv_device_psk] (never user_psk!),
+   * wraps 0x02 envelopes (pairing_wrapped_user_key_b64u under pair_psk, wrapped_user_key_b64u &
+   * wrapped_app_keys_b64u under tv_device_psk), signs phone_commit_sig_b64u, and commits.
    */
   public async commitPairingSessionFromPhone(
     lookup?: PairingLookupResult
@@ -2246,19 +2561,19 @@ export class TelePortClientKeyring {
       throw new Error('Sicherheitsfehler: TP_ENC_BIND-Signaturprüfung fehlgeschlagen.');
     }
 
+    const dev = await this.ensureDeviceKeypair();
     const userPrivKey = this.getUserPrivateKey();
     const userHash = target.user_hash || this.meta.user_hash;
     if (!userHash) {
       throw new Error('Fehlender user_hash im lokalen Keyring.');
     }
-
-    const wrapped_user_key_b64u = await wrapKeyForDeviceX25519({
-      rawKeyToWrap: userPrivKey,
-      recipientEncPubKey: target.device_enc_pub_key,
-      userHash,
-      deviceId: target.device_id,
-      keySlot: 'user',
-    });
+    const pairPsk = this.activePairingPairPsk;
+    if (!pairPsk || pairPsk.byteLength !== 32) {
+      throw new TeleportSecurityError(
+        'MISSING_PAIR_PSK',
+        'Fehlender pair_psk aus dem QR-Code (#fragment). Bitte den kompletten V1.4-QR-Code scannen.'
+      );
+    }
 
     if (this.liveAppKeys.size === 0) {
       await this.refreshSelfEnvelopes().catch(() => false);
@@ -2269,58 +2584,147 @@ export class TelePortClientKeyring {
       );
     }
 
-    const wrapped_app_keys: Record<string, string> = {};
-    for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
-      wrapped_app_keys[String(kv)] = await wrapKeyForDeviceX25519({
-        rawKeyToWrap: keyBytes,
-        recipientEncPubKey: target.device_enc_pub_key,
+    const { userPsk } = await this.ensurePrimaryUserAndDevicePsk(userHash, dev.device_id);
+    let tvDevicePsk: Uint8Array | null = null;
+    let leafPayload: Uint8Array | null = null;
+
+    try {
+      tvDevicePsk = await deriveDevicePsk(userPsk, userHash, target.device_id);
+      leafPayload = encodeWrappedUserKeyPayload({
+        kind: 'leaf',
+        userPrivateKey32: userPrivKey,
+        devicePsk32: tvDevicePsk,
+      });
+
+      const pairing_wrapped_user_key_b64u = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: leafPayload,
+        recipientEncPubB64u: target.device_enc_pub_key,
+        activePsk32: pairPsk,
         userHash,
         deviceId: target.device_id,
-        keySlot: String(kv),
+        keySlot: 'pair-user',
       });
+
+      const wrapped_user_key_b64u = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: leafPayload,
+        recipientEncPubB64u: target.device_enc_pub_key,
+        activePsk32: tvDevicePsk,
+        userHash,
+        deviceId: target.device_id,
+        keySlot: 'user',
+      });
+
+      const wrapped_app_keys_b64u: Record<string, string> = {};
+      for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
+        wrapped_app_keys_b64u[String(kv)] = await wrapKeyEnvelopeV2({
+          plaintextKeyBytes: keyBytes,
+          recipientEncPubB64u: target.device_enc_pub_key,
+          activePsk32: tvDevicePsk,
+          userHash,
+          deviceId: target.device_id,
+          keySlot: String(kv),
+        });
+      }
+
+      const commitMsg = `TP_PAIR_COMMIT:${target.pairing_code}:${target.device_id}:${target.device_pubkey_b64u}:${target.device_enc_pub_key}:${userHash}`;
+      const phone_commit_sig_b64u = ed25519Sign(dev.ed25519_priv_b64u, commitMsg);
+
+      const res = await this.fetchWithKeyringAuth('/api/v1/pairing/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairing_code: target.pairing_code,
+          phone_device_id: dev.device_id,
+          phone_commit_sig_b64u,
+          pairing_wrapped_user_key_b64u,
+          wrapped_user_key_b64u,
+          wrapped_app_keys_b64u,
+        }),
+      });
+
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        device_id?: string;
+        user_hash?: string;
+      } | null;
+
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräte-Freigabe fehlgeschlagen.'));
+      }
+
+      await this.persistToHardwareStorage();
+      this.activePairingLookup = null;
+      return {
+        ok: true,
+        device_id: data.device_id || target.device_id,
+        user_hash: data.user_hash || userHash,
+      };
+    } finally {
+      if (leafPayload) leafPayload.fill(0);
+      if (tvDevicePsk) tvDevicePsk.fill(0);
+      if (this.activePairingPairPsk) {
+        this.activePairingPairPsk.fill(0);
+        this.activePairingPairPsk = null;
+      }
+    }
+  }
+
+  public extractPairingPayloadFromInput(rawInput: string): PairingQrFragmentPayload {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return { pairing_code: '' };
+
+    // Security invariant: pair_psk MUST NEVER be accepted via query parameters (?p= / ?startapp=)
+    try {
+      const u = new URL(trimmed, 'https://teleport.local');
+      if (u.searchParams.has('p')) {
+        throw new TeleportSecurityError(
+          'PAIR_PSK_IN_QUERY_FORBIDDEN',
+          'Sicherheitsalarm: pair_psk darf ausschließlich im #fragment übertragen werden, niemals in Query-Parametern.'
+        );
+      }
+    } catch (err) {
+      if (isTeleportSecurityError(err)) throw err;
     }
 
-    const res = await this.fetchWithKeyringAuth('/api/v1/pairing/commit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pairing_code: target.pairing_code,
-        wrapped_app_keys,
-        wrapped_app_keys_b64u: wrapped_app_keys,
-        wrapped_user_key_b64u,
-      }),
-    });
-
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-      device_id?: string;
-      user_hash?: string;
-    } | null;
-
-    if (!res.ok || !data || !data.ok) {
-      throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräte-Freigabe fehlgeschlagen.'));
+    const hashIdx = trimmed.indexOf('#');
+    if (hashIdx >= 0) {
+      const frag = trimmed.slice(hashIdx + 1);
+      const fragParams = new URLSearchParams(frag);
+      const c = fragParams.get('c') || fragParams.get('code') || fragParams.get('pair') || '';
+      const p = fragParams.get('p') || '';
+      const d = fragParams.get('d') || '';
+      const h = fragParams.get('h') || '';
+      const cleanCode = c.trim().toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8);
+      if (cleanCode) {
+        return {
+          pairing_code: cleanCode,
+          pair_psk_b64u: p.trim() || undefined,
+          device_id: d.trim() || undefined,
+          qr_fp_hex: h.trim().toLowerCase() || undefined,
+        };
+      }
     }
 
-    this.activePairingLookup = null;
+    try {
+      const u = new URL(trimmed, 'https://teleport.local');
+      const pairParam = u.searchParams.get('pair');
+      if (pairParam) {
+        return {
+          pairing_code: pairParam.trim().toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8),
+        };
+      }
+    } catch {
+      // Fall through to raw code normalization
+    }
+
     return {
-      ok: true,
-      device_id: data.device_id || target.device_id,
-      user_hash: data.user_hash || userHash,
+      pairing_code: trimmed.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8),
     };
   }
 
   public extractPairingCodeFromInput(rawInput: string): string {
-    const trimmed = String(rawInput || '').trim();
-    if (!trimmed) return '';
-    try {
-      if (trimmed.includes('pair=')) {
-        const u = new URL(trimmed, 'https://teleport.local');
-        const p = u.searchParams.get('pair');
-        if (p) return p.trim().toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8);
-      }
-    } catch (_e) {}
-    return trimmed.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 8);
+    return this.extractPairingPayloadFromInput(rawInput).pairing_code;
   }
 
   // --------------------------------------------------------------------------
@@ -2533,11 +2937,20 @@ export class TelePortClientKeyring {
   public async decryptCatalogPayload<T = unknown>(
     mediaId: string,
     keyVersion: number,
-    encryptedMetaB64u: string
+    encryptedMetaB64u: string,
+    revisionId = 0
   ): Promise<T> {
     const { keyBytes } = this.getLiveAppKey(keyVersion);
-    const aad = buildCatalogAad(mediaId, keyVersion);
-    return decryptGcmJson<T>(keyBytes, encryptedMetaB64u, aad);
+    const aadV1 = buildCatalogAad(mediaId, keyVersion);
+    const aadV2 = buildCatalogAadV2(mediaId, keyVersion, revisionId);
+    return decryptGcmJsonAuto<T>({
+      masterKey: keyBytes,
+      envelopeB64u: encryptedMetaB64u,
+      aadV2,
+      aadV1,
+      bucketSize: BUCKET_SIZE_CATALOG,
+      maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+    });
   }
 
   public async decryptSourcesPayload<T = unknown>(
@@ -2545,11 +2958,20 @@ export class TelePortClientKeyring {
     season: number,
     episode: number,
     keyVersion: number,
-    encryptedSourcesB64u: string
+    encryptedSourcesB64u: string,
+    revisionId = 0
   ): Promise<T> {
     const { keyBytes } = this.getLiveAppKey(keyVersion);
-    const aad = buildSourcesAad(mediaId, season, episode, keyVersion);
-    return decryptGcmJson<T>(keyBytes, encryptedSourcesB64u, aad);
+    const aadV1 = buildSourcesAad(mediaId, season, episode, keyVersion);
+    const aadV2 = buildSourcesAadV2(mediaId, season, episode, keyVersion, revisionId);
+    return decryptGcmJsonAuto<T>({
+      masterKey: keyBytes,
+      envelopeB64u: encryptedSourcesB64u,
+      aadV2,
+      aadV1,
+      bucketSize: BUCKET_SIZE_CATALOG,
+      maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+    });
   }
 
   public async encryptWatchProgressPayload(
@@ -2557,13 +2979,27 @@ export class TelePortClientKeyring {
     season: number,
     episode: number,
     payload: unknown,
-    profileId = 'default'
-  ): Promise<{ encrypted_state_b64u: string; key_version: number }> {
+    profileId = 'default',
+    revisionId = 1
+  ): Promise<{ encrypted_state_b64u: string; key_version: number; revision_id: number }> {
     const userKey = this.getUserPrivateKey();
     const kv = this.meta.highest_seen_key_version || 1;
-    const aad = buildProgressAad(this.meta.user_hash, profileId, mediaId, season, episode, kv);
-    const encrypted_state_b64u = await encryptGcmJson(userKey, payload, aad);
-    return { encrypted_state_b64u, key_version: kv };
+    const aadV2 = buildProgressAadV2(
+      this.meta.user_hash,
+      profileId,
+      mediaId,
+      season,
+      episode,
+      kv,
+      revisionId
+    );
+    const encrypted_state_b64u = await encryptGcmJsonV2(
+      userKey,
+      payload,
+      aadV2,
+      BUCKET_SIZE_USER_STATE
+    );
+    return { encrypted_state_b64u, key_version: kv, revision_id: revisionId };
   }
 
   public async decryptWatchProgressPayload<T = unknown>(
@@ -2572,34 +3008,79 @@ export class TelePortClientKeyring {
     episode: number,
     keyVersion: number,
     encryptedStateB64u: string,
-    profileId = 'default'
+    profileId = 'default',
+    revisionId = 0
   ): Promise<T> {
     const userKey = this.getUserPrivateKey();
-    const aad = buildProgressAad(this.meta.user_hash, profileId, mediaId, season, episode, keyVersion);
-    return decryptGcmJson<T>(userKey, encryptedStateB64u, aad);
+    const aadV1 = buildProgressAad(
+      this.meta.user_hash,
+      profileId,
+      mediaId,
+      season,
+      episode,
+      keyVersion
+    );
+    const aadV2 = buildProgressAadV2(
+      this.meta.user_hash,
+      profileId,
+      mediaId,
+      season,
+      episode,
+      keyVersion,
+      revisionId
+    );
+    return decryptGcmJsonAuto<T>({
+      masterKey: userKey,
+      envelopeB64u: encryptedStateB64u,
+      aadV2,
+      aadV1,
+      bucketSize: BUCKET_SIZE_USER_STATE,
+      maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+    });
   }
 
   public async encryptWatchlistPayload(
     mediaId: string,
     payload: unknown,
-    profileId = 'default'
-  ): Promise<{ encrypted_item_b64u: string; key_version: number }> {
+    profileId = 'default',
+    revisionId = 1
+  ): Promise<{ encrypted_item_b64u: string; key_version: number; revision_id: number }> {
     const userKey = this.getUserPrivateKey();
     const kv = this.meta.highest_seen_key_version || 1;
-    const aad = buildWatchlistAad(this.meta.user_hash, profileId, mediaId, kv);
-    const encrypted_item_b64u = await encryptGcmJson(userKey, payload, aad);
-    return { encrypted_item_b64u, key_version: kv };
+    const aadV2 = buildWatchlistAadV2(this.meta.user_hash, profileId, mediaId, kv, revisionId);
+    const encrypted_item_b64u = await encryptGcmJsonV2(
+      userKey,
+      payload,
+      aadV2,
+      BUCKET_SIZE_USER_STATE
+    );
+    return { encrypted_item_b64u, key_version: kv, revision_id: revisionId };
   }
 
   public async decryptWatchlistPayload<T = unknown>(
     mediaId: string,
     keyVersion: number,
     encryptedItemB64u: string,
-    profileId = 'default'
+    profileId = 'default',
+    revisionId = 0
   ): Promise<T> {
     const userKey = this.getUserPrivateKey();
-    const aad = buildWatchlistAad(this.meta.user_hash, profileId, mediaId, keyVersion);
-    return decryptGcmJson<T>(userKey, encryptedItemB64u, aad);
+    const aadV1 = buildWatchlistAad(this.meta.user_hash, profileId, mediaId, keyVersion);
+    const aadV2 = buildWatchlistAadV2(
+      this.meta.user_hash,
+      profileId,
+      mediaId,
+      keyVersion,
+      revisionId
+    );
+    return decryptGcmJsonAuto<T>({
+      masterKey: userKey,
+      envelopeB64u: encryptedItemB64u,
+      aadV2,
+      aadV1,
+      bucketSize: BUCKET_SIZE_USER_STATE,
+      maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+    });
   }
 }
 

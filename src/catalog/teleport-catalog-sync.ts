@@ -1,11 +1,19 @@
 import {
+  BUCKET_SIZE_CATALOG,
+  BUCKET_SIZE_USER_STATE,
+  INFLATE_MAX_CATALOG_BYTES,
+  INFLATE_MAX_USER_STATE_BYTES,
   buildCatalogAad,
+  buildCatalogAadV2,
   buildProgressAad,
+  buildProgressAadV2,
   buildSourcesAad,
+  buildSourcesAadV2,
   buildWatchlistAad,
+  buildWatchlistAadV2,
   bytesToBase64Url,
-  decryptGcmJson,
-  encryptGcmJson,
+  decryptGcmJsonAuto,
+  encryptGcmJsonV2,
   randomBytes,
 } from '../crypto/teleport-crypto';
 import {
@@ -1899,12 +1907,16 @@ export class TelePortCatalogSyncEngine {
             }
 
             try {
-              const aad = buildCatalogAad(mediaId, kv);
-              const meta = await decryptGcmJson<CatalogMetaPayload>(
-                keyBytes,
-                row.encrypted_meta_b64u,
-                aad
-              );
+              const aadV1 = buildCatalogAad(mediaId, kv);
+              const aadV2 = buildCatalogAadV2(mediaId, kv, revId);
+              const meta = await decryptGcmJsonAuto<CatalogMetaPayload>({
+                masterKey: keyBytes,
+                envelopeB64u: row.encrypted_meta_b64u,
+                aadV2,
+                aadV1,
+                bucketSize: BUCKET_SIZE_CATALOG,
+                maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+              });
               const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
               const searchable = this.buildSearchableStrings(meta);
               const entry: DecryptedCatalogEntry = {
@@ -2426,12 +2438,16 @@ export class TelePortCatalogSyncEngine {
         let decryptErr: unknown = null;
         for (const aadMediaId of aadIdCandidates) {
           try {
-            const aad = buildSourcesAad(aadMediaId, rowSeason, rowEpisode, kv);
-            manifest = await decryptGcmJson<DecryptedSourcesManifest>(
-              keyBytes,
-              encryptedB64u,
-              aad
-            );
+            const aadV1 = buildSourcesAad(aadMediaId, rowSeason, rowEpisode, kv);
+            const aadV2 = buildSourcesAadV2(aadMediaId, rowSeason, rowEpisode, kv, revId);
+            manifest = await decryptGcmJsonAuto<DecryptedSourcesManifest>({
+              masterKey: keyBytes,
+              envelopeB64u: encryptedB64u,
+              aadV2,
+              aadV1,
+              bucketSize: BUCKET_SIZE_CATALOG,
+              maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+            });
             break;
           } catch (e) {
             decryptErr = e;
@@ -2634,18 +2650,21 @@ export class TelePortCatalogSyncEngine {
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
         const kv = this.keyring.getHighestSeenKeyVersion() || 1;
-        const aad = buildProgressAad(
+        const nextRev = Number(record.revision_id || 0) + 1;
+        const aadV2 = buildProgressAadV2(
           this.keyring.getMeta().user_hash,
           profileId,
           mediaId,
           season,
           episode,
-          kv
+          kv,
+          nextRev
         );
-        record.pending_encrypted_b64u = await encryptGcmJson(
+        record.pending_encrypted_b64u = await encryptGcmJsonV2(
           this.keyring.getUserPrivateKey(),
           statePayload,
-          aad
+          aadV2,
+          BUCKET_SIZE_USER_STATE
         );
         record.pending_key_version = kv;
       } catch (_encErr) {
@@ -2962,15 +2981,22 @@ export class TelePortCatalogSyncEngine {
 
     const userKey = this.keyring.getUserPrivateKey();
     const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, currentRecord.key_version || 1);
-    const aad = buildProgressAad(
+    const nextRevisionId = sentRevisionId + 1;
+    const aadV2 = buildProgressAadV2(
       userHash,
       currentRecord.profile_id,
       currentRecord.media_id,
       currentRecord.season,
       currentRecord.episode,
-      kv
+      kv,
+      nextRevisionId
     );
-    const encrypted_state_b64u = await encryptGcmJson(userKey, sentStateSnapshot, aad);
+    const encrypted_state_b64u = await encryptGcmJsonV2(
+      userKey,
+      sentStateSnapshot,
+      aadV2,
+      BUCKET_SIZE_USER_STATE
+    );
     const idempotencyKey = currentRecord.idempotency_key || generateIdempotencyKey();
     currentRecord.idempotency_key = idempotencyKey;
 
@@ -2980,6 +3006,7 @@ export class TelePortCatalogSyncEngine {
       season: currentRecord.season,
       episode: currentRecord.episode,
       base_revision_id: sentRevisionId,
+      expected_revision_id: sentRevisionId,
       key_version: kv,
       encrypted_state_b64u,
       updated_at: sentUpdatedAt,
@@ -3061,19 +3088,33 @@ export class TelePortCatalogSyncEngine {
       const serverRow = data.server_row;
       if (serverRow && serverRow.encrypted_state_b64u) {
         try {
-          const srvAad = buildProgressAad(
+          const srvKv = Number(serverRow.key_version || 1);
+          const srvRev = Number(serverRow.revision_id || 0);
+          const srvAadV1 = buildProgressAad(
             userHash,
             latest.profile_id,
             latest.media_id,
             latest.season,
             latest.episode,
-            Number(serverRow.key_version || 1)
+            srvKv
           );
-          const serverState = await decryptGcmJson<WatchProgressPayload>(
-            userKey,
-            serverRow.encrypted_state_b64u,
-            srvAad
+          const srvAadV2 = buildProgressAadV2(
+            userHash,
+            latest.profile_id,
+            latest.media_id,
+            latest.season,
+            latest.episode,
+            srvKv,
+            srvRev
           );
+          const serverState = await decryptGcmJsonAuto<WatchProgressPayload>({
+            masterKey: userKey,
+            envelopeB64u: serverRow.encrypted_state_b64u,
+            aadV2: srvAadV2,
+            aadV1: srvAadV1,
+            bucketSize: BUCKET_SIZE_USER_STATE,
+            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+          });
           const serverTs = Number(serverState.updated_at || serverRow.updated_at || 0);
           const latestAfterDecrypt = this.progressMap.get(currentRecord.progress_key) || latest;
           const localTs = Math.max(
@@ -3201,16 +3242,19 @@ export class TelePortCatalogSyncEngine {
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
         const kv = this.keyring.getHighestSeenKeyVersion() || 1;
-        const aad = buildWatchlistAad(
+        const nextRev = Number(record.revision_id || 0) + 1;
+        const aadV2 = buildWatchlistAadV2(
           this.keyring.getMeta().user_hash,
           profileId,
           mediaId,
-          kv
+          kv,
+          nextRev
         );
-        record.pending_encrypted_b64u = await encryptGcmJson(
+        record.pending_encrypted_b64u = await encryptGcmJsonV2(
           this.keyring.getUserPrivateKey(),
           mergedItem,
-          aad
+          aadV2,
+          BUCKET_SIZE_USER_STATE
         );
         record.pending_key_version = kv;
       } catch (_encErr) {}
@@ -3327,8 +3371,20 @@ export class TelePortCatalogSyncEngine {
 
     const userKey = this.keyring.getUserPrivateKey();
     const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, currentRecord.key_version || 1);
-    const aad = buildWatchlistAad(userHash, currentRecord.profile_id, currentRecord.media_id, kv);
-    const encrypted_item_b64u = await encryptGcmJson(userKey, sentItemSnapshot, aad);
+    const nextRevisionId = sentRevisionId + 1;
+    const aadV2 = buildWatchlistAadV2(
+      userHash,
+      currentRecord.profile_id,
+      currentRecord.media_id,
+      kv,
+      nextRevisionId
+    );
+    const encrypted_item_b64u = await encryptGcmJsonV2(
+      userKey,
+      sentItemSnapshot,
+      aadV2,
+      BUCKET_SIZE_USER_STATE
+    );
     const idempotencyKey = currentRecord.idempotency_key || generateIdempotencyKey();
     currentRecord.idempotency_key = idempotencyKey;
 
@@ -3336,6 +3392,7 @@ export class TelePortCatalogSyncEngine {
       profile_id: currentRecord.profile_id,
       media_id: currentRecord.media_id,
       base_revision_id: sentRevisionId,
+      expected_revision_id: sentRevisionId,
       key_version: kv,
       is_deleted: sentIsDeleted,
       encrypted_item_b64u,
@@ -3419,17 +3476,29 @@ export class TelePortCatalogSyncEngine {
       const serverRow = data.server_row;
       if (serverRow && serverRow.encrypted_item_b64u) {
         try {
-          const srvAad = buildWatchlistAad(
+          const srvKv = Number(serverRow.key_version || 1);
+          const srvRev = Number(serverRow.revision_id || 0);
+          const srvAadV1 = buildWatchlistAad(
             userHash,
             latest.profile_id,
             latest.media_id,
-            Number(serverRow.key_version || 1)
+            srvKv
           );
-          const serverItem = await decryptGcmJson<WatchlistItemPayload>(
-            userKey,
-            serverRow.encrypted_item_b64u,
-            srvAad
+          const srvAadV2 = buildWatchlistAadV2(
+            userHash,
+            latest.profile_id,
+            latest.media_id,
+            srvKv,
+            srvRev
           );
+          const serverItem = await decryptGcmJsonAuto<WatchlistItemPayload>({
+            masterKey: userKey,
+            envelopeB64u: serverRow.encrypted_item_b64u,
+            aadV2: srvAadV2,
+            aadV1: srvAadV1,
+            bucketSize: BUCKET_SIZE_USER_STATE,
+            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+          });
           const serverTs = Number(serverItem.updated_at || serverRow.updated_at || 0);
           const latestAfterDecrypt = this.watchlistMap.get(currentRecord.watchlist_key) || latest;
           const localTs = Math.max(
@@ -3588,12 +3657,24 @@ export class TelePortCatalogSyncEngine {
       if (revId > maxRev) maxRev = revId;
 
       try {
-        const aad = buildProgressAad(userHash, profileId, row.media_id, season, episode, kv);
-        const decrypted = await decryptGcmJson<WatchProgressPayload>(
-          userKey,
-          row.encrypted_state_b64u,
-          aad
+        const aadV1 = buildProgressAad(userHash, profileId, row.media_id, season, episode, kv);
+        const aadV2 = buildProgressAadV2(
+          userHash,
+          profileId,
+          row.media_id,
+          season,
+          episode,
+          kv,
+          revId
         );
+        const decrypted = await decryptGcmJsonAuto<WatchProgressPayload>({
+          masterKey: userKey,
+          envelopeB64u: row.encrypted_state_b64u,
+          aadV2,
+          aadV1,
+          bucketSize: BUCKET_SIZE_USER_STATE,
+          maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+        });
         const key = makeProgressKey(profileId, row.media_id, season, episode);
         const local = this.progressMap.get(key);
         const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
@@ -3644,12 +3725,16 @@ export class TelePortCatalogSyncEngine {
         const local = this.watchlistMap.get(key);
         let decrypted: WatchlistItemPayload;
         if (row.encrypted_item_b64u) {
-          const aad = buildWatchlistAad(userHash, profileId, row.media_id, kv);
-          decrypted = await decryptGcmJson<WatchlistItemPayload>(
-            userKey,
-            row.encrypted_item_b64u,
-            aad
-          );
+          const aadV1 = buildWatchlistAad(userHash, profileId, row.media_id, kv);
+          const aadV2 = buildWatchlistAadV2(userHash, profileId, row.media_id, kv, revId);
+          decrypted = await decryptGcmJsonAuto<WatchlistItemPayload>({
+            masterKey: userKey,
+            envelopeB64u: row.encrypted_item_b64u,
+            aadV2,
+            aadV1,
+            bucketSize: BUCKET_SIZE_USER_STATE,
+            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+          });
         } else {
           const fallbackTs = Number(row.updated_at || Date.now());
           const parsedTmdbId = Number(String(row.media_id).replace(/^(?:m|s|tv)_/i, '') || 0);

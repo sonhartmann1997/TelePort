@@ -77,12 +77,39 @@ class TeleportOfflineShellManager(
         return ServerConfigStore.extractOrigin(configuredServerOrigin) ?: DEFAULT_OFFLINE_HTTPS_ORIGIN
     }
 
+    fun getOfflineShellDirectory(): File = offlineShellDir()
+
     private fun offlineShellDir(): File {
         val dir = File(appContext.noBackupFilesDir, OFFLINE_SHELL_DIR_NAME)
         if (!dir.exists()) {
             dir.mkdirs()
         }
         return dir
+    }
+
+    /**
+     * Ensures `noBackupFilesDir/offline_shell/index.html` exists on disk so `WebViewAssetLoader`
+     * (`InternalStoragePathHandler` mounted at `https://appassets.androidplatform.net/shell/`)
+     * always serves a local Secure-Context HTML shell without loading remote Worker HTML directly.
+     */
+    fun ensureLocalShellIndexFile(configuredServerOrigin: String?, forceBuiltinOfflineGui: Boolean = false): File {
+        synchronized(fileLock) {
+            val dir = offlineShellDir()
+            val target = File(dir, MIRRORED_INDEX_FILE)
+            if (forceBuiltinOfflineGui || !target.exists() || target.length() < 64L) {
+                val baseOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
+                val html = buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+                val tmp = File(dir, "$MIRRORED_INDEX_FILE.tmp")
+                try {
+                    TeleportKeystoreVault.atomicWriteBytes(
+                        target = target,
+                        tmp = tmp,
+                        bytes = html.toByteArray(Charsets.UTF_8)
+                    )
+                } catch (_e: Exception) {}
+            }
+            return target
+        }
     }
 
     private fun offlineAssetsDir(): File {
@@ -228,7 +255,8 @@ class TeleportOfflineShellManager(
         // 2. NEVER intercept or block other external origins (e.g. https://i.ytimg.com)
         val effectiveOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
         val reqOrigin = ServerConfigStore.extractOrigin(urlStr) ?: return null
-        if (reqOrigin != effectiveOrigin) return null
+        val isLocalAssetOrigin = reqOrigin == MainActivity.LOCAL_ASSET_ORIGIN
+        if (reqOrigin != effectiveOrigin && !isLocalAssetOrigin) return null
 
         val path = (uri.path ?: "/").ifEmpty { "/" }
         val method = (request.method ?: "GET").uppercase()
@@ -251,17 +279,18 @@ class TeleportOfflineShellManager(
                 return buildMemoryResponse(mime, cachedBytes)
             }
             // Cache miss -> fetch online if real worker origin is configured & mirror to offline_shell/assets/
-            if (reqOrigin != DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+            if (effectiveOrigin != DEFAULT_OFFLINE_HTTPS_ORIGIN) {
                 try {
+                    val upstreamUrl = if (isLocalAssetOrigin) "$effectiveOrigin$path" else urlStr
                     val netReq = Request.Builder()
-                        .url(urlStr)
+                        .url(upstreamUrl)
                         .get()
                         .header("Referrer-Policy", "no-referrer")
                         .build()
                     httpClient.newCall(netReq).execute().use { resp ->
                         val finalOrigin = ServerConfigStore.extractOrigin(resp.request.url.toString())
                         val contentTypeHeader = resp.header("Content-Type")
-                        if (resp.isSuccessful && finalOrigin == reqOrigin && isExpectedAssetContentType(path, contentTypeHeader)) {
+                        if (resp.isSuccessful && finalOrigin == effectiveOrigin && isExpectedAssetContentType(path, contentTypeHeader)) {
                             val netBytes = readBoundedResponseBytes(resp.body, MAX_MIRRORED_ASSET_BYTES)
                             if (netBytes != null && netBytes.isNotEmpty()) {
                                 saveMirroredAsset(path, netBytes)
@@ -276,8 +305,8 @@ class TeleportOfflineShellManager(
             return null
         }
 
-        // 4. Local offline API fallback for `/api/catalog/local` or when running on `https://teleport.offline.local`
-        if (path == "/api/catalog/local" || (reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN && path.startsWith("/api/catalog"))) {
+        // 4. Local offline API fallback for `/api/catalog/local` or local-shell origin
+        if (path == "/api/catalog/local" || ((reqOrigin == DEFAULT_OFFLINE_HTTPS_ORIGIN || isLocalAssetOrigin) && path.startsWith("/api/catalog"))) {
             val q = uri.getQueryParameter("q")?.trim()
             val json = if (!q.isNullOrEmpty()) {
                 catalogDb.searchCatalogFtsJson(q, 60)
@@ -1051,11 +1080,8 @@ class TeleportOfflineShellManager(
       episode: activeDetailItem.media_type === 'tv' ? resolvedTvEpisode : (Number(chosenEp.episode) || 0),
       title: activeDetailItem.title || '',
       episode_title: activeDetailItem.media_type === 'tv' ? ('Folge ' + resolvedTvEpisode) : '',
-      poster_url: activeDetailItem.poster_url || '',
-      backdrop_url: activeDetailItem.backdrop_url || '',
       resume_position_sec: 0,
-      source: primarySource,
-      sources: sourcesList
+      preferred_source_id: primarySource && primarySource.source_id ? String(primarySource.source_id) : ''
     };
     window.TelePortNative.playSource(JSON.stringify(payload));
   });

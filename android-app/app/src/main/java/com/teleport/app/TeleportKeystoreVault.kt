@@ -46,7 +46,16 @@ class TeleportKeystoreVault(context: Context) {
         private const val VAULT_VERSION: Byte = 0x01
         private const val GCM_TAG_BITS = 128
         private const val MAX_VAULT_FILE_BYTES = 2L * 1024L * 1024L
+        private const val PRE_NTP_WAIT_TIMEOUT_MS = 15_000L
+        private const val PRE_NTP_POLL_INTERVAL_MS = 500L
         private val VAULT_AAD = "teleport_v1_android_keystore_vault_aad_v1".toByteArray(Charsets.UTF_8)
+
+        /**
+         * Thrown when the device clock is stuck before `BuildConfig.BUILD_TIMESTAMP_MS` (e.g. Fire TV 1970 RTC reset)
+         * and neither Android NTP nor Server-Time (`/health`) has synchronized yet.
+         * Prevents AndroidKeyStore access & prevents any accidental auto-wipe of the vault.
+         */
+        class ClockNotSyncedException(message: String) : IOException(message)
 
         val TG_API_ID_REGEX = Regex("^\\d{4,12}$")
         val TG_API_HASH_REGEX = Regex("^[a-fA-F0-9]{32}$")
@@ -176,7 +185,11 @@ class TeleportKeystoreVault(context: Context) {
         val serverApiHash: String?,
         val customApiId: Int?,
         val customApiHash: String?,
-        val dbEpochId: String?
+        val dbEpochId: String?,
+        val devicePsk: ByteArray? = null,
+        val userPsk: ByteArray? = null,
+        val pendingPairPsk: ByteArray? = null,
+        val localDbKey: ByteArray? = null
     ) {
         val apiId: Int? get() = serverApiId
         val apiHash: String? get() = serverApiHash
@@ -199,7 +212,11 @@ class TeleportKeystoreVault(context: Context) {
             serverApiHash: String? = this.serverApiHash,
             customApiId: Int? = this.customApiId,
             customApiHash: String? = this.customApiHash,
-            dbEpochId: String? = this.dbEpochId
+            dbEpochId: String? = this.dbEpochId,
+            devicePsk: ByteArray? = this.devicePsk,
+            userPsk: ByteArray? = this.userPsk,
+            pendingPairPsk: ByteArray? = this.pendingPairPsk,
+            localDbKey: ByteArray? = this.localDbKey
         ): VaultSnapshot = VaultSnapshot(
             deviceId = deviceId,
             ed25519PrivateKey = ed25519PrivateKey,
@@ -218,7 +235,11 @@ class TeleportKeystoreVault(context: Context) {
             serverApiHash = serverApiHash,
             customApiId = customApiId,
             customApiHash = customApiHash,
-            dbEpochId = dbEpochId
+            dbEpochId = dbEpochId,
+            devicePsk = devicePsk,
+            userPsk = userPsk,
+            pendingPairPsk = pendingPairPsk,
+            localDbKey = localDbKey
         )
 
         fun zeroizeSensitiveCopies() {
@@ -226,6 +247,10 @@ class TeleportKeystoreVault(context: Context) {
             Arrays.fill(x25519PrivateKey, 0.toByte())
             liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
             userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+            userPsk?.let { Arrays.fill(it, 0.toByte()) }
+            pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
+            localDbKey?.let { Arrays.fill(it, 0.toByte()) }
         }
 
         override fun toString(): String =
@@ -239,7 +264,80 @@ class TeleportKeystoreVault(context: Context) {
     private fun vaultFile(): File = File(appContext.noBackupFilesDir, VAULT_FILE_NAME)
     private fun vaultTmpFile(): File = File(appContext.noBackupFilesDir, VAULT_TMP_FILE_NAME)
 
+    private fun isClockValidForKeystore(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs >= BuildConfig.BUILD_TIMESTAMP_MS) return true
+        if (TeleportAuthClient.hasGlobalSyncedClock()) {
+            val adjustedMs = nowMs + TeleportAuthClient.getGlobalServerTimeOffsetMs()
+            if (adjustedMs >= BuildConfig.BUILD_TIMESTAMP_MS) return true
+        }
+        return false
+    }
+
+    /**
+     * Pre-NTP Guard (`docs/CONTRACT.md` §6.1):
+     * Fire TV sticks without RTC battery boot at 1970-01-01 after power loss. Before accessing
+     * AndroidKeyStore (which could otherwise fail or trigger an erroneous vault wipe), wait for
+     * OS NTP or Server-Time (`/health`) synchronization whenever `now < BuildConfig.BUILD_TIMESTAMP_MS`.
+     */
+    @Throws(ClockNotSyncedException::class)
+    private fun ensureClockValidBeforeKeystore(maxWaitMs: Long = PRE_NTP_WAIT_TIMEOUT_MS) {
+        if (isClockValidForKeystore()) return
+
+        // Avoid blocking the Android UI thread; fail cleanly without wiping the vault
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            throw ClockNotSyncedException(
+                "Geräteuhr ist nicht synchronisiert (Pre-NTP < BUILD_TIMESTAMP_MS). Warte auf NTP/Server-Zeit."
+            )
+        }
+
+        val deadlineNanos = System.nanoTime() + maxWaitMs * 1_000_000L
+        var attemptedHealthSync = false
+        while (!isClockValidForKeystore()) {
+            if (!attemptedHealthSync) {
+                attemptedHealthSync = true
+                try {
+                    val activeServer = ServerConfigStore.getActiveUrl(appContext)
+                    if (!activeServer.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(activeServer)) {
+                        val origin = ServerConfigStore.extractOrigin(activeServer)
+                        if (!origin.isNullOrBlank()) {
+                            val req = okhttp3.Request.Builder()
+                                .url("$origin/health")
+                                .get()
+                                .build()
+                            TeleportAuthClient.buildOkHttpClient(appContext).newCall(req).execute().use { resp ->
+                                if (resp.isSuccessful) {
+                                    val body = TeleportAuthClient.readBoundedResponseBody(resp.body, 64 * 1024)
+                                    val serverMs = JSONObject(body).optLong("server_time_ms", 0L)
+                                    if (serverMs >= BuildConfig.BUILD_TIMESTAMP_MS) {
+                                        TeleportAuthClient.recordServerTimeMs(serverMs)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_e: Exception) {
+                    // Network may still be coming up on Fire TV cold boot; continue polling OS NTP
+                }
+                if (isClockValidForKeystore()) return
+            }
+
+            if (System.nanoTime() >= deadlineNanos) {
+                throw ClockNotSyncedException(
+                    "Geräteuhr vor BUILD_TIMESTAMP_MS – warte auf NTP/Server-Zeit (kein Keystore-Wipe)."
+                )
+            }
+            try {
+                Thread.sleep(PRE_NTP_POLL_INTERVAL_MS)
+            } catch (_ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw ClockNotSyncedException("Warten auf NTP/Server-Zeit unterbrochen.")
+            }
+        }
+    }
+
     private fun getOrCreateHardwareMasterKey(): SecretKey {
+        ensureClockValidBeforeKeystore()
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getEntry(MASTER_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
@@ -311,7 +409,11 @@ class TeleportKeystoreVault(context: Context) {
             serverApiHash = s.serverApiHash,
             customApiId = s.customApiId,
             customApiHash = s.customApiHash,
-            dbEpochId = s.dbEpochId
+            dbEpochId = s.dbEpochId,
+            devicePsk = s.devicePsk?.copyOf(),
+            userPsk = s.userPsk?.copyOf(),
+            pendingPairPsk = s.pendingPairPsk?.copyOf(),
+            localDbKey = s.localDbKey?.copyOf()
         )
     }
 
@@ -325,6 +427,23 @@ class TeleportKeystoreVault(context: Context) {
     fun getSnapshot(): VaultSnapshot {
         return synchronized(lock) {
             copySnapshotDefensive(getSnapshotLocked())
+        }
+    }
+
+    /**
+     * Returns a defensive 32-byte copy of the hardware-vault-protected SQLCipher KEK/passphrase
+     * for `TeleportLocalCatalogDb`. Caller MUST zeroize the returned `ByteArray` immediately after use.
+     */
+    fun getOrCreateLocalDbKey(): ByteArray {
+        return synchronized(lock) {
+            val current = getSnapshotLocked()
+            val existing = current.localDbKey
+            if (existing != null && existing.size == TeleportCrypto.KEY_BYTES_256) {
+                return existing.copyOf()
+            }
+            val freshKey = TeleportCrypto.randomBytes(TeleportCrypto.KEY_BYTES_256)
+            persistSnapshotLocked(current.copy(localDbKey = freshKey))
+            freshKey.copyOf()
         }
     }
 
@@ -395,6 +514,48 @@ class TeleportKeystoreVault(context: Context) {
     fun getUserPrivateKey(): ByteArray? {
         return synchronized(lock) {
             getSnapshotLocked().userPrivateKey?.copyOf()
+        }
+    }
+
+    fun getDevicePsk(): ByteArray? {
+        return synchronized(lock) {
+            getSnapshotLocked().devicePsk?.copyOf()
+        }
+    }
+
+    fun getUserPsk(): ByteArray? {
+        return synchronized(lock) {
+            getSnapshotLocked().userPsk?.copyOf()
+        }
+    }
+
+    fun getPendingPairPsk(): ByteArray? {
+        return synchronized(lock) {
+            getSnapshotLocked().pendingPairPsk?.copyOf()
+        }
+    }
+
+    fun savePendingPairPsk(pairPsk32: ByteArray) {
+        synchronized(lock) {
+            require(pairPsk32.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
+            val current = getSnapshotLocked()
+            val copy = pairPsk32.copyOf()
+            try {
+                persistSnapshotLocked(current.copy(pendingPairPsk = copy))
+            } catch (err: Throwable) {
+                Arrays.fill(copy, 0.toByte())
+                throw err
+            }
+            current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    fun clearPendingPairPsk() {
+        synchronized(lock) {
+            val current = getSnapshotLocked()
+            val old = current.pendingPairPsk ?: return
+            persistSnapshotLocked(current.copy(pendingPairPsk = null))
+            Arrays.fill(old, 0.toByte())
         }
     }
 
@@ -524,12 +685,20 @@ class TeleportKeystoreVault(context: Context) {
         sessionToken: String?,
         currentKeyVersion: Int,
         unwrappedAppKeys: Map<Int, ByteArray>,
-        unwrappedUserPrivateKey: ByteArray
+        unwrappedUserPrivateKey: ByteArray,
+        devicePsk: ByteArray? = null,
+        userPsk: ByteArray? = null
     ) {
         synchronized(lock) {
             require(userHash.isNotBlank()) { "userHash must not be blank" }
             require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
                 "User-Private-Key must be 32 bytes"
+            }
+            if (devicePsk != null) {
+                require(devicePsk.size == TeleportCrypto.KEY_BYTES_256) { "device_psk must be 32 bytes" }
+            }
+            if (userPsk != null) {
+                require(userPsk.size == TeleportCrypto.KEY_BYTES_256) { "user_psk must be 32 bytes" }
             }
             val current = getSnapshotLocked()
             val isSameUser = current.userHash.isNullOrBlank() || current.userHash == userHash
@@ -557,6 +726,16 @@ class TeleportKeystoreVault(context: Context) {
                 }
                 val copiedUserKey = unwrappedUserPrivateKey.copyOf()
                 newlyCopiedKeys.add(copiedUserKey)
+                val copiedDevicePsk = when {
+                    devicePsk != null -> devicePsk.copyOf().also { newlyCopiedKeys.add(it) }
+                    isSameUser -> current.devicePsk
+                    else -> null
+                }
+                val copiedUserPsk = when {
+                    userPsk != null -> userPsk.copyOf().also { newlyCopiedKeys.add(it) }
+                    isSameUser -> current.userPsk
+                    else -> null
+                }
                 val effectiveKv = maxOf(currentKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
                 val updated = current.copy(
                     userHash = userHash,
@@ -571,7 +750,10 @@ class TeleportKeystoreVault(context: Context) {
                     highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
                     liveAppKeys = mergedAppKeys,
                     userPrivateKey = copiedUserKey,
-                    dbEpochId = if (isSameUser) current.dbEpochId else null
+                    dbEpochId = if (isSameUser) current.dbEpochId else null,
+                    devicePsk = copiedDevicePsk,
+                    userPsk = copiedUserPsk,
+                    pendingPairPsk = null // Always delete ephemeral pair_psk atomically after approval
                 )
                 persistSnapshotLocked(updated)
             } catch (err: Throwable) {
@@ -580,17 +762,24 @@ class TeleportKeystoreVault(context: Context) {
             }
             if (!isSameUser) {
                 current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
             } else {
                 overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
+                if (devicePsk != null) current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                if (userPsk != null) current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
             }
             current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
     fun saveLiveAppKeys(
         newAppKeys: Map<Int, ByteArray>,
         currentKeyVersion: Int? = null,
-        unwrappedUserPrivateKey: ByteArray? = null
+        unwrappedUserPrivateKey: ByteArray? = null,
+        devicePsk: ByteArray? = null,
+        userPsk: ByteArray? = null
     ) {
         synchronized(lock) {
             val current = getSnapshotLocked()
@@ -624,13 +813,29 @@ class TeleportKeystoreVault(context: Context) {
                 } else {
                     current.userPrivateKey
                 }
+                val copiedDevicePsk = if (devicePsk != null) {
+                    require(devicePsk.size == TeleportCrypto.KEY_BYTES_256) { "device_psk must be 32 bytes" }
+                    current.devicePsk?.let { overwrittenKeys.add(it) }
+                    devicePsk.copyOf().also { newlyCopiedKeys.add(it) }
+                } else {
+                    current.devicePsk
+                }
+                val copiedUserPsk = if (userPsk != null) {
+                    require(userPsk.size == TeleportCrypto.KEY_BYTES_256) { "user_psk must be 32 bytes" }
+                    current.userPsk?.let { overwrittenKeys.add(it) }
+                    userPsk.copyOf().also { newlyCopiedKeys.add(it) }
+                } else {
+                    current.userPsk
+                }
                 val maxKv = currentKeyVersion ?: merged.keys.maxOrNull() ?: current.currentKeyVersion
                 val effectiveKv = maxOf(current.currentKeyVersion, maxKv)
                 val updated = current.copy(
                     liveAppKeys = merged,
                     currentKeyVersion = effectiveKv,
                     highestSeenKeyVersion = maxOf(current.highestSeenKeyVersion, effectiveKv),
-                    userPrivateKey = copiedUserKey
+                    userPrivateKey = copiedUserKey,
+                    devicePsk = copiedDevicePsk,
+                    userPsk = copiedUserPsk
                 )
                 persistSnapshotLocked(updated)
             } catch (err: Throwable) {
@@ -726,6 +931,9 @@ class TeleportKeystoreVault(context: Context) {
                     Arrays.fill(old.x25519PrivateKey, 0.toByte())
                     old.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
                     old.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+                    old.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                    old.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                    old.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
                 }
                 vaultFile().delete()
                 vaultTmpFile().delete()
@@ -752,11 +960,17 @@ class TeleportKeystoreVault(context: Context) {
                 serverApiHash = current.serverApiHash,
                 customApiId = current.customApiId,
                 customApiHash = current.customApiHash,
-                dbEpochId = null
+                dbEpochId = null,
+                devicePsk = null,
+                userPsk = null,
+                pendingPairPsk = null
             )
             persistSnapshotLocked(cleared)
             current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
             current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+            current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+            current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -776,6 +990,9 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     private fun loadFromDiskOrCreateNewLocked(): VaultSnapshot {
+        // Pre-NTP Guard: never touch AndroidKeyStore or trigger vault wipe/recreation on 1970 RTC reset
+        ensureClockValidBeforeKeystore()
+
         val file = vaultFile()
         if (file.exists() && file.length() > 0L) {
             var lastTransientErr: Exception? = null
@@ -790,7 +1007,12 @@ class TeleportKeystoreVault(context: Context) {
                     val encryptedBytes = file.readBytes()
                     decryptedBytes = decryptWithHardwareKey(encryptedBytes)
                     return parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
+                } catch (e: ClockNotSyncedException) {
+                    throw e
                 } catch (e: Exception) {
+                    if (!isClockValidForKeystore()) {
+                        throw ClockNotSyncedException("Keystore-Fehler bei unsynchronisierter Geräteuhr – kein Auto-Wipe.")
+                    }
                     val permanent = e is AEADBadTagException ||
                         e is KeyPermanentlyInvalidatedException ||
                         e is IllegalArgumentException ||
@@ -830,6 +1052,7 @@ class TeleportKeystoreVault(context: Context) {
         }
         val edPair = TeleportCrypto.generateEd25519KeyPair()
         val xPair = TeleportCrypto.generateX25519KeyPair()
+        val localDbKey = TeleportCrypto.randomBytes(TeleportCrypto.KEY_BYTES_256)
         val fresh = VaultSnapshot(
             deviceId = "dev_" + UUID.randomUUID().toString().replace("-", ""),
             ed25519PrivateKey = edPair.privateKey,
@@ -848,7 +1071,8 @@ class TeleportKeystoreVault(context: Context) {
             serverApiHash = null,
             customApiId = null,
             customApiHash = null,
-            dbEpochId = null
+            dbEpochId = null,
+            localDbKey = localDbKey
         )
         try {
             persistSnapshotLocked(fresh)
@@ -894,6 +1118,18 @@ class TeleportKeystoreVault(context: Context) {
         s.userPrivateKey?.let {
             root.put("user_private_key_b64u", TeleportCrypto.encodeBase64Url(it))
         }
+        s.devicePsk?.let {
+            root.put("device_psk_b64u", TeleportCrypto.encodeBase64Url(it))
+        }
+        s.userPsk?.let {
+            root.put("user_psk_b64u", TeleportCrypto.encodeBase64Url(it))
+        }
+        s.pendingPairPsk?.let {
+            root.put("pending_pair_psk_b64u", TeleportCrypto.encodeBase64Url(it))
+        }
+        s.localDbKey?.let {
+            root.put("local_db_key_b64u", TeleportCrypto.encodeBase64Url(it))
+        }
         s.sessionToken?.let { root.put("session_token", it) }
         s.userHash?.let { root.put("user_hash", it) }
         s.adminEd25519PubkeyB64u?.let { root.put("admin_ed25519_pubkey", it) }
@@ -913,6 +1149,10 @@ class TeleportKeystoreVault(context: Context) {
         var xPriv: ByteArray? = null
         val appKeys = mutableMapOf<Int, ByteArray>()
         var userKey: ByteArray? = null
+        var devicePsk: ByteArray? = null
+        var userPsk: ByteArray? = null
+        var pendingPairPsk: ByteArray? = null
+        var localDbKey: ByteArray? = null
         try {
             edPriv = TeleportCrypto.decodeBase64Url(root.getString("ed25519_priv_b64u"))
             val edPub = TeleportCrypto.deriveEd25519PublicKey(edPriv)
@@ -939,18 +1179,22 @@ class TeleportKeystoreVault(context: Context) {
                 }
             }
 
-            val userKeyB64u = root.optString("user_private_key_b64u", "")
-            userKey = if (userKeyB64u.isNotBlank()) {
-                val decodedUser = TeleportCrypto.decodeBase64Url(userKeyB64u)
-                if (decodedUser.size == TeleportCrypto.KEY_BYTES_256) {
-                    decodedUser
+            fun decodeOptionalKey32(field: String): ByteArray? {
+                val b64u = root.optString(field, "")
+                if (b64u.isBlank()) return null
+                val decoded = TeleportCrypto.decodeBase64Url(b64u)
+                return if (decoded.size == TeleportCrypto.KEY_BYTES_256) {
+                    decoded
                 } else {
-                    Arrays.fill(decodedUser, 0.toByte())
+                    Arrays.fill(decoded, 0.toByte())
                     null
                 }
-            } else {
-                null
             }
+            userKey = decodeOptionalKey32("user_private_key_b64u")
+            devicePsk = decodeOptionalKey32("device_psk_b64u")
+            userPsk = decodeOptionalKey32("user_psk_b64u")
+            pendingPairPsk = decodeOptionalKey32("pending_pair_psk_b64u")
+            localDbKey = decodeOptionalKey32("local_db_key_b64u")
 
             val rawServerApiId = when {
                 root.has("server_api_id") && !root.isNull("server_api_id") -> root.optInt("server_api_id", 0)
@@ -1010,13 +1254,21 @@ class TeleportKeystoreVault(context: Context) {
                 serverApiHash = if (serverPairValid) rawServerApiHash else null,
                 customApiId = if (customPairValid) rawCustomApiId else null,
                 customApiHash = if (customPairValid) rawCustomApiHash else null,
-                dbEpochId = root.optString("db_epoch_id", "").ifBlank { null }
+                dbEpochId = root.optString("db_epoch_id", "").ifBlank { null },
+                devicePsk = devicePsk,
+                userPsk = userPsk,
+                pendingPairPsk = pendingPairPsk,
+                localDbKey = localDbKey
             )
         } catch (err: Throwable) {
             edPriv?.let { Arrays.fill(it, 0.toByte()) }
             xPriv?.let { Arrays.fill(it, 0.toByte()) }
             appKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
             userKey?.let { Arrays.fill(it, 0.toByte()) }
+            devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+            userPsk?.let { Arrays.fill(it, 0.toByte()) }
+            pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
+            localDbKey?.let { Arrays.fill(it, 0.toByte()) }
             throw err
         }
     }

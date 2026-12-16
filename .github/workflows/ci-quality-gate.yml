@@ -8,9 +8,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 concurrency:
   group: ci-quality-gate-${{ github.ref }}
@@ -21,25 +19,41 @@ jobs:
     name: Worker & Web Quality Gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "22"
 
-      - name: Install Dependencies
+      - name: Verify Exact package.json Versions & Install Dependencies
         shell: bash
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts
-          else
-            npm install --ignore-scripts --no-audit --no-fund
-          fi
+          set -euo pipefail
+          test -f package-lock.json || {
+            echo "::error::package-lock.json fehlt! Deterministische Installs erfordern 'npm ci --ignore-scripts'."
+            exit 1
+          }
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const exactSemver = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+            for (const sec of ["dependencies", "devDependencies", "optionalDependencies"]) {
+              for (const [name, ver] of Object.entries(pkg[sec] || {})) {
+                if (!exactSemver.test(String(ver))) {
+                  console.error(`::error::Non-exact version spec in ${sec}.${name}: ${ver}`);
+                  process.exit(1);
+                }
+              }
+            }
+          '
+          npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run lint
@@ -48,6 +62,22 @@ jobs:
         env:
           GITHUB_ACTIONS: "true"
         run: npm run build
+
+      - name: Run Crypto V2 Golden Vectors (A-E)
+        run: npx tsx tests/crypto-v2.test.ts
+
+      - name: Run Worker V1.4 Guards & 0x02 Pairing Tests
+        run: npx tsx tests/worker-v14-guards.test.ts
+
+      - name: Ensure FFmpeg/FFprobe & Run Video Pipeline Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          npx tsx tests/video-pipeline.test.ts
 
       - name: Run Hardening Tests
         run: npx tsx scripts/test-teleport-hardening.ts
@@ -76,9 +106,11 @@ jobs:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -111,29 +143,40 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Gitleaks (Pinned Binary, 0 Secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VER="8.30.1"
+          GITLEAKS_TAR="gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/${GITLEAKS_TAR}" -o "${TMP_DIR}/${GITLEAKS_TAR}"
+          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${TMP_DIR}/${GITLEAKS_TAR}" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/${GITLEAKS_TAR}" -C "${TMP_DIR}" gitleaks
+          "${TMP_DIR}/gitleaks" git --redact --no-banner --verbose .
 
   android-unit-tests:
     name: Android Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: "8.10.2"
 
@@ -149,9 +192,16 @@ jobs:
         working-directory: android-app
         shell: bash
         run: |
+          set -euo pipefail
+          GRADLE_ARGS=(--no-daemon)
+          if [ -f "gradle/verification-metadata.xml" ]; then
+            GRADLE_ARGS+=(--dependency-verification=strict)
+          else
+            echo "::error::Missing android-app/gradle/verification-metadata.xml" && exit 1
+          fi
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew testDebugUnitTest --no-daemon
+            ./gradlew testDebugUnitTest "${GRADLE_ARGS[@]}"
           else
-            gradle testDebugUnitTest --no-daemon
+            gradle testDebugUnitTest "${GRADLE_ARGS[@]}"
           fi

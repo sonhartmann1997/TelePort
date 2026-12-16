@@ -42,9 +42,29 @@ class TelePortApplication : Application() {
         )
     }
 
+    private fun isIsolatedPlayerProcess(): Boolean {
+        return try {
+            val procName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                getProcessName()
+            } else {
+                java.io.File("/proc/self/cmdline").readText(Charsets.UTF_8).trim('\u0000', ' ', '\n', '\r')
+            }
+            procName.endsWith(":player")
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+
+        // In the isolated `:player` process, skip main-process startup janitor & eager TDLib auto-start
+        // so both processes never race on `tdlib_db` or cache cleanup; `:player` starts TDLib on demand.
+        if (isIsolatedPlayerProcess()) {
+            tdLibManager.registerNetworkCallback()
+            return
+        }
 
         // 1. Run filesystem startup janitor on cacheDir/tdlib_files (sparing active upload-staging files)
         tdLibManager.runStartupFileJanitor()

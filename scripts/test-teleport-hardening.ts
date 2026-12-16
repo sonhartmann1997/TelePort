@@ -498,23 +498,39 @@ function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
     'ensureTeleportV1Schema alterColumns must register user_state_idempotency columns'
   );
 
-  // 2. Kollision 2: atomic admin/batch revision increment + monotonic upsert guard + catalog/sync cache-poisoning protection
+  // 2. Kollision 2: V1.4-Final atomic admin/batch CAS (WHERE EXISTS system_meta + UPDATE system_meta last) & no legacy fallthrough
+  const guardsPath = path.resolve(process.cwd(), 'worker-modules/09-1-teleport-v14-guards.js');
+  const guardsSrc = fs.readFileSync(guardsPath, 'utf8');
   assert.ok(
-    coreSrc.includes(
-      'WHERE excluded.revision_id >= media_catalog.revision_id'
-    ),
-    'media_catalog upsert must guard against out-of-order batch regression'
+    coreSrc.includes('error: "LEGACY_ADMIN_BATCH_DISABLED"'),
+    '09-0-teleport-v1-core.js must hard-disable legacy admin/batch fallthrough'
   );
   assert.ok(
-    coreSrc.includes(
-      'WHERE excluded.revision_id >= media_sources.revision_id'
-    ),
-    'media_sources upsert must guard against out-of-order batch regression'
+    !guardsSrc.includes('Legacy V1 admin/batch compatibility fallthrough') &&
+      guardsSrc.includes('error: "EXPECTED_CATALOG_REVISION_REQUIRED"'),
+    '09-1-teleport-v14-guards.js must reject admin/batch payloads without expected_catalog_revision_id (no legacy fallthrough)'
   );
   assert.ok(
-    coreSrc.includes('const MAX_ATOMIC_REV_DATA_STMTS = 48;') &&
-      coreSrc.includes('await tpV1RunD1BatchWithRetry(rawDb, atomicTx);'),
-    'admin/batch must commit system_meta catalog_revision_id increment + data upserts in one atomic D1 batch'
+    guardsSrc.includes(
+      'WHERE EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND catalog_revision_id = ?10) ON CONFLICT(media_id) DO UPDATE'
+    ) &&
+      guardsSrc.includes(
+        'WHERE EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND catalog_revision_id = ?11) ON CONFLICT(media_id, season, episode) DO UPDATE'
+      ),
+    'media_catalog and media_sources upserts must atomically guard against stale/out-of-order revision regressions via system_meta CAS'
+  );
+  assert.ok(
+    guardsSrc.includes(
+      'UPDATE system_meta SET catalog_revision_id = ?1, updated_at = ?2 WHERE id = 1 AND catalog_revision_id = ?3'
+    ) &&
+      guardsSrc.includes('await tpV1RunD1BatchWithRetry(rawDb, [...casWriteStmts, finalMetaStmt]);'),
+    'admin/batch must commit data upserts + guarded UPDATE system_meta as the final statement in one atomic D1 DB.batch'
+  );
+  assert.ok(
+    guardsSrc.includes('error: "LEGACY_SERIES_ID_WRITE_FORBIDDEN"') &&
+      guardsSrc.includes('tpV14IsValidGcmEnvelopeB64u(encryptedMeta, 1024, false)') &&
+      guardsSrc.includes('tpV14IsValidGcmEnvelopeB64u(encryptedSources, 1024, false)'),
+    'admin/batch must reject legacy s_ media_ids and disallow 0x01 GCM envelopes (allowV1=false) on new catalog writes'
   );
   assert.ok(
     coreSrc.includes('AND revision_id <= ?4 ORDER BY revision_id ASC, media_id ASC LIMIT ?3'),
@@ -601,23 +617,33 @@ function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
     'admin/key-rotation commit must atomically verify envelope completeness and prevent key_version regression'
   );
 
-  // 5. stream/request-chunk singleflight coalescing, CAS overwrite, atomic forceRedeliver capture, and race-safe conditional LRU eviction
+  // 5. V1.4-Final stream/request-chunk & request-slab delivery guard: no legacy raw-channel fallthrough, revocation check, data+storage JOIN, coalescing & conditional LRU eviction
+  const guardsPath = path.resolve(process.cwd(), 'worker-modules/09-1-teleport-v14-guards.js');
+  const guardsSrc = fs.readFileSync(guardsPath, 'utf8');
   assert.ok(
-    coreSrc.includes('const tpV1ChunkDeliveryInflightMap = new Map();') &&
-      coreSrc.includes('if (inflightKey && tpV1ChunkDeliveryInflightMap.has(inflightKey))'),
-    'stream/request-chunk must coalesce parallel same-chunk requests within an isolate'
+    coreSrc.includes('return await tpV14HandleRequestSlab(request, url, env, ctx);') &&
+      coreSrc.includes('error: "LEGACY_CHUNK_DELIVERY_FORBIDDEN"'),
+    '09-0-teleport-v1-core.js must route request-chunk exclusively through tpV14HandleRequestSlab and block legacy raw chunk delivery'
   );
   assert.ok(
-    coreSrc.includes(
-      'DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4 AND last_used_at = ?5 AND delivered_bot_msg_id = ?6'
-    ) && coreSrc.includes('const actuallyEvictedRows = [];'),
-    'LRU eviction must conditionally delete on (last_used_at, delivered_bot_msg_id) and only deleteMessages for confirmed evicted rows'
+    guardsSrc.includes('if (await tpV14IsDeviceRevoked(rawDb, deviceId))') &&
+      guardsSrc.includes('error: "RAW_ROUTING_FORBIDDEN"') &&
+      guardsSrc.includes(
+        "FROM slabs s JOIN storage_channels c ON c.channel_id = s.channel_id WHERE s.slab_id = ?1 AND s.role = 'data' AND c.role = 'storage' AND c.is_active = 1 LIMIT 1"
+      ),
+    'tpV14HandleRequestSlab must enforce device_revocations, reject raw routing params, and require slabs.role=data + storage_channels.role=storage & is_active=1'
   );
   assert.ok(
-    coreSrc.includes(
-      'WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = ?4 AND last_used_at = ?12 AND delivered_bot_msg_id = ?13'
-    ),
-    'Expired chunk overwrite must use optimistic CAS to avoid clobbering concurrent fresh deliveries'
+    guardsSrc.includes('const tpV14SlabDeliveryInflightMap = new Map();') &&
+      guardsSrc.includes('if (inflightKey && tpV14SlabDeliveryInflightMap.has(inflightKey))'),
+    'tpV14HandleRequestSlab must coalesce parallel same-slab requests within an isolate'
+  );
+  assert.ok(
+    guardsSrc.includes(
+      'DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND slab_id = ?3 AND last_used_at = ?4 AND delivered_bot_msg_id = ?5'
+    ) &&
+      guardsSrc.includes('Number(delResults?.[i]?.meta?.changes ?? 0) === 1'),
+    'Slab LRU eviction must conditionally delete on (last_used_at, delivered_bot_msg_id) and only deleteMessages for confirmed evicted rows'
   );
 }
 
@@ -1125,12 +1151,13 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       sqlite
         .prepare(`INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
         .run(uhPair, nowMs, nowMs);
+      const phoneKp = await genEd25519();
       sqlite
         .prepare(
           `INSERT OR IGNORE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
-           VALUES (?, 'dev_pair_host', 'web', 'Host', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+           VALUES (?, 'dev_pair_host', 'web', 'Host', ?, 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
         )
-        .run(uhPair, nowMs, nowMs);
+        .run(uhPair, phoneKp.publicKeyB64u, nowMs, nowMs);
       const hostToken = await signV1Session(SESSION_SECRET, { uh: uhPair, did: 'dev_pair_host', exp: nowMs + 3600_000 });
 
       const makeValidX25519PubP1 = (seed: number): string => {
@@ -1138,11 +1165,44 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         for (let i = 0; i < 32; i++) b[i] = ((seed * 53 + i + 7) & 0xff) || 1;
         return bytesToBase64Url(b);
       };
+      const makeWrap02 = (plainLen: number, seed: number): string => {
+        const out = new Uint8Array(93 + plainLen);
+        out[0] = 0x02;
+        for (let i = 1; i < out.length; i++) out[i] = ((seed * 37 + i) & 0xff) || 1;
+        return bytesToBase64Url(out);
+      };
+      const solvePow = async (ip: string): Promise<{ pow_challenge: string; pow_nonce: string }> => {
+        const powRes = await call('GET', '/api/v1/pairing/pow', { ip });
+        assert.equal(powRes.status, 200);
+        const ch = String(powRes.json.pow_challenge);
+        const diff = Number(powRes.json.difficulty || 12);
+        for (let n = 0; n < 200000; n++) {
+          const nonce = String(n);
+          const digest = new Uint8Array(
+            await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(`tp-v2-pow:${ch}:${nonce}`))
+          );
+          let rem = diff;
+          let ok = true;
+          for (let i = 0; i < digest.length && rem > 0; i++) {
+            if (rem >= 8) {
+              if (digest[i] !== 0) { ok = false; break; }
+              rem -= 8;
+            } else {
+              if ((digest[i] & ((0xff << (8 - rem)) & 0xff)) !== 0) ok = false;
+              rem = 0;
+            }
+          }
+          if (ok) return { pow_challenge: ch, pow_nonce: nonce };
+        }
+        throw new Error('Failed to solve PoW');
+      };
+
       const tvKp = await genEd25519();
       const wrongKp = await genEd25519();
       const tvDevId = 'tv_p1_audit';
       const tvEncPub = makeValidX25519PubP1(11);
       const tvBindSig = await tvKp.sign(`TP_ENC_BIND:${tvDevId}:${tvEncPub}`);
+      const pow1 = await solvePow('198.51.100.71');
 
       const startRes = await call('POST', '/api/v1/pairing/start', {
         ip: '198.51.100.71',
@@ -1153,6 +1213,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
           device_pubkey_b64u: tvKp.publicKeyB64u,
           device_enc_pub_key: tvEncPub,
           enc_key_sig_b64u: tvBindSig,
+          ...pow1,
         },
       });
       assert.equal(startRes.status, 200);
@@ -1167,51 +1228,59 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         ip: '198.51.100.72',
         body: { pairing_code: code, device_id: tvDevId },
       });
-      assert.equal(noSigPoll.status, 400, 'POST /api/v1/pairing/poll without poll_ts/poll_sig_b64u must fail (400)');
+      assert.equal(noSigPoll.status, 400, 'POST /api/v1/pairing/poll without timestamp/device_poll_sig_b64u must fail (400)');
 
       // POST with wrong Ed25519 key signature -> 403
       const pollTs = Date.now();
       const badSig = await wrongKp.sign(`TP_PAIR_POLL:${code}:${tvDevId}:${pollTs}`);
       const badSigPoll = await call('POST', '/api/v1/pairing/poll', {
         ip: '198.51.100.73',
-        body: { pairing_code: code, device_id: tvDevId, poll_ts: pollTs, poll_sig_b64u: badSig },
+        body: { pairing_code: code, device_id: tvDevId, timestamp: pollTs, device_poll_sig_b64u: badSig },
       });
       assert.equal(badSigPoll.status, 403, 'POST /api/v1/pairing/poll with wrong Ed25519 signature must fail (403)');
       assert.equal(badSigPoll.json.error, 'PAIRING_POLL_SIGNATURE_INVALID');
 
-      // Lookup & Commit pairing
+      // Lookup & Commit pairing (V1.4-Final §5.3 #5)
       const luRes = await call('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.74',
         headers: { Authorization: `Bearer ${hostToken}` },
-        body: { pairing_code: code, phone_enc_pub_key: makeValidX25519PubP1(12) },
+        body: { pairing_code: code, phone_device_id: 'dev_pair_host', phone_enc_pub_key: makeValidX25519PubP1(12) },
       });
       assert.equal(luRes.status, 200);
+      const commitSig1 = await phoneKp.sign(
+        `TP_PAIR_COMMIT:${code}:${tvDevId}:${tvKp.publicKeyB64u}:${tvEncPub}:${uhPair}`
+      );
       const cmRes = await call('POST', '/api/v1/pairing/commit', {
         ip: '198.51.100.75',
         headers: { Authorization: `Bearer ${hostToken}` },
         body: {
           pairing_code: code,
-          wrapped_user_key_b64u: 'wuk_tv_p1',
-          wrapped_app_keys: { '1': 'wak_tv_p1' },
+          phone_device_id: 'dev_pair_host',
+          phone_commit_sig_b64u: commitSig1,
+          pairing_wrapped_user_key_b64u: makeWrap02(65, 1),
+          wrapped_user_key_b64u: makeWrap02(65, 2),
+          wrapped_app_keys_b64u: { '1': makeWrap02(32, 3) },
         },
       });
       assert.equal(cmRes.status, 200);
 
-      // Valid Ed25519 signature poll -> 200 + session_token
+      // Valid Ed25519 signature poll -> 200, idempotent, WITHOUT session_token
       const validTs = Date.now();
       const validSig = await tvKp.sign(`TP_PAIR_POLL:${code}:${tvDevId}:${validTs}`);
       const goodPoll = await call('POST', '/api/v1/pairing/poll', {
         ip: '198.51.100.76',
-        body: { pairing_code: code, device_id: tvDevId, poll_ts: validTs, poll_sig_b64u: validSig },
+        body: { pairing_code: code, device_id: tvDevId, timestamp: validTs, device_poll_sig_b64u: validSig },
       });
       assert.equal(goodPoll.status, 200, `Valid Ed25519 poll failed: ${JSON.stringify(goodPoll.json)}`);
       assert.equal(goodPoll.json.status, 'approved');
-      assert.ok(typeof goodPoll.json.session_token === 'string' && String(goodPoll.json.session_token).startsWith('tp1s.'));
+      assert.equal(goodPoll.json.session_token, undefined, 'V1.4 pairing/poll must never return session_token');
+      assert.ok(typeof goodPoll.json.pairing_wrapped_user_key_b64u === 'string');
 
       // Start a second approved pairing session, then revoke user via admin/users -> pairing_sessions must be atomically wiped!
       const tvKp2 = await genEd25519();
       const tvDevId2 = 'tv_p1_revoked_user';
       const tvEncPub2 = makeValidX25519PubP1(13);
+      const pow2 = await solvePow('198.51.100.77');
       const startRes2 = await call('POST', '/api/v1/pairing/start', {
         ip: '198.51.100.77',
         body: {
@@ -1221,21 +1290,27 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
           device_pubkey_b64u: tvKp2.publicKeyB64u,
           device_enc_pub_key: tvEncPub2,
           enc_key_sig_b64u: await tvKp2.sign(`TP_ENC_BIND:${tvDevId2}:${tvEncPub2}`),
+          ...pow2,
         },
       });
       const code2 = String(startRes2.json.pairing_code);
       await call('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.78',
         headers: { Authorization: `Bearer ${hostToken}` },
-        body: { pairing_code: code2, phone_enc_pub_key: makeValidX25519PubP1(14) },
+        body: { pairing_code: code2, phone_device_id: 'dev_pair_host', phone_enc_pub_key: makeValidX25519PubP1(14) },
       });
       await call('POST', '/api/v1/pairing/commit', {
         ip: '198.51.100.79',
         headers: { Authorization: `Bearer ${hostToken}` },
         body: {
           pairing_code: code2,
-          wrapped_user_key_b64u: 'wuk_tv_p2',
-          wrapped_app_keys: { '1': 'wak_tv_p2' },
+          phone_device_id: 'dev_pair_host',
+          phone_commit_sig_b64u: await phoneKp.sign(
+            `TP_PAIR_COMMIT:${code2}:${tvDevId2}:${tvKp2.publicKeyB64u}:${tvEncPub2}:${uhPair}`
+          ),
+          pairing_wrapped_user_key_b64u: makeWrap02(65, 4),
+          wrapped_user_key_b64u: makeWrap02(65, 5),
+          wrapped_app_keys_b64u: { '1': makeWrap02(32, 6) },
         },
       });
 
@@ -1252,7 +1327,7 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       assert.equal(wipedRow.wrapped_app_keys_b64u, '');
       assert.equal(wipedRow.wrapped_user_key_b64u, '');
 
-      // Even if a session row were still 'approved' in DB for a revoked user, pairing/poll must block minting session_token
+      // Even if a session row were still 'approved' in DB for a revoked user, pairing/poll must block
       sqlite
         .prepare(`UPDATE pairing_sessions SET status = 'approved', wrapped_app_keys_b64u = '{"1":"x"}' WHERE pairing_code = ?`)
         .run(code2);
@@ -1262,11 +1337,11 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
         body: {
           pairing_code: code2,
           device_id: tvDevId2,
-          poll_ts: revTs,
-          poll_sig_b64u: await tvKp2.sign(`TP_PAIR_POLL:${code2}:${tvDevId2}:${revTs}`),
+          timestamp: revTs,
+          device_poll_sig_b64u: await tvKp2.sign(`TP_PAIR_POLL:${code2}:${tvDevId2}:${revTs}`),
         },
       });
-      assert.equal(revPoll.status, 403, 'pairing/poll must block revoked user from minting a session_token');
+      assert.equal(revPoll.status, 403, 'pairing/poll must block revoked user');
       assert.equal(revPoll.json.error, 'USER_REVOKED_OR_INACTIVE');
     }
 
@@ -1693,6 +1768,28 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
     }
 
     // 4b. Start valid pairing session & verify attempts cap = 10 in /api/v1/pairing/lookup
+    const powResP2 = await callW('GET', '/api/v1/pairing/pow', { ip: '198.51.100.203' });
+    assert.equal(powResP2.status, 200);
+    const powChP2 = String(powResP2.json.pow_challenge);
+    const powDiffP2 = Number(powResP2.json.difficulty || 12);
+    let powNonceP2 = '0';
+    for (let n = 0; n < 200000; n++) {
+      const digest = new Uint8Array(
+        await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(`tp-v2-pow:${powChP2}:${n}`))
+      );
+      let rem = powDiffP2;
+      let ok = true;
+      for (let i = 0; i < digest.length && rem > 0; i++) {
+        if (rem >= 8) {
+          if (digest[i] !== 0) { ok = false; break; }
+          rem -= 8;
+        } else {
+          if ((digest[i] & ((0xff << (8 - rem)) & 0xff)) !== 0) ok = false;
+          rem = 0;
+        }
+      }
+      if (ok) { powNonceP2 = String(n); break; }
+    }
     const okStart = await callW('POST', '/api/v1/pairing/start', {
       ip: '198.51.100.203',
       body: {
@@ -1702,6 +1799,8 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
         device_pubkey_b64u: edKp.publicKeyB64u,
         device_enc_pub_key: validX.publicKeyB64u,
         enc_key_sig_b64u: cryptoMod.signDeviceEncKeyBind(edKp.privateKeyBytes, 'tv_attempts_cap', validX.publicKeyB64u),
+        pow_challenge: powChP2,
+        pow_nonce: powNonceP2,
       },
     });
     assert.equal(okStart.status, 200);
@@ -1717,9 +1816,9 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
     sqlite
       .prepare(
         `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
-         VALUES (?, 'dev_p2_host', 'web', 'Host', 'pk', 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
+         VALUES (?, 'dev_p2_host', 'web', 'Host', ?, 'ek', 'sig', 'wuk', 'tgh', NULL, ?, ?)`
       )
-      .run(uhP2, nowMs, nowMs);
+      .run(uhP2, edKp.publicKeyB64u, nowMs, nowMs);
     const payloadB64 = cryptoMod.bytesToBase64Url(
       cryptoMod.utf8ToBytes(JSON.stringify({ uh: uhP2, did: 'dev_p2_host', exp: nowMs + 3600_000 }))
     );
@@ -1731,7 +1830,7 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
     const badLookup = await callW('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.204',
       headers: { Authorization: `Bearer ${hostTok}` },
-      body: { pairing_code: pairCode, phone_enc_pub_key: zero32B64u },
+      body: { pairing_code: pairCode, phone_device_id: 'dev_p2_host', phone_enc_pub_key: zero32B64u },
     });
     assert.equal(badLookup.status, 400);
     assert.equal(badLookup.json.error, 'INVALID_X25519_PUBLIC_KEY');
@@ -1742,14 +1841,14 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
       const lu = await callW('POST', '/api/v1/pairing/lookup', {
         ip: `198.51.100.${210 + attempt}`,
         headers: { Authorization: `Bearer ${hostTok}` },
-        body: { pairing_code: pairCode, phone_enc_pub_key: phoneX.publicKeyB64u },
+        body: { pairing_code: pairCode, phone_device_id: 'dev_p2_host', phone_enc_pub_key: phoneX.publicKeyB64u },
       });
       assert.equal(lu.status, 200, `Attempt ${attempt}/10 should succeed, got ${lu.status}`);
     }
     const cappedLookup = await callW('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.230',
       headers: { Authorization: `Bearer ${hostTok}` },
-      body: { pairing_code: pairCode, phone_enc_pub_key: phoneX.publicKeyB64u },
+      body: { pairing_code: pairCode, phone_device_id: 'dev_p2_host', phone_enc_pub_key: phoneX.publicKeyB64u },
     });
     assert.equal(cappedLookup.status, 429, '11th lookup must be rejected with 429 PAIRING_MAX_ATTEMPTS_EXCEEDED');
     assert.equal(cappedLookup.json.error, 'PAIRING_MAX_ATTEMPTS_EXCEEDED');
@@ -1774,8 +1873,24 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
     );
     const adminClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-admin-client.ts'), 'utf8');
     assert.ok(
-      adminClientSrc.includes('localStorage.removeItem(`admin_idb_${key}`)'),
-      'adminIdbSet must clear localStorage mirror once IndexedDB persistence succeeds'
+      !adminClientSrc.includes('admin_idb_') && !adminClientSrc.includes('localStorage.'),
+      'teleport-admin-client.ts must NEVER store or mirror key material in localStorage (admin_idb_* removed)'
+    );
+    assert.ok(
+      adminClientSrc.includes('ADMIN_ENVELOPE_BATCH_SIZE = 32') &&
+        adminClientSrc.includes("'X-Admin-Sig'") &&
+        adminClientSrc.includes("host !== '127.0.0.1'") &&
+        adminClientSrc.includes('AdminSignerWorkerHost'),
+      'teleport-admin-client.ts must enforce X-Admin-Sig, local 127.0.0.1 origin, isolated WebWorker signer, and <=40 envelope pagination'
+    );
+    const keyringSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+    assert.ok(
+      !keyringSrc.includes('idb_fallback_') &&
+        !keyringSrc.includes('admin_idb_') &&
+        !keyringSrc.includes('localStorage.setItem(KEYRING_META_KEY') &&
+        !keyringSrc.includes('localStorage.setItem(KEYRING_USER_KEY') &&
+        !keyringSrc.includes('localStorage.setItem(KEYRING_APP_KEYS'),
+      'teleport-keyring.ts must NEVER persist key material or idb_fallback_* blobs in localStorage'
     );
     const androidUploaderSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TdLibSinglePassUploader.kt'),
@@ -2035,7 +2150,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(floatEp.status, 400);
     assert.equal(floatEp.json.error, 'INVALID_SEASON_OR_EPISODE');
 
-    for (const badKv of [0, -1, 999, 'abc']) {
+    for (const badKv of [0, -1, 1.5, 'abc']) {
       const badKvRes = await callW('POST', '/api/user/progress', {
         ip: '198.51.100.43',
         headers: { Authorization: `Bearer ${activeTok}` },
@@ -2044,6 +2159,20 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
       assert.equal(badKvRes.status, 400, `key_version=${badKv} must fail with 400`);
       assert.equal(badKvRes.json.error, 'INVALID_KEY_VERSION');
     }
+
+    // User-Private-Key version is independent of app_key_version / min_write_key_version (CONTRACT.md §4.1)
+    const indepKvEnv = await cryptoMod.encryptGcmJson(
+      validGcmKey,
+      { pos: 42 },
+      cryptoMod.buildProgressAad(activeUh, 'default', 'm_551', 0, 0, 2)
+    );
+    const indepKvRes = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.43',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: { media_id: 'm_551', season: 0, episode: 0, key_version: 2, base_revision_id: 0, encrypted_state_b64u: indepKvEnv },
+    });
+    assert.equal(indepKvRes.status, 200, 'user/progress must accept user_key_version independent of app_key_version');
+    assert.equal(indepKvRes.json.ok, true);
 
     const hugeEnvRes = await callW('POST', '/api/user/watchlist', {
       ip: '198.51.100.44',
@@ -2079,9 +2208,18 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(badSrcSeason.json.error, 'INVALID_SEASON_OR_EPISODE');
   }
 
-  // 5. stream/request-chunk: rejects negative target_chat_id & enforces force_redeliver rate limit (6/60s)
+  // 5. V1.4-Final stream/request-chunk & request-slab: blocks raw routing params, enforces data+storage JOIN & device_revocations, and rate-limits force_redeliver (6/60s)
   {
-    const negTarget = await callW('POST', '/api/stream/request-chunk', {
+    const validDataSlabId = 'a1'.repeat(16);
+    const paritySlabId = 'b2'.repeat(16);
+    const inactiveChSlabId = 'c3'.repeat(16);
+    const adminChSlabId = 'd4'.repeat(16);
+    const INACTIVE_STORAGE_CH = '-1002222333399';
+    const ADMIN_CH = '-1002222333388';
+    const slabRootHex = 'f0'.repeat(32);
+
+    // 5a. Negative test: Direct request with raw source_chat_id / source_message_id without valid slab_id MUST be rejected
+    const rawRoutingRes = await callW('POST', '/api/stream/request-chunk', {
       ip: '198.51.100.60',
       headers: { Authorization: `Bearer ${activeTok}` },
       body: {
@@ -2089,35 +2227,142 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
         chunk_index: 0,
         source_chat_id: ALLOWED_STORAGE_CH,
         source_message_id: 100,
+        target_chat_id: activeTgId,
+      },
+    });
+    assert.equal(rawRoutingRes.status, 400, 'Direct raw source_chat_id/source_message_id request must be rejected');
+    assert.equal(rawRoutingRes.json.error, 'RAW_ROUTING_FORBIDDEN');
+
+    // 5b. Negative test: Negative target_chat_id must be rejected even with valid slab_id format
+    const negTarget = await callW('POST', '/api/v1/stream/request-chunk', {
+      ip: '198.51.100.60',
+      headers: { Authorization: `Bearer ${activeTok}` },
+      body: {
+        slab_id: validDataSlabId,
         target_chat_id: '-1009876543210',
       },
     });
     assert.equal(negTarget.status, 400);
     assert.equal(negTarget.json.error, 'INVALID_TARGET_CHAT_ID');
 
-    // Hit force_redeliver 7 times -> 7th must be 429 RATE_LIMITED
-    let seventhStatus = 0;
-    let seventhErr = '';
-    for (let i = 1; i <= 7; i++) {
-      const res = await callW('POST', '/api/stream/request-chunk', {
-        ip: '198.51.100.61',
+    // Seed storage_channels & slabs to verify authoritative routing guard (slabs.role='data' AND storage_channels.role='storage' AND is_active=1)
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO storage_channels (channel_id, role, zone, account_slot, dc_id, msg_count, is_writable, is_active, health_status, fail_count, created_at)
+         VALUES (?, 'storage', 'eu-central', 1, 2, 0, 1, 1, 'healthy', 0, ?),
+                (?, 'storage', 'eu-central', 1, 2, 0, 0, 0, 'offline', 3, ?),
+                (?, 'admin', 'eu-central', 1, 2, 0, 1, 1, 'healthy', 0, ?)`
+      )
+      .run(ALLOWED_STORAGE_CH, nowMs, INACTIVE_STORAGE_CH, nowMs, ADMIN_CH, nowMs);
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO slabs (slab_id, role, channel_id, bot_api_message_id, tdlib_message_id, byte_size, slab_root_hex, key_version, active_slots, stripe_id, stripe_pos, updated_at, created_at)
+         VALUES (?, 'data', ?, 101, ?, 201334784, ?, 1, 192, '', 0, ?, ?),
+                (?, 'parity', ?, 102, ?, 201334784, ?, 1, 192, 'stripe_1', 4, ?, ?),
+                (?, 'data', ?, 103, ?, 201334784, ?, 1, 192, '', 0, ?, ?),
+                (?, 'data', ?, 104, ?, 201334784, ?, 1, 192, '', 0, ?, ?)`
+      )
+      .run(
+        validDataSlabId, ALLOWED_STORAGE_CH, 101 * 1048576, slabRootHex, nowMs, nowMs,
+        paritySlabId, ALLOWED_STORAGE_CH, 102 * 1048576, slabRootHex, nowMs, nowMs,
+        inactiveChSlabId, INACTIVE_STORAGE_CH, 103 * 1048576, slabRootHex, nowMs, nowMs,
+        adminChSlabId, ADMIN_CH, 104 * 1048576, slabRootHex, nowMs, nowMs
+      );
+
+    // 5c. Negative tests: parity slab, inactive storage channel, and non-storage (admin) channel must all be blocked (403 FORBIDDEN_SLAB_ROUTING)
+    for (const [label, forbiddenSlabId] of [
+      ['parity slab', paritySlabId],
+      ['inactive storage channel slab', inactiveChSlabId],
+      ['admin channel slab', adminChSlabId],
+    ]) {
+      const blockedSlab = await callW('POST', '/api/v1/stream/request-slab', {
+        ip: '198.51.100.60',
         headers: { Authorization: `Bearer ${activeTok}` },
-        body: {
-          source_id: 'src_0123456789abcdef01234567',
-          chunk_index: 0,
-          source_chat_id: ALLOWED_STORAGE_CH,
-          source_message_id: 100,
-          target_chat_id: activeTgId,
-          force_redeliver: true,
-        },
+        body: { slab_id: forbiddenSlabId, target_chat_id: activeTgId },
       });
-      if (i === 7) {
-        seventhStatus = res.status;
-        seventhErr = String(res.json?.error || '');
-      }
+      assert.equal(blockedSlab.status, 403, `${label} must be blocked with 403`);
+      assert.equal(blockedSlab.json.error, 'FORBIDDEN_SLAB_ROUTING');
     }
-    assert.equal(seventhStatus, 429, '7th force_redeliver within 60s must be rate-limited');
-    assert.equal(seventhErr, 'RATE_LIMITED');
+
+    // 5d. Negative test: revoked device in device_revocations must be hard-rejected (403 DEVICE_REVOKED)
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+         VALUES (?, 'dev_p3_revoked', 'web', 'Rev', 'pk', 'ek', 'sig', 'wuk', '', NULL, ?, ?)`
+      )
+      .run(activeUh, nowMs, nowMs);
+    sqlite
+      .prepare(
+        `INSERT INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) VALUES ('dev_p3_revoked', ?, 1, ?)`
+      )
+      .run(activeUh, nowMs);
+    const revokedTok = await signSession(activeUh, 'dev_p3_revoked');
+    const revokedRes = await callW('POST', '/api/v1/stream/request-slab', {
+      ip: '198.51.100.60',
+      headers: { Authorization: `Bearer ${revokedTok}` },
+      body: { slab_id: validDataSlabId, target_chat_id: activeTgId },
+    });
+    assert.ok(
+      (revokedRes.status === 401 && revokedRes.json.error === 'UNAUTHORIZED') ||
+        (revokedRes.status === 403 && revokedRes.json.error === 'DEVICE_REVOKED'),
+      `Revoked device in device_revocations (even with user_devices.revoked_at IS NULL) must be rejected before slab delivery (got ${revokedRes.status} ${revokedRes.json?.error})`
+    );
+
+    // 5e. Positive test + force_redeliver rate limit (6/60s -> 7th returns 429 RATE_LIMITED)
+    const prevSlabFetch = globalThis.fetch;
+    let botMsgSeq = 5000;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/getMe')) {
+        return new Response(JSON.stringify({ ok: true, result: { username: 'tp_delivery_bot' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/copyMessage')) {
+        botMsgSeq += 1;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: botMsgSeq } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/deleteMessage')) {
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    }) as any;
+
+    try {
+      let seventhStatus = 0;
+      let seventhErr = '';
+      for (let i = 1; i <= 7; i++) {
+        const res = await callW('POST', '/api/v1/stream/request-chunk', {
+          ip: '198.51.100.61',
+          headers: { Authorization: `Bearer ${activeTok}` },
+          body: {
+            slab_id: validDataSlabId,
+            target_chat_id: activeTgId,
+            force_redeliver: true,
+          },
+        });
+        if (i === 1) {
+          assert.equal(res.status, 200, 'Valid data slab on active storage channel must deliver via tpV14HandleRequestSlab');
+          assert.equal(res.json.ok, true);
+          assert.equal(res.json.slab_id, validDataSlabId);
+        }
+        if (i === 7) {
+          seventhStatus = res.status;
+          seventhErr = String(res.json?.error || '');
+        }
+      }
+      assert.equal(seventhStatus, 429, '7th force_redeliver within 60s must be rate-limited');
+      assert.equal(seventhErr, 'RATE_LIMITED');
+    } finally {
+      globalThis.fetch = prevSlabFetch;
+    }
   }
 
   // 6. admin/key-rotation & admin/batch hardening
@@ -2168,19 +2413,43 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(badMinWrite.status, 400);
     assert.equal(badMinWrite.json.error, 'INVALID_MIN_WRITE_KEY_VERSION');
 
-    const badBatchChannel = await signAdmin(
+    // 6a. Negative test: Legacy admin/batch WITHOUT expected_catalog_revision_id must be hard-rejected (400)
+    const legacyNoExpectedRev = await signAdmin(
       'POST',
       '/api/v1/admin/batch',
       {
         key_version: 1,
-        active_stream_chunks: [
+        media_catalog: [
           {
-            source_id: 'src_bad_channel_0000000000',
-            chunk_index: 0,
+            media_id: 'm_998',
+            tmdb_id: 998,
+            media_type: 'movie',
+            encrypted_meta_b64u: validUserStateEnv,
+          },
+        ],
+      },
+      '198.51.100.72'
+    );
+    assert.equal(legacyNoExpectedRev.status, 400, 'Legacy admin/batch without expected_catalog_revision_id must be rejected');
+    assert.equal(legacyNoExpectedRev.json.error, 'EXPECTED_CATALOG_REVISION_REQUIRED');
+
+    // 6b. Negative test: Forbidden storage channel on slabs[] must fail with 403 FORBIDDEN_SOURCE_CHANNEL
+    const badBatchChannel = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        expected_catalog_revision_id: 0,
+        key_version: 1,
+        slabs: [
+          {
+            slab_id: 'e5'.repeat(16),
+            role: 'data',
             channel_id: '-1009999888877',
             bot_api_message_id: 12,
-            byte_offset: 0,
-            byte_size: 1024,
+            tdlib_message_id: 12 * 1048576,
+            byte_size: 201334784,
+            slab_root_hex: 'aa'.repeat(32),
+            active_slots: 1,
           },
         ],
       },
@@ -2189,10 +2458,54 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     assert.equal(badBatchChannel.status, 403);
     assert.equal(badBatchChannel.json.error, 'FORBIDDEN_SOURCE_CHANNEL');
 
+    // 6c. Negative test: Legacy s_ series IDs must be rejected on writes (400 LEGACY_SERIES_ID_WRITE_FORBIDDEN)
+    const legacySeriesId = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        expected_catalog_revision_id: 0,
+        key_version: 1,
+        media_catalog: [
+          {
+            media_id: 's_999',
+            tmdb_id: 999,
+            media_type: 'tv',
+            encrypted_meta_b64u: validUserStateEnv,
+          },
+        ],
+      },
+      '198.51.100.72'
+    );
+    assert.equal(legacySeriesId.status, 400, 's_-prefixed media_id writes must be rejected');
+    assert.equal(legacySeriesId.json.error, 'LEGACY_SERIES_ID_WRITE_FORBIDDEN');
+
+    // 6d. Negative test: Legacy 0x01 GCM envelopes must be rejected on new admin/batch writes (allowV1=false)
+    const v1EnvelopeWrite = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        expected_catalog_revision_id: 0,
+        key_version: 1,
+        media_catalog: [
+          {
+            media_id: 'm_999',
+            tmdb_id: 999,
+            media_type: 'movie',
+            encrypted_meta_b64u: validUserStateEnv,
+          },
+        ],
+      },
+      '198.51.100.72'
+    );
+    assert.equal(v1EnvelopeWrite.status, 400, '0x01 GCM envelopes must be rejected on new V1.4 catalog writes');
+    assert.equal(v1EnvelopeWrite.json.error, 'INVALID_ENCRYPTED_ENVELOPE');
+
+    // 6e. Negative test: Invalid season on media_sources[] must fail with 400 INVALID_SEASON_OR_EPISODE
     const badBatchSeason = await signAdmin(
       'POST',
       '/api/v1/admin/batch',
       {
+        expected_catalog_revision_id: 0,
         key_version: 1,
         media_sources: [
           {
@@ -2208,6 +2521,68 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
     );
     assert.equal(badBatchSeason.status, 400);
     assert.equal(badBatchSeason.json.error, 'INVALID_SEASON_OR_EPISODE');
+
+    // 6f. Positive + Stale-CAS test: Valid 0x02 catalog batch advances revision 0 -> 1 atomically; stale expected_catalog_revision_id=0 fails with 409 VERSION_CONFLICT without overwriting
+    const validCatalogV2Env = await cryptoMod.encryptGcmJsonV2(
+      validGcmKey,
+      { title: 'V1.4 CAS Test' },
+      cryptoMod.buildCatalogAadV2('m_999', 1, 1),
+      1024
+    );
+    const casOkRes = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        expected_catalog_revision_id: 0,
+        key_version: 1,
+        media_catalog: [
+          {
+            media_id: 'm_999',
+            tmdb_id: 999,
+            media_type: 'movie',
+            encrypted_meta_b64u: validCatalogV2Env,
+          },
+        ],
+      },
+      '198.51.100.73'
+    );
+    assert.equal(casOkRes.status, 200, 'Valid V1.4 CAS batch with 0x02 envelope must succeed');
+    assert.equal(casOkRes.json.catalog_revision_id, 1);
+
+    const staleCatalogV2Env = await cryptoMod.encryptGcmJsonV2(
+      validGcmKey,
+      { title: 'Stale Overwrite Attempt' },
+      cryptoMod.buildCatalogAadV2('m_999', 1, 1),
+      1024
+    );
+    const casStaleRes = await signAdmin(
+      'POST',
+      '/api/v1/admin/batch',
+      {
+        expected_catalog_revision_id: 0,
+        key_version: 1,
+        media_catalog: [
+          {
+            media_id: 'm_999',
+            tmdb_id: 999,
+            media_type: 'movie',
+            encrypted_meta_b64u: staleCatalogV2Env,
+          },
+        ],
+      },
+      '198.51.100.73'
+    );
+    assert.equal(casStaleRes.status, 409, 'Stale expected_catalog_revision_id must be rejected atomically with 409');
+    assert.equal(casStaleRes.json.error, 'VERSION_CONFLICT');
+    const rowAfterStale = sqlite
+      .prepare("SELECT encrypted_meta_b64u, revision_id FROM media_catalog WHERE media_id = 'm_999'")
+      .get() as { encrypted_meta_b64u: string; revision_id: number } | undefined;
+    assert.equal(rowAfterStale?.revision_id, 1);
+    assert.equal(
+      rowAfterStale?.encrypted_meta_b64u,
+      validCatalogV2Env,
+      'Stale CAS batch must not partially mutate media_catalog rows'
+    );
   }
 
   // 7. Legacy /api/tma/stream & /api/tma/stream-batch tg_export_* D1 whitelist check for non-admin VIP
@@ -2797,8 +3172,12 @@ async function testRound22ContractAndMemoryHardening(): Promise<void> {
   // 1. Canonical AAD & binding builders reject delimiter injection while accepting valid IDs
   assert.equal(cryptoMod.buildCatalogAad('m_603', 1), 'v1|media_catalog|m_603|1');
   assert.equal(
-    cryptoMod.buildProgressAad('uh_' + 'a'.repeat(64), 'default', 'tv_1399', 1, 2, 1),
-    `v1|watch_progress|uh_${'a'.repeat(64)}:default:tv_1399:1:2|1`
+    cryptoMod.buildProgressAad('uh_' + 'a'.repeat(61), 'default', 'tv_1399', 1, 2, 1),
+    `v1|watch_progress|uh_${'a'.repeat(61)}:default:tv_1399:1:2|1`
+  );
+  assert.throws(
+    () => cryptoMod.buildProgressAad('uh_' + 'a'.repeat(62), 'default', 'tv_1399', 1, 2, 1),
+    /Invalid userHash/i
   );
   for (const badId of ['m_603|1', 'm_603:0:0', 'm_603\nfoo', 'm_603\x00', 'bad id', 'a'.repeat(65)]) {
     assert.throws(() => cryptoMod.buildCatalogAad(badId, 1), /Invalid mediaId/i);
@@ -3009,7 +3388,7 @@ async function testRound23DeepHardening(): Promise<void> {
 
       kr.setMonotonicLiveAppKey(1, liveKeyBuf);
       (kr as any).userPrivateKey = userKeyBuf;
-      (kr as any).meta.user_hash = 'uh_' + 'b'.repeat(64);
+      (kr as any).meta.user_hash = 'uh_' + 'b'.repeat(61);
       (kr as any).meta.api_id = 123456;
       (kr as any).meta.api_hash = '0123456789abcdef0123456789abcdef';
       (kr as any).initialized = true;
@@ -3038,16 +3417,25 @@ async function testRound23DeepHardening(): Promise<void> {
         'encryptWatchlistPayload must reject delimiter-injected mediaId'
       );
 
-      // 1b. persistToHardwareStorage must NEVER write plaintext api_hash into DeviceStorage/localStorage
+      // 1b. Negative test: persistToHardwareStorage & admin IDB helpers must NEVER write key material or fallback blobs to localStorage (admin_idb_* / idb_fallback_*)
       await kr.persistToHardwareStorage();
-      const persistedMetaRaw = lsMap.get(`idb_fallback_dev_${KEYRING_META_KEY}`) || '';
-      assert.ok(persistedMetaRaw.length > 0, 'Keyring metadata must be persisted to deviceStorage fallback');
-      assert.ok(
-        !persistedMetaRaw.includes('0123456789abcdef0123456789abcdef'),
-        'Plaintext Telegram api_hash must never be written to DeviceStorage / localStorage'
+      for (const [lsKey, lsVal] of lsMap.entries()) {
+        assert.ok(
+          !lsKey.startsWith('idb_fallback_') && !lsKey.startsWith('admin_idb_'),
+          `Key material must NEVER land in localStorage under ${lsKey}`
+        );
+        assert.ok(
+          !lsVal.includes('0123456789abcdef0123456789abcdef'),
+          'Plaintext Telegram api_hash must never be written to localStorage'
+        );
+      }
+      assert.equal(
+        lsMap.has(`idb_fallback_dev_${KEYRING_META_KEY}`),
+        false,
+        'idb_fallback_* localStorage fallback must be completely removed'
       );
 
-      // 1c. fetchWithKeyringAuth & fetchSignedAdminRequest must block cross-origin URLs
+      // 1c. fetchWithKeyringAuth & fetchSignedAdminRequest must block worker-origin admin execution and cross-origin URLs
       await assert.rejects(
         () => kr.fetchWithKeyringAuth('https://attacker.example/steal'),
         /fremden Origin blockiert/i,
@@ -3058,10 +3446,31 @@ async function testRound23DeepHardening(): Promise<void> {
       (globalThis as any).window.TelePortKeyring = kr;
       (admin as any).unlockedAdminPrivKeyRam = new Uint8Array(32).fill(0x33);
       await assert.rejects(
+        () => admin.fetchSignedAdminRequest('https://tma.example.com/api/v1/admin/users'),
+        /127\.0\.0\.1/i,
+        'fetchSignedAdminRequest must refuse execution when Admin-UI runs on a non-127.0.0.1 Worker origin'
+      );
+
+      // Switch to local 127.0.0.1 Admin-UI origin and verify cross-origin target protection & zero admin_idb_* localStorage writes
+      (globalThis as any).window.location = {
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        origin: 'http://127.0.0.1:4173',
+      };
+      admin.setWorkerApiOrigin('https://tma.example.com');
+      await assert.rejects(
         () => admin.fetchSignedAdminRequest('https://attacker.example/api/v1/admin/users'),
         /fremden Origin blockiert/i,
-        'fetchSignedAdminRequest must reject cross-origin URLs'
+        'fetchSignedAdminRequest must reject requests to a foreign Worker API origin'
       );
+      assert.equal(await admin.hasEncryptedAdminKeyInIdb(), false);
+      await admin.clearEncryptedAdminKeyFromIdb();
+      for (const lsKey of lsMap.keys()) {
+        assert.ok(
+          !lsKey.startsWith('admin_idb_') && !lsKey.startsWith('idb_fallback_'),
+          `Admin storage operations must NEVER touch localStorage (${lsKey})`
+        );
+      }
       admin.lockAdminKeyRam();
 
       // 1d. clearUserSession must zeroize userPrivateKey and liveAppKeys byte buffers in-place
@@ -3320,14 +3729,15 @@ async function testRound24DeepHardening(): Promise<void> {
   // 3. Worker Telegram Bot API fetch timeouts & bot-token redaction (static + VM dynamic test)
   {
     const core09 = fs.readFileSync(path.join(rootDir, 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    const guards091 = fs.readFileSync(path.join(rootDir, 'worker-modules/09-1-teleport-v14-guards.js'), 'utf8');
     assert.ok(core09.includes('function tpV1TimeoutSignal('), '09-0 must define tpV1TimeoutSignal');
     assert.ok(core09.includes('function tpV1RedactBotToken('), '09-0 must define tpV1RedactBotToken');
     assert.ok(core09.includes('signal: tpV1TimeoutSignal(6000)'), '09-0 getMe must set timeout signal');
-    assert.ok(core09.includes('signal: tpV1TimeoutSignal(15000)'), '09-0 copyMessage must set timeout signal');
-    assert.ok(core09.includes('signal: tpV1TimeoutSignal(8000)'), '09-0 deleteMessages must set timeout signal');
+    assert.ok(guards091.includes('signal: tpV1TimeoutSignal(12000)'), '09-1 copyMessage must set timeout signal');
+    assert.ok(guards091.includes('signal: tpV1TimeoutSignal(6000)'), '09-1 deleteMessages must set timeout signal');
     assert.ok(
-      core09.includes('message: tpV1RedactBotToken(err?.message || err, botToken)'),
-      '09-0 TELEGRAM_NETWORK_ERROR must redact bot token from error messages'
+      guards091.includes('tpV1RedactBotToken('),
+      '09-1 Telegram delivery errors must redact bot token from error details'
     );
 
     const fnStart = core09.indexOf('function tpV1RedactBotToken(');

@@ -215,7 +215,7 @@
           ? prevSpatialEl.id
           : ((mount && document.activeElement && mount.contains(document.activeElement) && document.activeElement.id) ? document.activeElement.id : "");
         if (mount) {
-          mount.outerHTML = renderImportDiagnosticLogBoxHtml();
+          tpReplaceOuterSafeTemplateClient(mount, renderImportDiagnosticLogBoxHtml());
         } else {
           renderBackupImportBoxDom();
         }
@@ -2181,7 +2181,7 @@
           const expWaitMs = Math.min(8000, 1500 * Math.pow(2, attempt)) + Math.floor(Math.random() * 450);
           const waitMs = Math.max(expWaitMs, serverRetryMs);
           if (progBox) {
-            progBox.innerHTML = '<div style="font-size:12px;color:#fbbf24">⏳ ' + esc(statusLabel) + ': Server kurz ausgelastet (HTTP ' + (st || "Netzwerk") + '), warte ' + (waitMs / 1000).toFixed(1) + 's vor Versuch ' + (attempt + 2) + '/' + MAX_ATTEMPTS + '...</div>';
+            tpMountSafeTemplateClient(progBox, '<div style="font-size:12px;color:#fbbf24">⏳ ' + esc(statusLabel) + ': Server kurz ausgelastet (HTTP ' + (st || "Netzwerk") + '), warte ' + (waitMs / 1000).toFixed(1) + 's vor Versuch ' + (attempt + 2) + '/' + MAX_ATTEMPTS + '...</div>');
           }
           await new Promise(res => setTimeout(res, waitMs));
         }
@@ -2205,7 +2205,7 @@
 
         if (progBox) {
           progBox.style.display = "block";
-          progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">⚙️ Schalte Playlist-Modus in 25er-Batches um...</div>';
+          tpMountSafeTemplateClient(progBox, '<div style="font-size:12px;color:#38bdf8">⚙️ Schalte Playlist-Modus in 25er-Batches um...</div>');
         }
         try {
           while (hasMore && batchSteps < 2000) {
@@ -2231,14 +2231,13 @@
             const total = Math.max(1, Number(r.total || offset));
             const pct = Math.min(100, Math.round((offset / total) * 100));
             if (progBox) {
-              progBox.innerHTML =
-                '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
+              tpMountSafeTemplateClient(progBox, '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
                   '<span>⚡ Synchronisiere Playlist-Modus in 25er-Batches...</span>' +
                   '<b>' + Math.min(offset, total) + ' / ' + total + ' (' + pct + '%)</b>' +
                 '</div>' +
                 '<div style="width:100%;height:8px;background:#1e293b;border-radius:999px;overflow:hidden">' +
                   '<div style="width:' + pct + '%;height:100%;background:#10b981;transition:width 0.2s"></div>' +
-                '</div>';
+                '</div>');
             }
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
@@ -2281,7 +2280,7 @@
 
         if (progBox) {
           progBox.style.display = "block";
-          progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">📋 Starte 25er-Batch-Kopie für „' + esc(targetName.trim()) + '“...</div>';
+          tpMountSafeTemplateClient(progBox, '<div style="font-size:12px;color:#38bdf8">📋 Starte 25er-Batch-Kopie für „' + esc(targetName.trim()) + '“...</div>');
         }
 
         try {
@@ -2310,14 +2309,13 @@
             const total = Math.max(1, Number(r.total || offset));
             const pct = Math.min(100, Math.round((offset / total) * 100));
             if (progBox) {
-              progBox.innerHTML =
-                '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
+              tpMountSafeTemplateClient(progBox, '<div style="display:flex;justify-content:space-between;font-size:12px;color:#34d399;margin-bottom:4px">' +
                   '<span>📋 Kopiere in 25er-Batches nach „' + esc(r.targetFolderName || targetName.trim()) + '“...</span>' +
                   '<b>' + Math.min(offset, total) + ' / ' + total + ' (' + pct + '%)</b>' +
                 '</div>' +
                 '<div style="width:100%;height:8px;background:#1e293b;border-radius:999px;overflow:hidden">' +
                   '<div style="width:' + pct + '%;height:100%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.2s"></div>' +
-                '</div>';
+                '</div>');
             }
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
@@ -2452,7 +2450,7 @@
 
         if (progBox) {
           progBox.style.display = "block";
-          progBox.innerHTML = '<div style="font-size:12px;color:#38bdf8">🔄 Synchronisiere D1-Katalog in 25er-Batches (umgeht Cloudflare 50-Subrequest-Limit)...</div>';
+          tpMountSafeTemplateClient(progBox, '<div style="font-size:12px;color:#38bdf8">🔄 Synchronisiere D1-Katalog in 25er-Batches (umgeht Cloudflare 50-Subrequest-Limit)...</div>');
         }
         try {
           while (hasMore && batchSteps < 2000) {
@@ -2479,14 +2477,13 @@
             const totalInD1 = Math.max(1, Number(r.totalInD1 || offset));
             const pct = Math.min(100, Math.round((offset / totalInD1) * 100));
             if (progBox) {
-              progBox.innerHTML =
-                '<div style="display:flex;justify-content:space-between;font-size:12px;color:#38bdf8;margin-bottom:4px">' +
+              tpMountSafeTemplateClient(progBox, '<div style="display:flex;justify-content:space-between;font-size:12px;color:#38bdf8;margin-bottom:4px">' +
                   '<span>🔄 Synchronisiere D1 → Bot-VIP Playlist (25er-Batches)...</span>' +
                   '<b>' + Math.min(offset, totalInD1) + ' / ' + totalInD1 + ' (' + pct + '%)</b>' +
                 '</div>' +
                 '<div style="width:100%;height:8px;background:#1e293b;border-radius:999px;overflow:hidden">' +
                   '<div style="width:' + pct + '%;height:100%;background:#38bdf8;transition:width 0.2s"></div>' +
-                '</div>';
+                '</div>');
             }
             if (hasMore) await new Promise(res => setTimeout(res, 140));
           }
@@ -2778,7 +2775,7 @@
             if (statusEl) {
               statusEl.style.display = "block";
               statusEl.style.color = "#34d399";
-              statusEl.innerHTML = "✅ <b>Erfolgreich aktiviert!</b> Der permanente Button <b>„" + esc(r.buttonText || buttonText) + "“</b> unten links im Telegram-Chat (<code>setChatMenuButton</code>) sowie alle Schnellbefehle (<code>setMyCommands</code>) und der Inline-Suche-Button sind jetzt live geschaltet.";
+              tpMountSafeTemplateClient(statusEl, "✅ <b>Erfolgreich aktiviert!</b> Der permanente Button <b>„" + esc(r.buttonText || buttonText) + "“</b> unten links im Telegram-Chat (<code>setChatMenuButton</code>) sowie alle Schnellbefehle (<code>setMyCommands</code>) und der Inline-Suche-Button sind jetzt live geschaltet.");
             }
             showHudToast("🚀 Mini-App Menü-Button („" + (r.buttonText || buttonText) + "“) & Befehle live aktiviert!");
           } else {
@@ -3127,7 +3124,7 @@
         const freshHtml = renderWorkerHealthMonitorWidgetHtml(true);
         mounts.forEach(el => {
           const wrapper = document.createElement("div");
-          wrapper.innerHTML = freshHtml;
+          tpMountSafeTemplateClient(wrapper, freshHtml);
           if (wrapper.firstElementChild) {
             el.replaceWith(wrapper.firstElementChild);
           }
@@ -3233,9 +3230,9 @@
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
-          statusBox.innerHTML = clearPassword
+          tpMountSafeTemplateClient(statusBox, clearPassword
             ? "⏳ Entferne Webhook-Passwort & aktualisiere Webhook bei Telegram (<code>setWebhook</code>)..."
-            : "⏳ Speichere Webhook-Konfiguration & registriere Webhook bei Telegram (<code>setWebhook</code>)...";
+            : "⏳ Speichere Webhook-Konfiguration & registriere Webhook bei Telegram (<code>setWebhook</code>)...");
         }
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -3255,7 +3252,7 @@
             showHudToast(authTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+              tpMountSafeTemplateClient(statusBox, "❌ <b>" + esc(authTxt) + "</b>");
             }
             return;
           }
@@ -3278,22 +3275,22 @@
                 ? ('<br/>📡 <b>Telegram-Bestätigung (<code>getWebhookInfo</code>):</b> URL <code>' + esc(info.url || "-") + '</code> • Wartende Updates: <b>' + Number(info.pending_update_count || 0) + '</b> • max_connections: <code>' + Number(info.max_connections || maxConnections) + '</code>' + (info.last_error_message ? (' • ⚠️ Letzter Fehler: <code>' + esc(info.last_error_message) + '</code>') : ' • ✅ Keine Fehler'))
                 : '';
               statusBox.style.color = r.simulated ? "#fbbf24" : "#34d399";
-              statusBox.innerHTML = (r.simulated ? "⚠️ <b>" : "✅ <b>") + esc(r.message || "Webhook registriert!") + "</b>" +
+              tpMountSafeTemplateClient(statusBox, (r.simulated ? "⚠️ <b>" : "✅ <b>") + esc(r.message || "Webhook registriert!") + "</b>" +
                 (r.webhookPasswordPreview ? (" • Aktives Passwort: <code>" + esc(r.webhookPasswordPreview) + "</code>") : " • Passwort: <code>deaktiviert</code>") +
-                liveLine;
+                liveLine);
             }
           } else {
             const errTxt = (r && (r.message || r.error)) || "Registrierung fehlgeschlagen";
             showHudToast("⚠️ " + errTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>Fehler:</b> " + esc(errTxt);
+              tpMountSafeTemplateClient(statusBox, "❌ <b>Fehler:</b> " + esc(errTxt));
             }
           }
         } catch (e) {
           if (statusBox) {
             statusBox.style.color = "#f87171";
-            statusBox.innerHTML = "❌ <b>Netzwerkfehler:</b> " + esc(e.message || String(e));
+            tpMountSafeTemplateClient(statusBox, "❌ <b>Netzwerkfehler:</b> " + esc(e.message || String(e)));
           }
         } finally {
           adminBotSetupInFlight = false;
@@ -3307,7 +3304,7 @@
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
-          statusBox.innerHTML = "🔍 Frage Live-Status von Telegram ab (<code>getWebhookInfo</code>)...";
+          tpMountSafeTemplateClient(statusBox, "🔍 Frage Live-Status von Telegram ab (<code>getWebhookInfo</code>)...");
         }
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -3320,7 +3317,7 @@
             showHudToast(authTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+              tpMountSafeTemplateClient(statusBox, "❌ <b>" + esc(authTxt) + "</b>");
             }
             return;
           }
@@ -3329,7 +3326,7 @@
             showHudToast("⚠️ " + errTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>" + esc(errTxt) + "</b>";
+              tpMountSafeTemplateClient(statusBox, "❌ <b>" + esc(errTxt) + "</b>");
             }
             return;
           }
@@ -3395,8 +3392,7 @@
           }
           if (statusBox) {
             statusBox.style.color = hasProblem ? "#d97706" : "#059669";
-            statusBox.innerHTML =
-              '📡 <b>Telegram Live-Webhook-Status:</b><br/>' +
+            tpMountSafeTemplateClient(statusBox, '📡 <b>Telegram Live-Webhook-Status:</b><br/>' +
               '• <b>Registrierte URL:</b> <code>' + esc(info.url || "Nicht gesetzt") + '</code>' +
                 (diag && diag.urlMatchesExpected ? ' <span style="color:#059669;font-weight:700">(✓ stimmt)</span>' : (diag ? ' <span style="color:#e11d48;font-weight:700">(✗ abweichend)</span>' : '')) + '<br/>' +
               '• <b>Wartende Updates (Retry-Stau):</b> <b style="color:' + (pending > 0 ? '#e11d48' : '#059669') + '">' + pending + '</b> • <b>max_connections:</b> <code>' + maxConn + '</code><br/>' +
@@ -3404,12 +3400,12 @@
                 (diag?.configSource ? (' • <b>Quelle:</b> <code>' + esc(String(diag.configSource).toUpperCase()) + '</code>') : '') + '<br/>' +
               '• <b>Letzter Telegram-Fehler:</b> <code>' + esc(lastErr) + '</code>' +
               warnHtml +
-              eventLogHtml;
+              eventLogHtml);
           }
         } catch (e) {
           if (statusBox) {
             statusBox.style.color = "#f87171";
-            statusBox.innerHTML = "❌ Fehler bei getWebhookInfo: " + esc(e.message || String(e));
+            tpMountSafeTemplateClient(statusBox, "❌ Fehler bei getWebhookInfo: " + esc(e.message || String(e)));
           }
         } finally {
           adminBotSetupInFlight = false;
@@ -3423,7 +3419,7 @@
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#fbbf24";
-          statusBox.innerHTML = "🧹 Verwerfe angestaute Telegram-Updates (<code>drop_pending_updates=true</code>)...";
+          tpMountSafeTemplateClient(statusBox, "🧹 Verwerfe angestaute Telegram-Updates (<code>drop_pending_updates=true</code>)...");
         }
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -3436,7 +3432,7 @@
             showHudToast(authTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>" + esc(authTxt) + "</b>";
+              tpMountSafeTemplateClient(statusBox, "❌ <b>" + esc(authTxt) + "</b>");
             }
             return;
           }
@@ -3445,19 +3441,19 @@
             showHudToast("⚠️ " + errTxt);
             if (statusBox) {
               statusBox.style.color = "#f87171";
-              statusBox.innerHTML = "❌ <b>" + esc(errTxt) + "</b>";
+              tpMountSafeTemplateClient(statusBox, "❌ <b>" + esc(errTxt) + "</b>");
             }
             return;
           }
           showHudToast("🧹 " + (r?.message || "Hängende Updates verworfen!"));
           if (statusBox) {
             statusBox.style.color = "#34d399";
-            statusBox.innerHTML = "✅ <b>" + esc(r?.message || "Alle hängenden Updates verworfen!") + "</b>";
+            tpMountSafeTemplateClient(statusBox, "✅ <b>" + esc(r?.message || "Alle hängenden Updates verworfen!") + "</b>");
           }
         } catch (e) {
           if (statusBox) {
             statusBox.style.color = "#f87171";
-            statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e));
+            tpMountSafeTemplateClient(statusBox, "❌ Fehler: " + esc(e.message || String(e)));
           }
         } finally {
           adminBotSetupInFlight = false;
@@ -3487,12 +3483,11 @@
           const unameList = Array.isArray(info.active_usernames) && info.active_usernames.length > 0
             ? info.active_usernames.map(u => "@" + String(u).replace(/^@/, "")).join(", ")
             : (info.username ? ("@" + info.username) : "–");
-          badgesEl.innerHTML =
-            '<span class="admin-pill">🆔 ' + esc(unameList) + '</span>' +
+          tpMountSafeTemplateClient(badgesEl, '<span class="admin-pill">🆔 ' + esc(unameList) + '</span>' +
             '<span class="admin-pill">' + (info.supports_inline_queries ? '✅ Inline aktiv' : '⚪ Inline aus') + '</span>' +
             '<span class="admin-pill">' + (info.can_join_groups ? '✅ Gruppen erlaubt' : '⚪ Gruppen gesperrt') + '</span>' +
             '<span class="admin-pill">' + (info.has_topics_enabled ? '🗂️ Private Topics an' : '⚪ Private Topics aus') + '</span>' +
-            '<span class="admin-pill">' + (info.has_topic_sidebar ? '📑 Topic-Sidebar an' : '⚪ Topic-Sidebar aus') + '</span>';
+            '<span class="admin-pill">' + (info.has_topic_sidebar ? '📑 Topic-Sidebar an' : '⚪ Topic-Sidebar aus') + '</span>');
         }
       }
 
@@ -3503,7 +3498,7 @@
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
-          statusBox.innerHTML = "🔍 Lade Live-<code>BotFullInfo</code> über <code>getMe</code> (Bot API 10.5)...";
+          tpMountSafeTemplateClient(statusBox, "🔍 Lade Live-<code>BotFullInfo</code> über <code>getMe</code> (Bot API 10.5)...");
         }
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -3513,13 +3508,13 @@
           });
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
             const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
-            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(authTxt); }
+            if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ " + esc(authTxt)); }
             showHudToast(authTxt);
             return;
           }
           if (!r || !r.ok || !r.botFullInfo) {
             const errTxt = r?.error || "BotFullInfo konnte nicht geladen werden.";
-            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(errTxt); }
+            if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ " + esc(errTxt)); }
             showHudToast("⚠️ " + errTxt);
             return;
           }
@@ -3530,11 +3525,11 @@
           applyBotFullInfoToAdminDomClient(r.botFullInfo);
           if (statusBox) {
             statusBox.style.color = "#34d399";
-            statusBox.innerHTML = "✅ Live-<code>BotFullInfo</code> geladen" + (r.simulated ? " (Sandbox)" : "") + ".";
+            tpMountSafeTemplateClient(statusBox, "✅ Live-<code>BotFullInfo</code> geladen" + (r.simulated ? " (Sandbox)" : "") + ".");
           }
           showHudToast("✅ BotFullInfo aktualisiert!");
         } catch (e) {
-          if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e)); }
+          if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ Fehler: " + esc(e.message || String(e))); }
         } finally {
           adminBotSetupInFlight = false;
         }
@@ -3556,7 +3551,7 @@
         if (statusBox) {
           statusBox.style.display = "block";
           statusBox.style.color = "#38bdf8";
-          statusBox.innerHTML = "💾 Übertrage Bot-Einstellungen via <code>setMySettings</code> (Bot API 10.5)...";
+          tpMountSafeTemplateClient(statusBox, "💾 Übertrage Bot-Einstellungen via <code>setMySettings</code> (Bot API 10.5)...");
         }
         try {
           const r = await apiFetchJson(API_BASE + "/admin/bot-setup", {
@@ -3566,13 +3561,13 @@
           });
           if (r && (r._httpStatus === 401 || r._httpStatus === 403 || r._authError)) {
             const authTxt = "⛔ Zugriff abgelehnt (HTTP " + Number(r._httpStatus || 403) + "): " + (r.error || "Keine Admin-Rechte.");
-            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(authTxt); }
+            if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ " + esc(authTxt)); }
             showHudToast(authTxt);
             return;
           }
           if (!r || !r.ok) {
             const errTxt = r?.error || "setMySettings fehlgeschlagen.";
-            if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ " + esc(errTxt); }
+            if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ " + esc(errTxt)); }
             showHudToast("⚠️ " + errTxt);
             return;
           }
@@ -3584,11 +3579,11 @@
           }
           if (statusBox) {
             statusBox.style.color = "#34d399";
-            statusBox.innerHTML = "✅ " + esc(r.message || "Einstellungen gespeichert!");
+            tpMountSafeTemplateClient(statusBox, "✅ " + esc(r.message || "Einstellungen gespeichert!"));
           }
           showHudToast("✅ Bot API 10.5 Einstellungen übernommen!");
         } catch (e) {
-          if (statusBox) { statusBox.style.color = "#f87171"; statusBox.innerHTML = "❌ Fehler: " + esc(e.message || String(e)); }
+          if (statusBox) { statusBox.style.color = "#f87171"; tpMountSafeTemplateClient(statusBox, "❌ Fehler: " + esc(e.message || String(e))); }
         } finally {
           adminBotSetupInFlight = false;
         }
@@ -3724,8 +3719,7 @@
             const failReason = diag.authFailureReason || r.code || (authStatus === 401 ? "AUTH_REQUIRED" : "ADMIN_REQUIRED");
             const root = document.getElementById("appRoot");
             if (root) {
-              root.innerHTML =
-                '<div class="panel-box" style="max-width:680px;margin:28px auto;padding:20px;border-radius:16px;border:1px solid rgba(239,68,68,0.45);color:var(--text);">' +
+              tpMountSafeTemplateClient(root, '<div class="panel-box" style="max-width:680px;margin:28px auto;padding:20px;border-radius:16px;border:1px solid rgba(239,68,68,0.45);color:var(--text);">' +
                 '<div style="font-size:18px;font-weight:800;margin-bottom:8px;color:#ef4444;">⛔ Admin-Zugriff abgelehnt (HTTP ' + authStatus + ')</div>' +
                 '<div style="font-size:13px;color:var(--text);line-height:1.5;margin-bottom:14px;">' + esc(r.error || "Keine gültige Admin-Sitzung.") + '</div>' +
                 '<div class="account-info-grid" style="font-size:12px;margin-bottom:14px;font-family:monospace;display:block;">' +
@@ -3738,7 +3732,7 @@
                 '<button type="button" class="btn blue" onclick="openAccountModal()">🔐 Neu anmelden</button>' +
                 '<button type="button" class="btn" onclick="loadAdminPanelView(true)">🔄 Erneut prüfen</button>' +
                 '<button type="button" class="btn" onclick="loadDiscover(\\'m\\',\\'all\\',\\'trend\\',\\'pop_desc\\')">← Zurück</button>' +
-                '</div></div>';
+                '</div></div>');
             }
             showHudToast("⛔ Admin-Zugriff abgelehnt (HTTP " + authStatus + "): " + (r.error || failReason));
             setBusyState(false);
@@ -4354,7 +4348,7 @@
             '</div>'
           );
 
-          root.innerHTML = '<div class="section">' +
+          tpMountSafeTemplateClient(root, '<div class="section">' +
             '<div class="section-title tp-view-header">' +
               '<span class="tp-view-header-title">' + uiIcoClient("crown", "ui-ico") + '<span>Admin-Werkzeuge</span></span>' +
               '<div class="tp-view-header-actions">' +
@@ -4678,7 +4672,7 @@
                 '</div>' +
               '</div>'
             )) +
-          '</div>';
+          '</div>');
           if (state.adminTab === "backup") {
             renderBackupImportBoxDom();
           }
@@ -4980,7 +4974,7 @@
           const prevOnclick = activeNow && activeNow.getAttribute ? (activeNow.getAttribute("onclick") || "") : "";
           const prevBtns = activeNow ? Array.from(el.querySelectorAll("button, input, select")) : [];
           const prevIdx = activeNow ? prevBtns.indexOf(activeNow) : -1;
-          el.outerHTML = buildAdminChannelInboxTabHtmlClient();
+          tpReplaceOuterSafeTemplateClient(el, buildAdminChannelInboxTabHtmlClient());
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -6292,7 +6286,7 @@
         const wasDomFocused = Boolean(prevCand && document.activeElement === prevCand);
         const selStart = (wasDomFocused && typeof prevCand.selectionStart === "number") ? prevCand.selectionStart : null;
         const selEnd = (wasDomFocused && typeof prevCand.selectionEnd === "number") ? prevCand.selectionEnd : null;
-        el.outerHTML = buildAdminHistoryScanTabHtmlClient();
+        tpReplaceOuterSafeTemplateClient(el, buildAdminHistoryScanTabHtmlClient());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7505,20 +7499,104 @@
         }
       }
 
-      if (typeof window !== "undefined") {
-        window.__tmaRealLoadAdminPanelView = loadAdminPanelView;
-        window.__tmaRealRestoreBackupImportSession = restoreBackupImportSessionAfterReload;
-        window.renderAdminTeleportV1SecurityTabHtmlClient = renderAdminTeleportV1SecurityTabHtmlClient;
-        window.adminTpV1UnlockKeyClient = adminTpV1UnlockKeyClient;
-        window.adminTpV1ImportOrGenerateKeyClient = adminTpV1ImportOrGenerateKeyClient;
-        window.adminTpV1LockKeyRamClient = adminTpV1LockKeyRamClient;
-        window.adminTpV1LoadDirectoryClient = adminTpV1LoadDirectoryClient;
-        window.adminTpV1GrantAllPendingClient = adminTpV1GrantAllPendingClient;
-        window.adminTpV1GrantUserClient = adminTpV1GrantUserClient;
-        window.adminTpV1RunTwoPhaseRotationClient = adminTpV1RunTwoPhaseRotationClient;
-        window.__TMA_ADMIN_LOADED__ = true;
-      }
       /* @TMA_LAZY_ADMIN_JS_END */
+
+      function showLocalAdminToolNoticeClient() {
+        const noticeMsg = "Admin-Panel wird nicht vom Worker-Origin ausgeliefert. Bitte das lokale Admin-Tool unter http://127.0.0.1:<port> nutzen.";
+        if (typeof showHudToast === "function") {
+          showHudToast("🔒 " + noticeMsg);
+        }
+        if (typeof document === "undefined") return;
+        if (typeof closeDetailModalForViewNavigationClient === "function") {
+          closeDetailModalForViewNavigationClient();
+        } else if (document.getElementById("modalRoot")?.firstElementChild && typeof closeDetailModal === "function") {
+          closeDetailModal();
+        }
+        if (typeof state === "object" && state) {
+          state.currentView = "admin";
+        }
+        if (typeof cleanupHeroStageOnLeaveDiscoverClient === "function") {
+          cleanupHeroStageOnLeaveDiscoverClient();
+        }
+        const root = document.getElementById("appRoot");
+        if (!root) return;
+        if (typeof tpClearElClient === "function") {
+          tpClearElClient(root);
+        } else if (typeof root.replaceChildren === "function") {
+          root.replaceChildren();
+        }
+
+        const section = document.createElement("div");
+        section.className = "section";
+
+        const header = document.createElement("div");
+        header.className = "section-title tp-view-header";
+        const headerTitle = document.createElement("span");
+        headerTitle.className = "tp-view-header-title";
+        headerTitle.textContent = "🔒 Lokales Admin-Tool erforderlich";
+        const headerActions = document.createElement("div");
+        headerActions.className = "tp-view-header-actions";
+        const backBtn = document.createElement("button");
+        backBtn.type = "button";
+        backBtn.className = "btn blue";
+        backBtn.textContent = "← Zurück zum Katalog";
+        backBtn.addEventListener("click", function() {
+          if (typeof goHome === "function") goHome();
+        });
+        headerActions.appendChild(backBtn);
+        header.appendChild(headerTitle);
+        header.appendChild(headerActions);
+
+        const box = document.createElement("div");
+        box.className = "panel-box";
+        box.style.borderColor = "rgba(56,189,248,0.45)";
+
+        const lead = document.createElement("p");
+        lead.style.margin = "0 0 10px 0";
+        lead.style.fontSize = "13.5px";
+        lead.style.lineHeight = "1.55";
+        lead.textContent = "Das TelePort Admin-Panel wird aus Sicherheitsgründen (CONTRACT §6.2 #3) niemals vom Cloudflare-Worker-Origin ausgeliefert.";
+
+        const details = document.createElement("p");
+        details.style.margin = "0";
+        details.style.fontSize = "12.5px";
+        details.style.color = "var(--muted)";
+        details.style.lineHeight = "1.55";
+        details.appendChild(document.createTextNode("Starte das lokal signierte Admin-Tool über "));
+        const urlCode = document.createElement("code");
+        urlCode.textContent = "http://127.0.0.1:<port>";
+        details.appendChild(urlCode);
+        details.appendChild(document.createTextNode(" (nicht file://), um Katalog-, Geräte- und Schlüssel-Operationen signiert per X-Admin-Sig auszuführen."));
+
+        box.appendChild(lead);
+        box.appendChild(details);
+        section.appendChild(header);
+        section.appendChild(box);
+        root.appendChild(section);
+
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+      }
+
+      if (typeof window !== "undefined") {
+        window.__TMA_ADMIN_LOADED__ = false;
+        window.__TMA_ADMIN_V1_LOADED__ = false;
+        window.showLocalAdminToolNoticeClient = showLocalAdminToolNoticeClient;
+        window.ensureTmaAdminBundleLoaded = function ensureTmaAdminBundleLoadedDisabled() {
+          return Promise.reject(new Error("Admin-Panel wird nicht vom Worker-Origin ausgeliefert. Bitte das lokale Admin-Tool unter http://127.0.0.1:<port> verwenden."));
+        };
+        window.loadAdminPanelView = async function loadAdminPanelViewLocalOnly() {
+          showLocalAdminToolNoticeClient();
+          return false;
+        };
+        window.restoreBackupImportSessionAfterReload = async function restoreBackupImportSessionLocalOnly() {
+          return false;
+        };
+      }
 
       // =========================================================================
       // TELEPORT V1 CLIENT-KEYRING, 2-STEP-SAS PAIRING, MEINE GERÄTE & RECOVERY
@@ -7930,8 +8008,7 @@
                   : "Warte auf Handy-Scan")
           : "";
 
-        overlay.innerHTML =
-          '<div class="tp-overlay-card is-wide">' +
+        tpMountSafeTemplateClient(overlay, '<div class="tp-overlay-card is-wide">' +
             '<div class="tp-overlay-header is-top-aligned">' +
               '<div class="tp-overlay-title-wrap">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico") + '<span>TelePort V1 · Hardware-Keyring &amp; TV-Kopplung</span></div>' +
@@ -8073,7 +8150,7 @@
               '<button type="button" id="tpV1KeyringTgApiBtn" class="btn" style="font-size:11.5px;padding:6px 11px" onclick="const _prevKTrig=(typeof _tpV1ModalTriggerEl!==\\'undefined\\'?_tpV1ModalTriggerEl:null);closeTeleportV1KeyringModalClient(false);if(typeof openAccountModal===\\'function\\'){if(_prevKTrig&&typeof _lastAccountModalTriggerEl!==\\'undefined\\')_lastAccountModalTriggerEl=_prevKTrig;state.loginModalTab=\\'telegram\\';state.accountTgApiOpen=true;openAccountModal();}">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Telegram API (api_id / api_hash)</span></button>' +
               '<button type="button" id="tpV1KeyringDoneBtn" class="btn close-slate" style="font-size:11.5px;padding:6px 12px" onclick="closeTeleportV1KeyringModalClient(true)">Fertig</button>' +
             '</div>' +
-          '</div>';
+          '</div>');
 
         const nextCardEl = overlay.querySelector(".tp-overlay-card");
         if (nextCardEl && prevScrollTop > 0 && !opts.focusKey) {

@@ -39,3 +39,8 @@
 }
 -keep class com.teleport.app.TdLibUploadWorker { *; }
 -keep class com.teleport.app.TeleportUploadForegroundService { *; }
+-keep class com.teleport.app.PlaybackSessionBridgeService { *; }
+
+# SQLCipher Android JNI
+-keep class net.zetetic.** { *; }
+-dontwarn net.zetetic.**

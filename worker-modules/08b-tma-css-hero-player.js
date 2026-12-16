@@ -9323,18 +9323,32 @@
         var root = document.getElementById("appRoot");
         if (!root) return;
         if (window.__TELEPORT_BOOTED__ && !root.querySelector('[data-initial-skeleton="1"]')) return;
-        var safeMsg = String(detail || "Unbekannter Script-/Ladefehler").replace(/[<>&]/g, function(c) {
-          return c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&amp;";
-        });
-        root.innerHTML =
-          '<div class="section" style="max-width:680px;margin:28px auto;background:var(--surface,#13151a);border:1px solid rgba(225,29,72,0.48);border-radius:12px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,0.55)">' +
-            '<div style="display:flex;align-items:center;gap:10px;font-size:16px;font-weight:800;color:#fda4af;margin-bottom:8px">' + title + '</div>' +
-            '<div style="font-size:12.5px;color:var(--muted,#9ca3af);line-height:1.5;margin-bottom:10px">Beim Initialisieren der Mini-App ist ein Fehler aufgetreten:</div>' +
-            '<pre style="background:var(--bg,#0b0c0f);border:1px solid var(--border-subtle,rgba(255,255,255,0.09));padding:10px;border-radius:8px;font-size:11.5px;color:#fbbf24;overflow-x:auto;white-space:pre-wrap;margin-bottom:12px">' + safeMsg + '</pre>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-              '<button class="btn blue" onclick="location.reload()">Mini-App neu laden</button>' +
-            '</div>' +
-          '</div>';
+        while (root.firstChild) root.removeChild(root.firstChild);
+        var box = document.createElement("div");
+        box.className = "section";
+        box.style.cssText = "max-width:680px;margin:28px auto;background:var(--surface,#13151a);border:1px solid rgba(225,29,72,0.48);border-radius:12px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,0.55)";
+        var hdr = document.createElement("div");
+        hdr.style.cssText = "display:flex;align-items:center;gap:10px;font-size:16px;font-weight:800;color:#fda4af;margin-bottom:8px";
+        hdr.textContent = String(title || "Diagnose-Fehler");
+        var sub = document.createElement("div");
+        sub.style.cssText = "font-size:12.5px;color:var(--muted,#9ca3af);line-height:1.5;margin-bottom:10px";
+        sub.textContent = "Beim Initialisieren der Mini-App ist ein Fehler aufgetreten:";
+        var pre = document.createElement("pre");
+        pre.style.cssText = "background:var(--bg,#0b0c0f);border:1px solid var(--border-subtle,rgba(255,255,255,0.09));padding:10px;border-radius:8px;font-size:11.5px;color:#fbbf24;overflow-x:auto;white-space:pre-wrap;margin-bottom:12px";
+        pre.textContent = String(detail || "Unbekannter Script-/Ladefehler");
+        var actions = document.createElement("div");
+        actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+        var reloadBtn = document.createElement("button");
+        reloadBtn.type = "button";
+        reloadBtn.className = "btn blue";
+        reloadBtn.textContent = "Mini-App neu laden";
+        reloadBtn.addEventListener("click", function() { location.reload(); });
+        actions.appendChild(reloadBtn);
+        box.appendChild(hdr);
+        box.appendChild(sub);
+        box.appendChild(pre);
+        box.appendChild(actions);
+        root.appendChild(box);
       };
       window.addEventListener("error", function(ev) {
         var msg = (ev && ev.message ? ev.message : "Script Error") + (ev && ev.lineno ? " (Zeile " + ev.lineno + (ev.colno ? ":" + ev.colno : "") + ")" : "");

@@ -30,7 +30,7 @@
           currentSpatialEl &&
           el.contains(currentSpatialEl)
         );
-        if (el) el.innerHTML = "";
+        if (el) tpClearElClient(el);
         if (typeof epCorrSearchReqSeq === "number") epCorrSearchReqSeq++;
         activeEpisodeCorrectionState = null;
         activeMediaReportState = null;
@@ -149,7 +149,7 @@
         }
         const previewEl = document.getElementById("epCorrTargetPreviewCard");
         if (previewEl) {
-          previewEl.innerHTML = buildEpisodeCorrectionTargetCardInnerHtmlClient(st);
+          tpMountSafeTemplateClient(previewEl, buildEpisodeCorrectionTargetCardInnerHtmlClient(st));
           if (typeof window.refreshModalAndEpisodeMarquees === "function") {
             window.refreshModalAndEpisodeMarquees(previewEl);
           }
@@ -314,8 +314,7 @@
           "Uncut"
         ];
 
-        mount.innerHTML =
-          '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
+        tpMountSafeTemplateClient(mount, '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Folge oder Datei gezielt zuordnen" style="max-width:580px">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline">' + uiIcoClient("edit", "ui-ico-sm") + '<span>Folge / Datei gezielt zuordnen</span></div>' +
@@ -447,7 +446,7 @@
                 '<button type="button" class="btn green ui-inline" onclick="submitEpisodeCorrectionClient()">' + uiIcoClient("save", "ui-ico-xs") + '<span>Korrektur speichern</span></button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
 
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -487,11 +486,11 @@
           typeof fetchLocalTmdbSearchFallbackClient === "function"
         );
         if (isZeroWorkerCorr && !hasLocalTmdbCorr) {
-          resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:var(--muted);padding:6px">' + uiIcoClient("info", "ui-ico-xs") + '<span>Suche im lokalen 0-Worker-Modus nur mit lokalem TMDB-API-Key verfügbar.</span></div>';
+          tpMountSafeTemplateClient(resBox, '<div class="ui-inline" style="font-size:11.5px;color:var(--muted);padding:6px">' + uiIcoClient("info", "ui-ico-xs") + '<span>Suche im lokalen 0-Worker-Modus nur mit lokalem TMDB-API-Key verfügbar.</span></div>');
           return;
         }
         const reqSeq = ++epCorrSearchReqSeq;
-        resBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#0284c7;padding:6px">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Suche auf TMDb & Fallback-APIs...</span></div>';
+        tpMountSafeTemplateClient(resBox, '<div class="ui-inline" style="font-size:11.5px;color:#0284c7;padding:6px">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Suche auf TMDb & Fallback-APIs...</span></div>');
         try {
           const useDirectCorr = Boolean(
             isZeroWorkerCorr ||
@@ -514,15 +513,15 @@
           const liveResBox = document.getElementById("epCorrTmdbResultsBox");
           if (!liveResBox) return;
           if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
-            liveResBox.innerHTML = '<div class="ui-inline" style="font-size:11.5px;color:#f87171;padding:6px">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Suche fehlgeschlagen.") + '</span></div>';
+            tpMountSafeTemplateClient(liveResBox, '<div class="ui-inline" style="font-size:11.5px;color:#f87171;padding:6px">' + uiIcoClient("alert", "ui-ico-xs") + '<span>' + esc(r?.error || "Suche fehlgeschlagen.") + '</span></div>');
             return;
           }
           const items = r?.items || [];
           if (items.length === 0) {
-            liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">Keine Treffer gefunden.</div>';
+            tpMountSafeTemplateClient(liveResBox, '<div style="font-size:11.5px;color:#f87171;padding:6px">Keine Treffer gefunden.</div>');
             return;
           }
-          liveResBox.innerHTML = items.slice(0, 10).map(item => {
+          tpMountSafeTemplateClient(liveResBox, items.slice(0, 10).map(item => {
             const tc = item.media_type === "tv" ? "s" : "m";
             const yr = String(item.release_date || item.first_air_date || "").split("-")[0] || "k.A.";
             const tName = item.title || item.name || "Unbekannt";
@@ -540,14 +539,14 @@
               '</div>' +
               '<button type="button" class="season-tab-btn ' + (isSel ? 'active' : '') + '" aria-pressed="' + (isSel ? 'true' : 'false') + '" style="padding:4px 9px;font-size:11px" onclick="selectEpisodeCorrectionTmdbCandidateClient(\\'' + tc + '\\',' + Number(item.id) + ',\\'' + escJs(tName) + '\\')">' + (isSel ? '✓ Gewählt' : 'Auswählen') + '</button>' +
             '</div>';
-          }).join("");
+          }).join(""));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
         } catch (e) {
           if (reqSeq !== epCorrSearchReqSeq) return;
           const liveResBox = document.getElementById("epCorrTmdbResultsBox");
-          if (liveResBox) liveResBox.innerHTML = '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ Suche fehlgeschlagen.</div>';
+          if (liveResBox) tpMountSafeTemplateClient(liveResBox, '<div style="font-size:11.5px;color:#f87171;padding:6px">⚠️ Suche fehlgeschlagen.</div>');
         }
       }
 
@@ -729,8 +728,7 @@
           { code: "other", ico: "chat", label: "Sonstiges" }
         ];
 
-        mount.innerHTML =
-          '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
+        tpMountSafeTemplateClient(mount, '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Fehler melden">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline" style="color:#f59e0b">' + uiIcoClient("alert", "ui-ico-sm") + '<span>Fehler melden</span></div>' +
@@ -764,7 +762,7 @@
                 '<button type="button" class="btn amber ui-inline" onclick="submitMediaReportClient()">' + uiIcoClient("send", "ui-ico-xs") + '<span>Meldung absenden</span></button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -1044,8 +1042,7 @@
         const isSavedEp = Boolean(cachedEpObj?.isSaved || (typeof savedKeysSet !== "undefined" && savedKeysSet.has(storyEpSaveKey)));
         const seasonBannerLabel = Number(st.season) === 0 ? "Specials" : ("Staffel " + Number(st.season));
 
-        mount.innerHTML =
-          '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
+        tpMountSafeTemplateClient(mount, '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="' + esc(epCode + ' – ' + (st.epName || ('Folge ' + st.episode))) + '" style="max-width:560px;padding:0;overflow:hidden">' +
               (stillUrl ? (
                 '<div class="tp-dark-showcase-card" style="position:relative;width:100%;height:175px;background:#050814;overflow:hidden;border-bottom:1px solid rgba(56,189,248,0.22)">' +
@@ -1110,7 +1107,7 @@
                 '</div>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
 
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -1344,9 +1341,9 @@
         document.querySelectorAll('[data-ep-save-key="' + epKey + '"]').forEach((btn) => {
           btn.classList.toggle("saved", Boolean(isSaved));
           btn.setAttribute("aria-pressed", isSaved ? "true" : "false");
-          btn.innerHTML = isSaved
+          tpMountSafeTemplateClient(btn, isSaved
             ? (uiIcoClient("check", "ui-ico-xs") + "<span>Gemerkt</span>")
-            : (uiIcoClient("bookmark", "ui-ico-xs") + "<span>Merken</span>");
+            : (uiIcoClient("bookmark", "ui-ico-xs") + "<span>Merken</span>"));
           btn.setAttribute("title", isSaved ? "Folge aus Merkliste entfernen" : "Folge auf Merkliste speichern");
         });
         document.querySelectorAll('[data-ep-story-save-key="' + epKey + '"]').forEach((btn) => {
@@ -1654,8 +1651,7 @@
         const mount = ensureSubModalMountClient();
         const defaultCat = isSer ? "cat_series" : "cat_movies";
         const curFolder = currentFolderId || defaultCat;
-        mount.innerHTML =
-          '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
+        tpMountSafeTemplateClient(mount, '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Playlist oder Ordner zuweisen" style="max-width:440px">' +
               '<div class="tp-overlay-header">' +
                 '<div class="tp-overlay-title ui-inline" style="color:#38bdf8">' + uiIcoClient("folder", "ui-ico-sm") + '<span>Playlist / Ordner zuweisen</span></div>' +
@@ -1681,7 +1677,7 @@
                 '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">Schließen</button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -1783,17 +1779,17 @@
             (state.wlLetter && state.wlLetter !== "ALL") ||
             (showSubTypeHere && state.wlFilterType && state.wlFilterType !== "all")
           );
-          mount.innerHTML = '<div class="panel-box" style="color:var(--text-muted);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+          tpMountSafeTemplateClient(mount, '<div class="panel-box" style="color:var(--text-muted);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
             '<span>Keine passenden Einträge in dieser Merklisten-Ansicht gefunden.</span>' +
             (hasSubFilter ? '<button type="button" class="btn danger" style="padding:4px 10px;font-size:11.5px" onclick="resetWishlistFiltersQuickClient()">↺ Filter zurücksetzen</button>' : '') +
-          '</div>';
+          '</div>');
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           return;
         }
 
         const isGridMode = state.wlViewMode !== "list";
         if (isGridMode) {
-          mount.innerHTML = '<div class="carousel">' + filteredItems.map(it => {
+          tpMountSafeTemplateClient(mount, '<div class="carousel">' + filteredItems.map(it => {
             const isEp = it.contentType === 'episode';
             const isSer = it.contentType === 'series' || isEp;
             const tc = isSer ? 's' : 'm';
@@ -1830,14 +1826,14 @@
                 '<div class="card-sub">' + subLeftHtml + '<span>' + yrStr + '</span></div>' +
               '</div>' +
             '</div>';
-          }).join("") + '</div>';
+          }).join("") + '</div>');
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(mount);
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           return;
         }
 
-        mount.innerHTML = filteredItems.map((it, idx) => {
+        tpMountSafeTemplateClient(mount, filteredItems.map((it, idx) => {
           const isEp = it.contentType === 'episode';
           const isSer = it.contentType === 'series' || isEp;
           const targetId = isEp ? it.seriesId : it.tmdbId;
@@ -1902,7 +1898,7 @@
             '</div>' +
             epDrawerHtml +
           '</div>';
-        }).join("");
+        }).join(""));
         unlockCatalogCoversLoadingClient(false);
         observeLazyCoversInContainerClient(mount);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
@@ -2054,7 +2050,7 @@
           '</div>' +
         '</div>';
 
-        root.innerHTML = '<div class="section">' +
+        tpMountSafeTemplateClient(root, '<div class="section">' +
           '<div class="section-title tp-view-header">' +
             '<span class="tp-view-header-title"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Merkliste &amp; Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span></span>' +
             '<div class="tp-view-header-actions">' +
@@ -2068,7 +2064,7 @@
           quickFilterBarHtml +
           azBarHtml +
           '<div id="wishlistItemsMount"></div>' +
-        '</div>';
+        '</div>');
 
         renderWishlistListItemsMountOnly();
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -2273,7 +2269,7 @@
           ? isTelePortV1WatchlistAccessAllowedClient()
           : Boolean(state.isAuthenticated);
         if (!canUseWl) {
-          root.innerHTML = '<div class="section">' +
+          tpMountSafeTemplateClient(root, '<div class="section">' +
             '<div class="panel-box" style="border-color:rgba(14,165,233,0.4)">' +
               '<div class="section-title"><span>🔒 Merkliste im Gast-Modus nicht verfügbar</span></div>' +
               '<p style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-bottom:12px">' +
@@ -2284,7 +2280,7 @@
                 '<button class="btn" onclick="goHome()">🏠 Zurück zum Katalog</button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2823,7 +2819,7 @@
             : "";
 
           if (!root) return;
-          root.innerHTML = '<div class="section">' +
+          tpMountSafeTemplateClient(root, '<div class="section">' +
             '<div class="section-title tp-view-header">' +
               '<span class="tp-view-header-title">' + uiIcoClient("sliders", "ui-ico") + '<span>Einstellungen</span></span>' +
               '<div class="tp-view-header-actions">' +
@@ -3038,7 +3034,7 @@
               '</div>'
             ) : '') +
             '</div>' +
-          '</div>';
+          '</div>');
           settingsDeliveryWidgetsLoadedForRender = false;
           maybeLoadSettingsDeliveryWidgetsClient();
           if (!skipRemoteFetch && typeof refreshServerTgApiConfigStatusClient === "function") {

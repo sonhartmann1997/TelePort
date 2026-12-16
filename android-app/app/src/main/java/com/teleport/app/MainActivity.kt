@@ -58,6 +58,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,7 +72,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.security.MessageDigest
 import java.util.Arrays
 import kotlin.math.sqrt
 
@@ -79,50 +79,15 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_PLAYBACK_SESSION_TOKEN = "com.teleport.app.EXTRA_PLAYBACK_SESSION_TOKEN"
+        const val LOCAL_ASSET_DOMAIN = "appassets.androidplatform.net"
+        const val LOCAL_ASSET_ORIGIN = "https://$LOCAL_ASSET_DOMAIN"
+        const val LOCAL_SHELL_INDEX_URL = "$LOCAL_ASSET_ORIGIN/shell/index.html"
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
         private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
         private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
         private const val KEY_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
-
-        private val playbackPayloadLock = Any()
-        private var activePlaybackSessionToken: String? = null
-        private var activePlaybackPayloadJson: String? = null
-
-        internal fun setActivePlaybackPayload(payloadJson: String): String {
-            val token = TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(16))
-            synchronized(playbackPayloadLock) {
-                activePlaybackSessionToken = token
-                activePlaybackPayloadJson = payloadJson
-            }
-            return token
-        }
-
-        internal fun getActivePlaybackPayload(token: String?): String? {
-            if (token.isNullOrBlank()) return null
-            synchronized(playbackPayloadLock) {
-                val currentToken = activePlaybackSessionToken ?: return null
-                return if (MessageDigest.isEqual(
-                        currentToken.toByteArray(Charsets.UTF_8),
-                        token.toByteArray(Charsets.UTF_8)
-                    )
-                ) {
-                    activePlaybackPayloadJson
-                } else {
-                    null
-                }
-            }
-        }
-
-        internal fun clearActivePlaybackPayload(token: String?) {
-            synchronized(playbackPayloadLock) {
-                if (token == null || token == activePlaybackSessionToken) {
-                    activePlaybackSessionToken = null
-                    activePlaybackPayloadJson = null
-                }
-            }
-        }
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -139,6 +104,7 @@ class MainActivity : Activity() {
     private lateinit var authClient: TeleportAuthClient
     private lateinit var catalogDb: TeleportLocalCatalogDb
     private lateinit var offlineShellManager: TeleportOfflineShellManager
+    private lateinit var webViewAssetLoader: WebViewAssetLoader
 
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pairingPollJob: Job? = null
@@ -225,14 +191,12 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Checks that the current WebView frame origin strictly matches either the user's
-     * configured HTTPS Worker origin or the local HTTPS Secure-Context offline shell origin
-     * (`https://teleport.offline.local`).
+     * Checks that the current WebView frame origin strictly matches the local `WebViewAssetLoader`
+     * Secure-Context origin (`https://appassets.androidplatform.net`) or offline shell origin.
      */
     private fun isTrustedOriginString(origin: String?): Boolean {
         if (origin.isNullOrBlank()) return false
-        val expectedOrigin = configuredServerOrigin ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
-        return origin == expectedOrigin ||
+        return origin == LOCAL_ASSET_ORIGIN ||
             origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
     }
 
@@ -271,13 +235,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private var pendingClockSyncBootstrapJob: Job? = null
+
     private fun hasActivePairedKeyring(): Boolean {
-        val userHash = keystoreVault.getUserHash()
-        val liveKeys = keystoreVault.getAllLiveAppKeys()
         return try {
-            !userHash.isNullOrBlank() && liveKeys.isNotEmpty()
-        } finally {
-            liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
+            val userHash = keystoreVault.getUserHash()
+            val liveKeys = keystoreVault.getAllLiveAppKeys()
+            try {
+                !userHash.isNullOrBlank() && liveKeys.isNotEmpty()
+            } finally {
+                liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
+            }
+        } catch (_clockErr: TeleportKeystoreVault.ClockNotSyncedException) {
+            scheduleClockSyncBootstrapRetry()
+            false
+        }
+    }
+
+    private fun scheduleClockSyncBootstrapRetry() {
+        if (pendingClockSyncBootstrapJob?.isActive == true) return
+        pendingClockSyncBootstrapJob = activityScope.launch(Dispatchers.IO) {
+            try {
+                // Blocks cleanly off the UI thread until OS NTP or /health server_time_ms syncs (zero Keystore wipe)
+                val userHash = keystoreVault.getUserHash()
+                if (!userHash.isNullOrBlank()) {
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed) {
+                            triggerBackgroundCatalogDeltaSync()
+                        }
+                    }
+                }
+            } catch (_e: Exception) {
+                // Will retry on next resume / network restore without wiping vault
+            }
         }
     }
 
@@ -411,6 +401,9 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
         platformName = ServerConfigStore.detectDevicePlatform(this)
 
         // Initialize Coil 2.7.0 poster cache (with Referer stripping & 1-GB Fire TV stick bounds)
@@ -419,9 +412,24 @@ class MainActivity : Activity() {
         authClient = TelePortApplication.from(this).authClient
         catalogDb = TelePortApplication.from(this).catalogDb
         offlineShellManager = TeleportOfflineShellManager(this, catalogDb, authClient.httpClient)
+        webViewAssetLoader = WebViewAssetLoader.Builder()
+            .setDomain(LOCAL_ASSET_DOMAIN)
+            .addPathHandler(
+                "/shell/",
+                WebViewAssetLoader.InternalStoragePathHandler(
+                    this,
+                    offlineShellManager.getOfflineShellDirectory()
+                )
+            )
+            .addPathHandler(
+                "/assets/",
+                WebViewAssetLoader.AssetsPathHandler(this)
+            )
+            .build()
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#060A14"))
+            filterTouchesWhenObscured = true
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -430,6 +438,7 @@ class MainActivity : Activity() {
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#060A14"))
+            filterTouchesWhenObscured = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -441,6 +450,7 @@ class MainActivity : Activity() {
 
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            filterTouchesWhenObscured = true
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -448,9 +458,12 @@ class MainActivity : Activity() {
             )
         }
 
-        errorOverlay = buildErrorOverlay()
+        errorOverlay = buildErrorOverlay().apply {
+            filterTouchesWhenObscured = true
+        }
         setupOverlay = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#060A14"))
+            filterTouchesWhenObscured = true
             isFillViewport = true
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -460,6 +473,7 @@ class MainActivity : Activity() {
         }
         pairingOverlay = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#EE060A14"))
+            filterTouchesWhenObscured = true
             isFillViewport = true
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -538,6 +552,11 @@ class MainActivity : Activity() {
         ws.textZoom = 100
         ws.allowFileAccess = false
         ws.allowContentAccess = false
+        @Suppress("DEPRECATION")
+        run {
+            ws.allowFileAccessFromFileURLs = false
+            ws.allowUniversalAccessFromFileURLs = false
+        }
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         ws.loadWithOverviewMode = true
         ws.useWideViewPort = true
@@ -588,10 +607,23 @@ class MainActivity : Activity() {
                             )
                         }
                     }
+                    // 1. Let offlineShellManager handle TMDB poster proxy, tma-vault block, mirrored /assets/* & /api/catalog/local
                     if (::offlineShellManager.isInitialized) {
                         val intercepted = offlineShellManager.shouldInterceptRequest(request, configuredServerOrigin)
                         if (intercepted != null) {
                             return intercepted
+                        }
+                    }
+                    // 2. Serve local shell & bundled assets strictly via WebViewAssetLoader (zero remote HTML execution)
+                    if (::webViewAssetLoader.isInitialized) {
+                        val reqUri = request.url
+                        if (reqUri != null && reqUri.scheme.equals("https", ignoreCase = true) &&
+                            reqUri.host.equals(LOCAL_ASSET_DOMAIN, ignoreCase = true)
+                        ) {
+                            val assetResp = webViewAssetLoader.shouldInterceptRequest(reqUri)
+                            if (assetResp != null) {
+                                return assetResp
+                            }
                         }
                     }
                 }
@@ -666,11 +698,9 @@ class MainActivity : Activity() {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
-                    // Falls Worker offline ist, sofort die lokal gespiegelte Offline-Shell unter derselben https://-Origin laden!
                     if (::offlineShellManager.isInitialized) {
                         mainFrameHadError = false
-                        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(webView, configuredServerOrigin)
-                        currentWebViewOrigin = effectiveOrigin
+                        loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
                         return
                     }
                     mainFrameHadError = true
@@ -684,8 +714,7 @@ class MainActivity : Activity() {
                     val code = errorResponse?.statusCode ?: 0
                     if (code >= 500 && ::offlineShellManager.isInitialized) {
                         mainFrameHadError = false
-                        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(webView, configuredServerOrigin)
-                        currentWebViewOrigin = effectiveOrigin
+                        loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
                         return
                     }
                     if (code >= 400) {
@@ -785,7 +814,13 @@ class MainActivity : Activity() {
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        webView.loadUrl(httpsUrl)
+        // Strictly load local WebViewAssetLoader shell instead of executing remote Worker HTML directly
+        offlineShellManager.ensureLocalShellIndexFile(
+            configuredServerOrigin = configuredServerOrigin,
+            forceBuiltinOfflineGui = false
+        )
+        currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+        webView.loadUrl(LOCAL_SHELL_INDEX_URL)
         webView.requestFocus()
 
         if (hasActivePairedKeyring()) {
@@ -796,8 +831,8 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Loads the local offline shell via `webView.loadDataWithBaseURL(configuredServerOrigin ?: "https://teleport.offline.local", ...)`
-     * under a valid `https://` Secure Context (NEVER `file:///...`).
+     * Loads the local shell strictly via `WebViewAssetLoader` (`https://appassets.androidplatform.net/shell/index.html`)
+     * under a valid `https://` Secure Context (NEVER `file:///...` and NEVER remote Worker origin).
      */
     private fun loadLocalOfflineShellGui(forceBuiltinOfflineGui: Boolean = false) {
         stopLanQrSetupServer()
@@ -809,12 +844,12 @@ class MainActivity : Activity() {
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        val effectiveOrigin = offlineShellManager.loadOfflineShellInWebView(
-            webView = webView,
+        offlineShellManager.ensureLocalShellIndexFile(
             configuredServerOrigin = configuredServerOrigin,
             forceBuiltinOfflineGui = forceBuiltinOfflineGui
         )
-        currentWebViewOrigin = effectiveOrigin
+        currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+        webView.loadUrl(LOCAL_SHELL_INDEX_URL)
         webView.requestFocus()
     }
 
@@ -1024,7 +1059,7 @@ class MainActivity : Activity() {
         pairingPollJob = activityScope.launch {
             try {
                 val startResp = authClient.startPairing(serverUrl = origin)
-                val pairUrl = "$origin/app?pair=${Uri.encode(startResp.pairingCode)}"
+                val pairUrl = startResp.qrUri.ifBlank { "$origin/app#c=${Uri.encode(startResp.pairingCode)}" }
                 val qrBmp = withContext(Dispatchers.Default) {
                     LanQrSetupServer.generateQrBitmap(pairUrl, dp(196))
                 }
@@ -1032,7 +1067,7 @@ class MainActivity : Activity() {
                     qrImageView.setImageBitmap(qrBmp)
                 }
                 pairingCodeView.text = "Pairing-Code: ${startResp.pairingCode}"
-                statusHintView.text = "1. Scanne den QR-Code ($pairUrl) mit deinem Handy …"
+                statusHintView.text = "1. Scanne den QR-Code mit deinem Handy …"
 
                 while (isActive) {
                     delay(1800L)
@@ -1162,6 +1197,7 @@ class MainActivity : Activity() {
 
             val freshWebView = WebView(this).apply {
                 setBackgroundColor(Color.parseColor("#060A14"))
+                filterTouchesWhenObscured = true
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -1175,9 +1211,11 @@ class MainActivity : Activity() {
             webView = freshWebView
             rootContainer.addView(freshWebView, 0)
 
-            if (!lastUrl.isNullOrBlank()) {
-                configuredServerOrigin = savedOrigin ?: ServerConfigStore.extractOrigin(lastUrl)
-                freshWebView.loadUrl(lastUrl)
+            if (!savedOrigin.isNullOrBlank()) {
+                configuredServerOrigin = savedOrigin
+                offlineShellManager.ensureLocalShellIndexFile(configuredServerOrigin, forceBuiltinOfflineGui = false)
+                currentWebViewOrigin = LOCAL_ASSET_ORIGIN
+                freshWebView.loadUrl(LOCAL_SHELL_INDEX_URL)
                 freshWebView.requestFocus()
             } else {
                 showServerSetupScreen(canCancel = false)
@@ -1195,25 +1233,18 @@ class MainActivity : Activity() {
     }
 
     private fun reloadOrLoadActiveUrl() {
-        val currentHttps = try {
+        val currentLocal = try {
             webView.url?.takeIf { url ->
-                url.startsWith("https://", ignoreCase = true) &&
-                    (configuredServerOrigin.isNullOrBlank() ||
-                        ServerConfigStore.extractOrigin(url) == configuredServerOrigin)
+                ServerConfigStore.extractOrigin(url) == LOCAL_ASSET_ORIGIN
             }
         } catch (_e: Exception) {
             null
         }
-        if (!currentHttps.isNullOrBlank()) {
+        if (!currentLocal.isNullOrBlank()) {
             webView.reload()
         } else {
-            val fallbackUrl = ServerConfigStore.getActiveUrl(this) ?: configuredServerOrigin
-            if (!fallbackUrl.isNullOrBlank() && fallbackUrl != TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
-                webView.loadUrl(fallbackUrl)
-            } else {
-                loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
-                return
-            }
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
+            return
         }
         webView.requestFocus()
     }
@@ -1442,21 +1473,26 @@ class MainActivity : Activity() {
             feedbackText.text = "Prüfe GET /health & Clock-Offset auf $normalized …"
             Thread {
                 val (ok, msg) = ServerConfigStore.testServerReachability(normalized, this@MainActivity)
+                val previousOrigin = ServerConfigStore.extractOrigin(
+                    ServerConfigStore.getActiveUrl(this@MainActivity)
+                ) ?: configuredServerOrigin
+                val nextOrigin = ServerConfigStore.extractOrigin(normalized)
+                if (ok &&
+                    !previousOrigin.isNullOrBlank() &&
+                    !ServerConfigStore.isOfflineOrigin(previousOrigin) &&
+                    !nextOrigin.isNullOrBlank() &&
+                    !previousOrigin.equals(nextOrigin, ignoreCase = true)
+                ) {
+                    try {
+                        keystoreVault.resetTofuPinForServerSwitch()
+                    } catch (_clockErr: TeleportKeystoreVault.ClockNotSyncedException) {
+                        // Clock not yet synced; TOFU pin reset will not crash or wipe vault
+                    } catch (_e: Exception) {}
+                }
                 mainHandler.post {
                     if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                     connectBtn.isEnabled = true
                     if (ok) {
-                        val previousOrigin = ServerConfigStore.extractOrigin(
-                            ServerConfigStore.getActiveUrl(this@MainActivity)
-                        ) ?: configuredServerOrigin
-                        val nextOrigin = ServerConfigStore.extractOrigin(normalized)
-                        if (!previousOrigin.isNullOrBlank() &&
-                            !ServerConfigStore.isOfflineOrigin(previousOrigin) &&
-                            !nextOrigin.isNullOrBlank() &&
-                            !previousOrigin.equals(nextOrigin, ignoreCase = true)
-                        ) {
-                            keystoreVault.resetTofuPinForServerSwitch()
-                        }
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
                         configuredServerOrigin = nextOrigin
                         Toast.makeText(this@MainActivity, "Verbunden!", Toast.LENGTH_SHORT).show()
@@ -2360,16 +2396,33 @@ class MainActivity : Activity() {
                     }
                     return
                 }
+                val rowRevId = rowObj.optLong("revision_id", 0L).coerceAtLeast(0L)
                 val kv = rowObj.optInt("key_version", keystoreVault.getCurrentKeyVersion().coerceAtLeast(1)).coerceAtLeast(1)
                 val appKey = keystoreVault.getLiveAppKey(kv) ?: return
                 try {
-                    val aadPrimary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, kv)
+                    val aadV2Primary = TeleportCrypto.buildMediaSourcesAadV2(rowMediaId, rowSeason, rowEpisode, kv, rowRevId)
+                    val aadV1Primary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, kv)
                     val plain = try {
-                        TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadPrimary)
+                        TeleportCrypto.decryptGcmEnvelopeAuto(
+                            envelopeB64u = encB64u,
+                            masterKey = appKey,
+                            aadV2 = aadV2Primary,
+                            aadV1 = aadV1Primary,
+                            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                            maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                        )
                     } catch (_e: Exception) {
                         if (rowMediaId != mediaId) {
-                            val aadAlt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, kv)
-                            TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadAlt)
+                            val aadV2Alt = TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, kv, rowRevId)
+                            val aadV1Alt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, kv)
+                            TeleportCrypto.decryptGcmEnvelopeAuto(
+                                envelopeB64u = encB64u,
+                                masterKey = appKey,
+                                aadV2 = aadV2Alt,
+                                aadV1 = aadV1Alt,
+                                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                            )
                         } else {
                             return
                         }
@@ -2747,23 +2800,58 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Resolves opaque playback references (`media_id`, `season`, `episode`, `preferred_source_id`)
+     * strictly natively via SQLCipher (`TeleportLocalCatalogDb`) or authenticated Worker fetch,
+     * NEVER trusting or persisting stream keys from WebView JS, and hands off keys to the isolated
+     * `:player` process via `PlaybackSessionBridgeService` (non-exported Bound Service + anonymous pipe).
+     */
     private fun launchNativePlayerWithPayload(jsonPayload: String) {
         val trimmed = jsonPayload.trim()
         if (!trimmed.startsWith("{")) return
         try {
             val parsed = JSONObject(trimmed)
             val mediaId = parsed.optString("media_id", "").trim()
-            val primarySource = parsed.optJSONObject("source")
-                ?: parsed.optJSONArray("sources")?.optJSONObject(0)
-            if (mediaId.isEmpty() && primarySource == null) {
-                Toast.makeText(this, "Ungültiges Stream-Manifest (source fehlt).", Toast.LENGTH_SHORT).show()
+            if (mediaId.isEmpty()) {
+                Toast.makeText(this, "Ungültige Playback-Referenz (media_id fehlt).", Toast.LENGTH_SHORT).show()
                 return
             }
+            TeleportCryptoV2.requireValidContractId(mediaId, "media_id")
+
+            val preferredSourceId = parsed.optString("preferred_source_id", "")
+                .ifBlank { parsed.optString("source_id", "") }
+                .trim()
+            if (preferredSourceId.isNotEmpty()) {
+                TeleportCryptoV2.requireValidContractId(preferredSourceId, "source_id")
+            }
+
+            val profileId = parsed.optString("profile_id", "default").trim().ifEmpty { "default" }
+            val season = parsed.optInt("season", 0).coerceAtLeast(0)
+            val episode = parsed.optInt("episode", 0).coerceAtLeast(0)
+            val title = parsed.optString("title", "").trim()
+            val episodeTitle = parsed.optString("episode_title", "").trim()
+            val resumePositionSec = parsed.optInt("resume_position_sec", 0).coerceAtLeast(0)
+            val startFromBeginning = parsed.optBoolean("start_from_beginning", false)
+
+            // Strip any untrusted key fields before storing as pending reference
+            val opaqueRefJson = JSONObject().apply {
+                put("media_id", mediaId)
+                put("profile_id", profileId)
+                put("season", season)
+                put("episode", episode)
+                put("title", title)
+                put("episode_title", episodeTitle)
+                put("resume_position_sec", resumePositionSec)
+                put("start_from_beginning", startFromBeginning)
+                if (preferredSourceId.isNotEmpty()) {
+                    put("preferred_source_id", preferredSourceId)
+                }
+            }.toString()
 
             // Ensure TDLib is authorized (and has valid Server or BYO API credentials) before entering PlayerActivity
             if (!isTdlibNativeAuthorized()) {
                 val tdState = TelePortApplication.tdLibManager(this).authUiState.value
-                pendingPlaybackPayloadAfterTdlibAuth = trimmed
+                pendingPlaybackPayloadAfterTdlibAuth = opaqueRefJson
                 val promptMsg = if (tdState is TdLibManager.AuthUiState.WaitingForApiCredentials) {
                     "Eigene Telegram API-Daten erforderlich – öffne Einrichtung…"
                 } else {
@@ -2774,54 +2862,163 @@ class MainActivity : Activity() {
                 return
             }
 
-            // Persist decrypted sources locally in TeleportLocalCatalogDb for 0-Worker offline replay
-            val tmdbId = parsed.optInt("tmdb_id", 0)
-            val profileId = parsed.optString("profile_id", "default").trim().ifEmpty { "default" }
-            val season = parsed.optInt("season", 0).coerceAtLeast(0)
-            val episode = parsed.optInt("episode", 0).coerceAtLeast(0)
-            val sourcesToCache = parsed.optJSONArray("sources")?.takeIf { it.length() > 0 }
-                ?: primarySource?.let { JSONArray().put(it) }
-            if (mediaId.isNotEmpty() && sourcesToCache != null && sourcesToCache.length() > 0) {
-                val sourcesCopy = JSONArray(sourcesToCache.toString())
-                activityScope.launch(Dispatchers.IO) {
-                    try {
-                        catalogDb.cacheDecryptedSourcesLocally(
-                            mediaId = mediaId,
-                            tmdbId = tmdbId,
-                            season = season,
-                            episode = episode,
-                            sourcesArray = sourcesCopy
-                        )
-                    } catch (_e: Exception) {}
+            activityScope.launch(Dispatchers.IO) {
+                val resolvedNativePayload = resolveNativePlaybackSourcesPayload(
+                    mediaId = mediaId,
+                    profileId = profileId,
+                    season = season,
+                    episode = episode,
+                    title = title,
+                    episodeTitle = episodeTitle,
+                    resumePositionSec = resumePositionSec,
+                    startFromBeginning = startFromBeginning,
+                    preferredSourceId = preferredSourceId
+                )
+                if (!resolvedNativePayload.isNullOrBlank()) {
+                    // Release main-process exclusive TDLib lock on `noBackupFilesDir/tdlib_db` before `:player` opens it
+                    TelePortApplication.tdLibManager(this@MainActivity).suspendForProcessHandover(timeoutMs = 5_000L)
+                }
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
+                    if (resolvedNativePayload.isNullOrBlank()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Stream-Quellen konnten nativ nicht entschlüsselt werden.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@withContext
+                    }
+
+                    // Save D-Pad focus before transitioning to isolated :player process
+                    evaluateJsOnTrustedOrigin(
+                        "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();"
+                    )
+                    val playbackToken = PlaybackSessionBridgeService.registerPlaybackPayload(resolvedNativePayload)
+                    lastPlayedMediaId = mediaId
+                    lastPlayedProfileId = profileId
+                    lastPlayedSeason = season
+                    lastPlayedEpisode = episode
+                    returnedFromPlayerActivity = true
+
+                    // Suspend WebView renderer/timers immediately before entering PlayerActivity (protects 1-GB Fire TV RAM)
+                    webView.onPause()
+                    webView.pauseTimers()
+
+                    val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                        putExtra(EXTRA_PLAYBACK_SESSION_TOKEN, playbackToken)
+                    }
+                    startActivity(playerIntent)
                 }
             }
-
-            // Save D-Pad focus before transitioning to PlayerActivity
-            evaluateJsOnTrustedOrigin(
-                "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();"
-            )
-            val playbackToken = setActivePlaybackPayload(trimmed)
-            lastPlayedMediaId = mediaId
-            lastPlayedProfileId = profileId
-            lastPlayedSeason = season
-            lastPlayedEpisode = episode
-            returnedFromPlayerActivity = true
-
-            // Suspend WebView renderer/timers immediately before entering PlayerActivity (protects 1-GB Fire TV RAM)
-            webView.onPause()
-            webView.pauseTimers()
-
-            val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                putExtra(EXTRA_PLAYBACK_SESSION_TOKEN, playbackToken)
-            }
-            startActivity(playerIntent)
         } catch (e: Exception) {
             Toast.makeText(
                 this,
-                "Stream-Start fehlgeschlagen: ${e.localizedMessage ?: "JSON-Fehler"}",
+                "Stream-Start fehlgeschlagen: ${e.localizedMessage ?: "Ungültige Referenz"}",
                 Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    /**
+     * Resolves and decrypts `media_sources` strictly inside native Kotlin (SQLCipher local DB first,
+     * falling back to authenticated Worker fetch + ciphertext-only caching). Never accepts keys from JS.
+     */
+    private suspend fun resolveNativePlaybackSourcesPayload(
+        mediaId: String,
+        profileId: String,
+        season: Int,
+        episode: Int,
+        title: String,
+        episodeTitle: String,
+        resumePositionSec: Int,
+        startFromBeginning: Boolean,
+        preferredSourceId: String
+    ): String? {
+        var resolvedSchemaVersion = 1
+        var resolvedSources = JSONArray()
+
+        // 1. Primary: decrypt from local SQLCipher media_sources using TeleportKeystoreVault Live-App-Keys
+        try {
+            val localObj = JSONObject(catalogDb.getMediaSourcesJson(mediaId, season, episode))
+            val localSources = localObj.optJSONArray("sources")
+            if (localSources != null && localSources.length() > 0) {
+                resolvedSchemaVersion = localObj.optInt("schema_version", 1)
+                resolvedSources = localSources
+            }
+        } catch (_e: Exception) {}
+
+        // 2. Fallback: fetch encrypted_sources_b64u natively from Worker, cache ciphertext only, decrypt in RAM
+        if (resolvedSources.length() == 0) {
+            val origin = configuredServerOrigin
+                ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+            if (!origin.isNullOrBlank() && origin != TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+                try {
+                    val path = "/api/media/${Uri.encode(mediaId)}/sources?season=$season&episode=$episode"
+                    val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
+                        method = "GET",
+                        path = path,
+                        serverUrl = origin
+                    )
+                    if (resp.isSuccessful && resp.body.isNotBlank()) {
+                        val json = JSONObject(resp.body)
+                        val encB64u = json.optString("encrypted_sources_b64u", "").trim()
+                        val kv = json.optInt("key_version", 1).coerceAtLeast(1)
+                        val revId = json.optLong("revision_id", 0L)
+                        val tmdbId = json.optInt("tmdb_id", 0)
+                        if (encB64u.isNotEmpty()) {
+                            catalogDb.upsertEncryptedMediaSourcesLocally(
+                                mediaId = mediaId,
+                                tmdbId = tmdbId,
+                                season = season,
+                                episode = episode,
+                                revisionId = revId,
+                                keyVersion = kv,
+                                encryptedSourcesB64u = encB64u
+                            )
+                            val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                            try {
+                                val appKey = liveAppKeys[kv]
+                                if (appKey != null) {
+                                    val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(mediaId, season, episode, kv, revId.coerceAtLeast(0L))
+                                    val aadV1 = TeleportCrypto.buildMediaSourcesAad(mediaId, season, episode, kv)
+                                    val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                                        envelopeB64u = encB64u,
+                                        masterKey = appKey,
+                                        aadV2 = aadV2,
+                                        aadV1 = aadV1,
+                                        bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                                        maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                                    )
+                                    val decObj = JSONObject(decJson)
+                                    resolvedSchemaVersion = decObj.optInt("schema_version", 1)
+                                    resolvedSources = decObj.optJSONArray("sources") ?: JSONArray()
+                                }
+                            } finally {
+                                liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                            }
+                        }
+                    }
+                } catch (_e: Exception) {}
+            }
+        }
+
+        if (resolvedSources.length() == 0) return null
+
+        return JSONObject().apply {
+            put("schema_version", resolvedSchemaVersion)
+            put("media_id", mediaId)
+            put("profile_id", profileId)
+            put("season", season)
+            put("episode", episode)
+            put("title", title.ifEmpty { mediaId })
+            put("episode_title", episodeTitle)
+            put("resume_position_sec", resumePositionSec)
+            put("start_from_beginning", startFromBeginning)
+            if (preferredSourceId.isNotEmpty()) {
+                put("preferred_source_id", preferredSourceId)
+            }
+            put("sources", resolvedSources)
+        }.toString()
     }
 
     private fun createCinemaButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
@@ -3049,11 +3246,17 @@ class MainActivity : Activity() {
             errorOverlay.visibility != View.VISIBLE &&
             (!::pairingOverlay.isInitialized || pairingOverlay.visibility != View.VISIBLE)
         ) {
-            // Nach Rückkehr aus PlayerActivity D-Pad-Fokus exakt wiederherstellen & Fortschritt an WebView melden
+            // Nach Rückkehr aus PlayerActivity D-Pad-Fokus exakt wiederherstellen, TDLib im Main-Prozess reaktivieren & Fortschritt melden
             val wasReturningFromPlayer = returnedFromPlayerActivity
             returnedFromPlayerActivity = false
             webView.requestFocus()
             evaluateJsOnTrustedOrigin("window.__restoreLastFocus&&window.__restoreLastFocus();")
+            if (wasReturningFromPlayer) {
+                activityScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(400L)
+                    TelePortApplication.tdLibManager(this@MainActivity).ensureStartedAsync(configuredServerOrigin)
+                }
+            }
             if (wasReturningFromPlayer && lastPlayedMediaId.isNotEmpty()) {
                 val mediaId = lastPlayedMediaId
                 val profileId = lastPlayedProfileId
@@ -3417,40 +3620,6 @@ class MainActivity : Activity() {
             }
         }
 
-        /**
-         * Initializes/provisions (when `privateKeyRawOrB64u` is non-blank) or unlocks the local
-         * 32-Byte Ed25519 Admin Key in `AdminLocalPassphraseVault`.
-         */
-        @JavascriptInterface
-        fun provisionOrUnlockAdminVault(passphrase: String?, privateKeyRawOrB64u: String?): String {
-            if (!isTrustedBridgeOrigin()) return "{}"
-            val passChars = (passphrase ?: "").toCharArray()
-            return try {
-                val privKey = (privateKeyRawOrB64u ?: "").trim()
-                if (privKey.isNotEmpty()) {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
-                        context = this@MainActivity,
-                        rawPrivateKeyB64uOrHex = privKey,
-                        passphrase = passChars
-                    )
-                } else {
-                    TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
-                        context = this@MainActivity,
-                        passphrase = passChars
-                    )
-                }
-                JSONObject()
-                    .put("ok", true)
-                    .put("vault_provisioned", TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity))
-                    .put("vault_unlocked", TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam())
-                    .toString()
-            } catch (e: Exception) {
-                JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Vault-Fehler").toString()
-            } finally {
-                passChars.fill('\u0000')
-            }
-        }
-
         @JavascriptInterface
         fun lockAdminVault(): Boolean {
             if (!isTrustedBridgeOrigin()) return false
@@ -3670,20 +3839,6 @@ class MainActivity : Activity() {
                 catalogDb.getMediaDetailWithSourcesJson(mediaId)
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
-            }
-        }
-
-        /**
-         * Returns decrypted `media_sources` for `(mediaId, season, episode)` from native SQLite/Keystore
-         * so WebView never needs duplicate pairing or WebView IndexedDB keyring.
-         */
-        @JavascriptInterface
-        fun getLocalMediaSources(mediaId: String?, season: Int, episode: Int): String {
-            if (!isTrustedBridgeOrigin()) return "{}"
-            return try {
-                catalogDb.getMediaSourcesJson(mediaId, season, episode)
-            } catch (_e: Exception) {
-                JSONObject().put("ok", false).put("sources", JSONArray()).toString()
             }
         }
 

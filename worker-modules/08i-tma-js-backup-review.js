@@ -168,7 +168,7 @@
         const setSimStatus = (html) => {
           if (reportBox) {
             reportBox.style.display = "block";
-            reportBox.innerHTML = html;
+            tpMountSafeTemplateClient(reportBox, html);
           }
         };
 
@@ -596,7 +596,7 @@
       function refreshBackupTargetControlsDom() {
         const mountEl = document.getElementById("backupTargetControlsMount");
         if (mountEl) {
-          mountEl.innerHTML = renderBackupTargetControlsHtml();
+          tpMountSafeTemplateClient(mountEl, renderBackupTargetControlsHtml());
         }
         const summaryEl = document.getElementById("backupTargetLiveSummaryBadge");
         if (summaryEl) {
@@ -721,16 +721,16 @@
         const btnAll = document.getElementById("revBtnAll");
         const tabSubBtn = document.getElementById("revSubTabBtn");
 
-        if (btnNeeds) btnNeeds.innerHTML = "⚠️ Prüfbedarf (" + needsCount + ")";
-        if (btnUnc) btnUnc.innerHTML = "🔎 Unsichere Treffer (" + uncertainCount + ")";
-        if (btnFail) btnFail.innerHTML = "❌ Nicht erkannt (" + failedCount + ")";
-        if (btnAll) btnAll.innerHTML = "📋 Alle importierten (" + allItems.length + ")";
+        if (btnNeeds) tpMountSafeTemplateClient(btnNeeds, "⚠️ Prüfbedarf (" + needsCount + ")");
+        if (btnUnc) tpMountSafeTemplateClient(btnUnc, "🔎 Unsichere Treffer (" + uncertainCount + ")");
+        if (btnFail) tpMountSafeTemplateClient(btnFail, "❌ Nicht erkannt (" + failedCount + ")");
+        if (btnAll) tpMountSafeTemplateClient(btnAll, "📋 Alle importierten (" + allItems.length + ")");
         if (tabSubBtn) {
-          tabSubBtn.innerHTML = "🛠️ Prüfen & Korrigieren" + (
+          tpMountSafeTemplateClient(tabSubBtn, "🛠️ Prüfen & Korrigieren" + (
             needsCount > 0
               ? (' <span style="background:#ef4444;color:#fff;padding:1px 6px;border-radius:999px;font-size:10.5px;margin-left:4px">' + needsCount + '</span>')
               : (" (" + allItems.length + ")")
-          );
+          ));
         }
       }
 
@@ -749,7 +749,7 @@
           const prevOnclick = activeNow && activeNow.getAttribute ? (activeNow.getAttribute("onclick") || "") : "";
           const prevSelStart = (activeNow && typeof activeNow.selectionStart === "number") ? activeNow.selectionStart : null;
           const prevSelEnd = (activeNow && typeof activeNow.selectionEnd === "number") ? activeNow.selectionEnd : null;
-          cardEl.outerHTML = renderSingleBackupReviewCardHtml(it, backupImportJob.reviewItems || []);
+          tpReplaceOuterSafeTemplateClient(cardEl, renderSingleBackupReviewCardHtml(it, backupImportJob.reviewItems || []));
           if (scrollContainer && prevScrollTop !== null) {
             scrollContainer.scrollTop = prevScrollTop;
           }
@@ -899,7 +899,7 @@
         const forcedReuseId = Number(reuseInp?.value || 0);
 
         if (!title) {
-          badgeEl.innerHTML = '<span style="color:var(--muted)">Bitte Titel eingeben, um die 900M-ID & Kollisionsprüfung live zu berechnen…</span>';
+          tpMountSafeTemplateClient(badgeEl, '<span style="color:var(--muted)">Bitte Titel eingeben, um die 900M-ID & Kollisionsprüfung live zu berechnen…</span>');
           if (suggestEl && suggestEl.style.display !== "none") {
             suggestEl.style.display = "none";
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
@@ -911,7 +911,7 @@
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment());
         if (isZeroWorkerEnv) {
-          badgeEl.innerHTML = '<span style="color:var(--muted)">Offline-Modus aktiv – Live-900M-Kollisionsprüfung erst bei Server-Verbindung verfügbar.</span>';
+          tpMountSafeTemplateClient(badgeEl, '<span style="color:var(--muted)">Offline-Modus aktiv – Live-900M-Kollisionsprüfung erst bei Server-Verbindung verfügbar.</span>');
           if (suggestEl && suggestEl.style.display !== "none") {
             suggestEl.style.display = "none";
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
@@ -927,8 +927,7 @@
           const displayId = forcedReuseId >= 900000000 ? forcedReuseId : Number(r.allocatedId || 0);
           const isReusing = forcedReuseId >= 900000000 || Boolean(r.isExistingMatch);
           const rangeText = esc(r.rangeLabel || (typeCode === "s" ? "945M–989M (Manuelle Serien)" : "900M–944M (Manuelle Filme)"));
-          badgeEl.innerHTML =
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
+          tpMountSafeTemplateClient(badgeEl, '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
               '<div>' +
                 '<span style="font-size:10.5px;color:var(--muted)">Synthetische Ziel-ID (' + rangeText + '):</span> ' +
                 '<code style="font-size:12.5px;font-weight:900;color:#8b5cf6;background:rgba(139,92,246,0.16);padding:2px 7px;border-radius:5px;border:1px solid rgba(139,92,246,0.45)">#' + displayId + '</code>' +
@@ -938,14 +937,13 @@
                   ? ('♻️ Bestehender 900M-Eintrag erkannt (' + esc(r.existingMatch?.title || title) + ')')
                   : '🟢 Frei & 100% kollisionsfrei in D1') +
               '</span>' +
-            '</div>';
+            '</div>');
 
           if (suggestEl) {
             const list900 = Array.isArray(r.existing900mSeries) ? r.existing900mSeries : [];
             if (typeCode === "s" && list900.length > 0) {
               suggestEl.style.display = "block";
-              suggestEl.innerHTML =
-                '<div style="font-size:11px;font-weight:800;color:#0284c7;margin-bottom:5px">🔗 Vorhandene 900M-Serien in D1 (1-Klick-Verknüpfung für weitere Folgen):</div>' +
+              tpMountSafeTemplateClient(suggestEl, '<div style="font-size:11px;font-weight:800;color:#0284c7;margin-bottom:5px">🔗 Vorhandene 900M-Serien in D1 (1-Klick-Verknüpfung für weitere Folgen):</div>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
                   list900.slice(0, 8).map(s => {
                     const sId = Number(s.id || 0);
@@ -954,7 +952,7 @@
                     const activeSel = (forcedReuseId === sId || Number(r.existingMatch?.id || 0) === sId);
                     return '<button type="button" class="btn ' + (activeSel ? 'blue' : '') + '" style="padding:3px 8px;font-size:10.5px" onclick="selectExisting900mSeriesInModalClient(' + sId + ',\\'' + escJs(sTitle) + '\\',\\'' + escJs(sYear) + '\\')">📺 ' + esc(sTitle) + ' (#' + sId + ')</button>';
                   }).join("") +
-                '</div>';
+                '</div>');
               if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             } else if (suggestEl.style.display !== "none") {
               suggestEl.style.display = "none";
@@ -1109,8 +1107,7 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        overlay.innerHTML =
-          '<div class="tp-overlay-card is-wide" style="max-width:560px">' +
+        tpMountSafeTemplateClient(overlay, '<div class="tp-overlay-card is-wide" style="max-width:560px">' +
             '<div class="tp-overlay-header is-top-aligned">' +
               '<div class="tp-overlay-title-wrap">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
@@ -1202,7 +1199,7 @@
                 '<button type="button" class="btn green" style="background:linear-gradient(90deg,#0284c7,#059669);border-color:#38bdf8;color:#fff;font-weight:800" onclick="submitManualNoTmdbConfirmModalClient()">✨ Ohne TMDb-ID speichern & zuweisen</button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
 
         updateManualNoTmdbLivePreviewClient();
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -2551,7 +2548,7 @@
           bodyEl.style.display = adminJsonImportPanelCollapsed ? "none" : "block";
         }
         if (btnEl) {
-          btnEl.innerHTML = adminJsonImportPanelCollapsed ? "▾ Ausklappen" : "▴ Einklappen";
+          tpMountSafeTemplateClient(btnEl, adminJsonImportPanelCollapsed ? "▾ Ausklappen" : "▴ Einklappen");
         }
       }
 
@@ -2613,8 +2610,7 @@
 
           // WICHTIG: Niemals alle 600ms das komplette innerHTML überschreiben, damit #floatingImportDragHandle beim Ziehen nicht zerstört wird!
           if (!document.getElementById("floatingImportDragHandle")) {
-            widgetEl.innerHTML =
-              '<div id="floatingImportDragHandle" class="admin-drag-handle" data-drag-handle="true" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap" title="Ziehen zum Verschieben · Doppelklick = Position zurücksetzen">' +
+            tpMountSafeTemplateClient(widgetEl, '<div id="floatingImportDragHandle" class="admin-drag-handle" data-drag-handle="true" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap" title="Ziehen zum Verschieben · Doppelklick = Position zurücksetzen">' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#f8fafc;pointer-events:none">' +
                   '<span style="font-size:11px;padding:2px 6px;border-radius:5px;background:rgba(30,41,59,0.9);border:1px solid rgba(148,163,184,0.28);color:#94a3b8">⠿</span>' +
                   '<span id="floatingImportStateLbl" style="font-weight:900"></span>' +
@@ -2633,7 +2629,7 @@
               '</div>' +
               '<div id="floatingImportProgressBarWrap" style="width:100%;height:5px;background:#1e293b;border-radius:999px;overflow:hidden;margin-top:6px;pointer-events:none">' +
                 '<div id="floatingImportProgressBarFill" style="width:0%;height:100%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width 0.25s ease"></div>' +
-              '</div>';
+              '</div>');
             const dragHandle = document.getElementById("floatingImportDragHandle");
             if (dragHandle) {
               bindDraggableAdminPanelClient(widgetEl, dragHandle);
@@ -2803,8 +2799,7 @@
         );
 
         if (!hasRestoredOrActiveData) {
-          mount.innerHTML =
-            '<div class="backup-cockpit-box">' +
+          tpMountSafeTemplateClient(mount, '<div class="backup-cockpit-box">' +
               '<div id="tpV1E2eImporterMount" style="margin-bottom:12px">' +
                 (typeof renderTeleportV1E2eImporterCardHtml === "function" ? renderTeleportV1E2eImporterCardHtml(j, activeChan) : '') +
               '</div>' +
@@ -2820,7 +2815,7 @@
                   (typeof renderWorkerHealthMonitorWidgetHtml === "function" ? renderWorkerHealthMonitorWidgetHtml(true) : '') +
                 '</div>' +
               '</div>' +
-            '</div>';
+            '</div>');
           return;
         }
         const effectiveFileName = j.fileName || savedCp?.fileName || "D1-Import-Sitzung (wiederhergestellt)";
@@ -2864,8 +2859,7 @@
           j.activeSubTab === "diaglog"
         );
 
-        mount.innerHTML =
-          '<div class="backup-cockpit-box">' +
+        tpMountSafeTemplateClient(mount, '<div class="backup-cockpit-box">' +
             (j.repaired ? (
               '<div style="background:rgba(2,132,199,0.14);border:1px solid rgba(14,165,233,0.4);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;color:var(--text)">' +
                 '🛠️ <b>JSON Auto-Repair erfolgreich:</b> ' + esc((j.repairNotes || []).join(" • ")) +
@@ -2988,7 +2982,7 @@
                 )) +
               '</div>' +
             '</details>' +
-          '</div>';
+          '</div>');
 
         // Nach einem Komplett-Render die exakte Scroll-Position des Review-Containers wiederherstellen
         if (savedReviewScrollTop !== null && savedReviewScrollTop > 0) {
@@ -3052,7 +3046,7 @@
         const activeChan = typeof normalizeTelegramV1ChannelId === "function"
           ? normalizeTelegramV1ChannelId(rawActiveChan, "supergroup")
           : rawActiveChan;
-        mount.innerHTML = renderTeleportV1E2eImporterCardHtml(j, activeChan);
+        tpMountSafeTemplateClient(mount, renderTeleportV1E2eImporterCardHtml(j, activeChan));
       }
 
       function syncV1E2eImportStateForLoadedFileClient(fileSignature, normalizedChanId, migratedId) {

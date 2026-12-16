@@ -20,6 +20,188 @@
       window._tmaHomeScreenStatus = "unknown";
       window._tmaAppDeactivated = false;
 
+      const TP_SVG_NS_CLIENT = "http://www.w3.org/2000/svg";
+      const TP_SVG_ALLOWED_TAGS_CLIENT = new Set(["svg", "path", "circle", "rect", "polygon", "ellipse", "line", "polyline", "text", "g"]);
+      const TP_SAFE_HTML_BLOCKED_TAGS_CLIENT = new Set(["script", "iframe", "object", "embed", "applet", "base", "meta", "link", "style"]);
+
+      function tpClearElClient(el) {
+        if (!el) return;
+        if (typeof el.replaceChildren === "function") el.replaceChildren();
+        else while (el.firstChild) el.removeChild(el.firstChild);
+      }
+
+      function tpElClient(tag, attrs, children) {
+        const node = document.createElement(tag);
+        if (attrs && typeof attrs === "object") {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v === null || v === undefined || v === false) continue;
+            if (k === "class" || k === "className") {
+              node.className = String(v);
+            } else if (k === "text") {
+              node.textContent = String(v);
+            } else if (k === "style" && typeof v === "string") {
+              node.style.cssText = v;
+            } else if (k.startsWith("on") && typeof v === "function") {
+              node.addEventListener(k.slice(2).toLowerCase(), v);
+            } else if (v === true) {
+              node.setAttribute(k, "");
+            } else {
+              node.setAttribute(k, String(v));
+            }
+          }
+        }
+        const appendChildSafe = (c) => {
+          if (c === null || c === undefined || c === false) return;
+          if (Array.isArray(c)) {
+            c.forEach(appendChildSafe);
+          } else if (typeof Node !== "undefined" && c instanceof Node) {
+            node.appendChild(c);
+          } else {
+            node.appendChild(document.createTextNode(String(c)));
+          }
+        };
+        if (children !== undefined) appendChildSafe(children);
+        return node;
+      }
+
+      function tpSvgElClient(tag, attrs, children) {
+        const node = document.createElementNS(TP_SVG_NS_CLIENT, tag);
+        if (attrs && typeof attrs === "object") {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v === null || v === undefined || v === false) continue;
+            node.setAttribute(k, String(v));
+          }
+        }
+        if (Array.isArray(children)) {
+          children.forEach((c) => {
+            if (c && typeof Node !== "undefined" && c instanceof Node) node.appendChild(c);
+            else if (c !== null && c !== undefined && c !== false) node.appendChild(document.createTextNode(String(c)));
+          });
+        } else if (children !== undefined && children !== null && children !== false) {
+          if (typeof Node !== "undefined" && children instanceof Node) node.appendChild(children);
+          else node.appendChild(document.createTextNode(String(children)));
+        }
+        return node;
+      }
+
+      function tpSvgNodeFromStaticMarkupClient(svgMarkup) {
+        const str = String(svgMarkup || "").trim();
+        if (!str || typeof DOMParser === "undefined") return document.createDocumentFragment();
+        const doc = new DOMParser().parseFromString(str, "image/svg+xml");
+        const srcRoot = doc && doc.documentElement;
+        if (!srcRoot || String(srcRoot.localName || "").toLowerCase() !== "svg") {
+          return document.createDocumentFragment();
+        }
+        const cloneSvgNode = (src) => {
+          if (src.nodeType === 3) return document.createTextNode(src.nodeValue || "");
+          if (src.nodeType !== 1) return null;
+          const tag = String(src.localName || src.tagName || "").toLowerCase();
+          if (!TP_SVG_ALLOWED_TAGS_CLIENT.has(tag)) return null;
+          const out = document.createElementNS(TP_SVG_NS_CLIENT, tag);
+          if (src.attributes) {
+            for (let i = 0; i < src.attributes.length; i++) {
+              const a = src.attributes[i];
+              const aName = String(a.name || "");
+              const aLow = aName.toLowerCase();
+              if (aLow.startsWith("on") || aLow === "href" || aLow === "xlink:href") continue;
+              out.setAttribute(aName, a.value);
+            }
+          }
+          for (let i = 0; i < src.childNodes.length; i++) {
+            const ch = cloneSvgNode(src.childNodes[i]);
+            if (ch) out.appendChild(ch);
+          }
+          return out;
+        };
+        return cloneSvgNode(srcRoot) || document.createDocumentFragment();
+      }
+
+      function tpUiIcoNodeClient(name, extraCls) {
+        return tpSvgNodeFromStaticMarkupClient(uiIcoClient(name, extraCls));
+      }
+
+      function tpGenreIcoNodeClient(name, extraCls) {
+        return tpSvgNodeFromStaticMarkupClient(getGenreIconSvgClient(name, extraCls));
+      }
+
+      function tpCloseIcoNodeClient(extraCls) {
+        return tpSvgElClient("svg", {
+          "class": extraCls || "ui-ico tp-close-ico",
+          viewBox: "0 0 24 24",
+          "aria-hidden": "true"
+        }, [
+          tpSvgElClient("path", { d: "M18 6 6 18M6 6l12 12" })
+        ]);
+      }
+
+      function tpBuildSafeFragmentFromTrustedTemplateClient(markup) {
+        const frag = document.createDocumentFragment();
+        const str = String(markup || "");
+        if (!str || typeof DOMParser === "undefined") return frag;
+        const parsed = new DOMParser().parseFromString(str, "text/html");
+        const body = parsed && parsed.body;
+        if (!body) return frag;
+        const cloneSafe = (src, inSvg) => {
+          if (src.nodeType === 3) return document.createTextNode(src.nodeValue || "");
+          if (src.nodeType !== 1) return null;
+          const tag = String(src.localName || src.tagName || "").toLowerCase();
+          if (TP_SAFE_HTML_BLOCKED_TAGS_CLIENT.has(tag)) return null;
+          const isSvgCtx = inSvg || tag === "svg";
+          if (isSvgCtx && !TP_SVG_ALLOWED_TAGS_CLIENT.has(tag)) return null;
+          const out = isSvgCtx ? document.createElementNS(TP_SVG_NS_CLIENT, tag) : document.createElement(tag);
+          if (src.attributes) {
+            for (let i = 0; i < src.attributes.length; i++) {
+              const a = src.attributes[i];
+              const aName = String(a.name || "");
+              const aLow = aName.toLowerCase();
+              const aVal = String(a.value || "");
+              if (aLow === "srcdoc") continue;
+              if (aLow === "href" || aLow === "src" || aLow === "xlink:href" || aLow === "action" || aLow === "formaction") {
+                const normalizedScheme = aVal.replace(/[\\u0000-\\u0020\\u007f]+/g, "").toLowerCase();
+                if (/^(javascript|vbscript|data):/i.test(normalizedScheme)) continue;
+              }
+              if (isSvgCtx && aLow.startsWith("on")) continue;
+              out.setAttribute(aName, aVal);
+            }
+          }
+          for (let i = 0; i < src.childNodes.length; i++) {
+            const ch = cloneSafe(src.childNodes[i], isSvgCtx);
+            if (ch) out.appendChild(ch);
+          }
+          return out;
+        };
+        for (let i = 0; i < body.childNodes.length; i++) {
+          const ch = cloneSafe(body.childNodes[i], false);
+          if (ch) frag.appendChild(ch);
+        }
+        return frag;
+      }
+
+      function tpMountSafeTemplateClient(targetEl, markup) {
+        if (!targetEl) return;
+        tpClearElClient(targetEl);
+        targetEl.appendChild(tpBuildSafeFragmentFromTrustedTemplateClient(markup));
+      }
+
+      function tpAppendSafeTemplateClient(targetEl, markup) {
+        if (!targetEl) return;
+        targetEl.appendChild(tpBuildSafeFragmentFromTrustedTemplateClient(markup));
+      }
+
+      function tpReplaceOuterSafeTemplateClient(targetEl, markup) {
+        if (!targetEl || !targetEl.parentNode) return;
+        targetEl.parentNode.replaceChild(tpBuildSafeFragmentFromTrustedTemplateClient(markup), targetEl);
+      }
+
+      if (typeof window !== "undefined") {
+        window.tpClearElClient = tpClearElClient;
+        window.tpElClient = tpElClient;
+        window.tpBuildSafeFragmentFromTrustedTemplateClient = tpBuildSafeFragmentFromTrustedTemplateClient;
+        window.tpMountSafeTemplateClient = tpMountSafeTemplateClient;
+        window.tpAppendSafeTemplateClient = tpAppendSafeTemplateClient;
+        window.tpReplaceOuterSafeTemplateClient = tpReplaceOuterSafeTemplateClient;
+      }
+
       (function runEarlySecureContextBootGuard() {
         try {
           const isSecure = Boolean(typeof window !== "undefined" && window.isSecureContext && window.crypto && window.crypto.subtle);
@@ -60,7 +242,7 @@
             closeBtn.className = "btn close-slate tp-close-btn";
             closeBtn.title = "Schließen (Esc)";
             closeBtn.setAttribute("aria-label", "Schließen");
-            closeBtn.innerHTML = '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+            closeBtn.replaceChildren(tpCloseIcoNodeClient());
             closeBtn.addEventListener("click", dismissGuard);
             header.appendChild(h);
             header.appendChild(closeBtn);
@@ -522,7 +704,7 @@
             headerCloseBtn.className = "btn close-slate tp-close-btn";
             headerCloseBtn.title = "Schließen (Esc)";
             headerCloseBtn.setAttribute("aria-label", "Schließen");
-            headerCloseBtn.innerHTML = '<svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+            headerCloseBtn.replaceChildren(tpCloseIcoNodeClient());
             headerCloseBtn.addEventListener("click", closeGuardDialog);
             headerEl.appendChild(titleEl);
             headerEl.appendChild(headerCloseBtn);
@@ -1481,16 +1663,27 @@
           if (state && state.isAuthenticated && state.authUser) {
             const u = state.authUser;
             const label = u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId));
-            const vipTag = u.isVip ? (' ' + uiIcoClient("star", "ui-ico-xs") + 'VIP') : "";
-            const admTag = u.isAdmin ? (' ' + uiIcoClient("crown", "ui-ico-xs")) : "";
             b.classList.add("btn", "sidebar-account-btn", "is-auth");
             b.classList.remove("is-guest");
-            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("dot", "ui-ico-xs") + esc(label) + vipTag + admTag + '</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
+            const leftChildren = [tpUiIcoNodeClient("dot", "ui-ico-xs"), String(label)];
+            if (u.isVip) {
+              leftChildren.push(" ", tpUiIcoNodeClient("star", "ui-ico-xs"), "VIP");
+            }
+            if (u.isAdmin) {
+              leftChildren.push(" ", tpUiIcoNodeClient("crown", "ui-ico-xs"));
+            }
+            b.replaceChildren(
+              tpElClient("span", { "class": "ui-inline" }, leftChildren),
+              tpElClient("span", { "class": "sidebar-account-cta ui-inline" }, [tpUiIcoNodeClient("lock", "ui-ico-xs"), "Konto öffnen"])
+            );
             if (admBtn) admBtn.style.display = u.isAdmin ? "inline-flex" : "none";
           } else {
             b.classList.add("btn", "sidebar-account-btn", "is-guest");
             b.classList.remove("is-auth");
-            b.innerHTML = '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + 'Gast • Login</span><span class="sidebar-account-cta ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + 'Konto öffnen</span>';
+            b.replaceChildren(
+              tpElClient("span", { "class": "ui-inline" }, [tpUiIcoNodeClient("user", "ui-ico-xs"), "Gast • Login"]),
+              tpElClient("span", { "class": "sidebar-account-cta ui-inline" }, [tpUiIcoNodeClient("lock", "ui-ico-xs"), "Konto öffnen"])
+            );
             if (admBtn) admBtn.style.display = "none";
           }
         }
@@ -1625,7 +1818,7 @@
       function dismissTeleportStatusBannerClient() {
         window._tpStatusBannerDismissed = true;
         const mount = document.getElementById("tpStatusAmpelBannerMount");
-        if (mount) mount.innerHTML = "";
+        if (mount) tpClearElClient(mount);
       }
 
       function renderTeleportStatusAmpelHtmlClient(opts) {
@@ -1774,7 +1967,7 @@
         const wasFocusedInSettings = Boolean(curFocused && settingsCard && settingsCard.contains(curFocused));
         const settingsFocusOnclick = wasFocusedInSettings ? (curFocused.getAttribute("onclick") || "") : "";
         if (settingsCard && settingsCard.parentNode) {
-          settingsCard.outerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: false });
+          settingsCard.replaceWith(tpBuildSafeFragmentFromTrustedTemplateClient(renderTeleportStatusAmpelHtmlClient({ bannerMode: false })));
         }
         const mount = document.getElementById("tpStatusAmpelBannerMount");
         const wasFocusedInMount = Boolean(curFocused && mount && mount.contains(curFocused));
@@ -1782,9 +1975,9 @@
         if (mount) {
           // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
           if (state && state.currentView === "settings") {
-            mount.innerHTML = "";
+            tpClearElClient(mount);
           } else {
-            mount.innerHTML = renderTeleportStatusAmpelHtmlClient({ bannerMode: true });
+            tpMountSafeTemplateClient(mount, renderTeleportStatusAmpelHtmlClient({ bannerMode: true }));
           }
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -1811,7 +2004,7 @@
           return;
         }
         _tpCacheReloadInFlight = true;
-        const origHtml = btnEl ? btnEl.innerHTML : "";
+        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
         if (btnEl) {
           btnEl.disabled = true;
           btnEl.textContent = "⏳ Lade neu…";
@@ -1888,7 +2081,7 @@
           _tpCacheReloadInFlight = false;
           if (btnEl) {
             btnEl.disabled = false;
-            if (origHtml) btnEl.innerHTML = origHtml;
+            if (origNodes.length) btnEl.replaceChildren(...origNodes);
           }
         }
       }
@@ -2167,7 +2360,7 @@
             currentSpatialEl &&
             filterMount.contains(currentSpatialEl)
           );
-          filterMount.innerHTML = buildFloatingFilterBarHtml();
+          tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2194,7 +2387,10 @@
           if (stBtn) {
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(mouseHoverNavEnabled));
-            stBtn.innerHTML = '<span>🖱️ Maus-Hover Navigation (Mauszeiger verschiebt Auswahl)</span><b>' + (mouseHoverNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "🖱️ Maus-Hover Navigation (Mauszeiger verschiebt Auswahl)" }),
+              tpElClient("b", { text: mouseHoverNavEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
             if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
@@ -2215,7 +2411,10 @@
           if (stBtn) {
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(modalHoldNavEnabled));
-            stBtn.innerHTML = '<span>⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln</span><b>' + (modalHoldNavEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln" }),
+              tpElClient("b", { text: modalHoldNavEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
             if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
@@ -2236,7 +2435,10 @@
           if (stBtn) {
             stBtn.classList.add("btn");
             stBtn.classList.toggle("blue", Boolean(trailerPreviewEnabled));
-            stBtn.innerHTML = '<span>🎥 Automatische Trailer-Vorschau auf der Detailbühne (Netflix-Modus)</span><b>' + (trailerPreviewEnabled ? 'AKTIV (EIN)' : 'INAKTIV (AUS)') + '</b>';
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "🎥 Automatische Trailer-Vorschau auf der Detailbühne (Netflix-Modus)" }),
+              tpElClient("b", { text: trailerPreviewEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
             if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
           }
         }
@@ -2258,7 +2460,7 @@
         const el = document.getElementById("hudToast");
         if (!el) return;
         const options = (opts && typeof opts === "object") ? opts : null;
-        el.innerHTML = "";
+        tpClearElClient(el);
         const textSpan = document.createElement("span");
         textSpan.textContent = String(msg || "");
         el.appendChild(textSpan);
@@ -2293,7 +2495,7 @@
       let lastCustomDialogTriggerEl = null;
       function closeCustomDialog(resultValue) {
         const root = document.getElementById("customDialogRoot");
-        if (root) root.innerHTML = "";
+        if (root) tpClearElClient(root);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -2340,19 +2542,48 @@
             lastCustomDialogTriggerEl = curEl;
           }
           const isDangerConfirm = /lösch|reset|leeren|entfern|trennen|deaktivier|abmeld/i.test(String(confirmLabel || "") + " " + String(messageText || ""));
-          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="alertdialog" aria-modal="true" aria-label="Bestätigung" onclick="if(event.target===this)closeCustomDialog(false)">' +
-            '<div class="tp-overlay-card is-compact' + (isDangerConfirm ? ' is-warn' : '') + '">' +
-              '<div class="tp-overlay-header">' +
-                '<div class="tp-overlay-title ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Bestätigung</span></div>' +
-                '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(false)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-              '</div>' +
-              '<p class="tp-overlay-desc">' + esc(messageText) + '</p>' +
-              '<div class="tp-overlay-actions">' +
-                '<button type="button" id="customConfirmCancelBtn" class="btn" onclick="closeCustomDialog(false)">Abbrechen</button>' +
-                '<button type="button" id="customConfirmOkBtn" class="btn ' + (isDangerConfirm ? 'danger' : 'blue') + '" onclick="closeCustomDialog(true)">' + esc(confirmLabel) + '</button>' +
-              '</div>' +
-            '</div>' +
-          '</div>';
+          const backdrop = tpElClient("div", {
+            "class": "tp-overlay-backdrop",
+            style: "z-index:100500",
+            role: "alertdialog",
+            "aria-modal": "true",
+            "aria-label": "Bestätigung",
+            onClick: (ev) => { if (ev.target === backdrop) closeCustomDialog(false); }
+          }, [
+            tpElClient("div", { "class": "tp-overlay-card is-compact" + (isDangerConfirm ? " is-warn" : "") }, [
+              tpElClient("div", { "class": "tp-overlay-header" }, [
+                tpElClient("div", { "class": "tp-overlay-title ui-inline" }, [
+                  tpUiIcoNodeClient("shield", "ui-ico-sm"),
+                  tpElClient("span", { text: "Bestätigung" })
+                ]),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn close-slate tp-close-btn",
+                  title: "Schließen (Esc)",
+                  "aria-label": "Schließen",
+                  onClick: () => closeCustomDialog(false)
+                }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+              ]),
+              tpElClient("p", { "class": "tp-overlay-desc", text: String(messageText || "") }),
+              tpElClient("div", { "class": "tp-overlay-actions" }, [
+                tpElClient("button", {
+                  type: "button",
+                  id: "customConfirmCancelBtn",
+                  "class": "btn",
+                  text: "Abbrechen",
+                  onClick: () => closeCustomDialog(false)
+                }),
+                tpElClient("button", {
+                  type: "button",
+                  id: "customConfirmOkBtn",
+                  "class": "btn " + (isDangerConfirm ? "danger" : "blue"),
+                  text: String(confirmLabel || ""),
+                  onClick: () => closeCustomDialog(true)
+                })
+              ])
+            ])
+          ]);
+          root.replaceChildren(backdrop);
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2385,19 +2616,60 @@
           if (curEl && curEl !== document.body && !root.contains(curEl)) {
             lastCustomDialogTriggerEl = curEl;
           }
-          root.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:100500" role="dialog" aria-modal="true" aria-label="' + esc(titleText || 'Eingabe') + '" onclick="if(event.target===this)closeCustomDialog(null)">' +
-            '<div class="tp-overlay-card is-compact">' +
-              '<div class="tp-overlay-header">' +
-                '<div class="tp-overlay-title">' + esc(titleText) + '</div>' +
-                '<button type="button" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeCustomDialog(null)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-              '</div>' +
-              '<input id="customPromptInp" class="tma-input" value="' + esc(defaultValue) + '" placeholder="Name eingeben..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(this.value);}else if(event.key===\\'Escape\\'){event.preventDefault();event.stopPropagation();closeCustomDialog(null);}" style="width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px" />' +
-              '<div class="tp-overlay-actions">' +
-                '<button type="button" class="btn" onclick="closeCustomDialog(null)">Abbrechen</button>' +
-                '<button type="button" class="btn green" onclick="closeCustomDialog(document.getElementById(\\'customPromptInp\\')?.value||\\'\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Speichern</span></button>' +
-              '</div>' +
-            '</div>' +
-          '</div>';
+          const promptInp = tpElClient("input", {
+            id: "customPromptInp",
+            "class": "tma-input",
+            placeholder: "Name eingeben...",
+            style: "width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px"
+          });
+          promptInp.value = String(defaultValue || "");
+          promptInp.addEventListener("keydown", (ev) => {
+            if (!ev.isComposing && ev.keyCode !== 229 && ev.key === "Enter") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeCustomDialog(promptInp.value);
+            } else if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeCustomDialog(null);
+            }
+          });
+          const promptBackdrop = tpElClient("div", {
+            "class": "tp-overlay-backdrop",
+            style: "z-index:100500",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": String(titleText || "Eingabe"),
+            onClick: (ev) => { if (ev.target === promptBackdrop) closeCustomDialog(null); }
+          }, [
+            tpElClient("div", { "class": "tp-overlay-card is-compact" }, [
+              tpElClient("div", { "class": "tp-overlay-header" }, [
+                tpElClient("div", { "class": "tp-overlay-title", text: String(titleText || "") }),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn close-slate tp-close-btn",
+                  title: "Schließen (Esc)",
+                  "aria-label": "Schließen",
+                  onClick: () => closeCustomDialog(null)
+                }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+              ]),
+              promptInp,
+              tpElClient("div", { "class": "tp-overlay-actions" }, [
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn",
+                  text: "Abbrechen",
+                  onClick: () => closeCustomDialog(null)
+                }),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn green",
+                  onClick: () => closeCustomDialog(promptInp.value || "")
+                }, [tpUiIcoNodeClient("save", "ui-ico-xs"), tpElClient("span", { text: "Speichern" })])
+              ])
+            ])
+          ]);
+          root.replaceChildren(promptBackdrop);
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2979,7 +3251,7 @@
             scaleBadgeEl.firstChild.nodeValue = scaleBadge;
           }
         } else {
-        body.innerHTML =
+        tpMountSafeTemplateClient(body,
           /* 0. Konto & Schnell-Entdecken */
           '<div class="sidebar-section">' +
             '<div class="sidebar-nav-grid">' +
@@ -3107,7 +3379,7 @@
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu starten' +
               '</button>' +
             '</div>' +
-          '</div>';
+          '</div>');
         }
 
         // Rechtes Optionen-Panel (#sidebarRightSubPanel) aufbauen, sobald eine Kategorie aktiv ist
@@ -3116,7 +3388,7 @@
         }
         if (subPanel) {
           if (!curTab) {
-            subPanel.innerHTML = "";
+            tpClearElClient(subPanel);
           } else {
             let subTitle = "";
             let subContentHtml = "";
@@ -3238,7 +3510,7 @@
                 : '<div class="tv-sync-panel-box">TV-Sync wird geladen...</div>';
             }
 
-            subPanel.innerHTML =
+            tpMountSafeTemplateClient(subPanel,
               '<div class="sidebar-subpanel-top">' +
                 '<div class="sidebar-subpanel-title">' + subTitle + '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center">' +
@@ -3251,7 +3523,7 @@
               (isFilterCat
                 ? '<div style="font-size:calc(10.5px * var(--scale-text));color:var(--muted);margin-bottom:4px">✓ Einschließen · ✕ Ausschließen</div>'
                 : '') +
-              subContentHtml;
+              subContentHtml);
           }
         }
 
@@ -3391,10 +3663,22 @@
         if (!container) return;
         const botName = String(state.botUsername || window._lastAdminOverviewCache?.botSetup?.botUsername || "").replace(/^@/, "").trim();
         if (!botName || botName === "DeinBot") {
-          container.innerHTML = '<div style="font-size:11.5px;color:#94a3b8;padding:6px 0">ℹ️ Sobald <code>BOT_USERNAME</code> / <code>TELEGRAM_BOT_TOKEN</code> gesetzt und bei @BotFather mit <code>/setdomain</code> verknüpft ist, erscheint hier automatisch der offizielle Telegram-Login-Button. Nutze alternativ einfach den <b>1-Klick Bot-Code</b> darüber.</div>';
+          container.replaceChildren(
+            tpElClient("div", { style: "font-size:11.5px;color:#94a3b8;padding:6px 0" }, [
+              "ℹ️ Sobald ",
+              tpElClient("code", { text: "BOT_USERNAME" }),
+              " / ",
+              tpElClient("code", { text: "TELEGRAM_BOT_TOKEN" }),
+              " gesetzt und bei @BotFather mit ",
+              tpElClient("code", { text: "/setdomain" }),
+              " verknüpft ist, erscheint hier automatisch der offizielle Telegram-Login-Button. Nutze alternativ einfach den ",
+              tpElClient("b", { text: "1-Klick Bot-Code" }),
+              " darüber."
+            ])
+          );
           return;
         }
-        container.innerHTML = "";
+        tpClearElClient(container);
         const s = document.createElement("script");
         s.async = true;
         s.src = "https://telegram.org/js/telegram-widget.js?22";
@@ -3417,13 +3701,19 @@
         );
         if (isZeroWorkerOrOfflineBotLogin) {
           if (box) {
-            box.innerHTML = '<div style="font-size:12px;color:#fbbf24;padding:8px 0">📴 Offline / 0-Worker-Modus: Bot-Code-Login erfordert eine aktive Worker-Verbindung.</div>';
+            box.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#fbbf24;padding:8px 0",
+              text: "📴 Offline / 0-Worker-Modus: Bot-Code-Login erfordert eine aktive Worker-Verbindung."
+            }));
           }
           showHudToast("📴 Offline / 0-Worker-Modus: Bot-Code-Login nicht verfügbar.");
           return;
         }
         if (box) {
-          box.innerHTML = '<div style="font-size:12px;color:#38bdf8;padding:8px 0">⏳ Erzeuge sicheren 6-stelligen Einmal-Code & Bot-Deep-Link...</div>';
+          box.replaceChildren(tpElClient("div", {
+            style: "font-size:12px;color:#38bdf8;padding:8px 0",
+            text: "⏳ Erzeuge sicheren 6-stelligen Einmal-Code & Bot-Deep-Link..."
+          }));
         }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/bot-code", {
@@ -3435,32 +3725,64 @@
           const liveBox = document.getElementById("botCodeChallengeBox");
           if (!liveBox) return;
           if (!r || !r.ok || !r.challengeId) {
-            liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(r?.error || "Konnte Login-Code nicht erstellen.") + '</div>';
+            liveBox.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#f87171",
+              text: "❌ " + String(r?.error || "Konnte Login-Code nicht erstellen.")
+            }));
             return;
           }
           activeBotCodeChallenge = r;
           if (r.botUsername && !state.botUsername) state.botUsername = r.botUsername;
           const formattedCode = String(r.code || "").replace(/^(\\d{3})(\\d{3})$/, "$1 $2");
-          liveBox.innerHTML =
-            '<div style="background:rgba(7,11,25,0.92);border:1px solid rgba(0,240,255,0.4);border-radius:10px;padding:12px;margin-top:6px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center">' +
-              '<div style="font-size:11.5px;color:#94a3b8">Sende diesen 6-stelligen Code an den Telegram-Bot oder klicke auf <b>Direkt in Telegram bestätigen</b>:</div>' +
-              '<div style="font-family:monospace;font-variant-numeric:tabular-nums;font-size:26px;font-weight:900;letter-spacing:4px;color:#00f0ff;background:rgba(0,240,255,0.08);border:1px solid rgba(0,240,255,0.3);padding:6px 18px;border-radius:8px;user-select:all">' +
-                esc(formattedCode) +
-              '</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
-                (r.deepLink ? (
-                  '<a href="' + esc(safeHttpUrl(r.deepLink)) + '" target="_blank" rel="noopener noreferrer" onclick="if(window.TelePortNative&&typeof window.TelePortNative.openExternalUrl===\\'function\\'){event.preventDefault();window.TelePortNative.openExternalUrl(this.href);}" class="btn blue" style="text-decoration:none;font-weight:800">' +
-                    '🚀 1-Klick: Direkt in Telegram bestätigen' +
-                  '</a>'
-                ) : '') +
-                (r.canSimulateConfirm ? (
-                  '<button type="button" class="btn" onclick="simulateBotCodeConfirmClient(\\'' + escJs(r.challengeId) + '\\')" title="Bestätigt den Code im lokalen Simulator / Vorschau-Modus">' +
-                    '🧪 Im Simulator bestätigen' +
-                  '</button>'
-                ) : '') +
-              '</div>' +
-              '<div id="botCodePollStatusText" style="font-size:11.5px;color:#fbbf24">⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...</div>' +
-            '</div>';
+          const actionRowChildren = [];
+          if (r.deepLink) {
+            const safeDl = safeHttpUrl(r.deepLink);
+            const dlLink = tpElClient("a", {
+              href: safeDl,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              "class": "btn blue",
+              style: "text-decoration:none;font-weight:800",
+              text: "🚀 1-Klick: Direkt in Telegram bestätigen"
+            });
+            dlLink.addEventListener("click", (ev) => {
+              if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
+                ev.preventDefault();
+                window.TelePortNative.openExternalUrl(dlLink.href);
+              }
+            });
+            actionRowChildren.push(dlLink);
+          }
+          if (r.canSimulateConfirm) {
+            actionRowChildren.push(tpElClient("button", {
+              type: "button",
+              "class": "btn",
+              title: "Bestätigt den Code im lokalen Simulator / Vorschau-Modus",
+              text: "🧪 Im Simulator bestätigen",
+              onClick: () => simulateBotCodeConfirmClient(r.challengeId)
+            }));
+          }
+          liveBox.replaceChildren(
+            tpElClient("div", {
+              style: "background:rgba(7,11,25,0.92);border:1px solid rgba(0,240,255,0.4);border-radius:10px;padding:12px;margin-top:6px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center"
+            }, [
+              tpElClient("div", { style: "font-size:11.5px;color:#94a3b8" }, [
+                "Sende diesen 6-stelligen Code an den Telegram-Bot oder klicke auf ",
+                tpElClient("b", { text: "Direkt in Telegram bestätigen" }),
+                ":"
+              ]),
+              tpElClient("div", {
+                style: "font-family:monospace;font-variant-numeric:tabular-nums;font-size:26px;font-weight:900;letter-spacing:4px;color:#00f0ff;background:rgba(0,240,255,0.08);border:1px solid rgba(0,240,255,0.3);padding:6px 18px;border-radius:8px;user-select:all",
+                text: formattedCode
+              }),
+              tpElClient("div", { style: "display:flex;gap:8px;flex-wrap:wrap;justify-content:center" }, actionRowChildren),
+              tpElClient("div", {
+                id: "botCodePollStatusText",
+                style: "font-size:11.5px;color:#fbbf24",
+                text: "⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)..."
+              })
+            ])
+          );
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -3536,7 +3858,12 @@
         } catch (err) {
           if (myRunId !== botCodePollRunId) return;
           const liveBox = document.getElementById("botCodeChallengeBox");
-          if (liveBox) liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
+          if (liveBox) {
+            liveBox.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#f87171",
+              text: "❌ " + String(err?.message || "Fehler")
+            }));
+          }
         }
       }
 
@@ -3657,7 +3984,7 @@
           window._tpV1PendingFallbackTriggerEl = _lastAccountModalTriggerEl;
         }
         const m = document.getElementById("modalRoot");
-        if (m) m.innerHTML = "";
+        if (m) tpClearElClient(m);
         if (typeof window.openTeleportV1KeyringModalClient === "function") {
           window.openTeleportV1KeyringModalClient(tabName || "devices");
         } else {
@@ -3673,7 +4000,7 @@
           stopBotCodePollClient();
         }
         const m = document.getElementById("modalRoot");
-        if (m) m.innerHTML = "";
+        if (m) tpClearElClient(m);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3901,7 +4228,7 @@
           '</div>';
         }
 
-        m.innerHTML = '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
+        tpMountSafeTemplateClient(m, '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
           '<div class="tp-overlay-card is-wide">' +
             '<div class="tp-overlay-header">' +
               '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
@@ -3909,7 +4236,7 @@
             '</div>' +
             bodyHtml +
           '</div>' +
-        '</div>';
+        '</div>');
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3962,7 +4289,7 @@
         inp.type = isPwd ? "text" : "password";
         if (btnEl) {
           const nextTitle = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
-          btnEl.innerHTML = uiIcoClient(isPwd ? "eye_off" : "eye", "ui-ico-sm");
+          btnEl.replaceChildren(tpUiIcoNodeClient(isPwd ? "eye_off" : "eye", "ui-ico-sm"));
           btnEl.title = nextTitle;
           btnEl.setAttribute("aria-label", nextTitle);
           btnEl.setAttribute("aria-pressed", isPwd ? "true" : "false");
@@ -4166,56 +4493,15 @@
         }
       }
 
-      function getOrCreateStableLocalVaultSeedClient() {
-        try {
-          const persisted = localStorage.getItem(TP_EMERGENCY_VAULT_SEED_KEY);
-          if (persisted && persisted.trim()) return persisted.trim();
-          if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
-            return null;
-          }
-          const rand = new Uint8Array(24);
-          crypto.getRandomValues(rand);
-          let hex = "";
-          for (let i = 0; i < rand.length; i++) hex += rand[i].toString(16).padStart(2, "0");
-          localStorage.setItem(TP_EMERGENCY_VAULT_SEED_KEY, hex);
-          return hex;
-        } catch (_e) {
-          return null;
-        }
-      }
-
       async function resolveLocalVaultAesKeyClient() {
         if (typeof crypto === "undefined" || !crypto.subtle) return null;
         const idbKey = await getOrCreateNonExtractableWrapKeyClient();
-        if (idbKey) {
-          return { key: idbKey, keyMode: "idb_non_extractable" };
-        }
-        try {
-          const rawSeed = getOrCreateStableLocalVaultSeedClient();
-          if (!rawSeed) return null;
-          const seedBytes = new TextEncoder().encode(String(rawSeed) + "|tp-v1-emergency-vault-config");
-          const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes);
-          const seedKey = await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-          return { key: seedKey, keyMode: "seed_fallback" };
-        } catch (_e) {
-          return null;
-        }
+        if (!idbKey) return null;
+        return { key: idbKey, keyMode: "idb_non_extractable" };
       }
 
       function cleanupLegacyVaultSeedIfSafeClient() {
         try {
-          const rawCustom = localStorage.getItem(TP_CUSTOM_TG_API_STORAGE_KEY);
-          if (rawCustom) {
-            const parsed = JSON.parse(rawCustom);
-            if (parsed && parsed.key_mode !== "idb_non_extractable") return;
-          }
-          const rawTmdb = localStorage.getItem("tp_v1_custom_tmdb_api_key_v2");
-          if (rawTmdb) {
-            const parsedTmdb = JSON.parse(rawTmdb);
-            if (parsedTmdb && parsedTmdb.key_mode !== "idb_non_extractable") return;
-          }
-          const rawEmergency = localStorage.getItem("tp_v1_emergency_vault_profile_v1");
-          if (rawEmergency && !rawEmergency.startsWith("idb1:")) return;
           localStorage.removeItem(TP_EMERGENCY_VAULT_SEED_KEY);
         } catch (_e) {}
       }
@@ -4436,7 +4722,7 @@
         for (const t of targets) {
           const el = document.getElementById(t.id);
           if (el) {
-            el.innerHTML = renderTgApiCredentialsCardHtmlClient(t.ctx);
+            tpMountSafeTemplateClient(el, renderTgApiCredentialsCardHtmlClient(t.ctx));
           }
         }
       }
@@ -5097,31 +5383,9 @@
           }
         };
 
-        const resolveSeedKeyOnly = async () => {
-          try {
-            const rawSeed = localStorage.getItem(TP_EMERGENCY_VAULT_SEED_KEY);
-            if (!rawSeed || !rawSeed.trim()) return null;
-            const seedBytes = new TextEncoder().encode(String(rawSeed).trim() + "|tp-v1-emergency-vault-config");
-            const hashBuf = await crypto.subtle.digest("SHA-256", seedBytes);
-            return await crypto.subtle.importKey("raw", hashBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-          } catch (_e) {
-            return null;
-          }
-        };
-
-        if (preferredKeyMode === "seed_fallback") {
-          const seedKey = await resolveSeedKeyOnly();
-          const outSeed = await tryDecryptWithKey(seedKey);
-          if (outSeed) return outSeed;
-          const idbKey = await getOrCreateNonExtractableWrapKeyClient();
-          return await tryDecryptWithKey(idbKey);
-        }
-
         const idbKey = await getOrCreateNonExtractableWrapKeyClient();
-        const outIdb = await tryDecryptWithKey(idbKey);
-        if (outIdb) return outIdb;
-        const seedKey = await resolveSeedKeyOnly();
-        return await tryDecryptWithKey(seedKey);
+        cleanupLegacyVaultSeedIfSafeClient();
+        return await tryDecryptWithKey(idbKey);
       }
 
       async function getLocalTmdbApiKeyAsyncClient() {
@@ -6571,7 +6835,7 @@
         for (const t of targets) {
           const el = document.getElementById(t.id);
           if (el) {
-            el.innerHTML = renderLocalTmdbFallbackCardHtmlClient(t.ctx);
+            tpMountSafeTemplateClient(el, renderLocalTmdbFallbackCardHtmlClient(t.ctx));
             didRender = true;
           }
         }
@@ -6663,7 +6927,7 @@
         overlay.onclick = function(ev) {
           if (ev.target === overlay) closeLocalTmdbFallbackModalClient(true, false);
         };
-        overlay.innerHTML =
+        tpMountSafeTemplateClient(overlay,
           '<div class="tp-overlay-card is-wide' + (isOffline || isServerMissing ? ' is-warn' : '') + '">' +
             '<div class="tp-overlay-header">' +
               '<div class="tp-overlay-title ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>' + esc(titleText) + '</span></div>' +
@@ -6695,7 +6959,7 @@
                 '<button id="tpLocalTmdbSaveBtn_modal" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveLocalTmdbKeyFromFormClient(\\'modal\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>' + (isOptional ? 'Optional lokal speichern' : 'Lokal speichern &amp; aktivieren') + '</span></button>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
 
         document.body.appendChild(overlay);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -6834,19 +7098,61 @@
           }
           if (fb) fb.textContent = "";
           if (mount) {
-            const otpUriHtml = r.otpauthUrl
-              ? ('<a href="' + esc(safeHttpUrl(r.otpauthUrl, true)) + '" class="btn blue" style="text-decoration:none">' + uiIcoClient("lock", "ui-ico-sm") + 'Direkt in Authenticator-App öffnen</a>')
-              : '';
-            mount.innerHTML = '<div class="admin-sub-box" style="padding:12px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center">' +
-              '<div style="font-size:12px;color:var(--text);font-weight:700">1. Richte 2FA sicher lokal in deiner Authenticator-App (Google Authenticator, Authy, 1Password) ein:</div>' +
-              otpUriHtml +
-              '<div style="font-size:11px;color:var(--muted)">Manueller Setup-Schlüssel (Base32 – wird niemals an externe QR-Server gesendet):<br><code style="color:#fbbf24;font-size:12px;user-select:all;letter-spacing:1px">' + esc(r.secret) + '</code></div>' +
-              '<div style="font-size:12px;color:var(--text);font-weight:700;margin-top:4px">2. Gib zur Aktivierung den 6-stelligen Code aus der App ein:</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">' +
-                '<input id="verifyTotpSetupInp" class="tma-input" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirm2faSetupEnable();}" style="padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center" />' +
-                '<button class="btn green" onclick="confirm2faSetupEnable()">' + uiIcoClient("check", "ui-ico-sm") + 'Code prüfen &amp; 2FA aktivieren</button>' +
-              '</div>' +
-            '</div>';
+            const verifyInp = tpElClient("input", {
+              id: "verifyTotpSetupInp",
+              "class": "tma-input",
+              placeholder: "123456",
+              maxlength: "6",
+              inputmode: "numeric",
+              style: "padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center"
+            });
+            verifyInp.addEventListener("keydown", (ev) => {
+              if (!ev.isComposing && ev.keyCode !== 229 && ev.key === "Enter") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                confirm2faSetupEnable();
+              }
+            });
+            const boxChildren = [
+              tpElClient("div", {
+                style: "font-size:12px;color:var(--text);font-weight:700",
+                text: "1. Richte 2FA sicher lokal in deiner Authenticator-App (Google Authenticator, Authy, 1Password) ein:"
+              })
+            ];
+            if (r.otpauthUrl) {
+              boxChildren.push(tpElClient("a", {
+                href: safeHttpUrl(r.otpauthUrl, true),
+                "class": "btn blue",
+                style: "text-decoration:none"
+              }, [tpUiIcoNodeClient("lock", "ui-ico-sm"), "Direkt in Authenticator-App öffnen"]));
+            }
+            boxChildren.push(
+              tpElClient("div", { style: "font-size:11px;color:var(--muted)" }, [
+                "Manueller Setup-Schlüssel (Base32 – wird niemals an externe QR-Server gesendet):",
+                tpElClient("br"),
+                tpElClient("code", {
+                  style: "color:#fbbf24;font-size:12px;user-select:all;letter-spacing:1px",
+                  text: String(r.secret || "")
+                })
+              ]),
+              tpElClient("div", {
+                style: "font-size:12px;color:var(--text);font-weight:700;margin-top:4px",
+                text: "2. Gib zur Aktivierung den 6-stelligen Code aus der App ein:"
+              }),
+              tpElClient("div", { style: "display:flex;gap:8px;flex-wrap:wrap;justify-content:center" }, [
+                verifyInp,
+                tpElClient("button", {
+                  "class": "btn green",
+                  onClick: () => confirm2faSetupEnable()
+                }, [tpUiIcoNodeClient("check", "ui-ico-sm"), "Code prüfen & 2FA aktivieren"])
+              ])
+            );
+            mount.replaceChildren(
+              tpElClient("div", {
+                "class": "admin-sub-box",
+                style: "padding:12px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center"
+              }, boxChildren)
+            );
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
               invalidateSpatialVisibleFocusablesCache();
             }
@@ -7141,17 +7447,56 @@
         if (curEl && curEl !== document.body && !lb.contains(curEl)) {
           lastLightboxTriggerEl = curEl;
         }
-        lb.innerHTML = '<div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="' + esc(titleText || 'Großansicht') + '" onclick="if(event.target===this)closeLightbox()">' +
-          '<div class="lightbox-toolbar">' +
-            '<div style="font-size:13.5px;font-weight:800;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(titleText || 'Großansicht') + '</div>' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0">' +
-              '<button type="button" id="lbZoomToggleBtn" class="btn" onclick="toggleLightboxZoomClient()">🔍 Vergrößern</button>' +
-              '<a href="' + esc(safeImgUrl) + '" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration:none" title="Originalbild in voller Auflösung öffnen">🔗 Original ↗</a>' +
-              '<button type="button" id="lbCloseBtn" class="btn close-slate tp-close-btn" onclick="closeLightbox()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-            '</div>' +
-          '</div>' +
-          '<img id="lbImg" class="lightbox-img" decoding="async" referrerpolicy="no-referrer" src="' + esc(safeImgUrl) + '" onclick="toggleLightboxZoomClient()" alt="' + esc(titleText || 'Poster') + '" />' +
-        '</div>';
+        const lbBackdrop = tpElClient("div", {
+          "class": "lightbox-backdrop",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": String(titleText || "Großansicht"),
+          onClick: (ev) => { if (ev.target === lbBackdrop) closeLightbox(); }
+        }, [
+          tpElClient("div", { "class": "lightbox-toolbar" }, [
+            tpElClient("div", {
+              style: "font-size:13.5px;font-weight:800;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
+              text: String(titleText || "Großansicht")
+            }),
+            tpElClient("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0" }, [
+              tpElClient("button", {
+                type: "button",
+                id: "lbZoomToggleBtn",
+                "class": "btn",
+                text: "🔍 Vergrößern",
+                onClick: () => toggleLightboxZoomClient()
+              }),
+              tpElClient("a", {
+                href: safeImgUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                "class": "btn",
+                style: "text-decoration:none",
+                title: "Originalbild in voller Auflösung öffnen",
+                text: "🔗 Original ↗"
+              }),
+              tpElClient("button", {
+                type: "button",
+                id: "lbCloseBtn",
+                "class": "btn close-slate tp-close-btn",
+                title: "Schließen (Esc)",
+                "aria-label": "Schließen",
+                onClick: () => closeLightbox()
+              }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+            ])
+          ]),
+          tpElClient("img", {
+            id: "lbImg",
+            "class": "lightbox-img",
+            decoding: "async",
+            referrerpolicy: "no-referrer",
+            src: safeImgUrl,
+            alt: String(titleText || "Poster"),
+            onClick: () => toggleLightboxZoomClient()
+          })
+        ]);
+        lb.replaceChildren(lbBackdrop);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7165,7 +7510,7 @@
       }
       function closeLightbox() {
         const lb = document.getElementById("lightboxRoot");
-        if (lb) lb.innerHTML = "";
+        if (lb) tpClearElClient(lb);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7667,11 +8012,11 @@
         if (typeof stopBotCodePollClient === "function") {
           stopBotCodePollClient();
         }
-        if (m) m.innerHTML = "";
+        if (m) tpClearElClient(m);
         const spotRoot = document.getElementById("personSpotlightOverlayRoot");
-        if (spotRoot) spotRoot.innerHTML = "";
+        if (spotRoot) tpClearElClient(spotRoot);
         const subRoot = document.getElementById("subModalOverlayRoot");
-        if (subRoot) subRoot.innerHTML = "";
+        if (subRoot) tpClearElClient(subRoot);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -8355,7 +8700,7 @@
         window._rmLastRenderedCount = 0;
         const subPanel = document.getElementById("rightMenuSubPanel");
         if (subPanel && subPanel.firstElementChild) {
-          subPanel.innerHTML = "";
+          tpClearElClient(subPanel);
         }
       }
 
@@ -9025,7 +9370,7 @@
         const existingCardsCount = listEl.querySelectorAll(".rm-entry-card").length;
         const htmlChunk = slice.map(it => buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode)).join("") +
           buildRightMenuLoadMoreBtnHtmlClient(nextCount, allItems.length);
-        listEl.insertAdjacentHTML("beforeend", htmlChunk);
+        tpAppendSafeTemplateClient(listEl, htmlChunk);
         window._rmLastRenderedCount = nextCount;
         state.rmRenderLimit = nextCount;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -9077,7 +9422,7 @@
             }
           }
           const prevScrollTop = preserveScroll ? (listEl.scrollTop || 0) : 0;
-          listEl.innerHTML = buildRightMenuEntriesHtmlClient(items, tabMode);
+          tpMountSafeTemplateClient(listEl, buildRightMenuEntriesHtmlClient(items, tabMode));
           listEl.scrollTop = prevScrollTop;
           bindRightMenuEntriesScrollAutoLoadClient();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -9185,7 +9530,7 @@
               '</div>'
             );
 
-        subPanel.innerHTML =
+        tpMountSafeTemplateClient(subPanel,
           '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
             '<div class="sidebar-subpanel-title">' +
               uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
@@ -9255,7 +9600,7 @@
           '</div>' +
           '<div id="rmEntriesScrollMount" class="rm-entries-scroll">' +
             buildRightMenuEntriesHtmlClient(items, tabMode) +
-          '</div>';
+          '</div>');
 
         const newMount = document.getElementById("rmEntriesScrollMount");
         if (newMount && prevEntriesScrollTop > 0) {
@@ -9326,7 +9671,7 @@
 
       function refreshRecentViewedStripDom() {
         const mount = document.getElementById("recentViewedMount");
-        if (mount) mount.innerHTML = "";
+        if (mount) tpClearElClient(mount);
       }
 
       async function playInstantTrailerFromCard(ev, typeCode, id, titleText, posterPath) {
@@ -9683,9 +10028,12 @@
         const heroWlBtn = document.getElementById("heroBtnWishlist");
         if (heroWlBtn && heroWlBtn.getAttribute("data-hero-wl-key") === key) {
           heroWlBtn.classList.toggle("saved", Boolean(isSaved));
-          heroWlBtn.innerHTML = isSaved
-            ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
-            : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
+          heroWlBtn.replaceChildren(
+            tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+              tpSvgElClient("path", { d: isSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
+            ]),
+            document.createTextNode(isSaved ? "Gespeichert" : "Speichern")
+          );
           heroWlBtn.setAttribute("title", isSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
         }
         // Detail-Modal Buttons mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
@@ -9695,18 +10043,24 @@
           if (modalBtn) {
             modalBtn.classList.add("detail-btn-glass");
             modalBtn.classList.toggle("saved", Boolean(isSaved));
-            modalBtn.innerHTML = isSaved
-              ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
-              : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
+            modalBtn.replaceChildren(
+              tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: isSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
+              ]),
+              document.createTextNode(isSaved ? "Gespeichert" : "Speichern")
+            );
           }
           const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyModalBtn) {
             stickyModalBtn.classList.add("detail-btn-glass");
             stickyModalBtn.classList.toggle("saved", Boolean(isSaved));
             stickyModalBtn.setAttribute("aria-label", isSaved ? "Gespeichert" : "Speichern");
-            stickyModalBtn.innerHTML = isSaved
-              ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
-              : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>';
+            stickyModalBtn.replaceChildren(
+              tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: isSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
+              ]),
+              tpElClient("span", { "class": "sticky-btn-label", text: isSaved ? "Gespeichert" : "Speichern" })
+            );
           }
         }
         for (const [cKey, cVal] of clientDetailsCache.entries()) {
@@ -9949,8 +10303,8 @@
         }
         let textSpan = titleEl.querySelector(".card-title-text");
         if (!textSpan) {
-          titleEl.innerHTML = '<span class="card-title-text">' + esc(rawText) + '</span>';
-          textSpan = titleEl.querySelector(".card-title-text");
+          textSpan = tpElClient("span", { "class": "card-title-text", text: rawText });
+          titleEl.replaceChildren(textSpan);
         }
         titleEl.classList.add("is-marquee-overflow");
         const overflowPx = Math.max(0, (textSpan ? textSpan.scrollWidth : titleEl.scrollWidth) - titleEl.clientWidth);
@@ -10480,7 +10834,7 @@
         // Toggle zurück auf Englisch, falls bereits übersetzt
         if (btnEl.classList.contains("is-translated")) {
           btnEl.classList.remove("is-translated");
-          btnEl.innerHTML = "🌐 Auf Deutsch übersetzen";
+          btnEl.textContent = "🌐 Auf Deutsch übersetzen";
           textEl.textContent = origText;
           if (targetObj) targetObj._showTranslatedOverviewDe = false;
           if (boxEl) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
@@ -10496,7 +10850,7 @@
           }
           textEl.textContent = cachedDe;
           btnEl.classList.add("is-translated");
-          btnEl.innerHTML = "🇬🇧 Original anzeigen";
+          btnEl.textContent = "🇬🇧 Original anzeigen";
           if (boxEl) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
           return;
         }
@@ -10512,9 +10866,9 @@
           return;
         }
 
-        const prevLabel = btnEl.innerHTML;
+        const prevLabel = btnEl.textContent || "";
         btnEl.disabled = true;
-        btnEl.innerHTML = "⏳ Übersetze…";
+        btnEl.textContent = "⏳ Übersetze…";
         try {
           let reqPromise = overviewTranslationInflightClient.get(origText);
           if (!reqPromise) {
@@ -10546,14 +10900,14 @@
             if (String(textEl.getAttribute("data-orig-overview") || "").trim() !== origText) return;
             textEl.textContent = translated;
             btnEl.classList.add("is-translated");
-            btnEl.innerHTML = "🇬🇧 Original anzeigen";
+            btnEl.textContent = "🇬🇧 Original anzeigen";
             if (boxEl && boxEl.isConnected) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
           } else {
-            if (btnEl.isConnected) btnEl.innerHTML = prevLabel;
+            if (btnEl.isConnected) btnEl.textContent = prevLabel;
             if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
           }
         } catch (_err) {
-          if (btnEl.isConnected) btnEl.innerHTML = prevLabel;
+          if (btnEl.isConnected) btnEl.textContent = prevLabel;
           if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
         } finally {
           if (btnEl.isConnected) btnEl.disabled = false;
@@ -11425,23 +11779,39 @@
         if (nextSig !== lastPageIndicatorDomSig || (topPill && !topPill._sigSynced)) {
           lastPageIndicatorDomSig = nextSig;
           if (topPill) {
-            topPill.innerHTML = uiIcoClient("file", "ui-ico-xs") + "Seite " + visPage + " / " + totPages + " ▾";
+            topPill.replaceChildren(
+              tpUiIcoNodeClient("file", "ui-ico-xs"),
+              document.createTextNode("Seite " + visPage + " / " + totPages + " ▾")
+            );
             topPill._sigSynced = true;
           }
 
           const sentinelInfo = document.getElementById("infiniteScrollStatusLabel");
           if (sentinelInfo) {
             if (state.hasMorePages && curLoadedMaxPage < totPages) {
-              sentinelInfo.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seiten ' + startP + (curLoadedMaxPage > startP ? ("–" + curLoadedMaxPage) : "") + ' von ' + totPages + ' geladen</span>';
+              sentinelInfo.replaceChildren(
+                tpElClient("span", { "class": "ui-inline" }, [
+                  tpUiIcoNodeClient("file", "ui-ico-xs"),
+                  "Seiten " + startP + (curLoadedMaxPage > startP ? ("–" + curLoadedMaxPage) : "") + " von " + totPages + " geladen"
+                ])
+              );
             } else if (totPages > 1) {
-              sentinelInfo.innerHTML = '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-xs") + 'Alle ' + totPages + ' Seiten geladen</span>';
+              sentinelInfo.replaceChildren(
+                tpElClient("span", { "class": "ui-inline" }, [
+                  tpUiIcoNodeClient("check", "ui-ico-xs"),
+                  "Alle " + totPages + " Seiten geladen"
+                ])
+              );
             }
           }
           const manualMoreBtn = document.getElementById("manualLoadMoreBtn");
           if (manualMoreBtn) {
             if (state.hasMorePages && curLoadedMaxPage < totPages) {
               manualMoreBtn.style.display = "inline-flex";
-              manualMoreBtn.innerHTML = uiIcoClient("plus", "ui-ico-xs") + "Seite " + (curLoadedMaxPage + 1) + " laden";
+              manualMoreBtn.replaceChildren(
+                tpUiIcoNodeClient("plus", "ui-ico-xs"),
+                document.createTextNode("Seite " + (curLoadedMaxPage + 1) + " laden")
+              );
             } else {
               const wasFocusedMore = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl === manualMoreBtn);
               manualMoreBtn.style.display = "none";
@@ -11464,7 +11834,10 @@
           }
           const bottomPill = document.getElementById("bottomPageCounterPill");
           if (bottomPill) {
-            bottomPill.innerHTML = uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + visPage + " / " + totPages + ") ▾";
+            bottomPill.replaceChildren(
+              tpUiIcoNodeClient("target", "ui-ico-xs"),
+              document.createTextNode("Seite wählen (" + visPage + " / " + totPages + ") ▾")
+            );
           }
 
           if (floatBtn) {
@@ -11482,7 +11855,13 @@
               }
             } else {
               floatBtn.style.display = "inline-flex";
-              floatBtn.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + visPage + ' / ' + totPages + '</span><span style="font-size:10px;opacity:0.8">▾</span>';
+              floatBtn.replaceChildren(
+                tpElClient("span", { "class": "ui-inline" }, [
+                  tpUiIcoNodeClient("file", "ui-ico-xs"),
+                  "Seite " + visPage + " / " + totPages
+                ]),
+                tpElClient("span", { style: "font-size:10px;opacity:0.8", text: "▾" })
+              );
             }
           }
         }
@@ -11515,7 +11894,7 @@
         }
         const confirmBtn = document.getElementById("pageJumpConfirmBtn");
         if (confirmBtn) {
-          confirmBtn.innerHTML = "🚀 Zu Seite " + pendingModalJumpPage + " springen";
+          confirmBtn.textContent = "🚀 Zu Seite " + pendingModalJumpPage + " springen";
         }
       }
 
@@ -11527,7 +11906,7 @@
 
       function closePageJumpModalClient() {
         const dialogRoot = document.getElementById("customDialogRoot");
-        if (dialogRoot) dialogRoot.innerHTML = "";
+        if (dialogRoot) tpClearElClient(dialogRoot);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const savedReturnEl = window._tpPageJumpReturnEl || null;
@@ -11561,7 +11940,7 @@
         const rawTarget = targetOverride !== null ? Number(targetOverride) : pendingModalJumpPage;
         const targetP = Math.max(1, Math.min(totPages, Math.round(Number.isFinite(rawTarget) ? rawTarget : pendingModalJumpPage) || 1));
         const dialogRoot = document.getElementById("customDialogRoot");
-        if (dialogRoot) dialogRoot.innerHTML = "";
+        if (dialogRoot) tpClearElClient(dialogRoot);
         window._tpPageJumpReturnEl = null;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -11617,64 +11996,135 @@
           if (p >= 1 && p <= totPages) quickSet.add(p);
         }
         const quickPages = Array.from(quickSet).sort((a, b) => a - b);
-        const quickButtonsHtml = quickPages.map(p =>
-          '<button type="button" class="page-jump-btn ' + (p === curPage ? 'active' : '') + '" onclick="confirmPageJumpModalClient(' + p + ')" title="Direkt zu Seite ' + p + ' springen">' +
-            (p === 1 && curPage !== 1 ? '⏮ 1' : (p === totPages && curPage !== totPages ? (totPages + ' ⏭') : p)) +
-          '</button>'
-        ).join("");
+        const quickButtonNodes = quickPages.map((p) => tpElClient("button", {
+          type: "button",
+          "class": "page-jump-btn" + (p === curPage ? " active" : ""),
+          title: "Direkt zu Seite " + p + " springen",
+          text: p === 1 && curPage !== 1 ? "⏮ 1" : (p === totPages && curPage !== totPages ? (totPages + " ⏭") : String(p)),
+          onClick: () => confirmPageJumpModalClient(p)
+        }));
 
         const loadedRangeText = startLoaded === curLoadedMax
           ? ("Seite " + startLoaded + " im Stream geladen")
           : ("Seiten " + startLoaded + "–" + curLoadedMax + " im Stream geladen");
 
-        dialogRoot.innerHTML =
-          '<div class="page-jump-modal-backdrop" onclick="if(event.target===this)closePageJumpModalClient()">' +
-            '<div class="page-jump-modal-box" role="dialog" aria-modal="true" aria-label="Seiten-Schnellwahl">' +
-              '<div class="tp-overlay-header is-top-aligned">' +
-                '<div class="tp-overlay-title-wrap">' +
-                  '<div class="tp-overlay-title">🎯 Seiten-Schnellwahl</div>' +
-                  '<div class="tp-overlay-subtitle">' + loadedRangeText + ' • ' + totPages + ' Seiten gesamt</div>' +
-                '</div>' +
-                '<button type="button" class="btn close-slate tp-close-btn" onclick="closePageJumpModalClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-              '</div>' +
-              '<div style="display:flex;flex-direction:column;gap:6px">' +
-                '<div style="font-size:11px;color:var(--muted);font-weight:800;letter-spacing:0.3px">DIREKT-SPRUNG</div>' +
-                '<div class="page-jump-row" style="justify-content:flex-start">' + quickButtonsHtml + '</div>' +
-              '</div>' +
-              '<div class="page-jump-target-card">' +
-                '<div>' +
-                  '<div style="font-size:11px;color:var(--muted);font-weight:700">ZIELSEITE WÄHLEN</div>' +
-                  '<div id="pageJumpLiveTargetLabel" style="font-size:17px;font-weight:900;color:var(--accent);margin-top:2px">Seite ' + curPage + ' von ' + totPages + '</div>' +
-                '</div>' +
-                '<div style="display:flex;align-items:center;gap:6px">' +
-                  '<span style="font-size:11.5px;color:var(--text);font-weight:700">Nr.:</span>' +
-                  '<input id="pageJumpNumberInput" type="number" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-number-inp" oninput="updatePageJumpModalDomValueClient(this.value)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();confirmPageJumpModalClient(this.value);}" />' +
-                '</div>' +
-              '</div>' +
-              '<div style="display:flex;flex-direction:column;gap:6px">' +
-                '<input id="pageJumpRangeSlider" type="range" min="1" max="' + totPages + '" value="' + curPage + '" class="page-jump-slider" oninput="updatePageJumpModalDomValueClient(this.value)" />' +
-                '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);font-weight:700">' +
-                  '<span>Seite 1</span>' +
-                  '<span>Mitte (' + Math.max(1, Math.round(totPages / 2)) + ')</span>' +
-                  '<span>Seite ' + totPages + '</span>' +
-                '</div>' +
-              '</div>' +
-              '<div class="page-step-grid">' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(1, true)">⏮ 1</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(-10, false)">-10</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(-5, false)">-5</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(-1, false)">-1</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(1, false)">+1</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(5, false)">+5</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(10, false)">+10</button>' +
-                '<button type="button" class="page-step-btn" onclick="adjustPageJumpModalValueClient(' + totPages + ', true)">' + totPages + ' ⏭</button>' +
-              '</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">' +
-                '<button type="button" id="pageJumpConfirmBtn" class="btn blue" style="flex:1;padding:10px 14px;font-size:13px;font-weight:900;justify-content:center" onclick="confirmPageJumpModalClient()">🚀 Zu Seite ' + curPage + ' springen</button>' +
-                (curPage > 1 ? '<button type="button" class="btn" style="padding:10px 12px;font-size:12px" onclick="confirmPageJumpModalClient(1)">⬆ Seite 1</button>' : '') +
-              '</div>' +
-            '</div>' +
-          '</div>';
+        const numInpEl = tpElClient("input", {
+          id: "pageJumpNumberInput",
+          type: "number",
+          min: "1",
+          max: String(totPages),
+          "class": "page-jump-number-inp"
+        });
+        numInpEl.value = String(curPage);
+        numInpEl.addEventListener("input", () => updatePageJumpModalDomValueClient(numInpEl.value));
+        numInpEl.addEventListener("keydown", (ev) => {
+          if (!ev.isComposing && ev.keyCode !== 229 && ev.key === "Enter") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            confirmPageJumpModalClient(numInpEl.value);
+          }
+        });
+
+        const rangeEl = tpElClient("input", {
+          id: "pageJumpRangeSlider",
+          type: "range",
+          min: "1",
+          max: String(totPages),
+          "class": "page-jump-slider"
+        });
+        rangeEl.value = String(curPage);
+        rangeEl.addEventListener("input", () => updatePageJumpModalDomValueClient(rangeEl.value));
+
+        const stepBtns = [
+          { lbl: "⏮ 1", val: 1, abs: true },
+          { lbl: "-10", val: -10, abs: false },
+          { lbl: "-5", val: -5, abs: false },
+          { lbl: "-1", val: -1, abs: false },
+          { lbl: "+1", val: 1, abs: false },
+          { lbl: "+5", val: 5, abs: false },
+          { lbl: "+10", val: 10, abs: false },
+          { lbl: totPages + " ⏭", val: totPages, abs: true }
+        ].map((st) => tpElClient("button", {
+          type: "button",
+          "class": "page-step-btn",
+          text: st.lbl,
+          onClick: () => adjustPageJumpModalValueClient(st.val, st.abs)
+        }));
+
+        const footerBtns = [
+          tpElClient("button", {
+            type: "button",
+            id: "pageJumpConfirmBtn",
+            "class": "btn blue",
+            style: "flex:1;padding:10px 14px;font-size:13px;font-weight:900;justify-content:center",
+            text: "🚀 Zu Seite " + curPage + " springen",
+            onClick: () => confirmPageJumpModalClient()
+          })
+        ];
+        if (curPage > 1) {
+          footerBtns.push(tpElClient("button", {
+            type: "button",
+            "class": "btn",
+            style: "padding:10px 12px;font-size:12px",
+            text: "⬆ Seite 1",
+            onClick: () => confirmPageJumpModalClient(1)
+          }));
+        }
+
+        const pjBackdrop = tpElClient("div", {
+          "class": "page-jump-modal-backdrop",
+          onClick: (ev) => { if (ev.target === pjBackdrop) closePageJumpModalClient(); }
+        }, [
+          tpElClient("div", {
+            "class": "page-jump-modal-box",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": "Seiten-Schnellwahl"
+          }, [
+            tpElClient("div", { "class": "tp-overlay-header is-top-aligned" }, [
+              tpElClient("div", { "class": "tp-overlay-title-wrap" }, [
+                tpElClient("div", { "class": "tp-overlay-title", text: "🎯 Seiten-Schnellwahl" }),
+                tpElClient("div", { "class": "tp-overlay-subtitle", text: loadedRangeText + " • " + totPages + " Seiten gesamt" })
+              ]),
+              tpElClient("button", {
+                type: "button",
+                "class": "btn close-slate tp-close-btn",
+                title: "Schließen (Esc)",
+                "aria-label": "Schließen",
+                onClick: () => closePageJumpModalClient()
+              }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+            ]),
+            tpElClient("div", { style: "display:flex;flex-direction:column;gap:6px" }, [
+              tpElClient("div", { style: "font-size:11px;color:var(--muted);font-weight:800;letter-spacing:0.3px", text: "DIREKT-SPRUNG" }),
+              tpElClient("div", { "class": "page-jump-row", style: "justify-content:flex-start" }, quickButtonNodes)
+            ]),
+            tpElClient("div", { "class": "page-jump-target-card" }, [
+              tpElClient("div", null, [
+                tpElClient("div", { style: "font-size:11px;color:var(--muted);font-weight:700", text: "ZIELSEITE WÄHLEN" }),
+                tpElClient("div", {
+                  id: "pageJumpLiveTargetLabel",
+                  style: "font-size:17px;font-weight:900;color:var(--accent);margin-top:2px",
+                  text: "Seite " + curPage + " von " + totPages
+                })
+              ]),
+              tpElClient("div", { style: "display:flex;align-items:center;gap:6px" }, [
+                tpElClient("span", { style: "font-size:11.5px;color:var(--text);font-weight:700", text: "Nr.:" }),
+                numInpEl
+              ])
+            ]),
+            tpElClient("div", { style: "display:flex;flex-direction:column;gap:6px" }, [
+              rangeEl,
+              tpElClient("div", { style: "display:flex;justify-content:space-between;font-size:11px;color:var(--muted);font-weight:700" }, [
+                tpElClient("span", { text: "Seite 1" }),
+                tpElClient("span", { text: "Mitte (" + Math.max(1, Math.round(totPages / 2)) + ")" }),
+                tpElClient("span", { text: "Seite " + totPages })
+              ])
+            ]),
+            tpElClient("div", { "class": "page-step-grid" }, stepBtns),
+            tpElClient("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:2px" }, footerBtns)
+          ])
+        ]);
+        dialogRoot.replaceChildren(pjBackdrop);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
         const confirmBtn = document.getElementById("pageJumpConfirmBtn");
@@ -11881,9 +12331,14 @@
               ? "Hero-Slider dauerhaft ausklappen"
               : "Hero-Slider dauerhaft einklappen"
           );
-          hideBtn.innerHTML = isCollapsed
-            ? '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span><span class="top-btn-label">Ausklappen</span>'
-            : '<span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></span><span class="top-btn-label">Einklappen</span>';
+          hideBtn.replaceChildren(
+            tpElClient("span", { "class": "top-btn-icon" }, [
+              tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: isCollapsed ? "m6 9 6 6 6-6" : "m18 15-6-6-6 6" })
+              ])
+            ]),
+            tpElClient("span", { "class": "top-btn-label", text: isCollapsed ? "Ausklappen" : "Einklappen" })
+          );
         }
         const inp = document.getElementById("searchInput");
         if (!inp) return;
@@ -12557,7 +13012,7 @@
             (typeof heroBgTeaserTimer !== "undefined" && heroBgTeaserTimer) ||
             (typeof heroBgTeaserDeferTimer !== "undefined" && heroBgTeaserDeferTimer) ||
             (typeof heroBgTeaserIdleHandle !== "undefined" && heroBgTeaserIdleHandle) ||
-            (bgLayer && bgLayer.innerHTML)
+            (bgLayer && bgLayer.childNodes.length > 0)
           );
           if (hasPendingHeroTeaser) {
             stopHeroBackgroundVideoTeaserClient();

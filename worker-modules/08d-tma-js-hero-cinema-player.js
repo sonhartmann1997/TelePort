@@ -564,7 +564,7 @@
         const holdMs = Math.max(260, Number(opts && opts.durationMs) || 680);
         badge.className = "detail-seek-ripple-badge is-" + (zone === "left" || zone === "right" ? zone : "center") + (isHtmlIcon ? " is-icon-circle" : "");
         if (isHtmlIcon) {
-          badge.innerHTML = text;
+          badge.replaceChildren(tpSvgNodeFromStaticMarkupClient(text));
         } else {
           badge.textContent = text;
         }
@@ -691,7 +691,10 @@
         const lbl = closeBtn.querySelector("span");
         if (!lbl) return;
         if (secondsLeft > 0) {
-          lbl.innerHTML = 'Schließen <span class="cinema-end-countdown-num">(' + secondsLeft + 's)</span>';
+          lbl.replaceChildren(
+            document.createTextNode("Schließen "),
+            tpElClient("span", { "class": "cinema-end-countdown-num", text: "(" + secondsLeft + "s)" })
+          );
         } else {
           lbl.textContent = "Schließen";
         }
@@ -818,7 +821,7 @@
           const nextPlayKey = heroBgTeaserEnded ? "replay" : (heroBgTeaserPaused ? "play" : "pause");
           if (playBtn.getAttribute("data-icon-state") !== nextPlayKey) {
             playBtn.setAttribute("data-icon-state", nextPlayKey);
-            playBtn.innerHTML = CINEMA_ICONS_CLIENT[nextPlayKey];
+            playBtn.replaceChildren(tpSvgNodeFromStaticMarkupClient(CINEMA_ICONS_CLIENT[nextPlayKey]));
           }
           if (heroBgTeaserEnded) {
             playBtn.title = "Trailer erneut abspielen";
@@ -838,7 +841,10 @@
           if (muteBtn.getAttribute("data-icon-state") !== nextVolKey) {
             muteBtn.setAttribute("data-icon-state", nextVolKey);
             const miniPctVal = (heroBgTeaserMuted || curVol <= 0) ? "Aus" : (curVol + "%");
-            muteBtn.innerHTML = CINEMA_ICONS_CLIENT[nextVolKey] + '<span id="heroCinemaVolMiniPct" class="cinema-vol-mini-pct">' + miniPctVal + '</span>';
+            muteBtn.replaceChildren(
+              tpSvgNodeFromStaticMarkupClient(CINEMA_ICONS_CLIENT[nextVolKey]),
+              tpElClient("span", { id: "heroCinemaVolMiniPct", "class": "cinema-vol-mini-pct", text: miniPctVal })
+            );
           }
           muteBtn.title = heroBgTeaserMuted
             ? "Ton einschalten (Enter / M) · Lautstärke: Pfeil ↑ / ↓"
@@ -877,7 +883,10 @@
             const clipLabel = ((heroBgTeaserCandidateIdx % totalClips) + 1) + "/" + totalClips;
             if (nextClipBtn.getAttribute("data-clip-label") !== clipLabel) {
               nextClipBtn.setAttribute("data-clip-label", clipLabel);
-              nextClipBtn.innerHTML = CINEMA_ICONS_CLIENT.nextClip + "<span>" + clipLabel + "</span>";
+              nextClipBtn.replaceChildren(
+                tpSvgNodeFromStaticMarkupClient(CINEMA_ICONS_CLIENT.nextClip),
+                tpElClient("span", { text: clipLabel })
+              );
             }
             const curMeta = getTrailerCandidateMetaClient(heroBgTeaserActiveKey);
             const metaNote = (curMeta.lang ? curMeta.lang.toUpperCase() : "") + (curMeta.name ? (" · " + curMeta.name) : "");
@@ -897,7 +906,14 @@
           const nextModeKey = isForeground ? "close" : "open";
           if (modeBtn.getAttribute("data-mode-state") !== nextModeKey) {
             modeBtn.setAttribute("data-mode-state", nextModeKey);
-            modeBtn.innerHTML = isForeground ? (CINEMA_ICONS_CLIENT.close + "<span>Schließen</span>") : "<span>⛶ Kino</span>";
+            if (isForeground) {
+              modeBtn.replaceChildren(
+                tpSvgNodeFromStaticMarkupClient(CINEMA_ICONS_CLIENT.close),
+                tpElClient("span", { text: "Schließen" })
+              );
+            } else {
+              modeBtn.replaceChildren(tpElClient("span", { text: "⛶ Kino" }));
+            }
           }
           modeBtn.title = isForeground ? "Trailer beenden & Slider-Infos wieder einblenden (Esc)" : "Alle Elemente ausblenden & Trailer in den Vordergrund holen";
         }
@@ -1197,7 +1213,7 @@
         const layer = document.getElementById("heroBgVideoLayer");
         if (layer) {
           layer.classList.remove("is-playing", "is-concealing");
-          layer.innerHTML = "";
+          tpClearElClient(layer);
         }
         const dock = document.getElementById("heroCinemaPlayerDock");
         if (dock) {
@@ -1314,8 +1330,22 @@
         else layer.classList.remove("is-playing");
 
         const embedSrc = buildTrailerEmbedUrlClient(cleanKey, safeStartSec, heroBgTeaserCcMode, 1);
-        const lazyAttr = isFgMount ? "" : ' loading="lazy"';
-        layer.innerHTML = '<iframe id="heroBgVideoIframe" class="detail-bg-video-frame" data-slide-key="' + esc(heroBgTeaserActiveSlideKey || "") + '" src="' + esc(embedSrc) + '"' + lazyAttr + ' onload="onHeroBgYoutubeIframeLoadClient()" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1" tabindex="-1" aria-hidden="true"></iframe>';
+        const iframeEl = document.createElement("iframe");
+        iframeEl.id = "heroBgVideoIframe";
+        iframeEl.className = "detail-bg-video-frame";
+        iframeEl.setAttribute("data-slide-key", String(heroBgTeaserActiveSlideKey || ""));
+        iframeEl.src = embedSrc;
+        if (!isFgMount) iframeEl.setAttribute("loading", "lazy");
+        iframeEl.setAttribute("frameborder", "0");
+        iframeEl.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+        iframeEl.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+        iframeEl.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation");
+        iframeEl.setAttribute("playsinline", "1");
+        iframeEl.setAttribute("webkit-playsinline", "1");
+        iframeEl.setAttribute("tabindex", "-1");
+        iframeEl.setAttribute("aria-hidden", "true");
+        iframeEl.addEventListener("load", onHeroBgYoutubeIframeLoadClient);
+        layer.replaceChildren(iframeEl);
 
         if (stageEl) {
           stageEl.classList.remove("is-cinema-paused", "is-cinema-ended");
@@ -1556,11 +1586,22 @@
         btn.setAttribute("data-trailer-status", status);
         if (status === "none") {
           btn.classList.add("is-trailer-unavailable");
-          btn.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen';
+          btn.replaceChildren(
+            tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+              tpSvgElClient("circle", { cx: "11", cy: "11", r: "7" }),
+              tpSvgElClient("path", { d: "m20 20-3.5-3.5" })
+            ]),
+            document.createTextNode("Trailer suchen")
+          );
           btn.setAttribute("title", "Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen");
         } else {
           btn.classList.remove("is-trailer-unavailable");
-          btn.innerHTML = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer';
+          btn.replaceChildren(
+            tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+              tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
+            ]),
+            document.createTextNode("Trailer")
+          );
           btn.setAttribute("title", count > 1 ? ("Trailer direkt im Hauptslider abspielen (" + count + " Clips verfügbar)") : "Trailer direkt im Hauptslider einblenden");
         }
       }
@@ -2627,7 +2668,16 @@
           if (stHeroBtn) {
             stHeroBtn.classList.add("btn");
             stHeroBtn.classList.toggle("blue", !state.heroHidden);
-            stHeroBtn.innerHTML = '<span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Empfehlungs-Slider auf der Startseite</span><b>' + (state.heroHidden ? 'AUSGEBLENDET' : 'SICHTBAR') + '</b>';
+            stHeroBtn.replaceChildren(
+              tpElClient("span", null, [
+                tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                  tpSvgElClient("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
+                  tpSvgElClient("path", { d: "M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10" })
+                ]),
+                "Empfehlungs-Slider auf der Startseite"
+              ]),
+              tpElClient("b", { text: state.heroHidden ? "AUSGEBLENDET" : "SICHTBAR" })
+            );
             if (allowToggleAutoFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stHeroBtn, false);
           }
         }
@@ -3373,6 +3423,61 @@
         return out;
       }
 
+      function renderHeroMetaLineDomClient(metaEl, hero, isMovie, voteStr, yearStr) {
+        if (!metaEl) return;
+        const nodes = [];
+        const addSep = () => nodes.push(tpElClient("span", { "class": "hero-meta-sep", text: "·" }));
+        nodes.push(tpElClient("span", null, [
+          tpElClient("span", { "class": "hero-meta-star", text: "★" }),
+          " " + String(voteStr || "")
+        ]));
+        if (yearStr) {
+          addSep();
+          nodes.push(tpElClient("span", {
+            "class": "hero-meta-year",
+            title: "Alle Titel aus dem Jahr " + yearStr + " suchen",
+            text: yearStr,
+            onClick: () => runSearch(false, "(" + yearStr + ")")
+          }));
+        }
+        addSep();
+        nodes.push(tpElClient("span", { text: isMovie ? "Film" : "Serie" }));
+        addSep();
+        nodes.push(tpElClient("span", { "class": "hero-meta-hd", title: "Im Katalog in HD verfügbar", text: "HD" }));
+        const isVipHeroMode = Boolean(state && state.settings && state.settings.onlyVipStreams && typeof isCurrentUserVip === "function" && isCurrentUserVip());
+        const heroVipMeta = (isVipHeroMode && typeof formatVipAddedMetaClient === "function")
+          ? formatVipAddedMetaClient(hero && hero.latest_stream_at, hero && hero.latest_episode_label)
+          : null;
+        if (heroVipMeta) {
+          addSep();
+          nodes.push(tpElClient("span", {
+            "class": "hero-meta-vip-added",
+            title: String(heroVipMeta.fullTitle || ""),
+            text: String(heroVipMeta.shortLabel || "")
+          }));
+        }
+        const genres = resolveHeroGenreItemsClient(hero, isMovie);
+        if (genres.length) {
+          addSep();
+          const gWrap = tpElClient("span", { "class": "hero-meta-genres" });
+          genres.forEach((g, idx) => {
+            if (g.id) {
+              gWrap.appendChild(tpElClient("span", {
+                "class": "hero-meta-genre",
+                title: "Nach Genre " + g.name + " filtern",
+                text: String(g.name || ""),
+                onClick: () => selectHeroGenreFilter(g.id)
+              }));
+            } else {
+              gWrap.appendChild(tpElClient("span", { text: String(g.name || "") }));
+            }
+            if (idx < genres.length - 1) gWrap.appendChild(tpElClient("span", { text: ", " }));
+          });
+          nodes.push(gWrap);
+        }
+        metaEl.replaceChildren(...nodes);
+      }
+
       function buildHeroMetaLineInnerHtml(hero, isMovie, voteStr, yearStr) {
         const genres = resolveHeroGenreItemsClient(hero, isMovie);
         const genresHtml = genres.length
@@ -3558,7 +3663,7 @@
 
       function onClearLogoImgErrorClient(imgEl) {
         if (!imgEl || !imgEl.parentElement) return;
-        const altText = esc(imgEl.getAttribute("alt") || "Titel");
+        const altRawText = String(imgEl.getAttribute("alt") || "Titel");
         const wrap = imgEl.closest ? imgEl.closest(".cinema-clear-logo-wrap") : imgEl.parentElement;
         if (wrap) {
           const isInsideHeroTitle = Boolean(wrap.closest && wrap.closest("#heroTitleBoxEl"));
@@ -3581,22 +3686,68 @@
             const clickAttr = wrap.getAttribute("onclick");
             const titleAttr = wrap.getAttribute("title");
             const styleAttr = wrap.getAttribute("style");
-            const extraAttrs =
-              (clickAttr ? (' onclick="' + esc(clickAttr) + '"') : '') +
-              (titleAttr ? (' title="' + esc(titleAttr) + '"') : '') +
-              (styleAttr ? (' style="' + esc(styleAttr) + '"') : '');
-            const idWrapAttr = isInsideHeroTitle ? ' id="heroTitleMarqueeWrap"' : '';
-            const idTextAttr = isInsideHeroTitle ? ' id="heroTitleTextEl"' : '';
             const parentEl = wrap.parentElement;
-            wrap.outerHTML =
-              '<div' + idWrapAttr + ' class="inline-marquee-wrap" data-marquee-always="1"' + extraAttrs + '>' +
-                '<span' + idTextAttr + ' class="inline-marquee-text hero-title-text">' + altText + '</span>' +
-              '</div>';
+            const newWrap = tpElClient("div", {
+              id: isInsideHeroTitle ? "heroTitleMarqueeWrap" : null,
+              "class": "inline-marquee-wrap",
+              "data-marquee-always": "1",
+              onclick: clickAttr || null,
+              title: titleAttr || null,
+              style: styleAttr || null
+            }, [
+              tpElClient("span", {
+                id: isInsideHeroTitle ? "heroTitleTextEl" : null,
+                "class": "inline-marquee-text hero-title-text",
+                text: altRawText
+              })
+            ]);
+            wrap.replaceWith(newWrap);
             if (parentEl && typeof window.refreshModalAndEpisodeMarquees === "function") {
               window.refreshModalAndEpisodeMarquees(parentEl);
             }
           }
         }
+      }
+
+      function renderHeroTitleOrLogoDomClient(targetEl, titleRaw, logoPath) {
+        if (!targetEl) return;
+        const cleanTitle = String(titleRaw || "Titel");
+        const logoUrl = resolveClearLogoUrlClient(logoPath);
+        if (logoUrl) {
+          const isReady = clientDecodedClearLogoUrls.has(logoUrl);
+          const fbWrap = tpElClient("div", {
+            "class": "cinema-clear-logo-fallback-title inline-marquee-wrap",
+            "data-marquee-always": "1"
+          }, [
+            tpElClient("span", { "class": "inline-marquee-text hero-title-text", text: cleanTitle })
+          ]);
+          if (isReady) fbWrap.style.setProperty("display", "none", "important");
+          const img = tpElClient("img", {
+            "class": "cinema-clear-logo",
+            src: logoUrl,
+            alt: cleanTitle,
+            decoding: "async",
+            referrerpolicy: "no-referrer",
+            draggable: "false"
+          });
+          img.addEventListener("load", () => onClearLogoImgLoadSuccessClient(img));
+          img.addEventListener("error", () => onClearLogoImgErrorClient(img));
+          targetEl.replaceChildren(
+            tpElClient("div", {
+              "class": "cinema-clear-logo-wrap " + (isReady ? "is-logo-ready" : "is-logo-loading")
+            }, [fbWrap, img])
+          );
+          return;
+        }
+        targetEl.replaceChildren(
+          tpElClient("div", {
+            id: "heroTitleMarqueeWrap",
+            "class": "inline-marquee-wrap",
+            "data-marquee-always": "1"
+          }, [
+            tpElClient("span", { id: "heroTitleTextEl", "class": "inline-marquee-text hero-title-text", text: cleanTitle })
+          ])
+        );
       }
 
       function buildHeroTitleOrLogoInnerHtmlClient(titleRaw, logoPath, clickAttr = "") {
@@ -3634,7 +3785,7 @@
             if (activeHero && String(activeHero.id) === String(hero.id) && resolveHeroSlideTypeCodeClient(activeHero) === normType) {
               const heroTitleBox = document.getElementById("heroTitleBoxEl");
               if (heroTitleBox) {
-                heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(hero.title || hero.name || "", lp);
+                renderHeroTitleOrLogoDomClient(heroTitleBox, hero.title || hero.name || "", lp);
               }
             }
           }
@@ -3691,7 +3842,7 @@
             if (activeHero && String(activeHero.id) === String(hero.id) && resolveHeroSlideTypeCodeClient(activeHero) === normType) {
               const heroTitleBox = document.getElementById("heroTitleBoxEl");
               if (heroTitleBox) {
-                heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(hero.title || hero.name || "", fetchedLp);
+                renderHeroTitleOrLogoDomClient(heroTitleBox, hero.title || hero.name || "", fetchedLp);
               }
             }
             return fetchedLp;
@@ -3753,7 +3904,7 @@
               if (curActive && String(curActive.id) === String(sl.id) && resolveHeroSlideTypeCodeClient(curActive) === keyType) {
                 const heroTitleBox = document.getElementById("heroTitleBoxEl");
                 if (heroTitleBox) {
-                  heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(sl.title || sl.name || "", fetchedLp);
+                  renderHeroTitleOrLogoDomClient(heroTitleBox, sl.title || sl.name || "", fetchedLp);
                 }
               }
             });
@@ -4283,15 +4434,31 @@
             }
             const scrollHintLbl = document.getElementById("heroScrollDownHintLabel");
             if (scrollHintLbl) {
-              scrollHintLbl.innerHTML = state.isSearchMode
-                ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Zu allen Suchergebnissen'
-                : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Zum Katalog';
+              if (state.isSearchMode) {
+                scrollHintLbl.replaceChildren(
+                  tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                    tpSvgElClient("circle", { cx: "11", cy: "11", r: "7" }),
+                    tpSvgElClient("path", { d: "m20 20-3.5-3.5" })
+                  ]),
+                  document.createTextNode("Zu allen Suchergebnissen")
+                );
+              } else {
+                scrollHintLbl.replaceChildren(
+                  tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                    tpSvgElClient("rect", { x: "3", y: "3", width: "7", height: "7", rx: "1.5" }),
+                    tpSvgElClient("rect", { x: "14", y: "3", width: "7", height: "7", rx: "1.5" }),
+                    tpSvgElClient("rect", { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }),
+                    tpSvgElClient("rect", { x: "14", y: "14", width: "7", height: "7", rx: "1.5" })
+                  ]),
+                  document.createTextNode("Zum Katalog")
+                );
+              }
             }
 
             const heroLogoPath = hero.logo_path || clientClearLogoCache.get(heroCardKey) || "";
             const heroTitleBox = document.getElementById("heroTitleBoxEl");
             if (heroTitleBox) {
-              heroTitleBox.innerHTML = buildHeroTitleOrLogoInnerHtmlClient(heroTitleRaw, heroLogoPath);
+              renderHeroTitleOrLogoDomClient(heroTitleBox, heroTitleRaw, heroLogoPath);
             } else {
               const titleWrap = document.getElementById("heroTitleMarqueeWrap");
               const titleTextEl = document.getElementById("heroTitleTextEl");
@@ -4305,7 +4472,7 @@
             ensureHeroSlideClearLogoClient(hero, heroType);
             const metaEl = document.getElementById("heroMetaCleanEl");
             if (metaEl) {
-              metaEl.innerHTML = buildHeroMetaLineInnerHtml(hero, isMovie, voteStr, yearStr);
+              renderHeroMetaLineDomClient(metaEl, hero, isMovie, voteStr, yearStr);
             }
             const descEl = document.getElementById("heroDescEl");
             const descTextEl = document.getElementById("heroDescTextEl");
@@ -4334,7 +4501,7 @@
             if (transBtn) {
               transBtn.style.display = showTransBtn ? "inline-flex" : "none";
               transBtn.classList.toggle("is-translated", isCurrentlyTranslated);
-              transBtn.innerHTML = isCurrentlyTranslated ? "🇬🇧 Original anzeigen" : "🌐 Auf Deutsch übersetzen";
+              transBtn.textContent = isCurrentlyTranslated ? "🇬🇧 Original anzeigen" : "🌐 Auf Deutsch übersetzen";
               transBtn.setAttribute("onclick", "translateOverviewTextClient(event,'" + heroCardKey + "','heroDescEl','heroDescTextEl','heroDescTranslateBtn')");
             }
             const v1HeroInfoDom = resolveHeroSlideV1PlayInfoClient(hero, heroType);
@@ -4345,7 +4512,12 @@
               if (hasV1HeroPlayDom) {
                 playBtnDom.setAttribute("onclick", "triggerHeroSlidePrimaryPlayClient(event)");
                 playBtnDom.setAttribute("title", v1HeroInfoDom.tooltip);
-                playBtnDom.innerHTML = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(v1HeroInfoDom.label);
+                playBtnDom.replaceChildren(
+                  tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                    tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
+                  ]),
+                  document.createTextNode(String(v1HeroInfoDom.label || ""))
+                );
               }
             }
             const trBtn = document.getElementById("heroBtnTrailer");
@@ -4368,9 +4540,12 @@
               wlBtn.setAttribute("onclick", "quickToggleCardWishlist(event,'" + heroType + "'," + hero.id + ")");
               wlBtn.setAttribute("title", isHeroSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
               wlBtn.classList.toggle("saved", Boolean(isHeroSaved));
-              wlBtn.innerHTML = isHeroSaved
-                ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
-                : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern';
+              wlBtn.replaceChildren(
+                tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                  tpSvgElClient("path", { d: isHeroSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
+                ]),
+                document.createTextNode(isHeroSaved ? "Gespeichert" : "Speichern")
+              );
             }
             const prevArr = document.getElementById("heroPrevArrowBtn");
             if (prevArr) prevArr.setAttribute("onclick", "setHeroSlideIndex(" + (state.heroIndex - 1) + ")");
@@ -4444,7 +4619,7 @@
         }
 
         const rebuiltHeroHtml = buildHeroBannerInnerHtml();
-        container.innerHTML = rebuiltHeroHtml;
+        tpMountSafeTemplateClient(container, rebuiltHeroHtml);
         if (!rebuiltHeroHtml) {
           if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
           if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
@@ -4534,22 +4709,37 @@
           : (isMovie ? MOVIE_GENRES_CLIENT : SERIES_GENRES_CLIENT);
         const curGenreId = String(state.genreId || "all");
         let activeName = "Alle Genres";
-        let optsHtml = '<option value="all"' + (curGenreId === "all" ? ' selected' : '') + '>Alle Genres</option>';
+        const optNodes = [];
+        const allOpt = document.createElement("option");
+        allOpt.value = "all";
+        allOpt.textContent = "Alle Genres";
+        if (curGenreId === "all") allOpt.selected = true;
+        optNodes.push(allOpt);
         Object.entries(gMap || {}).forEach(([gName, gId]) => {
           const idStr = String(gId);
           if (curGenreId === idStr) {
             activeName = gName;
           }
-          optsHtml += '<option value="' + esc(idStr) + '"' + (curGenreId === idStr ? ' selected' : '') + '>' + esc(gName) + '</option>';
+          const opt = document.createElement("option");
+          opt.value = idStr;
+          opt.textContent = String(gName);
+          if (curGenreId === idStr) opt.selected = true;
+          optNodes.push(opt);
         });
         if (sel) {
-          sel.innerHTML = optsHtml;
+          sel.replaceChildren(...optNodes);
           sel.value = curGenreId;
         }
         if (trigIcon) {
-          trigIcon.innerHTML = (curGenreId !== "all" && activeName && activeName !== "Alle Genres" && typeof getGenreIconSvgClient === "function")
-            ? getGenreIconSvgClient(activeName)
-            : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>';
+          if (curGenreId !== "all" && activeName && activeName !== "Alle Genres" && typeof getGenreIconSvgClient === "function") {
+            trigIcon.replaceChildren(tpGenreIcoNodeClient(activeName));
+          } else {
+            trigIcon.replaceChildren(
+              tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: "M4 6h16M7 12h10M10 18h4" })
+              ])
+            );
+          }
         }
         if (trigLabel) trigLabel.textContent = activeName;
         const quickResetEl = document.getElementById("searchGenreQuickResetBtn");
@@ -4726,30 +4916,101 @@
           return;
         }
         overlayEl.dataset.genreRenderSig = renderSig;
-        let chipsHtml = '<button type="button" class="genre-overlay-chip ' + (curGenreId === "all" ? "active" : "") + '" data-genre-val="all" onclick="selectGenreFromSearchOverlay(\\'all\\')">' +
-          '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg><span>Alle Genres</span>' +
-        '</button>';
+        const chipNodes = [
+          tpElClient("button", {
+            type: "button",
+            "class": "genre-overlay-chip" + (curGenreId === "all" ? " active" : ""),
+            "data-genre-val": "all",
+            onClick: () => selectGenreFromSearchOverlay("all")
+          }, [
+            tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+              tpSvgElClient("path", { d: "M4 6h16M7 12h10M10 18h4" })
+            ]),
+            tpElClient("span", { text: "Alle Genres" })
+          ])
+        ];
         gEntries.forEach(([gName, gId]) => {
           const idStr = String(gId);
-          chipsHtml += '<button type="button" class="genre-overlay-chip ' + (curGenreId === idStr ? "active" : "") + '" data-genre-val="' + esc(idStr) + '" onclick="selectGenreFromSearchOverlay(\\'' + escJs(idStr) + '\\')">' +
-            getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>' +
-          '</button>';
+          chipNodes.push(
+            tpElClient("button", {
+              type: "button",
+              "class": "genre-overlay-chip" + (curGenreId === idStr ? " active" : ""),
+              "data-genre-val": idStr,
+              onClick: () => selectGenreFromSearchOverlay(idStr)
+            }, [
+              tpGenreIcoNodeClient(gName),
+              tpElClient("span", { text: String(gName) })
+            ])
+          );
         });
-        overlayEl.innerHTML =
-          '<div class="genre-overlay-header">' +
-            '<div class="genre-overlay-title">' +
-              '<span style="display:inline-flex;align-items:center;gap:6px"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genre wählen</span>' +
-              '<span class="genre-overlay-type-pills">' +
-                '<button type="button" class="genre-overlay-type-btn ' + (isMovie ? 'active' : '') + '" aria-pressed="' + (isMovie ? 'true' : 'false') + '" data-genre-media-type="m" onclick="switchGenreOverlayMediaTypeClient(\\'m\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10"/></svg>Filme</button>' +
-                '<button type="button" class="genre-overlay-type-btn ' + (!isMovie ? 'active' : '') + '" aria-pressed="' + (!isMovie ? 'true' : 'false') + '" data-genre-media-type="s" onclick="switchGenreOverlayMediaTypeClient(\\'s\\', event)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Serien</button>' +
-              '</span>' +
-            '</div>' +
-            '<div style="display:flex;align-items:center;gap:8px">' +
-              (curGenreId !== "all" ? '<button type="button" class="genre-overlay-close-btn genre-overlay-reset-btn" onclick="selectGenreFromSearchOverlay(\\'all\\')" title="Genre-Filter zurücksetzen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Alle</span></button>' : '') +
-              '<button type="button" class="btn close-slate tp-close-btn is-compact genre-overlay-close-btn" onclick="closeSearchGenreDropdownOverlay(true)" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-            '</div>' +
-          '</div>' +
-          '<div class="genre-overlay-grid">' + chipsHtml + '</div>';
+        const headerActions = [];
+        if (curGenreId !== "all") {
+          headerActions.push(
+            tpElClient("button", {
+              type: "button",
+              "class": "genre-overlay-close-btn genre-overlay-reset-btn",
+              title: "Genre-Filter zurücksetzen",
+              onClick: () => selectGenreFromSearchOverlay("all")
+            }, [
+              tpSvgElClient("svg", { "class": "ui-ico ui-ico-xs", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: "M3 12a9 9 0 1 0 3-6.7L3 8" }),
+                tpSvgElClient("path", { d: "M3 3v5h5" })
+              ]),
+              tpElClient("span", { text: "Alle" })
+            ])
+          );
+        }
+        headerActions.push(
+          tpElClient("button", {
+            type: "button",
+            "class": "btn close-slate tp-close-btn is-compact genre-overlay-close-btn",
+            title: "Schließen (Esc)",
+            "aria-label": "Schließen",
+            onClick: () => closeSearchGenreDropdownOverlay(true)
+          }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+        );
+        overlayEl.replaceChildren(
+          tpElClient("div", { "class": "genre-overlay-header" }, [
+            tpElClient("div", { "class": "genre-overlay-title" }, [
+              tpElClient("span", { style: "display:inline-flex;align-items:center;gap:6px" }, [
+                tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                  tpSvgElClient("path", { d: "M4 6h16M7 12h10M10 18h4" })
+                ]),
+                "Genre wählen"
+              ]),
+              tpElClient("span", { "class": "genre-overlay-type-pills" }, [
+                tpElClient("button", {
+                  type: "button",
+                  "class": "genre-overlay-type-btn" + (isMovie ? " active" : ""),
+                  "aria-pressed": isMovie ? "true" : "false",
+                  "data-genre-media-type": "m",
+                  onClick: (ev) => switchGenreOverlayMediaTypeClient("m", ev)
+                }, [
+                  tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                    tpSvgElClient("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
+                    tpSvgElClient("path", { d: "M7 4v16M17 4v16M7 12h10" })
+                  ]),
+                  "Filme"
+                ]),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "genre-overlay-type-btn" + (!isMovie ? " active" : ""),
+                  "aria-pressed": !isMovie ? "true" : "false",
+                  "data-genre-media-type": "s",
+                  onClick: (ev) => switchGenreOverlayMediaTypeClient("s", ev)
+                }, [
+                  tpSvgElClient("svg", { "class": "ui-ico ui-ico-sm", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                    tpSvgElClient("rect", { x: "2", y: "7", width: "20", height: "14", rx: "2" }),
+                    tpSvgElClient("path", { d: "M17 2l-5 5-5-5" })
+                  ]),
+                  "Serien"
+                ])
+              ])
+            ]),
+            tpElClient("div", { style: "display:flex;align-items:center;gap:8px" }, headerActions)
+          ]),
+          tpElClient("div", { "class": "genre-overlay-grid" }, chipNodes)
+        );
       }
 
       function toggleSearchGenreDropdownOverlay(ev) {
@@ -5092,7 +5353,11 @@
           otherTabEl.classList.add("spatial-focus");
         }
         if (randBtn) {
-          randBtn.innerHTML = '🎲 <span class="rand-short-txt">' + (isMovie ? 'Zufalls-Film' : 'Zufalls-Serie') + '</span><span class="rand-long-txt"> (mit Filtern)</span>';
+          randBtn.replaceChildren(
+            document.createTextNode("🎲 "),
+            tpElClient("span", { "class": "rand-short-txt", text: isMovie ? "Zufalls-Film" : "Zufalls-Serie" }),
+            tpElClient("span", { "class": "rand-long-txt", text: " (mit Filtern)" })
+          );
         }
         syncSearchGenreSelectDom();
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
@@ -5225,7 +5490,7 @@
           closeDetailModalForViewNavigationClient();
         } else {
           const mr = document.getElementById("modalRoot");
-          if (mr) mr.innerHTML = "";
+          if (mr) tpClearElClient(mr);
         }
         loadDiscover(state.type || "m", "all", "trend", "default");
       }
@@ -5267,7 +5532,7 @@
           closeDetailModalForViewNavigationClient();
         } else {
           const mr = document.getElementById("modalRoot");
-          if (mr) mr.innerHTML = "";
+          if (mr) tpClearElClient(mr);
         }
         setBusyState(true, "🔄 Setze alle Filter zurück & starte Mini-App neu...");
         try {
@@ -5577,7 +5842,7 @@
         );
         if (box) {
           box.classList.remove("open");
-          box.innerHTML = "";
+          tpClearElClient(box);
         }
         const searchInpAriaEl = document.getElementById("searchInput");
         if (searchInpAriaEl) searchInpAriaEl.setAttribute("aria-expanded", "false");
@@ -5694,23 +5959,24 @@
         el.id = "tpRandomPullStage";
         el.className = "tp-random-pull-stage";
         el.setAttribute("aria-live", "polite");
-        const diceSvg = (typeof uiIcoClient === "function") ? uiIcoClient("dice", "ui-ico-sm") : "";
-        el.innerHTML =
-          '<div class="tp-random-pull-card">' +
-            '<div class="tp-random-pull-ring-wrap">' +
-              '<svg class="tp-random-pull-ring-svg" viewBox="0 0 42 42" aria-hidden="true">' +
-                '<circle class="tp-random-pull-ring-bg" cx="21" cy="21" r="17"></circle>' +
-                '<circle class="tp-random-pull-ring-fg" cx="21" cy="21" r="17"></circle>' +
-              '</svg>' +
-              '<span class="tp-random-pull-dice">' + diceSvg + '</span>' +
-            '</div>' +
-            '<div class="tp-random-pull-copy">' +
-              '<div class="tp-random-pull-title">Zufalls-Titel</div>' +
-              '<div class="tp-random-pull-sub">Weiterziehen</div>' +
-            '</div>' +
-            '<span class="tp-random-pull-badge">0%</span>' +
-          '</div>' +
-          '<div class="tp-random-pull-edge"></div>';
+        const diceNode = (typeof uiIcoClient === "function") ? tpUiIcoNodeClient("dice", "ui-ico-sm") : null;
+        el.replaceChildren(
+          tpElClient("div", { "class": "tp-random-pull-card" }, [
+            tpElClient("div", { "class": "tp-random-pull-ring-wrap" }, [
+              tpSvgElClient("svg", { "class": "tp-random-pull-ring-svg", viewBox: "0 0 42 42", "aria-hidden": "true" }, [
+                tpSvgElClient("circle", { "class": "tp-random-pull-ring-bg", cx: "21", cy: "21", r: "17" }),
+                tpSvgElClient("circle", { "class": "tp-random-pull-ring-fg", cx: "21", cy: "21", r: "17" })
+              ]),
+              tpElClient("span", { "class": "tp-random-pull-dice" }, diceNode ? [diceNode] : [])
+            ]),
+            tpElClient("div", { "class": "tp-random-pull-copy" }, [
+              tpElClient("div", { "class": "tp-random-pull-title", text: "Zufalls-Titel" }),
+              tpElClient("div", { "class": "tp-random-pull-sub", text: "Weiterziehen" })
+            ]),
+            tpElClient("span", { "class": "tp-random-pull-badge", text: "0%" })
+          ]),
+          tpElClient("div", { "class": "tp-random-pull-edge" })
+        );
         document.body.appendChild(el);
         _tpRandomPullStageEl = el;
         return el;
@@ -5930,9 +6196,10 @@
         if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return false;
         if (document.querySelector(".detail-hero-stage.is-trailer-foreground-mode")) return false;
         if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
-        if (document.getElementById("customDialogRoot")?.innerHTML.trim()) return false;
+        const customDlgCheck = document.getElementById("customDialogRoot");
+        if (customDlgCheck && customDlgCheck.childNodes.length > 0) return false;
         const modalRoot = document.getElementById("modalRoot");
-        if (modalRoot && modalRoot.innerHTML.trim() && !detailBd) return false;
+        if (modalRoot && modalRoot.childNodes.length > 0 && !detailBd) return false;
 
         _tpSearchUpLastHandledAt = now;
         const filterSummary = buildRandomPullFilterSummaryClient();
@@ -6088,9 +6355,9 @@
           if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
           const modalRoot = document.getElementById("modalRoot");
           // Detailseite erlauben, andere Popups (Login, Korrektur etc.) weiterhin blockieren
-          if (modalRoot && modalRoot.innerHTML.trim() && !getOpenDetailModalBackdropClient()) return true;
+          if (modalRoot && modalRoot.childNodes.length > 0 && !getOpenDetailModalBackdropClient()) return true;
           const customDialog = document.getElementById("customDialogRoot");
-          if (customDialog && customDialog.innerHTML.trim()) return true;
+          if (customDialog && customDialog.childNodes.length > 0) return true;
           return false;
         };
 
@@ -6995,7 +7262,7 @@
         if (!imgEl || !imgEl.parentNode) return;
         const fallback = document.createElement("span");
         fallback.className = "ac-item-icon-box";
-        fallback.innerHTML = uiIcoClient(mediaTc === "s" ? "tv" : "film", "ui-ico-sm");
+        fallback.appendChild(tpUiIcoNodeClient(mediaTc === "s" ? "tv" : "film", "ui-ico-sm"));
         imgEl.parentNode.replaceChild(fallback, imgEl);
       }
 
@@ -7012,79 +7279,185 @@
           return;
         }
         activeAutocompleteIndex = -1;
-        const acArrowSvg = uiIcoClient("chevron_right", "ac-act-arrow");
-        let html = '<div class="ac-header-row">' +
-          '<span>' + uiIcoClient("sparkles", "ui-ico-xs") + 'Vorschläge</span>' +
-          '<button type="button" class="btn close-slate tp-close-btn is-compact ac-close-mini-btn" onmousedown="event.preventDefault()" onclick="closeAutocomplete()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
-        '</div>';
+        const mkArrow = () => tpUiIcoNodeClient("chevron_right", "ac-act-arrow");
+        const frag = document.createDocumentFragment();
+
+        frag.appendChild(
+          tpElClient("div", { "class": "ac-header-row" }, [
+            tpElClient("span", null, [tpUiIcoNodeClient("sparkles", "ui-ico-xs"), "Vorschläge"]),
+            tpElClient("button", {
+              type: "button",
+              "class": "btn close-slate tp-close-btn is-compact ac-close-mini-btn",
+              title: "Schließen (Esc)",
+              "aria-label": "Schließen",
+              onMouseDown: (ev) => ev.preventDefault(),
+              onClick: () => closeAutocomplete()
+            }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+          ])
+        );
+
+        const mkAcRow = (attrs, leftChildren, actionCls, actionChildren, onActivate) => {
+          const row = tpElClient("div", Object.assign({
+            "class": "ac-item",
+            role: "option",
+            "aria-selected": "false",
+            tabindex: "0",
+            onMouseDown: (ev) => ev.preventDefault(),
+            onKeyDown: (ev) => onAutocompleteItemKeyDownClient(ev, row),
+            onClick: onActivate
+          }, attrs || {}), [
+            tpElClient("div", { "class": "ac-item-left" }, leftChildren),
+            tpElClient("span", { "class": "ac-item-action " + actionCls }, actionChildren)
+          ]);
+          return row;
+        };
 
         if (media.length) {
-          html += '<div class="ac-group-title">' + uiIcoClient("film", "ui-ico-xs") + 'Filme &amp; Serien</div>';
+          frag.appendChild(tpElClient("div", { "class": "ac-group-title" }, [
+            tpUiIcoNodeClient("film", "ui-ico-xs"),
+            "Filme & Serien"
+          ]));
           media.forEach(m => {
             const tc = (m.typeCode === "s" || m.media_type === "tv" || m.media_type === "s") ? "s" : "m";
             const yr = (m.release_date || m.first_air_date || "").slice(0, 4);
             const thumbSrc = resolvePosterUrlClient(m.poster_path, "w92", m.external_poster_url || m.poster || "");
-            const thumbHtml = thumbSrc
-              ? '<img class="ac-item-thumb" src="' + esc(thumbSrc) + '" width="26" height="38" data-cover-key="' + esc(tc + "_" + Number(m.id)) + '" data-cover-type="' + tc + '" data-cover-id="' + Number(m.id) + '" data-cover-title="' + esc(m.title || m.name || "") + '" data-cover-year="' + esc(yr) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="onAutocompleteThumbErrorClient(this,\\'' + tc + '\\')" />'
-              : '<span class="ac-item-icon-box">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-sm") + '</span>';
+            let thumbNode;
+            if (thumbSrc) {
+              thumbNode = tpElClient("img", {
+                "class": "ac-item-thumb",
+                src: thumbSrc,
+                width: "26",
+                height: "38",
+                "data-cover-key": tc + "_" + Number(m.id),
+                "data-cover-type": tc,
+                "data-cover-id": String(Number(m.id)),
+                "data-cover-title": String(m.title || m.name || ""),
+                "data-cover-year": yr,
+                alt: "",
+                loading: "lazy",
+                decoding: "async",
+                referrerpolicy: "no-referrer"
+              });
+              thumbNode.addEventListener("error", () => onAutocompleteThumbErrorClient(thumbNode, tc));
+            } else {
+              thumbNode = tpElClient("span", { "class": "ac-item-icon-box" }, [tpUiIcoNodeClient(tc === "s" ? "tv" : "film", "ui-ico-sm")]);
+            }
             const typeBadge = tc === "s" ? "Serie" : "Film";
             const isVipRow = Boolean(m.hasVipStreams || m.vipQuality || m.isTelePortV1Catalog);
             const vipLabel = m.vipQuality && String(m.vipQuality).toUpperCase() !== "VIP" ? ("VIP " + String(m.vipQuality)) : "VIP";
-            const vipPillHtml = isVipRow
-              ? '<span>•</span><span class="ac-vip-tag">' + uiIcoClient("star", "ui-ico-xs") + esc(vipLabel) + '</span>'
-              : "";
+            const subChildren = [
+              tpUiIcoNodeClient(tc === "s" ? "tv" : "film", "ui-ico-xs"),
+              tpElClient("span", { text: typeBadge + (yr ? " • " + yr : "") })
+            ];
+            if (isVipRow) {
+              subChildren.push(
+                tpElClient("span", { text: "•" }),
+                tpElClient("span", { "class": "ac-vip-tag" }, [tpUiIcoNodeClient("star", "ui-ico-xs"), vipLabel])
+              );
+            }
             const ratingNum = Number(m.vote_average);
             const ratingLabel = (Number.isFinite(ratingNum) && ratingNum > 0) ? ratingNum.toFixed(1) : "–";
-            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openDetails(\\'' + tc + '\\',' + Number(m.id) + ',false)">' +
-              '<div class="ac-item-left">' +
-                thumbHtml +
-                '<div class="ac-item-text">' +
-                  '<b class="ac-item-title">' + esc(m.title || m.name) + '</b>' +
-                  '<div class="ac-item-sub">' + uiIcoClient(tc === "s" ? "tv" : "film", "ui-ico-xs") + '<span>' + typeBadge + (yr ? " • " + esc(yr) : "") + '</span>' + vipPillHtml + '</div>' +
-                '</div>' +
-              '</div>' +
-              '<span class="ac-item-action ac-act-rating">' + uiIcoClient("star", "ui-ico-xs") + ratingLabel + acArrowSvg + '</span>' +
-            '</div>';
+            frag.appendChild(mkAcRow(
+              null,
+              [
+                thumbNode,
+                tpElClient("div", { "class": "ac-item-text" }, [
+                  tpElClient("b", { "class": "ac-item-title", text: String(m.title || m.name || "") }),
+                  tpElClient("div", { "class": "ac-item-sub" }, subChildren)
+                ])
+              ],
+              "ac-act-rating",
+              [tpUiIcoNodeClient("star", "ui-ico-xs"), ratingLabel, mkArrow()],
+              () => { finishAutocompleteSelectionClient(); openDetails(tc, Number(m.id), false); }
+            ));
           });
         }
         if (cols.length || unis.length || studs.length) {
-          html += '<div class="ac-group-title">' + uiIcoClient("layers", "ui-ico-xs") + 'Reihen, Universen &amp; Filmstudios</div>';
+          frag.appendChild(tpElClient("div", { "class": "ac-group-title" }, [
+            tpUiIcoNodeClient("layers", "ui-ico-xs"),
+            "Reihen, Universen & Filmstudios"
+          ]));
           unis.forEach(u => {
-            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openUniverseView(\\'' + escJs(u.id) + '\\')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(u.name) + '</b></span></div>' +
-              '<span class="ac-item-action ac-act-universe">Universum' + acArrowSvg + '</span>' +
-            '</div>';
+            frag.appendChild(mkAcRow(
+              null,
+              [
+                tpElClient("span", { "class": "ac-item-icon-box" }, [tpSvgNodeFromStaticMarkupClient(getWorldIconSvgClient("universe", u.id || u.name, "ui-ico-sm"))]),
+                tpElClient("span", { "class": "ac-item-text" }, [tpElClient("b", { "class": "ac-item-title", text: String(u.name || "") })])
+              ],
+              "ac-act-universe",
+              ["Universum", mkArrow()],
+              () => { finishAutocompleteSelectionClient(); openUniverseView(u.id); }
+            ));
           });
           cols.forEach(c => {
-            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="finishAutocompleteSelectionClient();openCollectionView(' + Number(c.id) + ')">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getWorldIconSvgClient("collection", c.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(c.name) + '</b></span></div>' +
-              '<span class="ac-item-action ac-act-collection">Filmreihe' + acArrowSvg + '</span>' +
-            '</div>';
+            frag.appendChild(mkAcRow(
+              null,
+              [
+                tpElClient("span", { "class": "ac-item-icon-box" }, [tpSvgNodeFromStaticMarkupClient(getWorldIconSvgClient("collection", c.name, "ui-ico-sm"))]),
+                tpElClient("span", { "class": "ac-item-text" }, [tpElClient("b", { "class": "ac-item-title", text: String(c.name || "") })])
+              ],
+              "ac-act-collection",
+              ["Filmreihe", mkArrow()],
+              () => { finishAutocompleteSelectionClient(); openCollectionView(Number(c.id)); }
+            ));
           });
           studs.forEach(st => {
-            const cid = st.companyIds || st.id;
-            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" data-cid="' + esc(String(cid)) + '" data-cname="' + esc(st.name) + '" data-cpid="' + esc(st.presetStudioId || '') + '" onclick="finishAutocompleteSelectionClient();openStudioView(this.dataset.cid,this.dataset.cname,this.dataset.cpid)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm") + '</span><span class="ac-item-text"><b class="ac-item-title">' + esc(st.name) + '</b></span></div>' +
-              '<span class="ac-item-action ac-act-studio">Studio' + acArrowSvg + '</span>' +
-            '</div>';
+            const cid = String(st.companyIds || st.id || "");
+            const cname = String(st.name || "");
+            const cpid = String(st.presetStudioId || "");
+            frag.appendChild(mkAcRow(
+              { "data-cid": cid, "data-cname": cname, "data-cpid": cpid },
+              [
+                tpElClient("span", { "class": "ac-item-icon-box" }, [tpSvgNodeFromStaticMarkupClient(getStudioIconSvgClient(st.presetStudioId || st.name, "ui-ico-sm"))]),
+                tpElClient("span", { "class": "ac-item-text" }, [tpElClient("b", { "class": "ac-item-title", text: cname })])
+              ],
+              "ac-act-studio",
+              ["Studio", mkArrow()],
+              () => { finishAutocompleteSelectionClient(); openStudioView(cid, cname, cpid); }
+            ));
           });
         }
         if (pers.length) {
-          html += '<div class="ac-group-title">' + uiIcoClient("user", "ui-ico-xs") + 'Personen (Schauspieler &amp; Regie)</div>';
+          frag.appendChild(tpElClient("div", { "class": "ac-group-title" }, [
+            tpUiIcoNodeClient("user", "ui-ico-xs"),
+            "Personen (Schauspieler & Regie)"
+          ]));
           pers.forEach(p => {
-            html += '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" data-pid="' + Number(p.id) + '" data-pname="' + esc(p.name) + '" onclick="finishAutocompleteSelectionClient();openPersonView(Number(this.dataset.pid),this.dataset.pname)">' +
-              '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("user", "ui-ico-sm") + '</span><span class="ac-item-text"><b>' + esc(p.name) + '</b>' + (p.known_for ? ' <span style="color:var(--muted);font-size:11px">(' + esc(p.known_for) + ')</span>' : '') + '</span></div>' +
-              '<span class="ac-item-action ac-act-person">Person' + acArrowSvg + '</span>' +
-            '</div>';
+            const pidNum = Number(p.id);
+            const pname = String(p.name || "");
+            const textChildren = [tpElClient("b", { text: pname })];
+            if (p.known_for) {
+              textChildren.push(" ", tpElClient("span", { style: "color:var(--muted);font-size:11px", text: "(" + String(p.known_for) + ")" }));
+            }
+            frag.appendChild(mkAcRow(
+              { "data-pid": String(pidNum), "data-pname": pname },
+              [
+                tpElClient("span", { "class": "ac-item-icon-box" }, [tpUiIcoNodeClient("user", "ui-ico-sm")]),
+                tpElClient("span", { "class": "ac-item-text" }, textChildren)
+              ],
+              "ac-act-person",
+              ["Person", mkArrow()],
+              () => { finishAutocompleteSelectionClient(); openPersonView(pidNum, pname); }
+            ));
           });
         }
         const totalHitsNum = Math.max(media.length, Number(res.totalResults) || media.length);
-        html += '<div class="ac-footer-sep" aria-hidden="true"></div>' +
-          '<div class="ac-item" role="option" aria-selected="false" tabindex="0" onmousedown="event.preventDefault()" onkeydown="onAutocompleteItemKeyDownClient(event,this)" onclick="selectFullSearchFromAutocompleteClient()">' +
-          '<div class="ac-item-left"><span class="ac-item-icon-box">' + uiIcoClient("search", "ui-ico-sm") + '</span><span class="ac-item-text">Alle Suchergebnisse für „<b>' + esc(q) + '</b>“ im Katalog anzeigen</span></div>' +
-          '<span class="ac-item-action ac-act-all">' + totalHitsNum + ' Treffer' + acArrowSvg + '</span>' +
-        '</div>';
-        box.innerHTML = html;
+        frag.appendChild(tpElClient("div", { "class": "ac-footer-sep", "aria-hidden": "true" }));
+        frag.appendChild(mkAcRow(
+          null,
+          [
+            tpElClient("span", { "class": "ac-item-icon-box" }, [tpUiIcoNodeClient("search", "ui-ico-sm")]),
+            tpElClient("span", { "class": "ac-item-text" }, [
+              "Alle Suchergebnisse für „",
+              tpElClient("b", { text: String(q || "") }),
+              "“ im Katalog anzeigen"
+            ])
+          ],
+          "ac-act-all",
+          [totalHitsNum + " Treffer", mkArrow()],
+          () => selectFullSearchFromAutocompleteClient()
+        ));
+        box.replaceChildren(frag);
         box.classList.add("open");
         const searchInpAriaOpenEl = document.getElementById("searchInput");
         if (searchInpAriaOpenEl) searchInpAriaOpenEl.setAttribute("aria-expanded", "true");

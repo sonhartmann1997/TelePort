@@ -3,8 +3,10 @@ package com.teleport.app
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
@@ -95,11 +98,9 @@ import java.util.Locale
 class PlayerActivity : Activity() {
 
     companion object {
-        private const val KEY_SAVED_PLAYBACK_TOKEN = "saved_playback_token"
-
-        // Hard-capped DefaultLoadControl constants (Rule 2)
-        const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 18 * 1024 * 1024 // 18 MB on 1-GB Fire TV sticks
-        const val STANDARD_TARGET_BUFFER_BYTES: Int = 28 * 1024 * 1024 // 28 MB on regular TV / mobile devices
+        // Hard-capped DefaultLoadControl constants (48-64 MB budget for Fire TV 1-GB RAM / 32-bit)
+        const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 48 * 1024 * 1024 // 48 MB on 1-GB Fire TV sticks
+        const val STANDARD_TARGET_BUFFER_BYTES: Int = 64 * 1024 * 1024 // 64 MB on regular TV / mobile devices
         const val MIN_BUFFER_MS: Int = 10_000
         const val MAX_BUFFER_MS: Int = 20_000
         const val BUFFER_FOR_PLAYBACK_MS: Int = 1_500
@@ -129,13 +130,40 @@ class PlayerActivity : Activity() {
             get() = supportsDolbyVision || supportsHdr10 || supportsHdr10Plus || supportsHlg
     }
 
+    private sealed class PlayableSourceCandidate {
+        abstract val sourceId: String
+        abstract val resolution: String
+        abstract val hdr: String
+        abstract val codec: String
+        abstract val origMimeType: String
+        abstract val securityRank: Int
+
+        class SlabV2(val manifest: SlabDataSource.SlabSourceManifest) : PlayableSourceCandidate() {
+            override val sourceId: String get() = manifest.sourceId
+            override val resolution: String get() = manifest.resolution
+            override val hdr: String get() = manifest.hdr
+            override val codec: String get() = manifest.codec
+            override val origMimeType: String get() = manifest.origMimeType
+            override val securityRank: Int = 3 // Highest priority: aes-256-ctr-v2 (192-MiB Slabs)
+        }
+
+        class LegacyV1(val manifest: AesCtrMultiChunkDataSource.StreamSourceManifest) : PlayableSourceCandidate() {
+            override val sourceId: String get() = manifest.sourceId
+            override val resolution: String get() = manifest.resolution
+            override val hdr: String get() = manifest.hdr
+            override val codec: String get() = manifest.codec
+            override val origMimeType: String get() = manifest.origMimeType
+            override val securityRank: Int = if (manifest.isAes256Ctr) 2 else 1
+        }
+    }
+
     // Application singletons
     private lateinit var tdLibManager: TdLibManager
     private lateinit var authClient: TeleportAuthClient
     private lateinit var keystoreVault: TeleportKeystoreVault
     private lateinit var catalogDb: TeleportLocalCatalogDb
 
-    // Parsed stream metadata & manifest
+    // Parsed stream metadata & manifest (supports Slab V2 aes-256-ctr-v2 + Legacy V1 fallback)
     private var mediaId: String = ""
     private var profileId: String = "default"
     private var seasonNumber: Int = 0
@@ -143,8 +171,8 @@ class PlayerActivity : Activity() {
     private var mediaTitle: String = "TelePort Stream"
     private var episodeTitle: String = ""
     private var preferredSourceId: String? = null
-    private var sourcesList: List<AesCtrMultiChunkDataSource.StreamSourceManifest> = emptyList()
-    private var selectedSource: AesCtrMultiChunkDataSource.StreamSourceManifest? = null
+    private var sourcesList: List<PlayableSourceCandidate> = emptyList()
+    private var selectedSource: PlayableSourceCandidate? = null
     private val failedSourceIds: MutableSet<String> = LinkedHashSet()
 
     // Playback position state (persisted across onStop() -> onStart() lifecycle)
@@ -152,6 +180,11 @@ class PlayerActivity : Activity() {
     private var currentDurationMs: Long = 0L
     private var shouldPlayWhenReady: Boolean = true
     private var lastSyncedPositionSec: Int = -1
+    private var activityStarted: Boolean = false
+    private var isBoundToPayloadBridge: Boolean = false
+    private var payloadLoadedFromBridge: Boolean = false
+    private var savedInstancePositionOverrideMs: Long? = null
+    private var savedInstancePlayWhenReadyOverride: Boolean? = null
 
     // 350-ms debounced D-Pad scrubbing state
     private var isScrubbingDebounceActive: Boolean = false
@@ -162,7 +195,8 @@ class PlayerActivity : Activity() {
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
     private var mediaSession: MediaSession? = null
-    private var activeDataSourceFactory: AesCtrMultiChunkDataSource.Factory? = null
+    private var activeLegacyDataSourceFactory: AesCtrMultiChunkDataSource.Factory? = null
+    private var activeSlabDataSourceFactory: SlabDataSource.Factory? = null
     private lateinit var hdrCodecReport: DisplayHdrCodecReport
 
     // Native UI Views (AspectRatioFrameLayout + SurfaceView hardware overlay plane + SubtitleView + slim D-Pad HUD + Track Overlay)
@@ -267,6 +301,84 @@ class PlayerActivity : Activity() {
 
     private var playbackSessionToken: String? = null
 
+    private val payloadBridgeConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val token = playbackSessionToken
+            if (service == null || token.isNullOrBlank()) {
+                unbindPayloadBridgeSafely()
+                finish()
+                return
+            }
+            // Read the one-time anonymous pipe off the main thread so IPC never stalls the UI
+            Thread({
+                var payloadBytes: ByteArray? = null
+                try {
+                    payloadBytes = PlaybackSessionBridgeService.fetchPayloadViaPipe(service, token)
+                    val rawPayload = payloadBytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                    val tdlibReady = if (rawPayload.isNotEmpty()) {
+                        kotlinx.coroutines.runBlocking {
+                            tdLibManager.ensureStartedAndAwaitReady(
+                                serverUrl = ServerConfigStore.getActiveUrl(this@PlayerActivity),
+                                timeoutMs = 10_000L
+                            )
+                        }
+                    } else {
+                        false
+                    }
+                    mainHandler.post {
+                        unbindPayloadBridgeSafely()
+                        if (isFinishing || isDestroyed) return@post
+                        if (rawPayload.isEmpty() || !tdlibReady || !parsePlayPayloadJson(rawPayload)) {
+                            Toast.makeText(
+                                this@PlayerActivity,
+                                if (!tdlibReady && rawPayload.isNotEmpty()) {
+                                    "TDLib konnte im isolierten Player-Prozess nicht gestartet werden."
+                                } else {
+                                    "Ungültiges oder abgelaufenes Stream-Manifest für PlayerActivity."
+                                },
+                                Toast.LENGTH_LONG
+                            ).show()
+                            finish()
+                            return@post
+                        }
+                        savedInstancePositionOverrideMs?.let { currentPositionMs = it }
+                        savedInstancePlayWhenReadyOverride?.let { shouldPlayWhenReady = it }
+                        payloadLoadedFromBridge = true
+                        if (activityStarted && exoPlayer == null) {
+                            startPlaybackSessionIfReady()
+                        }
+                    }
+                } catch (_e: Exception) {
+                    mainHandler.post {
+                        unbindPayloadBridgeSafely()
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@PlayerActivity,
+                                "Sichere Schlüsselübergabe zum Player fehlgeschlagen.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            finish()
+                        }
+                    }
+                } finally {
+                    payloadBytes?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                }
+            }, "tp-player-ipc-fetch").start()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            isBoundToPayloadBridge = false
+        }
+    }
+
+    private fun unbindPayloadBridgeSafely() {
+        if (!isBoundToPayloadBridge) return
+        isBoundToPayloadBridge = false
+        try {
+            unbindService(payloadBridgeConnection)
+        } catch (_e: Exception) {}
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -280,36 +392,50 @@ class PlayerActivity : Activity() {
         hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
         buildSurfaceAndOverlayUi()
 
-        playbackSessionToken = savedInstanceState?.getString(KEY_SAVED_PLAYBACK_TOKEN)
-            ?: intent?.getStringExtra(MainActivity.EXTRA_PLAYBACK_SESSION_TOKEN)
-        val rawPayload = MainActivity.getActivePlaybackPayload(playbackSessionToken)?.trim().orEmpty()
-        if (rawPayload.isEmpty()) {
-            finish()
-            return
+        if (savedInstanceState != null) {
+            savedInstancePositionOverrideMs = savedInstanceState.getLong("saved_position_ms", 0L)
+            savedInstancePlayWhenReadyOverride = savedInstanceState.getBoolean("saved_play_when_ready", true)
         }
-        if (!parsePlayPayloadJson(rawPayload)) {
-            MainActivity.clearActivePlaybackPayload(playbackSessionToken)
-            Toast.makeText(this, "Ungültiges Stream-Manifest für PlayerActivity.", Toast.LENGTH_LONG).show()
+
+        playbackSessionToken = intent?.getStringExtra(MainActivity.EXTRA_PLAYBACK_SESSION_TOKEN)
+        val token = playbackSessionToken?.trim().orEmpty()
+        if (token.isEmpty()) {
             finish()
             return
         }
 
-        if (savedInstanceState != null) {
-            currentPositionMs = savedInstanceState.getLong("saved_position_ms", currentPositionMs)
-            shouldPlayWhenReady = savedInstanceState.getBoolean("saved_play_when_ready", true)
+        // Bind to the non-exported main-process Bound Service to fetch the one-time payload over an anonymous pipe
+        val bridgeIntent = Intent(this, PlaybackSessionBridgeService::class.java)
+        val bound = try {
+            bindService(bridgeIntent, payloadBridgeConnection, Context.BIND_AUTO_CREATE)
+        } catch (_e: Exception) {
+            false
         }
+        if (!bound) {
+            Toast.makeText(this, "IPC-Verbindung zum Playback-Service fehlgeschlagen.", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        isBoundToPayloadBridge = true
+        bufferingSpinner.visibility = View.VISIBLE
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        playbackSessionToken?.let { outState.putString(KEY_SAVED_PLAYBACK_TOKEN, it) }
+        // Never persist one-time playback session tokens into savedInstanceState Bundle
         outState.putLong("saved_position_ms", currentPositionMs)
         outState.putBoolean("saved_play_when_ready", shouldPlayWhenReady)
     }
 
     override fun onStart() {
         super.onStart()
-        if (isFinishing || selectedSource == null) return
+        activityStarted = true
+        if (isFinishing || !payloadLoadedFromBridge || selectedSource == null) return
+        startPlaybackSessionIfReady()
+    }
+
+    private fun startPlaybackSessionIfReady() {
+        if (isFinishing || isDestroyed || selectedSource == null) return
         unregisterNetworkRestoredListener?.invoke()
         unregisterNetworkRestoredListener = tdLibManager.registerNetworkRestoredListener {
             mainHandler.post {
@@ -337,6 +463,7 @@ class PlayerActivity : Activity() {
      *      single 4K hardware decoder slot is freed on app switch / Home button press.
      */
     override fun onStop() {
+        activityStarted = false
         waitingForNetworkReconnect = false
         mainHandler.removeCallbacks(retryAfterNetworkReconnectRunnable)
         unregisterNetworkRestoredListener?.invoke()
@@ -381,16 +508,31 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
+        unbindPayloadBridgeSafely()
         releaseMediaSessionAndPlayerInOnStop()
-        if (isFinishing) {
-            MainActivity.clearActivePlaybackPayload(playbackSessionToken)
-        }
         for (src in sourcesList) {
-            src.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
-            src.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+            when (src) {
+                is PlayableSourceCandidate.SlabV2 -> {
+                    try {
+                        src.manifest.close()
+                    } catch (_e: Exception) {}
+                }
+                is PlayableSourceCandidate.LegacyV1 -> {
+                    src.manifest.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                    src.manifest.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                }
+            }
         }
         sourcesList = emptyList()
         selectedSource = null
+        // Release `:player`'s exclusive TDLib lock on `noBackupFilesDir/tdlib_db` before returning to main process
+        Thread({
+            try {
+                kotlinx.coroutines.runBlocking {
+                    tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                }
+            } catch (_e: Exception) {}
+        }, "tp-player-tdlib-close").start()
         super.onDestroy()
     }
 
@@ -398,10 +540,23 @@ class PlayerActivity : Activity() {
     // 2. Payload Parsing & Initial Resume Position Resolution
     // =========================================================================
 
+    private fun parseSingleCandidate(
+        srcObj: JSONObject,
+        rootSchemaVersion: Int
+    ): PlayableSourceCandidate? {
+        val streamEnc = srcObj.optString("stream_enc", "").trim()
+        // Contract V1.4-Final §2.2 / §3.1: schema_version == 2 MUST strictly bind SlabDataSource (never downgrade to LegacyV1)
+        if (rootSchemaVersion >= 2 || streamEnc == SlabDataSource.STREAM_ENC_AES_256_CTR_V2) {
+            return PlayableSourceCandidate.SlabV2(SlabDataSource.parseSingleSourceObject(srcObj))
+        }
+        return PlayableSourceCandidate.LegacyV1(AesCtrMultiChunkDataSource.parseSingleSourceObject(srcObj))
+    }
+
     private fun parsePlayPayloadJson(rawJson: String): Boolean {
         if (rawJson.isEmpty() || !rawJson.startsWith("{")) return false
         return try {
             val root = JSONObject(rawJson)
+            val rootSchemaVersion = root.optInt("schema_version", 1)
             mediaId = root.optString("media_id", "").trim()
             profileId = root.optString("profile_id", "default").trim().ifEmpty { "default" }
             seasonNumber = root.optInt("season", 0).coerceAtLeast(0)
@@ -414,24 +569,28 @@ class PlayerActivity : Activity() {
                 root.optJSONObject("source")?.optString("source_id", "")?.trim()?.ifEmpty { null }
             }
 
-            val parsedSources = ArrayList<AesCtrMultiChunkDataSource.StreamSourceManifest>()
+            val parsedSources = ArrayList<PlayableSourceCandidate>()
             val sourcesArr = root.optJSONArray("sources")
             if (sourcesArr != null && sourcesArr.length() > 0) {
                 for (i in 0 until sourcesArr.length()) {
                     val srcObj = sourcesArr.optJSONObject(i) ?: continue
-                    parsedSources.add(AesCtrMultiChunkDataSource.parseSingleSourceObject(srcObj))
+                    try {
+                        parseSingleCandidate(srcObj, rootSchemaVersion)?.let { parsedSources.add(it) }
+                    } catch (_skipErr: Exception) {
+                        // Skip malformed source entry; if all fail, parsedSources will be empty
+                    }
                 }
             }
             if (parsedSources.isEmpty()) {
                 val singleObj = root.optJSONObject("source")
                 if (singleObj != null) {
-                    parsedSources.add(AesCtrMultiChunkDataSource.parseSingleSourceObject(singleObj))
+                    parseSingleCandidate(singleObj, rootSchemaVersion)?.let { parsedSources.add(it) }
                 }
             }
             if (parsedSources.isEmpty()) return false
 
             sourcesList = filterOrOrderSourcesForDisplayHdr(parsedSources)
-            selectedSource = AesCtrMultiChunkDataSource.selectPreferredSource(sourcesList, preferredSourceId)
+            selectedSource = selectPreferredCandidate(sourcesList, preferredSourceId)
 
             // Resolve initial resume position: honor explicit start_from_beginning (completed / restart),
             // otherwise merge payload resume_position_sec with local SQLite watch_progress (for 0-Worker offline mode)
@@ -463,16 +622,32 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun selectPreferredCandidate(
+        orderedCandidates: List<PlayableSourceCandidate>,
+        requestedSourceId: String?
+    ): PlayableSourceCandidate? {
+        if (orderedCandidates.isEmpty()) return null
+        val hasSlabV2 = orderedCandidates.any { it is PlayableSourceCandidate.SlabV2 }
+        if (!requestedSourceId.isNullOrBlank()) {
+            val exact = orderedCandidates.firstOrNull { it.sourceId == requestedSourceId }
+            // Strictly prioritize Slab V2 (`aes-256-ctr-v2`) over legacy/unencrypted fallbacks
+            if (exact != null && (!hasSlabV2 || exact is PlayableSourceCandidate.SlabV2)) {
+                return exact
+            }
+        }
+        return orderedCandidates.first()
+    }
+
     /**
-     * Prefers HDR sources when the connected TV display & hardware codecs support HDR,
-     * or automatically falls back to SDR / supported codecs if a source requires an unsupported HDR profile.
+     * Ranks `aes-256-ctr-v2` (Slab V2) strictly ahead of legacy `aes-256-ctr` and passthrough sources,
+     * then prefers HDR profiles supported by the connected TV display & hardware codecs.
      */
     private fun filterOrOrderSourcesForDisplayHdr(
-        candidates: List<AesCtrMultiChunkDataSource.StreamSourceManifest>
-    ): List<AesCtrMultiChunkDataSource.StreamSourceManifest> {
+        candidates: List<PlayableSourceCandidate>
+    ): List<PlayableSourceCandidate> {
         if (candidates.size <= 1) return candidates
         return candidates.sortedWith(
-            compareByDescending<AesCtrMultiChunkDataSource.StreamSourceManifest> { it.isAes256Ctr }
+            compareByDescending<PlayableSourceCandidate> { it.securityRank }
                 .thenByDescending { src ->
                     val hdrTag = src.hdr.uppercase(Locale.ROOT)
                     when {
@@ -495,8 +670,8 @@ class PlayerActivity : Activity() {
         if (exoPlayer != null) return
         val source = selectedSource ?: return
 
-        // 1. Hard-capped DefaultLoadControl for Fire TV 1-GB RAM safety (Rule 2):
-        //    isLowRamDevice -> 18 MB, otherwise 28 MB; prioritizeTimeOverSizeThresholds = false
+        // 1. Hard-capped DefaultLoadControl for Fire TV 1-GB RAM safety (48-64 MB budget):
+        //    isLowRamDevice -> 48 MB, otherwise 64 MB; prioritizeTimeOverSizeThresholds = false
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val isLowRam = activityManager?.isLowRamDevice == true
         val targetBufferBytes = if (isLowRam) {
@@ -517,7 +692,7 @@ class PlayerActivity : Activity() {
             .build()
 
         // 2. Mandatory DefaultRenderersFactory with EXTENSION_RENDERER_MODE_ON & Decoder Fallback (Rule 1)
-        //    Media3 1.9.0's default AudioSink automatically manages HDMI passthrough via AudioCapabilitiesReceiver
+        //    Media3 1.9.4's default AudioSink automatically manages HDMI passthrough via AudioCapabilitiesReceiver
         //    with automatic Jellyfin FFmpeg PCM fallback (Rule 3)
         val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -539,25 +714,48 @@ class PlayerActivity : Activity() {
         }
         trackSelector = selector
 
-        // 4. AesCtrMultiChunkDataSource.Factory with sliding window capped to fit Fire TV RAM budget
-        val slidingWindowBytes = if (isLowRam) {
-            12L * 1024L * 1024L
-        } else {
-            AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+        // 4. Bind SlabDataSource.Factory for schema_version == 2 / aes-256-ctr-v2, else legacy V1 DataSource
+        val mediaSourceFactory: DefaultMediaSourceFactory
+        val streamUri: Uri
+        when (source) {
+            is PlayableSourceCandidate.SlabV2 -> {
+                val slabFactory = SlabDataSource.Factory(
+                    context = this,
+                    tdLibManager = tdLibManager,
+                    authClient = authClient,
+                    source = source.manifest
+                )
+                activeSlabDataSourceFactory = slabFactory
+                activeLegacyDataSourceFactory = null
+                mediaSourceFactory = DefaultMediaSourceFactory(
+                    slabFactory,
+                    DefaultExtractorsFactory()
+                )
+                streamUri = Uri.parse("teleport-slab://${source.manifest.sourceId}")
+            }
+            is PlayableSourceCandidate.LegacyV1 -> {
+                val slidingWindowBytes = if (isLowRam) {
+                    12L * 1024L * 1024L
+                } else {
+                    AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+                }
+                val legacyList = sourcesList.filterIsInstance<PlayableSourceCandidate.LegacyV1>().map { it.manifest }
+                val dataSourceFactory = AesCtrMultiChunkDataSource.Factory(
+                    tdLibManager = tdLibManager,
+                    authClient = authClient,
+                    sourcesList = legacyList,
+                    preferredSourceId = source.sourceId,
+                    slidingWindowBytes = slidingWindowBytes
+                )
+                activeLegacyDataSourceFactory = dataSourceFactory
+                activeSlabDataSourceFactory = null
+                mediaSourceFactory = DefaultMediaSourceFactory(
+                    dataSourceFactory,
+                    DefaultExtractorsFactory()
+                )
+                streamUri = Uri.parse(source.manifest.chunks.firstOrNull()?.uri ?: "tg://0/1")
+            }
         }
-        val dataSourceFactory = AesCtrMultiChunkDataSource.Factory(
-            tdLibManager = tdLibManager,
-            authClient = authClient,
-            sourcesList = sourcesList,
-            preferredSourceId = source.sourceId,
-            slidingWindowBytes = slidingWindowBytes
-        )
-        activeDataSourceFactory = dataSourceFactory
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(
-            dataSourceFactory,
-            DefaultExtractorsFactory()
-        )
 
         // 5. AudioAttributes.DEFAULT with handleAudioFocus = true & setHandleAudioBecomingNoisy(true)
         val player = ExoPlayer.Builder(this, renderersFactory)
@@ -576,11 +774,10 @@ class PlayerActivity : Activity() {
 
         // 6. Build MediaItem passing source.origMimeType explicitly to setMimeType(...) (Rule 1)
         // Keep system-wide MediaSession metadata strictly neutral (never leak real movie/episode titles to Lockscreen/AVRCP/Launcher!)
-        val firstChunkUri = source.chunks.firstOrNull()?.uri ?: "tg://0/1"
         val normalizedMimeType = source.origMimeType.substringBefore(';').trim().ifBlank { "video/mp4" }
         val mediaItem = MediaItem.Builder()
             .setMediaId("teleport_media_stream")
-            .setUri(Uri.parse(firstChunkUri))
+            .setUri(streamUri)
             .setMimeType(normalizedMimeType)
             .setMediaMetadata(
                 MediaMetadata.Builder()
@@ -636,10 +833,14 @@ class PlayerActivity : Activity() {
             } catch (_e: Exception) {}
         }
         try {
-            activeDataSourceFactory?.releaseAll()
+            activeSlabDataSourceFactory?.releaseAll()
+        } catch (_e: Exception) {}
+        try {
+            activeLegacyDataSourceFactory?.releaseAll()
         } catch (_e: Exception) {}
         trackSelector = null
-        activeDataSourceFactory = null
+        activeSlabDataSourceFactory = null
+        activeLegacyDataSourceFactory = null
     }
 
     // =========================================================================
@@ -1221,6 +1422,9 @@ class PlayerActivity : Activity() {
             WindowManager.LayoutParams.FLAG_FULLSCREEN or
                 WindowManager.LayoutParams.FLAG_SECURE
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1245,6 +1449,7 @@ class PlayerActivity : Activity() {
     private fun buildSurfaceAndOverlayUi() {
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            filterTouchesWhenObscured = true
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1500,7 +1705,11 @@ class PlayerActivity : Activity() {
 
         val src = selectedSource
         val sourceDetails = if (src != null) {
-            val encBadge = if (src.isAes256Ctr) "AES-256-CTR" else "1:1-Passthrough"
+            val encBadge = when (src) {
+                is PlayableSourceCandidate.SlabV2 -> "AES-256-CTR-V2 (Slab)"
+                is PlayableSourceCandidate.LegacyV1 ->
+                    if (src.manifest.isAes256Ctr) "AES-256-CTR" else "1:1-Passthrough"
+            }
             val resPart = src.resolution.ifBlank { "Auto" }
             val codecPart = src.codec.ifBlank { src.origMimeType }
             val hdrPart = src.hdr.ifBlank { "SDR" }

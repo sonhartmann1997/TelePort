@@ -662,6 +662,46 @@ async function main(): Promise<void> {
       for (let i = 0; i < 32; i++) b[i] = ((seedByte * 31 + i + 1) & 0xff) || 1;
       return bytesToBase64Url(b);
     };
+    const makeWrap02 = (plainLen: number, seedByte: number): string => {
+      const out = new Uint8Array(93 + plainLen);
+      out[0] = 0x02;
+      for (let i = 1; i < out.length; i++) out[i] = ((seedByte * 29 + i) & 0xff) || 1;
+      return bytesToBase64Url(out);
+    };
+    const solvePow = async (ip: string): Promise<{ pow_challenge: string; pow_nonce: string }> => {
+      const powRes = await callWorker('GET', '/api/v1/pairing/pow', { ip });
+      assert.equal(powRes.status, 200);
+      const ch = String(powRes.json.pow_challenge);
+      const diff = Number(powRes.json.difficulty || 12);
+      for (let n = 0; n < 200000; n++) {
+        const digest = new Uint8Array(
+          await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(`tp-v2-pow:${ch}:${n}`))
+        );
+        let rem = diff;
+        let ok = true;
+        for (let i = 0; i < digest.length && rem > 0; i++) {
+          if (rem >= 8) {
+            if (digest[i] !== 0) { ok = false; break; }
+            rem -= 8;
+          } else {
+            if ((digest[i] & ((0xff << (8 - rem)) & 0xff)) !== 0) ok = false;
+            rem = 0;
+          }
+        }
+        if (ok) return { pow_challenge: ch, pow_nonce: String(n) };
+      }
+      throw new Error('Failed to solve PoW');
+    };
+
+    const phoneKpA = await generateEd25519Pair();
+    const phoneKpB = await generateEd25519Pair();
+    sqlite
+      .prepare('UPDATE user_devices SET device_pubkey_b64u = ? WHERE user_hash = ? AND device_id = ?')
+      .run(phoneKpA.publicKeyB64u, userHashA, 'dev_a1');
+    sqlite
+      .prepare('UPDATE user_devices SET device_pubkey_b64u = ? WHERE user_hash = ? AND device_id = ?')
+      .run(phoneKpB.publicKeyB64u, userHashB, 'dev_b1');
+
     const phonePubA = makeValidX25519PubB64u(11);
     const phonePubB = makeValidX25519PubB64u(22);
 
@@ -669,8 +709,10 @@ async function main(): Promise<void> {
       const devKp = await generateEd25519Pair();
       const encPub = makeValidX25519PubB64u(seedByte);
       const bindSig = await devKp.sign(`TP_ENC_BIND:${deviceId}:${encPub}`);
+      const ip = `198.51.100.${Math.floor(Math.random() * 180) + 20}`;
+      const pow = await solvePow(ip);
       const res = await callWorker('POST', '/api/v1/pairing/start', {
-        ip: `198.51.100.${Math.floor(Math.random() * 200) + 1}`,
+        ip,
         body: {
           device_id: deviceId,
           platform: 'android_tv',
@@ -678,24 +720,30 @@ async function main(): Promise<void> {
           device_pubkey_b64u: devKp.publicKeyB64u,
           device_enc_pub_key: encPub,
           enc_key_sig_b64u: bindSig,
+          ...pow,
         },
       });
       assert.equal(res.status, 200, `pairing/start failed: ${JSON.stringify(res.json)}`);
-      return String(res.json.pairing_code);
+      return {
+        code: String(res.json.pairing_code),
+        deviceId,
+        devicePubKey: devKp.publicKeyB64u,
+        deviceEncPubKey: encPub,
+      };
     };
 
     // 3a. Parallel pairing/lookup by User A and User B on the SAME pairing_code
-    const raceCode = await startPairing('tv_race_lookup', 33);
+    const raceSession = await startPairing('tv_race_lookup', 33);
     const [luA, luB] = await Promise.all([
       callWorker('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.11',
         headers: { Authorization: `Bearer ${tokenA}` },
-        body: { pairing_code: raceCode, phone_enc_pub_key: phonePubA },
+        body: { pairing_code: raceSession.code, phone_device_id: 'dev_a1', phone_enc_pub_key: phonePubA },
       }),
       callWorker('POST', '/api/v1/pairing/lookup', {
         ip: '198.51.100.12',
         headers: { Authorization: `Bearer ${tokenB}` },
-        body: { pairing_code: raceCode, phone_enc_pub_key: phonePubB },
+        body: { pairing_code: raceSession.code, phone_device_id: 'dev_b1', phone_enc_pub_key: phonePubB },
       }),
     ]);
     const luStatuses = [luA.status, luB.status].sort((a, b) => a - b);
@@ -705,34 +753,47 @@ async function main(): Promise<void> {
     // User A already has 1 active device ('dev_a1'). Seed 2 more -> 3 active devices (1 slot left).
     registerDevice(userHashA, 'dev_a2');
     registerDevice(userHashA, 'dev_a3');
-    const codeSlot4a = await startPairing('tv_slot4_a', 44);
-    const codeSlot4b = await startPairing('tv_slot4_b', 55);
+    const slot4a = await startPairing('tv_slot4_a', 44);
+    const slot4b = await startPairing('tv_slot4_b', 55);
     await callWorker('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.21',
       headers: { Authorization: `Bearer ${tokenA}` },
-      body: { pairing_code: codeSlot4a, phone_enc_pub_key: phonePubA },
+      body: { pairing_code: slot4a.code, phone_device_id: 'dev_a1', phone_enc_pub_key: phonePubA },
     });
     await callWorker('POST', '/api/v1/pairing/lookup', {
       ip: '198.51.100.22',
       headers: { Authorization: `Bearer ${tokenA}` },
-      body: { pairing_code: codeSlot4b, phone_enc_pub_key: phonePubA },
+      body: { pairing_code: slot4b.code, phone_device_id: 'dev_a1', phone_enc_pub_key: phonePubA },
     });
+
+    const sig4a = await phoneKpA.sign(
+      `TP_PAIR_COMMIT:${slot4a.code}:${slot4a.deviceId}:${slot4a.devicePubKey}:${slot4a.deviceEncPubKey}:${userHashA}`
+    );
+    const sig4b = await phoneKpA.sign(
+      `TP_PAIR_COMMIT:${slot4b.code}:${slot4b.deviceId}:${slot4b.devicePubKey}:${slot4b.deviceEncPubKey}:${userHashA}`
+    );
 
     const [cm1, cm2] = await Promise.all([
       callWorker('POST', '/api/v1/pairing/commit', {
         headers: { Authorization: `Bearer ${tokenA}` },
         body: {
-          pairing_code: codeSlot4a,
-          wrapped_user_key_b64u: 'wrapped_uk_a',
-          wrapped_app_keys: { '1': 'wrapped_ak_v1_a' },
+          pairing_code: slot4a.code,
+          phone_device_id: 'dev_a1',
+          phone_commit_sig_b64u: sig4a,
+          pairing_wrapped_user_key_b64u: makeWrap02(65, 61),
+          wrapped_user_key_b64u: makeWrap02(65, 62),
+          wrapped_app_keys_b64u: { '1': makeWrap02(32, 63) },
         },
       }),
       callWorker('POST', '/api/v1/pairing/commit', {
         headers: { Authorization: `Bearer ${tokenA}` },
         body: {
-          pairing_code: codeSlot4b,
-          wrapped_user_key_b64u: 'wrapped_uk_b',
-          wrapped_app_keys: { '1': 'wrapped_ak_v1_b' },
+          pairing_code: slot4b.code,
+          phone_device_id: 'dev_a1',
+          phone_commit_sig_b64u: sig4b,
+          pairing_wrapped_user_key_b64u: makeWrap02(65, 64),
+          wrapped_user_key_b64u: makeWrap02(65, 65),
+          wrapped_app_keys_b64u: { '1': makeWrap02(32, 66) },
         },
       }),
     ]);

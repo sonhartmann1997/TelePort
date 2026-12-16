@@ -350,14 +350,13 @@
         if (bar._lastRenderSig !== nextRenderSig) {
           bar._lastRenderSig = nextRenderSig;
           bar.classList.toggle("is-title-only", !showShortcutsNow);
-          bar.innerHTML =
-            '<div class="cfi-left">' +
+          tpMountSafeTemplateClient(bar, '<div class="cfi-left">' +
               vipDotHtml +
               '<span class="cfi-title">' + esc(meta.title) + '</span>' +
               (metaParts.length ? ('<span class="cfi-meta">' + metaParts.join('<span>·</span>') + '</span>') : '') +
               savedMarkHtml +
             '</div>' +
-            (showShortcutsNow ? ('<span class="cfi-divider"></span><div class="cfi-hints">' + hintsHtml + '</div>') : '');
+            (showShortcutsNow ? ('<span class="cfi-divider"></span><div class="cfi-hints">' + hintsHtml + '</div>') : ''));
         }
 
         bar.classList.add("visible");
@@ -7243,7 +7242,7 @@
             closeSubModalOverlayClient();
           } else {
             const subRoot = document.getElementById("subModalOverlayRoot");
-            if (subRoot) subRoot.innerHTML = "";
+            if (subRoot) tpClearElClient(subRoot);
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
               invalidateSpatialVisibleFocusablesCache();
             }
@@ -7260,8 +7259,7 @@
         }
         if (!root) return;
         if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
-        root.innerHTML =
-          '<div id="tpKeyboardHelpModal" class="tp-kb-help-backdrop" onclick="if(event.target===this){closeSubModalOverlayClient();}">' +
+        tpMountSafeTemplateClient(root, '<div id="tpKeyboardHelpModal" class="tp-kb-help-backdrop" onclick="if(event.target===this){closeSubModalOverlayClient();}">' +
             '<div class="tp-kb-help-card" role="dialog" aria-modal="true" aria-labelledby="tpKbHelpTitle">' +
               '<div class="tp-kb-help-header">' +
                 '<div class="tp-kb-help-title-wrap">' +
@@ -7294,7 +7292,7 @@
                 '</div>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7334,26 +7332,24 @@
         const activeCinemaCtx = getActiveForegroundCinemaContextClient();
         if (activeCinemaCtx) {
           const brandKey = (isPs ? "ps_cinema_" : "xbox_cinema_") + (activeCinemaCtx.isEnded ? "end" : "play");
-          if (activeControllerBrand !== brandKey || !hud.innerHTML) {
+          if (activeControllerBrand !== brandKey || !hud.childNodes.length) {
             activeControllerBrand = brandKey;
             if (isPs) {
-              hud.innerHTML =
-                '<span class="hud-item"><kbd>✕</kbd> ' + (activeCinemaCtx.isEnded ? 'Auswahl' : 'Auswahl/Pause') + '</span>' +
+              tpMountSafeTemplateClient(hud, '<span class="hud-item"><kbd>✕</kbd> ' + (activeCinemaCtx.isEnded ? 'Auswahl' : 'Auswahl/Pause') + '</span>' +
                 '<span class="hud-item"><kbd>○</kbd> Schließen</span>' +
                 '<span class="hud-item"><kbd>□</kbd> Untertitel</span>' +
                 '<span class="hud-item"><kbd>△</kbd> Ton</span>' +
                 '<span class="hud-item"><kbd>L1</kbd><kbd>R1</kbd> ' + (activeCinemaCtx.isEnded ? '◀/▶' : '±10s') + '</span>' +
                 '<span class="hud-item"><kbd>L2</kbd><kbd>R2</kbd> Lautstärke</span>' +
-                '<span class="hud-item"><kbd>R3</kbd> 0:00</span>';
+                '<span class="hud-item"><kbd>R3</kbd> 0:00</span>');
             } else {
-              hud.innerHTML =
-                '<span class="hud-item"><kbd>A</kbd> ' + (activeCinemaCtx.isEnded ? 'Auswahl' : 'Auswahl/Pause') + '</span>' +
+              tpMountSafeTemplateClient(hud, '<span class="hud-item"><kbd>A</kbd> ' + (activeCinemaCtx.isEnded ? 'Auswahl' : 'Auswahl/Pause') + '</span>' +
                 '<span class="hud-item"><kbd>B</kbd> Schließen</span>' +
                 '<span class="hud-item"><kbd>X</kbd> Untertitel</span>' +
                 '<span class="hud-item"><kbd>Y</kbd> Ton</span>' +
                 '<span class="hud-item"><kbd>LB</kbd><kbd>RB</kbd> ' + (activeCinemaCtx.isEnded ? '◀/▶' : '±10s') + '</span>' +
                 '<span class="hud-item"><kbd>LT</kbd><kbd>RT</kbd> Lautstärke</span>' +
-                '<span class="hud-item"><kbd>R3</kbd> 0:00</span>';
+                '<span class="hud-item"><kbd>R3</kbd> 0:00</span>');
             }
           }
           hud.classList.add("visible");
@@ -7367,26 +7363,24 @@
         }
         const modeLabel = controllerL2R2Mode === "zoom" ? "Zoom" : "Seite/Sprung";
         const brandKey = (isPs ? "ps_" : "xbox_") + controllerL2R2Mode;
-        if (activeControllerBrand !== brandKey || !hud.innerHTML) {
+        if (activeControllerBrand !== brandKey || !hud.childNodes.length) {
           activeControllerBrand = brandKey;
           if (isPs) {
-            hud.innerHTML =
-              '<span class="hud-item"><kbd>✕</kbd> Auswahl</span>' +
+            tpMountSafeTemplateClient(hud, '<span class="hud-item"><kbd>✕</kbd> Auswahl</span>' +
               '<span class="hud-item"><kbd>○</kbd> Zurück</span>' +
               '<span class="hud-item"><kbd>□</kbd> Speichern</span>' +
               '<span class="hud-item"><kbd>△</kbd> Suche</span>' +
               '<span class="hud-item"><kbd>L1</kbd><kbd>R1</kbd> ◀/▶</span>' +
               '<span class="hud-item" style="cursor:pointer;pointer-events:auto" onclick="toggleControllerTriggerModeClient()" title="Klicken zum Umschalten zwischen Seiten-Sprung und Live-Zoom"><kbd>L2</kbd><kbd>R2</kbd> ' + modeLabel + '</span>' +
-              '<span class="hud-item"><kbd>R3</kbd> 100%</span>';
+              '<span class="hud-item"><kbd>R3</kbd> 100%</span>');
           } else {
-            hud.innerHTML =
-              '<span class="hud-item"><kbd>A</kbd> Auswahl</span>' +
+            tpMountSafeTemplateClient(hud, '<span class="hud-item"><kbd>A</kbd> Auswahl</span>' +
               '<span class="hud-item"><kbd>B</kbd> Zurück</span>' +
               '<span class="hud-item"><kbd>X</kbd> Speichern</span>' +
               '<span class="hud-item"><kbd>Y</kbd> Suche</span>' +
               '<span class="hud-item"><kbd>LB</kbd><kbd>RB</kbd> ◀/▶</span>' +
               '<span class="hud-item" style="cursor:pointer;pointer-events:auto" onclick="toggleControllerTriggerModeClient()" title="Klicken zum Umschalten zwischen Seiten-Sprung und Live-Zoom"><kbd>LT</kbd><kbd>RT</kbd> ' + modeLabel + '</span>' +
-              '<span class="hud-item"><kbd>R3</kbd> 100%</span>';
+              '<span class="hud-item"><kbd>R3</kbd> 100%</span>');
           }
         }
         hud.classList.add("visible");
@@ -8012,7 +8006,7 @@
           stopTvPairPollClient();
           const mySeq = tvPairRunSeq;
           const box = document.getElementById("tvPairChallengeBox");
-          if (box) box.innerHTML = '<div style="font-size:12px;color:#34d399;padding:8px 0">⏳ Erzeuge 6-stelligen TV-Anmeldecode...</div>';
+          if (box) tpMountSafeTemplateClient(box, '<div style="font-size:12px;color:#34d399;padding:8px 0">⏳ Erzeuge 6-stelligen TV-Anmeldecode...</div>');
           try {
             const r = await apiFetchJson(API_BASE + "/auth/tv-pair/start", {
               method: "POST",
@@ -8023,16 +8017,15 @@
             const liveBox = document.getElementById("tvPairChallengeBox");
             if (!liveBox) return;
             if (!r || !r.ok || !r.code || !r.claimToken) {
-              liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(r?.error || "Konnte TV-Code nicht erstellen.") + '</div>';
+              tpMountSafeTemplateClient(liveBox, '<div style="font-size:12px;color:#f87171">❌ ' + esc(r?.error || "Konnte TV-Code nicht erstellen.") + '</div>');
               return;
             }
             const formatted = String(r.code).replace(/^(\\d{3})(\\d{3})$/, "$1 $2");
             const expAt = Number(r.expiresAt || (Date.now() + 180000));
-            liveBox.innerHTML =
-              '<div style="margin-top:8px;padding:12px;border-radius:10px;background:rgba(6,10,20,0.88);border:1px solid rgba(52,211,153,0.45);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center">' +
+            tpMountSafeTemplateClient(liveBox, '<div style="margin-top:8px;padding:12px;border-radius:10px;background:rgba(6,10,20,0.88);border:1px solid rgba(52,211,153,0.45);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center">' +
                 '<div class="tv-pair-code-display">' + esc(formatted) + '</div>' +
                 '<div id="tvPairStatusText" style="font-size:12px;color:#cbd5e1">⏳ Warte auf Freigabe vom Handy (<span id="tvPairCountdownSec">180</span>s)...</div>' +
-              '</div>';
+              '</div>');
             activeTvPairCountdownTimer = setInterval(() => {
               if (mySeq !== tvPairRunSeq) { stopTvPairPollClient(); return; }
               if (typeof document !== "undefined" && document.hidden) return;
@@ -8110,7 +8103,7 @@
                     updateSyncBadge();
                     onTelePortAuthChanged();
                     const m = document.getElementById("modalRoot");
-                    if (m) m.innerHTML = "";
+                    if (m) tpClearElClient(m);
                     showHudToast("✅ Fernseher erfolgreich angemeldet!");
                     loadDiscover(state.type, state.genreId, state.mode, state.sort);
                     return;
@@ -8132,7 +8125,7 @@
           } catch (err) {
             if (mySeq !== tvPairRunSeq) return;
             const liveBox = document.getElementById("tvPairChallengeBox");
-            if (liveBox) liveBox.innerHTML = '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>';
+            if (liveBox) tpMountSafeTemplateClient(liveBox, '<div style="font-size:12px;color:#f87171">❌ ' + esc(err?.message || "Fehler") + '</div>');
           }
         }
 
@@ -8582,7 +8575,7 @@
                     if (typeof f.showUnreleased === "boolean") state.settings.showUnreleased = f.showUnreleased;
                     const filterMount = document.getElementById("floatingFilterMount");
                     if (filterMount && typeof buildFloatingFilterBarHtml === "function") {
-                      filterMount.innerHTML = buildFloatingFilterBarHtml();
+                      tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
                     }
                   }
                   if (filtersChanged && typeof clearClientMediaCaches === "function") clearClientMediaCaches();
@@ -9500,7 +9493,7 @@
           if (!phoneControllingTvId) {
             if (dock) {
               dock.classList.remove("is-visible");
-              dock.innerHTML = "";
+              tpClearElClient(dock);
               if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
                 invalidateSpatialVisibleFocusablesCache();
               }
@@ -9517,17 +9510,15 @@
           const dotCls = phoneTransportMode === "p2p" ? "" : (phoneTransportMode === "relay" ? " is-relay" : " is-connecting");
           const modeTxt = phoneTransportMode === "p2p" ? "P2P" : (phoneTransportMode === "relay" ? "Sync" : "…");
           if (sofaDockCollapsed) {
-            dock.innerHTML =
-              '<button type="button" class="tv-sofa-btn" onclick="toggleSofaDockCollapsedClient()" title="TV-Fernbedienung ausklappen">' +
+            tpMountSafeTemplateClient(dock, '<button type="button" class="tv-sofa-btn" onclick="toggleSofaDockCollapsedClient()" title="TV-Fernbedienung ausklappen">' +
                 '<span class="tv-sync-dot' + dotCls + '"></span> 📺 ' + esc(phoneControllingTvLabel) + ' ▲' +
-              '</button>';
+              '</button>');
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
               invalidateSpatialVisibleFocusablesCache();
             }
             return;
           }
-          dock.innerHTML =
-            '<div class="tv-sofa-meta">' +
+          tpMountSafeTemplateClient(dock, '<div class="tv-sofa-meta">' +
               '<span class="tv-sync-dot' + dotCls + '"></span>' +
               '<span>📺 ' + esc(phoneControllingTvLabel) + ' <small style="opacity:0.7">(' + modeTxt + ')</small></span>' +
             '</div>' +
@@ -9537,7 +9528,7 @@
               '<button type="button" class="tv-sofa-btn" onclick="sendSofaRemoteCommandClient(\\'search\\')" title="Suche öffnen">🔍</button>' +
               '<button type="button" class="tv-sofa-btn" onclick="toggleSofaDockCollapsedClient()" title="Dock minimieren">▼</button>' +
               '<button type="button" class="tv-sofa-btn is-danger" onclick="stopPhoneTvControlClient(false)" title="TV-Steuerung trennen">✖</button>' +
-            '</div>';
+            '</div>');
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -9709,7 +9700,7 @@
               } else if (typeof closeCustomDialog === "function") {
                 closeCustomDialog(null);
               } else {
-                dialogRoot.innerHTML = "";
+                tpClearElClient(dialogRoot);
               }
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
@@ -9720,7 +9711,7 @@
               if (typeof closePageJumpModalClient === "function") {
                 closePageJumpModalClient();
               } else {
-                pageJumpRoot.innerHTML = "";
+                tpClearElClient(pageJumpRoot);
               }
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
@@ -9829,20 +9820,20 @@
             const lbRoot = document.getElementById("lightboxRoot");
             if (lbRoot && lbRoot.firstElementChild) {
               if (typeof closeLightbox === "function") closeLightbox();
-              else lbRoot.innerHTML = "";
+              else tpClearElClient(lbRoot);
               return markHandled();
             }
             const spotlight = document.getElementById("personSpotlightOverlayRoot");
             if (spotlight && spotlight.firstElementChild) {
               if (typeof closePersonSpotlightOverlayClient === "function") closePersonSpotlightOverlayClient();
-              else spotlight.innerHTML = "";
+              else tpClearElClient(spotlight);
               return markHandled();
             }
             const subModalRoot = document.getElementById("subModalOverlayRoot");
             if (subModalRoot && subModalRoot.firstElementChild) {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
               if (typeof closeSubModalOverlayClient === "function") closeSubModalOverlayClient();
-              else subModalRoot.innerHTML = "";
+              else tpClearElClient(subModalRoot);
               return markHandled();
             }
             const openDescBox = document.querySelector(".expandable-desc-box.is-expanded");
@@ -9905,7 +9896,7 @@
               if (typeof stopBotCodePollClient === "function") stopBotCodePollClient();
               stopTvPairPollClient();
               if (typeof closeDetailModal === "function") closeDetailModal();
-              else mRoot.innerHTML = "";
+              else tpClearElClient(mRoot);
               return markHandled();
             }
 

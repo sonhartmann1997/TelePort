@@ -65,11 +65,11 @@
           stopBotCodePollClient();
         }
         const m = document.getElementById("modalRoot");
-        if (m) m.innerHTML = "";
+        if (m) tpClearElClient(m);
         const spotRoot = document.getElementById("personSpotlightOverlayRoot");
-        if (spotRoot) spotRoot.innerHTML = "";
+        if (spotRoot) tpClearElClient(spotRoot);
         const subRoot = document.getElementById("subModalOverlayRoot");
-        if (subRoot) subRoot.innerHTML = "";
+        if (subRoot) tpClearElClient(subRoot);
         if (state) state.activeDetails = null;
         if (typeof activeSeasonCacheEpisodes !== "undefined") activeSeasonCacheEpisodes = [];
         if (typeof activeSeasonCacheSeriesId !== "undefined") activeSeasonCacheSeriesId = null;
@@ -221,7 +221,7 @@
       }
 
       function switchType(t) {
-        if (document.getElementById("modalRoot")?.innerHTML) {
+        if (document.getElementById("modalRoot")?.childNodes?.length) {
           closeDetailModal();
         }
         if (state.type === t && !state.isSearchMode && state.currentView === "discover" && !state.currentCompanyId && state.genreId === "all") return;
@@ -512,7 +512,7 @@
             filterMount.contains(currentSpatialEl)
           );
           const prevSelectClass = focusedInFilterMount && currentSpatialEl.classList?.contains("new-filter-select");
-          filterMount.innerHTML = buildFloatingFilterBarHtml();
+          tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -1771,7 +1771,7 @@
           const prevChipIdx = focusedInFilterMount
             ? Array.from(filterMount.querySelectorAll("button, .btn, .f-pill, select")).indexOf(currentSpatialEl)
             : -1;
-          filterMount.innerHTML = buildFloatingFilterBarHtml();
+          tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2038,7 +2038,7 @@
       function toggleSearchFilterCollapse() {
         state.filtersCollapsedInSearch = !state.filtersCollapsedInSearch;
         const filterMount = document.getElementById("floatingFilterMount");
-        if (filterMount) filterMount.innerHTML = buildFloatingFilterBarHtml();
+        if (filterMount) tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
       }
 
       let triggerRandomInFlight = false;
@@ -2297,7 +2297,7 @@
             state.heroSlides = [];
             if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
             if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-            root.innerHTML = '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button type="button" class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>';
+            tpMountSafeTemplateClient(root, '<div class="section">' + buildFloatingFilterBarHtml() + '<div class="panel-box"><div class="section-title">⚠️ Alle ' + res.rawCount + ' Treffer wurden durch deine aktiven Filter ausgeblendet</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\',true,false)">🔓 Filter hier temporär deaktivieren</button><button type="button" class="btn" onclick="setDirectFilter(\\'reset_all\\',\\'\\',\\'neutral\\')">🗑️ Alle Filter zurücksetzen</button></div></div></div>');
             if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -2380,7 +2380,7 @@
         } else if (!isInstantFromCache) {
           const existingGrid = document.getElementById("resultsGridContainer");
           if (existingGrid) {
-            existingGrid.innerHTML = buildSkeletonCardsHtml();
+            tpMountSafeTemplateClient(existingGrid, buildSkeletonCardsHtml());
           }
           setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + (pageNum > 1 ? (" (Seite " + pageNum + ")") : "") + "...");
         }
@@ -2469,7 +2469,7 @@
           state.heroSlides = [];
           if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
           if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbDiscover ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          tpMountSafeTemplateClient(root, '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler beim Laden</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbDiscover ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){loadDiscover(\\''+escJs(type)+'\\',\\''+escJs(genreId)+'\\',\\''+escJs(mode)+'\\',\\''+escJs(sort)+'\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>');
           if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -2523,7 +2523,7 @@
           topHdr.classList.remove("mobile-search-expanded");
         }
         closeAutocomplete();
-        if (document.getElementById("modalRoot")?.innerHTML) {
+        if (document.getElementById("modalRoot")?.childNodes?.length) {
           closeDetailModal();
         }
         const pageNum = Math.max(1, Number(targetPage) || 1);
@@ -2617,7 +2617,7 @@
             state.heroSlides = [];
             if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
             if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-            root.innerHTML = '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button type="button" class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>';
+            tpMountSafeTemplateClient(root, '<div class="section"><div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div><div class="panel-box"><div class="section-title">⚠️ Keine Treffer wegen aktiver Filter (' + res.filteredOutCount + ' ausgeblendet)</div><button type="button" class="btn red" onclick="runSearch(true)">🔓 Filter temporär deaktivieren (Alle ' + res.filteredOutCount + ' zeigen)</button></div></div>');
             if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -2732,7 +2732,7 @@
           if (!isInstantSearchCache) {
             const existingGrid = document.getElementById("resultsGridContainer");
             if (existingGrid) {
-              existingGrid.innerHTML = buildSkeletonCardsHtml();
+              tpMountSafeTemplateClient(existingGrid, buildSkeletonCardsHtml());
             }
             setBusyState(true, '🔍 Suche nach "' + q + '"' + (pageNum > 1 ? (' (Seite ' + pageNum + ')') : '') + '...');
             showedSearchBusy = true;
@@ -2783,7 +2783,7 @@
           state.heroSlides = [];
           if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
           if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-          root.innerHTML = '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler bei der Suche</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="runSearch(false,\\'' + escJs(q) + '\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbSearch ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){runSearch(false,\\'' + escJs(q) + '\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>';
+          tpMountSafeTemplateClient(root, '<div class="section"><div class="panel-box"><div class="section-title">⚠️ Fehler bei der Suche</div><p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + esc(err.message) + '</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn red" onclick="runSearch(false,\\'' + escJs(q) + '\\')">🔄 Erneut versuchen</button>' + (!hasLocalTmdbSearch ? '<button type="button" class="btn green" onclick="openLocalTmdbFallbackModalClient({reason:\\'' + (isMissingTmdbErr ? 'server_missing' : 'offline') + '\\',onSaved:function(){runSearch(false,\\'' + escJs(q) + '\\');}})">🔑 Lokalen TMDB-Fallback einrichten</button>' : '') + '</div></div></div>');
           if (typeof syncHeroExpandedBodyClass === "function") syncHeroExpandedBodyClass();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -2947,13 +2947,13 @@
         state.loadingMore = true;
         const statusLbl = document.getElementById("infiniteScrollStatusLabel");
         if (statusLbl) {
-          statusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade Seite ' + nextPage + ' von ' + Math.max(nextPage, Number(state.totalPages) || 1) + ' automatisch nach…</span>';
+          tpMountSafeTemplateClient(statusLbl, '<span class="ui-inline">' + uiIcoClient("clock", "ui-ico-xs") + 'Lade Seite ' + nextPage + ' von ' + Math.max(nextPage, Number(state.totalPages) || 1) + ' automatisch nach…</span>');
         }
         const gridEl = document.getElementById("resultsGridContainer");
         if (gridEl && !isAutoScroll) {
           const loadWrap = gridEl.querySelector(".load-more-wrap");
-          if (loadWrap) {
-            loadWrap.insertAdjacentHTML("beforebegin", buildSkeletonCardsHtml(6));
+          if (loadWrap && loadWrap.parentNode) {
+            loadWrap.parentNode.insertBefore(tpBuildSafeFragmentFromTrustedTemplateClient(buildSkeletonCardsHtml(6)), loadWrap);
           }
         }
         if (!isAutoScroll) {
@@ -3088,10 +3088,10 @@
             })).join("");
 
             const sentinelWrap = document.getElementById("infiniteScrollSentinel") || liveGridEl.querySelector(".load-more-wrap");
-            if (sentinelWrap && appendedHtml) {
-              sentinelWrap.insertAdjacentHTML("beforebegin", appendedHtml);
+            if (sentinelWrap && sentinelWrap.parentNode && appendedHtml) {
+              sentinelWrap.parentNode.insertBefore(tpBuildSafeFragmentFromTrustedTemplateClient(appendedHtml), sentinelWrap);
             } else if (appendedHtml) {
-              liveGridEl.insertAdjacentHTML("beforeend", appendedHtml);
+              tpAppendSafeTemplateClient(liveGridEl, appendedHtml);
             }
 
             // Treffer-Zähler im Sektions-Header aktualisieren
@@ -3108,16 +3108,16 @@
             const nextStatusLbl = document.getElementById("infiniteScrollStatusLabel");
             if (nextStatusLbl) {
               if (state.hasMorePages) {
-                nextStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + state.page + ' von ' + state.totalPages + ' geladen</span>';
+                tpMountSafeTemplateClient(nextStatusLbl, '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + state.page + ' von ' + state.totalPages + ' geladen</span>');
               } else {
-                nextStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-xs") + 'Alle verfügbaren Treffer bis Seite ' + state.page + ' geladen</span>';
+                tpMountSafeTemplateClient(nextStatusLbl, '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-xs") + 'Alle verfügbaren Treffer bis Seite ' + state.page + ' geladen</span>');
               }
             }
             const manualMoreBtn = document.getElementById("manualLoadMoreBtn");
             if (manualMoreBtn) {
               if (state.hasMorePages && state.page < state.totalPages) {
                 manualMoreBtn.style.display = "inline-flex";
-                manualMoreBtn.innerHTML = uiIcoClient("plus", "ui-ico-xs") + "Seite " + (state.page + 1) + " laden";
+                tpMountSafeTemplateClient(manualMoreBtn, uiIcoClient("plus", "ui-ico-xs") + "Seite " + (state.page + 1) + " laden");
               } else {
                 const wasFocusedMore = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl === manualMoreBtn);
                 manualMoreBtn.style.display = "none";
@@ -3140,7 +3140,7 @@
             }
             const bottomPill = document.getElementById("bottomPageCounterPill");
             if (bottomPill) {
-              bottomPill.innerHTML = uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + (state.visibleCatalogPage || state.page) + " / " + state.totalPages + ") ▾";
+              tpMountSafeTemplateClient(bottomPill, uiIcoClient("target", "ui-ico-xs") + "Seite wählen (" + (state.visibleCatalogPage || state.page) + " / " + state.totalPages + ") ▾");
             }
 
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
@@ -3167,7 +3167,7 @@
             if (errStatusLbl) {
               const curMax = Math.max(1, Number(state.page) || 1);
               const totP = Math.max(curMax, Number(state.totalPages) || 1);
-              errStatusLbl.innerHTML = '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + curMax + ' von ' + totP + ' geladen · Nachladen fehlgeschlagen</span>';
+              tpMountSafeTemplateClient(errStatusLbl, '<span class="ui-inline">' + uiIcoClient("file", "ui-ico-xs") + 'Seite ' + curMax + ' von ' + totP + ' geladen · Nachladen fehlgeschlagen</span>');
             }
             showHudToast("⚠️ Weitere Ergebnisse konnten nicht geladen werden.");
           }
@@ -3518,7 +3518,7 @@
           }
         }
         const fm = document.getElementById("floatingFilterMount");
-        if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
+        if (fm) tpMountSafeTemplateClient(fm, buildFloatingFilterBarHtml());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3548,7 +3548,7 @@
         );
         state.worldsTrayTab = (tab === "collections" || tab === "themes") ? tab : "universes";
         const fm = document.getElementById("floatingFilterMount");
-        if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
+        if (fm) tpMountSafeTemplateClient(fm, buildFloatingFilterBarHtml());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3647,7 +3647,7 @@
         const prevCardName = hadSpatialInGrid
           ? String(currentSpatialEl.querySelector?.(".world-portal-name")?.textContent || "").trim()
           : "";
-        gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
+        tpMountSafeTemplateClient(gridEl, buildWorldsPortalCardsOnlyHtml());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3740,7 +3740,7 @@
         const clearBtn = document.getElementById("worldsSearchClearBtn");
         if (clearBtn) clearBtn.style.display = "none";
         const gridEl = document.getElementById("worldsPortalGridMount");
-        if (gridEl) gridEl.innerHTML = buildWorldsPortalCardsOnlyHtml();
+        if (gridEl) tpMountSafeTemplateClient(gridEl, buildWorldsPortalCardsOnlyHtml());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -4022,7 +4022,7 @@
           '</div>';
         }
 
-        root.innerHTML = heroSectionHtml +
+        tpMountSafeTemplateClient(root, heroSectionHtml +
           '<div class="section">' +
             '<div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div>' +
             recentStripMountHtml +
@@ -4066,7 +4066,7 @@
                 '</div>' +
               '</div>';
             })()) + '</div>' +
-          '</div>';
+          '</div>');
 
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -4117,7 +4117,7 @@
         const q = inp ? inp.value : "";
         const cols = (clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols)) ? clientFranchisesHubCache.cols : (FEATURED_COLLECTIONS_CLIENT || []);
         const grid = document.getElementById("colHubGrid");
-        if (grid) grid.innerHTML = buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre, q);
+        if (grid) tpMountSafeTemplateClient(grid, buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre, q));
         document.querySelectorAll("#colGenreFilterRow .btn").forEach(b => {
           const isMatch = String(b.dataset.genre || "all") === state.franchiseColGenre;
           b.classList.toggle("active", isMatch);
@@ -4134,7 +4134,7 @@
       function onColHubSearchInputClient(val) {
         const cols = (clientFranchisesHubCache && Array.isArray(clientFranchisesHubCache.cols)) ? clientFranchisesHubCache.cols : (FEATURED_COLLECTIONS_CLIENT || []);
         const grid = document.getElementById("colHubGrid");
-        if (grid) grid.innerHTML = buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre || "all", val);
+        if (grid) tpMountSafeTemplateClient(grid, buildFranchiseColCardsHtmlClient(cols, state.franchiseColGenre || "all", val));
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
           if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
@@ -4209,7 +4209,7 @@
               '<div style="font-size:11.5px;color:var(--muted);line-height:1.45">' + esc(u.description || '') + '</div>' +
             '</div>';
 
-          root.innerHTML = '<div class="section">' +
+          tpMountSafeTemplateClient(root, '<div class="section">' +
             '<div class="section-title tp-view-header">' +
               '<span class="tp-view-header-title"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span>Welten, Themen &amp; Filmreihen entdecken</span></span>' +
               '<div class="tp-view-header-actions">' +
@@ -4242,7 +4242,7 @@
                 onlyUnis.map(u => renderWorldCard(u, "Universum")).join("") +
               '</div>'
             )) +
-          '</div>';
+          '</div>');
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -4278,14 +4278,14 @@
           if (!grid) return;
           const list = r?.results || [];
           if (list.length === 0) {
-            grid.innerHTML = '<div class="panel-box">Keine Filmreihen zu "' + esc(q) + '" gefunden.</div>';
+            tpMountSafeTemplateClient(grid, '<div class="panel-box">Keine Filmreihen zu "' + esc(q) + '" gefunden.</div>');
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
             return;
           }
-          grid.innerHTML = list
+          tpMountSafeTemplateClient(grid, list
             .filter(c => c && Number.isFinite(Number(c.id)) && Number(c.id) > 0)
             .map(c => '<button type="button" class="btn" style="padding:9px 12px;font-size:12.5px" onclick="openCollectionView(' + Number(c.id) + ')">🍿 ' + esc(c.name) + '</button>')
-            .join("");
+            .join(""));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           const firstColBtn = grid.querySelector(".btn");
           if (firstColBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
@@ -4937,7 +4937,7 @@
         const lbl = closeBtn.querySelector("span");
         if (!lbl) return;
         if (secondsLeft > 0) {
-          lbl.innerHTML = 'Schließen <span class="cinema-end-countdown-num">(' + secondsLeft + 's)</span>';
+          tpMountSafeTemplateClient(lbl, 'Schließen <span class="cinema-end-countdown-num">(' + secondsLeft + 's)</span>');
         } else {
           lbl.textContent = "Schließen";
         }
@@ -5255,21 +5255,21 @@
         if (isSeedOnly) {
           if (trBtn) {
             trBtn.classList.remove("is-trailer-unavailable");
-            trBtn.innerHTML = filmIco + "Trailer";
+            tpMountSafeTemplateClient(trBtn, filmIco + "Trailer");
           }
           if (isPrimaryTrailerBtn && primaryBtn) {
             primaryBtn.classList.remove("is-trailer-unavailable");
-            primaryBtn.innerHTML = playIco + "Trailer";
+            tpMountSafeTemplateClient(primaryBtn, playIco + "Trailer");
           }
           if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
             stickyPrimaryBtn.classList.remove("is-trailer-unavailable");
-            stickyPrimaryBtn.innerHTML = playIco + "Trailer";
+            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + "Trailer");
           }
           return;
         }
         if (trBtn) {
           trBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          trBtn.innerHTML = hasTrailer ? (filmIco + "Trailer") : (searchIco + "Trailer suchen");
+          tpMountSafeTemplateClient(trBtn, hasTrailer ? (filmIco + "Trailer") : (searchIco + "Trailer suchen"));
           trBtn.setAttribute(
             "title",
             hasTrailer
@@ -5279,7 +5279,7 @@
         }
         if (isPrimaryTrailerBtn && primaryBtn) {
           primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          primaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen");
+          tpMountSafeTemplateClient(primaryBtn, hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen"));
           primaryBtn.setAttribute(
             "title",
             hasTrailer
@@ -5289,7 +5289,7 @@
         }
         if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
           stickyPrimaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          stickyPrimaryBtn.innerHTML = hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen");
+          tpMountSafeTemplateClient(stickyPrimaryBtn, hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen"));
           stickyPrimaryBtn.setAttribute(
             "title",
             hasTrailer
@@ -5329,7 +5329,7 @@
         const layer = document.getElementById("detailBgVideoLayer");
         if (layer) {
           layer.classList.remove("is-playing", "is-concealing");
-          layer.innerHTML = "";
+          tpClearElClient(layer);
         }
         const dock = document.getElementById("detailCinemaPlayerDock");
         if (dock) {
@@ -5368,7 +5368,7 @@
         const holdMs = Math.max(260, Number(opts && opts.durationMs) || 680);
         badge.className = "detail-seek-ripple-badge is-" + (zone === "left" || zone === "right" ? zone : "center") + (isHtmlIcon ? " is-icon-circle" : "");
         if (isHtmlIcon) {
-          badge.innerHTML = text;
+          tpMountSafeTemplateClient(badge, text);
         } else {
           badge.textContent = text;
         }
@@ -5571,7 +5571,7 @@
           const nextPlayKey = detailBgTeaserEnded ? "replay" : (detailBgTeaserPaused ? "play" : "pause");
           if (playBtn.getAttribute("data-icon-state") !== nextPlayKey) {
             playBtn.setAttribute("data-icon-state", nextPlayKey);
-            playBtn.innerHTML = CINEMA_ICONS_CLIENT[nextPlayKey];
+            tpMountSafeTemplateClient(playBtn, CINEMA_ICONS_CLIENT[nextPlayKey]);
           }
           if (detailBgTeaserEnded) {
             playBtn.title = "Trailer erneut abspielen";
@@ -5591,7 +5591,7 @@
           const miniPctVal = (detailBgTeaserMuted || curVol <= 0) ? "Aus" : (curVol + "%");
           if (muteBtn.getAttribute("data-icon-state") !== nextVolKey) {
             muteBtn.setAttribute("data-icon-state", nextVolKey);
-            muteBtn.innerHTML = CINEMA_ICONS_CLIENT[nextVolKey] + '<span id="detailCinemaVolMiniPct" class="cinema-vol-mini-pct">' + miniPctVal + '</span>';
+            tpMountSafeTemplateClient(muteBtn, CINEMA_ICONS_CLIENT[nextVolKey] + '<span id="detailCinemaVolMiniPct" class="cinema-vol-mini-pct">' + miniPctVal + '</span>');
           }
           muteBtn.title = (detailBgTeaserMuted ? "Ton einschalten (Enter / M)" : "Ton stummschalten (Enter / M)") + " · Lautstärke: ↑ / ↓";
         }
@@ -5630,7 +5630,7 @@
             const clipLabel = ((detailBgTeaserCandidateIdx % totalClips) + 1) + "/" + totalClips;
             if (nextClipBtn.getAttribute("data-clip-label") !== clipLabel) {
               nextClipBtn.setAttribute("data-clip-label", clipLabel);
-              nextClipBtn.innerHTML = CINEMA_ICONS_CLIENT.nextClip + "<span>" + clipLabel + "</span>";
+              tpMountSafeTemplateClient(nextClipBtn, CINEMA_ICONS_CLIENT.nextClip + "<span>" + clipLabel + "</span>");
             }
             const curMeta = getTrailerCandidateMetaClient(detailBgTeaserActiveKey);
             const metaNote = (curMeta.lang ? curMeta.lang.toUpperCase() : "") + (curMeta.name ? (" · " + curMeta.name) : "");
@@ -5649,7 +5649,7 @@
           const nextModeKey = isForeground ? "close" : "open";
           if (modeBtn.getAttribute("data-mode-state") !== nextModeKey) {
             modeBtn.setAttribute("data-mode-state", nextModeKey);
-            modeBtn.innerHTML = isForeground ? (CINEMA_ICONS_CLIENT.close + "<span>Schließen</span>") : "<span>⛶ Kino</span>";
+            tpMountSafeTemplateClient(modeBtn, isForeground ? (CINEMA_ICONS_CLIENT.close + "<span>Schließen</span>") : "<span>⛶ Kino</span>");
           }
           modeBtn.title = isForeground ? "Trailer beenden & Filminfos wieder einblenden (Esc)" : "Alle Elemente ausblenden & Trailer in den Vordergrund holen";
         }
@@ -5720,7 +5720,7 @@
         const layer = document.getElementById("detailBgVideoLayer");
         if (layer) {
           layer.classList.remove("is-playing", "is-concealing");
-          layer.innerHTML = "";
+          tpClearElClient(layer);
         }
         const dock = document.getElementById("detailCinemaPlayerDock");
         if (dock && !preserveForeground) {
@@ -5842,7 +5842,7 @@
 
         // WICHTIG: Immer mit autoplay=1&mute=1 starten (100% Autoplay-Erlaubnis auf iOS/Android/Telegram WebView) und Ton sofort per JS-API zuschalten!
         const embedSrc = buildTrailerEmbedUrlClient(cleanKey, safeStartSec, detailBgTeaserCcMode, 2);
-        layer.innerHTML = '<iframe id="detailBgVideoIframe" class="detail-bg-video-frame" src="' + esc(embedSrc) + '" onload="onDetailBgYoutubeIframeLoadClient()" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1" tabindex="-1" aria-hidden="true"></iframe>';
+        tpMountSafeTemplateClient(layer, '<iframe id="detailBgVideoIframe" class="detail-bg-video-frame" src="' + esc(embedSrc) + '" onload="onDetailBgYoutubeIframeLoadClient()" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1" tabindex="-1" aria-hidden="true"></iframe>');
 
         if (stageEl) {
           stageEl.classList.remove("is-cinema-paused", "is-cinema-ended");
@@ -6119,7 +6119,7 @@
           if (typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient()) return;
           const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
           if (!modalBackdrop || modalBackdrop.scrollTop > 260) return;
-          if (document.getElementById("personSpotlightOverlayRoot")?.innerHTML) return;
+          if (document.getElementById("personSpotlightOverlayRoot")?.childNodes?.length) return;
           if (typeof trailerPreviewEnabled !== "undefined" && !trailerPreviewEnabled) return;
           if (typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient()) return;
           mountDetailTrailerCandidateAtIndexClient(0, false, 0);
@@ -6700,7 +6700,7 @@
           });
           const moreBtnReset = document.getElementById("modalMoreActionsBtn");
           if (moreBtnReset && moreBtnReset.getAttribute("aria-expanded") === "true") {
-            moreBtnReset.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            tpMountSafeTemplateClient(moreBtnReset, '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr');
             moreBtnReset.setAttribute("aria-expanded", "false");
           }
           if (typeof modalDeliveryConfigExpanded !== "undefined" && modalDeliveryConfigExpanded) {
@@ -6855,7 +6855,7 @@
           currentSpatialEl &&
           root.contains(currentSpatialEl)
         );
-        if (root) root.innerHTML = "";
+        if (root) tpClearElClient(root);
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -6930,10 +6930,9 @@
         if (filterBarEl) {
           if (movieItems.length > 0 && seriesItems.length > 0) {
             filterBarEl.style.display = "inline-flex";
-            filterBarEl.innerHTML =
-              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'all' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 'all' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'all\\')">Alle (' + allItems.length + ')</button>' +
+            tpMountSafeTemplateClient(filterBarEl, '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'all' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 'all' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'all\\')">Alle (' + allItems.length + ')</button>' +
               '<button type="button" class="btn ' + (activePersonSpotlightFilter === 'm' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 'm' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'m\\')">🎬 Filme (' + movieItems.length + ')</button>' +
-              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 's' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 's' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'s\\')">📺 Serien (' + seriesItems.length + ')</button>';
+              '<button type="button" class="btn ' + (activePersonSpotlightFilter === 's' ? 'blue' : '') + '" aria-pressed="' + (activePersonSpotlightFilter === 's' ? 'true' : 'false') + '" style="padding:3px 9px;font-size:11px" onclick="renderPersonSpotlightGridCardsClient(\\'s\\')">📺 Serien (' + seriesItems.length + ')</button>');
           } else {
             filterBarEl.style.display = "none";
           }
@@ -6952,7 +6951,7 @@
         const allowAutoSpotlightFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
 
         if (filtered.length === 0) {
-          gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted);padding:10px 2px">Keine Titel in dieser Kategorie gefunden.</div>';
+          tpMountSafeTemplateClient(gridEl, '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted);padding:10px 2px">Keine Titel in dieser Kategorie gefunden.</div>');
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -6978,7 +6977,7 @@
           ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
           : "";
         const isCompactSpotlight = Boolean(document.body && document.body.getAttribute("data-device") === "tv") || (window.innerWidth || 1024) <= 640;
-        gridEl.innerHTML = filtered.slice(0, 24).map(it => {
+        tpMountSafeTemplateClient(gridEl, filtered.slice(0, 24).map(it => {
           const tc = isSeriesItem(it) ? "s" : "m";
           const itemTitle = String(it.title || it.name || "Titel").trim();
           const isCur = Boolean(state.activeDetails && String(state.activeDetails.id) === String(it.id) && activeDetailTypeCode === tc);
@@ -6999,7 +6998,7 @@
               '<div class="detail-sim-sub">' + esc(subLine) + '</div>' +
             '</div>' +
           '</div>';
-        }).join("");
+        }).join(""));
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7078,7 +7077,7 @@
         activePersonSpotlightItemsCache = [];
         activePersonSpotlightFilter = "all";
 
-        root.innerHTML = '<div class="person-spotlight-backdrop" onclick="if(event.target===this)closePersonSpotlightOverlayClient(event)">' +
+        tpMountSafeTemplateClient(root, '<div class="person-spotlight-backdrop" onclick="if(event.target===this)closePersonSpotlightOverlayClient(event)">' +
           '<div class="person-spotlight-card" role="dialog" aria-modal="true" aria-label="' + esc(cleanName) + '">' +
             '<div class="person-spotlight-header">' +
               '<div class="person-spotlight-profile">' +
@@ -7105,7 +7104,7 @@
               '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted);padding:12px 2px">⏳ Lade Filmografie aus dem Katalog...</div>' +
             '</div>' +
           '</div>' +
-        '</div>';
+        '</div>');
 
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -7299,7 +7298,7 @@
             return;
           }
           const gridEl = document.getElementById("personSpotlightGridEl");
-          if (gridEl) gridEl.innerHTML = '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted)">Titel konnten nicht geladen werden.</div>';
+          if (gridEl) tpMountSafeTemplateClient(gridEl, '<div style="grid-column:1 / -1;font-size:13px;color:var(--muted)">Titel konnten nicht geladen werden.</div>');
         }
       }
 
@@ -7437,7 +7436,7 @@
           if (wrap) wrap.style.display = "flex";
           const isCompactSim = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const simPosterSize = isCompactSim ? "w185" : "w342";
-          track.innerHTML = items.slice(0, 16).map(it => {
+          tpMountSafeTemplateClient(track, items.slice(0, 16).map(it => {
             const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s")
               ? "s"
               : ((it.media_type === "movie" || it.media_type === "m" || it.type === "m" || it.typeCode === "m") ? "m" : type);
@@ -7456,7 +7455,7 @@
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
               '</div>' +
             '</div>';
-          }).join("");
+          }).join(""));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(track);
@@ -7513,7 +7512,7 @@
           if (wrap) wrap.style.display = "flex";
           const isCompactCol = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const colPosterSize = isCompactCol ? "w185" : "w342";
-          track.innerHTML = items.map(it => {
+          tpMountSafeTemplateClient(track, items.map(it => {
             const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s") ? "s" : "m";
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const isCurPart = String(it.id) === String(currentMovieId);
@@ -7534,7 +7533,7 @@
                 '<div class="detail-sim-sub">' + esc(subParts) + '</div>' +
               '</div>' +
             '</div>';
-          }).join("");
+          }).join(""));
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           unlockCatalogCoversLoadingClient(false);
           observeLazyCoversInContainerClient(track);
@@ -7571,7 +7570,7 @@
         state.lastClosedDetailItem = null;
         const fm = document.getElementById("floatingFilterMount");
         const focusWasInFm = Boolean(fm && typeof currentSpatialEl !== "undefined" && currentSpatialEl && fm.contains(currentSpatialEl));
-        if (fm) fm.innerHTML = buildFloatingFilterBarHtml();
+        if (fm) tpMountSafeTemplateClient(fm, buildFloatingFilterBarHtml());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (focusWasInFm) {
           if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
@@ -9034,7 +9033,7 @@
         const embedUrl = d.trailers.embeds[activeKey] || d.trailers.embeds.youtube;
         const box = document.getElementById("trailerEmbedContainer");
         if (box) {
-          box.innerHTML = '<div class="embed-box"><iframe class="embed-frame" src="' + esc(embedUrl) + '" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1"></iframe></div>';
+          tpMountSafeTemplateClient(box, '<div class="embed-box"><iframe class="embed-frame" src="' + esc(embedUrl) + '" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1"></iframe></div>');
           return;
         }
         const activeIframe = document.getElementById("detailBgVideoIframe");
@@ -9149,9 +9148,9 @@
           }
         }
         if (btn) {
-          btn.innerHTML = willOpen
+          tpMountSafeTemplateClient(btn, willOpen
             ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>Weniger'
-            : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr';
+            : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr');
           btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -9446,7 +9445,7 @@
           const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
           if (manual900mEl && manual900mEl.style.display && manual900mEl.style.display !== "none") return;
           const modalRootEl = document.getElementById("modalRoot");
-          if (modalRootEl && modalRootEl.innerHTML.trim()) return;
+          if (modalRootEl && modalRootEl.childNodes.length > 0) return;
           if (isSlash && (state?.sidebarOpen || document.getElementById("filterSidebarDrawer")?.classList.contains("open"))) return;
           ev.preventDefault();
           if (typeof focusSearchWithoutScrollClient === "function") {

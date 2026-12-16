@@ -2137,8 +2137,7 @@
         if (triggerEl && typeof lastModalTriggerEl !== "undefined") {
           lastModalTriggerEl = triggerEl;
         }
-        modal.innerHTML =
-          '<div class="tp-overlay-backdrop" style="z-index:250" onclick="if(event.target===this)closeDetailModal()">' +
+        tpMountSafeTemplateClient(modal, '<div class="tp-overlay-backdrop" style="z-index:250" onclick="if(event.target===this)closeDetailModal()">' +
             '<div class="tp-overlay-card is-wide" role="dialog" aria-modal="true" aria-label="How-To: Telegram JSON-Backups über 200 MB">' +
               '<div class="tp-overlay-header is-top-aligned">' +
                 '<div class="tp-overlay-title-wrap">' +
@@ -2169,7 +2168,7 @@
                 '</div>' +
               '</div>' +
             '</div>' +
-          '</div>';
+          '</div>');
         const snippets = getHowToCliSnippetsClient();
         const jqEl = document.getElementById("howToJqCodeEl");
         const pyEl = document.getElementById("howToPyCodeEl");
@@ -2565,7 +2564,7 @@
         if (statusBanner) {
           statusBanner.style.display = "block";
           statusBanner.style.color = "#38bdf8";
-          statusBanner.innerHTML = "⏳ Prüfe Kanal-Lesbarkeit & Dry-Run Berechtigungen für <code>" + esc(parsed.channelId || rawInput) + "</code>...";
+          tpMountSafeTemplateClient(statusBanner, "⏳ Prüfe Kanal-Lesbarkeit & Dry-Run Berechtigungen für <code>" + esc(parsed.channelId || rawInput) + "</code>...");
         }
 
         try {
@@ -2607,7 +2606,7 @@
             if (statusBanner) {
               statusBanner.style.display = "block";
               statusBanner.style.color = "#34d399";
-              statusBanner.innerHTML = "✅ <b>" + esc(r.diagnosticSummary || ("Kanal " + r.channelId + " verifiziert & freigeschaltet!")) + "</b>";
+              tpMountSafeTemplateClient(statusBanner, "✅ <b>" + esc(r.diagnosticSummary || ("Kanal " + r.channelId + " verifiziert & freigeschaltet!")) + "</b>");
             }
             const fileInp = document.getElementById("backupJsonFileInputEl");
             if (fileInp) {
@@ -2621,7 +2620,7 @@
             if (statusBanner) {
               statusBanner.style.display = "block";
               statusBanner.style.color = "#f87171";
-              statusBanner.innerHTML = "<b>" + esc(authMsg) + "</b>";
+              tpMountSafeTemplateClient(statusBanner, "<b>" + esc(authMsg) + "</b>");
             }
             showHudToast(authMsg);
             renderBackupImportBoxDom();
@@ -2630,7 +2629,7 @@
             if (statusBanner) {
               statusBanner.style.display = "block";
               statusBanner.style.color = "#f87171";
-              statusBanner.innerHTML = "❌ <b>" + esc(r?.diagnosticSummary || r?.error || "Kanal nicht lesbar. Ist der Bot Admin im Kanal?") + "</b>";
+              tpMountSafeTemplateClient(statusBanner, "❌ <b>" + esc(r?.diagnosticSummary || r?.error || "Kanal nicht lesbar. Ist der Bot Admin im Kanal?") + "</b>");
             }
             showHudToast("❌ Kanal-Prüfung fehlgeschlagen: " + (r?.error || "Kein Zugriff"));
             renderBackupImportBoxDom();
@@ -2639,7 +2638,7 @@
           if (statusBanner) {
             statusBanner.style.display = "block";
             statusBanner.style.color = "#f87171";
-            statusBanner.innerHTML = "❌ Fehler bei der Kanal-Validierung: " + esc(err.message);
+            tpMountSafeTemplateClient(statusBanner, "❌ Fehler bei der Kanal-Validierung: " + esc(err.message));
           }
         } finally {
           verifyBackupChannelInFlight = false;
@@ -3534,9 +3533,35 @@
 
       async function buildEncryptedV1BatchRecordsClient(catalogMap, sourceGroupsMap, channelId, options = {}) {
         const tpCrypto = typeof window !== "undefined" ? window.TelePortCrypto : null;
-        if (!tpCrypto || typeof tpCrypto.encryptGcmEnvelope !== "function" || typeof tpCrypto.buildCatalogAad !== "function" || typeof tpCrypto.buildSourcesAad !== "function") {
-          throw new Error("window.TelePortCrypto.encryptGcmEnvelope ist nicht verfügbar.");
+        const encryptGcmV2Compat =
+          tpCrypto && typeof tpCrypto.encryptGcmV2 === "function"
+            ? (kb, plaintextStr, aad, bucket) => tpCrypto.encryptGcmV2(kb, plaintextStr, aad, bucket)
+            : (tpCrypto && typeof tpCrypto.encryptGcmV2Envelope === "function"
+                ? (kb, plaintextStr, aad, bucket) => tpCrypto.encryptGcmV2Envelope(plaintextStr, kb, aad, bucket)
+                : null);
+        if (
+          !tpCrypto ||
+          !encryptGcmV2Compat ||
+          typeof tpCrypto.buildCatalogAadV2 !== "function" ||
+          typeof tpCrypto.buildSourcesAadV2 !== "function"
+        ) {
+          throw new Error("window.TelePortCrypto.encryptGcmV2 / encryptGcmV2Envelope ist nicht verfügbar.");
         }
+        const rawExpectedRev = options.expectedCatalogRevisionId ?? options.expected_catalog_revision_id;
+        const rawTargetRev = options.revisionId ?? options.revision_id;
+        const catalogStatus =
+          (typeof window !== "undefined" && window.TelePortCatalog && typeof window.TelePortCatalog.getStatus === "function")
+            ? window.TelePortCatalog.getStatus()
+            : null;
+        const baseRevRaw = rawExpectedRev !== undefined
+          ? Number(rawExpectedRev)
+          : (rawTargetRev !== undefined ? Math.max(0, Number(rawTargetRev) - 1) : Number(catalogStatus?.last_revision_id || 0));
+        const expectedCatalogRevisionId = Number.isSafeInteger(baseRevRaw) && baseRevRaw >= 0 ? baseRevRaw : 0;
+        const targetRevisionId =
+          rawTargetRev !== undefined && Number.isSafeInteger(Number(rawTargetRev)) && Number(rawTargetRev) >= 1
+            ? Number(rawTargetRev)
+            : (expectedCatalogRevisionId + 1);
+        const catalogBucketSize = 1024;
         if (
           !(options.keyBytes && options.keyVersion) &&
           typeof window !== "undefined" &&
@@ -3583,7 +3608,7 @@
         const importedSeriesEpisodesMap = new Map();
         for (const sg of sourceGroupsMap.values()) {
           if (!sg || sg.media_type !== "tv") continue;
-          const sgMid = String(sg.media_id || ("tv_" + sg.tmdb_id)).trim();
+          const sgMid = String(sg.media_id || ("tv_" + sg.tmdb_id)).trim().replace(/^s_(\\d+)$/, "tv_$1");
           const sNum = Number(sg.season);
           const eNum = Number(sg.episode);
           if (!sgMid || !Number.isFinite(sNum) || sNum < 0 || !Number.isFinite(eNum) || eNum <= 0) continue;
@@ -3645,8 +3670,8 @@
           if (typeof options.shouldAbort === "function" && options.shouldAbort()) {
             throw new Error("ENCRYPT_PAUSED");
           }
-          const mediaId = String(cat.media_id);
           const isTv = cat.media_type === "tv";
+          const mediaId = String(cat.media_id || (isTv ? ("tv_" + Number(cat.tmdb_id)) : ("m_" + Number(cat.tmdb_id)))).trim().replace(/^s_(\\d+)$/, "tv_$1");
           const existingCatEntry =
             (typeof window !== "undefined" && window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function")
               ? (window.TelePortCatalog.getCatalogItem(mediaId) || (isTv ? window.TelePortCatalog.getCatalogItem("s_" + Number(cat.tmdb_id || 0)) : null))
@@ -3687,12 +3712,13 @@
             if (seasonCount > 0) catPayload.number_of_seasons = Math.max(Number(catPayload.number_of_seasons || 0), seasonCount);
             if (epCount > 0) catPayload.number_of_episodes = Math.max(Number(catPayload.number_of_episodes || 0), epCount);
           }
-          const aad = tpCrypto.buildCatalogAad(mediaId, keyVersion);
-          const encryptedMetaB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(catPayload), aad);
+          const aadV2 = tpCrypto.buildCatalogAadV2(mediaId, keyVersion, targetRevisionId);
+          const encryptedMetaB64u = await encryptGcmV2Compat(keyBytes, JSON.stringify(catPayload), aadV2, catalogBucketSize);
           catalogRecords.push({
             media_id: mediaId,
             tmdb_id: Number(cat.tmdb_id),
             media_type: isTv ? "tv" : "movie",
+            revision_id: targetRevisionId,
             key_version: keyVersion,
             is_deleted: 0,
             encrypted_meta_b64u: encryptedMetaB64u,
@@ -3761,14 +3787,15 @@
             }
           }
 
-          const mediaId = String(sg.media_id);
-          const aad = tpCrypto.buildSourcesAad(mediaId, manifest.season, manifest.episode, keyVersion);
-          const encryptedSourcesB64u = await tpCrypto.encryptGcmEnvelope(keyBytes, JSON.stringify(manifest), aad);
+          const mediaId = String(sg.media_id || (sg.media_type === "tv" ? ("tv_" + Number(sg.tmdb_id)) : ("m_" + Number(sg.tmdb_id)))).trim().replace(/^s_(\\d+)$/, "tv_$1");
+          const aadV2 = tpCrypto.buildSourcesAadV2(mediaId, manifest.season, manifest.episode, keyVersion, targetRevisionId);
+          const encryptedSourcesB64u = await encryptGcmV2Compat(keyBytes, JSON.stringify(manifest), aadV2, catalogBucketSize);
           sourceRecords.push({
             media_id: mediaId,
             tmdb_id: Number(sg.tmdb_id),
             season: manifest.season,
             episode: manifest.episode,
+            revision_id: targetRevisionId,
             key_version: keyVersion,
             is_deleted: 0,
             encrypted_sources_b64u: encryptedSourcesB64u,
@@ -3784,6 +3811,8 @@
         const storageChannelRecords = Array.from(storageChannelMap.values());
         return {
           keyVersion,
+          expectedCatalogRevisionId,
+          revisionId: targetRevisionId,
           normalizedChannelId: normChannelId,
           storageChannelRecord,
           storageChannelRecords,
@@ -3799,6 +3828,10 @@
         const maxBytes = Math.min(TP_V1_ADMIN_BATCH_MAX_BYTES, Math.max(16 * 1024, Number(options.maxBytes || TP_V1_ADMIN_BATCH_MAX_BYTES)));
         const maxItems = Math.min(35, Math.max(1, Number(options.maxItems || TP_V1_ADMIN_BATCH_MAX_ITEMS)));
         const keyVersion = Number(encryptedData.keyVersion || 1);
+        const expectedCatalogRevisionId =
+          Number.isSafeInteger(Number(encryptedData.expectedCatalogRevisionId)) && Number(encryptedData.expectedCatalogRevisionId) >= 0
+            ? Number(encryptedData.expectedCatalogRevisionId)
+            : Math.max(0, Number(encryptedData.revisionId || 1) - 1);
         const storageChannelsList = Array.isArray(encryptedData.storageChannelRecords) && encryptedData.storageChannelRecords.length > 0
           ? encryptedData.storageChannelRecords
           : (encryptedData.storageChannelRecord ? [encryptedData.storageChannelRecord] : []);
@@ -3810,6 +3843,7 @@
         let curBatch = {
           schema_version: 1,
           key_version: keyVersion,
+          expected_catalog_revision_id: expectedCatalogRevisionId,
           storage_channels: [],
           media_catalog: [],
           media_sources: [],
@@ -3838,6 +3872,7 @@
           curBatch = {
             schema_version: 1,
             key_version: keyVersion,
+            expected_catalog_revision_id: expectedCatalogRevisionId,
             storage_channels: [],
             media_catalog: [],
             media_sources: [],
@@ -3913,6 +3948,10 @@
         const activeChunksList = Array.isArray(encryptedData.activeStreamChunks) ? encryptedData.activeStreamChunks : [];
         const nowMs = Number(encryptedData.createdAt || Date.now());
         const keyVersion = Number(encryptedData.keyVersion || 1);
+        const targetRevisionId =
+          Number.isSafeInteger(Number(encryptedData.revisionId)) && Number(encryptedData.revisionId) >= 1
+            ? Number(encryptedData.revisionId)
+            : Math.max(1, Number(encryptedData.expectedCatalogRevisionId || 0) + 1);
 
         const statements = [];
         let maxObservedBytes = 0;
@@ -3952,9 +3991,7 @@
           recordStmt(chStmt, 9);
         }
 
-        let revSeq = 0;
-
-        const buildChunkedInserts = (prefixSql, suffixSql, colsPerRow, rows, tupleBuilder, advanceRevSeq = true) => {
+        const buildChunkedInserts = (prefixSql, suffixSql, colsPerRow, rows, tupleBuilder) => {
           const maxRowsByValCount = Math.max(1, Math.floor(maxValues / colsPerRow));
           let curTuples = [];
 
@@ -3966,8 +4003,7 @@
           };
 
           for (let i = 0; i < rows.length; i++) {
-            if (advanceRevSeq) revSeq++;
-            const tup = tupleBuilder(rows[i], revSeq);
+            const tup = tupleBuilder(rows[i]);
             const testSingle = prefixSql + tup + suffixSql;
             if (getUtf8ByteLengthClient(testSingle) > maxStmtBytes) {
               throw new Error("Einzelner SQL-Datensatz überschreitet 80 KB (" + getUtf8ByteLengthClient(testSingle) + " Bytes)!");
@@ -3988,17 +4024,16 @@
           " ON CONFLICT(media_id) DO UPDATE SET revision_id=excluded.revision_id,key_version=excluded.key_version,is_deleted=excluded.is_deleted,encrypted_meta_b64u=excluded.encrypted_meta_b64u,updated_at=excluded.updated_at;",
           8,
           catalogList,
-          (rec, seq) => "(" + [
+          (rec) => "(" + [
             escapeSqlLiteralClient(rec.media_id),
             escapeSqlLiteralClient(Number(rec.tmdb_id)),
             escapeSqlLiteralClient(rec.media_type),
-            "(SELECT COALESCE(catalog_revision_id,0) FROM system_meta WHERE id=1)+" + String(seq),
+            escapeSqlLiteralClient(Number(rec.revision_id || targetRevisionId)),
             escapeSqlLiteralClient(Number(rec.key_version)),
             escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
             escapeSqlLiteralClient(rec.encrypted_meta_b64u),
             escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
-          ].join(",") + ")",
-          true
+          ].join(",") + ")"
         );
 
         buildChunkedInserts(
@@ -4006,18 +4041,17 @@
           " ON CONFLICT(media_id,season,episode) DO UPDATE SET revision_id=excluded.revision_id,key_version=excluded.key_version,is_deleted=excluded.is_deleted,encrypted_sources_b64u=excluded.encrypted_sources_b64u,updated_at=excluded.updated_at;",
           9,
           sourcesList,
-          (rec, seq) => "(" + [
+          (rec) => "(" + [
             escapeSqlLiteralClient(rec.media_id),
             escapeSqlLiteralClient(Number(rec.tmdb_id)),
             escapeSqlLiteralClient(Number(rec.season || 0)),
             escapeSqlLiteralClient(Number(rec.episode || 0)),
-            "(SELECT COALESCE(catalog_revision_id,0) FROM system_meta WHERE id=1)+" + String(seq),
+            escapeSqlLiteralClient(Number(rec.revision_id || targetRevisionId)),
             escapeSqlLiteralClient(Number(rec.key_version)),
             escapeSqlLiteralClient(Number(rec.is_deleted || 0)),
             escapeSqlLiteralClient(rec.encrypted_sources_b64u),
             escapeSqlLiteralClient(Number(rec.updated_at || nowMs))
-          ].join(",") + ")",
-          true
+          ].join(",") + ")"
         );
 
         buildChunkedInserts(
@@ -4035,14 +4069,13 @@
             escapeSqlLiteralClient(Number(rec.byte_size || 0)),
             escapeSqlLiteralClient(String(rec.sha256 || "")),
             escapeSqlLiteralClient(Number(rec.created_at || nowMs))
-          ].join(",") + ")",
-          false
+          ].join(",") + ")"
         );
 
-        if (revSeq > 0) {
+        if (catalogList.length > 0 || sourcesList.length > 0) {
           const revUpdateStmt =
-            "UPDATE system_meta SET catalog_revision_id=COALESCE(catalog_revision_id,0)+" + String(revSeq) +
-            ",updated_at=" + String(nowMs) + " WHERE id=1;";
+            "UPDATE system_meta SET catalog_revision_id=CASE WHEN COALESCE(catalog_revision_id,0)<" + String(targetRevisionId) +
+            " THEN " + String(targetRevisionId) + " ELSE catalog_revision_id END,updated_at=" + String(nowMs) + " WHERE id=1;";
           recordStmt(revUpdateStmt, 2);
         }
 

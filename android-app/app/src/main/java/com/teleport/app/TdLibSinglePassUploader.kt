@@ -1671,16 +1671,33 @@ class TdLibSinglePassUploader(
             val rowMediaId = rowObj.optString("media_id", mediaId).trim().ifEmpty { mediaId }
             val rowSeason = rowObj.optInt("season", season).coerceAtLeast(0)
             val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
+            val rowRevId = rowObj.optLong("revision_id", 0L).coerceAtLeast(0L)
             val rowKv = rowObj.optInt("key_version", max(1, keystoreVault.getCurrentKeyVersion())).coerceAtLeast(1)
             val appKey = keystoreVault.getLiveAppKey(rowKv) ?: return
             try {
-                val aadPrimary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, rowKv)
+                val aadV2Primary = TeleportCrypto.buildMediaSourcesAadV2(rowMediaId, rowSeason, rowEpisode, rowKv, rowRevId)
+                val aadV1Primary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, rowKv)
                 val plain = try {
-                    TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadPrimary)
+                    TeleportCrypto.decryptGcmEnvelopeAuto(
+                        envelopeB64u = encB64u,
+                        masterKey = appKey,
+                        aadV2 = aadV2Primary,
+                        aadV1 = aadV1Primary,
+                        bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                        maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                    )
                 } catch (_e: Exception) {
                     if (rowMediaId != mediaId) {
-                        val aadAlt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, rowKv)
-                        TeleportCrypto.decryptGcmEnvelope(encB64u, appKey, aadAlt)
+                        val aadV2Alt = TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, rowKv, rowRevId)
+                        val aadV1Alt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, rowKv)
+                        TeleportCrypto.decryptGcmEnvelopeAuto(
+                            envelopeB64u = encB64u,
+                            masterKey = appKey,
+                            aadV2 = aadV2Alt,
+                            aadV1 = aadV1Alt,
+                            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                            maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+                        )
                     } else {
                         return
                     }
@@ -1999,30 +2016,37 @@ class TdLibSinglePassUploader(
             // 3. Build encrypted POST /api/v1/admin/batch request body (re-buildable for 409 retries)
             var activeClientBaseRevisionId = clientBaseRevisionId
             fun buildEncryptedBatchBodyBytes(kv: Int, appKey: ByteArray, baseRevId: Long): ByteArray {
-                val mediaSourcesAad = TeleportCrypto.buildMediaSourcesAad(
+                val expectedRev = baseRevId.coerceAtLeast(0L)
+                val nextRev = expectedRev + 1L
+                val mediaSourcesAadV2 = TeleportCrypto.buildMediaSourcesAadV2(
                     mediaId = checkpoint.mediaId,
                     season = checkpoint.season,
                     episode = checkpoint.episode,
-                    keyVersion = kv
+                    keyVersion = kv,
+                    revisionId = nextRev
                 )
-                val encryptedSourcesB64u = TeleportCrypto.encryptGcmEnvelope(
+                val encryptedSourcesB64u = TeleportCryptoV2.encryptGcmV2Envelope(
                     plaintextUtf8 = sourcesManifestPlainJson,
-                    masterKey = appKey,
-                    aad = mediaSourcesAad
+                    masterKey32 = appKey,
+                    aadUtf8 = mediaSourcesAadV2,
+                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG
                 )
-                val mediaCatalogAad = TeleportCrypto.buildMediaCatalogAad(
+                val mediaCatalogAadV2 = TeleportCrypto.buildMediaCatalogAadV2(
                     mediaId = checkpoint.mediaId,
-                    keyVersion = kv
+                    keyVersion = kv,
+                    revisionId = nextRev
                 )
-                val encryptedMetaB64u = TeleportCrypto.encryptGcmEnvelope(
+                val encryptedMetaB64u = TeleportCryptoV2.encryptGcmV2Envelope(
                     plaintextUtf8 = catalogPlainJson,
-                    masterKey = appKey,
-                    aad = mediaCatalogAad
+                    masterKey32 = appKey,
+                    aadUtf8 = mediaCatalogAadV2,
+                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG
                 )
                 val batchPayload = JSONObject().apply {
                     put("key_version", kv)
-                    if (baseRevId > 0L) {
-                        put("client_base_revision_id", baseRevId)
+                    put("expected_catalog_revision_id", expectedRev)
+                    if (expectedRev > 0L) {
+                        put("client_base_revision_id", expectedRev)
                     }
                     put("storage_channels", JSONArray().apply {
                         put(JSONObject().apply {

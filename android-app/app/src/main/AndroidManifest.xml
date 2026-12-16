@@ -55,7 +55,13 @@
             android:name=".PlayerActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="false"
+            android:process=":player"
             android:screenOrientation="sensorLandscape" />
+
+        <!-- Non-exported IPC Bridge (UID-checked + anonymous Pipe) for :player key handoff -->
+        <service
+            android:name=".PlaybackSessionBridgeService"
+            android:exported="false" />
 
         <!-- WorkManager SystemForegroundService declared with dataSync for Android 14/15 (API 34/35) -->
         <service

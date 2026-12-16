@@ -455,6 +455,54 @@ class TdLibManager private constructor(
         createAndBindTdClientLocked()
     }
 
+    /**
+     * Cleanly closes the active TDLib client and awaits `AuthorizationStateClosed` so the OS file
+     * lock on `noBackupFilesDir/tdlib_db` is released before handing off to / returning from the
+     * isolated `:player` process (never cloning `tdlib/`).
+     */
+    suspend fun suspendForProcessHandover(timeoutMs: Long = 5_000L): Boolean = clientMutex.withLock {
+        val current = tdClient
+        if (current == null) {
+            if (_authUiState.value !is AuthUiState.Closed) {
+                _authUiState.value = AuthUiState.Closed
+            }
+            return@withLock true
+        }
+        return@withLock try {
+            withTimeoutOrNull(timeoutMs) {
+                try {
+                    sendOnClientSuspend(current, TdApi.Close())
+                } catch (_e: Exception) {}
+                _authUiState.first { it is AuthUiState.Closed || it is AuthUiState.FatalError }
+                true
+            } ?: false
+        } finally {
+            tdClient = null
+            if (_authUiState.value !is AuthUiState.Closed) {
+                _authUiState.value = AuthUiState.Closed
+            }
+        }
+    }
+
+    /**
+     * Ensures TDLib is started and waits up to `timeoutMs` for `AuthUiState.Ready` (used by `:player`
+     * after taking over `tdlib_db` from the main process).
+     */
+    suspend fun ensureStartedAndAwaitReady(serverUrl: String? = null, timeoutMs: Long = 10_000L): Boolean {
+        ensureStarted(serverUrl)
+        if (_authUiState.value is AuthUiState.Ready) return true
+        val reached = withTimeoutOrNull(timeoutMs) {
+            _authUiState.first {
+                it is AuthUiState.Ready ||
+                    it is AuthUiState.WaitQrCode ||
+                    it is AuthUiState.WaitPhoneNumber ||
+                    it is AuthUiState.WaitingForApiCredentials ||
+                    it is AuthUiState.FatalError
+            }
+        }
+        return reached is AuthUiState.Ready
+    }
+
     fun getTgApiCredentialStatusJson(): JSONObject {
         val snap = keystoreVault.getSnapshot()
         try {
