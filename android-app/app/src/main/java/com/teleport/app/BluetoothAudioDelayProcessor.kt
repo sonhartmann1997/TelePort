@@ -36,9 +36,9 @@ class BluetoothAudioDelayProcessor(
         private const val PREFS_NAME = "teleport_player_cinema_v1"
         private const val KEY_AUDIO_OFFSET_MS = "audio_offset_ms"
         private const val KEY_SUB_OFFSET_MS = "sub_offset_ms"
-        private const val KEY_NIGHT_MODE_ENABLED = "night_mode_enabled"
-        private const val KEY_AFR_24P_ENABLED = "afr_24p_enabled"
-        private const val KEY_BINGE_PRELOAD_ENABLED = "binge_preload_enabled"
+        private const val PREF_NIGHT_MODE_ENABLED = "night_mode_enabled"
+        private const val PREF_AFR_24P_ENABLED = "afr_24p_enabled"
+        private const val PREF_BINGE_PRELOAD_ENABLED = "binge_preload_enabled"
 
         fun clampAudioOffsetMs(rawMs: Int): Int {
             val snapped = (Math.round(rawMs / AUDIO_STEP_MS.toFloat()) * AUDIO_STEP_MS)
@@ -88,37 +88,37 @@ class BluetoothAudioDelayProcessor(
 
         fun loadNightModeEnabled(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_NIGHT_MODE_ENABLED, false)
+                .getBoolean(PREF_NIGHT_MODE_ENABLED, false)
         }
 
         fun saveNightModeEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_NIGHT_MODE_ENABLED, enabled)
+                .putBoolean(PREF_NIGHT_MODE_ENABLED, enabled)
                 .apply()
         }
 
         fun loadAfr24pEnabled(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_AFR_24P_ENABLED, false)
+                .getBoolean(PREF_AFR_24P_ENABLED, false)
         }
 
         fun saveAfr24pEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_AFR_24P_ENABLED, enabled)
+                .putBoolean(PREF_AFR_24P_ENABLED, enabled)
                 .apply()
         }
 
         fun loadBingePreloadEnabled(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_BINGE_PRELOAD_ENABLED, true)
+                .getBoolean(PREF_BINGE_PRELOAD_ENABLED, true)
         }
 
         fun saveBingePreloadEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean(KEY_BINGE_PRELOAD_ENABLED, enabled)
+                .putBoolean(PREF_BINGE_PRELOAD_ENABLED, enabled)
                 .apply()
         }
 

@@ -38,13 +38,15 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Historical false positives in two specific past commits only (HEAD and future commits remain scanned)"
+description = "Historical false positives in specific past commits only (HEAD and future commits remain scanned)"
 condition = "AND"
 commits = [
   "b937b98b13a70867f13742547e4d1bc4e596c2a1",
   "daac6e0ba0f05612e2f80289ca11bb5b091fbaaa",
+  "8b92e735209fa105328001c81f22eae67dd64322",
 ]
 paths = [
   '''^worker-modules/08c-tma-js-core-catalog\.js$''',
   '''^android-app/app/src/main/java/com/teleport/app/TdLibSinglePassUploader\.kt$''',
+  '''^android-app/app/src/main/java/com/teleport/app/BluetoothAudioDelayProcessor\.kt$''',
 ]

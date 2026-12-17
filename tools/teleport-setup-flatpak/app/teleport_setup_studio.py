@@ -487,6 +487,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._has_exact_progress = False
         self._proj_info: Dict[str, str] = {}
         self._sidebar_rows: Dict[str, Adw.ActionRow] = {}
+        self.adm_expert_groups: List[Gtk.Widget] = []
         self._lan_server_socket: Optional[socket.socket] = None
         self._lan_stop_event = threading.Event()
         self._lan_bound_endpoint: str = ""
@@ -533,6 +534,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         content_header = Adw.HeaderBar()
         self.content_title = Adw.WindowTitle(title="Willkommen", subtitle="Schritt-für-Schritt-Einrichtung")
         content_header.set_title_widget(self.content_title)
+        self.expert_mode_btn = Gtk.ToggleButton(label="Experten-Modus")
+        self.expert_mode_btn.add_css_class("flat")
+        self.expert_mode_btn.set_tooltip_text("Zeigt Profi-Funktionen (Bot-Pool, Kanäle, Shamir-Notfall, PC-LAN-Beam)")
+        is_expert = self.cfg.get("expert_mode", "0") == "1"
+        self.expert_mode_btn.set_active(is_expert)
+        self.expert_mode_btn.connect("toggled", self._on_toggle_expert_mode)
+        content_header.pack_end(self.expert_mode_btn)
         self.spinner = Gtk.Spinner()
         self.spinner.set_visible(False)
         content_header.pack_end(self.spinner)
@@ -558,6 +566,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         root_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         root_box.append(self._build_status_and_log_bar())
 
+        self._apply_expert_mode(self.cfg.get("expert_mode", "0") == "1")
         self.sidebar_list.select_row(self._sidebar_rows["start"])
         self._load_all_fields_from_vault()
         self._refresh_autofill_status()
@@ -567,7 +576,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     # Navigation & UI Helpers
     # -------------------------------------------------------------------------
 
+    def _on_toggle_expert_mode(self, btn: Gtk.ToggleButton) -> None:
+        enabled = btn.get_active()
+        self.cfg["expert_mode"] = "1" if enabled else "0"
+        save_config(self.cfg)
+        self._apply_expert_mode(enabled)
+        self.show_toast("Experten-Modus aktiviert — alle Profi-Werkzeuge sichtbar." if enabled else "Einfach-Modus aktiv — nur die wichtigsten Schritte sichtbar.")
+
+    def _apply_expert_mode(self, enabled: bool) -> None:
+        for sid in ("recovery", "offline"):
+            row = self._sidebar_rows.get(sid)
+            if row is not None:
+                row.set_visible(enabled)
+        for grp in getattr(self, "adm_expert_groups", []):
+            grp.set_visible(enabled)
+        if not enabled and hasattr(self, "stack") and self.stack.get_visible_child_name() in ("recovery", "offline"):
+            self._go_to_step("start")
+
     def _go_to_step(self, step_id: str) -> None:
+        if step_id in ("recovery", "offline") and not self.expert_mode_btn.get_active():
+            self.expert_mode_btn.set_active(True)
         row = self._sidebar_rows.get(step_id)
         if row:
             self.sidebar_list.select_row(row)
@@ -583,8 +611,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             "cloudflare": ("Schritt 2: Cloudflare & Telegram-Bot", "Server verbinden und starten"),
             "github": ("Schritt 3: Android-App bauen (GitHub)", "Optional — für Handy & Fire TV"),
             "import": ("Schritt 4: Filme & Serien hochladen", "Erst lokal verschlüsseln, dann hochladen"),
-            "admin": ("Schritt 5: Admin-Verwaltung", "Nutzer, Geräte, Key-Rotation & Webhook (lokal signiert)"),
-            "recovery": ("Schritt 6: Notfall & Sicherungen", "Schlüssel wiederherstellen & Verbindung testen"),
+            "admin": ("Schritt 5: Admin-Verwaltung", "Einladungen, Nutzer, Wunsch-Board & Gastpässe (lokal signiert)"),
+            "recovery": ("Schritt 6: Notfall & Sicherungen", "Schlüssel wiederherstellen, Tresor-Backup & Live-Logs"),
+            "offline": ("Schritt 7: PC-Heimserver & Anti-Ban", "Optional für Experten: Verschlüsselte .bin-Chunks per WLAN-Beam an Fire TV"),
         }
         t, s = titles.get(step_id, (APP_NAME, ""))
         self.content_title.set_title(t)
@@ -1724,6 +1753,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         )
         grp_guest.add(self.adm_guest_passes_list_exp)
         body.append(grp_guest)
+        self.adm_expert_groups = [grp_ch, grp_bots, grp_mesh_heal]
 
     # -------------------------------------------------------------------------
     # STEP 6: Notfall, Sicherungen & Diagnose
@@ -1894,8 +1924,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_guard)
 
         grp_vault = Adw.PreferencesGroup(
-            title="2. Verschlüsselter Offline-Koffer (100 % AES-256-CTR)",
-            description="Alle lokal gecachten Filme bleiben verschlüsselte .bin-Dateien in ~/.local/share/teleport-setup/offline_vault/ — mit 1-GB-StatFs-Notbremse.",
+            title="2. PC-LAN-Beam Cache (Optional für Experten — 100 % AES-256-CTR)",
+            description="Nur für den PC→TV Heim-WLAN-Beam nötig (auf Handy &amp; Fire TV übernimmt die APK den Offline-Koffer direkt). Speichert verschlüsselte chunk_*.bin in ~/.local/share/teleport-setup/offline_vault/ mit 1-GB-StatFs-Notbremse.",
         )
         self.offline_space_row = Adw.ActionRow(
             title="Speicherplatz &amp; 1-GB-Notbremse",
@@ -1910,15 +1940,18 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.offline_disk_bar.set_margin_bottom(6)
         grp_vault.add(self.offline_disk_bar)
 
-        r_ov_act = Adw.ActionRow(title="Koffer-Aktionen", subtitle="Prüft SHA-256-Prüfsummen aller lokalen Chunks oder öffnet den Tresor-Ordner")
+        r_ov_act = Adw.ActionRow(title="Koffer-Aktionen", subtitle="Importiert einen Film-Ordner (chunk_*.bin), prüft SHA-256 oder öffnet den Cache-Ordner")
         ov_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        b_ov_imp = Gtk.Button(label="Ordner importieren")
+        b_ov_imp.add_css_class("suggested-action")
+        b_ov_imp.connect("clicked", self._on_import_offline_chunks)
         b_ov_ref = Gtk.Button(label="Aktualisieren")
         b_ov_ref.connect("clicked", self._on_refresh_offline_vault)
         b_ov_sha = Gtk.Button(label="SHA-256 prüfen")
-        b_ov_sha.add_css_class("suggested-action")
         b_ov_sha.connect("clicked", self._on_verify_offline_vault_sha256)
         b_ov_open = Gtk.Button(label="Ordner öffnen")
         b_ov_open.connect("clicked", self._on_open_offline_vault_dir)
+        ov_box.append(b_ov_imp)
         ov_box.append(b_ov_ref)
         ov_box.append(b_ov_sha)
         ov_box.append(b_ov_open)
@@ -4290,6 +4323,51 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             subprocess.Popen(["xdg-open", str(DEFAULT_OFFLINE_VAULT_DIR)])
         except Exception as exc:
             self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
+
+    def _on_import_offline_chunks(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Film-Ordner mit chunk_*.bin für PC-LAN-Beam wählen (Ordnername = source_id)")
+        dialog.select_folder(self, None, self._on_import_offline_folder_selected)
+
+    def _on_import_offline_folder_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            gfile = dialog.select_folder_finish(result)
+            if not gfile or not gfile.get_path():
+                return
+            src_dir = Path(gfile.get_path())
+        except Exception:
+            return
+
+        source_id = src_dir.name
+        if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", source_id):
+            self.show_toast("Ordnername muss eine gültige source_id (a-z, A-Z, 0-9, _, -, max 64) sein.")
+            return
+
+        chunks = sorted([p for p in src_dir.glob("chunk_*.bin") if p.is_file()])
+        if not chunks:
+            self.show_toast("Keine chunk_*.bin Dateien im gewählten Ordner gefunden.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+            needed = sum(c.stat().st_size for c in chunks)
+            free_after = shutil.disk_usage(str(DEFAULT_OFFLINE_VAULT_DIR)).free - needed
+            if free_after < OFFLINE_MIN_FREE_BYTES:
+                return False, "Zu wenig Speicherplatz (1-GB-StatFs-Notbremse verhindert Import)."
+            dest_dir = DEFAULT_OFFLINE_VAULT_DIR / source_id
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(dest_dir, 0o700)
+            for cf in chunks:
+                dst = dest_dir / cf.name
+                shutil.copy2(cf, dst)
+                os.chmod(dst, 0o600)
+            mf = src_dir / "manifest.json"
+            if mf.is_file():
+                shutil.copy2(mf, dest_dir / "manifest.json")
+                os.chmod(dest_dir / "manifest.json", 0o600)
+            GLib.idle_add(self._render_offline_vault_list)
+            return True, f"{len(chunks)} verschlüsselte Chunks für „{source_id}“ importiert!"
+
+        self._run_background("Offline-Chunks importieren", task)
 
     def _on_delete_offline_source(self, source_id: str) -> None:
         if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", source_id):

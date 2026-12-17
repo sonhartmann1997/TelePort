@@ -219,6 +219,10 @@ async function main() {
   const telegramCalls: Array<{ url: string; body: any }> = [];
   let nextDeliveredMsgId = 5000;
   let forceBot0403 = false;
+  let forceBot0429 = false;
+  let forceProtectContent400 = false;
+  let forceBot0NoAdmin400 = false;
+  let forceAllBotsNoAdmin400 = false;
 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
@@ -230,6 +234,30 @@ async function main() {
       return new Response(JSON.stringify({ ok: true, result: { username: botName } }), { status: 200 });
     }
     if (urlStr.includes('/copyMessage')) {
+      if (forceProtectContent400) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: the message can't be copied" }),
+          { status: 400 }
+        );
+      }
+      if (forceAllBotsNoAdmin400) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: not enough rights to send documents' }),
+          { status: 400 }
+        );
+      }
+      if (forceBot0NoAdmin400 && urlStr.includes('AUTH_BOT_TOKEN_SECRET')) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: CHAT_ADMIN_REQUIRED' }),
+          { status: 400 }
+        );
+      }
+      if (forceBot0429 && urlStr.includes('AUTH_BOT_TOKEN_SECRET')) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests: retry after 7', parameters: { retry_after: 7 } }),
+          { status: 429 }
+        );
+      }
       if (forceBot0403 && urlStr.includes('AUTH_BOT_TOKEN_SECRET')) {
         return new Response(
           JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }),
@@ -587,6 +615,57 @@ async function main() {
       .prepare('SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?')
       .get(userHash) as { started_bots_mask: number };
     assert.equal(updatedMaskRow.started_bots_mask, 2, 'Bit 0 must be cleared on Telegram 403 (3 -> 2)');
+
+    // 2e-2. Bot 0 returns 429 -> seamless in-request failover to Bot 1 (keeping started_bots_mask intact)
+    sqlite.prepare('DELETE FROM active_delivery_chunks WHERE slab_id = ?').run(dataSlabId);
+    sqlite.prepare('UPDATE allowed_users SET started_bots_mask = 3 WHERE user_hash = ?').run(userHash);
+    forceBot0429 = true;
+    const floodFailoverRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: dataSlabId, target_chat_id: userTgId },
+    });
+    await Promise.all(pendingWaitUntils.splice(0));
+    forceBot0429 = false;
+    assert.equal(floodFailoverRes.status, 200, '429 on Bot 0 must seamlessly failover to Bot 1 in the same request');
+    assert.equal(floodFailoverRes.json.bot_slot, 1);
+    assert.equal(floodFailoverRes.json.bot_username, 'PoolBotOne');
+    const maskAfter429 = sqlite
+      .prepare('SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?')
+      .get(userHash) as { started_bots_mask: number };
+    assert.equal(maskAfter429.started_bots_mask, 3, '429 must NOT clear bit 0 in started_bots_mask');
+
+    // 2e-3. Channel protect_content enabled -> immediate 409 PROTECT_CONTENT_ENABLED
+    sqlite.prepare('DELETE FROM active_delivery_chunks WHERE slab_id = ?').run(dataSlabId);
+    forceProtectContent400 = true;
+    const protectRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: dataSlabId, target_chat_id: userTgId },
+    });
+    forceProtectContent400 = false;
+    assert.equal(protectRes.status, 409);
+    assert.equal(protectRes.json.error, 'PROTECT_CONTENT_ENABLED');
+
+    // 2e-4. Bot 0 missing admin rights -> failover to Bot 1; if all bots lack admin -> 502 BOT_MISSING_CHANNEL_ADMIN
+    sqlite.prepare('DELETE FROM active_delivery_chunks WHERE slab_id = ?').run(dataSlabId);
+    forceBot0NoAdmin400 = true;
+    const adminFailoverRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: dataSlabId, target_chat_id: userTgId },
+    });
+    await Promise.all(pendingWaitUntils.splice(0));
+    forceBot0NoAdmin400 = false;
+    assert.equal(adminFailoverRes.status, 200);
+    assert.equal(adminFailoverRes.json.bot_username, 'PoolBotOne');
+
+    sqlite.prepare('DELETE FROM active_delivery_chunks WHERE slab_id = ?').run(dataSlabId);
+    forceAllBotsNoAdmin400 = true;
+    const allNoAdminRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: dataSlabId, target_chat_id: userTgId },
+    });
+    forceAllBotsNoAdmin400 = false;
+    assert.equal(allNoAdminRes.status, 502);
+    assert.equal(allNoAdminRes.json.error, 'BOT_MISSING_CHANNEL_ADMIN');
 
     // 2f. device_revocations enforcement + instant cache invalidation on devices/remove
     const tempDevId = 'dev_to_revoke_slab';

@@ -2057,6 +2057,8 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     let deliveredBotMsgId = 0;
     let chosenBot = null;
     let chosenBotUsername = "";
+    let lastFloodRetrySec = 0;
+    let missingAdminBotCount = 0;
 
     for (const candidate of startedCandidates) {
       const candidateUsername = await tpV14ResolveBotUsernameForPoolEntry(env, candidate);
@@ -2096,14 +2098,62 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
       if (tgErrCode === 429) {
         const retrySec = Math.max(
           2,
-          Number(tgJson?.parameters?.retry_after || 5)
+          Number(tgJson?.parameters?.retry_after || 5) || 5
         );
-        tpV1BotBridgeFloodUntil = Date.now() + retrySec * 1000;
+        lastFloodRetrySec = Math.max(lastFloodRetrySec, retrySec);
+        const floodUntilMs = Date.now() + Math.ceil(retrySec * 1.2 + 2) * 1000;
+        if (candidateUsername) {
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await rawDb
+              .prepare(
+                "UPDATE delivery_bots SET flood_until = ?1, fail_count = fail_count + 1, updated_at = ?2 WHERE LOWER(bot_username) = ?3"
+              )
+              .bind(floodUntilMs, Date.now(), candidateUsername.toLowerCase())
+              .run();
+          } catch {}
+        }
+        continue;
+      }
+
+      if (
+        tgErrCode === 400 &&
+        (tgDesc.includes("can't be copied") ||
+          tgDesc.includes("cannot be copied") ||
+          tgDesc.includes("protected content") ||
+          tgDesc.includes("protect_content"))
+      ) {
         return {
-          status: 429,
-          payload: { ok: false, error: "RATE_LIMITED", retry_after_ms: retrySec * 1000 },
-          headers: { "Retry-After": String(retrySec) },
+          status: 409,
+          payload: {
+            ok: false,
+            error: "PROTECT_CONTENT_ENABLED",
+            slab_id: slabId,
+            detail: "Speicher-Kanal hat protect_content aktiv — bitte im Kanal deaktivieren.",
+          },
         };
+      }
+
+      if (
+        tgErrCode === 400 &&
+        (tgDesc.includes("not enough rights") ||
+          tgDesc.includes("chat_admin_required") ||
+          tgDesc.includes("administrator rights") ||
+          tgDesc.includes("channel_private"))
+      ) {
+        missingAdminBotCount += 1;
+        if (candidateUsername) {
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await rawDb
+              .prepare(
+                "UPDATE delivery_bots SET health_status = 'missing_channel_admin', fail_count = fail_count + 1, updated_at = ?1 WHERE LOWER(bot_username) = ?2"
+              )
+              .bind(Date.now(), candidateUsername.toLowerCase())
+              .run();
+          } catch {}
+        }
+        continue;
       }
 
       if (
@@ -2151,6 +2201,25 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     }
 
     if (!chosenBot || !(deliveredBotMsgId > 0)) {
+      if (lastFloodRetrySec > 0) {
+        tpV1BotBridgeFloodUntil = Date.now() + lastFloodRetrySec * 1000;
+        return {
+          status: 429,
+          payload: { ok: false, error: "RATE_LIMITED", retry_after_ms: lastFloodRetrySec * 1000 },
+          headers: { "Retry-After": String(lastFloodRetrySec) },
+        };
+      }
+      if (missingAdminBotCount > 0 && startedBotsMask !== 0n) {
+        return {
+          status: 502,
+          payload: {
+            ok: false,
+            error: "BOT_MISSING_CHANNEL_ADMIN",
+            slab_id: slabId,
+            detail: "Kein Liefer-Bot hat Admin-Rechte im Speicher-Kanal.",
+          },
+        };
+      }
       return {
         status: 403,
         payload: {
