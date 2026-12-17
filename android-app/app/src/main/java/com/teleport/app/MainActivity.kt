@@ -51,8 +51,10 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -92,6 +94,14 @@ class MainActivity : Activity() {
     }
 
     private lateinit var rootContainer: FrameLayout
+    private lateinit var mainContentColumn: LinearLayout
+    private lateinit var statusBarContainer: LinearLayout
+    private lateinit var statusServerPill: TextView
+    private lateinit var statusProfilePill: TextView
+    private lateinit var statusTdlibPill: TextView
+    private lateinit var statusUploadPill: TextView
+    private lateinit var statusMenuPill: TextView
+    private var statusBarUserHidden: Boolean = false
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var setupOverlay: ScrollView
@@ -127,6 +137,11 @@ class MainActivity : Activity() {
     private var currentWebViewOrigin: String? = null
 
     private var lanQrSetupServer: LanQrSetupServer? = null
+    private var lanP2pServer: LanDirectP2pServer? = null
+    private var latestUploadProgress: TdLibSinglePassUploader.UploadProgressStatus? = null
+    private var uploadDialogProgressBar: ProgressBar? = null
+    private var uploadDialogProgressText: TextView? = null
+    private var activeProfileLastSyncedId: String = HouseholdProfileStore.DEFAULT_PROFILE_ID
     private var lastBackPressAt: Long = 0L
     private var lastNativeBackTriggerAt: Long = 0L
     private var backInvokedCallback: OnBackInvokedCallback? = null
@@ -294,6 +309,7 @@ class MainActivity : Activity() {
 
     private fun notifyWebViewNativeStatusChanged() {
         mainHandler.post {
+            refreshStatusBarPills()
             evaluateJsOnTrustedOrigin(
                 "(function(){" +
                     "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}" +
@@ -445,17 +461,31 @@ class MainActivity : Activity() {
             )
         }
 
-        webView = WebView(this).apply {
+        mainContentColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#060A14"))
-            filterTouchesWhenObscured = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        statusBarContainer = buildCompactStatusBar()
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#060A14"))
+            filterTouchesWhenObscured = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
             )
             isFocusable = true
             isFocusableInTouchMode = true
         }
         configureWebView(webView)
+        mainContentColumn.addView(statusBarContainer)
+        mainContentColumn.addView(webView)
 
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -491,7 +521,7 @@ class MainActivity : Activity() {
             )
         }
 
-        rootContainer.addView(webView)
+        rootContainer.addView(mainContentColumn)
         rootContainer.addView(fullscreenContainer)
         rootContainer.addView(errorOverlay)
         rootContainer.addView(setupOverlay)
@@ -513,10 +543,10 @@ class MainActivity : Activity() {
             sysMarginTop = combined.top
             sysMarginRight = combined.right
             sysMarginBottom = combined.bottom
-            val wvLp = webView.layoutParams as? FrameLayout.LayoutParams
-            if (wvLp != null) {
-                wvLp.setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
-                webView.layoutParams = wvLp
+            val colLp = mainContentColumn.layoutParams as? FrameLayout.LayoutParams
+            if (colLp != null) {
+                colLp.setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
+                mainContentColumn.layoutParams = colLp
             }
             setupOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
             pairingOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
@@ -530,6 +560,9 @@ class MainActivity : Activity() {
             insets
         }
         ViewCompat.requestApplyInsets(rootContainer)
+
+        startLiveStatusObservers()
+        refreshStatusBarPills()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val callback = OnBackInvokedCallback { handleNativeBackPress() }
@@ -769,7 +802,7 @@ class MainActivity : Activity() {
                     )
                 }
                 fullscreenContainer.visibility = View.VISIBLE
-                webView.visibility = View.GONE
+                mainContentColumn.visibility = View.GONE
                 updateKeepScreenOnFlag()
                 hideSystemBarsForVideo(true)
             }
@@ -803,7 +836,9 @@ class MainActivity : Activity() {
         customVideoView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
+        mainContentColumn.visibility = View.VISIBLE
         webView.visibility = View.VISIBLE
+        refreshStatusBarPills()
         updateKeepScreenOnFlag()
         hideSystemBarsForVideo(false)
     }
@@ -1769,9 +1804,252 @@ class MainActivity : Activity() {
         lanQrSetupServer = null
     }
 
+    private fun createFocusCardDrawable(
+        fillHex: String,
+        borderHex: String,
+        focusBorderHex: String = "#FF7A00",
+        cornerDp: Int = 12,
+        strokeDp: Int = 1
+    ): StateListDrawable {
+        val normalBg = GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            cornerRadius = dp(cornerDp).toFloat()
+            setStroke(dp(strokeDp), Color.parseColor(borderHex))
+        }
+        val focusedBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#1E293B"))
+            cornerRadius = dp(cornerDp).toFloat()
+            setStroke(dp(3), Color.parseColor(focusBorderHex))
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focusedBg)
+            addState(intArrayOf(android.R.attr.state_pressed), focusedBg)
+            addState(intArrayOf(), normalBg)
+        }
+    }
+
+    private fun createActionCardButton(
+        emoji: String,
+        title: String,
+        subtitle: String,
+        badgeText: String = "",
+        primary: Boolean = false,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            minimumHeight = dp(if (isTvPlatform()) 58 else 54)
+            background = createFocusCardDrawable(
+                fillHex = if (primary) "#0C4A6E" else "#162033",
+                borderHex = if (primary) "#38BDF8" else "#334155"
+            )
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setOnClickListener { onClick() }
+        }
+        val iconView = TextView(this).apply {
+            text = emoji
+            textSize = if (isTvPlatform()) 21f else 19f
+            setPadding(0, 0, dp(12), 0)
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val titleRow = TextView(this).apply {
+            text = if (badgeText.isNotBlank()) "$title  ·  $badgeText" else title
+            setTextColor(Color.WHITE)
+            textSize = if (isTvPlatform()) 15.5f else 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subView = TextView(this).apply {
+            text = subtitle
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = if (isTvPlatform()) 12.5f else 12f
+            setPadding(0, dp(2), 0, 0)
+        }
+        textCol.addView(titleRow)
+        textCol.addView(subView)
+
+        val arrowView = TextView(this).apply {
+            text = "›"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 20f
+            setPadding(dp(8), 0, 0, 0)
+        }
+        card.addView(iconView)
+        card.addView(textCol)
+        card.addView(arrowView)
+        return card
+    }
+
+    private fun createStatusPillView(initialText: String, accentHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = initialText
+            setTextColor(Color.WHITE)
+            textSize = if (isTvPlatform()) 12.5f else 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            isFocusable = true
+            isClickable = true
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(if (isTvPlatform()) 34 else 30)
+            background = createFocusCardDrawable(
+                fillHex = "#162033",
+                borderHex = accentHex,
+                cornerDp = 16,
+                strokeDp = 1
+            )
+            setPadding(dp(11), dp(4), dp(11), dp(4))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun buildCompactStatusBar(): LinearLayout {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1220"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        val pillLp = {
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+        }
+
+        statusProfilePill = createStatusPillView("🎬 Standard", "#38BDF8") {
+            openNativeProfilesAndFskDialog()
+        }
+        statusServerPill = createStatusPillView("🟢 Bereit", "#34D399") {
+            openNativeOptionsDialog()
+        }
+        statusTdlibPill = createStatusPillView("⚪ TDLib", "#64748B") {
+            showNativeTdlibQrOverlay()
+        }
+        statusUploadPill = createStatusPillView("⬆️ Upload", "#FB7185") {
+            openNativeAdminUploaderAndVaultDialog()
+        }.apply {
+            visibility = View.GONE
+        }
+        statusMenuPill = createStatusPillView("☰ Menü", "#0EA5E9") {
+            openNativeOptionsDialog()
+        }
+
+        row.addView(statusProfilePill, pillLp())
+        row.addView(statusServerPill, pillLp())
+        row.addView(statusTdlibPill, pillLp())
+        row.addView(statusUploadPill, pillLp())
+        row.addView(statusMenuPill, pillLp())
+        scroll.addView(row)
+
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        }
+        outer.addView(scroll)
+        outer.addView(divider)
+        return outer
+    }
+
+    private fun startLiveStatusObservers() {
+        activityScope.launch {
+            TdLibUploadWorker.liveProgressFlow.collect { progress ->
+                latestUploadProgress = progress
+                refreshStatusBarPills()
+                val pBar = uploadDialogProgressBar
+                val pTxt = uploadDialogProgressText
+                if (pBar != null && pTxt != null) {
+                    if (progress == null) {
+                        pBar.progress = 0
+                        pTxt.text = "Kein aktiver Upload — bereit für Modus A oder Modus B."
+                    } else {
+                        pBar.progress = progress.percent
+                        val mbDone = progress.bytesProcessedGlobal / (1024L * 1024L)
+                        val mbTotal = (progress.totalBytesGlobal / (1024L * 1024L)).coerceAtLeast(1L)
+                        val speedHint = if (progress.rateLimitKbps > 0) " · Limit ${progress.rateLimitKbps} KB/s" else ""
+                        pTxt.text = "${progress.phase} · ${progress.percent}% ($mbDone/$mbTotal MB · Teil ${progress.currentPartIndex + 1}/${progress.totalParts}$speedHint)"
+                    }
+                }
+            }
+        }
+        activityScope.launch {
+            TelePortApplication.tdLibManager(this@MainActivity).authUiState.collect {
+                refreshStatusBarPills()
+            }
+        }
+    }
+
+    private fun refreshStatusBarPills() {
+        if (!::statusBarContainer.isInitialized || isFinishing || isDestroyed) return
+        val activeProfile = runCatching { HouseholdProfileStore.getActiveProfile(this) }.getOrNull()
+        val pinUnlocked = runCatching { HouseholdProfileStore.isActivePinUnlocked(this) }.getOrDefault(false)
+        if (activeProfile != null) {
+            lastPlayedProfileId = activeProfile.id
+            val lockIcon = when {
+                activeProfile.isGuest -> " (Gast)"
+                activeProfile.hasPin && pinUnlocked -> " 🔓"
+                activeProfile.hasPin -> " 🔒"
+                else -> ""
+            }
+            statusProfilePill.text = "${activeProfile.avatarEmoji} ${activeProfile.name} · FSK ${activeProfile.maxFskAge}$lockIcon"
+        }
+
+        val isOfflineOrigin = configuredServerOrigin == null || ServerConfigStore.isOfflineOrigin(configuredServerOrigin)
+        statusServerPill.text = if (isOfflineOrigin) "🟡 Offline-GUI" else "🟢 Server aktiv"
+
+        val tdReady = isTdlibSessionReady
+        val tdState = TelePortApplication.tdLibManager(this).authUiState.value
+        statusTdlibPill.text = when {
+            tdReady -> "⚡ TDLib Bereit"
+            tdState is TdLibManager.AuthUiState.WaitQrCode -> "📷 QR scannen"
+            else -> "⚪ TDLib Login"
+        }
+
+        val prog = latestUploadProgress
+        if (prog != null && !prog.phase.equals("Abgeschlossen", ignoreCase = true) && prog.percent < 100) {
+            statusUploadPill.visibility = View.VISIBLE
+            statusUploadPill.text = "⬆️ ${prog.percent}% (${prog.currentPartIndex + 1}/${prog.totalParts})"
+        } else if (prog != null && prog.percent == 100) {
+            statusUploadPill.visibility = View.VISIBLE
+            statusUploadPill.text = "✅ Upload 100%"
+        } else {
+            statusUploadPill.visibility = View.GONE
+        }
+        updateStatusBarVisibility()
+    }
+
+    private fun updateStatusBarVisibility() {
+        if (!::statusBarContainer.isInitialized) return
+        val hideForOverlay =
+            statusBarUserHidden ||
+                customVideoView != null ||
+                (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE) ||
+                (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
+                (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
+        statusBarContainer.visibility = if (hideForOverlay) View.GONE else View.VISIBLE
+    }
+
     private fun openNativeOptionsDialog() {
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
 
+        val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -1779,24 +2057,176 @@ class MainActivity : Activity() {
                 cornerRadius = dp(16).toFloat()
                 setStroke(dp(1), Color.parseColor("#38BDF8"))
             }
-            setPadding(dp(20), dp(18), dp(20), dp(18))
+            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
+        scroll.addView(container)
 
         val titleView = TextView(this).apply {
-            text = "TelePort App-Optionen"
+            text = "TelePort Kontrollzentrum"
             setTextColor(Color.WHITE)
-            textSize = 20f
+            textSize = if (isTvPlatform()) 21f else 19f
             typeface = Typeface.DEFAULT_BOLD
         }
         val catalogCount = try { catalogDb.getTotalActiveCatalogCount() } catch (_e: Exception) { 0 }
+        val activeProfile = HouseholdProfileStore.getActiveProfile(this)
+        val tdReady = isTdlibSessionReady
         val subtitleView = TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME} · $platformName · ${configuredServerOrigin ?: "Offline-Shell"} · FTS5-Katalog: $catalogCount Titel"
+            text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: $catalogCount Filme/Serien\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(14))
+            setPadding(0, dp(4), 0, dp(10))
         }
         container.addView(titleView)
         container.addView(subtitleView)
+
+        fun secHeader(label: String) {
+            container.addView(
+                TextView(this).apply {
+                    text = label
+                    setTextColor(Color.parseColor("#38BDF8"))
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, dp(10), 0, dp(6))
+                }
+            )
+        }
+
+        val cardLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        secHeader("1. Haushalt, Jugendschutz & Upload")
+        val profilesCard = createActionCardButton(
+            emoji = "👤",
+            title = "Profile, FSK-PIN & Gastpass",
+            subtitle = "Profile wechseln (max. 5), Kinder-FSK-PIN setzen oder 24h/7d-Gastpass verwalten",
+            badgeText = "${activeProfile.avatarEmoji} FSK ${activeProfile.maxFskAge}",
+            primary = true
+        ) {
+            dialog.dismiss()
+            openNativeProfilesAndFskDialog()
+        }
+        val uploadBadge = latestUploadProgress?.let { "${it.percent}%" } ?: "Bereit"
+        val uploaderCard = createActionCardButton(
+            emoji = "⬆️",
+            title = "Upload-Center (Filme & Mirrors)",
+            subtitle = "Lokale Videos hochladen, unverschlüsselte Quellen verschlüsseln, Tempo & WLAN regeln",
+            badgeText = uploadBadge,
+            primary = false
+        ) {
+            dialog.dismiss()
+            openNativeAdminUploaderAndVaultDialog()
+        }
+        val offlineLanCard = createActionCardButton(
+            emoji = "📦",
+            title = "Offline-Koffer & Heim-WLAN-Beam",
+            subtitle = "Heruntergeladene Teile prüfen (1-GiB-Schutz) oder per Heimnetz verschlüsselt streamen",
+            badgeText = if (lanP2pServer?.isRunning() == true) "LAN AN" else "LAN AUS",
+            primary = false
+        ) {
+            dialog.dismiss()
+            openNativeOfflineAndLanDialog()
+        }
+        container.addView(profilesCard, cardLp(0))
+        container.addView(uploaderCard, cardLp(dp(8)))
+        container.addView(offlineLanCard, cardLp(dp(8)))
+
+        secHeader("2. Gerät verknüpfen & Telegram")
+        val sasPairCard = createActionCardButton(
+            emoji = "🔑",
+            title = "2-Schritt-SAS-Pairing & TV-Assistent",
+            subtitle = "Dieses Gerät sicher per Zahlencode mit deinem Hauptgerät & Schlüssel koppeln",
+            primary = false
+        ) {
+            dialog.dismiss()
+            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+        }
+        val tdlibQrCard = createActionCardButton(
+            emoji = "⚡",
+            title = "Telegram-Konto (TDLib QR-Login)",
+            subtitle = "Für schnelles Direkt-Streaming, Uploads und 14-Tage-Account-Keep-Alive",
+            badgeText = if (tdReady) "Verbunden" else "Login nötig",
+            primary = false
+        ) {
+            dialog.dismiss()
+            showNativeTdlibQrOverlay()
+        }
+        val setupCard = createActionCardButton(
+            emoji = "🌐",
+            title = "Server-Adresse & QR-Setup",
+            subtitle = "Cloudflare-Worker-URL ändern oder ohne Tippen vom Smartphone scannen",
+            primary = false
+        ) {
+            dialog.dismiss()
+            showServerSetupScreen(canCancel = configuredServerOrigin != null)
+        }
+        container.addView(sasPairCard, cardLp(0))
+        container.addView(tdlibQrCard, cardLp(dp(8)))
+        container.addView(setupCard, cardLp(dp(8)))
+
+        secHeader("3. Sync, Offline-GUI & Wartung")
+        val reloadCard = createActionCardButton(
+            emoji = "🔄",
+            title = "Katalog abgleichen & Seite neu laden",
+            subtitle = "Lädt die neuesten Filme, Serien und verschlüsselten Quellen vom Server",
+            primary = false
+        ) {
+            dialog.dismiss()
+            triggerBackgroundCatalogDeltaSync()
+            reloadOrLoadActiveUrl()
+        }
+        val offlineGuiCard = createActionCardButton(
+            emoji = "📴",
+            title = "Lokale Offline-GUI öffnen (0-Worker)",
+            subtitle = "Startet TelePort direkt aus dem Gerätespeicher — funktioniert auch ohne Server",
+            primary = false
+        ) {
+            dialog.dismiss()
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
+        }
+        val cacheCard = createActionCardButton(
+            emoji = "🧹",
+            title = "Bild- & Browser-Cache leeren",
+            subtitle = "Gibt Zwischenspeicher auf 1-GB-TV-Sticks frei (Logins & Keys bleiben sicher)",
+            primary = false
+        ) {
+            dialog.dismiss()
+            webView.clearCache(true)
+            TeleportImageCache.clearAllCaches(this)
+            Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
+            reloadOrLoadActiveUrl()
+        }
+        container.addView(reloadCard, cardLp(0))
+        container.addView(offlineGuiCard, cardLp(dp(8)))
+        container.addView(cacheCard, cardLp(dp(8)))
+
+        val closeBtn = createCinemaButton("Schließen", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(closeBtn, cardLp(dp(14)))
+
+        dialog.setView(scroll)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        profilesCard.requestFocus()
+    }
+
+    private fun openNativeProfilesAndFskDialog() {
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        scroll.addView(container)
 
         val btnLp = { topGap: Int ->
             LinearLayout.LayoutParams(
@@ -1805,55 +2235,289 @@ class MainActivity : Activity() {
             ).apply { topMargin = topGap }
         }
 
-        val sasPairBtn = createCinemaButton("2-Schritt-SAS-Pairing & TV-Assistent", primary = true) {
-            dialog.dismiss()
-            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+        val titleView = TextView(this).apply {
+            text = "Haushalts-Profile, FSK-PIN & Gastpass"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
         }
-        val tdlibQrBtn = createCinemaButton("TDLib Direct-Stream QR-Login", primary = false) {
-            dialog.dismiss()
-            showNativeTdlibQrOverlay()
+        val infoView = TextView(this).apply {
+            text = "Jedes Profil (max. 5) trennt Merksliste & Fortschritt sauber ab. Mit einer 4-stelligen FSK-PIN schützt du Kinder-Profile (PBKDF2-gesichert)."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(10))
         }
-        val adminUploaderBtn = createCinemaButton("Admin-Uploader & Vault (Step 3.6)", primary = false) {
-            dialog.dismiss()
-            openNativeAdminUploaderAndVaultDialog()
-        }
-        val setupBtn = createCinemaButton("Server-URL ändern / QR-Setup", primary = false) {
-            dialog.dismiss()
-            showServerSetupScreen(canCancel = configuredServerOrigin != null)
-        }
-        val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
-            dialog.dismiss()
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
-        }
-        val reloadBtn = createCinemaButton("Seite neu laden & Delta-Sync", primary = false) {
-            dialog.dismiss()
-            triggerBackgroundCatalogDeltaSync()
-            reloadOrLoadActiveUrl()
-        }
-        val cacheBtn = createCinemaButton("WebView- & Coil-Poster-Cache leeren", primary = false) {
-            dialog.dismiss()
-            webView.clearCache(true)
-            TeleportImageCache.clearAllCaches(this)
-            Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
-            reloadOrLoadActiveUrl()
-        }
-        val closeBtn = createCinemaButton("Schließen", primary = false) {
-            dialog.dismiss()
-        }
+        container.addView(titleView)
+        container.addView(infoView)
 
-        container.addView(sasPairBtn, btnLp(0))
-        container.addView(tdlibQrBtn, btnLp(dp(8)))
-        container.addView(adminUploaderBtn, btnLp(dp(8)))
-        container.addView(setupBtn, btnLp(dp(8)))
-        container.addView(offlineGuiBtn, btnLp(dp(8)))
-        container.addView(reloadBtn, btnLp(dp(8)))
-        container.addView(cacheBtn, btnLp(dp(8)))
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        container.addView(listContainer, btnLp(0))
+
+        fun rebuildProfileList() {
+            listContainer.removeAllViews()
+            val profiles = HouseholdProfileStore.listProfiles(this)
+            val active = HouseholdProfileStore.getActiveProfile(this)
+            val pinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
+            for (p in profiles) {
+                val isAct = p.id == active.id
+                val badge = when {
+                    p.isGuest -> "🎟️ Gast · FSK ${p.maxFskAge}"
+                    p.hasPin && isAct && pinUnlocked -> "FSK ${p.maxFskAge} · 🔓 Entsperrt"
+                    p.hasPin -> "FSK ${p.maxFskAge} · 🔒 PIN"
+                    else -> "FSK ${p.maxFskAge}"
+                }
+                val card = createActionCardButton(
+                    emoji = p.avatarEmoji,
+                    title = if (isAct) "${p.name} (Aktiv)" else p.name,
+                    subtitle = if (p.isGuest) "Lese-Modus ohne Hauptschlüssel · Merkliste & Profil-Bearbeitung gesperrt" else "Klicken/OK zum Wechseln auf dieses Profil",
+                    badgeText = badge,
+                    primary = isAct
+                ) {
+                    val switched = HouseholdProfileStore.setActiveProfileId(this, p.id)
+                    if (switched != null) {
+                        lastPlayedProfileId = switched.id
+                        refreshStatusBarPills()
+                        notifyWebViewNativeStatusChanged()
+                        Toast.makeText(this, "Profil gewechselt: ${switched.avatarEmoji} ${switched.name}", Toast.LENGTH_SHORT).show()
+                        rebuildProfileList()
+                    }
+                }
+                listContainer.addView(card, btnLp(dp(6)))
+            }
+            if (active.hasPin && !pinUnlocked) {
+                val pinInput = EditText(this).apply {
+                    hint = "4-stellige FSK-PIN eingeben zum Entsperren"
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(Color.parseColor("#64748B"))
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    background = createFocusCardDrawable("#060A14", "#334155")
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }
+                val unlockBtn = createCinemaButton("🔓 FSK-PIN prüfen & 30 Min. entsperren", primary = true) {
+                    val pin = pinInput.text?.toString().orEmpty()
+                    val check = HouseholdProfileStore.verifyAndUnlockActivePin(this, pin)
+                    if (check.success) {
+                        pinInput.setText("")
+                        refreshStatusBarPills()
+                        notifyWebViewNativeStatusChanged()
+                        Toast.makeText(this, "FSK-Sperre für 30 Min. entsperrt ✓", Toast.LENGTH_SHORT).show()
+                        rebuildProfileList()
+                    } else if (check.cooldownRemainingMs > 0L) {
+                        val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
+                        Toast.makeText(this, "Zu viele Fehlversuche — bitte $sec Sek. warten.", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                listContainer.addView(pinInput, btnLp(dp(10)))
+                listContainer.addView(unlockBtn, btnLp(dp(6)))
+            }
+        }
+        rebuildProfileList()
+
+        // Neues / angepasstes Profil anlegen
+        container.addView(
+            TextView(this).apply {
+                text = "Neues Profil anlegen / bearbeiten"
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(14), 0, dp(6))
+            }
+        )
+        fun field(hintText: String, init: String = "", num: Boolean = false, pass: Boolean = false): EditText {
+            return EditText(this).apply {
+                hint = hintText
+                setText(init)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#64748B"))
+                textSize = 14f
+                isSingleLine = true
+                inputType = when {
+                    num && pass -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    num -> InputType.TYPE_CLASS_NUMBER
+                    else -> InputType.TYPE_CLASS_TEXT
+                }
+                background = createFocusCardDrawable("#060A14", "#334155")
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+            }
+        }
+        val nameIn = field("Profilname (z. B. Kinder oder Wohnzimmer)")
+        val fskIn = field("Max. FSK-Alter (0, 6, 12, 16 oder 18)", "6", num = true)
+        val newPinIn = field("Optional: 4-stellige FSK-PIN", "", num = true, pass = true)
+        val saveProfileBtn = createCinemaButton("➕ Profil speichern (max. 5)", primary = false) {
+            val rawName = nameIn.text?.toString()?.trim().orEmpty()
+            if (rawName.isEmpty()) {
+                Toast.makeText(this, "Bitte einen Profilnamen eingeben.", Toast.LENGTH_SHORT).show()
+                return@createCinemaButton
+            }
+            val safeId = rawName.lowercase()
+                .replace(Regex("[^a-z0-9_-]+"), "_")
+                .trim('_')
+                .ifBlank { "profil_${System.currentTimeMillis() % 1000}" }
+                .take(32)
+            val fskVal = (fskIn.text?.toString()?.trim()?.toIntOrNull() ?: 18).coerceIn(0, 18)
+            val pinVal = newPinIn.text?.toString()?.trim().orEmpty()
+            if (pinVal.isNotEmpty() && !HouseholdProfileStore.isValidPinFormat(pinVal)) {
+                Toast.makeText(this, "Die FSK-PIN muss genau 4 Ziffern haben.", Toast.LENGTH_SHORT).show()
+                return@createCinemaButton
+            }
+            val res = HouseholdProfileStore.upsertProfile(
+                context = this,
+                id = safeId,
+                name = rawName,
+                avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
+                maxFskAge = fskVal,
+                newPinOrNull = pinVal.ifEmpty { null }
+            )
+            if (res.isSuccess) {
+                nameIn.setText("")
+                newPinIn.setText("")
+                refreshStatusBarPills()
+                notifyWebViewNativeStatusChanged()
+                Toast.makeText(this, "Profil «$rawName» (FSK $fskVal) gespeichert ✓", Toast.LENGTH_SHORT).show()
+                rebuildProfileList()
+            } else {
+                Toast.makeText(this, res.exceptionOrNull()?.localizedMessage ?: "Fehler", Toast.LENGTH_LONG).show()
+            }
+        }
+        container.addView(nameIn, btnLp(dp(4)))
+        container.addView(fskIn, btnLp(dp(6)))
+        container.addView(newPinIn, btnLp(dp(6)))
+        container.addView(saveProfileBtn, btnLp(dp(8)))
+
+        val guestBtn = createCinemaButton("🎟️ Gast-Modus aktivieren (24h · FSK 16 · Lese-Schutz)", primary = false) {
+            HouseholdProfileStore.activateLocalGuestMode(
+                context = this,
+                label = "Gast (24h)",
+                expiresAtMs = System.currentTimeMillis() + 24L * 3600L * 1000L
+            )
+            refreshStatusBarPills()
+            notifyWebViewNativeStatusChanged()
+            Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
+            rebuildProfileList()
+        }
+        container.addView(guestBtn, btnLp(dp(10)))
+
+        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
         container.addView(closeBtn, btnLp(dp(12)))
 
-        dialog.setView(container)
+        dialog.setView(scroll)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
-        sasPairBtn.requestFocus()
+    }
+
+    private fun openNativeOfflineAndLanDialog() {
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        scroll.addView(container)
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Offline-Koffer & Heim-WLAN-Beam"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val statusText = TextView(this).apply {
+            text = "Prüfe lokalen Offline-Speicher..."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13f
+            setPadding(0, dp(6), 0, dp(10))
+        }
+        val explainView = TextView(this).apply {
+            text = "Alle Offline-Teile liegen AES-256-CTR-verschlüsselt mit SHA-256-Prüfung und 1-GiB-Speicherbremse in deinem App-Tresor. Der Heim-WLAN-Beam nutzt ein signiertes TPLAN1-Protokoll (nur privates WLAN, niemals ungeschütztes HTTP)."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
+        }
+        container.addView(titleView)
+        container.addView(statusText)
+        container.addView(explainView)
+
+        var toggleLanBtnRef: Button? = null
+        fun refreshOfflineLanUi() {
+            activityScope.launch {
+                val stats = withContext(Dispatchers.IO) {
+                    val usedMb = OfflineVaultManager.getTotalUsedBytes(noBackupFilesDir) / (1024L * 1024L)
+                    val spaceOk = OfflineVaultManager.hasSufficientFreeSpace(noBackupFilesDir)
+                    val lanIp = LanDirectP2pServer.findLocalLanIpv4()
+                    Triple(usedMb, spaceOk, lanIp)
+                }
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+                val srv = lanP2pServer
+                val lanLine = if (srv != null && srv.isRunning()) {
+                    "Heim-WLAN-Beam: AKTIV auf ${srv.boundHost}:${srv.boundPort} (TPLAN1)"
+                } else {
+                    "Heim-WLAN-Beam: Aus (Gefundene Heim-IP: ${stats.third ?: "Kein privates WLAN"})"
+                }
+                statusText.text = "Offline-Koffer belegt: ${stats.first} MB · 1-GiB-Schutzbremse: ${if (stats.second) "Genug Platz ✓" else "Unter 1 GiB (Download gestoppt!)"}\n$lanLine"
+                toggleLanBtnRef?.text = if (srv != null && srv.isRunning()) {
+                    "⏹️ Heim-WLAN-Beam stoppen"
+                } else {
+                    "📡 Heim-WLAN-Beam starten (RFC1918 + Ed25519)"
+                }
+            }
+        }
+
+        val toggleLanBtn = createCinemaButton("📡 Heim-WLAN-Beam starten", primary = true) {
+            val srv = lanP2pServer
+            if (srv != null && srv.isRunning()) {
+                srv.stop()
+                lanP2pServer = null
+                Toast.makeText(this, "Heim-WLAN-Beam gestoppt.", Toast.LENGTH_SHORT).show()
+                refreshOfflineLanUi()
+            } else {
+                activityScope.launch {
+                    val startedPair = withContext(Dispatchers.IO) {
+                        val allowMap = runCatching {
+                            val identity = keystoreVault.getOrCreateDeviceIdentity()
+                            try {
+                                mapOf(identity.deviceId to identity.devicePubkeyB64u)
+                            } finally {
+                                identity.zeroizeSensitiveCopies()
+                            }
+                        }.getOrDefault(emptyMap())
+                        val newSrv = LanDirectP2pServer()
+                        val res = newSrv.start(noBackupFilesDir, allowMap)
+                        if (res == null) newSrv.stop() else lanP2pServer = newSrv
+                        res
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    if (startedPair != null) {
+                        Toast.makeText(this@MainActivity, "LAN-Beam aktiv: ${startedPair.first}:${startedPair.second} ✓", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Kein privates Heim-WLAN (RFC1918) gefunden.", Toast.LENGTH_LONG).show()
+                    }
+                    refreshOfflineLanUi()
+                }
+            }
+        }
+        toggleLanBtnRef = toggleLanBtn
+        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
+        container.addView(toggleLanBtn, btnLp(dp(4)))
+        container.addView(closeBtn, btnLp(dp(12)))
+
+        dialog.setView(scroll)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        refreshOfflineLanUi()
+        toggleLanBtn.requestFocus()
     }
 
     /**
@@ -1921,7 +2585,7 @@ class MainActivity : Activity() {
         }
 
         val titleView = TextView(this).apply {
-            text = "Admin-Uploader & Ed25519-Vault"
+            text = "Upload-Center (Filme & Crypted-Mirror)"
             setTextColor(Color.WHITE)
             textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
@@ -1931,6 +2595,32 @@ class MainActivity : Activity() {
             textSize = 12.5f
             setPadding(0, dp(4), 0, dp(8))
         }
+        val liveCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createFocusCardDrawable("#0B1220", "#1E293B")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val liveProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = latestUploadProgress?.percent ?: 0
+        }
+        val liveProgressText = TextView(this).apply {
+            val cur = latestUploadProgress
+            text = if (cur == null) {
+                "Status: Bereit — wähle unten Modus A (eigene Datei) oder Modus B (Telegram-Mirror)."
+            } else {
+                val mbDone = cur.bytesProcessedGlobal / (1024L * 1024L)
+                val mbTotal = (cur.totalBytesGlobal / (1024L * 1024L)).coerceAtLeast(1L)
+                "${cur.phase} · ${cur.percent}% ($mbDone/$mbTotal MB · Teil ${cur.currentPartIndex + 1}/${cur.totalParts})"
+            }
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            setPadding(0, dp(4), 0, 0)
+        }
+        liveCard.addView(liveProgressBar)
+        liveCard.addView(liveProgressText)
+        uploadDialogProgressBar = liveProgressBar
+        uploadDialogProgressText = liveProgressText
         var toggleWifiBtnRef: Button? = null
         fun refreshAdminDialogStatusHeader() {
             val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity)
@@ -1938,19 +2628,20 @@ class MainActivity : Activity() {
             val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
             val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
             vaultStatusView.text =
-                "Vault: ${if (prov) "Provisioniert" else "Nicht initialisiert"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN (UNMETERED)" else "AUS"} · Bremse: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
+                "Admin-Tresor: ${if (prov) "Provisioniert" else "Noch leer"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN" else "AUS"} · Tempo: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
             toggleWifiBtnRef?.text = if (wifiReq) {
-                "WLAN-Pflicht: AKTIV (NetworkType.UNMETERED) — Umschalten"
+                "WLAN-Pflicht: AKTIV (nur im WLAN) — Umschalten"
             } else {
-                "WLAN-Pflicht: AUS (Mobilfunk erlaubt) — Umschalten"
+                "WLAN-Pflicht: AUS (auch Mobilfunk) — Umschalten"
             }
         }
         refreshAdminDialogStatusHeader()
         container.addView(titleView)
         container.addView(vaultStatusView)
+        container.addView(liveCard, btnLp(dp(4)))
 
         // 1. AdminLocalPassphraseVault (32-Byte Ed25519 Key Initialize / Unlock / Lock)
-        container.addView(createSectionHeader("1. Admin Ed25519-Key Vault (PBKDF2 + AndroidKeyStore)"))
+        container.addView(createSectionHeader("Schritt 1: Admin-Tresor mit Passphrase entsperren"))
         val adminPrivKeyInput = createInputField(
             hintText = "Optional: 32-Byte Ed25519 Private-Key (Hex/Base64URL zum Initialisieren)",
             isPassword = true
@@ -2050,6 +2741,33 @@ class MainActivity : Activity() {
             ).show()
         }
         container.addView(toggleWifiBtn, btnLp(dp(4)))
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val presetLp = {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(4)
+            }
+        }
+        listOf(
+            "Max" to 0,
+            "1 MB/s" to 1024,
+            "2 MB/s" to 2048,
+            "5 MB/s" to 5120
+        ).forEach { (lbl, kbpsVal) ->
+            val pBtn = createCinemaButton(lbl, primary = false) {
+                rateLimitInput.setText(kbpsVal.toString())
+                TdLibUploadWorker.setUploadRateLimitKbps(this, kbpsVal)
+                refreshAdminDialogStatusHeader()
+                Toast.makeText(
+                    this,
+                    if (kbpsVal > 0) "Tempo-Limit: $lbl ($kbpsVal KB/s)" else "Tempo-Limit: Unbegrenzt",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            presetRow.addView(pBtn, presetLp())
+        }
+        container.addView(presetRow, btnLp(dp(6)))
         container.addView(rateLimitInput, btnLp(dp(6)))
         container.addView(saveRateLimitBtn, btnLp(dp(6)))
 
@@ -2312,6 +3030,10 @@ class MainActivity : Activity() {
         container.addView(closeSubmenuBtn, btnLp(dp(14)))
 
         dialog.setView(scroll)
+        dialog.setOnDismissListener {
+            uploadDialogProgressBar = null
+            uploadDialogProgressText = null
+        }
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
@@ -3269,6 +3991,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshStatusBarPills()
         registerShakeDetectorIfMobile()
         webView.resumeTimers()
         webView.onResume()
@@ -3381,6 +4104,10 @@ class MainActivity : Activity() {
             backInvokedCallback = null
         }
         stopLanQrSetupServer()
+        lanP2pServer?.stop()
+        lanP2pServer = null
+        uploadDialogProgressBar = null
+        uploadDialogProgressText = null
         jsKeepScreenOnRequested = false
         exitCustomVideoFullscreen()
         try {
@@ -3979,6 +4706,37 @@ class MainActivity : Activity() {
                 true
             } catch (_e: Exception) {
                 false
+            }
+        }
+
+        @JavascriptInterface
+        fun getActiveProfileJson(): String {
+            if (!isTrustedBridgeOrigin()) return "{}"
+            return try {
+                HouseholdProfileStore.buildActiveProfileJsonString(applicationContext)
+            } catch (_e: Exception) {
+                "{}"
+            }
+        }
+
+        @JavascriptInterface
+        fun openProfilesDialog() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post { openNativeProfilesAndFskDialog() }
+        }
+
+        @JavascriptInterface
+        fun openUploadCenterDialog() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post { openNativeAdminUploaderAndVaultDialog() }
+        }
+
+        @JavascriptInterface
+        fun setStatusBarVisible(visible: Boolean) {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                statusBarUserHidden = !visible
+                updateStatusBarVisibility()
             }
         }
     }
