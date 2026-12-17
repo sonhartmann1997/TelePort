@@ -2775,13 +2775,36 @@ async function tpV14HandlePairingStart(request, url, env) {
           now
         ),
     ]);
-  } catch {
+  } catch (err) {
+    const errMsg = String(err?.message || err?.cause?.message || err || "");
+    if (/UNIQUE constraint failed/i.test(errMsg)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "POW_ALREADY_USED" },
+        409
+      );
+    }
+    if (/free tier daily row write limit|daily.*write.*limit/i.test(errMsg)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
+          detail: "Cloudflare D1 Free-Tier Tages-Schreiblimit erreicht (Reset um 00:00 UTC / 01:00 MEZ).",
+        },
+        503
+      );
+    }
     return tpV1JsonResponse(
       request,
       url,
       env,
-      { ok: false, error: "POW_ALREADY_USED" },
-      409
+      { ok: false, error: "PAIRING_START_DB_ERROR", detail: errMsg.slice(0, 240) },
+      500
     );
   }
 

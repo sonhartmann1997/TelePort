@@ -461,7 +461,7 @@ class TeleportLocalCatalogDb(
 
     fun getSyncMeta(): LocalSyncMeta {
         return synchronized(dbLock) {
-            val db = readableDatabase
+            val db = writableDatabase
             db.query(
                 "SELECT db_epoch_id, last_revision_id, last_media_id, last_sources_revision_id, last_etag, updated_at FROM local_sync_meta WHERE id = 1"
             ).use { cursor ->
