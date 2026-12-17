@@ -1698,7 +1698,11 @@ class PlayerActivity : Activity() {
                 WindowManager.LayoutParams.FLAG_SECURE
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            window.setHideOverlayWindows(true)
+            try {
+                window.setHideOverlayWindows(true)
+            } catch (_e: SecurityException) {
+                // Fallback on OEM ROMs that restrict HIDE_OVERLAY_WINDOWS
+            }
         }
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
